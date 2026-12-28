@@ -2562,6 +2562,10 @@ func TestMetaTable_reload(t *testing.T) {
 }
 
 func TestMetaTableReloadListsAllDatabasesInOneRecoveryCall(t *testing.T) {
+	defaultColl := newViewTestCollection()
+	defaultColl.DBID = util.DefaultDBID
+	defaultColl.DBName = util.DefaultDBName
+	defaultColl.FileResourceIds = []int64{99}
 	catalog := mocks.NewRootCoordCatalog(t)
 	catalog.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(
 		[]*model.Database{
@@ -2573,35 +2577,43 @@ func TestMetaTableReloadListsAllDatabasesInOneRecoveryCall(t *testing.T) {
 	requestedAllDatabases := mock.MatchedBy(func(dbIDs []int64) bool {
 		sorted := slices.Clone(dbIDs)
 		slices.Sort(sorted)
-		return slices.Equal(sorted, []int64{util.NonDBID, util.DefaultDBID, 2})
+		return slices.Equal(sorted, []int64{util.DefaultDBID, 2})
 	})
 	catalog.EXPECT().ListCollectionsForRecovery(mock.Anything, requestedAllDatabases, typeutil.MaxTimestamp).Return(
 		map[int64][]*model.Collection{
-			util.NonDBID: {
-				{CollectionID: 50, DBID: util.DefaultDBID, Name: "legacy", State: pb.CollectionState_CollectionCreated},
-			},
-			util.DefaultDBID: {
-				{CollectionID: 100, DBID: util.DefaultDBID, Name: "default-coll", State: pb.CollectionState_CollectionCreated},
-			},
+			util.DefaultDBID: {defaultColl},
 			2: {
 				{CollectionID: 200, DBID: 2, Name: "db2-coll", State: pb.CollectionState_CollectionCreated},
 			},
 		},
 		nil,
 	).Once()
-	catalog.EXPECT().ListAliases(mock.Anything, mock.Anything, mock.Anything).Return([]*model.Alias{}, nil)
+	catalog.EXPECT().ListAliases(mock.Anything, util.DefaultDBID, typeutil.MaxTimestamp).Return(
+		[]*model.Alias{{Name: "sales", CollectionID: 100}}, nil,
+	).Once()
+	catalog.EXPECT().ListAliases(mock.Anything, int64(2), typeutil.MaxTimestamp).Return(
+		[]*model.Alias{{Name: "sales", CollectionID: 200}}, nil,
+	).Once()
 	catalog.EXPECT().ListFileResource(mock.Anything).Return(nil, uint64(0), nil)
 
-	meta := &MetaTable{ctx: context.Background(), catalog: catalog}
+	meta := &MetaTable{ctx: context.Background(), catalog: catalog, generalCnt: 42}
 	channel.ResetStaticPChannelStatsManager()
 	require.NoError(t, meta.reload())
-	assert.Len(t, meta.collID2Meta, 3)
-	assert.Empty(t, meta.collID2Meta[50].DBName)
+	assert.Len(t, meta.collID2Meta, 2)
+	assert.Equal(t, 1, meta.generalCnt)
+	assert.Equal(t, 1, meta.fileResourceRefCnt[99])
+	assert.Equal(t, int64(1), meta.partitionName2ID[100]["_default"])
 	assert.Equal(t, util.DefaultDBName, meta.collID2Meta[100].DBName)
 	assert.Equal(t, "db2", meta.collID2Meta[200].DBName)
-	id, ok := meta.names.get(util.DefaultDBName, "legacy")
+	id, ok := meta.names.get(util.DefaultDBName, defaultColl.Name)
 	assert.True(t, ok)
-	assert.Equal(t, int64(50), id)
+	assert.Equal(t, int64(100), id)
+	id, ok = meta.aliases.get(util.DefaultDBName, "sales")
+	assert.True(t, ok)
+	assert.Equal(t, int64(100), id)
+	id, ok = meta.aliases.get("db2", "sales")
+	assert.True(t, ok)
+	assert.Equal(t, int64(200), id)
 }
 
 func TestMetaTable_ListAllAvailCollections(t *testing.T) {

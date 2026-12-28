@@ -102,7 +102,7 @@ func (b etcd210) loadAliases() (meta.AliasesMeta210, error) {
 
 func (b etcd210) loadTtCollections() (meta.TtCollectionsMeta210, error) {
 	ttCollections := make(meta.TtCollectionsMeta210)
-	prefix := path.Join(rootcoord.SnapshotPrefix, rootcoord.CollectionMetaPrefix)
+	prefix := path.Join(rootcoord.SnapshotPrefix, legacy.CollectionMetaPrefix)
 	keys, values, err := b.txn.LoadWithPrefix(context.TODO(), prefix)
 	if err != nil {
 		return nil, err
@@ -144,7 +144,7 @@ func (b etcd210) loadTtCollections() (meta.TtCollectionsMeta210, error) {
 
 func (b etcd210) loadCollections() (meta.CollectionsMeta210, error) {
 	collections := make(meta.CollectionsMeta210)
-	prefix := rootcoord.CollectionMetaPrefix
+	prefix := legacy.CollectionMetaPrefix
 	keys, values, err := b.txn.LoadWithPrefix(context.TODO(), prefix)
 	if err != nil {
 		return nil, err
@@ -382,8 +382,8 @@ func lineCleanPrefix(prefix string) {
 
 func (b etcd210) Clean() error {
 	prefixes := []string{
-		rootcoord.CollectionMetaPrefix,
-		path.Join(rootcoord.SnapshotPrefix, rootcoord.CollectionMetaPrefix),
+		legacy.CollectionMetaPrefix,
+		path.Join(rootcoord.SnapshotPrefix, legacy.CollectionMetaPrefix),
 
 		rootcoord.CollectionAliasMetaPrefix210,
 		path.Join(rootcoord.SnapshotPrefix, rootcoord.CollectionAliasMetaPrefix210),

@@ -56,18 +56,14 @@ func newRecoveryMetaKV(
 	t *testing.T,
 	records map[string][]byte,
 	recorder *recoveryWalkRecorder,
-	getPathRequired ...bool,
 ) *mocks.MetaKv {
 	t.Helper()
 	const rootPath = "test-root"
 
 	metaKV := mocks.NewMetaKv(t)
-	getPathCall := metaKV.On("GetPath", mock.Anything).Return(func(key string) string {
+	metaKV.On("GetPath", mock.Anything).Return(func(key string) string {
 		return rootPath + "/" + key
 	})
-	if len(getPathRequired) > 0 && !getPathRequired[0] {
-		getPathCall.Maybe()
-	}
 	metaKV.On(
 		"WalkWithPrefix",
 		mock.Anything,
@@ -122,76 +118,38 @@ func findRecoveryCollection(t *testing.T, collections []*model.Collection, colle
 	return nil
 }
 
-func TestCatalogListCollectionsForRecoverySkipsChildScansForEmbeddedMetadata(t *testing.T) {
-	collection := &pb.CollectionInfo{
-		ID:                         100,
-		DbId:                       1,
-		PartitionIDs:               []int64{10},
-		PartitionNames:             []string{"p100"},
-		PartitionCreatedTimestamps: []uint64{1},
-		Schema: &schemapb.CollectionSchema{
-			Name:   "c100",
-			Fields: []*schemapb.FieldSchema{{FieldID: 11, Name: "f100"}},
-		},
-		State: pb.CollectionState_CollectionCreated,
-	}
+func TestCatalogListCollectionsForRecoveryIgnoresUnqualifiedKeys(t *testing.T) {
 	records := map[string][]byte{
-		CollectionInfoMetaPrefix + "/1/100": marshalRecoveryProto(t, collection),
+		"root-coord/collection/100": []byte("corrupt"),
+		BuildFieldKey(100, 10):      []byte("orphan"),
 	}
 	recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
-	metaKV := newRecoveryMetaKV(t, records, recorder)
-	catalog := NewCatalog(metaKV).(*Catalog)
+	catalog := NewCatalog(newRecoveryMetaKV(t, records, recorder)).(*Catalog)
 
-	collectionsByDB, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{1}, 0)
+	collections, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{0, util.DefaultDBID}, 0)
 	require.NoError(t, err)
-	require.Len(t, collectionsByDB[1], 1)
-	require.Len(t, collectionsByDB[1][0].Partitions, 1)
-	require.Len(t, collectionsByDB[1][0].Fields, 1)
-	assert.Equal(t, 1, recorder.calls[CollectionInfoMetaPrefix+"/"])
-	assert.Zero(t, recorder.calls[CollectionMetaPrefix+"/"])
-	assert.Zero(t, recorder.calls[PartitionMetaPrefix+"/"])
-	assert.Zero(t, recorder.calls[FieldMetaPrefix+"/"])
-	assert.Zero(t, recorder.calls[StructArrayFieldMetaPrefix+"/"])
-	assert.Zero(t, recorder.calls[FunctionMetaPrefix+"/"])
+	assert.Empty(t, collections[0])
+	assert.Empty(t, collections[util.DefaultDBID])
+	assert.Equal(t, map[string]int{CollectionInfoMetaPrefix + "/": 1}, recorder.calls)
 }
 
-func TestCatalogListCollectionsForRecoveryReturnsLegacyMigrationError(t *testing.T) {
-	collection := &pb.CollectionInfo{
-		ID:                         100,
-		DbId:                       util.NonDBID,
-		PartitionIDs:               []int64{10},
-		PartitionNames:             []string{"p100"},
-		PartitionCreatedTimestamps: []uint64{1},
-		Schema: &schemapb.CollectionSchema{
-			Name:   "c100",
-			Fields: []*schemapb.FieldSchema{{FieldID: 11, Name: "f100"}},
-		},
-		State: pb.CollectionState_CollectionCreated,
-	}
-	records := map[string][]byte{
-		CollectionMetaPrefix + "/100": marshalRecoveryProto(t, collection),
+func TestCatalogListCollectionsForRecoveryRejectsDuplicateIDs(t *testing.T) {
+	records := make(map[string][]byte)
+	for _, dbID := range []int64{1, 2} {
+		records[BuildCollectionKeyWithDBID(dbID, 100)] = marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 100, DbId: dbID, Schema: &schemapb.CollectionSchema{Name: "c100"},
+		})
 	}
 	recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
-	metaKV := newRecoveryMetaKV(t, records, recorder, false)
-	injected := merr.WrapErrIoFailedReason("injected migration failure")
-	metaKV.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
-		Return(injected).Once()
-	catalog := NewCatalog(metaKV).(*Catalog)
+	catalog := NewCatalog(newRecoveryMetaKV(t, records, recorder)).(*Catalog)
 
-	got, err := catalog.ListCollectionsForRecovery(
-		context.Background(),
-		[]int64{util.NonDBID, util.DefaultDBID},
-		0,
-	)
-	require.ErrorIs(t, err, injected)
-	assert.Nil(t, got)
+	collections, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{1, 2}, 0)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	assert.Nil(t, collections)
 }
 
 func TestCatalogListCollectionsForRecoveryReportsCollectionIDsBeforeChildScans(t *testing.T) {
 	records := map[string][]byte{
-		CollectionMetaPrefix + "/50": marshalRecoveryProto(t, &pb.CollectionInfo{
-			ID: 50, DbId: util.DefaultDBID, Schema: &schemapb.CollectionSchema{Name: "legacy"}, State: pb.CollectionState_CollectionCreated,
-		}),
 		CollectionInfoMetaPrefix + "/1/100": marshalRecoveryProto(t, &pb.CollectionInfo{
 			ID: 100, DbId: 1, Schema: &schemapb.CollectionSchema{Name: "c100"}, State: pb.CollectionState_CollectionCreated,
 		}),
@@ -212,11 +170,11 @@ func TestCatalogListCollectionsForRecoveryReportsCollectionIDsBeforeChildScans(t
 		recorder.mu.Unlock()
 	})).(*Catalog)
 
-	collectionsByDB, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{util.NonDBID, 1}, 0)
+	collectionsByDB, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{1}, 0)
 	require.NoError(t, err)
 	require.Len(t, collectionsByDB[1], 2)
 	require.Len(t, reported, 1)
-	assert.ElementsMatch(t, []int64{50, 100, 200}, reported[0])
+	assert.ElementsMatch(t, []int64{100, 200}, reported[0])
 	assert.Zero(t, childScansAtReport)
 	assert.Positive(t, recorder.calls[FieldMetaPrefix+"/"])
 }
@@ -371,12 +329,10 @@ func newTiKVRecoveryStore(t *testing.T) kv.MetaKv {
 	return tikvkv.NewTiKV(client, fmt.Sprintf("test/meta/rootcoord-recovery-%d", rand.Int()))
 }
 
-// seedRecoveryFixture writes collections in every layout ListCollections
-// reads, plus keys that no per-database or per-collection read returns.
+// seedRecoveryFixture includes keys that no per-database or per-collection read returns.
 func seedRecoveryFixture(t *testing.T, store kv.MetaKv) {
 	marshal := func(value proto.Message) string { return string(marshalRecoveryProto(t, value)) }
-	// childKeys stores partitions and fields under the child prefixes.
-	childKeys := func(id, dbID int64, name string) string {
+	collection := func(id, dbID int64, name string) string {
 		return marshal(&pb.CollectionInfo{
 			ID:                   id,
 			DbId:                 dbID,
@@ -386,21 +342,6 @@ func seedRecoveryFixture(t *testing.T, store kv.MetaKv) {
 			PhysicalChannelNames: []string{"dml_0"},
 			ShardsNum:            1,
 			Properties:           []*commonpb.KeyValuePair{{Key: "k", Value: name}},
-		})
-	}
-	// embedded stores partitions and fields in the collection value.
-	embedded := func(id, dbID int64, name string) string {
-		return marshal(&pb.CollectionInfo{
-			ID:                         id,
-			DbId:                       dbID,
-			PartitionIDs:               []int64{id*10 + 1},
-			PartitionNames:             []string{name + "-partition"},
-			PartitionCreatedTimestamps: []uint64{7},
-			Schema: &schemapb.CollectionSchema{
-				Name:   name,
-				Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: name + "-pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}},
-			},
-			State: pb.CollectionState_CollectionCreated,
 		})
 	}
 	partition := func(collectionID, partitionID int64) string {
@@ -436,36 +377,22 @@ func seedRecoveryFixture(t *testing.T, store kv.MetaKv) {
 			OutputFieldNames: []string{"sparse"},
 		})
 	}
-	// mixed embeds its partitions but stores its fields under the child
-	// prefixes, so its child keys replace the embedded partitions.
-	mixed := marshal(&pb.CollectionInfo{
-		ID:                         102,
-		DbId:                       util.DefaultDBID,
-		PartitionIDs:               []int64{1021},
-		PartitionNames:             []string{"embedded-partition"},
-		PartitionCreatedTimestamps: []uint64{1},
-		Schema:                     &schemapb.CollectionSchema{Name: "mixed"},
-		State:                      pb.CollectionState_CollectionCreated,
-	})
-
 	records := map[string]string{
-		// Stored without a database. 300 is migrated to the default database.
-		BuildCollectionKey(util.NonDBID, 300): childKeys(300, util.NonDBID, "legacy-child-keys"),
-		BuildCollectionKey(util.NonDBID, 301): embedded(301, util.DefaultDBID, "legacy-embedded"),
-		BuildCollectionKey(util.NonDBID, 302): tombstone(),
+		"root-coord/collection/300": collection(300, 0, "legacy"),
 
 		// Default database. 9 and 10 sort as "10" < "9".
-		BuildCollectionKey(util.DefaultDBID, 9):   childKeys(9, util.DefaultDBID, "c9"),
-		BuildCollectionKey(util.DefaultDBID, 10):  childKeys(10, util.DefaultDBID, "c10"),
-		BuildCollectionKey(util.DefaultDBID, 100): childKeys(100, util.DefaultDBID, "c100"),
-		BuildCollectionKey(util.DefaultDBID, 101): embedded(101, util.DefaultDBID, "c101"),
-		BuildCollectionKey(util.DefaultDBID, 102): mixed,
-		BuildCollectionKey(util.DefaultDBID, 103): tombstone(),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 9):   collection(9, util.DefaultDBID, "c9"),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 10):  collection(10, util.DefaultDBID, "c10"),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 100): collection(100, util.DefaultDBID, "c100"),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 101): collection(101, util.DefaultDBID, "c101"),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 102): collection(102, util.DefaultDBID, "c102"),
+		BuildCollectionKeyWithDBID(util.DefaultDBID, 103): tombstone(),
 
-		// Database 2, and database 10 which is not recovered.
-		BuildCollectionKey(2, 1000):  childKeys(1000, 2, "c1000"),
-		BuildCollectionKey(2, 1001):  tombstone(),
-		BuildCollectionKey(10, 2000): childKeys(2000, 10, "c2000"),
+		// Database 2 has a collection with a missing payload DB ID.
+		// Database 10 is not recovered.
+		BuildCollectionKeyWithDBID(2, 1000):  collection(1000, 0, "c1000"),
+		BuildCollectionKeyWithDBID(2, 1001):  tombstone(),
+		BuildCollectionKeyWithDBID(10, 2000): collection(2000, 10, "c2000"),
 
 		BuildPartitionKey(9, 1):            partition(9, 1),
 		BuildPartitionKey(9, 2):            partition(9, 2),
@@ -528,8 +455,7 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 	params.Save(params.MetaStoreCfg.PaginationSize.Key, "2")
 	defer params.Reset(params.MetaStoreCfg.PaginationSize.Key)
 
-	// The order of MetaTable.reload: collections without a database first.
-	dbIDs := []int64{util.NonDBID, util.DefaultDBID, 2, 3}
+	dbIDs := []int64{util.DefaultDBID, 2, 3}
 	stores := map[string]func(t *testing.T) kv.MetaKv{
 		"etcd": func(t *testing.T) kv.MetaKv {
 			store, cleanup := newTombstoneTestMetaKV(t)
@@ -545,6 +471,7 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 			batchStore := &countingMetaKV{MetaKv: newStore(t)}
 			seedRecoveryFixture(t, pointStore)
 			seedRecoveryFixture(t, batchStore)
+			before := dumpRecoveryStore(t, pointStore)
 
 			pointCatalog := NewCatalog(pointStore).(*Catalog)
 			expected := make(map[int64][]*model.Collection, len(dbIDs))
@@ -565,8 +492,7 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 			require.NoError(t, err)
 
 			assert.Equal(t, recoveryJSON(t, expected), recoveryJSON(t, actual))
-			require.Len(t, actual[util.NonDBID], 2)
-			require.Len(t, actual[util.DefaultDBID], 6)
+			require.Len(t, actual[util.DefaultDBID], 5)
 			require.Len(t, actual[2], 1)
 			require.NotNil(t, actual[3])
 			assert.Empty(t, actual[3])
@@ -577,29 +503,20 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 			assert.Len(t, c9.StructArrayFields, 1)
 			assert.Len(t, c9.Functions, 1)
 
-			// The migrated legacy collection is returned twice; the two
-			// collections must not share child models.
-			legacy := findRecoveryCollection(t, actual[util.NonDBID], 300)
-			migrated := findRecoveryCollection(t, actual[util.DefaultDBID], 300)
-			require.Len(t, legacy.Partitions, 1)
-			require.Len(t, legacy.Fields, 1)
-			require.Len(t, legacy.StructArrayFields, 1)
-			require.Len(t, legacy.Functions, 1)
-			assert.NotSame(t, legacy.Partitions[0], migrated.Partitions[0])
-			assert.NotSame(t, legacy.Fields[0], migrated.Fields[0])
-			assert.NotSame(t, legacy.StructArrayFields[0], migrated.StructArrayFields[0])
-			assert.NotSame(t, legacy.Functions[0], migrated.Functions[0])
-
-			// Both paths migrate the legacy collections in the same way.
-			assert.Equal(t, dumpRecoveryStore(t, pointStore), dumpRecoveryStore(t, batchStore.MetaKv))
+			c1000 := findRecoveryCollection(t, actual[2], 1000)
+			assert.EqualValues(t, 2, c1000.DBID)
+			assert.Len(t, c1000.Partitions, 1)
+			assert.Len(t, c1000.Fields, 1)
+			assert.Equal(t, before, dumpRecoveryStore(t, pointStore))
+			assert.Equal(t, before, dumpRecoveryStore(t, batchStore.MetaKv))
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
 			if ranged != nil {
 				assert.EqualValues(t, 4, ranged.rangeWalks.Load())
-				assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
+				assert.EqualValues(t, 1, batchStore.walkWithPrefix.Load())
 			} else {
-				assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+				assert.EqualValues(t, 5, batchStore.walkWithPrefix.Load())
 			}
 		})
 	}
@@ -632,10 +549,10 @@ func TestListCollectionsForRecoveryRejectsLegacyNamespaceCollections(t *testing.
 			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 500): marshalColl(util.DefaultDBID, 500, "dropping_ns", pb.CollectionState_CollectionDropping, true),
 		}
 		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
-		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		metaKV := newRecoveryMetaKV(t, records, recorder)
 		catalog := NewCatalog(metaKV).(*Catalog)
 
-		_, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.NonDBID, util.DefaultDBID, 2}, typeutil.MaxTimestamp)
+		_, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.DefaultDBID, 2}, typeutil.MaxTimestamp)
 		require.Error(t, err)
 		assert.False(t, retry.IsRecoverable(err))
 		assert.ErrorIs(t, err, merr.ErrServiceInternal)
@@ -653,7 +570,7 @@ func TestListCollectionsForRecoveryRejectsLegacyNamespaceCollections(t *testing.
 			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 600): marshalColl(util.DefaultDBID, 600, "normal_coll", pb.CollectionState_CollectionCreated, false),
 		}
 		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
-		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		metaKV := newRecoveryMetaKV(t, records, recorder)
 		catalog := NewCatalog(metaKV).(*Catalog)
 
 		colls, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.DefaultDBID}, typeutil.MaxTimestamp)

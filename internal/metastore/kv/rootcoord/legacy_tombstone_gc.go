@@ -30,7 +30,6 @@ var legacyTombstoneGCOnce sync.Once
 // hold a legacy tombstone value. Prefixes end with "/" so we never match
 // a sibling prefix by accident.
 var tombstoneGCPrefixes = []string{
-	CollectionMetaPrefix + "/",
 	CollectionInfoMetaPrefix + "/",
 	PartitionMetaPrefix + "/",
 	FieldMetaPrefix + "/",

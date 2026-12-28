@@ -16,9 +16,6 @@ const (
 	DBInfoMetaPrefix         = DatabaseMetaPrefix + "/db-info"
 	CollectionInfoMetaPrefix = DatabaseMetaPrefix + "/collection-info"
 
-	// CollectionMetaPrefix prefix for collection meta
-	CollectionMetaPrefix = ComponentPrefix + "/collection"
-
 	PartitionMetaPrefix        = ComponentPrefix + "/partitions"
 	AliasMetaPrefix            = ComponentPrefix + "/aliases"
 	FieldMetaPrefix            = ComponentPrefix + "/fields"
@@ -72,13 +69,6 @@ func BuildCollectionKeyWithDBID(dbID int64, collectionID int64) string {
 
 func BuildDatabaseKey(dbID int64) string {
 	return fmt.Sprintf("%s/%d", DBInfoMetaPrefix, dbID)
-}
-
-func getDatabasePrefix(dbID int64) string {
-	if dbID != util.NonDBID {
-		return BuildDatabasePrefixWithDBID(dbID)
-	}
-	return CollectionMetaPrefix + "/"
 }
 
 func BuildPrivilegeGroupkey(groupName string) string {

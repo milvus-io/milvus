@@ -199,7 +199,7 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 				require.Equal(t, version, initialView.DataView().GetSchemaVersion())
 				readPersisted := func() *model.Collection {
 					// Read through a fresh catalog and inspect the actual ETCD bytes.
-					value, err := store.Load(ctx, kvrootcoord.BuildCollectionKey(1, 100))
+					value, err := store.Load(ctx, kvrootcoord.BuildCollectionKeyWithDBID(1, 100))
 					require.NoError(t, err)
 					info := &etcdpb.CollectionInfo{}
 					require.NoError(t, proto.Unmarshal([]byte(value), info))

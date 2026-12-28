@@ -72,7 +72,20 @@ func getLatestFieldIndexes(colls map[Timestamp]*pb.CollectionInfo) *FieldIndexes
 }
 
 func collection210ToCollection220(coll *pb.CollectionInfo) *model.Collection {
-	return model.UnmarshalCollectionModel(coll)
+	result := model.UnmarshalCollectionModel(coll)
+	if result == nil {
+		return nil
+	}
+	// Milvus 2.1 stored partitions inside the collection record.
+	result.Partitions = make([]*model.Partition, len(coll.PartitionIDs))
+	for i, id := range coll.PartitionIDs {
+		result.Partitions[i] = &model.Partition{
+			PartitionID:               id,
+			PartitionName:             coll.PartitionNames[i],
+			PartitionCreatedTimestamp: coll.PartitionCreatedTimestamps[i],
+		}
+	}
+	return result
 }
 
 func (meta *TtCollectionsMeta210) to220() (TtCollectionsMeta220, FieldIndexes210, error) {

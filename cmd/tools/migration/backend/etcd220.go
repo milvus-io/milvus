@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus/cmd/tools/migration/configs"
+	"github.com/milvus-io/milvus/cmd/tools/migration/legacy"
 	"github.com/milvus-io/milvus/cmd/tools/migration/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
@@ -123,7 +124,7 @@ func (b etcd220) Save(metas *meta.Meta) error {
 
 func (b etcd220) Clean() error {
 	prefixes := []string{
-		rootcoord.CollectionMetaPrefix,
+		legacy.CollectionMetaPrefix,
 		rootcoord.PartitionMetaPrefix,
 		rootcoord.FieldMetaPrefix,
 		rootcoord.AliasMetaPrefix,

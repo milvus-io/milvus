@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -43,19 +42,12 @@ import (
 // of one recovery prefix scan.
 const recoveryScanProgressInterval = 100000
 
-// ListCollectionsForRecovery returns the collections of every database in
-// dbIDs, keyed by database ID, as ListCollections returns them for each
-// database. util.NonDBID selects the collections stored before databases were
-// introduced; reading them migrates them to the default database.
-//
-// The legacy collection prefix, the database collection prefix and the
-// partition, field, struct array field and function prefixes are each scanned
-// once, and child metadata is joined to its collection by collection ID. This
-// replaces one read per database plus four reads per collection.
+// ListCollectionsForRecovery scans the database-qualified collection prefix
+// once and joins child metadata to the selected collections by collection ID.
 func (kc *Catalog) ListCollectionsForRecovery(
 	ctx context.Context,
 	dbIDs []int64,
-	ts typeutil.Timestamp,
+	_ typeutil.Timestamp,
 ) (map[int64][]*model.Collection, error) {
 	walker, ok := kc.Txn.(kv.MetaKv)
 	if !ok {
@@ -67,18 +59,20 @@ func (kc *Catalog) ListCollectionsForRecovery(
 	for _, dbID := range dbIDs {
 		collectionsByDB[dbID] = make([]*model.Collection, 0)
 	}
-	// Collections whose partitions and fields are stored under the child
-	// prefixes, by collection ID. A legacy collection migrated during this
-	// recovery is returned for both util.NonDBID and the default database; the
-	// second collection with the same ID is kept in duplicates.
+
 	targets := make(map[int64]*model.Collection)
-	duplicates := make(map[int64][]*model.Collection)
 	legacyNamespaceCollections := make(map[int64]string)
-	numCollections := 0
-	addCollection := func(dbID int64, value []byte) error {
-		collection, childMetaStoredSeparately, enableNamespace, err := kc.decodeCollection(ctx, value, ts)
+	err := walkRecoveryPrefixByID(ctx, walker, CollectionInfoMetaPrefix+"/", func(dbID int64, value []byte) error {
+		if _, ok := collectionsByDB[dbID]; !ok {
+			return nil
+		}
+		collection, enableNamespace, err := decodeCollection(dbID, value)
 		if err != nil {
 			return err
+		}
+		if previous, ok := targets[collection.CollectionID]; ok {
+			return merr.WrapErrDataIntegrityMsg("duplicate collection ID %d in databases %d and %d",
+				collection.CollectionID, previous.DBID, dbID)
 		}
 		if enableNamespace &&
 			collection.State != pb.CollectionState_CollectionDropped &&
@@ -87,38 +81,13 @@ func (kc *Catalog) ListCollectionsForRecovery(
 				"db=%d/%s(id=%d)", collection.DBID, collection.Name, collection.CollectionID,
 			)
 		}
-		if childMetaStoredSeparately {
-			collection.Partitions = make([]*model.Partition, 0)
-			collection.Fields = make([]*model.Field, 0)
-			collection.StructArrayFields = make([]*model.StructArrayField, 0)
-			collection.Functions = make([]*model.Function, 0)
-			if _, ok := targets[collection.CollectionID]; ok {
-				duplicates[collection.CollectionID] = append(duplicates[collection.CollectionID], collection)
-			} else {
-				targets[collection.CollectionID] = collection
-			}
-		}
+		collection.Partitions = make([]*model.Partition, 0)
+		collection.Fields = make([]*model.Field, 0)
+		collection.StructArrayFields = make([]*model.StructArrayField, 0)
+		collection.Functions = make([]*model.Function, 0)
+		targets[collection.CollectionID] = collection
 		collectionsByDB[dbID] = append(collectionsByDB[dbID], collection)
-		numCollections++
 		return nil
-	}
-
-	// The legacy prefix is scanned first: reading it migrates its collections
-	// to the default database, and the database prefix scan returns them after
-	// that, as ListCollections of the default database does.
-	if _, ok := collectionsByDB[util.NonDBID]; ok {
-		err := walkRecoveryPrefix(ctx, walker, CollectionMetaPrefix+"/", func(_, value []byte) error {
-			return addCollection(util.NonDBID, value)
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	err := walkRecoveryPrefixByID(ctx, walker, CollectionInfoMetaPrefix+"/", func(dbID int64, value []byte) error {
-		if _, ok := collectionsByDB[dbID]; !ok || dbID == util.NonDBID {
-			return nil
-		}
-		return addCollection(dbID, value)
 	})
 	if err != nil {
 		return nil, err
@@ -141,24 +110,21 @@ func (kc *Catalog) ListCollectionsForRecovery(
 		))
 	}
 	if kc.reportRecoveredCollectionIDs != nil {
-		ids := make([]int64, 0, numCollections)
-		for _, collections := range collectionsByDB {
-			for _, collection := range collections {
-				ids = append(ids, collection.CollectionID)
-			}
+		ids := make([]int64, 0, len(targets))
+		for id := range targets {
+			ids = append(ids, id)
 		}
 		kc.reportRecoveredCollectionIDs(ids)
 	}
 	if len(targets) > 0 {
-		if err := attachRecoveryChildMetadata(ctx, walker, targets, duplicates); err != nil {
+		if err := attachRecoveryChildMetadata(ctx, walker, targets); err != nil {
 			return nil, err
 		}
 	}
 
 	mlog.Info(ctx, "rootcoord collection metadata recovered with prefix scans",
 		mlog.Int("numDatabases", len(collectionsByDB)),
-		mlog.Int("numCollections", numCollections),
-		mlog.Int("numCollectionsWithChildKeys", len(targets)),
+		mlog.Int("numCollections", len(targets)),
 		mlog.Duration("duration", time.Since(start)))
 	return collectionsByDB, nil
 }
@@ -171,7 +137,6 @@ func attachRecoveryChildMetadata(
 	ctx context.Context,
 	walker kv.MetaKv,
 	targets map[int64]*model.Collection,
-	duplicates map[int64][]*model.Collection,
 ) error {
 	// All four child prefixes have the same collection ID suffixes.
 	var cuts []string
@@ -185,23 +150,23 @@ func attachRecoveryChildMetadata(
 	}
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, PartitionMetaPrefix+"/", cuts, targets, duplicates,
-			unmarshalPartition, (*model.Partition).Clone,
+		return scanRecoveryChildren(gCtx, walker, PartitionMetaPrefix+"/", cuts, targets,
+			unmarshalPartition,
 			func(c *model.Collection) *[]*model.Partition { return &c.Partitions })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, FieldMetaPrefix+"/", cuts, targets, duplicates,
-			unmarshalField, model.CloneField,
+		return scanRecoveryChildren(gCtx, walker, FieldMetaPrefix+"/", cuts, targets,
+			unmarshalField,
 			func(c *model.Collection) *[]*model.Field { return &c.Fields })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, StructArrayFieldMetaPrefix+"/", cuts, targets, duplicates,
-			unmarshalStructArrayField, (*model.StructArrayField).Clone,
+		return scanRecoveryChildren(gCtx, walker, StructArrayFieldMetaPrefix+"/", cuts, targets,
+			unmarshalStructArrayField,
 			func(c *model.Collection) *[]*model.StructArrayField { return &c.StructArrayFields })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, FunctionMetaPrefix+"/", cuts, targets, duplicates,
-			unmarshalFunction, (*model.Function).Clone,
+		return scanRecoveryChildren(gCtx, walker, FunctionMetaPrefix+"/", cuts, targets,
+			unmarshalFunction,
 			func(c *model.Collection) *[]*model.Function { return &c.Functions })
 	})
 	return g.Wait()
@@ -209,22 +174,19 @@ func attachRecoveryChildMetadata(
 
 // scanRecoveryChildren scans prefix, whose keys have the form
 // <prefix><collectionID>/<childID>, and appends every entry of a collection in
-// targets to the slot of that collection. A collection in duplicates gets a
-// clone, so collections never share child models. Entries of other collections
-// are skipped without being decoded.
+// targets to the slot of that collection. Entries of other collections are
+// skipped without being decoded.
 //
 // Each bound starts at a canonical "<collectionID>/" prefix. All of a
 // collection's keys for this child kind belong to one ordered range, so only
-// that range writes the corresponding slice, including each duplicate's slice.
+// that range writes the corresponding slice.
 func scanRecoveryChildren[T any](
 	ctx context.Context,
 	walker kv.MetaKv,
 	prefix string,
 	cuts []string,
 	targets map[int64]*model.Collection,
-	duplicates map[int64][]*model.Collection,
 	decode func(value []byte) (T, error),
-	clone func(T) T,
 	slot func(*model.Collection) *[]T,
 ) error {
 	bounds := slices.Clone(cuts)
@@ -241,9 +203,6 @@ func scanRecoveryChildren[T any](
 			return err
 		}
 		*slot(target) = append(*slot(target), child)
-		for _, duplicate := range duplicates[collectionID] {
-			*slot(duplicate) = append(*slot(duplicate), clone(child))
-		}
 		return nil
 	}, bounds...)
 }
@@ -260,26 +219,6 @@ func walkRecoveryPrefixByID(
 ) error {
 	// WalkWithPrefix passes full keys, in the form GetPath returns.
 	fullPrefix := []byte(walker.GetPath(prefix))
-	return walkRecoveryPrefix(ctx, walker, prefix, func(key, value []byte) error {
-		id, ok := parseRecoveryKeyID(fullPrefix, key)
-		if !ok {
-			mlog.RatedWarn(ctx, 1.0, "skip metadata key without an identifier during rootcoord recovery",
-				mlog.String("key", string(key)))
-			return nil
-		}
-		return fn(id, value)
-	}, bounds...)
-}
-
-// walkRecoveryPrefix calls fn for every entry under prefix that is not a
-// legacy tombstone. Concurrent ranges share the configured page budget.
-func walkRecoveryPrefix(
-	ctx context.Context,
-	walker kv.MetaKv,
-	prefix string,
-	fn func(key, value []byte) error,
-	bounds ...string,
-) error {
 	pageSize := paramtable.Get().MetaStoreCfg.PaginationSize.GetAsInt()
 	start := time.Now()
 	var scanned atomic.Int64
@@ -296,7 +235,13 @@ func walkRecoveryPrefix(
 		if bytes.Equal(value, SuffixSnapshotTombstone) {
 			return nil
 		}
-		return fn(key, value)
+		id, ok := parseRecoveryKeyID(fullPrefix, key)
+		if !ok {
+			mlog.RatedWarn(ctx, 1.0, "skip metadata key without an identifier during rootcoord recovery",
+				mlog.String("key", string(key)))
+			return nil
+		}
+		return fn(id, value)
 	})
 	if err != nil {
 		return merr.Wrapf(err, "scan rootcoord metadata prefix %s", prefix)

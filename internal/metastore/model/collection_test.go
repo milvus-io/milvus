@@ -127,7 +127,9 @@ var (
 func TestUnmarshalCollectionModel(t *testing.T) {
 	ret := UnmarshalCollectionModel(deprecatedColPb)
 	ret.TenantID = tenantID
-	assert.EqualExportedValues(t, colModel, ret)
+	expected := *colModel
+	expected.Partitions = nil
+	assert.EqualExportedValues(t, &expected, ret)
 
 	assert.Nil(t, UnmarshalCollectionModel(nil))
 }
@@ -695,10 +697,11 @@ func TestCollection_IgnoresDoPhysicalBackfill(t *testing.T) {
 	)
 	assert.False(t, coll.ToCollectionSchemaPB().GetDoPhysicalBackfill())
 
-	marshaled := MarshalCollectionModelWithOption(coll, WithFields(), WithPartitions(), WithStructArrayFields())
+	marshaled := MarshalCollectionModel(coll)
 	assert.False(t, marshaled.GetSchema().GetDoPhysicalBackfill())
-	assert.Len(t, marshaled.GetSchema().GetFields(), 1)
-	assert.Len(t, marshaled.GetSchema().GetStructArrayFields(), 1)
+	assert.Empty(t, marshaled.GetSchema().GetFields())
+	assert.Empty(t, marshaled.GetSchema().GetStructArrayFields())
+	assert.Empty(t, marshaled.GetPartitionIDs())
 
 	schema := coll.ToCollectionSchemaPB()
 	assert.False(t, schema.GetDoPhysicalBackfill())

@@ -17,3 +17,7 @@ func BuildSegmentIndexKey210(segmentID, indexID utils.UniqueID) string {
 func BuildIndexBuildKey210(buildID utils.UniqueID) string {
 	return fmt.Sprintf("%s/%d", IndexBuildPrefixBefore220, buildID)
 }
+
+func BuildCollectionKey(collectionID utils.UniqueID) string {
+	return fmt.Sprintf("%s/%d", CollectionMetaPrefix, collectionID)
+}

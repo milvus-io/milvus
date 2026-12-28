@@ -240,6 +240,7 @@ func (mt *MetaTable) reload() error {
 
 	record := timerecord.NewTimeRecorder("rootcoord")
 	defer mt.resetQuotaMetadataLocked()
+	mt.generalCnt = 0
 	mt.dbName2Meta = make(map[string]*model.Database)
 	mt.quotaDBGeneration++
 	mt.dbID2Name = make(map[int64]string)
@@ -280,9 +281,7 @@ func (mt *MetaTable) reload() error {
 		mt.aliases.createDbIfNotExist(util.DefaultDBName)
 	}
 
-	// Collections stored without a database are listed under util.NonDBID.
-	dbIDs := make([]int64, 0, len(mt.dbName2Meta)+1)
-	dbIDs = append(dbIDs, util.NonDBID)
+	dbIDs := make([]int64, 0, len(mt.dbName2Meta))
 	for _, db := range mt.dbName2Meta {
 		dbIDs = append(dbIDs, db.ID)
 	}
@@ -297,12 +296,6 @@ func (mt *MetaTable) reload() error {
 	}
 	mt.collID2Meta = make(map[UniqueID]*model.Collection, recoveredCollections)
 	mt.partitionName2ID = make(map[int64]map[string]int64, recoveredCollections)
-
-	// in order to support backward compatibility with meta of the old version, it also
-	// needs to reload collections that have no database
-	if err := mt.reloadWithNonDatabase(collectionsByDB[util.NonDBID]); err != nil {
-		return err
-	}
 
 	// recover collections from db namespace
 	for dbName, db := range mt.dbName2Meta {
@@ -394,43 +387,6 @@ func (mt *MetaTable) reload() error {
 
 	metrics.RootCoordNumOfDatabases.Set(float64(len(mt.dbName2Meta)))
 	mlog.Info(mt.ctx, "RootCoord meta table reload done", mlog.Duration("duration", record.ElapseSpan()))
-	return nil
-}
-
-// insert into default database if the collections doesn't inside some database
-func (mt *MetaTable) reloadWithNonDatabase(oldCollections []*model.Collection) error {
-	collectionNum := int64(0)
-	partitionNum := int64(0)
-	mt.names.reserve(util.DefaultDBName, len(oldCollections))
-	for _, collection := range oldCollections {
-		ensureCollectionMaxFieldIDProperty(collection)
-		mt.setCollectionLocked(collection)
-		if collection.Available() {
-			mt.names.insert(util.DefaultDBName, collection.Name, collection.CollectionID)
-			for _, fileResourceID := range collection.FileResourceIds {
-				mt.fileResourceRefCnt[fileResourceID]++
-			}
-			pn := collection.GetPartitionNum(true)
-			mt.generalCnt += pn * int(collection.ShardsNum)
-			collectionNum++
-			partitionNum += int64(pn)
-		}
-	}
-
-	if collectionNum > 0 {
-		mlog.Info(mt.ctx, "recover collections without db", mlog.Int64("collection_num", collectionNum), mlog.Int64("partition_num", partitionNum))
-	}
-
-	aliases, err := mt.catalog.ListAliases(mt.ctx, util.NonDBID, typeutil.MaxTimestamp)
-	if err != nil {
-		return err
-	}
-	for _, alias := range aliases {
-		mt.aliases.insert(util.DefaultDBName, alias.Name, alias.CollectionID)
-	}
-
-	metrics.RootCoordNumOfCollections.WithLabelValues(util.DefaultDBName).Add(float64(collectionNum))
-	metrics.RootCoordNumOfPartitions.WithLabelValues().Add(float64(partitionNum))
 	return nil
 }
 

@@ -432,7 +432,7 @@ func (r *snapshotReplica) waitRestoreJob(t *testing.T, ctx context.Context, jobI
 
 func (r *snapshotReplica) waitRestoreCollection(t *testing.T, ctx context.Context, id int64, state etcdpb.CollectionState) {
 	t.Helper()
-	key := path.Join(r.RootPath(), "meta", rootcatalog.BuildCollectionKey(util.DefaultDBID, id))
+	key := path.Join(r.RootPath(), "meta", rootcatalog.BuildCollectionKeyWithDBID(util.DefaultDBID, id))
 	require.Eventually(t, func() bool {
 		response, err := r.EtcdCli.Get(ctx, key)
 		if err != nil {
