@@ -290,7 +290,7 @@ TEST_F(IoUringExecutorTest, IdleRingStartsNextBurstWithUrgent) {
     EXPECT_EQ(issued, (std::vector<int>{0, 1, 2, 2}));
 }
 
-TEST_F(IoUringExecutorTest, OnlySerialModeAlternatesEqualSyncsAndCloses) {
+TEST_F(IoUringExecutorTest, SyncPreferenceScalesWithAvailableSlots) {
     auto* file = std::tmpfile();
     ASSERT_NE(file, nullptr);
     SCOPE_EXIT {
@@ -336,6 +336,42 @@ TEST_F(IoUringExecutorTest, OnlySerialModeAlternatesEqualSyncsAndCloses) {
                                 IORING_OP_FSYNC,
                                 IORING_OP_CLOSE,
                                 IORING_OP_CLOSE}));
+}
+
+TEST_F(IoUringExecutorTest, LowCloseGetsATurnUnderSustainedHighLoad) {
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int syncs = 0;
+    int before_close = -1;
+    submit = [&](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+            if (sqe.opcode == IORING_OP_FSYNC) {
+                // Keep slow disks from filling all sync slots.
+                sqe.opcode = IORING_OP_NOP;
+                ++syncs;
+            } else if (sqe.opcode == IORING_OP_CLOSE) {
+                before_close = syncs;
+            }
+        }
+        return io_uring_submit(r);
+    };
+    // At 8 High requests per Low turn, a 64-slot batch admits at most
+    // eight Low syncs. The 16-sync concurrency cap alone cannot help.
+    const LoadOrder low{LoadSchedulingPriority::Low, 1};
+    io_uring_sqe close_sqe{}, sync{}, nop{};
+    io_uring_prep_close(&close_sqe, fd);
+    io_uring_prep_fsync(&sync, -1, 0);
+    io_uring_prep_nop(&nop);
+    std::vector<Request> jobs;
+    jobs.reserve(1 + 17 * 9);
+    jobs.push_back(ring.Submit(close_sqe, {}, low));
+    for (int i = 0; i < 17; ++i) {
+        jobs.push_back(ring.Submit(sync, {}, low));
+        for (int j = 0; j < 8; ++j) jobs.push_back(ring.Submit(nop, {}));
+    }
+    SubmitAfterIdle(std::move(jobs));
+    EXPECT_EQ(before_close, 16);
 }
 
 TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {

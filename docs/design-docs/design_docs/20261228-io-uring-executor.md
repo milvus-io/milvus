@@ -39,11 +39,17 @@ class, numbered requests run in sequence order, followed by unnumbered
 requests. Syncs and ordinary operations have separate queues so a blocked
 sync cannot stall other work. Each queue preserves arrival order for ties.
 
-When the priority and sequence match across queues, an eligible sync
-normally goes first. With a single slot, the two queues alternate on
-ties within each priority, starting with a sync. A cancelled waiter does
-not consume a turn. When the sync limit blocks a sync, its class keeps
-its turn. Ordinary I/O uses a separate weighted round in the meantime.
+When both queue heads have the same sequence, syncs go first. Each
+priority counts how often syncs win these ties across batches. Once the
+count reaches the sync limit (16 by default), ordinary I/O wins the next
+tie. Admitting ordinary I/O resets that priority's count. With one slot,
+this alternates syncs and ordinary I/O. Cancelled waiters consume no turn.
+
+This bound matters when other priorities occupy most slots. For example,
+at eight High requests per Low request, Low syncs can repeatedly pass a
+Low close without ever filling 16 sync slots. When the concurrency cap
+blocks a sync, its class keeps its turn. Ordinary I/O uses a separate
+weighted round in the meantime.
 
 ## Completion and failure
 

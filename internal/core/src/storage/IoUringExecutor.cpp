@@ -157,7 +157,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     };
     Round all;
     Round ordinary;
-    std::array<bool, 3> prefer_io_on_tie{};
+    std::array<size_t, 3> sync_tie_wins{};
     std::atomic<bool> cancellation_pending{false};
     // Only [submitted, prepared) is still owned by the submission queue.
     std::array<Request*, kRingEntries> batch{};
@@ -292,7 +292,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     ResetRounds() noexcept {
         all = {};
         ordinary = {};
-        prefer_io_on_tie = {};
+        sync_tie_wins = {};
     }
 
     // Called only on the EventBase. Coalesce arrivals into one loop callback.
@@ -360,22 +360,20 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     }
 
     Request*
-    Pop(size_t limit) noexcept {
-        // Leave room for a non-sync request unless all I/O is serial.
-        const auto sync_limit = limit == 1 ? 1 : std::min(kMaxSyncs, limit - 1);
+    Pop(size_t sync_limit) noexcept {
         while (waiting) {
             auto* round = &all;
             auto next = SelectPriority(all, true);
             auto& io = pending[next.priority];
             auto& sync = sync_pending[next.priority];
-            // With no spare slot, alternate ties after the first sync.
-            const bool serial_tie =
-                limit == 1 && !io.empty() && !sync.empty() &&
+            // A class can keep winning ties without filling the sync slots.
+            const bool tied =
+                !io.empty() && !sync.empty() &&
                 io.begin()->order.sequence == sync.begin()->order.sequence;
             const bool use_io =
-                serial_tie ? prefer_io_on_tie[next.priority]
-                           : !io.empty() &&
-                                 (sync.empty() || *io.begin() < *sync.begin());
+                tied ? sync_tie_wins[next.priority] >= sync_limit
+                     : !io.empty() &&
+                           (sync.empty() || *io.begin() < *sync.begin());
             Queue* queue = use_io ? &io : &sync;
             if (!use_io && syncing >= sync_limit) {
                 // Remember skipped classes, but don't renew an exhausted
@@ -397,8 +395,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 Complete(request, -ECANCELED);
                 continue;
             }
-            if (serial_tie)
-                prefer_io_on_tie[next.priority] = !use_io;
+            if (!request->IsSync())
+                sync_tie_wins[next.priority] = 0;
+            else if (tied)
+                ++sync_tie_wins[next.priority];
             *round = next;
             --round->remaining;
             return request;
@@ -440,8 +440,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             ResetRounds();
         }
         const auto limit = max_inflight.load(std::memory_order_relaxed);
+        // Leave room for a non-sync request unless all I/O is serial.
+        const auto sync_limit = limit == 1 ? 1 : std::min(kMaxSyncs, limit - 1);
         while (inflight + prepared < limit) {
-            auto* request = Pop(limit);
+            auto* request = Pop(sync_limit);
             if (!request)
                 break;
             if (request->IsSync())
