@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <coroutine>
 #include <exception>
+#include <fcntl.h>
 #include <future>
 #include <latch>
 #include <system_error>
@@ -31,6 +32,7 @@
 
 #include "common/EasyAssert.h"
 #include <boost/intrusive/set.hpp>
+#include "folly/File.h"
 #include "folly/ScopeGuard.h"
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/EventBaseManager.h"
@@ -59,6 +61,16 @@ CheckKernelSupport() noexcept {
     if (result < 0)
         return result;
     auto cleanup = folly::makeGuard([&] { io_uring_queue_exit(&ring); });
+    // Folly opens a socket pair and a raw timer fd before creating its ring.
+    // Check that footprint now to avoid leaking the timer on EMFILE.
+    std::array<folly::File, 3> extra_fds;
+    for (auto& fd : extra_fds) {
+        const int copy = ::fcntl(ring.ring_fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0)
+            return -errno;
+        fd = folly::File(copy, true);
+    }
+
     // Older kernels can create a ring without supporting non-vectored writes.
     constexpr unsigned count = IORING_OP_WRITE + 1;
     alignas(io_uring_probe) unsigned char
@@ -85,6 +97,30 @@ CheckKernelSupport() noexcept {
     const int ready = io_uring_peek_cqe(&ring, &cqe);
     return ready < 0 ? ready : cqe->res;
 }
+
+// Folly 2026.04.20 retries a failed startup poll during cleanup and
+// waits for it to fire. These options need only the two internal polls
+// from delayedInit(). No user request exists until both are installed.
+class FileIoBackend final : public folly::IoUringBackend {
+    static Options
+    MakeOptions() {
+        Options ring;
+        ring.setSqeSize(kRingEntries)
+            .setCapacity(kRingEntries)
+            .setMaxSubmit(kRingEntries);
+        return ring;
+    }
+
+ public:
+    FileIoBackend() : IoUringBackend(MakeOptions()) {
+        needsDelayedInit_ = false;
+        if (!addTimerFd() || !addSignalFds()) {
+            // Discard the unsubmitted poll as the base closes this ring.
+            waitingToSubmit_ = 0;
+            throw NotAvailable("Cannot submit io_uring startup polls");
+        }
+    }
+};
 
 // Each suspended frame owns exactly one completion. Restrict the interface
 // to ordinary descriptors and independent, single-shot operations.
@@ -245,17 +281,8 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
         try {
             folly::setThreadName("MILVUS_URING");
             folly::EventBase::Options options;
-            options.setBackendFactory([] {
-                folly::IoUringBackend::Options ring;
-                ring.setSqeSize(kRingEntries)
-                    .setCapacity(kRingEntries)
-                    .setMaxSubmit(kRingEntries);
-                auto io =
-                    std::make_unique<folly::IoUringBackend>(std::move(ring));
-                // Initialize Folly's timer and signal polls before publishing readiness.
-                io->submitOutstanding();
-                return io;
-            });
+            options.setBackendFactory(
+                [] { return std::make_unique<FileIoBackend>(); });
             base = std::make_unique<folly::EventBase>(std::move(options));
             folly::EventBaseManager::get()->setEventBase(base.get(), false);
             backend = static_cast<folly::IoUringBackend*>(base->getBackend());
