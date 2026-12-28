@@ -421,7 +421,7 @@ func TestRankParamsCarryJSONGroupAttributes(t *testing.T) {
 		{Key: LimitKey, Value: "10"},
 		{Key: GroupByFieldKey, Value: `meta["brand"]`},
 	}
-	parsed, err := parseRankParams(pairs, schema, false)
+	parsed, err := parseRankParams(pairs, schema, false, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, "/brand", parsed.GetJSONPath())
 

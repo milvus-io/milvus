@@ -123,7 +123,7 @@ func TestFunctionConfigPyUDF(t *testing.T) {
 	assert.True(t, cfg.PyUDFEnabled.GetAsBool())
 }
 
-func TestGrepConfigValidationAndRefresh(t *testing.T) {
+func TestFunctionConfigValidationAndRefresh(t *testing.T) {
 	params := ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	for _, tc := range []struct {
@@ -136,6 +136,8 @@ func TestGrepConfigValidationAndRefresh(t *testing.T) {
 		{&params.FunctionCfg.GrepMaxDFACacheBytes, 8388608, false},
 		{&params.FunctionCfg.GrepBatchSize, 128, false},
 		{&params.FunctionCfg.GrepMaxScanRows, 0, true},
+		{&params.FunctionCfg.MMRMaxCandidateSize, 1024, false},
+		{&params.FunctionCfg.MMRMaxSimilarityOps, 1_000_000_000, false},
 	} {
 		t.Run(tc.item.Key, func(t *testing.T) {
 			assert.Equal(t, tc.fallback, tc.item.GetAsInt64())

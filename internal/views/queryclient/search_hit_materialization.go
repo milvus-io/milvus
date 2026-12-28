@@ -142,47 +142,61 @@ func (m *SearchHitMaterialization) Gather(src, dst *schemapb.SearchResultData, r
 // BindRanked binds each exported physical row to a source from a contributing
 // sub-search of the same query vector. Input order breaks ties between sources.
 func (m *SearchHitMaterialization) BindRanked(inputs []*milvuspb.SearchResults, dst *schemapb.SearchResultData, segments, offsets []int64) error {
-	sources := make(map[physicalSearchHit]searchHitRef)
+	if len(segments) != len(dst.Scores) || len(offsets) != len(segments) {
+		return merr.WrapErrServiceInternalMsg("invalid ranked physical hit count")
+	}
+	// A ranked window or page can be much smaller than the union of ANN
+	// routes. Keep references only for its distinct physical hits.
+	sources := make(map[physicalSearchHit]searchHitRef, len(segments))
+	dstRow := 0
+	for qi, count := range dst.Topks {
+		if count < 0 || count > int64(len(segments)-dstRow) {
+			return merr.WrapErrServiceInternalMsg("invalid ranked query boundaries")
+		}
+		for range count {
+			sources[physicalSearchHit{qi, segments[dstRow], offsets[dstRow]}] = searchHitRef{}
+			dstRow++
+		}
+	}
+	if dstRow != len(segments) {
+		return merr.WrapErrServiceInternalMsg("incomplete ranked query boundaries")
+	}
+
+	remaining := len(sources)
 	for _, input := range inputs {
 		data := input.GetResults()
 		loc, err := m.Locations(data)
 		if err != nil {
 			return err
 		}
-		row := 0
+		start := 0
 		for qi, count := range data.GetTopks() {
-			if count < 0 || count > int64(len(loc.GetSegmentIds())-row) {
+			if count < 0 || count > int64(len(loc.GetSegmentIds())-start) {
 				return merr.WrapErrServiceInternalMsg("invalid physical hit query boundaries")
 			}
-			for range count {
+			end := start + int(count)
+			for row := start; row < end && remaining > 0; row++ {
 				key := physicalSearchHit{qi, loc.SegmentIds[row], loc.SegmentOffsets[row]}
-				if _, ok := sources[key]; !ok {
+				if ref, wanted := sources[key]; wanted && ref.locations == nil {
 					sources[key] = searchHitRef{loc, int64(row)}
+					remaining--
 				}
-				row++
 			}
+			start = end
 		}
 	}
-	if len(segments) != len(dst.Scores) || len(offsets) != len(segments) {
-		return merr.WrapErrServiceInternalMsg("invalid ranked physical hit count")
+	if remaining > 0 {
+		return merr.WrapErrServiceInternalMsg("ranked Search lost its physical hit")
 	}
+
 	var selected hitlocation.Builder
-	row := 0
+	dstRow = 0
 	for qi, count := range dst.Topks {
-		if count < 0 || count > int64(len(segments)-row) {
-			return merr.WrapErrServiceInternalMsg("invalid ranked query boundaries")
-		}
 		for range count {
-			ref, ok := sources[physicalSearchHit{qi, segments[row], offsets[row]}]
-			if !ok {
-				return merr.WrapErrServiceInternalMsg("ranked Search lost its physical hit")
-			}
+			ref := sources[physicalSearchHit{qi, segments[dstRow], offsets[dstRow]}]
 			selected.Append(ref.locations, ref.row)
-			row++
+			dstRow++
 		}
-	}
-	if row != len(segments) {
-		return merr.WrapErrServiceInternalMsg("incomplete ranked query boundaries")
 	}
 	m.exact[dst] = selected.Locations()
 	return nil

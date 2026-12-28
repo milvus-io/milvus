@@ -1030,10 +1030,16 @@ type rerankOperator struct {
 	groupSize        int64
 	groupScorerStr   string
 	useRequestLimit  bool
+	// annsFields are the vector fields of the ANN searches, in input order.
+	annsFields       []string
+	subSearchBoosted bool
 
-	collSchema *schemapb.CollectionSchema
-	rerankMeta rerankMeta
-	dbName     string
+	collSchema   *schemapb.CollectionSchema
+	rerankMeta   rerankMeta
+	dbName       string
+	collectionID int64
+	partitionIDs []int64
+	node         taskmodel.TaskNode
 }
 
 func resolveFieldName(schema *schemapb.CollectionSchema, fieldID int64) string {
@@ -1073,42 +1079,49 @@ func fillFieldNames(schema *schemapb.CollectionSchema, resultData *schemapb.Sear
 	}
 }
 
-func newRerankOperator(t *SearchTask, params map[string]any) (operator, error) {
-	if t.GetIsAdvanced() {
-		useRequestLimit := false
-		if meta, ok := t.rerankMeta.(*functionChainRerankMeta); ok {
-			useRequestLimit = !lo.ContainsBy(meta.repr.Operators, func(op chain.OperatorRepr) bool {
-				return op.Type == chaintypes.OpTypeLimit
-			})
-		}
-		return &rerankOperator{
-			hits:             t.physicalHits,
-			nq:               t.GetNq(),
-			topK:             t.rankParams.limit,
-			offset:           t.rankParams.offset,
-			roundDecimal:     t.rankParams.roundDecimal,
-			groupByFieldName: t.rankParams.GetGroupByFieldName(),
-			groupSize:        t.rankParams.groupSize,
-			groupScorerStr:   getGroupScorerStr(t.request.GetSearchParams()),
-			collSchema:       t.schema.CollectionSchema,
-			rerankMeta:       t.rerankMeta,
-			dbName:           t.request.GetDbName(),
-			useRequestLimit:  useRequestLimit,
-		}, nil
+func newRerankOperator(t *SearchTask, _ map[string]any) (operator, error) {
+	op := &rerankOperator{
+		hits:           t.physicalHits,
+		nq:             t.GetNq(),
+		groupScorerStr: getGroupScorerStr(t.request.GetSearchParams()),
+		collSchema:     t.schema.CollectionSchema,
+		rerankMeta:     t.rerankMeta,
+		dbName:         t.request.GetDbName(),
 	}
-	return &rerankOperator{
-		hits:             t.physicalHits,
-		nq:               t.GetNq(),
-		topK:             t.GetTopk(),
-		offset:           0, // Search performs Offset in the reduce phase
-		roundDecimal:     t.queryInfos[0].RoundDecimal,
-		groupByFieldName: resolveFieldName(t.schema.CollectionSchema, t.queryInfos[0].GroupByFieldId),
-		groupSize:        t.queryInfos[0].GroupSize,
-		groupScorerStr:   getGroupScorerStr(t.request.GetSearchParams()),
-		collSchema:       t.schema.CollectionSchema,
-		rerankMeta:       t.rerankMeta,
-		dbName:           t.request.GetDbName(),
-	}, nil
+	mmr := t.mmrPage != nil
+	if t.GetIsAdvanced() {
+		op.topK, op.offset = t.rankParams.limit, t.rankParams.offset
+		op.roundDecimal = t.rankParams.roundDecimal
+		op.groupByFieldName = t.rankParams.GetGroupByFieldName()
+		op.groupSize = t.rankParams.groupSize
+		mmr = t.rankParams.mmrWindow > 0
+	} else {
+		query := t.queryInfos[0]
+		op.topK = t.GetTopk() // ordinary search normally applies offset during reduce
+		op.roundDecimal = query.RoundDecimal
+		op.groupByFieldName = resolveFieldName(op.collSchema, query.GroupByFieldId)
+		op.groupSize = query.GroupSize
+		if mmr {
+			op.topK, op.offset = t.mmrPage.limit, t.mmrPage.offset
+		}
+	}
+	if meta, ok := t.rerankMeta.(*functionChainRerankMeta); ok && (t.GetIsAdvanced() || mmr) {
+		op.useRequestLimit = !meta.hasExplicitLimit()
+	}
+	if mmr {
+		op.node, op.collectionID, op.partitionIDs = t.node, t.GetCollectionID(), t.GetPartitionIDs()
+		if t.GetIsAdvanced() {
+			// Validated sub-request functions can only be boosts. Multiple
+			// routes already require normalization of their fused scores.
+			op.subSearchBoosted = len(t.hybridSubSearches) == 1 && len(t.hybridSubSearches[0].functionScore.GetFunctions()) > 0
+			op.annsFields = lo.Map(t.queryInfos, func(info *planpb.QueryInfo, _ int) string {
+				return annsFieldName(op.collSchema, info.GetQueryFieldId())
+			})
+		} else {
+			op.annsFields = []string{annsFieldName(op.collSchema, t.GetFieldId())}
+		}
+	}
+	return op, nil
 }
 
 func buildChainFromMeta(
@@ -1120,6 +1133,9 @@ func buildChainFromMeta(
 ) (*chain.FuncChain, error) {
 	switch m := meta.(type) {
 	case *funcScoreRerankMeta:
+		if searchParams != nil {
+			searchParams.PreparedMMR = m.preparedMMR
+		}
 		return chain.BuildRerankChain(collSchema, m.funcScore, metrics, searchParams, alloc)
 	case *functionChainRerankMeta:
 		buildCtx := chaintypes.FunctionBuildContext{
@@ -1130,6 +1146,11 @@ func buildChainFromMeta(
 		if searchParams != nil {
 			buildCtx.ModelExtraInfo = searchParams.ModelExtraInfo
 			buildCtx.Search.ScoresRewritten = searchParams.ScoresRewritten
+			if searchParams.MMRIndexMetric != nil {
+				buildCtx.Search.ResolveMMRSimilarity = func(field, override string) (string, error) {
+					return searchParams.ResolveMMRSimilarity(collSchema, metrics, field, override)
+				}
+			}
 		}
 		return chain.FuncChainFromReprWithContext(m.repr, alloc, buildCtx)
 	case *legacyRerankMeta:
@@ -1167,6 +1188,10 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 
 	alloc := memory.DefaultAllocator
 	inputPlan := op.rerankMeta.GetInputPlan()
+	var mmrInputs []chain.ResolvedChainInput
+	if op.hits != nil {
+		inputPlan, mmrInputs = splitMMRInputs(inputPlan)
+	}
 
 	// Convert all inputs to DataFrames.
 	// Note: reducedResults entries are never nil — the reduce operator always produces
@@ -1226,6 +1251,11 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		DBName:    op.dbName,
 	}
 	searchParams.ScoresRewritten = scoresRewritten
+	if len(op.annsFields) > 0 {
+		searchParams.AnnsFields = op.annsFields
+		searchParams.SubSearchBoosted = op.subSearchBoosted
+		searchParams.MMRIndexMetric = newMMRIndexMetricResolver(ctx, op.node, op.collectionID)
+	}
 	fc, err := buildChainFromMeta(op.rerankMeta, op.collSchema, inputMetrics, searchParams, alloc)
 	if err != nil {
 		for _, df := range dataframes {
@@ -1234,7 +1264,7 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		return nil, err
 	}
 	if op.useRequestLimit {
-		// Hybrid L2 chains without an explicit Limit inherit the request limit and offset.
+		// L2 chains without an explicit Limit inherit the request page.
 		fc.LimitWithOffset(op.topK, op.offset)
 	}
 
@@ -1264,6 +1294,27 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		}}, nil
 	}
 
+	if len(mmrInputs) > 0 {
+		vectors := lo.Map(mmrInputs, func(input chain.ResolvedChainInput, _ int) *schemapb.FieldSchema {
+			return input.VectorField
+		})
+		fc.BindMMRProjection(vectors, func(ctx context.Context, window *schemapb.SearchResultData, rows chain.PhysicalRows, fieldIDs []int64) ([]*schemapb.FieldData, error) {
+			if err := op.hits.BindRanked(reducedResults, window, rows.Segments, rows.Offsets); err != nil {
+				return nil, err
+			}
+			// Fetch a batch from the original physical hits, even when two
+			// rows share a primary key.
+			fields, err := op.hits.Read(ctx, []*milvuspb.SearchResults{{Results: window}}, fieldIDs, nil)
+			if err != nil {
+				if op.node != nil {
+					err = QueryViewLoadError(ctx, op.node, op.collectionID, op.partitionIDs, err)
+				}
+				return nil, err
+			}
+			return fields[0], nil
+		})
+	}
+
 	// Execute chain. Liveness pruning removes scalar inputs after their last use;
 	// system columns remain available for result export.
 	executeOpts := chain.ExecuteOptions{
@@ -1285,6 +1336,7 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 	if err != nil {
 		return nil, err
 	}
+	defer resultDF.Release()
 
 	// Convert back to SearchResultData
 	var exportOpts *chain.ExportOptions
@@ -1292,7 +1344,6 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		exportOpts = &chain.ExportOptions{GroupByField: op.groupByFieldName}
 	}
 	resultData, err := chain.ToSearchResultDataWithOptions(resultDF, exportOpts)
-	defer resultDF.Release()
 	if err != nil {
 		return nil, err
 	}

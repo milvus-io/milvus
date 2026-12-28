@@ -4,8 +4,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
-	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // rerankMeta provides access to common rerank metadata.
@@ -16,12 +16,46 @@ type rerankMeta interface {
 	GetInputPlan() *chain.DataFrameInputPlan
 }
 
+// Only MMR consumes stored vectors, and the chain can contain it once.
+// Its inputs form one contiguous block in declaration order. Keep all
+// scalar inputs in the initial search, including those consumed after MMR.
+func splitMMRInputs(plan *chain.DataFrameInputPlan) (*chain.DataFrameInputPlan, []chain.ResolvedChainInput) {
+	if plan == nil {
+		return nil, nil
+	}
+	for start, input := range plan.Inputs {
+		if input.VectorField == nil {
+			continue
+		}
+		end := start + 1
+		for end < len(plan.Inputs) && plan.Inputs[end].VectorField != nil {
+			end++
+		}
+		// Clip the prefix so adding later scalars cannot overwrite the vectors.
+		scalars := append(plan.Inputs[:start:start], plan.Inputs[end:]...)
+		return &chain.DataFrameInputPlan{Inputs: scalars}, plan.Inputs[start:end:end]
+	}
+	return plan, nil
+}
+
+func queryNodeRerankFields(meta rerankMeta) []int64 {
+	if meta == nil {
+		return nil
+	}
+	plan, vectors := splitMMRInputs(meta.GetInputPlan())
+	if len(vectors) == 0 {
+		return meta.GetInputFieldIDs()
+	}
+	return plan.PhysicalFieldIDs()
+}
+
 // funcScoreRerankMeta holds rerank configuration from a FunctionScore proto.
 type funcScoreRerankMeta struct {
 	inputFieldNames []string
 	inputFieldIDs   []int64
 	inputPlan       *chain.DataFrameInputPlan
 	funcScore       *schemapb.FunctionScore
+	preparedMMR     *chain.MMRConfig
 }
 
 func (m *funcScoreRerankMeta) GetInputFieldNames() []string { return m.inputFieldNames }
@@ -44,75 +78,73 @@ func (m *legacyRerankMeta) GetInputPlan() *chain.DataFrameInputPlan {
 // newRerankMeta creates a rerankMeta from a FunctionScore proto.
 // Returns nil if funcScore is nil, has no functions, or all functions are boost
 // (boost is pushed down to QueryNode and doesn't need proxy-level reranking).
-func newRerankMeta(collSchema *schemapb.CollectionSchema, funcScore *schemapb.FunctionScore) (rerankMeta, error) {
-	if funcScore == nil || len(funcScore.Functions) == 0 {
-		return nil, nil
+func newRerankMeta(schema *schemaInfo, funcScore *schemapb.FunctionScore) (rerankMeta, error) {
+	upstream, mmr, err := chain.SplitRerankFunctions(funcScore)
+	if err != nil || (upstream == nil && mmr == nil) {
+		return nil, err
 	}
-	// Boost ranker is executed at segment level in QueryNode, proxy doesn't handle it.
-	// If all functions are boost, no proxy rerank is needed.
-	allBoost := true
-	for _, f := range funcScore.Functions {
-		if rerank.GetRerankName(f) != rerank.BoostName {
-			allBoost = false
-			break
-		}
-	}
-	if allBoost {
-		return nil, nil
-	}
-	inputFieldNames := chain.GetInputFieldNamesFromFuncScore(funcScore)
-	inputPlan, err := newDataFrameInputPlanFromFieldNames(collSchema, inputFieldNames)
+	plan, err := newDataFrameInputPlanFromFieldNames(schema.SchemaHelper, upstream.GetInputFieldNames(), mmr)
 	if err != nil {
 		return nil, err
 	}
 	return &funcScoreRerankMeta{
 		funcScore:       funcScore,
-		inputFieldNames: inputFieldNames,
-		inputFieldIDs:   inputPlan.PhysicalFieldIDs(),
-		inputPlan:       inputPlan,
+		inputFieldNames: plan.PhysicalFieldNames(),
+		inputFieldIDs:   plan.PhysicalFieldIDs(),
+		inputPlan:       plan,
 	}, nil
 }
 
-// newDataFrameInputPlanFromFieldNames adapts schema field names used by
-// FunctionScore to the plan-based SearchResultData converter.
+// FunctionScore names refer to whole schema fields. Only the MMR stage can
+// consume a vector. Use the cached schema lookup for both stages.
 func newDataFrameInputPlanFromFieldNames(
-	schema *schemapb.CollectionSchema,
+	schema *typeutil.SchemaHelper,
 	fieldNames []string,
+	mmr *schemapb.FunctionSchema,
 ) (*chain.DataFrameInputPlan, error) {
-	plan := &chain.DataFrameInputPlan{Inputs: make([]chain.ResolvedChainInput, 0, len(fieldNames))}
-	fieldsByName := make(map[string]*schemapb.FieldSchema, len(schema.GetFields()))
-	for _, field := range schema.GetFields() {
-		fieldsByName[field.GetName()] = field
-	}
-	seen := make(map[string]struct{}, len(fieldNames))
-	for _, fieldName := range fieldNames {
-		if _, exists := seen[fieldName]; exists {
-			continue
+	plan := &chain.DataFrameInputPlan{Inputs: make([]chain.ResolvedChainInput, 0, len(fieldNames)+len(mmr.GetInputFieldNames()))}
+	add := func(name string, vector bool) error {
+		field, err := schema.GetUserFieldFromName(name)
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("function score input field %s not found in collection schema", name)
 		}
-		field := fieldsByName[fieldName]
-		if field == nil {
-			return nil, merr.WrapErrParameterInvalidMsg(
-				"function score input field %s not found in collection schema", fieldName)
-		}
-		// FunctionScore names describe whole schema fields, not typed JSON
-		// paths. Reject unsupported request inputs before creating a plan
-		// whose downstream validation assumes it was already compiled.
-		// JSON has an Arrow representation for computed outputs, but whole
-		// JSON roots are not valid FunctionScore field-name inputs.
-		if _, err := chain.ToArrowType(field.GetDataType()); err != nil || field.GetDataType() == schemapb.DataType_JSON {
-			return nil, merr.WrapErrParameterInvalidMsg(
-				"function score input field %q has unsupported field type %s", fieldName, field.GetDataType().String())
-		}
-		// Deduplicate only materialized columns; keep FunctionScore intact so
-		// each reranker can still validate its original input cardinality.
-		seen[fieldName] = struct{}{}
-		plan.Inputs = append(plan.Inputs, chain.ResolvedChainInput{
-			LogicalName:   fieldName,
+		input := chain.ResolvedChainInput{
+			LogicalName:   name,
 			SourceFieldID: field.GetFieldID(),
 			FieldName:     field.GetName(),
 			DataType:      field.GetDataType(),
 			Nullable:      field.GetNullable(),
-		})
+		}
+		if vector {
+			if err := chain.ValidateMMRInputField(schema, field); err != nil {
+				return err
+			}
+			input.VectorField = field
+		} else if _, err := chain.ToArrowType(input.DataType); err != nil || input.DataType == schemapb.DataType_JSON {
+			return merr.WrapErrParameterInvalidMsg("function score input field %q has unsupported field type %s", name, input.DataType.String())
+		}
+		plan.Inputs = append(plan.Inputs, input)
+		return nil
+	}
+	seen := make(map[string]struct{}, len(fieldNames))
+	for _, name := range fieldNames {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		if err := add(name, false); err != nil {
+			return nil, err
+		}
+		seen[name] = struct{}{}
+	}
+	if mmr != nil {
+		if err := chain.ValidateMMRFieldNames(mmr.GetInputFieldNames()); err != nil {
+			return nil, err
+		}
+		for _, name := range mmr.GetInputFieldNames() {
+			if err := add(name, true); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return plan, nil
 }

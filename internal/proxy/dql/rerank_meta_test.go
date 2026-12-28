@@ -1,14 +1,20 @@
 package dql
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestRerankMetaInterface(t *testing.T) {
@@ -20,13 +26,13 @@ func TestRerankMetaInterface(t *testing.T) {
 	}
 
 	t.Run("nil funcScore returns nil", func(t *testing.T) {
-		meta, err := newRerankMeta(collSchema, nil)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), nil)
 		require.NoError(t, err)
 		assert.Nil(t, meta)
 	})
 
 	t.Run("empty functions returns nil", func(t *testing.T) {
-		meta, err := newRerankMeta(collSchema, &schemapb.FunctionScore{})
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), &schemapb.FunctionScore{})
 		require.NoError(t, err)
 		assert.Nil(t, meta)
 	})
@@ -42,7 +48,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				},
 			},
 		}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.NoError(t, err)
 		assert.NotNil(t, meta)
 
@@ -68,7 +74,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				},
 			},
 		}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.NoError(t, err)
 		assert.NotNil(t, meta)
 		assert.Equal(t, []string{"intField"}, meta.GetInputFieldNames())
@@ -93,7 +99,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				},
 			},
 		}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.NoError(t, err)
 		assert.Nil(t, meta)
 	})
@@ -122,7 +128,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				},
 			},
 		}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.NoError(t, err)
 		assert.Nil(t, meta)
 	})
@@ -149,7 +155,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				},
 			},
 		}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.NoError(t, err)
 		assert.NotNil(t, meta)
 	})
@@ -162,7 +168,7 @@ func TestRerankMetaInterface(t *testing.T) {
 				{Key: "reranker", Value: "decay"},
 			},
 		}}}
-		meta, err := newRerankMeta(collSchema, funcScore)
+		meta, err := newRerankMeta(mustNewSchemaInfo(collSchema), funcScore)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Nil(t, meta)
 		// Preserve the substring checked by the Drop Field runtime-reference E2E.
@@ -188,7 +194,7 @@ func TestRerankMetaInterface(t *testing.T) {
 
 func mustNewRerankMeta(t testing.TB, schema *schemapb.CollectionSchema, funcScore *schemapb.FunctionScore) rerankMeta {
 	t.Helper()
-	meta, err := newRerankMeta(schema, funcScore)
+	meta, err := newRerankMeta(mustNewSchemaInfo(schema), funcScore)
 	require.NoError(t, err)
 	return meta
 }
@@ -198,7 +204,7 @@ func TestFunctionScoreInputPlanValidation(t *testing.T) {
 		{FieldID: 101, Name: "a", DataType: schemapb.DataType_Int64},
 		{FieldID: 102, Name: "b", DataType: schemapb.DataType_VarChar, Nullable: true},
 	}}
-	plan, err := newDataFrameInputPlanFromFieldNames(schema, []string{"b", "a", "b", "a"})
+	plan, err := newDataFrameInputPlanFromFieldNames(mustNewSchemaInfo(schema).SchemaHelper, []string{"b", "a", "b", "a"}, nil)
 	require.NoError(t, err)
 	require.Len(t, plan.Inputs, 2)
 	assert.Equal(t, []int64{102, 101}, plan.PhysicalFieldIDs())
@@ -207,10 +213,43 @@ func TestFunctionScoreInputPlanValidation(t *testing.T) {
 	for _, dataType := range []schemapb.DataType{schemapb.DataType_JSON, schemapb.DataType_Array, schemapb.DataType_FloatVector, schemapb.DataType_Geometry, schemapb.DataType_None} {
 		t.Run(dataType.String(), func(t *testing.T) {
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 103, Name: "unsupported", DataType: dataType}}}
-			meta, err := newRerankMeta(schema, &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_Rerank, InputFieldNames: []string{"unsupported"}, Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "rrf"}}}}})
+			meta, err := newRerankMeta(mustNewSchemaInfo(schema), &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_Rerank, InputFieldNames: []string{"unsupported"}, Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "rrf"}}}}})
 			require.Nil(t, meta)
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.ErrorContains(t, err, "unsupported field type")
 		})
 	}
+}
+
+func TestRerankMetaRRFThenMMR(t *testing.T) {
+	paramtable.Init()
+	schema := mmrTestSchema()
+	score := mmrFunctionScore()
+	score.Functions[0].InputFieldNames = []string{"vec"}
+	rrf := &schemapb.FunctionSchema{
+		Type:   schemapb.FunctionType_Rerank,
+		Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "rrf"}},
+	}
+	score.Functions = append([]*schemapb.FunctionSchema{rrf}, score.Functions...)
+
+	meta, err := newRerankMeta(mustNewSchemaInfo(schema), score)
+	require.NoError(t, err)
+	require.Equal(t, []string{"vec"}, meta.GetInputFieldNames())
+	require.Equal(t, []int64{101}, meta.GetInputFieldIDs())
+
+	hits := new(schemapb.SearchResultData)
+	require.NoError(t, proto.Unmarshal(mmrSearchResult(3).GetSlicedBlob(), hits))
+	hits.FieldsData = mmrRequeryFields(3)
+	op := &rerankOperator{
+		nq: 1, topK: 2, roundDecimal: -1,
+		collSchema: schema, rerankMeta: meta, annsFields: []string{"vec", "vec"},
+	}
+	ctx, span := noop.NewTracerProvider().Tracer("test").Start(context.Background(), "test")
+	defer span.End()
+	results, err := op.run(ctx, span,
+		[]*milvuspb.SearchResults{{Results: hits}, {Results: hits}},
+		[]searchScoreInfo{newSearchScoreInfo(metric.COSINE, false), newSearchScoreInfo(metric.COSINE, false)},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1, 2}, results[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
 }
