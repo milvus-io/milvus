@@ -4577,25 +4577,20 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	if err := merr.CheckRPCCall(plans, err); err != nil {
 		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
-	hidden := &milvuspb.GetCompactionStateResponse{
-		Status: merr.Success(),
-		State:  compactionNotVisible().GetState(),
+	if err := node.authorizeCompactionID(ctx, subject, plans); err != nil {
+		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
 	}
 	// Both reads summarize the same task list, in which every task the state
 	// counts is also a plan. Fewer plans than counted tasks mean that DataCoord
 	// cleaned tasks up between the two reads, so the state counts tasks that
-	// can no longer be checked. Whatever the remaining plans are, answer as
-	// for an unknown ID.
+	// were not checked. Report no state this time; the next poll reads both
+	// without them.
 	counted := resp.GetExecutingPlanNo() + resp.GetCompletedPlanNo() + resp.GetFailedPlanNo() + resp.GetTimeoutPlanNo()
 	if int64(len(plans.GetMergeInfos())) < counted {
-		return hidden, nil
-	}
-	visible, err := node.compactionPlansVisible(ctx, subject, plans)
-	if err != nil {
-		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
-	}
-	if !visible {
-		return hidden, nil
+		return &milvuspb.GetCompactionStateResponse{
+			Status: merr.Success(),
+			State:  commonpb.CompactionState_UndefiedState,
+		}, nil
 	}
 	return resp, nil
 }
@@ -4709,12 +4704,12 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 	if err != nil {
 		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
 	}
-	visible, err := node.compactionPlansVisible(ctx, subject, resp)
-	if err != nil {
-		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
+	authorize := node.authorizeCompactionPlans
+	if req.GetCollectionId() == 0 {
+		authorize = node.authorizeCompactionID
 	}
-	if !visible {
-		return compactionNotVisible(), nil
+	if err := authorize(ctx, subject, resp); err != nil {
+		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
 	}
 	return resp, nil
 }

@@ -1472,8 +1472,11 @@ func (s *Server) GetCompactionStateWithPlans(ctx context.Context, req *milvuspb.
 	for _, planID := range planIDs {
 		resp.MergeInfos = append(resp.MergeInfos, info.MergeInfos[planID])
 	}
-	mlog.Info(ctx, "success to get state with plans", mlog.Any("state", info.State), mlog.Any("merge infos", resp.MergeInfos),
-		mlog.Int64s("plans", planIDs))
+	// Proxy reads the plans on every status poll of a caller it checks per
+	// collection, so log how many there are, not the plans themselves.
+	mlog.Info(ctx, "success to get state with plans", mlog.Int64("compactionID", req.GetCompactionID()),
+		mlog.FieldCollectionID(req.GetCollectionId()),
+		mlog.Any("state", info.State), mlog.Int("plans", len(planIDs)))
 	return resp, nil
 }
 
