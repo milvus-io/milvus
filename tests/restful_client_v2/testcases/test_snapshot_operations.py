@@ -1,3 +1,4 @@
+import io
 import json
 import math
 import re
@@ -454,6 +455,86 @@ class TestSnapshotOperations(TestBase):
         )
         return definition
 
+    def _assert_exported_indexes(self, bucket, prefix, metadata_key, exported_objects):
+        """Follow the self-contained bundle's explicit index paths and pinned native text stats."""
+        import fastavro
+
+        store = self.storage_client.client
+        listed = set(exported_objects)
+
+        def object_key(path):
+            actual_bucket, key = self._parse_snapshot_object_uri(path, default_bucket=bucket)
+            assert actual_bucket == bucket and key.startswith(prefix + "/") and ".." not in key.split("/"), path
+            assert key in listed and store.stat_object(bucket, key).size > 0, f"Missing or empty export object: {key}"
+            return key
+
+        def read_object(path):
+            response = store.get_object(bucket, object_key(path))
+            try:
+                return response.read()
+            finally:
+                response.close()
+                response.release_conn()
+
+        def read_manifest(path):
+            records = list(fastavro.reader(io.BytesIO(read_object(path))))
+            assert len(records) == 1, f"Expected one record in {path}, got {len(records)}"
+            return records[0]
+
+        metadata = json.loads(read_object(metadata_key))
+        anchor = re.fullmatch(r"(.+)/snapshots/(\d+)/metadata/\d+\.json", metadata_key)
+        assert anchor, metadata_key
+        files_root, collection_id = f"{anchor[1]}/files", anchor[2]
+        fields = {field["name"]: int(field.get("fieldID", 0)) for field in metadata["collection"]["schema"]["fields"]}
+        definitions = {idx["index_name"]: int(idx["indexID"]) for idx in metadata["indexes"]}
+        manifests = {
+            int(item["segment_id"]): json.loads(item["manifest"]) for item in metadata["storagev2_manifest_list"]
+        }
+        expected = {"idx_vec": "vector", "idx_bm25": "sparse_bm25", "idx_meta_cat": "meta", "idx_meta_score": "meta"}
+        verified = set()
+        text_key = f"text_index.{fields['doc_text']}"
+        for path in metadata["manifest_list"]:
+            segment = read_manifest(path)
+            if segment["segment_level"] == 1 or segment["num_of_rows"] <= 0:
+                continue
+            seg_id = segment["segment_id"]
+            ref = manifests[seg_id]
+            base = ref["base_path"]
+            part_id = segment["partition_id"]
+            assert base == f"{files_root}/insert_log/{collection_id}/{part_id}/{seg_id}" and ref["ver"] > 0, ref
+            packed = read_manifest(f"{base}/_metadata/manifest-{ref['ver']}.avro")
+            paths = packed.get("stats", {}).get(text_key, {}).get("paths")
+            assert paths, f"Missing prebuilt {text_key} for exported segment {seg_id}"
+            stats_root = f"{base}/_stats/"
+            for raw in paths:
+                assert raw and "://" not in raw and not raw.startswith("/"), raw
+                key = raw if raw.startswith(stats_root) else stats_root + raw
+                assert key.startswith(stats_root + text_key + "/"), key
+                object_key(key)
+
+            # Export writes resolved artifacts into the segment OCF, even for manifest-backed source indexes.
+            for entry in segment["index_files"]:
+                name = entry["index_name"]
+                if name not in expected:
+                    continue
+                assert entry["segment_id"] == seg_id and entry["index_id"] == definitions[name], entry
+                assert entry["field_id"] == fields[expected[name]], entry
+                if not entry["index_file_paths"] and not entry["serialized_size"]:
+                    continue
+                assert entry["index_file_paths"] and entry["serialized_size"] > 0, entry
+                assert entry["build_id"] > 0 and entry["index_version"] >= 0, entry
+                build = f"{entry['build_id']}/{entry['index_version']}"
+                directory = {
+                    0: f"{files_root}/index_files/{build}/{part_id}/{seg_id}",
+                    1: f"{files_root}/index_v1/{collection_id}/{part_id}/{seg_id}/{build}",
+                    2: f"{base}/_index/{build}",
+                }[entry["index_store_path_version"]]
+                for raw in entry["index_file_paths"]:
+                    key = object_key(raw)
+                    assert key.rsplit("/", 1)[0] == directory, f"Expected {name} under {directory}, got {key}"
+                verified.add(name)
+        assert verified == set(expected), f"Missing exported physical indexes: {sorted(set(expected) - verified)}"
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_snapshot_export_and_external_restore_text_and_json_indexes(self):
         """
@@ -640,6 +721,7 @@ class TestSnapshotOperations(TestBase):
         assert segment_data_objects, (
             f"Expected exported segment data objects under {export_bucket}/{export_prefix}/, got {exported_objects}"
         )
+        self._assert_exported_indexes(export_bucket, export_prefix, metadata_key, exported_objects)
         for obj_name in exported_objects:
             storage.client.remove_object(export_bucket, obj_name)
         assert not list(storage.client.list_objects(export_bucket, prefix=export_prefix + "/", recursive=True)), (
