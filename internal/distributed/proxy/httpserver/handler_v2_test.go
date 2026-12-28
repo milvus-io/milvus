@@ -8846,17 +8846,26 @@ func TestImportJobProgressLogicalWriteBytesJSON(t *testing.T) {
 // successful request. timeoutMiddleware copies the context keys back to the
 // original context, which is the one the access log reads.
 func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
+	// The code of this error maps to system_error by default, and the error is
+	// marked as an input error. A failed request must report input_error, which
+	// only the classification of the error itself can give, not its code.
+	callErr := merr.WrapErrAsInputError(merr.ErrCollectionNotFound)
+	require.Equal(t, merr.SystemError, merr.ErrorTypeOfCode(merr.Code(callErr)))
 	failing := func(context.Context, any) (any, error) {
-		return nil, merr.WrapErrIndexNotFoundForCollection("books")
+		return nil, callErr
 	}
 	for _, tc := range []struct {
 		name      string
 		ignoreErr bool
-		wantCode  int32
-		wantType  string
+		// handlerFails: the handler ends the request with the tolerated
+		// error itself, as the import job handlers do.
+		handlerFails bool
+		wantCode     int32
+		wantType     string
 	}{
-		{"tolerated failure, request succeeds", true, 0, ""},
-		{"failure ends the request", false, merr.Code(merr.ErrIndexNotFound), merr.GetErrorType(merr.ErrIndexNotFound).String()},
+		{"tolerated failure, request succeeds", true, false, 0, ""},
+		{"failure ends the request", false, false, merr.Code(callErr), merr.InputError.String()},
+		{"handler ends the request with the tolerated failure", true, true, merr.Code(callErr), merr.InputError.String()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var outer *gin.Context
@@ -8870,6 +8879,10 @@ func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
 				func(ctx context.Context, c *gin.Context, req any, dbName string) (interface{}, error) {
 					_, err := (&HandlersV2{}).wrapperProxy(ctx, c, &milvuspb.DescribeIndexRequest{}, false, tc.ignoreErr, "/milvus.proto.milvus.MilvusService/DescribeIndex", failing)
 					if err != nil && !tc.ignoreErr {
+						return nil, err
+					}
+					if err != nil && tc.handlerFails {
+						writeImportJobError(c, err)
 						return nil, err
 					}
 					HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil)})
