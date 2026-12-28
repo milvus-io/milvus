@@ -144,7 +144,13 @@ func (c *ConsumeServer) sendLoop() (err error) {
 		select {
 		case msg, ok := <-c.scanner.Chan():
 			if !ok {
-				return status.NewInner("scanner error: %s", c.scanner.Error())
+				scannerErr := c.scanner.Error()
+				// The remote consumer only receives the streaming status over gRPC.
+				if errors.IsAny(scannerErr, message.ErrCorruptedChunk, message.ErrCorruptedFrame) ||
+					(scannerErr != nil && status.AsStreamingError(scannerErr).IsUnrecoverable()) {
+					return status.NewUnrecoverableError("scanner error: %s", scannerErr)
+				}
+				return status.NewInner("scanner error: %s", scannerErr)
 			}
 			// If the message is a transaction message, we should send the sub messages one by one,
 			// Otherwise we can send the full message directly.

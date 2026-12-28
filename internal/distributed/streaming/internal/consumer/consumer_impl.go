@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/consumer"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -137,6 +138,12 @@ func (rc *resumableConsumerImpl) resumeLoop() {
 	}
 }
 
+// Local scanners expose WAL sentinels, while remote scanners report a streaming status.
+func isUnrecoverableConsumerError(err error) bool {
+	return err != nil && (errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) ||
+		status.AsStreamingError(err).IsUnrecoverable())
+}
+
 func (rc *resumableConsumerImpl) createNewConsumer(opts *handler.ConsumerOptions) (consumer.Consumer, error) {
 	logger := rc.logger.With(mlog.Any("deliverPolicy", opts.DeliverPolicy))
 
@@ -151,7 +158,7 @@ func (rc *resumableConsumerImpl) createNewConsumer(opts *handler.ConsumerOptions
 		// a underlying stream consumer life time should be equal to the resumable producer.
 		// so ctx of resumable consumer is passed to underlying stream producer creation.
 		consumer, err := rc.factory(rc.ctx, opts)
-		if errors.IsAny(err, context.Canceled, handler.ErrClientClosed, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
+		if errors.IsAny(err, context.Canceled, handler.ErrClientClosed) || isUnrecoverableConsumerError(err) {
 			return nil, err
 		}
 		if err != nil {
@@ -182,7 +189,7 @@ func (rc *resumableConsumerImpl) waitUntilUnavailable(consumer handler.Consumer)
 		return rc.ctx.Err()
 	case <-consumer.Done():
 		err := consumer.Error()
-		if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
+		if isUnrecoverableConsumerError(err) {
 			return err
 		}
 		rc.logger.Warn(rc.ctx, "consumer is done or encounter error, try to resume...",

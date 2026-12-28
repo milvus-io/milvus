@@ -139,3 +139,30 @@ func TestResumableConsumerStopsOnWALCorruption(t *testing.T) {
 		}
 	}
 }
+
+func TestResumableConsumerReconnectsAfterCleanEOF(t *testing.T) {
+	attempts := 0
+	rc := NewResumableConsumer(func(_ context.Context, _ *handler.ConsumerOptions) (consumer.Consumer, error) {
+		attempts++
+		s := helper.NewScannerHelper("reconnect")
+		switch attempts {
+		case 1:
+			s.Finish(nil)
+		case 2:
+			s.Finish(message.ErrCorruptedFrame)
+		default:
+			return nil, handler.ErrClientClosed
+		}
+		return s, nil
+	}, &ConsumerOptions{
+		PChannel: "p", DeliverPolicy: options.DeliverPolicyAll(), MessageHandler: make(adaptor.ChanMessageHandler, 1),
+	})
+	defer rc.Close()
+	select {
+	case <-rc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("consumer did not reconnect after a clean end of stream")
+	}
+	require.Equal(t, 2, attempts)
+	require.ErrorIs(t, rc.Error(), message.ErrCorruptedFrame)
+}
