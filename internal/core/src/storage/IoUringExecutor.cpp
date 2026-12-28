@@ -114,7 +114,11 @@ class FileIoBackend final : public folly::IoUringBackend {
 
  public:
     FileIoBackend() : IoUringBackend(MakeOptions()) {
-        setPollLoopHook({.postLoopHook = &AfterPoll, .hookCtx = this});
+        // Folly also checks errno for EINTR. An interrupted sleep can leave
+        // it set even when liburing returns a different negative error.
+        setPollLoopHook({.preLoopHook = [](void*) { errno = 0; },
+                         .postLoopHook = &AfterPoll,
+                         .hookCtx = this});
     }
 
     bool

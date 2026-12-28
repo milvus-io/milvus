@@ -36,8 +36,8 @@ class IoUringExecutor {
     IoUringExecutor();
     ~IoUringExecutor();
 
-    // The next batch uses the new process-wide limit. Existing requests drain
-    // normally. Values outside [1, 128] restore the default of 64.
+    // Each ring applies the shared limit independently on its next batch.
+    // Existing requests drain normally. Values outside [1, 128] restore 64.
     static void
     SetMaxInflight(uint64_t limit) noexcept;
 
