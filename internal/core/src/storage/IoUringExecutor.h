@@ -55,6 +55,14 @@ class IoUringExecutor {
     };
 
     /** @brief Submit one operation and return its result, including negative errno.
+     * Use a non-inline executor that runs continuations off the ring thread.
+     * An inline continuation that waits synchronously for another request
+     * on this ring can deadlock.
+     *
+     * SetMaxInflight() limits admitted operations. The wait queue is unbounded.
+     * Limit outstanding requests or bytes before allocating buffers and
+     * submitting work.
+     *
      * Start with a zero-initialized SQE. Leave flags clear and user_data to
      * the executor. Unsupported entries return {-EINVAL, false} before
      * enqueueing. Referenced buffers and fds remain caller-owned

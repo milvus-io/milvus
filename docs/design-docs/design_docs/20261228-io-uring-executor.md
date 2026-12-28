@@ -10,9 +10,10 @@ write, fsync, close, single-shot poll and nop. It rejects unsupported
 entries before enqueueing.
 
 The executor checks kernel support for open, write, sync and close during
-initialization. A failed initialization leaves cleanup to the destructor.
-Callers must drain all tasks before destroying the executor off its event
-thread. The executor has no dependency on a file writer or a local I/O pool.
+initialization. If initialization fails, destroy the executor to release
+its ring and notification fd. Callers must drain all tasks before destroying
+the executor off its event thread. The executor has no dependency on a file
+writer or a local I/O pool.
 
 ## Request flow
 
@@ -25,12 +26,17 @@ the unnumbered request (0) until last.
 
 ## Admission
 
-The event thread owns the queues and submits batches. A ring admits 64
-outstanding requests by default. Each batch reads the current limit, from
+The event thread owns the queues and submits batches. By default, a ring
+admits up to 64 operations at a time. Each batch reads the current limit, from
 1 to 128. An increase takes effect on the next arrival or completion. A
 decrease lets existing requests drain. At most 16 syncs can run at once.
 For limits from 2 through 16, one slot stays available for other operations.
 A limit of 1 serializes all operations.
+
+`SetMaxInflight()` leaves the waiting queue unbounded. Each waiter retains
+its coroutine frame, and the caller must keep its buffers alive. Callers
+must limit outstanding requests or bytes before allocating buffers and
+submitting work. Keep that budget reserved until the request completes.
 
 Each batch uses the existing load scheduling weights for Urgent, High and
 Low. A weight change starts a new round. Once no requests are queued,
@@ -54,7 +60,11 @@ weighted round in the meantime.
 ## Completion and failure
 
 An eventfd wakes the completion handler. It releases ring slots before
-resuming callers, so a busy caller cannot hold a slot after I/O finishes.
+resuming callers. Use a non-inline executor that runs continuations off
+the ring thread. An inline continuation can delay submissions, completions
+and retry timers. If it waits synchronously for another result from the
+same ring, the thread cannot deliver that result.
+
 Cancellation removes waiting requests even when the ring is full. The last
 cancellation check happens when a request enters a batch, before charging
 its scheduling quota. After that point cancellation cannot withdraw the
