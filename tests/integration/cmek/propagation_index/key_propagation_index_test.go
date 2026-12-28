@@ -306,6 +306,9 @@ func (s *propagationJSONSuite) SetupSuite() {
 	s.fixture.Dir = s.T().TempDir()
 	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.Dir)
 	s.ConfigurePropagationCompaction()
+	// The suite enables JSON stats after flushing the segment, so stats
+	// discovery depends on reconciliation within RunPropagationStats's deadline.
+	s.WithMilvusConfig("dataCoord.stats.reconcileInterval", "10")
 	s.WithMilvusConfig("dataCoord.jsonShreddingRatioThreshold", "0.5")
 	s.WithMilvusConfig("common.usingJSONShreddingForQuery", "true")
 	// JSON columns and the shared-key Tantivy index inherit these two policies.
