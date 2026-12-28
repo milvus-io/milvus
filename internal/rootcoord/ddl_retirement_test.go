@@ -300,6 +300,9 @@ func TestTruncateAckAllReplay(t *testing.T) {
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 302).GetState())
 		require.EqualValues(t, 201, mt.collID2Meta[100].ShardInfos[channels[0]].LastTruncateTimeTick)
 		require.EqualValues(t, 202, mt.collID2Meta[100].ShardInfos[channels[1]].LastTruncateTimeTick)
+		published, ok := mt.CollectionSource().GetCollection(100)
+		require.True(t, ok)
+		require.Equal(t, expectedCuts, published.LastTruncateTimeTicks)
 	})
 }
 

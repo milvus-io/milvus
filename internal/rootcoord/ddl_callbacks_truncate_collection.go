@@ -63,11 +63,11 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 
 // truncateCollectionV2AckCallback is called when the truncate collection message is acknowledged
 func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultTruncateCollectionMessageV2) error {
-	msg := result.Message
-	header := msg.Header()
-	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
 		return err
 	}
+	msg := result.Message
+	header := msg.Header()
 
 	// Apply the persisted local cuts in CChannel order after earlier imports publish.
 	flushTsList := make(map[string]uint64, len(result.Results))

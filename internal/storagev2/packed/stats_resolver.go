@@ -378,6 +378,17 @@ func (r *StatsResolver) textAndJSONIndexStatsWithBasePaths(includeAllJSON bool) 
 	}
 }
 
+// ReadManifestStatsPlaceholders reconstructs the TEXT and JSON metadata for an
+// immutable revision, independent of placeholders in the latest SegmentInfo.
+func ReadManifestStatsPlaceholders(ctx context.Context, path string, cfg *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+	stats, err := getManifestStats(ctx, path, cfg, ManifestReadOther)
+	if err != nil {
+		return nil, nil, err
+	}
+	text, json := resolveManifestStatsPlaceholders(path, stats)
+	return text, json, nil
+}
+
 // resolveManifestStatsPlaceholders converts the already-resolved stats of a
 // final manifest into the protobuf metadata retained by DataCoord. Unlike the
 // query path, it includes every JSON stat because it is constructing the
