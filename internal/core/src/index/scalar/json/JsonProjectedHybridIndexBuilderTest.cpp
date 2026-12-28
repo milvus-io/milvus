@@ -844,5 +844,158 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     });
 }
 
+TEST(JsonProjectedHybridIndexBuilderTest,
+     EscapedKeysMatchRawAndStringToDoubleDoesNotThrow) {
+    // Escaped object keys (\u0061, a\/b) must follow the same raw-byte key
+    // matching contract as Json::exist/is_null, JsonKeyStats, and
+    // JsonCastFunction, while escaped values (x\ny) still match and extract.
+    {
+        const std::vector<std::string> raw = {
+            R"({"a":null})",         // 0: literal key, explicit null
+            R"({"\u0061":null})",    // 1: escaped key -> NoValue (matches raw)
+            R"({"\u0061":"12.5"})",  // 2: escaped key -> NoValue, no cast throw
+            R"({"a":"12.5"})",       // 3: literal key -> Present, cast to 12.5
+            R"({"a":"x\ny"})",       // 4: escaped value -> Present, cast fails
+            R"({"a":42})",           // 5: literal key -> Present, 42.0
+        };
+        const auto check_raw_parity = [&](const IJsonIndexReader& json,
+                                          std::string_view path) {
+            const auto exists = json.Exists(path);
+            const auto is_null = json.IsJsonNull(path);
+            ASSERT_EQ(exists.size(), raw.size());
+            ASSERT_EQ(is_null.size(), raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const Json doc{simdjson::padded_string(raw[i])};
+                EXPECT_EQ(bool(exists[i]), doc.exist(path))
+                    << "row=" << i << " path=" << path;
+                EXPECT_EQ(bool(is_null[i]), doc.is_null(path))
+                    << "row=" << i << " path=" << path;
+            }
+        };
+
+        // DOUBLE with STRING_TO_DOUBLE must not throw on {"\u0061":"12.5"}.
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::DOUBLE,
+                                                    "DOUBLE",
+                                                    "/a",
+                                                    16,
+                                                    3,
+                                                    HYBRID_INDEX_TYPE,
+                                                    nullptr,
+                                                    "STRING_TO_DOUBLE");
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble"),
+                packed,
+                {.row_count = raw.size(), .values = {{JSON_PATH, "/a"}}});
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            check_raw_parity(*json, "/a");
+            ExpectHits(json->Exists("/a"), raw.size(), {0, 3, 4, 5});
+            ExpectHits(json->IsJsonNull("/a"), raw.size(), {0});
+            auto resolved =
+                json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<double>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const double keys[2] = {12.5, 42.0};
+            ExpectHits(pred->In(2, keys), raw.size(), {3, 5});
+        }
+
+        // VARCHAR must keep escaped string values ("x\ny") while rejecting
+        // escaped keys ({"\u0061":...}).
+        {
+            const auto packed =
+                BuildProjectedIndex(raw, DataType::VARCHAR, "VARCHAR", "/a");
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<std::string_view>(
+                    "JsonProjectedHybridVarchar"),
+                packed,
+                {.row_count = raw.size(), .values = {{JSON_PATH, "/a"}}});
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            check_raw_parity(*json, "/a");
+            auto resolved =
+                json->Resolve("/a", JsonCastType::FromString("VARCHAR"));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const std::string_view escaped_val = "x\ny";
+            ExpectHits(pred->In(1, &escaped_val), raw.size(), {4});
+        }
+    }
+
+    // Escaped slash in key: {"a\/b":"x"} vs {"a/b":"x"} on /a~1b.
+    {
+        const std::vector<std::string> slash_rows = {
+            R"({"a\/b":"x"})",  // 0: escaped slash key -> NoValue (matches raw)
+            R"({"a/b":"x"})",   // 1: literal slash key -> Present
+            R"({"a\/b":null})",  // 2: escaped slash key -> NoValue
+            R"({"a/b":null})",   // 3: literal slash key -> JsonNull
+        };
+        const auto packed = BuildProjectedIndex(
+            slash_rows, DataType::VARCHAR, "VARCHAR", "/a~1b");
+        auto reader = OpenV3(
+            ScalarReaderBackends().Get<std::string_view>(
+                "JsonProjectedHybridVarchar"),
+            packed,
+            {.row_count = slash_rows.size(), .values = {{JSON_PATH, "/a~1b"}}});
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        auto exists = json->Exists("/a~1b");
+        auto is_null = json->IsJsonNull("/a~1b");
+        for (size_t i = 0; i < slash_rows.size(); ++i) {
+            const Json doc{simdjson::padded_string(slash_rows[i])};
+            EXPECT_EQ(bool(exists[i]), doc.exist("/a~1b")) << i;
+            EXPECT_EQ(bool(is_null[i]), doc.is_null("/a~1b")) << i;
+        }
+        ExpectHits(exists, slash_rows.size(), {1, 3});
+        ExpectHits(is_null, slash_rows.size(), {3});
+        auto resolved =
+            json->Resolve("/a~1b", JsonCastType::FromString("VARCHAR"));
+        const auto* pred =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                resolved.get());
+        ASSERT_NE(pred, nullptr);
+        const std::string_view key = "x";
+        ExpectHits(pred->In(1, &key), slash_rows.size(), {1});
+    }
+
+    // Root path ("") with backslashes in JSON string value still exists.
+    {
+        const std::vector<std::string> root_rows = {
+            R"("\u0061")",
+            R"("x\ny")",
+            "null",
+            "",
+        };
+        const auto packed =
+            BuildProjectedIndex(root_rows, DataType::VARCHAR, "VARCHAR", "");
+        auto reader = OpenV3(
+            ScalarReaderBackends().Get<std::string_view>(
+                "JsonProjectedHybridVarchar"),
+            packed,
+            {.row_count = root_rows.size(), .values = {{JSON_PATH, ""}}});
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        ExpectHits(json->Exists(""), root_rows.size(), {0, 1, 2});
+        ExpectHits(json->IsJsonNull(""), root_rows.size(), {2});
+        auto resolved = json->Resolve("", JsonCastType::FromString("VARCHAR"));
+        const auto* pred =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                resolved.get());
+        ASSERT_NE(pred, nullptr);
+        const std::string_view key_a = "a";
+        const std::string_view key_nl = "x\ny";
+        ExpectHits(pred->In(1, &key_a), root_rows.size(), {0});
+        ExpectHits(pred->In(1, &key_nl), root_rows.size(), {1});
+    }
+}
+
 }  // namespace
 }  // namespace milvus::index::test

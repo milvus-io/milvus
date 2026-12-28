@@ -261,17 +261,34 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                     auto shredding_fields =
                         index->GetShreddingFieldsWithPrefix(pointer);
-                    // Every valid shredded column (scalar or array, including
-                    // empty arrays) establishes path presence via validity.
+                    // Resolve scalar validity first, regardless of field name
+                    // order, before touching any array columns.
                     for (const auto& field : shredding_fields) {
+                        if (index->GetShreddingJsonType(field) ==
+                            index::JSONType::ARRAY) {
+                            continue;
+                        }
                         if (res_view.all()) {
                             break;
                         }
-                        TargetBitmap temp_valid(active_count_, true);
-                        TargetBitmapView temp_valid_view(temp_valid);
-                        index->ExecutorForGettingValid(
-                            op_ctx_, field, temp_valid_view);
-                        res_view |= temp_valid_view;
+                        index->ExecutorForUnresolvedValid(
+                            op_ctx_, field, res_view);
+                    }
+
+                    // Only inspect array validity for cells that still have
+                    // unresolved rows. Any valid shredded array (including [],
+                    // [null], [{}]) establishes path presence without reading
+                    // BSON payloads.
+                    for (const auto& field : shredding_fields) {
+                        if (index->GetShreddingJsonType(field) !=
+                            index::JSONType::ARRAY) {
+                            continue;
+                        }
+                        if (res_view.all()) {
+                            break;
+                        }
+                        index->ExecutorForUnresolvedValid(
+                            op_ctx_, field, res_view);
                     }
                 }
 
@@ -374,11 +391,14 @@ PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
     const auto batch_limit = std::max<int64_t>(raw_batch_size_, 1);
 
     if (resolved == 0) {
-        // Completely unresolved segment: run a straight sequential raw scan.
+        // Completely unresolved segment: run a straight sequential raw scan
+        // without whole-suffix prefetch so cancellation bounds pinned cells.
         check_cancellation();
-        auto options =
-            ColumnInterface::ScanOptions::ForData(0, DataTargetType<Json>());
-        options.prefetch = true;
+        auto options = ColumnInterface::ScanOptions::ForData(
+            0,
+            DataTargetType<Json>(),
+            ColumnInterface::ScanPinPolicy::CursorOwned,
+            /*prefetch=*/false);
         auto cursor = column->Scan(op_ctx_, options);
         AssertInfo(cursor != nullptr,
                    "JSON path existence requires a scannable data column");
@@ -413,9 +433,13 @@ PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
         }
         check_cancellation();
         int64_t pos = static_cast<int64_t>(*first_unresolved);
-        auto options =
-            ColumnInterface::ScanOptions::ForData(pos, DataTargetType<Json>());
-        options.prefetch = true;
+        // Disable whole-suffix prefetch so Seek skips resolved cells and
+        // cancellation never pins subsequent cold cells.
+        auto options = ColumnInterface::ScanOptions::ForData(
+            pos,
+            DataTargetType<Json>(),
+            ColumnInterface::ScanPinPolicy::CursorOwned,
+            /*prefetch=*/false);
         auto cursor = column->Scan(op_ctx_, options);
         AssertInfo(cursor != nullptr,
                    "JSON path existence requires a scannable data column");

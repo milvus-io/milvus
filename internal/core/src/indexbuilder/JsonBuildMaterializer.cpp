@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -304,6 +305,15 @@ Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
         if (resolved.error() != simdjson::SUCCESS) {
             return {RowPresence::NoValue, std::nullopt};
         }
+        // DOM at_pointer matches unescaped object keys, whereas on-demand
+        // (raw Json::exist/is_null, JsonKeyStats, and JsonCastFunction) matches
+        // raw key bytes. Documents without '\' cannot have escaped keys, so
+        // only fall back to document.exist when a backslash is present.
+        const auto bytes = document.data();
+        if (std::memchr(bytes.data(), '\\', bytes.size()) != nullptr &&
+            !document.exist(params.json_path)) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
         element = resolved.value_unsafe();
     }
     if (element.is_null()) {
@@ -322,8 +332,19 @@ ExtractScalar(const Json& document,
               const ProjectionParams& params) {
     if constexpr (std::is_same_v<T, double>) {
         if (params.cast_function.match<double>()) {
-            return JsonCastFunction::CastJsonValue<double>(
-                params.cast_function, document, params.json_path);
+            const auto type = element.type();
+            if (type != simdjson::dom::element_type::STRING &&
+                type != simdjson::dom::element_type::DOUBLE &&
+                type != simdjson::dom::element_type::INT64 &&
+                type != simdjson::dom::element_type::UINT64) {
+                return std::nullopt;
+            }
+            try {
+                return JsonCastFunction::CastJsonValue<double>(
+                    params.cast_function, document, params.json_path);
+            } catch (const simdjson::simdjson_error&) {
+                return std::nullopt;
+            }
         }
     }
     auto value = element.get<T>();

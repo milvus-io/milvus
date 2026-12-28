@@ -2770,21 +2770,18 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
                       Json(simdjson::padded_string(rows[i])).exist("/parent"))
                 << i;
         }
-        const bool scalar_resolves_first = !array_first && last_row == Scalar;
-        const bool b_resolves_remaining =
-            !array_first && (last_row == Array || last_row == EmptyArray);
-        const bool needs_shared = last_row == Shared || last_row == Empty;
-        EXPECT_EQ(array_b->array_scans, scalar_resolves_first ? 0 : 1);
-        EXPECT_EQ(array_d->array_scans,
-                  scalar_resolves_first || b_resolves_remaining ? 0 : 1);
-        EXPECT_EQ(shared->shared_reads == 0, !needs_shared);
-        const std::vector<int64_t> all_chunks{0, 1, 2};
-        EXPECT_EQ(array_b->pinned_chunks,
-                  scalar_resolves_first ? std::vector<int64_t>{} : all_chunks);
+        const bool scalars_resolve =
+            last_row == Scalar || last_row == ComplementaryScalars;
+        const bool b_resolves = last_row == Array || last_row == EmptyArray;
+        EXPECT_EQ(array_b->array_scans, scalars_resolve ? 0 : 1);
+        EXPECT_EQ(array_d->array_scans, scalars_resolve || b_resolves ? 0 : 1);
+        EXPECT_EQ(shared->shared_reads == 0, scalars_resolve || b_resolves);
+        EXPECT_EQ(
+            array_b->pinned_chunks,
+            scalars_resolve ? std::vector<int64_t>{} : std::vector<int64_t>{2});
         EXPECT_EQ(array_d->pinned_chunks,
-                  scalar_resolves_first || b_resolves_remaining
-                      ? std::vector<int64_t>{}
-                      : all_chunks);
+                  scalars_resolve || b_resolves ? std::vector<int64_t>{}
+                                                : std::vector<int64_t>{2});
     }
 }
 
@@ -4277,6 +4274,421 @@ TEST(JsonStatsEmptyStringTest,
             EXPECT_EQ(fixture.column->scan_batch_sizes,
                       std::vector<int64_t>{batch});
             EXPECT_TRUE(fixture.column->rows.empty());
+        }
+    }
+}
+
+namespace {
+
+// Multi-chunk raw JSON column that records every upfront PrefetchChunks batch,
+// every per-cell GetChunk pin, and Take/Scan counts without altering real
+// RawColumnBase::Scan / RawScanCursor behavior.
+class MultiChunkPinTrackingJsonColumn : public ChunkedVariableColumn<Json> {
+ public:
+    using ChunkedVariableColumn<Json>::ChunkedVariableColumn;
+
+    void
+    PrefetchChunks(milvus::OpContext* op_ctx,
+                   const std::vector<int64_t>& chunk_ids) const override {
+        prefetched_batches.push_back(chunk_ids);
+        ChunkedVariableColumn<Json>::PrefetchChunks(op_ctx, chunk_ids);
+    }
+
+    PinWrapper<Chunk*>
+    GetChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const override {
+        pinned_chunks.push_back(chunk_id);
+        return ChunkedVariableColumn<Json>::GetChunk(op_ctx, chunk_id);
+    }
+
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        ++scans;
+        scan_prefetch_flags.push_back(options.prefetch);
+        auto inner = ChunkedVariableColumn<Json>::Scan(
+            cancel_on_scan_batch != nullptr ? nullptr : ctx, options);
+        if (!inner) {
+            return inner;
+        }
+        class CancelingCursor : public ScanCursor {
+         public:
+            CancelingCursor(ScanResult inner,
+                            folly::CancellationSource* cancel_source)
+                : inner_(std::move(inner)), cancel_source_(cancel_source) {
+            }
+
+            int64_t
+            Position() const override {
+                return inner_->Position();
+            }
+
+            void
+            Seek(int64_t position) override {
+                inner_->Seek(position);
+            }
+
+            bool
+            Next(int64_t length,
+                 ScanReadMode read_mode,
+                 ScanBatch* out) override {
+                const bool ok = inner_->Next(length, read_mode, out);
+                if (ok && cancel_source_ != nullptr) {
+                    cancel_source_->requestCancellation();
+                }
+                return ok;
+            }
+
+         private:
+            ScanResult inner_;
+            folly::CancellationSource* cancel_source_;
+        };
+        return std::make_unique<CancelingCursor>(std::move(inner),
+                                                 cancel_on_scan_batch);
+    }
+
+    TakeResultPtr
+    Take(OpContext* ctx, TakeOptions options) const override {
+        ++takes;
+        for (int64_t i = 0; i < options.offsets.size; ++i) {
+            take_rows.push_back(options.offsets[i]);
+        }
+        return ChunkedVariableColumn<Json>::Take(ctx, std::move(options));
+    }
+
+    void
+    ResetCounters() const {
+        prefetched_batches.clear();
+        pinned_chunks.clear();
+        scan_prefetch_flags.clear();
+        take_rows.clear();
+        scans = 0;
+        takes = 0;
+    }
+
+    mutable std::vector<std::vector<int64_t>> prefetched_batches;
+    mutable std::vector<int64_t> pinned_chunks;
+    mutable std::vector<bool> scan_prefetch_flags;
+    mutable std::vector<int64_t> take_rows;
+    mutable int64_t scans = 0;
+    mutable int64_t takes = 0;
+    folly::CancellationSource* cancel_on_scan_batch = nullptr;
+};
+
+class MultiChunkPinSnapshot : public segcore::SegmentReadSnapshot {
+ public:
+    MultiChunkPinSnapshot(
+        std::shared_ptr<const segcore::SegmentReadSnapshot> source,
+        FieldId field,
+        std::shared_ptr<MultiChunkPinTrackingJsonColumn> column)
+        : source_(std::move(source)),
+          field_(field),
+          column_(std::move(column)) {
+    }
+
+    bool
+    HasPkIndex() const override {
+        return source_->HasPkIndex();
+    }
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return source_->IsPrimaryField(field_id);
+    }
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return source_->IndexRegistrations(field_id);
+    }
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return source_->PeekIndexCapabilities(field_id);
+    }
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return source_->GetFieldMeta(field_id);
+    }
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return source_->HasFieldData(field_id);
+    }
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(
+        OpContext* op_ctx,
+        FieldId field_id,
+        segcore::CapabilityResolveOption option = {}) const override {
+        return source_->ResolveIndexCapability(op_ctx, field_id, option);
+    }
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx,
+                      const segcore::IndexKey& key) const override {
+        return source_->CreateIndexReader(op_ctx, key);
+    }
+    exec::ExprCacheGenerationPtr
+    GetExprCacheGeneration() const override {
+        return source_->GetExprCacheGeneration();
+    }
+    int64_t
+    get_row_count() const override {
+        return source_->get_row_count();
+    }
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+    GetDataScanResources(FieldId f) const override {
+        auto resources = source_->GetDataScanResources(f);
+        if (f == field_) {
+            resources.first = column_;
+        }
+        return resources;
+    }
+    std::shared_ptr<const IStructElementOffsets>
+    GetStructElementOffsets(FieldId f) const override {
+        return source_->GetStructElementOffsets(f);
+    }
+
+ private:
+    std::shared_ptr<const segcore::SegmentReadSnapshot> source_;
+    FieldId field_;
+    std::shared_ptr<MultiChunkPinTrackingJsonColumn> column_;
+};
+
+struct MultiChunkJsonStatsFixture {
+    FieldId fid;
+    segcore::SegmentSealedUPtr segment;
+    segcore::SegmentSealedUPtr raw_segment;
+    std::shared_ptr<MultiChunkPinTrackingJsonColumn> column;
+    std::shared_ptr<const segcore::SegmentReadSnapshot> snapshot;
+};
+
+MultiChunkJsonStatsFixture
+MakeMultiChunkJsonStatsFixture(const std::vector<std::string>& raw,
+                               const std::vector<uint8_t>& valid,
+                               const std::vector<int64_t>& chunk_sizes) {
+    static std::atomic<int64_t> next_id{5686400};
+    const auto id = next_id++;
+    auto schema = std::make_shared<Schema>();
+    auto fid = schema->AddDebugField("json", DataType::JSON, true);
+    auto values = MakeNullableJsonArray(raw, valid);
+    auto make_segment = [&] {
+        auto segment = segcore::CreateSealedSegment(schema);
+        auto field = std::make_shared<FieldData<Json>>(DataType::JSON, true);
+        field->FillFieldData(values);
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        segment->LoadFieldData(
+            PrepareSingleFieldInsertBinlog(id, id, id, fid.get(), {field}, cm));
+        return segment;
+    };
+    auto raw_segment = make_segment();
+    auto segment = make_segment();
+    auto built = BuildJsonStatsIndex(
+        raw, fid, TestLocalPath, id, id, id, fid.get(), id, 1, &valid);
+    auto* sealed =
+        static_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    sealed->SetJsonStatsForTesting(
+        fid, MakeTestJsonStatsSlot(LoadBuiltJsonStatsIndex(built)));
+
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    int64_t offset = 0;
+    for (int64_t sz : chunk_sizes) {
+        chunks.push_back(
+            create_chunk((*schema)[fid], {values->Slice(offset, sz)}, false));
+        offset += sz;
+    }
+    AssertInfo(offset == static_cast<int64_t>(raw.size()),
+               "chunk_sizes sum {} != rows {}",
+               offset,
+               raw.size());
+    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::make_unique<TestChunkTranslator>(
+            chunk_sizes,
+            fmt::format("multi_chunk_exists_pin_{}", id),
+            std::move(chunks)),
+        nullptr);
+    auto column = std::make_shared<MultiChunkPinTrackingJsonColumn>(
+        std::move(slot), (*schema)[fid]);
+    auto base_snapshot = segment->CaptureReadSnapshot();
+    auto snapshot =
+        std::make_shared<MultiChunkPinSnapshot>(base_snapshot, fid, column);
+    return {fid,
+            std::move(segment),
+            std::move(raw_segment),
+            std::move(column),
+            std::move(snapshot)};
+}
+
+}  // namespace
+
+TEST(JsonStatsEmptyStringTest,
+     ExistsMultiChunkScanAvoidsUnboundedPrefetchAndRespectsBoundary) {
+    DisableExprCache disable_cache;
+    auto eval_and_verify = [](MultiChunkJsonStatsFixture& fixture,
+                              const expr::TypedExprPtr& filter,
+                              int64_t batch_size) {
+        milvus::test::ExprBatchSizeGuard guard(batch_size);
+        const auto rows = fixture.snapshot->get_row_count();
+        auto expected = milvus::test::EvalExprInBatches(
+                            filter, fixture.raw_segment.get(), rows)
+                            .result;
+        fixture.column->ResetCounters();
+        exec::QueryContext query(
+            DEAFULT_QUERY_ID, fixture.segment.get(), rows, MAX_TIMESTAMP);
+        query.set_read_snapshot(fixture.snapshot);
+        exec::ExecContext exec_context(&query);
+        auto compiled =
+            exec::CompileExpressions({filter}, &exec_context, {}, false);
+        exec::EvalCtx eval_context(&exec_context);
+        TargetBitmapView expected_res(expected->GetRawData(), rows);
+        int64_t seen = 0;
+        while (seen < rows) {
+            VectorPtr result;
+            compiled[0]->Eval(eval_context, result);
+            ASSERT_NE(result, nullptr);
+            auto col = milvus::test::GetColumnVectorForTest(result);
+            ASSERT_NE(col, nullptr);
+            TargetBitmapView actual(col->GetRawData(), col->size());
+            TargetBitmapView valid(col->GetValidRawData(), col->size());
+            for (int64_t i = 0; i < col->size(); ++i) {
+                EXPECT_TRUE(valid[i]) << seen + i;
+                EXPECT_EQ(bool(actual[i]), bool(expected_res[seen + i]))
+                    << seen + i;
+            }
+            seen += col->size();
+        }
+    };
+
+    // 1) Front-loaded 9/32 cells unresolved (28.125% > 25%): dense masked scan
+    //    must NOT prefetch the whole suffix and must pin only cells 0..8.
+    {
+        constexpr int64_t kChunks = 32;
+        constexpr int64_t kChunkRows = 32;
+        constexpr int64_t kRows = kChunks * kChunkRows;
+        std::vector<int64_t> chunk_sizes(kChunks, kChunkRows);
+        std::vector<std::string> raw;
+        raw.reserve(kRows);
+        for (int64_t i = 0; i < kRows; ++i) {
+            if (i < 9 * kChunkRows) {
+                raw.push_back(i % 2 == 0 ? R"({"a":null})" : R"({})");
+            } else {
+                raw.push_back(R"({"a":1})");
+            }
+        }
+        std::vector<uint8_t> valid((kRows + 7) / 8, 0xff);
+        auto fixture = MakeMultiChunkJsonStatsFixture(raw, valid, chunk_sizes);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::INT64).empty());
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+        eval_and_verify(fixture, exists, kChunkRows);
+        EXPECT_EQ(fixture.column->scans, 1);
+        EXPECT_EQ(fixture.column->takes, 0);
+        EXPECT_TRUE(fixture.column->prefetched_batches.empty());
+        EXPECT_EQ(fixture.column->scan_prefetch_flags,
+                  std::vector<bool>{false});
+        EXPECT_EQ(fixture.column->pinned_chunks,
+                  (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+    }
+
+    // 2) Middle Seek skips all-resolved chunks without pinning them.
+    {
+        constexpr int64_t kChunks = 8;
+        constexpr int64_t kChunkRows = 64;
+        constexpr int64_t kRows = kChunks * kChunkRows;
+        std::vector<int64_t> chunk_sizes(kChunks, kChunkRows);
+        std::vector<std::string> raw;
+        raw.reserve(kRows);
+        for (int64_t c = 0; c < kChunks; ++c) {
+            const bool resolved_chunk = (c >= 2 && c <= 5);
+            for (int64_t j = 0; j < kChunkRows; ++j) {
+                if (resolved_chunk) {
+                    raw.push_back(R"({"a":1})");
+                } else {
+                    raw.push_back(j % 2 == 0 ? R"({"a":null})" : R"({})");
+                }
+            }
+        }
+        std::vector<uint8_t> valid((kRows + 7) / 8, 0xff);
+        auto fixture = MakeMultiChunkJsonStatsFixture(raw, valid, chunk_sizes);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::INT64).empty());
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+        eval_and_verify(fixture, exists, kChunkRows);
+        EXPECT_EQ(fixture.column->scans, 1);
+        EXPECT_EQ(fixture.column->takes, 0);
+        EXPECT_TRUE(fixture.column->prefetched_batches.empty());
+        EXPECT_EQ(fixture.column->pinned_chunks,
+                  (std::vector<int64_t>{0, 1, 6, 7}));
+
+        // 3) Cancellation after first batch stops both direct scan (absent) and
+        //    dense masked scan (/a) without pinning chunks 1..7.
+        for (const char* path : {"absent", "a"}) {
+            SCOPED_TRACE(path);
+            milvus::test::ExprBatchSizeGuard guard(kChunkRows);
+            fixture.column->ResetCounters();
+            folly::CancellationSource cancel;
+            OpContext op_context;
+            op_context.cancellation_token = cancel.getToken();
+            fixture.column->cancel_on_scan_batch = &cancel;
+            auto reset_guard = folly::makeGuard(
+                [&] { fixture.column->cancel_on_scan_batch = nullptr; });
+
+            auto pred = std::make_shared<expr::ExistsExpr>(
+                expr::ColumnInfo(fixture.fid, DataType::JSON, {path}));
+            exec::QueryContext query(
+                DEAFULT_QUERY_ID, fixture.segment.get(), kRows, MAX_TIMESTAMP);
+            query.set_op_context(&op_context);
+            query.set_read_snapshot(fixture.snapshot);
+            exec::ExecContext exec_context(&query);
+            auto compiled =
+                exec::CompileExpressions({pred}, &exec_context, {}, false);
+            exec::EvalCtx eval_context(&exec_context);
+            VectorPtr result;
+            EXPECT_THROW(compiled[0]->Eval(eval_context, result),
+                         folly::FutureCancellation);
+            EXPECT_EQ(fixture.column->scans, 1);
+            EXPECT_EQ(fixture.column->takes, 0);
+            EXPECT_TRUE(fixture.column->prefetched_batches.empty());
+            EXPECT_EQ(fixture.column->pinned_chunks, std::vector<int64_t>{0});
+        }
+    }
+
+    // 4) Exact 25% boundary: <= 25% (80/320) uses Take, > 25% (81/320) uses
+    //    masked Scan without upfront suffix prefetch.
+    for (int64_t unresolved_count : {int64_t{80}, int64_t{81}}) {
+        SCOPED_TRACE(unresolved_count);
+        constexpr int64_t kChunks = 10;
+        constexpr int64_t kChunkRows = 32;
+        constexpr int64_t kRows = kChunks * kChunkRows;
+        std::vector<int64_t> chunk_sizes(kChunks, kChunkRows);
+        std::vector<std::string> raw;
+        raw.reserve(kRows);
+        for (int64_t i = 0; i < kRows; ++i) {
+            if (i < unresolved_count) {
+                raw.push_back(i % 2 == 0 ? R"({"a":null})" : R"({})");
+            } else {
+                raw.push_back(R"({"a":1})");
+            }
+        }
+        std::vector<uint8_t> valid((kRows + 7) / 8, 0xff);
+        auto fixture = MakeMultiChunkJsonStatsFixture(raw, valid, chunk_sizes);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::INT64).empty());
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+        eval_and_verify(fixture, exists, kChunkRows);
+        if (unresolved_count <= kRows / 4) {
+            EXPECT_EQ(fixture.column->scans, 0);
+            EXPECT_GT(fixture.column->takes, 0);
+            EXPECT_EQ(fixture.column->take_rows.size(),
+                      static_cast<size_t>(unresolved_count));
+        } else {
+            EXPECT_EQ(fixture.column->scans, 1);
+            EXPECT_EQ(fixture.column->takes, 0);
+            EXPECT_TRUE(fixture.column->prefetched_batches.empty());
+            // 81 rows cover chunks 0, 1, 2 (96 rows); chunks 3..9 stay unpinned.
+            EXPECT_EQ(fixture.column->pinned_chunks,
+                      (std::vector<int64_t>{0, 1, 2}));
         }
     }
 }
