@@ -49,6 +49,12 @@ Older workers can still return replacements.
 CDC replicates the logical schema change. Each cluster manages its physical
 files and policy independently.
 
+The storage transaction can replace a statistics entry but cannot delete
+its key. For each dropped field, DataCoord overwrites existing BM25, text
+index and JSON statistics entries with empty files and metadata. Milvus
+readers omit these empty entries. The previous revision retains its files.
+DataCoord subtracts recorded BM25 bytes from the active statistics size.
+
 ## Accounting and reclamation
 
 For a shared group measured at 40 MiB, hiding one column keeps 40 MiB in

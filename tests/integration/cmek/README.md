@@ -48,7 +48,7 @@ Failure scenarios inject an empty key at the Go plugin lookup selected by role, 
 
 ### Coverage and expected outcomes
 
-The entry-point tables generate **45 cases**, including successful paths and fault stages. Normal and unavailable-key variants use the same suite for each business path.
+The entry-point tables generate **47 cases**, including successful paths and fault stages. Normal and unavailable-key variants use the same suite for each business path.
 
 | Entry point | Cases | Paths exercised | Writer-key failure expectation |
 | --- | ---: | --- | --- |
@@ -56,7 +56,7 @@ The entry-point tables generate **45 cases**, including successful paths and fau
 | `TestKeyPropagationIndex` | 6 | Physical scalar builds under Storage V2 and V3, including a V3 default-value build for a field without a source file. | After the key returns, the same build IDs complete. While blocked, the tests verify task dispatch and object contents. |
 | `TestKeyPropagationImport` | 18 | Protocol V2 (8) and V3 (10); all four source/target encryption combinations. V3 includes reshard fragments and the separately dispatched final writer. | PreImport, Import and reshard cannot dispatch while blocked. The same tasks complete after restoration. Faults target encrypted outputs. |
 | `TestKeyPropagationCompaction` | 8 | V2/V3 Sort and Mix, including each plan's Text Stats. | Failed plan, no output segments or changed objects, and no key registration on the cold DataNode. |
-| `TestKeyPropagationSchema` | 5 | V3 column-group append followed by independent Text Stats; full rewrite after dropping a physical field. | Schema-task failures leave storage unchanged. The independent Text Stats task retries and recovers. |
+| `TestKeyPropagationSchema` | 7 | V3 append followed by independent Text Stats. Field removal with backfill preserves the segment ID and either projects the shared group or rewrites only its surviving columns. | Schema-task failures leave storage unchanged. The independent Text Stats task retries and recovers. |
 | `TestKeyPropagationJSONStats` | 2 | V2 independent JSON Stats, SHARED key-index slices, synchronous reload and exact query results. | No dispatch or changed objects; the same Stats tasks complete after restoration. |
 | `TestKeyPropagationAnalyzeAndClustering` | 2 | V3 Analyze reads encrypted input; clustering uses another cold DataNode. | The Analyze-fault case recovers through clustering. The clustering-fault case reports the missing key, leaves storage unchanged and produces no output segments. |
 

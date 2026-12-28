@@ -54,12 +54,12 @@ func (m *Meta) completeSchemaDrop(ctx context.Context, task *datapb.CompactionTa
 		return []*SegmentInfo{current}, metrics, nil
 	}
 	config := CreateStorageConfig()
-	groups, err := packed.ReadManifestColumnGroups(path, config)
+	groups, stats, err := packed.ReadManifestGroupsAndStats(path, config)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !packed.SameManifestPath(path, result.GetBaseManifest()) {
-		source, err := packed.ReadManifestColumnGroups(result.GetBaseManifest(), config)
+		source, _, err := packed.ReadManifestGroupsAndStats(result.GetBaseManifest(), config)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -71,6 +71,7 @@ func (m *Meta) completeSchemaDrop(ctx context.Context, task *datapb.CompactionTa
 	if err != nil {
 		return nil, nil, err
 	}
+	change.retireFieldStats(stats, result.GetManifestDelta().GetDroppedFieldIds())
 	base, version, err := packed.UnmarshalManifestPath(path)
 	if err != nil {
 		return nil, nil, err
@@ -119,11 +120,12 @@ func (m *Meta) completeSchemaDrop(ctx context.Context, task *datapb.CompactionTa
 }
 
 type schemaDrop struct {
-	updates     packed.ManifestUpdates
-	hasRewrites bool
-	retired     typeutil.Set[int64] // deleted fields and the old copies of rewritten fields
-	fileCount   int64
-	formats     []string
+	retiredStatsBytes int64
+	updates           packed.ManifestUpdates
+	hasRewrites       bool
+	retired           typeutil.Set[int64] // deleted fields and the old copies of rewritten fields
+	fileCount         int64
+	formats           []string
 }
 
 func planSchemaDrop(groups []packed.ColumnGroupEntry, schema *schemapb.CollectionSchema, result *datapb.CompactionSegment) (*schemaDrop, error) {
@@ -211,10 +213,34 @@ func planSchemaDrop(groups []packed.ColumnGroupEntry, schema *schemapb.Collectio
 	return change, nil
 }
 
+// DropColumn removes indexes but leaves file-backed statistics in Loon.
+// Overwrite only existing entries of truly dropped fields. Rewritten
+// survivors keep their stats because their values and row offsets are stable.
+func (d *schemaDrop) retireFieldStats(stats map[string]packed.ManifestStat, dropped []int64) {
+	for _, id := range dropped {
+		suffix := "." + strconv.FormatInt(id, 10)
+		for _, prefix := range []string{"bm25", "text_index", "json_stats"} {
+			key := prefix + suffix
+			stat, ok := stats[key]
+			if !ok {
+				continue
+			}
+			d.updates.Stats = append(d.updates.Stats, packed.StatEntry{Key: key})
+			// Only BM25 and bloom filters contribute to StatsBinlogSize.
+			if prefix == "bm25" {
+				if size, err := strconv.ParseInt(stat.Metadata["memory_size"], 10, 64); err == nil && size > 0 {
+					d.retiredStatsBytes += size
+				}
+			}
+		}
+	}
+}
+
 // projectStats first retires old group measurements, then merges the worker's
 // increment. Both steps run on the locked clone of the latest segment.
 func (d *schemaDrop) projectStats(ctx context.Context, segment *SegmentInfo, result *datapb.CompactionSegment) error {
 	stats := copyStatistics(segment.EnsureStats())
+	stats.StatsBinlogSize = max(0, stats.StatsBinlogSize-d.retiredStatsBytes)
 	stats.InsertBinlogCount = d.fileCount
 	stats.Formats = slices.Clone(d.formats)
 	for id := range d.retired {
