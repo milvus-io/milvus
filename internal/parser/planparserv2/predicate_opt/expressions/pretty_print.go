@@ -88,7 +88,18 @@ func writePrettyLabel(out *strings.Builder, expression Expression) {
 	switch node := expression.(type) {
 	case *LiteralExpression:
 		out.WriteString("LiteralExpression value=")
-		writePrettyValue(out, node.Value())
+		if node.TemplateVariableName() != "" {
+			out.WriteString("<redacted>")
+		} else {
+			writePrettyValue(out, node.Value())
+		}
+	case *TextMatchExpression:
+		out.WriteString("TextMatchExpression op=")
+		out.WriteString(node.Op().String())
+		out.WriteString(" field_id=")
+		out.WriteString(strconv.FormatInt(node.Reference().FieldID(), 10))
+		out.WriteString(" options=")
+		out.WriteString(strconv.Itoa(len(node.extraValues)))
 	case *ReferenceExpression:
 		out.WriteString("ReferenceExpression name=")
 		out.WriteString(strconv.QuoteToASCII(node.DisplayName()))

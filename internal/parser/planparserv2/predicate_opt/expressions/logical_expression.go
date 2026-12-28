@@ -88,8 +88,7 @@ func (e *LogicalExpression) ChildAt(index int) Expression {
 	return e.children[index]
 }
 
-// Preserves the operator and complete result Type; unchanged operand pointers reuse the receiver.
-// Rebuilt nodes adopt the caller's children slice, which the caller must not mutate afterward.
+// Reuse the receiver for unchanged operands and copy the slice on rebuild.
 func (e *LogicalExpression) WithChildren(children []Expression) (Expression, error) {
 	if (e.operator == Not && len(children) != 1) || (e.operator != Not && len(children) < 2) {
 		return nil, &ExpressionError{category: IncompatibleChildren, cause: merr.Wrap(merr.ErrServiceUnimplemented, "predicate_opt: logical operand count does not match operator")}
@@ -118,7 +117,7 @@ func (e *LogicalExpression) WithChildren(children []Expression) (Expression, err
 	if unchanged {
 		return e, nil
 	}
-	return &LogicalExpression{typ: typ, operator: e.operator, children: children}, nil
+	return &LogicalExpression{typ: typ, operator: e.operator, children: append([]Expression(nil), children...)}, nil
 }
 
 // Compares operator, complete Type and ordered operands independently of native encoding.

@@ -84,9 +84,12 @@ func TestLogicalRebuilding(t *testing.T) {
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, IncompatibleChildren, failure.Category())
 	}
-	// Exporting a rebuilt expression reflects its children without changing the original.
-	changed, err := same.WithChildren([]Expression{b, a})
+	// Reusing the caller's scratch slice must not change the rebuilt predicate.
+	scratch := []Expression{b, a}
+	changed, err := same.WithChildren(scratch)
 	require.NoError(t, err)
+	scratch[0] = a
+	require.Same(t, b, changed.ChildAt(0))
 	exported, err := changed.ToExpr()
 	require.NoError(t, err)
 	require.Equal(t, planpb.UnaryExpr_Not, exported.GetBinaryExpr().Left.GetUnaryExpr().Op)

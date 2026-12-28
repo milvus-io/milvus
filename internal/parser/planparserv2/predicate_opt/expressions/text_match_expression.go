@@ -84,9 +84,9 @@ func (e *TextMatchExpression) Equal(other Expression) bool {
 	return true
 }
 
-// Describes the operator, column, literal and option count without traversing native metadata.
+// Omit query text and option values from diagnostics.
 func (e *TextMatchExpression) String() string {
-	return fmt.Sprintf("text_match(%s, %q, op=%s, options=%d)", e.reference, e.literal, e.op, len(e.extraValues))
+	return fmt.Sprintf("text_match(field_id=%d, op=%s, options=%d)", e.reference.FieldID(), e.op, len(e.extraValues))
 }
 
 // Exports a native UnaryRangeExpr sharing the reference's column and the retained execution options.

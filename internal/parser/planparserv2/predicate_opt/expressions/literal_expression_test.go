@@ -82,6 +82,40 @@ func TestTemplateLiteralExpression(t *testing.T) {
 	require.Equal(t, int64(7), exported.GetValueExpr().GetValue().GetInt64Val())
 }
 
+// Bound values belong in the native plan, not in diagnostics.
+func TestTemplateLiteralDiagnostics(t *testing.T) {
+	const secret = "private-bound-value"
+	value := semantics.NewVarChar(semantics.NewVarCharType(nil, false), secret)
+	bound := NewTemplateLiteralExpression(value, "name")
+	plain := NewLiteralExpression(value)
+	for _, render := range []func(Expression) string{Expression.String, PrettyPrint} {
+		require.Contains(t, render(plain), secret)
+		require.NotContains(t, render(bound), secret)
+		require.Contains(t, render(bound), "<redacted>")
+	}
+	native, err := bound.ToExpr()
+	require.NoError(t, err)
+	require.Equal(t, "name", native.GetValueExpr().GetTemplateVariableName())
+	require.Equal(t, secret, native.GetValueExpr().GetValue().GetStringVal())
+}
+
+// A NULL Boolean must not turn into false before negation.
+func TestNullBooleanExport(t *testing.T) {
+	value := semantics.NewNull(semantics.BoolTypeNullable)
+	if assertions.Enabled {
+		require.Panics(t, func() { NewLiteralExpression(value) })
+		return
+	}
+	literal := NewLiteralExpression(value)
+	for _, expr := range []Expression{literal, NewLogicalExpression(Not, []Expression{literal})} {
+		native, err := expr.ToExpr()
+		require.Nil(t, native)
+		var failure *ExpressionError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, UnsupportedExpression, failure.Category())
+	}
+}
+
 // Verify composite constants remain leaves and unsupported content is refused before native export.
 func TestLiteralEncoding(t *testing.T) {
 	arrayType := semantics.NewArrayType(semantics.Int64TypeNullable, false)

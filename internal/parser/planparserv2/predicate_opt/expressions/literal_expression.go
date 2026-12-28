@@ -102,20 +102,25 @@ func (e *LiteralExpression) Equal(other Expression) bool {
 	return ok && e.templateVariableName == literal.templateVariableName && e.value.Equal(literal.value)
 }
 
-// Returns typed diagnostic content, not serialization.
-func (e *LiteralExpression) String() string { return e.value.String() }
+// Hide template-bound values while retaining their type.
+func (e *LiteralExpression) String() string {
+	if e.templateVariableName != "" {
+		return e.typ.String() + "(<redacted>)"
+	}
+	return e.value.String()
+}
 
 // Encodes Boolean constants as predicates and borrows native values for other literals.
 func (e *LiteralExpression) ToExpr() (*planpb.Expr, error) {
+	if !LiteralEncodable(e.value) {
+		return nil, unsupportedLiteral("literal has no supported native encoding")
+	}
 	if e.typ.Kind() == schemapb.DataType_Bool {
 		result := &planpb.Expr{Expr: &planpb.Expr_AlwaysTrueExpr{AlwaysTrueExpr: &planpb.AlwaysTrueExpr{}}}
 		if !e.value.Bool() {
 			result = &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: result}}}
 		}
 		return result, nil
-	}
-	if !LiteralEncodable(e.value) {
-		return nil, unsupportedLiteral("literal has no supported native encoding")
 	}
 	return &planpb.Expr{Expr: &planpb.Expr_ValueExpr{ValueExpr: &planpb.ValueExpr{Value: e.value.GetGenericValue(), TemplateVariableName: e.templateVariableName}}}, nil
 }

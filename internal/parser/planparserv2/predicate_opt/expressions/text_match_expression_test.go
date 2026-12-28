@@ -55,6 +55,19 @@ func TestTextMatchExpression(t *testing.T) {
 	require.Equal(t, IncompatibleChildren, failure.Category())
 }
 
+// Diagnostics identify the operation without printing query text or option values.
+func TestTextMatchDiagnostics(t *testing.T) {
+	node := NewTextMatchExpression(planpb.OpType_TextMatch, textMatchReference(t, 101, true),
+		"private-query", []*planpb.GenericValue{textMatchOption("private-option")})
+	for _, output := range []string{node.String(), PrettyPrint(node)} {
+		require.Contains(t, output, "op=TextMatch")
+		require.Contains(t, output, "field_id=101")
+		require.Contains(t, output, "options=1")
+		require.NotContains(t, output, "private-query")
+		require.NotContains(t, output, "private-option")
+	}
+}
+
 // Verify export shares the retained options and reproduces the reference column under the immutability contract.
 func TestTextMatchExport(t *testing.T) {
 	reference := textMatchReference(t, 101, true)
