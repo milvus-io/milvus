@@ -41,6 +41,7 @@
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "indexbuilder/JsonBuildMaterializer.h"
 #include "knowhere/build_scheduler.h"
 #include "simdjson/padded_string.h"
 
@@ -1204,6 +1205,51 @@ TEST(JsonProjectedHybridIndexBuilderTest,
         ExpectHits(pred->In(1, &key), arr_rows.size(), {0});
         ExpectHits(nulls->IsNotNull(), arr_rows.size(), {0});
     }
+}
+
+TEST(JsonProjectedHybridIndexBuilderTest,
+     ResolvedMemberAllocationFailureThrowsMemAllocateFailed) {
+    simdjson::dom::parser parser;
+
+    // simdjson::padded_string uses new (std::nothrow) and leaves data()==nullptr
+    // and size()==0 on allocation failure; that must surface as retriable
+    // MemAllocateFailed (2034) rather than DataFormatBroken (2024).
+    const simdjson::padded_string alloc_failed;
+    ExpectSegcoreError(ErrorCode::MemAllocateFailed, [&] {
+        static_cast<void>(indexbuilder::detail::ParseResolvedJsonMember(
+            parser, R"("right")", alloc_failed));
+    });
+
+    // A truncated padded buffer must also report MemAllocateFailed.
+    const simdjson::padded_string truncated("x", 1);
+    ExpectSegcoreError(ErrorCode::MemAllocateFailed, [&] {
+        static_cast<void>(indexbuilder::detail::ParseResolvedJsonMember(
+            parser, R"("right")", truncated));
+    });
+
+    // A valid padded buffer parses cleanly and preserves the member value.
+    const std::string_view valid_member = R"("right")";
+    const simdjson::padded_string valid_padded(valid_member);
+    const auto element = indexbuilder::detail::ParseResolvedJsonMember(
+        parser, valid_member, valid_padded);
+    ASSERT_EQ(element.type(), simdjson::dom::element_type::STRING);
+    EXPECT_EQ(element.get_string().value(), "right");
+
+    // Genuine malformed JSON (both with and without backslashes) must continue
+    // to raise DataFormatBroken (2024).
+    const simdjson::padded_string bad_padded("{bad", 4);
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(indexbuilder::detail::ParseResolvedJsonMember(
+            parser, "{bad", bad_padded));
+    });
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(
+            BuildProjectedIndex({"{bad"}, DataType::VARCHAR, "VARCHAR", "/a"));
+    });
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(BuildProjectedIndex(
+            {R"({"a":"x\ny", bad})"}, DataType::VARCHAR, "VARCHAR", "/a"));
+    });
 }
 
 }  // namespace

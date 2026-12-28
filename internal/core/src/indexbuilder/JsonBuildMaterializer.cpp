@@ -328,15 +328,11 @@ Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
         if (raw_slice.error() != simdjson::SUCCESS) {
             return {RowPresence::NoValue, std::nullopt};
         }
+        const auto raw_member = raw_slice.value_unsafe();
+        const simdjson::padded_string padded_member(raw_member);
         thread_local simdjson::dom::parser member_parser;
-        auto parsed = member_parser.parse(
-            simdjson::padded_string(raw_slice.value_unsafe()));
-        if (parsed.error() != simdjson::SUCCESS) {
-            ThrowInfo(SimdjsonParseErrorToErrorCode(parsed.error()),
-                      "failed to parse resolved json member: {}",
-                      simdjson::error_message(parsed.error()));
-        }
-        element = parsed.value_unsafe();
+        element = detail::ParseResolvedJsonMember(
+            member_parser, raw_member, padded_member);
     }
     if (element.is_null()) {
         return {RowPresence::JsonNull, element};
@@ -871,6 +867,30 @@ CreateBuilder(const index::IndexFamily& family,
 }
 
 }  // namespace
+
+namespace detail {
+
+simdjson::dom::element
+ParseResolvedJsonMember(simdjson::dom::parser& parser,
+                        std::string_view raw_member,
+                        const simdjson::padded_string& padded_member) {
+    if (padded_member.data() == nullptr ||
+        padded_member.size() != raw_member.size()) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "failed to allocate padded buffer for resolved json member "
+                  "(size={})",
+                  raw_member.size());
+    }
+    auto parsed = parser.parse(padded_member);
+    if (parsed.error() != simdjson::SUCCESS) {
+        ThrowInfo(SimdjsonParseErrorToErrorCode(parsed.error()),
+                  "failed to parse resolved json member: {}",
+                  simdjson::error_message(parsed.error()));
+    }
+    return parsed.value_unsafe();
+}
+
+}  // namespace detail
 
 BuildInputMaterializerPtr
 MakeJsonBuildMaterializer(DataType value_type,
