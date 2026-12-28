@@ -913,6 +913,9 @@ func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, bu
 	if err != nil {
 		return nil, err
 	}
+	if r.sourceEncryption.Encrypted && typeutil.HasTextField(readSchema) {
+		return nil, merr.WrapErrOperationNotSupportedMsg("CMEK-protected snapshot-source import does not support TEXT/LOB fields")
+	}
 	if err := charge(int64(len(present))*32 + int64(proto.Size(readSchema))*2 + int64(len(readSchema.GetFields())+len(readSchema.GetStructArrayFields()))*256); err != nil {
 		return nil, err
 	}
