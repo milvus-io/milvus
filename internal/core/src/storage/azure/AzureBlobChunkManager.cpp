@@ -246,14 +246,12 @@ AzureBlobChunkManager::GetObjectBuffer(const std::string& bucket_name,
             context.WithDeadline(std::chrono::system_clock::now() +
                                  std::chrono::milliseconds(requestTimeoutMs_));
     }
-    auto block_blob_client =
-    client->GetBlobContainerClient(bucket_name)
-        .GetBlockBlobClient(object_name);
+    auto block_blob_client = client_->GetBlobContainerClient(bucket_name)
+                                 .GetBlockBlobClient(object_name);
 
-	auto downloadResponse =
-		block_blob_client.Download(downloadOptions, context);
-
-	auto bodyStream = downloadResponse.Value.BodyStream.get();
+    auto downloadResponse =
+        block_blob_client.Download(downloadOptions, context);
+    auto bodyStream = downloadResponse.Value.BodyStream.get();
     uint64_t totalBytesRead = 0;
     uint64_t bytesRead = 0;
     do {
