@@ -170,6 +170,25 @@ func ValidateCollectionName(collName string) error {
 	return ValidateCollectionNameOrAlias(collName, "name")
 }
 
+// validateNoRawDataOutputFields checks the client projection before planning
+// adds any internal sort, filter, or rerank dependencies.
+func validateNoRawDataOutputFields(outputFields []string, schema *schemapb.CollectionSchema) error {
+	if len(outputFields) == 0 || !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil
+	}
+	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
+	locator := typeutil.GetFieldByName(schema, common.SourceLocationFieldName)
+	hasLocator := typeutil.IsSourceLocationField(schema, locator)
+	for _, field := range outputFields {
+		name := strings.TrimSpace(field)
+		if (pk != nil && name == pk.GetName()) || (hasLocator && name == locator.GetName()) {
+			continue
+		}
+		return merr.WrapErrParameterInvalidMsg("no-raw-data mode allows only the primary key and %s in output_fields, got %q", common.SourceLocationFieldName, field)
+	}
+	return nil
+}
+
 // return value.
 func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
 	var primaryFieldName string

@@ -19,12 +19,14 @@ package rootcoord
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	streamingbroadcaster "github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -36,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.CreateCollectionRequest) error {
@@ -60,11 +63,30 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 		req.NumPartitions = int64(1)
 	}
 
-	broadcaster, err := c.startBroadcastWithCollectionLock(ctx, req.GetDbName(), req.GetCollectionName())
+	mode, err := common.GetExternalCollectionNoRawDataMode(req.GetProperties())
 	if err != nil {
 		return err
 	}
+
+	const topologyConflict = "no-raw-data mode is not supported on a cluster with a replication topology"
+	broadcaster, err := c.startBroadcastWithCollectionLock(ctx, req.GetDbName(), req.GetCollectionName())
+	if err != nil {
+		if mode == "true" && errors.Is(err, streamingbroadcaster.ErrNotPrimary) {
+			return merr.WrapErrParameterInvalidMsg(topologyConflict)
+		}
+		return err
+	}
 	defer broadcaster.Close()
+
+	if mode == "true" {
+		hasTopology, err := hasCrossClusterTopology(ctx)
+		if err != nil {
+			return err
+		}
+		if hasTopology {
+			return merr.WrapErrParameterInvalidMsg(topologyConflict)
+		}
+	}
 
 	// prepare and validate the creation collection message.
 	createCollectionTask := createCollectionTask{
@@ -109,6 +131,22 @@ func (c *DDLCallback) createCollectionV1AckCallback(ctx context.Context, result 
 	msg := result.Message
 	header := msg.Header()
 	body := msg.MustBody()
+	mode, err := common.GetExternalCollectionNoRawDataMode(body.GetCollectionSchema().GetProperties())
+	if err != nil {
+		return merr.WrapErrDataIntegrityMsg("invalid %s in CreateCollection WAL for collection %d", common.ExternalCollectionNoRawDataModeKey, header.GetCollectionId())
+	}
+	if mode == "true" {
+		if msg.ReplicateHeader() != nil {
+			return merr.WrapErrDataIntegrityMsg("replicated CreateCollection cannot enable no-raw-data mode")
+		}
+		hasTopology, err := hasCrossClusterTopology(ctx)
+		if err != nil {
+			return err
+		}
+		if hasTopology {
+			return merr.WrapErrDataIntegrityMsg("cannot apply no-raw-data collection creation with a replication topology")
+		}
+	}
 	for vchannel, result := range result.Results {
 		if !funcutil.IsControlChannel(vchannel) {
 			// create shard info when virtual channel is created.
@@ -127,6 +165,69 @@ func (c *DDLCallback) createCollectionV1AckCallback(ctx context.Context, result 
 		ce.OptLPCMCollectionName(body.CollectionName),
 		ce.OptLPCMCollectionID(header.CollectionId),
 		ce.OptLPCMMsgType(commonpb.MsgType_CreateCollection)))
+}
+
+func hasCrossClusterTopology(ctx context.Context) (bool, error) {
+	b, err := balance.GetWithContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	assignment, err := b.GetLatestChannelAssignment()
+	if err != nil {
+		return false, err
+	}
+	if assignment == nil {
+		return false, merr.WrapErrServiceNotReadyMsg("latest channel assignment is unavailable")
+	}
+	return len(assignment.ReplicateConfiguration.GetCrossClusterTopology()) != 0, nil
+}
+
+// HasNoRawDataCollections scans retained metadata after RootCoord initialization.
+func (c *Core) HasNoRawDataCollections(ctx context.Context) (bool, error) {
+	dbs, err := c.meta.ListDatabases(ctx, typeutil.MaxTimestamp)
+	if err != nil {
+		return false, err
+	}
+	for _, db := range dbs {
+		collections, err := c.meta.ListCollections(ctx, db.Name, typeutil.MaxTimestamp, false)
+		if err != nil {
+			return false, err
+		}
+		for _, collection := range collections {
+			switch collection.State {
+			case etcdpb.CollectionState_CollectionDropping, etcdpb.CollectionState_CollectionDropped:
+				continue
+			case etcdpb.CollectionState_CollectionCreating, etcdpb.CollectionState_CollectionCreated:
+			default:
+				return false, merr.WrapErrDataIntegrityMsg("unknown state %d for collection %d", collection.State, collection.CollectionID)
+			}
+			mode, err := common.GetExternalCollectionNoRawDataMode(collection.Properties)
+			if err != nil {
+				return false, merr.WrapErrDataIntegrityMsg("invalid %s in collection %d", common.ExternalCollectionNoRawDataModeKey, collection.CollectionID)
+			}
+			if mode == "true" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// ValidateRecoveredNoRawDataReplication runs after metadata is recovered and
+// before the coordinator serves requests or applies recovered topology changes.
+func (c *Core) ValidateRecoveredNoRawDataReplication(ctx context.Context) error {
+	hasTopology, err := hasCrossClusterTopology(ctx)
+	if err != nil || !hasTopology {
+		return err
+	}
+	hasMode, err := c.HasNoRawDataCollections(ctx)
+	if err != nil {
+		return err
+	}
+	if hasMode {
+		return merr.WrapErrDataIntegrityMsg("recovered replication topology conflicts with an existing no-raw-data collection")
+	}
+	return nil
 }
 
 func (c *DDLCallback) createCollectionShard(ctx context.Context, header *message.CreateCollectionMessageHeader, body *message.CreateCollectionRequest, vchannel string, appendResult *message.AppendResult) error {

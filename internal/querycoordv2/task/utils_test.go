@@ -1001,6 +1001,51 @@ func (s *UtilsSuite) TestWaitRechecksDoneWhenContextDone() {
 		"Wait never reported the task outcome across 100 iterations; the recheck in the ctx.Done() branch may be missing")
 }
 
+func (s *UtilsSuite) TestNoRawDataSourceLocationSkipsCollectionMmapAndWarmup() {
+	makeSchema := func() *schemapb.CollectionSchema {
+		return &schemapb.CollectionSchema{
+			Name:           "no_raw_ext",
+			ExternalSource: "s3://bucket/prefix",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+			},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+				{FieldID: 101, Name: "tag", ExternalField: "tag", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+				{FieldID: 102, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}}},
+				{FieldID: 103, Name: "vec", ExternalField: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+			},
+		}
+	}
+
+	for _, mmapVal := range []string{"true", "false"} {
+		schema := ApplyCollectionMmapSetting(makeSchema(), []*commonpb.KeyValuePair{
+			{Key: common.MmapEnabledKey, Value: mmapVal},
+		})
+		s.Len(schema.Fields[2].TypeParams, 1)
+		s.Equal(common.MaxLengthKey, schema.Fields[2].TypeParams[0].Key)
+		s.Equal("8192", schema.Fields[2].TypeParams[0].Value)
+		s.True(common.FieldHasMmapKey(schema, 101))
+		s.True(common.FieldHasMmapKey(schema, 103))
+	}
+
+	schema := applyCollectionWarmupSetting(makeSchema(), []*commonpb.KeyValuePair{
+		{Key: common.WarmupScalarFieldKey, Value: common.WarmupSync},
+	})
+	s.Len(schema.Fields[2].TypeParams, 1)
+	s.Equal(common.MaxLengthKey, schema.Fields[2].TypeParams[0].Key)
+	s.True(common.FieldHasWarmupKey(schema, 101))
+
+	key := paramtable.Get().QueryCoordCfg.AutoWarmupForNonPKIsolationCollection.Key
+	paramtable.Get().Save(key, "true")
+	defer paramtable.Get().Reset(key)
+	autoSchema := applyCollectionWarmupSetting(makeSchema(), nil)
+	s.Len(autoSchema.Fields[2].TypeParams, 1)
+	s.Equal(common.MaxLengthKey, autoSchema.Fields[2].TypeParams[0].Key)
+	s.True(common.FieldHasWarmupKey(autoSchema, 101))
+}
+
 func TestUtils(t *testing.T) {
 	suite.Run(t, new(UtilsSuite))
 }

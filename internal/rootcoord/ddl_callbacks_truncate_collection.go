@@ -42,6 +42,14 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 	if err != nil {
 		return err
 	}
+	schema := coll.ToCollectionSchemaPB()
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema, "truncate collection"); err != nil {
+		return err
+	}
+	if typeutil.IsExternalCollection(schema) {
+		return merr.WrapErrParameterInvalidMsg(
+			"truncate is not supported on external collections; use RefreshExternalCollection to refresh the data view, or DropCollection to remove it")
+	}
 
 	header := &messagespb.TruncateCollectionMessageHeader{
 		DbId:         coll.DBID,

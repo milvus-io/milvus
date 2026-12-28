@@ -69,6 +69,8 @@ struct LoadIndexInfo {
         warmup_policy;  // "disable", "sync", or "async"; empty means use global config
     std::string shard;
     std::optional<LoadResourceRequest> load_resource_request;
+    bool no_raw_data_mode{false};
+    bool no_raw_data_ttl{false};
 
     // Default constructor
     LoadIndexInfo() = default;
@@ -106,7 +108,9 @@ struct LoadIndexInfo {
           dim(other.dim),
           warmup_policy(other.warmup_policy),
           shard(other.shard),
-          load_resource_request(other.load_resource_request) {
+          load_resource_request(other.load_resource_request),
+          no_raw_data_mode(other.no_raw_data_mode),
+          no_raw_data_ttl(other.no_raw_data_ttl) {
     }
 
     // Copy assignment operator
@@ -140,6 +144,8 @@ struct LoadIndexInfo {
             warmup_policy = other.warmup_policy;
             shard = other.shard;
             load_resource_request = other.load_resource_request;
+            no_raw_data_mode = other.no_raw_data_mode;
+            no_raw_data_ttl = other.no_raw_data_ttl;
         }
         return *this;
     }

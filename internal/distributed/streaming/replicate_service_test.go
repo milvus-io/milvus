@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -19,8 +21,10 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/mock_client"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/mock_handler"
+	streamingclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -31,6 +35,70 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type (
+	noRawDataReplicateClient     struct{ streamingclient.Client }
+	noRawDataReplicateAssignment struct {
+		streamingclient.AssignmentService
+	}
+)
+
+func TestNoRawDataIncomingCreateCollection(t *testing.T) {
+	config := replicateutil.MustNewConfigHelper("by-dev", &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "primary", Pchannels: []string{"primary-rootcoord-dml_0", "primary-rootcoord-dml_1"}},
+			{ClusterId: "by-dev", Pchannels: []string{"by-dev-rootcoord-dml_0", "by-dev-rootcoord-dml_1"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "primary", TargetClusterId: "by-dev"}},
+	})
+	getAssignment := mockey.Mock((*noRawDataReplicateClient).Assignment).Return(&noRawDataReplicateAssignment{}).Build()
+	defer getAssignment.UnPatch()
+	getConfig := mockey.Mock((*noRawDataReplicateAssignment).GetReplicateConfiguration).Return(config, nil).Build()
+	defer getConfig.UnPatch()
+	for _, tc := range []struct {
+		name     string
+		modes    []string
+		rejected bool
+	}{
+		{name: "enabled", modes: []string{"true"}, rejected: true},
+		{name: "ambiguous", modes: []string{"false", "true"}, rejected: true},
+		{name: "disabled", modes: []string{"false"}},
+		{name: "absent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replicated := createReplicateCreateCollectionMessages()[0]
+			create := message.MustAsMutableCreateCollectionMessageV1(replicated)
+			body := create.MustBody()
+			schema := &schemapb.CollectionSchema{}
+			require.NoError(t, proto.Unmarshal(body.GetSchema(), schema))
+			for _, mode := range tc.modes {
+				schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: mode})
+			}
+			body.Schema = nil
+			body.CollectionSchema = schema
+			create.OverwriteBody(body)
+			appendToWAL := mockey.Mock((*walAccesserImpl).appendReplicateMessageToWAL).Return(&types.AppendResult{}, nil).Build()
+			defer appendToWAL.UnPatch()
+			rs := &replicateService{walAccesserImpl: &walAccesserImpl{
+				lifetime: typeutil.NewLifetime(), clusterID: "by-dev", streamingCoordClient: &noRawDataReplicateClient{},
+			}}
+
+			sourceVChannel := replicated.VChannel()
+			_, err := rs.Append(t.Context(), replicated)
+			if tc.rejected {
+				require.Error(t, err)
+				require.True(t, status.AsStreamingError(err).IsReplicateViolation())
+				require.Zero(t, appendToWAL.Times())
+				require.Equal(t, sourceVChannel, replicated.VChannel())
+				require.Equal(t, body.PhysicalChannelNames, create.MustBody().GetPhysicalChannelNames())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, appendToWAL.Times())
+				require.Equal(t, strings.Replace(sourceVChannel, "primary", "by-dev", 1), replicated.VChannel())
+			}
+		})
+	}
+}
 
 func TestReplicateService(t *testing.T) {
 	c := mock_client.NewMockClient(t)

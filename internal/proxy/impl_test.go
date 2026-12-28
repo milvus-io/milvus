@@ -53,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -3803,65 +3804,111 @@ func TestHybridSearchRequestExprLogger_String(t *testing.T) {
 
 func TestProxy_BatchUpdateManifest(t *testing.T) {
 	t.Run("unhealthy", func(t *testing.T) {
-		mockey.PatchConvey("TestProxy_BatchUpdateManifest_unhealthy", t, func() {
-			metaCache := &MetaCache{}
-			mockey.Mock(metaCache.GetCollectionID).To(func(ctx context.Context, dbName, collectionName string) (UniqueID, error) {
-				return UniqueID(0), nil
-			}).Build()
-			mockey.Mock(metaCache.RemoveDatabase).To(func(ctx context.Context, dbName string) {}).Build()
+		metaCache := &MetaCache{}
+		mID := mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+			return UniqueID(0), nil
+		}).Build()
+		defer mID.UnPatch()
+		mRemoveDB := mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+		defer mRemoveDB.UnPatch()
+		mInit := mockey.Mock(paramtable.Init).Return().Build()
+		defer mInit.UnPatch()
+		mSave := mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+		defer mSave.UnPatch()
 
-			mockey.Mock(paramtable.Init).Return().Build()
-			mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+		node := createTestProxy()
+		node.setMetaCache(metaCache)
+		defer node.sched.Close()
 
-			node := createTestProxy()
-			node.setMetaCache(metaCache)
-			defer node.sched.Close()
-
-			node.UpdateStateCode(commonpb.StateCode_Abnormal)
-			resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
-				CollectionName: "test_collection",
-				Items: []*milvuspb.BatchUpdateManifestItem{
-					{SegmentId: 1, ManifestVersion: 10},
-				},
-			})
-
-			assert.NoError(t, err)
-			assert.ErrorIs(t, merr.Error(resp), merr.ErrServiceNotReady)
+		node.UpdateStateCode(commonpb.StateCode_Abnormal)
+		resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
+			CollectionName: "test_collection",
+			Items: []*milvuspb.BatchUpdateManifestItem{
+				{SegmentId: 1, ManifestVersion: 10},
+			},
 		})
+
+		assert.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp), merr.ErrServiceNotReady)
 	})
 
 	t.Run("success", func(t *testing.T) {
-		mockey.PatchConvey("TestProxy_BatchUpdateManifest_success", t, func() {
-			metaCache := &MetaCache{}
-			mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
-				return UniqueID(100), nil
-			}).Build()
-			mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+		metaCache := &MetaCache{}
+		mID := mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+			return UniqueID(100), nil
+		}).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*MetaCache).GetCollectionSchema).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (*schemaInfo, error) {
+			return &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{Name: collectionName}}, nil
+		}).Build()
+		defer mSchema.UnPatch()
+		mRemoveDB := mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+		defer mRemoveDB.UnPatch()
+		mInit := mockey.Mock(paramtable.Init).Return().Build()
+		defer mInit.UnPatch()
+		mSave := mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+		defer mSave.UnPatch()
 
-			mockey.Mock(paramtable.Init).Return().Build()
-			mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+		node := createTestProxy()
+		node.setMetaCache(metaCache)
+		defer node.sched.Close()
 
-			node := createTestProxy()
-			node.setMetaCache(metaCache)
-			defer node.sched.Close()
+		mixcoord := &grpcmixcoordclient.Client{}
+		node.mixCoord = mixcoord
+		mBatch := mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+			return merr.Success(), nil
+		}).Build()
+		defer mBatch.UnPatch()
 
-			mixcoord := &grpcmixcoordclient.Client{}
-			node.mixCoord = mixcoord
-			mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
-				return merr.Success(), nil
-			}).Build()
-
-			resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
-				CollectionName: "test_collection",
-				Items: []*milvuspb.BatchUpdateManifestItem{
-					{SegmentId: 1, ManifestVersion: 10},
-					{SegmentId: 2, ManifestVersion: 20},
-				},
-			})
-
-			assert.NoError(t, err)
-			assert.True(t, merr.Ok(resp))
+		resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
+			CollectionName: "test_collection",
+			Items: []*milvuspb.BatchUpdateManifestItem{
+				{SegmentId: 1, ManifestVersion: 10},
+				{SegmentId: 2, ManifestVersion: 20},
+			},
 		})
+
+		assert.NoError(t, err)
+		assert.True(t, merr.Ok(resp))
+	})
+
+	t.Run("frozen_no_raw_data_rejected", func(t *testing.T) {
+		metaCache := &MetaCache{}
+		mID := mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+			return UniqueID(100), nil
+		}).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*MetaCache).GetCollectionSchema).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (*schemaInfo, error) {
+			return &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{
+				Name:           collectionName,
+				ExternalSource: "s3://bucket/prefix",
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+				},
+			}}, nil
+		}).Build()
+		defer mSchema.UnPatch()
+		mRemoveDB := mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+		defer mRemoveDB.UnPatch()
+		mInit := mockey.Mock(paramtable.Init).Return().Build()
+		defer mInit.UnPatch()
+		mSave := mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+		defer mSave.UnPatch()
+
+		node := createTestProxy()
+		node.setMetaCache(metaCache)
+		defer node.sched.Close()
+
+		resp, err := node.BatchUpdateManifest(context.Background(), &milvuspb.BatchUpdateManifestRequest{
+			CollectionName: "frozen_collection",
+			Items: []*milvuspb.BatchUpdateManifestItem{
+				{SegmentId: 1, ManifestVersion: 10},
+			},
+		})
+
+		assert.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp), merr.ErrParameterInvalid)
 	})
 }
 
@@ -4446,4 +4493,139 @@ func TestRegisterRestRouterOnlyPublishesConsolePaths(t *testing.T) {
 				"the metrics-port gate classifies console routes by",
 			route.Method, route.Path)
 	}
+}
+
+func TestNoRawDataSearchByPKProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, field string
+		reject            bool
+	}{
+		{name: "reject vector projection before lookup", mode: "true", field: "vec", reject: true},
+		{name: "explicit locator", mode: "true", field: common.SourceLocationFieldName},
+		{name: "ordinary output with mode false", mode: "false", field: "vec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := searchByPKTestSchema(false)
+			schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}}
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+				FieldID: 102, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: fmt.Sprint(common.SourceLocationMaxLength)}},
+			})
+			collection := &collectionInfo{CollID: 1, Schema: mustNewSchemaInfo(schema)}
+			getCollection := mockey.Mock((*MetaCache).GetCollectionInfo).Return(collection, nil).Build()
+			defer getCollection.UnPatch()
+
+			node := &Proxy{metaCache: &MetaCache{}}
+			request := searchByPKRequest([]int64{1})
+			request.OutputFields = []string{tc.field}
+			preflight, err := node.preflightSearchByPK(context.Background(), request)
+			if tc.reject {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "no-raw-data mode")
+				require.Nil(t, preflight)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, collection, preflight.collectionInfo)
+		})
+	}
+}
+
+func TestNoRawDataSearchByPKPreflightRejectsDisallowedOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*milvuspb.SearchRequest)
+	}{
+		{
+			name: "aggregation",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.SearchAggregation = &commonpb.SearchAggregationSpec{Fields: []string{"id"}, Size: 1}
+			},
+		},
+		{
+			name: "highlighter",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.Highlighter = &commonpb.Highlighter{Type: commonpb.HighlightType_Semantic}
+			},
+		},
+		{
+			name: "group_by_field",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: GroupByFieldKey, Value: "id"})
+			},
+		},
+		{
+			name: "order_by_source_location",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: common.SourceLocationFieldName})
+			},
+		},
+		{
+			name: "dsl_referencing_source_location",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.Dsl = common.SourceLocationFieldName + ` == "s3://bucket/a#row=0"`
+				req.DslType = commonpb.DslType_BoolExprV1
+			},
+		},
+		{
+			name: "dsl_referencing_source_location_omitted_dsl_type",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.Dsl = common.SourceLocationFieldName + ` == "s3://bucket/a#row=0"`
+				req.DslType = commonpb.DslType_Dsl
+			},
+		},
+		{
+			name: "function_score_referencing_source_location",
+			mutate: func(req *milvuspb.SearchRequest) {
+				req.FunctionScore = &schemapb.FunctionScore{
+					Functions: []*schemapb.FunctionSchema{{
+						Name:            "decay_loc",
+						Type:            schemapb.FunctionType_Rerank,
+						InputFieldNames: []string{common.SourceLocationFieldName},
+						Params:          []*commonpb.KeyValuePair{{Key: "reranker", Value: "decay"}},
+					}},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := searchByPKTestSchema(false)
+			schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+				FieldID: 102, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: fmt.Sprint(common.SourceLocationMaxLength)}},
+			})
+			collection := &collectionInfo{CollID: 1, Schema: mustNewSchemaInfo(schema)}
+			getCollection := mockey.Mock((*MetaCache).GetCollectionInfo).Return(collection, nil).Build()
+			defer getCollection.UnPatch()
+
+			node := &Proxy{metaCache: &MetaCache{}}
+			request := searchByPKRequest([]int64{1})
+			request.OutputFields = []string{common.SourceLocationFieldName}
+			tc.mutate(request)
+
+			preflight, err := node.preflightSearchByPK(context.Background(), request)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Nil(t, preflight)
+		})
+	}
+}
+
+func TestProxyUpdateReplicateConfigurationTranslatesInvalidArgument(t *testing.T) {
+	mockWAL := mock_streaming.NewMockWALAccesser(t)
+	mockReplicate := mock_streaming.NewMockReplicateService(t)
+	mockWAL.EXPECT().Replicate().Return(mockReplicate)
+	mockReplicate.EXPECT().UpdateReplicateConfiguration(mock.Anything, mock.Anything).
+		Return(status.NewInvalidArgument("replication topology is not supported with no-raw-data collections"))
+	streaming.SetWALForTest(mockWAL)
+	defer streaming.RecoverWALForTest()
+
+	node := &Proxy{}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	resp, err := node.UpdateReplicateConfiguration(context.Background(), &milvuspb.UpdateReplicateConfigurationRequest{})
+	require.NoError(t, err)
+	gotErr := merr.Error(resp)
+	require.ErrorIs(t, gotErr, merr.ErrParameterInvalid)
+	require.Equal(t, merr.InputError, merr.GetErrorType(gotErr))
+	require.ErrorContains(t, gotErr, "no-raw-data")
 }

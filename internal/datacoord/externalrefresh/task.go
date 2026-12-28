@@ -242,6 +242,21 @@ func applyExternalCollectionSegmentUpdateWithBase(
 	baseManifests map[int64]string,
 	logFields ...mlog.Field,
 ) error {
+	return updateExternalRefreshSegments(ctx, mt, collectionID, jobID, baselineSegmentIDs, keptSegmentIDs, updatedSegments, baseManifests, false, logFields...)
+}
+
+func updateExternalRefreshSegments(
+	ctx context.Context,
+	mt *meta.Meta,
+	collectionID int64,
+	jobID int64,
+	baselineSegmentIDs []int64,
+	keptSegmentIDs []int64,
+	updatedSegments []*datapb.SegmentInfo,
+	baseManifests map[int64]string,
+	frozen bool,
+	logFields ...mlog.Field,
+) error {
 	if mt == nil {
 		return merr.WrapErrServiceInternalMsg("meta is nil, cannot update segments")
 	}
@@ -301,6 +316,9 @@ func applyExternalCollectionSegmentUpdateWithBase(
 
 	for segmentID, incoming := range upsertSegmentMap {
 		if _, isPatch := baselineSegmentMap[segmentID]; isPatch {
+			if frozen {
+				return merr.WrapErrServiceInternalMsg("frozen refresh cannot patch baseline segment %d in place", segmentID)
+			}
 			continue
 		}
 		if err := validateExternalRefreshNewSegment(incoming); err != nil {
@@ -366,6 +384,10 @@ func applyExternalCollectionSegmentUpdateWithBase(
 		normalizedUpsertSegmentMap[normalized.GetID()] = normalized
 	}
 	upsertSegmentMap = normalizedUpsertSegmentMap
+
+	if frozen {
+		return prepareFrozenRefreshSegments(ctx, mt, collectionID, jobID, segmentsToDrop, keptSegmentIDs, normalizedUpdatedSegments)
+	}
 
 	// Build update operators
 	var operators []meta.UpdateOperator
@@ -555,6 +577,7 @@ func normalizeExternalRefreshUpdatedSegment(
 ) *datapb.SegmentInfo {
 	normalized := proto.Clone(incoming).(*datapb.SegmentInfo)
 	normalized.LastExternalRefreshJobId = 0
+	normalized.PendingFrozenRefreshJobId = 0
 	normalized.CollectionID = collectionID
 	normalized.State = commonpb.SegmentState_Flushed
 	if normalized.InsertChannel == "" {

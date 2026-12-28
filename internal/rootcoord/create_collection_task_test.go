@@ -3800,3 +3800,60 @@ func TestValidateIfCollectionExistsIgnoresInternalStructMarkers(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareSchemaNoRawData(t *testing.T) {
+	newTask := func() *createCollectionTask {
+		schema := &schemapb.CollectionSchema{
+			Name: "no_raw_data", ExternalSource: "s3://bucket/data/",
+			ExternalSpec: `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 150, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{
+					FieldID: 151, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec",
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+				},
+				{
+					FieldID: 180, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "8192"}},
+				},
+			},
+		}
+		return &createCollectionTask{
+			Req: &milvuspb.CreateCollectionRequest{
+				CollectionName: schema.GetName(),
+				Properties:     []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+			},
+			body: &message.CreateCollectionRequest{CollectionSchema: schema},
+		}
+	}
+	t.Run("request property is visible during validation and persisted", func(t *testing.T) {
+		task := newTask()
+		require.NoError(t, task.prepareSchema(context.Background()))
+		schema := task.body.CollectionSchema
+		require.True(t, typeutil.IsSourceLocationField(schema, schema.GetFields()[2]))
+		require.GreaterOrEqual(t, schema.GetFields()[2].GetFieldID(), int64(common.StartOfUserFieldID))
+		require.NotEqual(t, int64(180), schema.GetFields()[2].GetFieldID())
+	})
+	t.Run("missing builtin rejected", func(t *testing.T) {
+		task := newTask()
+		task.body.CollectionSchema.Fields = task.body.CollectionSchema.Fields[:2]
+		err := task.prepareSchema(context.Background())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.SourceLocationFieldName)
+	})
+	t.Run("preserve field IDs rejected", func(t *testing.T) {
+		task := newTask()
+		task.preserveFieldID = true
+		task.body.CollectionSchema.Properties = task.Req.GetProperties()
+		err := task.prepareSchema(context.Background())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "preserv")
+	})
+	t.Run("encoded mode mismatch rejected", func(t *testing.T) {
+		task := newTask()
+		task.body.CollectionSchema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "false"}}
+		err := task.prepareSchema(context.Background())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, common.ExternalCollectionNoRawDataModeKey)
+	})
+}
