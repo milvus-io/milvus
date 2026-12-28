@@ -1026,6 +1026,20 @@ func TestNewManifestRecordReaderBranches(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reader)
 	require.Nil(t, capturedPluginContext)
+
+	// When snapshot import resolves an explicit CMEK source context alongside
+	// WithResolveTextLob, that explicit source context must be forwarded.
+	capturedPluginContext = nil
+	reader, err = NewManifestRecordReader(context.Background(), "manifest-json", schemaWithEZ,
+		WithVersion(StorageV3),
+		WithStorageConfig(&indexpb.StorageConfig{RootPath: "root"}),
+		WithCollectionID(2),
+		WithResolveTextLob(),
+		WithPluginContext(pluginContext),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, reader)
+	require.Same(t, pluginContext, capturedPluginContext)
 }
 
 // TestNewManifestRecordReaderPresentFieldsSkipManifestRead pins the P5 perf path:

@@ -451,14 +451,20 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 		return nil, err
 	}
 
-	// In snapshot-source import, neededSchema describes the destination
-	// collection. WithPluginContext marks that the source context has already
-	// been resolved, including an explicit nil for a plaintext source, so target
-	// CMEK properties are never reused to read the source. Destination encryption
-	// is applied independently by the import write path.
-	pluginContext, err := packedReaderPluginContext(neededSchema, rwOptions)
-	if err != nil {
-		return nil, err
+	// WithResolveTextLob is used by backup/snapshot import where neededSchema
+	// describes the destination collection. Never derive a source key from the
+	// destination schema; only an explicit WithPluginContext (including nil for
+	// plaintext sources) supplies the source decryption context.
+	var pluginContext *indexcgopb.StoragePluginContext
+	if rwOptions.resolveTextLob {
+		if rwOptions.pluginContextSet {
+			pluginContext = rwOptions.pluginContext
+		}
+	} else {
+		pluginContext, err = packedReaderPluginContext(neededSchema, rwOptions)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// External-source reads (e.g. parquet) are not milvus manifests carrying
 	// default-aware internal field IDs and are out of scope for #52771; keep the
