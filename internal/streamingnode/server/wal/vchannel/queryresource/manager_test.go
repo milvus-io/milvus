@@ -781,6 +781,23 @@ func TestManagerRejectsTruncatedBootstrapWithoutPanicking(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestMinQueryViewReleaseTarget(t *testing.T) {
+	_, _, ok := minQueryViewReleaseTarget(nil)
+	require.False(t, ok)
+	low, first := testManagerQueryViewMetaAndKey(3)
+	high, second := testManagerQueryViewMetaAndKey(3)
+	second.QueryViewVersion.QueryVersion++
+	high.Version = second.QueryViewVersion.IntoProto()
+	later, third := testManagerQueryViewMetaAndKey(5)
+	low.RequiredStreamingVersion, high.RequiredStreamingVersion, later.RequiredStreamingVersion = 1, 3, 5
+	version, required, ok := minQueryViewReleaseTarget(map[qviews.QueryViewKey]queryViewRef{
+		first: {meta: low}, second: {meta: high}, third: {meta: later},
+	})
+	require.True(t, ok)
+	require.Equal(t, first.QueryViewVersion.DataVersion, version)
+	require.EqualValues(t, 3, required)
+}
+
 func TestManagerDropWaitsForSharedResourceTransition(t *testing.T) {
 	scheduler := nodescheduler.New(1)
 	defer scheduler.Close()
@@ -792,7 +809,9 @@ func TestManagerDropWaitsForSharedResourceTransition(t *testing.T) {
 	manager.refs = map[qviews.QueryViewKey]queryViewRef{key1: {meta: meta1}, key2: {meta: meta2}}
 	defer manager.Close()
 	var canDrop, attempted, dropped atomic.Bool
-	patch := mockey.Mock((*QueryRuntime).BeforeRelease).To(func(_ *QueryRuntime, _ context.Context, version qviews.DataVersion) error {
+	meta2.RequiredStreamingVersion = 2
+	patch := mockey.Mock((*QueryRuntime).BeforeRelease).To(func(_ *QueryRuntime, _ context.Context, version qviews.DataVersion, required int64) error {
+		assert.Equal(t, meta2.RequiredStreamingVersion, required)
 		require.Equal(t, key2.QueryViewVersion.DataVersion, version)
 		attempted.Store(true)
 		if !canDrop.Load() {
