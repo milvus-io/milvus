@@ -2264,6 +2264,41 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             and (index_id is None or int(task.get("index_id", 0)) == int(index_id))
         ]
 
+    @classmethod
+    def _assert_nullable_index_builds(cls, collection_id, index_id, field_id, segments, stats):
+        """Match real worker completions to the current segments with enough non-null vectors."""
+        configs = cls._fetch_datacoord_json("/api/v1/_cluster/configs")
+        key = "indexcoord.segment.minsegmentnumrowstoenableindex"
+        raw_threshold = configs.get(key.replace(".", ""), configs.get(key))
+        assert raw_threshold is not None, f"Missing {key} in cluster configuration"
+        threshold = int(str(raw_threshold).split("[", 1)[0])
+        by_segment = {item["segment_id"]: item for item in stats}
+        eligible = set()
+        for segment in segments:
+            seg_id = int(segment["segment_id"])
+            assert seg_id in by_segment, f"Missing snapshot statistics for current segment {seg_id}"
+            item = by_segment[seg_id]
+            assert item["num_of_rows"] == int(segment["num_of_rows"]), item
+            assert field_id in item["null_counts"], item
+            if item["num_of_rows"] - item["null_counts"][field_id] >= threshold:
+                eligible.add(seg_id)
+        assert eligible, f"No current segment meets the nullable index threshold {threshold}: {stats}"
+
+        tasks = cls._get_datacoord_build_index_tasks(collection_id, index_id=index_id)
+        finished = {
+            int(task["segment_id"])
+            for task in tasks
+            if int(task.get("segment_id", 0)) in eligible
+            and task.get("index_state") == "Finished"
+            and "fake finished" not in (task.get("fail_reason") or "").lower()
+            and int(task.get("node_id", 0)) > 0
+            and int(task.get("index_size", 0)) > 0
+        }
+        assert finished == eligible, (
+            f"Missing Finished worker builds with nonzero bytes for nullable index {index_id}, "
+            f"segments={sorted(eligible - finished)}, tasks={tasks}"
+        )
+
     @staticmethod
     def _decode_segment_statistics_proto(data):
         """Decode insert_binlog_size (field 1) and null_counts (field 13) from datapb.Statistics wire bytes."""
@@ -2691,21 +2726,20 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             assert idx_desc.get("indexed_rows") == nb, f"Expected indexed_rows={nb}, got {idx_desc}"
 
             nullable_index_id = self._get_datacoord_index_id(restored_collection_id, "nullable_vector")
-            # Filter by collection_id AND index_id (rather than pre-index segment IDs, which SortCompaction
-            # can replace) so tasks for the non-nullable vector index cannot mask nullable_vector.
-            build_tasks = self._get_datacoord_build_index_tasks(restored_collection_id, index_id=nullable_index_id)
-            assert build_tasks, (
-                f"Expected DataCoord build_index task records for restored collection_id={restored_collection_id}, "
-                f"index_id={nullable_index_id}"
+            # SortCompaction can replace segments during the build. Refresh their NullCounts if IDs changed.
+            current_segments = self._wait_for_datacoord_flushed_segments(restored_collection_id, expected_rows=nb)
+            if {int(seg["segment_id"]) for seg in current_segments} != {item["segment_id"] for item in restored_stats}:
+                verify_snapshot_name = cf.gen_unique_str(prefix + "_indexed")
+                self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+                verify_snapshot_created = True
+                verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+                restored_stats = self._read_snapshot_segment_statistics(
+                    store, minio_cfg["bucket"], verify_snap_info.s3_location
+                )
+                assert sum(item["null_counts"][nullable_field_id] for item in restored_stats) == expected_null_count
+            self._assert_nullable_index_builds(
+                restored_collection_id, nullable_index_id, nullable_field_id, current_segments, restored_stats
             )
-            for task in build_tasks:
-                fail_reason = task.get("fail_reason") or ""
-                assert "fake finished" not in fail_reason.lower(), (
-                    f"Restored nullable vector index task fake-finished (missing NullCounts): {task}"
-                )
-                assert int(task.get("node_id", 0)) > 0 or int(task.get("index_size", 0)) > 0, (
-                    f"Restored index task was not dispatched to a worker and produced 0 index bytes: {task}"
-                )
 
             self.load_collection(client, restored_collection_name)
             res, _ = self.query(client, restored_collection_name, filter="", output_fields=["count(*)"])
