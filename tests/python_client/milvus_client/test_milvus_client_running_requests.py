@@ -35,6 +35,7 @@ from common.running_requests import (
     STRUCT_ROWS,
     TOPK,
     CleanupFailures,
+    ListPoll,
     add_rpc_failure_note,
     answered_node_id,
     assert_dql_window,
@@ -630,6 +631,7 @@ class TestRunningRequestsLifecycle:
         with dql_rpc_attempts(app) as attempts, RpcPool(max_workers=1) as pool:
             call = pool.submit(search, vectors[:CANCEL_SEARCH_NQ], client_request_id=trace_id)
             deadline = monotonic() + 30
+            poll = ListPoll(0.02)
             while monotonic() < deadline:
                 matches = records(observing=())
                 if matches:
@@ -639,7 +641,7 @@ class TestRunningRequestsLifecycle:
                 if call.done():
                     call.result()
                     pytest.fail("Search completed before List captured it")
-                sleep(0.02)
+                poll.pause()
             else:
                 pytest.fail("List did not capture the Search within 30 seconds")
 
@@ -781,6 +783,7 @@ class TestRunningRequestsLifecycle:
                 return management_records(operator, collection_name=collection, owners=task_owners, **options)
 
             deadline = monotonic() + 30
+            poll = ListPoll(0.02)
             while monotonic() < deadline:
                 matches, disappeared = initial_dql_rows(read)
                 live = checked_live_requests(
@@ -803,7 +806,7 @@ class TestRunningRequestsLifecycle:
                     return False
                 if live:
                     break
-                sleep(0.02)
+                poll.pause()
             else:
                 pytest.fail("List did not capture Search before the filter checks")
             previous = target
@@ -954,6 +957,7 @@ class TestRunningRequestsLifecycle:
                     def observe_completed():
                         deadline = monotonic() + 30
                         observation_ready.set()
+                        poll = ListPoll(0.01)
                         while monotonic() < deadline:
                             matches, disappeared = initial_dql_rows(read)
                             if matches:
@@ -978,7 +982,7 @@ class TestRunningRequestsLifecycle:
                             if completed is not None and completed.done():
                                 completed.result()
                                 return None
-                            sleep(0.01)
+                            poll.pause()
                         pytest.fail("List did not capture completed-probe Search within 30 seconds")
 
                     observer = pool.submit(observe_completed)
@@ -1240,6 +1244,7 @@ class TestRunningRequestsLifecycle:
                         return management_records(operator, collection_name=collection, owners=task_owners, **options)
 
                     observation_deadline = monotonic() + deadline_seconds
+                    poll = ListPoll(0.02)
                     while monotonic() < observation_deadline and not search.done():
                         matches, disappeared = initial_dql_rows(read) if attempt_request_id is None else (read(), False)
                         if matches:
@@ -1271,7 +1276,7 @@ class TestRunningRequestsLifecycle:
                             if not calls[0].done():
                                 observed_live = True
                                 break
-                        sleep(0.02)
+                        poll.pause(observed=attempt_request_id is not None)
                     # A normal return is not evidence of a deadline. Only this path
                     # may use a fresh trace and a shorter deadline on the same table.
                     error = search.exception(timeout=95)
@@ -1415,6 +1420,7 @@ class TestRunningRequestsLifecycle:
                 )
                 try:
                     async with asyncio.timeout(30):
+                        poll = ListPoll(0.02)
                         while True:
                             rows = await records(observing=())
                             if search.done():
@@ -1431,7 +1437,7 @@ class TestRunningRequestsLifecycle:
                                 assert_sdk_peer(running_requests_endpoint, row.client_addr)
                                 assert (row.nq, row.topk) == (len(vectors), TOPK), row
                                 break
-                            await asyncio.sleep(0.02)
+                            await asyncio.sleep(poll.delay())
                     assert calls.count == 1
                     original_rpc = calls.last
                     if original_rpc.done():
@@ -1784,6 +1790,7 @@ class TestRunningRequestsDatabaseScope:
                     }
                     deadline = monotonic() + 30
                     latest = {}
+                    poll = ListPoll(0.02)
                     while monotonic() < deadline:
                         rows = records({}, observing=latest.values())
                         for row in rows:
@@ -1802,7 +1809,7 @@ class TestRunningRequestsDatabaseScope:
                         if len(latest) == len(calls):
                             assert latest[source_db]["user"] == latest[db]["user"]
                             break
-                        sleep(0.02)
+                        poll.pause()
                     else:
                         pytest.fail("Unscoped List did not find both same-name collections")
                     ids = {row["dbName"]: row["requestId"] for row in rows}
@@ -2049,6 +2056,7 @@ class TestRunningRequestsDQL:
                     live = {}
                     deadline = monotonic() + 30
                     observation_ready.set()
+                    poll = ListPoll(0.005)
                     while monotonic() < deadline:
                         rows = management_records(
                             operator, collection_name=collection, observing=live.values(), max_targets=len(expected)
@@ -2063,7 +2071,7 @@ class TestRunningRequestsDQL:
                             for row in live.values():
                                 assert_sdk_peer(running_requests_endpoint, row.client_addr)
                             return live
-                        sleep(0.005)
+                        poll.pause()
                     pytest.fail("List did not capture all expected requests within 30 seconds")
 
                 observer = pool.submit(observe_live)
@@ -2433,6 +2441,7 @@ class TestRunningRequestsExternalCollection:
             call = pool.submit(invoke, app, target_nq, trace_id=trace_id)
             if transport == "rest":
                 deadline = monotonic() + 30
+                poll = ListPoll(0.02)
                 while monotonic() < deadline:
                     listed = post("list", {"collectionName": collection, "dbName": database})
                     rows = listed["requests"]
@@ -2449,7 +2458,7 @@ class TestRunningRequestsExternalCollection:
                     if call.done():
                         call.result()
                         pytest.fail("External request completed before REST List captured it")
-                    sleep(0.02)
+                    poll.pause()
                 else:
                     pytest.fail("REST List did not capture the external request")
                 require_in_flight("External DQL completed before REST Cancel", call)
@@ -2784,6 +2793,7 @@ class TestRunningRequestsIndexes:
             rows = []
             disappeared = False
             deadline = monotonic() + 30
+            poll = ListPoll(0.02)
             while monotonic() < deadline:
                 rows, disappeared = initial_dql_rows(read, rest=True)
                 if rows:
@@ -2800,7 +2810,7 @@ class TestRunningRequestsIndexes:
                     break
                 if call.done():
                     break
-                sleep(0.02)
+                poll.pause()
 
             if disappeared or call.done():
                 assert_removed({owning_proxy_id} if rows else set())
@@ -3197,6 +3207,7 @@ class TestRunningRequestsIterators:
                 call, response_deadline = pool.submit_dql(target.next)
                 deadline = monotonic() + 30
                 owner = None
+                poll = ListPoll(0.005)
                 while monotonic() < deadline:
                     rows, disappeared = initial_dql_rows(records, rest=transport == "rest")
                     if rows:
@@ -3224,7 +3235,7 @@ class TestRunningRequestsIterators:
                         break
                     if call.done():
                         break
-                    sleep(0.005)
+                    poll.pause()
                 else:
                     pytest.fail(f"{transport} List did not capture iterator request within 30 seconds")
 
@@ -3513,6 +3524,7 @@ class TestRunningRequestsSchema:
                 assert attempts == {expr: 1}, f"Canceled schema Search must use one RPC: {attempts}"
             else:
                 deadline = monotonic() + 30
+                poll = ListPoll(0.02)
                 while monotonic() < deadline:
                     listed = manage("list", {"collectionName": collection, "dbName": database})
                     rows = listed["requests"]
@@ -3524,7 +3536,7 @@ class TestRunningRequestsSchema:
                         request_id, owner = rows[0]["requestId"], rows[0]["proxyId"]
                         break
                     require_in_flight("Search completed before REST List captured it", call, rest=True)
-                    sleep(0.02)
+                    poll.pause()
                 else:
                     pytest.fail("REST List did not capture Search")
                 require_in_flight("Search completed before REST Cancel", call, rest=True)
@@ -3699,6 +3711,7 @@ class TestRunningRequestsSnapshots:
                 )
                 try:
                     deadline = asyncio.get_running_loop().time() + 30
+                    poll = ListPoll(0.02)
                     while asyncio.get_running_loop().time() < deadline:
                         rows = await records()
                         if search.done():
@@ -3707,7 +3720,7 @@ class TestRunningRequestsSnapshots:
                         if rows:
                             assert len(rows) == 1, rows
                             break
-                        await asyncio.sleep(0.02)
+                        await asyncio.sleep(poll.delay())
                     else:
                         pytest.fail("Async List did not capture the Search")
 
@@ -3953,6 +3966,7 @@ class TestRunningRequestsStructArray:
         with RpcPool(max_workers=1) as pool:
             call = pool.submit(invoke)
             deadline = monotonic() + 30
+            poll = ListPoll(0.02)
             while monotonic() < deadline:
                 matches = rest_management_records(
                     uri, token, collection, database, expected_user=expected_user, observing=()
@@ -3966,7 +3980,7 @@ class TestRunningRequestsStructArray:
                     owner = listed_row["proxy"]
                     break
                 require_in_flight("REST DQL finished before List captured it", call, rest=True)
-                sleep(0.02)
+                poll.pause()
             else:
                 pytest.fail("REST List did not capture StructArray DQL")
             require_in_flight("REST StructArray DQL completed before Cancel", call, rest=True)

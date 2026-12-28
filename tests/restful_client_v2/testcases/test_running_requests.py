@@ -458,6 +458,20 @@ def expected_request_user(pytestconfig):
     return explicit_user(pytestconfig.getoption("--token"))
 
 
+class ListPoll:
+    """Poll immediately on the first three misses, then resume the normal interval."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.immediate = 3
+
+    def pause(self, *, observed=False):
+        if not observed and self.immediate:
+            self.immediate -= 1
+            return
+        sleep(self.interval)
+
+
 def initial_search_rows(rest, filters, node_id, *, confirm=True):
     body = rest("requests/running/list", filters, initial_list=True)
     assert body["code"] == 0, body
@@ -1723,6 +1737,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
     trace_id = uuid4().hex
     with running_search(search, vectors, trace_id) as call:
         deadline = monotonic() + 30
+        poll = ListPoll(0.01)
         while monotonic() < deadline:
             rows = initial_search_rows(rest, filters, node_id)
             if rows:
@@ -1730,7 +1745,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
                 check_search_identity(row, collection, node_id, expr, trace_id, expected_request_user)
                 break
             require_pending_search(call, "Search completed before List captured it")
-            sleep(0.01)
+            poll.pause()
         else:
             pytest.fail("List did not capture REST Search")
         require_pending_search(call, "Search completed before Cancel")
@@ -1778,6 +1793,7 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
         timeout=90,
     ) as call:
         deadline = monotonic() + 30
+        poll = ListPoll(0.01)
         while monotonic() < deadline:
             rows = initial_search_rows(rest, filters, node_id)
             if rows:
@@ -1786,7 +1802,7 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
                 request_id = row["requestId"]
                 break
             require_pending_search(call, "Search completed before List captured it")
-            sleep(0.01)
+            poll.pause()
         else:
             pytest.fail("List did not capture REST Search")
 
@@ -1952,6 +1968,7 @@ def cancel_after_filter_checks(
         assert 0 <= skew <= 60_000
         deadline = monotonic() + 30
         observed = None
+        poll = ListPoll(0.02)
         while monotonic() < deadline:
             begin = monotonic()
             # Keep the first sample in this loop so its identity and elapsed delta
@@ -1986,7 +2003,7 @@ def cancel_after_filter_checks(
             if call.done():
                 require_normal_completion()
                 return False
-            sleep(0.02)
+            poll.pause(observed=observed is not None)
         else:
             pytest.fail("List did not capture a Search in the Running state")
 
@@ -2078,6 +2095,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
         timeout=90,
     ) as call:
         deadline = monotonic() + 30
+        poll = ListPoll(0.02)
         while monotonic() < deadline:
             rows = initial_search_rows(rest, filters, node_id)
             if rows:
@@ -2086,7 +2104,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
                 request_id = row["requestId"]
                 break
             require_pending_search(call, "Search completed before List captured it")
-            sleep(0.02)
+            poll.pause()
         else:
             pytest.fail("List did not capture the live Search")
 
@@ -2155,6 +2173,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         ) as call:
             deadline = monotonic() + 30
             snapshot = None
+            poll = ListPoll(0.02)
             while monotonic() < deadline:
                 rows = initial_search_rows(rest, filters, node_id) if snapshot is None else records()
                 if rows or snapshot is not None:
@@ -2172,7 +2191,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
                     if snapshot["state"] == "Running":
                         break
                 require_pending_search(call, "Search completed before List observed a Running task")
-                sleep(0.02)
+                poll.pause(observed=snapshot is not None)
             else:
                 pytest.fail("List did not capture a Running Search with a task ID")
 

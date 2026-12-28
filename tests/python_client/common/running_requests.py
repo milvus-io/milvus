@@ -1335,11 +1335,31 @@ def require_in_flight(message, *calls, rest=False):
         pytest.fail(message)
 
 
+class ListPoll:
+    """Avoid a fixed sleep while a short DQL request is registering."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.immediate = 3
+
+    def delay(self):
+        if self.immediate:
+            self.immediate -= 1
+            return 0
+        return self.interval
+
+    def pause(self, *, observed=False):
+        delay = self.interval if observed else self.delay()
+        if delay:
+            sleep(delay)
+
+
 def wait_for_requests(operator, collection, calls, request_type="Search", *, expected, expected_user, db_name=None):
     """Check (trace ID, NQ, TopK) by expression even when only some calls are visible."""
     assert calls.keys() == expected.keys()
     live = {}
     deadline = monotonic() + 30
+    poll = ListPoll(0.02)
     while monotonic() < deadline:
         matches = management_records(
             operator, collection_name=collection, db_name=db_name, observing=live.values(), max_targets=len(expected)
@@ -1349,7 +1369,7 @@ def wait_for_requests(operator, collection, calls, request_type="Search", *, exp
         live = checked_live_requests(matches, collection, request_type, expected, db_name, expected_user, live)
         if len(live) == len(calls):
             return live
-        sleep(0.02)
+        poll.pause()
     pytest.fail("List did not capture all expected requests within 30 seconds")
 
 

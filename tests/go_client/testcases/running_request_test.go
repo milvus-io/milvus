@@ -579,6 +579,9 @@ func (history runningCancelHistory) checkReason(t *testing.T, err error, reason 
 	}
 }
 
+// Short DQL requests can register and finish during the first fixed sleep.
+const immediateListPolls = 3
+
 // A nil snapshot signals a missed window, never an accepted cancellation.
 func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, counter *runningRequestSearchWireCounter, collection, expr, reason string, vectors []entity.Vector, inserted []entity.FloatVector, filters bool, seenIDs runningCancelHistory, taskOwners runningTaskOwners) *entity.RunningRequest {
 	t.Helper()
@@ -647,7 +650,7 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
-	for running == nil && time.Now().Before(deadline) {
+	for poll := 0; running == nil && time.Now().Before(deadline); poll++ {
 		if (len(previous) == 0 || previous[0].Elapsed >= 0) && finishedNormally(false) {
 			return nil
 		}
@@ -685,7 +688,7 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 		if len(previous) != 0 && previous[0].Elapsed < 0 {
 			continue
 		}
-		if running == nil {
+		if running == nil && (len(previous) != 0 || poll >= immediateListPolls) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
@@ -836,7 +839,7 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
-	for time.Now().Before(deadline) {
+	for poll := 0; time.Now().Before(deadline); poll++ {
 		listed := pollRunningTargets(t, listCtx, mc, collection, taskOwners, previous, len(calls))
 		ids = ids[:0]
 		clear(targets)
@@ -866,7 +869,9 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 		if len(ids) == len(calls) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		if poll >= immediateListPolls {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	require.Len(t, ids, len(calls))
 	require.NotEqual(t, ids[0], ids[1])
@@ -1023,7 +1028,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
-	for time.Now().Before(deadline) {
+	for poll := 0; time.Now().Before(deadline); poll++ {
 		clear(rows)
 		listed := pollRunningTargets(t, listCtx, mc, collection, taskOwners, previous, len(calls))
 		for _, row := range listed.Requests {
@@ -1045,7 +1050,9 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 		if len(rows) == len(calls) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		if poll >= immediateListPolls {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	require.Len(t, rows, len(calls))
 	listedTarget := rows[targetExpr]
@@ -1455,7 +1462,7 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
-	for time.Now().Before(deadline) {
+	for poll := 0; time.Now().Before(deadline); poll++ {
 		select {
 		case err := <-finished:
 			return completed(err)
@@ -1471,7 +1478,9 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 			seenIDs.observe(t, row, reason)
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		if poll >= immediateListPolls {
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 	require.NotNil(t, row, "List did not capture %s", kind)
 	require.Equal(t, traceID, row.TraceID)
@@ -4068,7 +4077,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
-	for listed == nil && time.Now().Before(deadline) {
+	for poll := 0; listed == nil && time.Now().Before(deadline); poll++ {
 		select {
 		case outcome := <-done:
 			err := outcome.err
@@ -4088,7 +4097,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 			requireRunningRequestOwnerAnswer(t, result.NodeResults, row.ProxyID)
 			listed = row
 		}
-		if listed == nil {
+		if listed == nil && poll >= immediateListPolls {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
