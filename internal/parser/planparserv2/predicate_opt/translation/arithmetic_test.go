@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/internal/assertions"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/runtime"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions"
 	functioncontext "github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions/context"
@@ -148,12 +149,11 @@ func TestTranslateArithmeticComparison(t *testing.T) {
 		{planpb.ArithOpType_Sub, functionutils.Subtract},
 		{planpb.ArithOpType_Div, functionutils.Divide},
 	} {
-		for _, fieldType := range []*semantics.Type{semantics.Int8Type, semantics.Float32Type} {
+		for _, fieldType := range []*semantics.Type{semantics.Int8Type, semantics.Int64Type, semantics.Float32Type, semantics.Float64Type} {
 			typ := semantics.Int64Type
 			operand, value := semantics.NewInteger(typ, 2), semantics.NewInteger(typ, 18)
-			if fieldType == semantics.Float32Type {
+			if _, floating := fieldType.FloatWidth(); floating {
 				typ = semantics.Float64Type
-				// Both literals would round to 1 in the field domain, but arithmetic uses DOUBLE.
 				operand, value = semantics.NewFloat(typ, 1.00000001), semantics.NewFloat(typ, 1.00000002)
 			}
 			translator := referenceTranslator(t, &schemapb.FieldSchema{FieldID: 100, Name: "field", DataType: fieldType.Kind(), Nullable: true})
@@ -179,8 +179,34 @@ func TestTranslateArithmeticComparison(t *testing.T) {
 			handle, err = translator.functions.ComparisonFunction(functionutils.GreaterThan, typ.WithNullability(true), typ)
 			require.NoError(t, err)
 			require.True(t, handle.Equal(comparison.Handle()))
+			exported, err := result.ToExpr()
+			require.NoError(t, err)
+			require.True(t, proto.Equal(source, exported))
 		}
 	}
+}
+
+// A missing path can yield NULL even when the JSON column is not nullable.
+func TestJSONArithmeticComparison(t *testing.T) {
+	translator := referenceTranslator(t, &schemapb.FieldSchema{FieldID: 100, Name: "doc", DataType: schemapb.DataType_JSON})
+	translator.functions = runtime.SharedFunctionContext()
+	node := &planpb.BinaryArithOpEvalRangeExpr{
+		ColumnInfo:   &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_JSON, NestedPath: []string{"x"}},
+		ArithOp:      planpb.ArithOpType_Add,
+		RightOperand: semantics.NewInteger(semantics.Int64Type, 1).GetGenericValue(),
+		Op:           planpb.OpType_GreaterThan,
+		Value:        semantics.NewInteger(semantics.Int64Type, 3).GetGenericValue(),
+	}
+	source := &planpb.Expr{Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{BinaryArithOpEvalRangeExpr: node}}
+	before := proto.Clone(source)
+	result, err := translator.FromExpr(source, nil)
+	require.NoError(t, err)
+	require.Equal(t, expressions.OpaqueKind, result.Kind())
+	require.True(t, result.Type().Equal(semantics.BoolTypeNullable))
+	exported, err := result.ToExpr()
+	require.NoError(t, err)
+	require.Same(t, source, exported)
+	require.True(t, proto.Equal(before, exported))
 }
 
 // Missing either overload preserves the entire predicate; ambiguity and failed literal construction expose no partial call.

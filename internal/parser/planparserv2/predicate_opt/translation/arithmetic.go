@@ -1,6 +1,7 @@
 package translation
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/internal/assertions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics"
@@ -110,6 +111,10 @@ func (t *Translator) translateArithmeticComparison(context translatorContext, ex
 	}
 	if operator == 0 {
 		return expressions.NewOpaqueExpression(source, predicateType, "bitwise comparison"), nil
+	}
+	// An integer operand does not rule out fractional JSON values in other rows.
+	if node.ColumnInfo.DataType == schemapb.DataType_JSON {
+		return expressions.NewOpaqueExpression(source, predicateType, "JSON arithmetic comparison"), nil
 	}
 	arithmetic, err := t.bindArithmetic(operator, reference, operand, arithmeticType)
 	if err != nil {
