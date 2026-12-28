@@ -247,16 +247,9 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		// Resolve the cluster-local T_switch. Propagate catalog errors instead of
 		// swallowing them, and on replicated messages strictly require the local
 		// persisted SwitchTimeTick (never falling back to the primary's header tick).
-		var switchTick uint64
-		if s.meta.StreamingNodeCatalog != nil {
-			src := t.GetSourceVchannel()
-			base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(src), src)
-			if err != nil {
-				return err
-			}
-			if local := base.GetSplit(); local.GetSplitTaskId() == t.GetTaskId() && local.GetSwitchTimeTick() != 0 {
-				switchTick = local.GetSwitchTimeTick()
-			}
+		switchTick, err := s.ResolveShardSplitSwitchTimeTick(ctx, t.GetTaskId(), t.GetSourceVchannel())
+		if err != nil {
+			return err
 		}
 		if switchTick == 0 && !replicated {
 			switchTick = h.GetSwitchTimeTick()
@@ -278,4 +271,20 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 	default:
 		return merr.WrapErrDataIntegrityMsg("unsupported shard split acknowledgement %s", msg.MessageType())
 	}
+}
+
+// ResolveShardSplitSwitchTimeTick loads the authoritative SwitchTimeTick
+// persisted in the source shard's VChannelBase for taskID.
+func (s *Server) ResolveShardSplitSwitchTimeTick(ctx context.Context, taskID int64, sourceVChannel string) (uint64, error) {
+	if s.meta.StreamingNodeCatalog == nil {
+		return 0, nil
+	}
+	base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(sourceVChannel), sourceVChannel)
+	if err != nil {
+		return 0, err
+	}
+	if local := base.GetSplit(); local.GetSplitTaskId() == taskID && local.GetSwitchTimeTick() != 0 {
+		return local.GetSwitchTimeTick(), nil
+	}
+	return 0, nil
 }

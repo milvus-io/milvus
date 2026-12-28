@@ -326,3 +326,80 @@ func TestBufferSplitSourceV1ToV3DirectSkipPreservesStage1UntilPrewarmRelease(t *
 	require.NoError(t, err)
 	v3Guard.Release()
 }
+
+func TestBufferSplitSourceV1ToV3PrepareBeforeV1ReleaseSubscribesTarget(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_5v0"
+	tgtVC := "p1_5v1"
+
+	// 1. V1 prewarm view binds, prepares on P_source ("p0"), and catches up seg1.
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg1 := &fakeSegment{id: 501, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg1, err := buf.RegisterSegment(ctx, tgtVC, seg1)
+	require.NoError(t, err)
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 20}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
+	require.NoError(t, reg1.WaitCatchup(ctx))
+
+	// 2. Real SegmentResourceManager order: Bind(V3) -> Prepare(V3) -> RegisterSegment(V3)
+	// runs WHILE V1 is still retained! V3.Prepare must subscribe Stage 2 on P_target ("p1")
+	// without tearing down V1's Stage 1 source subscription on "p0".
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+	require.NoError(t, err)
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	tgtStream := mgr.stream("p1")
+	tgtStream.mu.Lock()
+	require.Len(t, tgtStream.subscriptions, 1, "V3.Prepare must subscribe to target TransformLog even while V1 is held")
+	require.EqualValues(t, 60, tgtStream.subscriptions[0].StartAfterTimeTick)
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	// Late pre-switch S delete and SyncUp still reach V1's prewarm segment while V1 is held,
+	// without falsely marking V3's target subscription synced up before P_target SyncUp arrives.
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 35}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 40}})
+	require.Equal(t, []uint64{20, 35}, seg1.appliedTicks())
+
+	// V3 registers its post-drain segment (startAfter=60) and waits for P_target SyncUp.
+	seg3 := &fakeSegment{id: 502, vchannel: tgtVC, partitionID: 1, startAfter: 60}
+	reg3, err := buf.RegisterSegment(ctx, tgtVC, seg3)
+	require.NoError(t, err)
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 45}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 45}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 70}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 75}})
+	require.NoError(t, reg3.WaitCatchup(ctx))
+	require.Equal(t, []uint64{70}, seg3.appliedTicks())
+	// V1's uncertified prewarm registration must not advance its AppliedTimeTick to 75.
+	require.Less(t, reg1.AppliedTimeTick(), uint64(60))
+
+	// 3. Releasing V1 closes Stage 1 ("p0") while leaving V3's target subscription ("p1") live.
+	reg1.Unregister()
+	v1Guard.Release()
+
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 85}})
+	require.Equal(t, []uint64{70, 85}, seg3.appliedTicks())
+	require.NoError(t, v3Guard.WaitTransformVisible(ctx, 85))
+
+	reg3.Unregister()
+	v3Guard.Release()
+}

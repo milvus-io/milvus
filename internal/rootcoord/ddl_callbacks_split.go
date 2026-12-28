@@ -3,8 +3,6 @@ package rootcoord
 import (
 	"context"
 
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -28,6 +26,7 @@ const (
 
 type SplitCoordinator interface {
 	ObserveShardSplitAck(context.Context, message.BasicMessage, uint64) error
+	ResolveShardSplitSwitchTimeTick(ctx context.Context, taskID int64, sourceVChannel string) (uint64, error)
 	CheckShardSplitOperation(context.Context, int64, string) error
 	BeginDroppedShardSplit(context.Context, int64) error
 	CompleteDroppedShardSplit(context.Context, int64) error
@@ -216,19 +215,6 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
 }
 
-func authoritativeSwitchAckTimeTick(res *message.AppendResult, headerTick uint64) uint64 {
-	if res != nil {
-		var extra wrapperspb.UInt64Value
-		if res.Extra != nil && res.Extra.MessageIs(&extra) && res.Extra.UnmarshalTo(&extra) == nil && extra.GetValue() != 0 {
-			return extra.GetValue()
-		}
-		if res.TimeTick != 0 {
-			return res.TimeTick
-		}
-	}
-	return headerTick
-}
-
 func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultSwitchShardSplitMessageV2) error {
 	h := r.Message.Header()
 	// The broadcaster waits for all its recipients. Also verify the broadcast
@@ -236,7 +222,22 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 	if len(h.TargetVchannels) != 2 || h.TargetVchannels[0] == h.TargetVchannels[1] || r.GetControlChannelResult() == nil || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete SwitchShardSplit ACK for collection %d", h.CollectionId)
 	}
-	switchTick := authoritativeSwitchAckTimeTick(r.Results[h.SourceVchannel], h.GetSwitchTimeTick())
+	// Consume-side AckedCheckpoints never carry produce-side AppendResult.Extra,
+	// so after a source Stage 1 redelivery r.Results[h.SourceVchannel].TimeTick
+	// holds the later redelivery tick while targets only exceed the durable
+	// T_switch persisted in source VChannelBase. Resolve the persisted switch
+	// tick first (matching pending_broadcast_task.go and DataCoord).
+	var switchTick uint64
+	if c.splitCoordinator != nil {
+		var err error
+		switchTick, err = c.splitCoordinator.ResolveShardSplitSwitchTimeTick(ctx, h.GetSplitTaskId(), h.SourceVchannel)
+		if err != nil {
+			return err
+		}
+	}
+	if switchTick == 0 {
+		switchTick = max(r.Results[h.SourceVchannel].TimeTick, h.GetSwitchTimeTick())
+	}
 	tick := r.GetMaxTimeTick()
 	for _, ch := range h.TargetVchannels {
 		ack := r.Results[ch]

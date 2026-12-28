@@ -139,7 +139,7 @@ func (b *Buffer) Bind(view *qviews.QueryViewAtQueryNode) (qnview.TransformLogGua
 	if cleanup != nil {
 		cleanup()
 	}
-	return &guard{buffer: buf, startFrom: start}, nil
+	return &guard{buffer: buf, startFrom: start, postDrain: parentVC == ""}, nil
 }
 
 func (b *Buffer) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (qnview.TransformLogGuard, error) {
@@ -354,6 +354,7 @@ type guard struct {
 	once      sync.Once
 	buffer    *vchannelBuffer
 	startFrom uint64
+	postDrain bool
 }
 
 func (g *guard) acquireStream(ctx context.Context, pchannel string) (*streamState, error) {
@@ -425,13 +426,17 @@ func (g *guard) Prepare(ctx context.Context) (bool, error) {
 			if err != nil {
 				return retryable, err
 			}
-			// Standby prewarm (switchTick == 0): stay live on source S until cutover.
+			// Standby prewarm (switchTick == 0): stay live on source S until cutover,
+			// unless this guard belongs to a post-drain view (g.postDrain), which must
+			// proceed to Stage 2 and subscribe to target T_i's TransformLog even while
+			// an earlier V1 prewarm guard is still retained.
 			if switchTick == 0 {
-				return true, nil
-			}
-			// Post-cutover draining: wait for source S to reach switchTick before
-			// transitioning the tail subscription to target T_i.
-			if !sourceDone {
+				if !g.postDrain {
+					return true, nil
+				}
+			} else if !sourceDone {
+				// Post-cutover draining: wait for source S to reach switchTick before
+				// transitioning the tail subscription to target T_i.
 				select {
 				case <-sourceDoneCh:
 				case <-ctx.Done():
@@ -554,6 +559,9 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 		if viewStart > b.postDrainStart {
 			b.postDrainStart = viewStart
 		}
+		if b.sub == nil {
+			b.syncUp.Store(false)
+		}
 		if !b.sourceDone {
 			// Never drop stage 1 without a known switchTimeTick that sourceReached
 			// has covered while pre-drain guards (< postDrainStart / < switchTimeTick)
@@ -565,9 +573,6 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 				}
 			} else if b.retentionStart.Load() < b.switchTimeTick && b.sourceReached < b.switchTimeTick {
 				return nil
-			}
-			if b.sub == nil {
-				b.syncUp.Store(false)
 			}
 			return b.finishSourceLocked()
 		}
@@ -717,7 +722,7 @@ func (b *vchannelBuffer) onSourceEntry(entry *streamingpb.TransformLogEntry) {
 	}
 	b.mu.Unlock()
 
-	b.onEntry(entry)
+	b.onEntryWithSource(entry, true)
 
 	if switchTick > 0 && ts >= switchTick {
 		b.mu.Lock()
@@ -753,12 +758,18 @@ func (b *vchannelBuffer) onSourceSyncUp(timeTick uint64) {
 		if frontier > b.visibleTimeTick.Load() {
 			b.visibleTimeTick.Store(frontier)
 		}
-		b.syncUp.Store(true)
+		if b.postDrainStart == 0 {
+			b.syncUp.Store(true)
+		}
 		for _, reg := range b.live {
-			reg.publishProgress(frontier)
+			if b.postDrainStart == 0 || reg.startFrom < b.postDrainStart {
+				reg.publishProgress(frontier)
+			}
 		}
 		for _, reg := range b.pending {
-			b.scheduleDrainLocked(reg)
+			if b.postDrainStart == 0 || reg.startFrom < b.postDrainStart {
+				b.scheduleDrainLocked(reg)
+			}
 		}
 		b.mu.Unlock()
 		return
@@ -812,6 +823,9 @@ func (b *vchannelBuffer) ensureSubscribed(ctx context.Context, stream wal.Transf
 	attempt := &subscribeAttempt{done: make(chan struct{}), cancel: cancel}
 	b.subscribeAttempt = attempt
 	startAfter := max(b.retentionStart.Load(), b.switchTimeTick)
+	if b.switchTimeTick == 0 && b.postDrainStart > startAfter {
+		startAfter = b.postDrainStart
+	}
 	b.mu.Unlock()
 	go b.subscribe(subscribeCtx, stream, attempt, startAfter) //nolint:gosec // shared work must outlive individual request contexts
 	return b.waitSubscribe(ctx, attempt)
@@ -1119,12 +1133,25 @@ func (b *vchannelBuffer) trimLocked() {
 }
 
 func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
+	b.onEntryWithSource(entry, false)
+}
+
+func (b *vchannelBuffer) onEntryWithSource(entry *streamingpb.TransformLogEntry, fromSource bool) {
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.retentionStart.Load() {
+	unbridgedDirectPostDrain := !b.sourceDone && b.switchTimeTick == 0 && b.postDrainStart > 0
+	if entry.GetTimeTick() > b.retentionStart.Load() && (!fromSource || !unbridgedDirectPostDrain || entry.GetTimeTick() < b.postDrainStart) {
 		b.entries = append(b.entries, entry)
 	}
 	applies := make([]*registration, 0, len(b.live))
 	for _, reg := range b.live {
+		if unbridgedDirectPostDrain {
+			if fromSource && reg.startFrom >= b.postDrainStart {
+				continue
+			}
+			if !fromSource && reg.startFrom < b.postDrainStart {
+				continue
+			}
+		}
 		applies = append(applies, reg)
 	}
 	b.mu.Unlock()
@@ -1171,6 +1198,9 @@ func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 		mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 	)
 	for _, reg := range b.live {
+		if !b.sourceDone && b.switchTimeTick == 0 && b.postDrainStart > 0 && reg.startFrom < b.postDrainStart {
+			continue
+		}
 		reg.publishProgress(timeTick)
 	}
 	for _, reg := range b.pending {

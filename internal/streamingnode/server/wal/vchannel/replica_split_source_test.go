@@ -564,11 +564,14 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	require.Nil(t, ch.splitFollower)
 	q.startSplitSourceFollower(prewarmMeta)
 	require.NotNil(t, ch.splitFollower)
-	// Clearing before any SwitchTimetick closes the prewarm follower.
+	// Clearing before any SwitchTimetick retains the prewarm follower until T_switch
+	// is resolved and reached, rather than dropping parent replay prematurely.
 	q.updateSplitSource(ch, &snview.AcquireResource{
 		Meta: &viewpb.QueryViewMeta{Vchannel: "p1_3v1"},
 	})
-	require.Nil(t, ch.splitFollower)
+	require.NotNil(t, ch.splitFollower)
+	ch.splitFollower.Close()
+	ch.splitFollower = nil
 	// Propagating SwitchTimetick onto an active follower sets its cutover tick.
 	q.updateSplitSource(ch, &snview.AcquireResource{Meta: prewarmMeta})
 	q.startSplitSourceFollower(prewarmMeta)
@@ -1325,4 +1328,169 @@ func TestCaptureSplitParentCreateSegmentAtGrowingStartAfter(t *testing.T) {
 	require.EqualValues(t, 910, view.SegmentSnapshot.Segments[0].SegmentID)
 	require.Len(t, view.SegmentSnapshot.Segments[0].Data.InsertMessages, 1, "tail insert after W_S must not be dropped when CreateSegment sits at GrowingStartAfterTimetick")
 	require.EqualValues(t, 120, view.SegmentSnapshot.Segments[0].Data.InsertMessages[0].TimeTick())
+}
+
+func TestReadSplitParentTailPreservesCollectedOnSimultaneousScannerDone(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_13v0"
+	t1 := "p1_13v1"
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(1024), 0)
+	defer q.Close()
+
+	// Exercise Go's pseudo-random select choice when both done and scannerDone
+	// become ready simultaneously upon reaching switchTick.
+	for iter := 0; iter < 32; iter++ {
+		stScanner := &fakeStatusSplitScanner{doneCh: make(chan struct{})}
+		q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+			go func() {
+				handle(buildTestSplitInsertMsg(srcVC, t1, 930, 30, nil))
+				cont := handle(buildTestSplitInsertMsg(srcVC, t1, 930, 50, nil))
+				require.False(t, cont)
+				close(stScanner.doneCh)
+			}()
+			return stScanner, nil
+		}
+		tail, err := q.readSplitParentTail(ctx, "p0", srcVC, t1, 10, 50)
+		require.NoError(t, err)
+		require.Len(t, tail, 2, "iteration %d: parent tail must not be discarded when scannerDone races done", iter)
+	}
+}
+
+func TestPostDrainAcquirePreservesFailedOrDelayedFollowerRebuildAndResolvesV1ToV3SwitchTick(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_14v0"
+	t1 := "p1_14v1"
+
+	var persistedBase atomic.Pointer[streamingpb.VChannelMeta]
+	var baseErr atomic.Pointer[error]
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).RunAndReturn(func(context.Context, string, string) (*streamingpb.VChannelMeta, error) {
+		if ep := baseErr.Load(); ep != nil {
+			return nil, *ep
+		}
+		return persistedBase.Load(), nil
+	}).Maybe()
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(1024), 0)
+	defer q.Close()
+
+	// 1. Replica 1 acquires V2 (SwitchTimetick=50), Replica 2 acquires post-drain V3
+	// BEFORE V2's async captureView calls startSplitSourceFollower, and the first
+	// follower scan hits a transient error -> V2 must retain splitSource, rebuild
+	// the follower, and succeed on retry once switchTick=50 arrives.
+	var attempts atomic.Int32
+	q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		if attempts.Add(1) == 1 {
+			return nil, merr.WrapErrServiceUnavailableMsg("transient wal error")
+		}
+		go func() {
+			handle(buildTestSplitInsertMsg(srcVC, t1, 940, 50, nil))
+		}()
+		return &fakeSplitCloser{}, nil
+	}
+
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+	dv2 := qviews.DataVersion{StreamingVersion: 2, CompactVersion: 1}
+	dv3 := qviews.DataVersion{StreamingVersion: 2, CompactVersion: 2}
+	metaV2 := &viewpb.QueryViewMeta{
+		CollectionId: 14,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv2.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 50},
+	}
+	metaV3 := &viewpb.QueryViewMeta{
+		CollectionId: 14,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv3.IntoProto(), QueryVersion: 1},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv2, QueryVersion: 1}},
+		Meta: metaV2,
+	})
+	// V3 arrives before V2's startSplitSourceFollower!
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv3, QueryVersion: 1}},
+		Meta: metaV3,
+	})
+	require.NotNil(t, ch.splitSource, "V3 acquire must not wipe splitSource needed by pending V2 follower rebuild")
+
+	// Now V2's captureView starts the follower (attempt 1 fails); even if another V3
+	// update arrives after failure, updateSplitSource must not detach the failed follower.
+	q.startSplitSourceFollower(metaV2)
+	require.Eventually(t, func() bool {
+		ch.splitFollower.mu.Lock()
+		defer ch.splitFollower.mu.Unlock()
+		return ch.splitFollower.done && ch.splitFollower.err != nil
+	}, time.Second, 5*time.Millisecond)
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv3, QueryVersion: 2}},
+		Meta: metaV3,
+	})
+	require.NotNil(t, ch.splitFollower, "failed follower must remain attached so V2 observes error and rebuilds")
+
+	// First waitSplitSourceSwitch returns transient error and rebuilds follower (attempt 2);
+	// second waitSplitSourceSwitch reaches 50 cleanly, and subsequent call hits switchReached fast path.
+	require.ErrorIs(t, q.waitSplitSourceSwitch(ctx, t1), merr.ErrServiceUnavailable)
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
+	// Merging an older prewarm view onto an already-switched splitSource preserves min StartAfter and max SwitchTimetick.
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 3}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}},
+		Meta: &viewpb.QueryViewMeta{CollectionId: 14, Vchannel: t1, SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 20, SwitchTimetick: 0}},
+	})
+	require.EqualValues(t, 10, ch.splitSource.GetGrowingStartAfterTimetick())
+	require.EqualValues(t, 50, ch.splitSource.GetSwitchTimetick())
+
+	// 2. Direct V1 -> V3 jump (latestSwitchTick == 0, hasPostDrain == true) resolves
+	// SwitchTimeTick from parent VChannelBase and waits for parent tail up to T_switch.
+	ch2 := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	t2 := "p1_14v2"
+	q.active.Insert(t2, ch2)
+	deliverV1ToV3 := make(chan struct{})
+	q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		go func() {
+			<-deliverV1ToV3
+			handle(buildTestSplitInsertMsg(srcVC, t2, 941, 60, nil))
+		}()
+		return &fakeSplitCloser{}, nil
+	}
+	metaV1 := &viewpb.QueryViewMeta{
+		CollectionId: 14,
+		Vchannel:     t2,
+		Version:      &viewpb.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 0},
+	}
+	q.updateSplitSource(ch2, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t2, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}},
+		Meta: metaV1,
+	})
+	q.startSplitSourceFollower(metaV1)
+	q.updateSplitSource(ch2, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t2, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv3, QueryVersion: 1}},
+		Meta: &viewpb.QueryViewMeta{CollectionId: 14, Vchannel: t2, Version: &viewpb.QueryViewVersion{DataVersion: dv3.IntoProto(), QueryVersion: 1}},
+	})
+	// Catalog error and missing SwitchTimeTick both block ready before VChannelBase persists SwitchTimeTick.
+	e := merr.WrapErrServiceUnavailableMsg("etcd error")
+	baseErr.Store(&e)
+	require.ErrorIs(t, q.waitSplitSourceSwitch(ctx, t2), merr.ErrServiceUnavailable)
+	baseErr.Store(nil)
+	require.ErrorIs(t, q.waitSplitSourceSwitch(ctx, t2), merr.ErrServiceNotReady)
+	persistedBase.Store(&streamingpb.VChannelMeta{
+		Vchannel: srcVC,
+		Split:    &streamingpb.VChannelSplitState{SplitTaskId: 1, SwitchTimeTick: 60},
+	})
+	close(deliverV1ToV3)
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t2))
+	// Cascading split from a new parent closes any running prewarm follower cleanly.
+	q.startSplitSourceFollower(metaV1)
+	q.updateSplitSource(ch2, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t2, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 9}, QueryVersion: 1}},
+		Meta: &viewpb.QueryViewMeta{CollectionId: 14, Vchannel: t2, SplitSource: &viewpb.SplitSource{ParentVchannel: "p9_14v9", GrowingStartAfterTimetick: 90}},
+	})
+	require.Nil(t, ch2.splitFollower)
 }

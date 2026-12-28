@@ -22,9 +22,7 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -143,7 +141,13 @@ func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
 
 type switchAckRecorder struct {
 	SplitCoordinator
-	observedTick uint64
+	persistedSwitchTick uint64
+	resolveErr          error
+	observedTick        uint64
+}
+
+func (r *switchAckRecorder) ResolveShardSplitSwitchTimeTick(_ context.Context, _ int64, _ string) (uint64, error) {
+	return r.persistedSwitchTick, r.resolveErr
 }
 
 func (r *switchAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage, tick uint64) error {
@@ -151,14 +155,14 @@ func (r *switchAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.Ba
 	return nil
 }
 
-func TestSwitchShardSplitAckUsesAuthoritativeExtraTimeTickOnRedelivery(t *testing.T) {
+func TestSwitchShardSplitAckResolvesPersistedSwitchTimeTickWithoutExtra(t *testing.T) {
 	ctx := t.Context()
 	catalog := mocks.NewRootCoordCatalog(t)
 	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Times(2)
 	mt := newViewTestMetaTable(t, catalog)
 
 	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
-	rec := &switchAckRecorder{}
+	rec := &switchAckRecorder{persistedSwitchTick: 500}
 	core.SetSplitCoordinator(rec)
 
 	src := "p0_100v0"
@@ -181,8 +185,6 @@ func TestSwitchShardSplitAckUsesAuthoritativeExtraTimeTickOnRedelivery(t *testin
 	_, err := mt.ApplySplitRouting(ctx, viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 100)
 	require.NoError(t, err)
 
-	extra, err := anypb.New(wrapperspb.UInt64(500))
-	require.NoError(t, err)
 	raw := message.NewSwitchShardSplitMessageBuilderV2().
 		WithHeader(&message.SwitchShardSplitMessageHeader{
 			CollectionId:    viewTestCollID,
@@ -194,19 +196,24 @@ func TestSwitchShardSplitAckUsesAuthoritativeExtraTimeTickOnRedelivery(t *testin
 		WithBroadcast([]string{src, t1, t2, ctrl}).
 		MustBuildBroadcast()
 
-	// Source originally committed at 500 and redelivered at 520 (Extra=500);
-	// target T1 committed at 510 (500 < 510 < 520) from a prefetched TSO batch.
+	// Consume-side AckedCheckpoints never populate Extra: source persisted
+	// SwitchTimeTick=500 in VChannelBase and was redelivered at 520 (Extra=nil),
+	// while target T1 committed at 510 (500 < 510 < 520).
 	cb := &DDLCallback{Core: core}
-	err = cb.switchShardSplitV2AckCallback(ctx, message.BroadcastResultSwitchShardSplitMessageV2{
+	ackRes := message.BroadcastResultSwitchShardSplitMessageV2{
 		Message: message.MustAsBroadcastSwitchShardSplitMessageV2(raw),
 		Results: map[string]*message.AppendResult{
-			src:  {TimeTick: 520, Extra: extra},
+			src:  {TimeTick: 520, Extra: nil},
 			t1:   {TimeTick: 510},
 			t2:   {TimeTick: 515},
 			ctrl: {TimeTick: 525},
 		},
-	})
-	require.NoError(t, err)
+	}
+	rec.resolveErr = merr.WrapErrServiceUnavailableMsg("etcd timeout")
+	require.ErrorIs(t, cb.switchShardSplitV2AckCallback(ctx, ackRes), merr.ErrServiceUnavailable)
+	rec.resolveErr = nil
+
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, ackRes))
 	require.EqualValues(t, 510, rec.observedTick)
 
 	updated, err := core.meta.GetCollectionByIDWithMaxTs(ctx, viewTestCollID)

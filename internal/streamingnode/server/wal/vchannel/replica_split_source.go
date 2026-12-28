@@ -497,33 +497,42 @@ func (q *ReplicaQueries) updateSplitSource(ch *queryChannel, req *snview.Acquire
 		}
 		if ch.splitFollower != nil {
 			ch.splitFollower.mu.Lock()
-			followerDone := ch.splitFollower.done
+			followerSucceeded := ch.splitFollower.done && ch.splitFollower.reachedSwitch && ch.splitFollower.err == nil
 			ch.splitFollower.mu.Unlock()
-			if followerDone {
+			if followerSucceeded {
+				ch.switchReached = true
 				ch.splitFollower = nil
-				ch.splitSource = nil
-			} else if ch.latestSwitchTick == 0 {
-				// Direct V1 -> V3 jump without learning SwitchTimeTick: close the
-				// unfinished follower (setting f.err) so pre-drain waiters retry
-				// rather than reporting Ready prematurely.
-				toClose = ch.splitFollower
-				ch.splitFollower = nil
-				ch.splitSource = nil
 			}
-		} else {
-			ch.splitSource = nil
 		}
 	} else {
 		if ch.lastParentVC != "" && ch.lastParentVC != ss.GetParentVchannel() {
+			if ch.splitFollower != nil {
+				toClose = ch.splitFollower
+				ch.splitFollower = nil
+			}
 			ch.latestSwitchTick = 0
+			ch.switchReached = false
 			ch.hasPostDrain = false
 			ch.postDrainVersion = qviews.DataVersion{}
 			ch.sealedBySplitView = nil
 		}
 		ch.lastParentVC = ss.GetParentVchannel()
-		ch.splitSource = proto.CloneOf(ss)
-		if ss.GetSwitchTimetick() > ch.latestSwitchTick {
-			ch.latestSwitchTick = ss.GetSwitchTimetick()
+		merged := proto.CloneOf(ss)
+		if ch.splitSource != nil && ch.splitSource.GetParentVchannel() == merged.GetParentVchannel() {
+			if ch.splitSource.GetGrowingStartAfterTimetick() > 0 &&
+				(merged.GetGrowingStartAfterTimetick() == 0 || ch.splitSource.GetGrowingStartAfterTimetick() < merged.GetGrowingStartAfterTimetick()) {
+				merged.GrowingStartAfterTimetick = ch.splitSource.GetGrowingStartAfterTimetick()
+			}
+			if ch.splitSource.GetSwitchTimetick() > merged.GetSwitchTimetick() {
+				merged.SwitchTimetick = ch.splitSource.GetSwitchTimetick()
+			}
+		}
+		if ch.latestSwitchTick > merged.GetSwitchTimetick() {
+			merged.SwitchTimetick = ch.latestSwitchTick
+		}
+		ch.splitSource = merged
+		if merged.GetSwitchTimetick() > ch.latestSwitchTick {
+			ch.latestSwitchTick = merged.GetSwitchTimetick()
 		}
 		if ch.splitFollower != nil && ch.latestSwitchTick > 0 {
 			toUpdate = ch.splitFollower
@@ -594,42 +603,85 @@ func (q *ReplicaQueries) startSplitSourceFollowerFrom(meta *viewpb.QueryViewMeta
 
 func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) error {
 	ch, _ := q.active.Get(vc)
-	var follower *splitSourceFollower
-	var shouldWait bool
-	if ch != nil {
-		ch.splitMu.Lock()
-		follower = ch.splitFollower
-		switchTick := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
-		shouldWait = follower != nil && (switchTick > 0 || ch.splitSource == nil || ch.hasPostDrain)
-		ch.splitMu.Unlock()
+	if ch == nil {
+		return nil
 	}
-	if shouldWait {
-		if err := follower.WaitSwitch(ctx); err != nil {
-			// If the follower failed (e.g., transient scanner error), recreate it
-			// on the next retry instead of returning a permanently cached error.
-			if ch != nil && ctx.Err() == nil {
-				ch.splitMu.Lock()
-				if ch.splitFollower == follower && ch.splitSource != nil && ch.splitSource.GetParentVchannel() != "" {
-					var observe func(context.Context, walview.VChannelResourceEvent)
-					if ch.resources != nil {
-						observe, _ = ch.resources.CurrentObserver()
-					}
-					switchTick := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
-					ch.splitFollower = newSplitSourceFollower(
-						q.ctx,
-						ch.splitSource.GetParentVchannel(),
-						vc,
-						ch.splitSource.GetGrowingStartAfterTimetick(),
-						switchTick,
-						observe,
-						q.splitSourceScanner,
-					)
-				}
-				ch.splitMu.Unlock()
+	ch.splitMu.Lock()
+	if ch.switchReached {
+		ch.splitMu.Unlock()
+		return nil
+	}
+	follower := ch.splitFollower
+	switchTick := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+	parentVC := ch.lastParentVC
+	hasPostDrain := ch.hasPostDrain
+	ch.splitMu.Unlock()
+
+	if follower == nil {
+		return nil
+	}
+	// On a direct V1 -> V3 jump (hasPostDrain && switchTick == 0), resolve the
+	// authoritative T_switch from the parent shard's persisted VChannelBase so
+	// neither V1/V2 retries nor V3 can skip replaying parent tail through T_switch.
+	if switchTick == 0 && hasPostDrain {
+		if r := resource.Resource(); r != nil && r.StreamingNodeCatalog() != nil && parentVC != "" {
+			base, err := r.StreamingNodeCatalog().GetVChannelBase(ctx, funcutil.ToPhysicalChannel(parentVC), parentVC)
+			if err != nil {
+				return err
 			}
-			return err
+			if persisted := base.GetSplit().GetSwitchTimeTick(); persisted > 0 {
+				ch.splitMu.Lock()
+				if ch.lastParentVC == parentVC {
+					if persisted > ch.latestSwitchTick {
+						ch.latestSwitchTick = persisted
+					}
+					if ch.splitSource != nil && persisted > ch.splitSource.GetSwitchTimetick() {
+						ch.splitSource.SwitchTimetick = persisted
+					}
+				}
+				switchTick = max(persisted, ch.latestSwitchTick)
+				ch.splitMu.Unlock()
+				follower.SetSwitchTimeTick(switchTick)
+			}
+		}
+		if switchTick == 0 {
+			return merr.WrapErrServiceNotReadyMsg("split source %s switch timetick is not yet available", parentVC)
 		}
 	}
+	if switchTick == 0 {
+		return nil
+	}
+	if err := follower.WaitSwitch(ctx); err != nil {
+		// If the follower failed (e.g., transient scanner error), recreate it
+		// from the retained splitSource metadata on the next retry instead of
+		// returning a permanently cached error.
+		if ctx.Err() == nil {
+			ch.splitMu.Lock()
+			if ch.splitFollower == follower && ch.splitSource != nil && ch.splitSource.GetParentVchannel() != "" {
+				var observe func(context.Context, walview.VChannelResourceEvent)
+				if ch.resources != nil {
+					observe, _ = ch.resources.CurrentObserver()
+				}
+				rebuildSwitch := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+				ch.splitFollower = newSplitSourceFollower(
+					q.ctx,
+					ch.splitSource.GetParentVchannel(),
+					vc,
+					ch.splitSource.GetGrowingStartAfterTimetick(),
+					rebuildSwitch,
+					observe,
+					q.splitSourceScanner,
+				)
+			}
+			ch.splitMu.Unlock()
+		}
+		return err
+	}
+	ch.splitMu.Lock()
+	if ch.splitFollower == follower {
+		ch.switchReached = true
+	}
+	ch.splitMu.Unlock()
 	return nil
 }
 
@@ -643,15 +695,6 @@ func (q *ReplicaQueries) syncSplitSource(
 	knownLocal func(int64) bool,
 	enqueue func(walview.VChannelResourceEvent) bool,
 ) error {
-	mu.Lock()
-	done := *drainCompleted
-	mu.Unlock()
-	if done {
-		return nil
-	}
-	if err := q.waitSplitSourceSwitch(ctx, vc); err != nil {
-		return err
-	}
 	ch, _ := q.active.Get(vc)
 	postDrain := false
 	if ch != nil {
@@ -662,6 +705,15 @@ func (q *ReplicaQueries) syncSplitSource(
 		// replica 1's older V2 (< postDrainVersion) as post-drain.
 		postDrain = ch.hasPostDrain && !ch.postDrainVersion.GT(target)
 		ch.splitMu.Unlock()
+	}
+	mu.Lock()
+	done := *drainCompleted
+	mu.Unlock()
+	if done && postDrain {
+		return nil
+	}
+	if err := q.waitSplitSourceSwitch(ctx, vc); err != nil {
+		return err
 	}
 	if err := q.syncSplitSourceSealsForTarget(ctx, vc, parentVC, target, mu, emitted, knownLocal, enqueue); err != nil {
 		return err
@@ -682,9 +734,8 @@ func (q *ReplicaQueries) syncSplitSource(
 		mu.Unlock()
 		if ch != nil {
 			ch.splitMu.Lock()
-			if ch.hasPostDrain {
-				ch.splitSource = nil
-				ch.sealedBySplitView = nil
+			if ch.hasPostDrain && ch.switchReached {
+				ch.splitFollower = nil
 			}
 			ch.splitMu.Unlock()
 		}
@@ -970,26 +1021,22 @@ func (q *ReplicaQueries) readSplitParentTail(
 	}
 	select {
 	case <-done:
-		mu.Lock()
-		out, ferr := collected, scanErr
-		mu.Unlock()
-		if ferr != nil {
-			return nil, ferr
-		}
-		return out, nil
 	case <-scannerDone:
 		serr := st.Error()
 		if serr == nil {
 			serr = merr.WrapErrServiceUnavailableMsg("split parent tail scanner for %s terminated before reaching switch tick", parentVC)
 		}
 		finish(serr)
-		mu.Lock()
-		ferr := scanErr
-		mu.Unlock()
-		return nil, ferr
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	mu.Lock()
+	out, ferr := collected, scanErr
+	mu.Unlock()
+	if ferr != nil {
+		return nil, ferr
+	}
+	return out, nil
 }
 
 // captureSplitParent merges residual target-pure segments from parent source S
