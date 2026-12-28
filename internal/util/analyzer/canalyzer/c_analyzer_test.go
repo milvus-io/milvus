@@ -105,7 +105,8 @@ func TestAnalyzer(t *testing.T) {
 		require.NoError(t, err)
 		defer analyzer.Destroy()
 
-		tokenStream := analyzer.NewTokenStream("A&B")
+		tokenStream, err := analyzer.NewTokenStream("A&B")
+		require.NoError(t, err)
 		defer tokenStream.Destroy()
 
 		require.True(t, tokenStream.Advance())
@@ -123,7 +124,8 @@ func TestAnalyzer(t *testing.T) {
 		require.NoError(t, err)
 		defer analyzer.Destroy()
 
-		tokenStream := analyzer.NewTokenStream("ab")
+		tokenStream, err := analyzer.NewTokenStream("ab")
+		require.NoError(t, err)
 		defer tokenStream.Destroy()
 
 		require.True(t, tokenStream.Advance())
@@ -147,7 +149,8 @@ func TestAnalyzer(t *testing.T) {
 		require.NoError(t, err)
 		defer analyzer.Destroy()
 
-		tokenStream := analyzer.NewTokenStream("ab")
+		tokenStream, err := analyzer.NewTokenStream("ab")
+		require.NoError(t, err)
 		defer tokenStream.Destroy()
 
 		require.True(t, tokenStream.Advance())
@@ -292,7 +295,8 @@ func TestValidateAnalyzer(t *testing.T) {
 			require.NoError(t, err)
 			defer analyzer.Destroy()
 
-			stream := analyzer.NewTokenStream("A&B")
+			stream, err := analyzer.NewTokenStream("A&B")
+			require.NoError(t, err)
 			defer stream.Destroy()
 			for i, expected := range []string{"a", "b"} {
 				require.True(t, stream.Advance())
