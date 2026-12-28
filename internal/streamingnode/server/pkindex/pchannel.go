@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -41,13 +42,14 @@ import (
 // Index of every vchannel of the pchannel, the lastObserved that all of them
 // share, and the driver that starts their handovers.
 type PChannelIndexManager struct {
-	m        *Manager
-	info     types.PChannelInfo
-	onFatal  func(error)
-	logger   *mlog.Logger
-	ctx      context.Context
-	cancel   context.CancelFunc
-	lifetime *typeutil.Lifetime
+	m             *Manager
+	info          types.PChannelInfo
+	onFatal       func(error)
+	vchannelState func(vchannel string) (VChannelState, bool)
+	logger        *mlog.Logger
+	ctx           context.Context
+	cancel        context.CancelFunc
+	lifetime      *typeutil.Lifetime
 
 	// driverDone is closed when the driver goroutine exits. It is nil when
 	// the driver does not run. Guarded by mu.
@@ -59,6 +61,18 @@ type PChannelIndexManager struct {
 	// writes up to it are applied. The handovers read it as covered, and
 	// LastAcked follows it for a clean Index.
 	lastObserved atomic.Uint64
+	// observedTT is the latest TimeTick (persisted or volatile) observed in
+	// WAL order. Unlike lastObserved, volatile TimeTicks also advance it and
+	// wake obsNotify so write-path barriers (WaitObserved / pkIndexWALAdapter)
+	// do not stall on an idle channel when the last persisted TimeTick equals
+	// the barrier timetick. Handover, LastAcked, and stall/lag continue to use
+	// lastObserved.
+	observedTT atomic.Uint64
+	// obsMu guards obsNotify, which is closed and replaced whenever
+	// observedTT advances, an Index opens, or the manager closes.
+	// Lock order: obsMu -> mu.
+	obsMu     sync.Mutex
+	obsNotify chan struct{}
 	// tail is the WAL tail that the last ObserveTimeTick saw. The driver
 	// reads it instead of calling the recovery storage.
 	tail atomic.Pointer[WALTailSnapshot]
@@ -72,17 +86,20 @@ type PChannelIndexManager struct {
 	// steps counts the driver steps, for the tests.
 	steps atomic.Int64
 
-	// opMu serializes Add, Remove and Close, so that the engine IO of an Add
-	// happens outside mu.
+	// opMu serializes OpenIndex, DropIndex and Close, so that the engine IO
+	// of an open happens outside mu.
 	opMu sync.Mutex
 
-	// mu guards indexes, the dirty heap, lastAckedMax, hadIndex, closing,
-	// closed, started and driverDone.
-	mu           sync.Mutex
-	indexes      map[string]*Index
+	// mu guards indexes, detached, the dirty heap, lastAckedMax, hadIndex,
+	// closing, closed, started and driverDone.
+	mu      sync.Mutex
+	indexes map[string]*Index
+	// detached are the indexes that DetachIndex removed from indexes and no
+	// DropIndex closed yet. Close closes them.
+	detached     map[*Index]struct{}
 	dirty        dirtyTracker
 	lastAckedMax uint64
-	// hadIndex is set by the first CreateCollection. Before it, LastAcked
+	// hadIndex is set by the first OpenIndex. Before it, LastAcked
 	// has no index to report on.
 	hadIndex bool
 	// closing is set by Close before waiting for driverDone, preventing a
@@ -102,19 +119,32 @@ func newPChannelIndexManager(m *Manager, cfg PChannelConfig) *PChannelIndexManag
 	ctx, cancel := context.WithCancel(context.Background())
 	info := cfg.PChannel
 	c := &PChannelIndexManager{
-		m:        m,
-		info:     info,
-		onFatal:  cfg.OnFatal,
-		logger:   mlog.With(mlog.FieldModule("pkindex"), mlog.FieldPChannel(info.Name), mlog.Int64("term", info.Term)),
-		ctx:      ctx,
-		cancel:   cancel,
-		lifetime: typeutil.NewLifetime(),
-		indexes:  make(map[string]*Index),
-		wake:     make(chan struct{}, 1),
+		m:             m,
+		info:          info,
+		onFatal:       cfg.OnFatal,
+		vchannelState: cfg.VChannelState,
+		logger:        mlog.With(mlog.FieldModule("pkindex"), mlog.FieldPChannel(info.Name), mlog.Int64("term", info.Term)),
+		ctx:           ctx,
+		cancel:        cancel,
+		lifetime:      typeutil.NewLifetime(),
+		obsNotify:     make(chan struct{}),
+		indexes:       make(map[string]*Index),
+		detached:      make(map[*Index]struct{}),
+		wake:          make(chan struct{}, 1),
 	}
 	c.lastObserved.Store(cfg.Seed)
+	c.observedTT.Store(cfg.Seed)
 	c.tail.Store(&WALTailSnapshot{})
 	return c
+}
+
+// VChannelState returns the primary key index state of vchannel as the
+// vchannel module of the WAL recovery sees it now.
+func (c *PChannelIndexManager) VChannelState(vch string) (VChannelState, bool) {
+	if c.vchannelState == nil {
+		return VChannelState{}, false
+	}
+	return c.vchannelState(vch)
 }
 
 // errClosed reports a call on a closed PChannelIndexManager or Index. what names it, such
@@ -152,16 +182,16 @@ func (c *PChannelIndexManager) start(driver bool) {
 	}
 }
 
-// CreateCollection opens the Index of a vchannel and returns it, with whether
-// this call opened it. It returns the existing Index and false when the Index
-// exists, so a caller that rolls back after a failure removes only an Index
-// that it opened. It returns the error of the engine open.
+// OpenIndex opens the Index described by spec and returns it, with whether
+// this call opened it. It returns the existing Index and false when an Index
+// with the same index ID is already open on spec.VChannel, and an error when
+// an Index of another index ID is open on spec.VChannel.
 //
 // Before Start, the Index is not ready: the recovery of the pchannel marks
 // it after the install of its committed table set. After Start, the Index is
-// ready at once: a collection created after the recovery has a new collection
-// ID in its vchannel name, so no manifest can exist for it.
-func (c *PChannelIndexManager) CreateCollection(ctx context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) (*Index, bool, error) {
+// ready at once: an index enabled after the recovery has a new index ID, so
+// no manifest can exist for it.
+func (c *PChannelIndexManager) OpenIndex(ctx context.Context, spec IndexSpec) (*Index, bool, error) {
 	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, false, errClosed("pchannel " + c.info.Name)
 	}
@@ -169,21 +199,26 @@ func (c *PChannelIndexManager) CreateCollection(ctx context.Context, vchannel st
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
-	if idx := c.get(vchannel); idx != nil {
-		return idx, false, nil
+	if idx := c.get(spec.VChannel); idx != nil {
+		if idx.indexID == spec.IndexID {
+			return idx, false, nil
+		}
+		return nil, false, merr.WrapErrServiceInternalMsg("vchannel %s already has primary key index %d open, cannot open %d",
+			spec.VChannel, idx.indexID, spec.IndexID)
 	}
-	idx, err := openIndex(ctx, c, vchannel, collectionID, pkDataType)
+	idx, err := openIndex(ctx, c, spec)
 	if err != nil {
 		return nil, false, err
 	}
 	c.mu.Lock()
-	c.indexes[vchannel] = idx
+	c.indexes[spec.VChannel] = idx
 	c.hadIndex = true
 	ready := c.started
 	c.mu.Unlock()
 	if ready {
 		idx.MarkReady(ctx)
 	}
+	c.broadcastObserved()
 	return idx, true, nil
 }
 
@@ -200,20 +235,55 @@ func (c *PChannelIndexManager) remove(ctx context.Context, vchannel string) {
 	c.closeIndex(ctx, vchannel)
 }
 
-// DropCollection closes the Index of a vchannel, then removes the local
-// directory of the vchannel. It removes the directory also when no Index is
-// open. No open of the vchannel wipes the files later, because a vchannel name
-// embeds the id of its collection. It is also the rollback of a
-// CreateCollection whose append failed.
-func (c *PChannelIndexManager) DropCollection(ctx context.Context, vchannel string) error {
+// DetachIndex removes the open Index of vchannel matching indexID from the
+// open set and dirty heap at once, without blocking on closing its engine,
+// and remembers it in detached so DropIndex or Close closes it. indexID 0
+// matches any open Index on vchannel (the drop of a collection). It reports
+// whether a matching Index was detached.
+func (c *PChannelIndexManager) DetachIndex(vchannel string, indexID int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := c.indexes[vchannel]
+	if idx == nil || (indexID != 0 && idx.indexID != indexID) {
+		return false
+	}
+	c.detachLocked(idx)
+	c.detached[idx] = struct{}{}
+	return true
+}
+
+// DropIndex closes any attached or detached Index of vchannel matching indexID
+// and removes its local directory. indexID 0 matches any Index of vchannel and
+// removes the whole vchannel directory (the drop of a collection).
+func (c *PChannelIndexManager) DropIndex(ctx context.Context, vchannel string, indexID int64) error {
 	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return errClosed("pchannel " + c.info.Name)
 	}
 	defer c.lifetime.Done()
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.closeIndex(ctx, vchannel)
-	dir := indexDir(c.m.cfg.Root, vchannel)
+
+	var toClose []*Index
+	c.mu.Lock()
+	if idx := c.indexes[vchannel]; idx != nil && (indexID == 0 || idx.indexID == indexID) {
+		c.detachLocked(idx)
+		toClose = append(toClose, idx)
+	}
+	for idx := range c.detached {
+		if idx.vchannel == vchannel && (indexID == 0 || idx.indexID == indexID) {
+			delete(c.detached, idx)
+			toClose = append(toClose, idx)
+		}
+	}
+	c.mu.Unlock()
+	for _, idx := range toClose {
+		idx.Close(ctx)
+	}
+
+	dir := vchannelDir(c.m.cfg.Root, vchannel)
+	if indexID != 0 {
+		dir = indexDir(c.m.cfg.Root, vchannel, indexID)
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		return pkroot.MarkIO(err, "remove dir %s", dir)
 	}
@@ -232,6 +302,17 @@ func (c *PChannelIndexManager) closeIndex(ctx context.Context, vchannel string) 
 	if ok {
 		idx.Close(ctx)
 	}
+}
+
+// IndexOf returns the open Index of vchannel, nil when none is open, and an
+// error wrapping engine.ErrClosed when the PChannelIndexManager is closed.
+func (c *PChannelIndexManager) IndexOf(vchannel string) (*Index, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errClosed("pchannel " + c.info.Name)
+	}
+	return c.indexes[vchannel], nil
 }
 
 // attached reports whether idx is the open Index of its vchannel.
@@ -279,6 +360,10 @@ func (c *PChannelIndexManager) get(vchannel string) *Index {
 // LastObserved returns lastObserved, see the field.
 func (c *PChannelIndexManager) LastObserved() uint64 { return c.lastObserved.Load() }
 
+// ObservedTimeTick returns observedTT, the latest TimeTick (persisted or
+// volatile) observed in WAL order.
+func (c *PChannelIndexManager) ObservedTimeTick() uint64 { return c.observedTT.Load() }
+
 // Apply writes w, the change of one WAL message, into the Index of vchannel
 // and adds the Index to the LastAcked heap when the write made it dirty.
 // The observe of the WAL recovery is the only caller: it calls Apply in
@@ -315,6 +400,83 @@ func (c *PChannelIndexManager) apply(ctx context.Context, idx *Index, w Write) e
 	return nil
 }
 
+// ResetIndex empties the Index of a vchannel at tt, the time tick of a
+// TruncateCollection, see Index.Reset. It adds the Index to the LastAcked heap
+// when the reset made it dirty, and asks for a handover that covers tt, so the
+// reset commits soon. A vchannel without an Index is ignored, and so is an
+// Index that a drop detached meanwhile. The observe of the WAL recovery is the
+// only caller.
+func (c *PChannelIndexManager) ResetIndex(ctx context.Context, vchannel string, tt uint64) error {
+	idx := c.get(vchannel)
+	if idx == nil {
+		return nil
+	}
+	dirtied, err := idx.Reset(ctx, tt)
+	if err != nil {
+		if errors.Is(err, engine.ErrClosed) && !c.attached(idx) {
+			return nil
+		}
+		return err
+	}
+	if dirtied {
+		c.trackDirty(idx)
+	}
+	c.requestFlush(idx, tt)
+	return nil
+}
+
+// WaitObserved waits until the observe advances observedTT (persisted or
+// volatile) strictly past tt, or (when vchannel != "") an Index with
+// EnableTimeTick >= tt is open on vchannel, or the manager closes, or ctx is
+// canceled. Passing vchannel == "" waits strictly for observedTT > tt (used
+// for pchannel-wide barriers such as post-SwitchOver promotion).
+func (c *PChannelIndexManager) WaitObserved(ctx context.Context, vchannel string, tt uint64) error {
+	for {
+		c.obsMu.Lock()
+		ch := c.obsNotify
+		// Read observedTT before IndexOf so a position past tt always comes
+		// with any Index that observe opened at tt.
+		obs := c.observedTT.Load()
+		idx, err := c.IndexOf(vchannel)
+		if err != nil {
+			c.obsMu.Unlock()
+			return err
+		}
+		if obs > tt || (vchannel != "" && idx != nil && idx.EnableTimeTick() >= tt) {
+			c.obsMu.Unlock()
+			return nil
+		}
+		c.obsMu.Unlock()
+		select {
+		case <-ch:
+		case <-c.ctx.Done():
+			return errClosed("pchannel " + c.info.Name)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *PChannelIndexManager) broadcastObserved() {
+	c.obsMu.Lock()
+	close(c.obsNotify)
+	c.obsNotify = make(chan struct{})
+	c.obsMu.Unlock()
+}
+
+func (c *PChannelIndexManager) advanceObservedTT(tt uint64) {
+	for {
+		cur := c.observedTT.Load()
+		if cur >= tt {
+			return
+		}
+		if c.observedTT.CompareAndSwap(cur, tt) {
+			c.broadcastObserved()
+			return
+		}
+	}
+}
+
 // ObserveTimeTick records that the observe of the WAL recovery applied every
 // write up to tt, with the WAL tail as the recovery storage sees it now. It
 // never moves lastObserved back. It passes tt to the Decider of every index,
@@ -326,10 +488,14 @@ func (c *PChannelIndexManager) apply(ctx context.Context, idx *Index, w Write) e
 func (c *PChannelIndexManager) ObserveTimeTick(tt uint64, tail WALTailSnapshot) {
 	for {
 		cur := c.lastObserved.Load()
-		if cur >= tt || c.lastObserved.CompareAndSwap(cur, tt) {
+		if cur >= tt {
+			break
+		}
+		if c.lastObserved.CompareAndSwap(cur, tt) {
 			break
 		}
 	}
+	c.advanceObservedTT(tt)
 	for _, idx := range c.list() {
 		idx.Decider().Observe(tt, nil)
 	}
@@ -408,10 +574,12 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
 }
 
-// observeVolatileTimeTick passes a non-persisted TimeTick to the Decider of
-// every vchannel so writes waiting on WaitUntil(T) can wake up, without moving
+// observeVolatileTimeTick advances observedTT (waking WaitObserved) and passes
+// a non-persisted TimeTick to the Decider of every vchannel so writes waiting
+// on WaitUntil(T) or write-path barriers can wake up, without moving
 // lastObserved, updating tail or waking the handover driver.
 func (c *PChannelIndexManager) observeVolatileTimeTick(tt uint64) {
+	c.advanceObservedTT(tt)
 	for _, idx := range c.list() {
 		idx.Decider().Observe(tt, nil)
 	}
@@ -490,16 +658,21 @@ func (c *PChannelIndexManager) Close() {
 	// LastAcked keeps the value of this moment, also when nothing asked for
 	// it before: the heap is about to go
 	c.lastAckedMax = max(c.lastAckedMax, c.lastAckedLocked())
-	indexes := make([]*Index, 0, len(c.indexes))
+	indexes := make([]*Index, 0, len(c.indexes)+len(c.detached))
 	for _, idx := range c.indexes {
 		indexes = append(indexes, idx)
 	}
 	for _, idx := range indexes {
 		c.detachLocked(idx)
 	}
+	for idx := range c.detached {
+		indexes = append(indexes, idx)
+		delete(c.detached, idx)
+	}
 	c.closed = true
 	c.deleteMetrics()
 	c.mu.Unlock()
+	c.broadcastObserved()
 	for _, idx := range indexes {
 		idx.Close(c.ctx)
 	}

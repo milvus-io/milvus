@@ -249,6 +249,7 @@ func (suite *ServiceSuite) SetupTest() {
 		session:             sessionutil.NewSessionWithEtcd(context.Background(), Params.EtcdCfg.MetaRootPath.GetValue(), cli),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
 		meta:                suite.meta,
+		metaView:            suite.metaStore,
 		broker:              suite.broker,
 		nodeMgr:             suite.nodeMgr,
 		cluster:             suite.cluster,

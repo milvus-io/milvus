@@ -389,6 +389,44 @@ TEST(BitmapIndexReaderTest, ProvidesVarcharQueries) {
     EXPECT_NE(dynamic_cast<const IPatternMatchReader*>(reader.get()), nullptr);
 }
 
+TEST(BitmapIndexReaderTest, OffsetCacheBooleanParams) {
+    ScalarTestData<int32_t> data({7, 8, 7});
+    const ScalarTestInput<int32_t> input(data);
+    const auto& builder =
+        ScalarReaderBackends().Get<int32_t>("BitmapInt32NonNull");
+    auto artifact = builder.Build(input.View(), {.row_count = 3});
+    const auto packed = SerializeV3(*artifact);
+    auto check = [&](const Config& params, bool enabled) {
+        SCOPED_TRACE(params.dump());
+        BackendCatalog catalog;
+        catalog.Add<int32_t>({.name = "bitmap",
+                              .family = families::kBitmap,
+                              .load_params = params});
+        const auto& backend = catalog.Get<int32_t>("bitmap");
+        EXPECT_EQ(backend.DeriveCaps().cheap_value_lookup, enabled);
+        const auto storage =
+            OpenV3Storage<BitmapIndexLoader, int32_t, TargetBitmap>(
+                backend, packed, {.row_count = 3});
+        ASSERT_EQ(storage->offset_cache.size(), enabled ? 3 : 0);
+        if (enabled) {
+            ASSERT_NE(storage->offset_cache[1], nullptr);
+            EXPECT_EQ(*storage->offset_cache[1], 8);
+        }
+    };
+    check(Config::object(), false);
+    check({{ENABLE_OFFSET_CACHE, true}}, true);
+    check({{ENABLE_OFFSET_CACHE, false}}, false);
+    for (const auto* value : {"true", "True", "TRUE", "1", "t", "T"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, true);
+    }
+    for (const auto* value : {"false", "False", "FALSE", "0", "f", "F"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
+    for (const auto* value : {"TrUe", "TrueXXXX", " true", "true ", ""}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
+}
+
 TEST(BitmapIndexReaderTest, NullablePackedWordBoundaryKeepsFinalAllocation) {
     for (bool mmap : {false, true}) {
         SCOPED_TRACE(mmap);

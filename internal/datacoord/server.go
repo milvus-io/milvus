@@ -154,6 +154,8 @@ type Server struct {
 	importJobLock     *lock.KeyLock[int64]
 	pkindexCompaction *pkcompaction.Inspector
 
+	indexInfo indexInfoCache
+
 	domainMetas
 
 	copySegmentMeta          copysegment.CopySegmentMeta
@@ -170,10 +172,11 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	notifyStatsChan chan UniqueID
-	factory         dependency.Factory
+	flushCh             chan UniqueID
+	notifyIndexChan     chan UniqueID
+	notifyStatsChan     chan UniqueID
+	pkIndexCompensateCh chan UniqueID
+	factory             dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -290,6 +293,7 @@ func CreateServer(ctx context.Context, factory dependency.Factory, opts ...Optio
 		flushCh:             make(chan UniqueID, 1024),
 		notifyIndexChan:     make(chan UniqueID, 1024),
 		notifyStatsChan:     make(chan UniqueID, 1024),
+		pkIndexCompensateCh: make(chan UniqueID, 1024),
 		dataNodeCreator:     defaultDataNodeCreatorFunc,
 		importJobLock:       lock.NewKeyLock[int64](),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
@@ -490,8 +494,18 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.indexEngineVersionManager,
 	)
 	snapshotManager.CollectionRestorer = s.restoreCollectionManager
+	snapshotManager.IsReplicatingCluster = func(ctx context.Context) (bool, error) {
+		_, replicating, err := ddl.GetReplicationRole(ctx)
+		return replicating, err
+	}
 	snapshotManager.IndexMeta = s.indexMeta
 	s.copySegmentChecker.(*copysegment.Checker).CollectionRestorer = s.restoreCollectionManager
+	s.copySegmentChecker.(*copysegment.Checker).ReleaseCopyTask = func(t copysegment.CopySegmentTask) {
+		// RemoveTask drains any scheduler callback before the versioned drop.
+		// Retry an unconfirmed drop even after scheduler removal or recovery.
+		s.globalScheduler.RemoveTask(t.GetTaskId())
+		t.DropTaskOnWorker(s.cluster2)
+	}
 	s.copySegmentChecker.(*copysegment.Checker).Compactions = s.compactionInspector.(*compaction.Inspector)
 	s.copySegmentChecker.(*copysegment.Checker).CompactionTasks = s.compactionTaskMeta
 	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = s.snapshotMeta
@@ -1098,6 +1112,7 @@ func (s *Server) initAnalyzeInspector() {
 func (s *Server) initIndexInspector(storageCli storage.ChunkManager) {
 	if s.indexInspector == nil {
 		s.indexInspector = index.NewIndexInspector(s.ctx, s.notifyIndexChan, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.handler, storageCli, s.indexEngineVersionManager)
+		s.indexInspector.SetPKIndexCompensation(s.pkIndexCompensateCh, s.dropFailedPKIndex)
 	}
 }
 

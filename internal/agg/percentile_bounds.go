@@ -8,9 +8,12 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -22,12 +25,26 @@ type (
 	}
 )
 
-// Each source contributes its own CDF. The maximum of a bucket contributes its
-// count to L. It is itself a sample, so U counts it at its own value and only
-// the rest of the bucket from the preceding maximum.
-func readBounds(sources percentileSources) (percentileBounds, error) {
-	var b percentileBounds
-	counts := make(map[int64]bucketBoundary)
+// A merger is local to one finalization. The next group reuses the previous
+// group's boundary storage after its rank targets have been copied out.
+type percentileMerger struct {
+	runs   [][]int64
+	heads  typeutil.IndexedHeap[int]
+	points []bucketBoundary
+}
+
+func newPercentileMerger() *percentileMerger {
+	m := &percentileMerger{}
+	m.heads = typeutil.NewIndexedHeap(func(i, j int) bool {
+		return m.runs[i][0] < m.runs[j][0]
+	}, nil)
+	return m
+}
+
+func (m *percentileMerger) readBounds(sources percentileSources) (percentileBounds, error) {
+	b := percentileBounds{points: m.points[:0]}
+	m.runs = m.runs[:0]
+	// One source may concatenate several independently sorted segment summaries.
 	for _, words := range sources {
 		for len(words) > 0 {
 			if len(words) < 3 || words[0] <= 0 || words[2] <= 0 || words[2] > int64((len(words)-3)/2) {
@@ -41,47 +58,51 @@ func readBounds(sources percentileSources) (percentileBounds, error) {
 				b.min = minimum
 			}
 			b.n += n
-			words = words[3:]
-			var prev int64
+			buckets := words[3 : 3+2*k]
+			words = words[3+2*k:]
 			var recordCount int64
-			for j := 0; j < k; j++ {
-				v, c := words[0], words[1]
-				words = words[2:]
-				if c <= 0 || recordCount > n-c {
+			for i := 0; i < len(buckets); i += 2 {
+				c := buckets[i+1]
+				if c <= 0 || recordCount > n-c || (i > 0 && buckets[i] < buckets[i-2]) {
 					return b, merr.WrapErrDataIntegrityMsg("invalid percentile summary")
 				}
 				recordCount += c
-				point := counts[v]
-				point.word = v
-				point.lower += c
-				point.upper++
-				counts[v] = point
-				if j == 0 {
-					b.initialUpper += c - 1
-				} else {
-					point = counts[prev]
-					point.upper += c - 1
-					counts[prev] = point
-				}
-				prev = v
 			}
 			if recordCount != n {
 				return b, merr.WrapErrDataIntegrityMsg("invalid percentile summary")
 			}
+			b.initialUpper += buckets[1] - 1
+			m.runs = append(m.runs, buckets)
+			m.heads.Push(len(m.runs) - 1)
 		}
 	}
-	for _, p := range counts {
-		b.points = append(b.points, p)
-	}
-	sort.Slice(b.points, func(i, j int) bool { return b.points[i].word < b.points[j].word })
+
 	var lower int64
 	upper := b.initialUpper
-	for i, p := range b.points {
-		lower += p.lower
-		upper += p.upper
-		b.points[i].lower = lower
-		b.points[i].upper = upper
+	for m.heads.Len() > 0 {
+		i := m.heads.Peek()
+		run := m.runs[i]
+		word := run[0]
+		// At this maximum L gains the entire bucket. U gains the maximum
+		// itself and all but the maximum of the next bucket in this run.
+		lower += run[1]
+		upper++
+		run = run[2:]
+		if len(run) == 0 {
+			m.heads.Pop()
+		} else {
+			upper += run[1] - 1
+			m.runs[i] = run
+			m.heads.Fix(0)
+		}
+		point := bucketBoundary{word: word, lower: lower, upper: upper}
+		if last := len(b.points) - 1; last >= 0 && b.points[last].word == word {
+			b.points[last] = point
+		} else {
+			b.points = append(b.points, point)
+		}
 	}
+	m.points = b.points
 	return b, nil
 }
 
@@ -130,7 +151,7 @@ func (b percentileBounds) ceil(rank int64) int64 {
 
 // Candidate requests retain shared endpoints even where two intervals touch.
 // Such repeated endpoint values always travel as counts.
-func scanTarget(key string, targets []rankTarget) *planpb.PercentileTarget {
+func scanTarget(targets []rankTarget) *planpb.PercentileTarget {
 	var edges []int64
 	for _, t := range targets {
 		if !t.resolved {
@@ -157,7 +178,7 @@ func scanTarget(key string, targets []rankTarget) *planpb.PercentileTarget {
 		active += delta[i]
 		cover[i] = active > 0
 	}
-	return &planpb.PercentileTarget{GroupKey: []byte(key), Edges: edges, CollectAfter: cover}
+	return &planpb.PercentileTarget{Edges: edges, CollectAfter: cover}
 }
 
 type candidateEdge struct {
@@ -292,8 +313,10 @@ func interpolateWord(t schemapb.DataType, lo, hi int64, fraction float64) int64 
 	return floatWord(result)
 }
 
-func groupKeys(fields []*schemapb.FieldData, rows int) ([]string, error) {
-	keys := make([][]byte, rows)
+// groupKeys encodes the group keys of the given rows. Segcore's
+// EncodePercentileGroupKey must build the same bytes.
+func groupKeys(fields []*schemapb.FieldData, rows []int) ([][]byte, error) {
+	keys := make([][]byte, len(rows))
 	for _, f := range fields {
 		a, err := NewFieldAccessor(f.Type)
 		if err != nil {
@@ -301,13 +324,13 @@ func groupKeys(fields []*schemapb.FieldData, rows int) ([]string, error) {
 		}
 		a.SetVals(f)
 		for i, key := range keys {
-			if a.IsNullAt(i) {
+			if a.IsNullAt(rows[i]) {
 				keys[i] = append(key, 0)
 				continue
 			}
 			key = append(key, 1)
 			var word int64
-			switch v := a.ValAt(i).(type) {
+			switch v := a.ValAt(rows[i]).(type) {
 			case bool:
 				if v {
 					word = 1
@@ -330,11 +353,7 @@ func groupKeys(fields []*schemapb.FieldData, rows int) ([]string, error) {
 			keys[i] = binary.LittleEndian.AppendUint64(key, uint64(word))
 		}
 	}
-	result := make([]string, rows)
-	for i := range keys {
-		result[i] = string(keys[i])
-	}
-	return result, nil
+	return keys, nil
 }
 
 // Bind the final payload once per projection. Candidate rescans and summary
@@ -365,15 +384,39 @@ func percentileWriter(out *schemapb.FieldData, rows int) func(int, int64) {
 	}
 }
 
-func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan) ([]*schemapb.FieldData, error) {
-	keys, err := groupKeys(r.fieldDatas[:keyCount], rows)
-	if err != nil {
-		return nil, err
+// Each distinct sort percentile needs one value per group. Other percentiles
+// need one value per returned row. Check both phases before any candidate scan.
+func checkPercentileCells(groups, sortKeys, pageRows, projections int) error {
+	limit := paramtable.Get().CommonCfg.PercentileMaxCells.GetAsInt64()
+	if (groups > 0 && int64(sortKeys) > limit/int64(groups)) ||
+		(pageRows > 0 && int64(projections) > (limit-int64(groups)*int64(sortKeys))/int64(pageRows)) {
+		return merr.WrapErrServiceQuotaExceededMsg("percentile calculation exceeds common.percentile.maxCells (%d)", limit)
 	}
-	fields := append([]*schemapb.FieldData(nil), r.fieldDatas...)
+	return nil
+}
+
+// FinalizeBatch computes the requested percentiles for every row of r. Both
+// requested and the returned columns are indexed like m.percentiles. Columns
+// that were not requested are nil.
+func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan, requested []int) ([]*schemapb.FieldData, error) {
+	values := make([]*schemapb.FieldData, len(m.percentiles))
 	writers := make([]func(int, int64), len(m.percentiles))
-	bySlot := make(map[int][]int)
-	for i, p := range m.percentiles {
+	type rowTargets struct {
+		n     int64
+		ranks []rankTarget
+		scan  *planpb.PercentileTarget
+	}
+	type fieldTargets struct {
+		approximate   []int
+		exact         []int
+		rows          []rowTargets
+		candidateSlot int
+	}
+	// Ranks on the same field share one summary. Only exact percentiles need
+	// to retain rank targets for a potential candidate scan.
+	bySlot := make(map[int]*fieldTargets)
+	for _, i := range requested {
+		p := m.percentiles[i]
 		fd, err := genEmptyFieldDataByType(p.outputType())
 		if err != nil {
 			return nil, err
@@ -381,25 +424,27 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 		fd.FieldName = p.originalName
 		writers[i] = percentileWriter(fd, rows)
 		typeutil.SetFieldDataValidData(fd, make([]bool, rows))
-		fields = append(fields, fd)
+		values[i] = fd
 		slot := m.percentileSlots[i]
-		bySlot[slot] = append(bySlot[slot], i)
+		if bySlot[slot] == nil {
+			bySlot[slot] = &fieldTargets{}
+		}
+		f := bySlot[slot]
+		if p.approximate {
+			f.approximate = append(f.approximate, i)
+		} else {
+			f.exact = append(f.exact, i)
+		}
 	}
-	type rowTargets struct {
-		n     int64
-		ranks []rankTarget
-		scan  *planpb.PercentileTarget
-	}
-	type fieldTargets struct {
-		projections   []int
-		rows          []rowTargets
-		candidateSlot int
-	}
-	var planned []fieldTargets
+	var err error
 	var scans []*planpb.Aggregate
-	for slot, projections := range bySlot {
-		f := fieldTargets{projections: projections, rows: make([]rowTargets, rows)}
+	merger := newPercentileMerger()
+	for slot, f := range bySlot {
+		if len(f.exact) > 0 {
+			f.rows = make([]rowTargets, rows)
+		}
 		scan := &planpb.PercentileScan{}
+		var scanRows []int
 		column, ok := r.stateInputs[slot].(percentileColumn)
 		if !ok || len(column) != rows {
 			return nil, merr.WrapErrDataIntegrityMsg("missing percentile state")
@@ -408,28 +453,49 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			b, err := readBounds(sources)
+			b, err := merger.readBounds(sources)
 			if err != nil {
 				return nil, err
 			}
+			for _, pi := range f.approximate {
+				p := m.percentiles[pi]
+				value, err := b.target(p).value(p, b.n, nil, nil)
+				if err != nil {
+					return nil, err
+				}
+				writers[pi](row, value)
+				typeutil.GetFieldDataValidData(values[pi])[row] = b.n > 0
+			}
+			if len(f.exact) == 0 {
+				continue
+			}
 			target := &f.rows[row]
 			target.n = b.n
-			for _, pi := range projections {
-				target.ranks = append(target.ranks, b.target(m.percentiles[pi]))
+			target.ranks = make([]rankTarget, len(f.exact))
+			for i, pi := range f.exact {
+				target.ranks[i] = b.target(m.percentiles[pi])
 			}
-			target.scan = scanTarget(keys[row], target.ranks)
+			target.scan = scanTarget(target.ranks)
 			if target.scan != nil {
 				scan.Targets = append(scan.Targets, target.scan)
+				scanRows = append(scanRows, row)
 			}
 		}
 		if len(scan.Targets) > 0 {
-			a := m.percentiles[projections[0]].ToPB()
+			// Keys can be long. Encode only those of the groups in this scan.
+			keys, err := groupKeys(r.fieldDatas[:keyCount], scanRows)
+			if err != nil {
+				return nil, err
+			}
+			for i, key := range keys {
+				scan.Targets[i].GroupKey = key
+			}
+			a := m.percentiles[f.exact[0]].ToPB()
 			a.Percentile = scan
 			a.MergeRule = independentMerge(planpb.AggregateMergeRule_PERCENTILE, uint32(len(scans)))
 			f.candidateSlot = len(scans)
 			scans = append(scans, a)
 		}
-		planned = append(planned, f)
 	}
 	var candidates *FinalAggregationResult
 	indices := map[string]int{}
@@ -445,22 +511,22 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 		if err != nil {
 			return nil, err
 		}
-		ks, err := groupKeys(candidates.fieldDatas[:keyCount], n)
+		ks, err := groupKeys(candidates.fieldDatas[:keyCount], lo.Range(n))
 		if err != nil {
 			return nil, err
 		}
 		for i, k := range ks {
-			indices[k] = i
+			indices[string(k)] = i
 		}
 	}
-	for _, f := range planned {
+	for _, f := range bySlot {
 		for row, t := range f.rows {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			var edges []candidateEdge
 			if t.scan != nil {
-				index, ok := indices[keys[row]]
+				index, ok := indices[string(t.scan.GroupKey)]
 				if !ok {
 					return nil, merr.WrapErrDataIntegrityMsg("missing percentile candidate group")
 				}
@@ -475,18 +541,18 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 				}
 			}
 			for i, rank := range t.ranks {
-				pi := f.projections[i]
+				pi := f.exact[i]
 				p := m.percentiles[pi]
 				value, err := rank.value(p, t.n, t.scan, edges)
 				if err != nil {
 					return nil, err
 				}
 				writers[pi](row, value)
-				typeutil.GetFieldDataValidData(fields[len(r.fieldDatas)+pi])[row] = t.n > 0
+				typeutil.GetFieldDataValidData(values[pi])[row] = t.n > 0
 			}
 		}
 	}
-	return fields, nil
+	return values, nil
 }
 
 func (rank rankTarget) value(p *PercentileAggregate, count int64, scan *planpb.PercentileTarget, edges []candidateEdge) (int64, error) {

@@ -18,7 +18,6 @@ package dedup
 
 import (
 	"bytes"
-	"hash/fnv"
 	"math"
 	"sort"
 	"testing"
@@ -57,19 +56,7 @@ func TestPKAccessors(t *testing.T) {
 	s := VarCharPK("a")
 	require.True(t, s.IsVarChar())
 	require.Equal(t, "a", s.VarChar())
-
-	require.Equal(t, uint64(42), Int64PK(42).lockKey())
-	require.Equal(t, VarCharPK("a").lockKey(), VarCharPK("a").lockKey())
-	require.NotEqual(t, VarCharPK("a").lockKey(), VarCharPK("b").lockKey())
-}
-
-// The varchar lock key is FNV-1a 64, written out to avoid a []byte copy.
-func TestVarCharLockKeyIsFNV1a(t *testing.T) {
-	for _, s := range []string{"", "a", "primary key 42"} {
-		h := fnv.New64a()
-		_, _ = h.Write([]byte(s))
-		require.Equal(t, h.Sum64(), VarCharPK(s).lockKey())
-	}
+	require.NotEqual(t, Int64PK(0), VarCharPK(""))
 }
 
 func TestKeyUsesTheCodec(t *testing.T) {

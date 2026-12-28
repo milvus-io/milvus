@@ -358,9 +358,9 @@ jobs:
           LIBCXX: ${{ steps.toolchain.outputs.libcxx }}
         run: |
           set -euo pipefail
-          # 3rdparty_build.sh pins conan 2.25.1; the try-build installs 2.33.0
-          # (first release whose settings know gcc-16/clang-23), so tell the
-          # script to accept it instead of downgrading.
+          # 3rdparty_build.sh pins conan 2.33.0 by default (the first release
+          # whose settings know gcc-16/clang-23); keep the explicit export so
+          # the pin change here is visible alongside the workflow's usage.
           export CONAN_REQUIRED_VERSION=2.33.0
 
           # Building the whole graph (deps + milvus_core) as Debug/RelWithDebInfo

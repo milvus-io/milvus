@@ -498,6 +498,8 @@ class ConcurrentVectorImpl : public VectorBase {
         set_data_raw(0, datas);
     }
 
+    using VectorBase::set_data_raw;
+
     void
     set_data_raw(ssize_t element_offset,
                  const std::vector<FieldDataPtr>& datas) override {
@@ -1034,6 +1036,9 @@ class ConcurrentVector<SparseFloatVector>
                                                            use_mapping_storage),
           dim_(0) {
     }
+
+    using ConcurrentVectorImpl<knowhere::sparse::SparseRow<SparseValueType>,
+                               true>::set_data_raw;
 
     void
     set_data_raw(ssize_t element_offset,

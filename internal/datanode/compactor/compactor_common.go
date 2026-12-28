@@ -22,6 +22,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -99,7 +101,7 @@ type compactionTextIndexes struct {
 }
 
 func newCompactionTextIndexes(cm storage.ChunkManager, plan *datapb.CompactionPlan, params compaction.Params, collectionID, partitionID int64) *compactionTextIndexes {
-	return &compactionTextIndexes{
+	indexes := &compactionTextIndexes{
 		cm:           cm,
 		plan:         plan,
 		params:       params,
@@ -108,6 +110,13 @@ func newCompactionTextIndexes(cm storage.ChunkManager, plan *datapb.CompactionPl
 		fields:       util.TextIndexFields(plan.GetSchema()),
 		reusable:     util.ReusableTextFields(plan.GetSchema()),
 	}
+	failpoint.Inject("deferPKLookupText", func(value failpoint.Value) {
+		if pklookupfixture.DeferText(value, collectionID) {
+			indexes.fields = nil
+			indexes.reusable = nil
+		}
+	})
+	return indexes
 }
 
 func (t *compactionTextIndexes) build(ctx context.Context, segment *datapb.CompactionSegment, fields []*schemapb.FieldSchema, columns util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {

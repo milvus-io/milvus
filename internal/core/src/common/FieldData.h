@@ -361,6 +361,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
  public:
     using FieldDataImpl<Type, is_type_entire_row>::FieldDataImpl;
+    using FieldDataImpl<Type, is_type_entire_row>::FillFieldData;
     using FieldDataImpl<Type, is_type_entire_row>::resize_field_data;
 
     void

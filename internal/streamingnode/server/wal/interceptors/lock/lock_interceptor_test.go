@@ -588,7 +588,7 @@ func TestAckModePreservesMessageLockAndTransactionSemantics(t *testing.T) {
 				if exclusive {
 					broadcast = message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{testVChannel}, message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast()
 				} else {
-					broadcast = message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{testVChannel}, message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast()
+					broadcast = message.NewAlterIndexMessageBuilderV2().WithHeader(&message.AlterIndexMessageHeader{}).WithBody(&message.AlterIndexMessageBody{}).WithBroadcast([]string{testVChannel}, message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast()
 				}
 				msg := broadcast.WithBroadcastID(42).SplitIntoMutableMessage()[0].WithTimeTick(100)
 				var aborted []string

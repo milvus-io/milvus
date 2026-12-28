@@ -86,6 +86,9 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 }
 
 func (c *DDLCallback) createPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultCreatePartitionMessageV1) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	body := result.Message.MustBody()
 	partition := &model.Partition{

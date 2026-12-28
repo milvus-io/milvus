@@ -34,7 +34,7 @@ import (
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -51,11 +51,12 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 			CollectionHeader: &message.CreateCollectionMessageHeader{CollectionId: 100, DbId: 1, PartitionIds: []int64{201, 202}},
 			Collection: &message.CreateCollectionRequest{
 				CollectionID: 100, PartitionIDs: []int64{201, 202}, PartitionNames: []string{"_default", "p1"},
-				CollectionSchema: &schemapb.CollectionSchema{Name: "target"}, VirtualChannelNames: []string{"v1", "v2"},
+				CollectionSchema: &schemapb.CollectionSchema{Name: "target"}, VirtualChannelNames: []string{"target_0_100v0", "target_1_100v1"},
 			},
 		}
+		mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{Channels: []string{"target_0", "target_1"}}).Build()
 		cleaned := false
-		mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+
 		mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).To(func(_ *rootcoord.Core, _ context.Context, request *milvuspb.CreateCollectionRequest, partitions []string, external bool) (*messagespb.RestoreSnapshotMessageBody, func(), error) {
 			require.Equal(t, "target", request.GetCollectionName())
 			require.ElementsMatch(t, []string{"_default", "p1"}, partitions)
@@ -64,7 +65,7 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 		}).Build()
 		mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(77), nil).Build()
 		capture := &meta.CaptureBroadcastAPI{}
-		mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
+
 		calls := 0
 		mockey.Mock((*meta.CaptureBroadcastAPI).Broadcast).To(func(_ *meta.CaptureBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
 			calls++
@@ -72,15 +73,20 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 			restore := message.MustAsBroadcastRestoreSnapshotMessageV2(msg)
 			require.Equal(t, int64(100), restore.Header().GetCollectionId())
 			require.Equal(t, int64(77), restore.Header().GetJobId())
+			require.EqualValues(t, 999, restore.Header().GetSnapshotId())
+			require.Zero(t, restore.Header().GetPinId())
+			require.False(t, msg.IsUnreplicable())
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 			require.True(t, proto.Equal(body, restore.MustBody()))
-			require.ElementsMatch(t, []string{"v1", "v2"}, msg.BroadcastHeader().VChannels)
+			require.ElementsMatch(t, []string{"target_0_100v0", "target_1_100v1"}, msg.BroadcastHeader().VChannels)
 			return &types.BroadcastAppendResult{BroadcastID: 1}, nil
 		}).Build()
 		legacy := mockey.Mock((*Manager).RestoreCollection).Return(int64(0), merr.ErrServiceInternal).Build()
 		sm := &Manager{CollectionRestorer: &rootcoord.Core{}, Allocator: &restoreAllocatorTarget{}}
-		job, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
-			Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}, Partitions: map[string]int64{"_default": 1, "p1": 2}},
-		}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+		job, err := sm.broadcastRestoreCollection(t.Context(), capture, &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 999},
+			Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}, VirtualChannelNames: []string{"source_0_10v0", "source_1_10v1"}, Partitions: map[string]int64{"_default": 1, "p1": 2}},
+		}, "snapshot", 10, "target", "default", false, "", "")
 		require.NoError(t, err)
 		require.Equal(t, int64(77), job)
 		require.Equal(t, 1, calls)
@@ -136,15 +142,14 @@ func TestRestoreCollectionEnforcesMultiIndexGateAndCap(t *testing.T) {
 		setMultiScalarIndex(t, "false")
 		mockey.PatchConvey("switch off", t, func() {
 			capture := &meta.CaptureBroadcastAPI{}
-			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
-			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+
 			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
 
 			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
-			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
-				Collection: &datapb.CollectionDescription{Schema: schema},
+			_, err := sm.broadcastRestoreCollection(t.Context(), capture, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema, VirtualChannelNames: []string{"v1"}},
 				Indexes:    twoScalar,
-			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			}, "snapshot", 10, "target", "default", false, "", "")
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
 			require.Zero(t, prepare.Times())
@@ -155,15 +160,14 @@ func TestRestoreCollectionEnforcesMultiIndexGateAndCap(t *testing.T) {
 		setMultiScalarIndex(t, "auto")
 		mockey.PatchConvey("auto gate pending", t, func() {
 			capture := &meta.CaptureBroadcastAPI{}
-			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
-			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+
 			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
 
 			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
-			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
-				Collection: &datapb.CollectionDescription{Schema: schema},
+			_, err := sm.broadcastRestoreCollection(t.Context(), capture, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema, VirtualChannelNames: []string{"v1"}},
 				Indexes:    twoScalar,
-			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			}, "snapshot", 10, "target", "default", false, "", "")
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
 			require.Zero(t, prepare.Times())
@@ -187,15 +191,14 @@ func TestRestoreCollectionEnforcesMultiIndexGateAndCap(t *testing.T) {
 		}
 		mockey.PatchConvey("cap exceeded", t, func() {
 			capture := &meta.CaptureBroadcastAPI{}
-			mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(capture, nil).Build()
-			mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(merr.WrapErrCollectionNotFound("target")).Build()
+
 			prepare := mockey.Mock((*rootcoord.Core).PrepareRestoreCollection).Return(nil, func() {}, nil).Build()
 
 			sm := &Manager{CollectionRestorer: &rootcoord.Core{}}
-			_, err := sm.finishRestoreSnapshot(t.Context(), nil, &snapshotstorage.SnapshotData{
-				Collection: &datapb.CollectionDescription{Schema: schema},
+			_, err := sm.broadcastRestoreCollection(t.Context(), capture, &snapshotstorage.SnapshotData{
+				Collection: &datapb.CollectionDescription{Schema: schema, VirtualChannelNames: []string{"v1"}},
 				Indexes:    tooMany,
-			}, "snapshot", 10, "target", "default", 5, false, "", "", nil, nil, nil, nil)
+			}, "snapshot", 10, "target", "default", false, "", "")
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.Contains(t, err.Error(), "the limit is")
 			require.Zero(t, prepare.Times())

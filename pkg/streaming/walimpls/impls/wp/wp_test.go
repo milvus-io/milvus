@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +83,15 @@ func TestEmbeddedLocalStorageRoot(t *testing.T) {
 }
 
 func TestWAL(t *testing.T) {
+	// Each storage backend opens a fresh etcd connection. Allow time for
+	// authentication on busy CI workers without shortening a longer timeout.
+	const minDialTimeout = 15 * time.Second
+	dialTimeout := &paramtable.Get().EtcdCfg.DialTimeout
+	if dialTimeout.GetAsDuration(time.Millisecond) < minDialTimeout {
+		old := dialTimeout.SwapTempValue(strconv.FormatInt(minDialTimeout.Milliseconds(), 10))
+		t.Cleanup(func() { dialTimeout.SwapTempValue(old) })
+	}
+
 	testCases := []struct {
 		name        string
 		storageType string

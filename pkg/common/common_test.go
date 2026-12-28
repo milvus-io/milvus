@@ -35,6 +35,28 @@ func TestIsIndexVisible(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestIsIndexUnique(t *testing.T) {
+	unique, ok := IsIndexUnique()
+	assert.False(t, unique)
+	assert.False(t, ok)
+
+	unique, ok = IsIndexUnique(&commonpb.KeyValuePair{Key: IndexUniqueKey, Value: "true"})
+	assert.True(t, unique)
+	assert.True(t, ok)
+
+	unique, ok = IsIndexUnique(&commonpb.KeyValuePair{Key: IndexUniqueKey, Value: "TRUE"})
+	assert.True(t, unique)
+	assert.True(t, ok)
+
+	unique, ok = IsIndexUnique(&commonpb.KeyValuePair{Key: IndexUniqueKey, Value: "false"})
+	assert.False(t, unique)
+	assert.True(t, ok)
+
+	unique, ok = IsIndexUnique(&commonpb.KeyValuePair{Key: IndexUniqueKey, Value: "invalid"})
+	assert.False(t, unique)
+	assert.False(t, ok)
+}
+
 func TestParseTalonEnabledStages(t *testing.T) {
 	for _, tc := range []struct {
 		value string

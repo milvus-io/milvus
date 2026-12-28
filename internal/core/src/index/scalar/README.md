@@ -88,7 +88,9 @@ for the persisted layout and version checks.
   parameters; the Loader treats a missing internal parameter as a contract violation.
 - The parameter helpers handle only aliases, consistency and basic type decoding. Supported types,
   required/default values, explicit null semantics and field/element/value type relationships are
-  defined by each family. Boolean parameters always use `GetValueFromConfig<bool>`.
+  defined by each family. Boolean parameters use `GetValueFromConfig<bool>` by default.
+  For `indexoffsetcache.enabled` strings, the Bitmap loader and legacy resource estimator use
+  `IsGoBoolTrue` to match Go's index parameter validation.
 - Bitmap's STRING/VARCHAR check does not include TEXT. Sorted reads exactly the declared file
   length, and a premature EOF is an error; Bitmap reports posting and file size overflow at its own
   format boundary.

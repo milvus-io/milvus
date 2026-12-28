@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -278,12 +279,21 @@ func (f *v0CopyPlanFixture) query(task *copysegment.Task, alter func([]*datapb.C
 	if alter != nil {
 		alter(results)
 	}
-	cluster := session.NewMockCluster(f.t)
-	cluster.EXPECT().QueryCopySegment(int64(7), &datapb.QueryCopySegmentRequest{TaskID: task.GetTaskId()}).
-		Return(&datapb.QueryCopySegmentResponse{
-			TaskID: task.GetTaskId(), State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: results,
-		}, nil).Once()
-	task.QueryTaskOnWorker(cluster)
+	// Include the worker's actual version. A pre-upgrade resident returns
+	// version zero, so its unplanned V0 paths must still be rejected.
+	query := mockey.Mock((*session.MockCluster).QueryCopySegment).To(func(_ *session.MockCluster, node int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+		require.EqualValues(f.t, 7, node)
+		require.Equal(f.t, task.GetTaskId(), req.GetTaskID())
+		require.Positive(f.t, req.GetTaskVersion())
+		require.Equal(f.t, task.GetTaskVersion(), req.GetTaskVersion())
+		return &datapb.QueryCopySegmentResponse{
+			TaskID: task.GetTaskId(), TaskVersion: worker.GetTaskVersion(),
+			State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: results,
+		}, nil
+	}).Build()
+	defer query.UnPatch()
+	task.QueryTaskOnWorker(&session.MockCluster{})
+	require.Equal(f.t, 1, query.Times())
 }
 
 func (f *v0CopyPlanFixture) assertRejected(task *copysegment.Task, reason string) {

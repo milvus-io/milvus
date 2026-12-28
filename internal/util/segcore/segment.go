@@ -188,6 +188,14 @@ func (s *cSegmentImpl) RawPointer() CSegmentInterface {
 	return CSegmentInterface(s.ptr)
 }
 
+// PhysicalRowCount includes deleted rows because deletes do not renumber offsets.
+// The caller must hold the segment's read handle for the duration of the call.
+func PhysicalRowCount(segment CSegment) int64 {
+	count := C.GetRowCount(C.CSegmentInterface(segment.RawPointer()))
+	runtime.KeepAlive(segment)
+	return int64(count)
+}
+
 // RowNum returns the number of rows in the segment.
 func (s *cSegmentImpl) RowNum() int64 {
 	rowCount := C.GetRealCount(s.ptr)

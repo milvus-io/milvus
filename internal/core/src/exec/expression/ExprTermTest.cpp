@@ -740,3 +740,65 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         EXPECT_FALSE(not_all_nan_res[5]);
     }
 }
+
+TEST(ExprTermTest, NumericMembershipScanTailAndOffsets) {
+    // The parser prepares IN [3, 1, 3] as [1, 3]. Exercise the non-PK
+    // executor with that contract, not an invalid binary-search input.
+    std::vector<proto::plan::GenericValue> values(2);
+    values[0].set_int64_val(1);
+    values[1].set_int64_val(3);
+    for (auto type : {DataType::INT64, DataType::TIMESTAMPTZ}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto field = schema->AddDebugField("x", type);
+        schema->set_primary_field_id(pk);
+
+        // A full SIMD bulk followed by a final 3 in the scalar tail.
+        constexpr int N = 65;
+        auto rows = DataGen(schema, N);
+        for (auto& fd : *rows.raw_->mutable_fields_data()) {
+            if (fd.field_id() != field.get()) {
+                continue;
+            }
+            auto* scalars = fd.mutable_scalars();
+            auto* data =
+                type == DataType::INT64
+                    ? scalars->mutable_long_data()->mutable_data()
+                    : scalars->mutable_timestamptz_data()->mutable_data();
+            ASSERT_EQ(data->size(), N);
+            for (int i = 0; i < N; ++i) {
+                data->Set(i, i == N - 1 ? 3 : i % 4);
+            }
+        }
+        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        seg->PreInsert(N);
+        seg->Insert(0,
+                    N,
+                    rows.row_ids_.data(),
+                    rows.timestamps_.data(),
+                    std::make_shared<InsertRecordProto>(*rows.raw_));
+
+        auto term = std::make_shared<expr::TermFilterExpr>(
+            expr::ColumnInfo(field, type, {}, false), values);
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, term);
+        auto scan = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(scan.size(), N);
+        for (int i = 0; i < N; ++i) {
+            EXPECT_EQ(bool(scan[i]), i == N - 1 || i % 2 == 1) << i;
+        }
+
+        milvus::exec::OffsetVector offsets;
+        for (int i : {N - 1, 2, 1, 0, 3}) {
+            offsets.emplace_back(i);
+        }
+        auto filtered = milvus::test::gen_filter_res(
+            plan.get(), seg.get(), N, MAX_TIMESTAMP, &offsets);
+        ASSERT_EQ(filtered->size(), offsets.size());
+        BitsetTypeView hits(filtered->GetRawData(), filtered->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_EQ(bool(hits[i]), i % 2 == 0) << offsets[i];
+        }
+    }
+}

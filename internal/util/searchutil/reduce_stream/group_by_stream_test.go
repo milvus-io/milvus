@@ -44,7 +44,11 @@ func TestSplitSearchResultPreservesGroupColumns(t *testing.T) {
 		} else {
 			result.ResultData.GroupByFieldValues = []*schemapb.FieldData{field}
 		}
-		chunks, err := SplitSearchResult(result, 1)
+		var chunks []*internalpb.SearchResults
+		err = SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
 		require.NoError(t, err)
 		require.Len(t, chunks, 4)
 		var values []any

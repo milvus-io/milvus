@@ -30,6 +30,8 @@ namespace milvus::storage {
  */
 class ChunkManager {
  public:
+    virtual ~ChunkManager() = default;
+
     /**
      * @brief Whether file exists or not
      * @param filepath

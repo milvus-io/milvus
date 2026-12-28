@@ -22,6 +22,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -61,20 +62,25 @@ func (c *Core) resolveBroadcastDBName(ctx context.Context, reqDBName string, col
 	return reqDBName
 }
 
-// checkCollectionNotRestoring runs before any destructive side effects. A
-// missing collection can still need idempotent cleanup on replay.
-func (c *DDLCallback) checkCollectionNotRestoring(ctx context.Context, collectionID int64) error {
+// Missing collections can still need idempotent cleanup on replay.
+func (c *DDLCallback) checkRestoreDDL(ctx context.Context, collectionID int64, msgType message.MessageType) (bool, error) {
+	return c.checkRestoreDDLState(ctx, collectionID, msgType, false)
+}
+
+// Namespace changes must still reach a failed target to avoid retaining
+// stale names, aliases and grants. The bool reports a failed restore.
+func (c *DDLCallback) checkRestoreDDLState(ctx context.Context, collectionID int64, msgType message.MessageType, namespace bool) (bool, error) {
 	coll, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
 	if errors.Is(err, merr.ErrCollectionNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if coll.State == etcdpb.CollectionState_CollectionRestoring {
-		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
+	if namespace && coll.State == etcdpb.CollectionState_CollectionRestoreFailed {
+		return true, nil
 	}
-	return nil
+	return metacache.CheckRestoreDDL(ctx, collectionID, coll.State, msgType)
 }
 
 // RegisterDDLCallbacks registers the ddl callbacks.

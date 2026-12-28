@@ -19,16 +19,18 @@ package dedup
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"math/rand"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 )
 
@@ -67,7 +69,7 @@ func TestEnqueueRacesWithObserve(t *testing.T) {
 			first, _ := decideInsert(t, d, 1)
 			first.Appended(10)
 
-			observe := func() { require.NoError(t, ObserveForTest(ctx, d, 10, 500, int64PKs(1), nil)) }
+			observe := func() { require.NoError(t, ObservePartitionForTest(ctx, d, 10, 500, 10, int64PKs(1), nil)) }
 			if c.observeBefore {
 				observe()
 			} else {
@@ -89,7 +91,7 @@ func TestCommitRacesWithObserve(t *testing.T) {
 
 	intent, _ := decideInsert(t, d, 1)
 	// the append was acknowledged with tt 10 and observe applied it.
-	require.NoError(t, ObserveForTest(ctx, d, 10, 500, int64PKs(1), nil))
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 500, 10, int64PKs(1), nil))
 	require.Equal(t, 1, InflightLenForTest(d), "observe skips a write that is not committed")
 
 	intent.Appended(10)
@@ -100,13 +102,13 @@ func TestCommitRacesWithObserve(t *testing.T) {
 	require.Equal(t, int64PKs(1), companion)
 }
 
-// Observe and the commit can run in either order. The write must leave the set
-// in both orders, and so must a write with an unknown outcome.
+// Observe and the commit (including commitSubset) can run in either order.
 func TestCommitAndObserveOrder(t *testing.T) {
 	pks := int64PKs(1, 2)
 	t.Run("commit after observe passed its time tick", func(t *testing.T) {
 		var s inflightSet
-		w, _ := s.enqueue(pks)
+		w, _, err := s.enqueue(KindPut, pks, []int64{10})
+		require.NoError(t, err)
 		s.observe(10, pks)
 		require.Equal(t, 2, s.len(), "observe skips a write that is not committed")
 		s.commit(w, 10)
@@ -115,88 +117,72 @@ func TestCommitAndObserveOrder(t *testing.T) {
 	})
 	t.Run("observe after the commit", func(t *testing.T) {
 		var s inflightSet
-		w, _ := s.enqueue(pks)
+		w, _, err := s.enqueue(KindPut, pks, []int64{10})
+		require.NoError(t, err)
 		s.commit(w, 10)
 		require.Equal(t, 2, s.len())
 		s.observe(10, pks)
 		require.Equal(t, 0, s.len())
 		require.Nil(t, s.keys)
 	})
-	t.Run("in-doubt mark after observe passed its time tick", func(t *testing.T) {
+	t.Run("commitSubset after observe passed its time tick cleans all original keys", func(t *testing.T) {
 		var s inflightSet
-		w, _ := s.enqueue(pks)
-		s.observe(10, nil)
-		s.markInDoubt(w, 10)
-		require.Equal(t, 0, s.len())
-		require.Empty(t, s.inDoubt)
-	})
-	t.Run("observe after the in-doubt mark", func(t *testing.T) {
-		var s inflightSet
-		w, _ := s.enqueue(pks)
-		s.markInDoubt(w, 10)
+		w, _, err := s.enqueue(KindDelete, pks, nil)
+		require.NoError(t, err)
+		s.observe(10, int64PKs(1))
 		require.Equal(t, 2, s.len())
-		require.Len(t, s.inDoubt, 1)
-		s.observe(10, nil)
+		s.commitSubset(w, []int{0}, 10)
 		require.Equal(t, 0, s.len())
-		require.Empty(t, s.inDoubt)
+		require.Nil(t, s.keys)
+	})
+	t.Run("observe after commitSubset", func(t *testing.T) {
+		var s inflightSet
+		w, _, err := s.enqueue(KindDelete, pks, nil)
+		require.NoError(t, err)
+		s.commitSubset(w, []int{0}, 10)
+		require.Equal(t, 1, s.len())
+		s.observe(10, int64PKs(1))
+		require.Equal(t, 0, s.len())
+		require.Nil(t, s.keys)
 	})
 }
 
-// The keys of one write are deduplicated after they are mapped to lock keys.
-func TestEnqueueDeduplicatesKeys(t *testing.T) {
+func TestEnqueueRejectsDuplicatePKs(t *testing.T) {
 	var s inflightSet
-	w, _ := s.enqueue(int64PKs(3, 1, 3, 2, 1))
-	require.Len(t, w.keys, 3)
-	require.Equal(t, 3, s.len())
-
-	r := rand.New(rand.NewSource(1))
-	values := make([]int64, 1000)
-	for i := range values {
-		values[i] = int64(r.Intn(300))
-	}
-	keys := lockKeys(int64PKs(values...))
-	distinct := make(map[int64]struct{})
-	for _, v := range values {
-		distinct[v] = struct{}{}
-	}
-	require.Len(t, keys, len(distinct))
-	require.True(t, slices.IsSorted(keys))
-	for i := 1; i < len(keys); i++ {
-		require.NotEqual(t, keys[i-1], keys[i])
-	}
+	_, _, err := s.enqueue(KindPut, int64PKs(3, 1, 3, 2), []int64{10})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errDuplicatePK))
+	require.Equal(t, 0, s.len())
+	require.Nil(t, s.keys)
 }
 
-// Two keys with the same lock key share one entry: the second writer waits for
-// the first and gets a companion delete for its own key, which may not exist.
-// Both are extra work only. A real collision needs two varchar keys with the
-// same FNV-1a hash, so the test pairs a varchar key with the int64 key of the
-// same value: the set sees only lock keys.
-func TestLockKeyCollisionOnlyAddsWork(t *testing.T) {
+// Exact PK map eliminates hash collisions: VarCharPK("a") and Int64PK(fnv1a("a"))
+// do not block each other, do not emit false companion deletes, and do not
+// cross-contaminate PartitionID on KindDelete.
+func TestNoCollisionOnExactPKMap(t *testing.T) {
 	ctx := context.Background()
 	d, _ := newTestDecider(t)
 	a := VarCharPK("a")
-	twin := Int64PK(int64(a.lockKey()))
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("a"))
+	twin := Int64PK(int64(h.Sum64()))
 
-	first, err := d.Decide(ctx, DecideRequest{PKs: []PK{twin}})
+	first, err := d.Decide(ctx, DecideRequest{PKs: []PK{twin}, PartitionIDs: []int64{10}})
 	require.NoError(t, err)
 
-	decided := make(chan []PK)
-	go func() {
-		second, err := d.Decide(ctx, DecideRequest{PKs: []PK{a}})
-		if err != nil {
-			close(decided)
-			return
-		}
-		decided <- second.CompanionDeletePKs()
-		second.Appended(20)
-	}()
-	select {
-	case <-decided:
-		t.Fatal("the second writer did not wait for the first one")
-	case <-time.After(50 * time.Millisecond):
-	}
+	// VarCharPK("a") must NOT wait for Int64PK(fnv1a("a")) and must NOT see it!
+	second, err := d.Decide(ctx, DecideRequest{PKs: []PK{a}, PartitionIDs: []int64{20}})
+	require.NoError(t, err)
+	require.Empty(t, second.CompanionDeletePKs())
+
 	first.Appended(10)
-	require.Equal(t, []PK{a}, <-decided)
+	second.Appended(20)
+
+	// Delete on P10 for VarCharPK("a") must NOT match Int64PK's P10 entry.
+	delA, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: []PK{a}, PartitionID: 10})
+	require.NoError(t, err)
+	require.Nil(t, delA.MatchedIndices())
+	delA.NotAppended()
 }
 
 // A simulated WAL with an observer that applies each record as soon as it is in
@@ -229,8 +215,6 @@ func TestInflightStressWithObserve(t *testing.T) {
 		defer close(observerDone)
 		next := 0
 		for {
-			// stop is read before the log: the writers close it after their last
-			// append, so a log read after it holds every record.
 			stopped := false
 			select {
 			case <-stop:
@@ -241,7 +225,7 @@ func TestInflightStressWithObserve(t *testing.T) {
 			pending := log[next:]
 			logMu.Unlock()
 			for _, r := range pending {
-				if err := ObserveForTest(ctx, d, r.tt, int64(r.tt), r.pks, r.pks); err != nil {
+				if err := ObservePartitionForTest(ctx, d, r.tt, int64(r.tt), 10, r.pks, r.pks); err != nil {
 					t.Error(err)
 					return
 				}
@@ -267,7 +251,7 @@ func TestInflightStressWithObserve(t *testing.T) {
 			r := rand.New(rand.NewSource(seed))
 			for i := 0; i < rounds; i++ {
 				values := randomKeys(r, 1+r.Intn(4), keys)
-				intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(values...)})
+				intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(values...), PartitionIDs: []int64{10}})
 				if err != nil {
 					t.Error(err)
 					return
@@ -297,6 +281,171 @@ func TestInflightStressWithObserve(t *testing.T) {
 	require.Nil(t, d.inflight.keys, "an empty map is dropped")
 }
 
+// Concurrent stress test combining multi-partition KindPut, single-partition
+// KindDelete (0/partial/full match), NotAppended aborts, ctx cancel in
+// waitAhead, and AllPartitions Deletes bypassing Decider, verifying that final
+// engine state matches the sequential WAL log exactly with 0 leftover entries.
+func TestMixedPutDeleteAndAllPartitionsStress(t *testing.T) {
+	ctx := context.Background()
+	d, eng := newTestDecider(t)
+
+	type logEntry struct {
+		tt      uint64
+		puts    []PK
+		partIDs []int64
+		deletes []PK
+	}
+	var (
+		logMu sync.Mutex
+		log   []logEntry
+		tt    uint64
+	)
+	appendLog := func(puts []PK, partIDs []int64, deletes []PK) uint64 {
+		logMu.Lock()
+		defer logMu.Unlock()
+		tt++
+		log = append(log, logEntry{
+			tt:      tt,
+			puts:    append([]PK(nil), puts...),
+			partIDs: append([]int64(nil), partIDs...),
+			deletes: append([]PK(nil), deletes...),
+		})
+		return tt
+	}
+
+	stop := make(chan struct{})
+	obsDone := make(chan struct{})
+	go func() {
+		defer close(obsDone)
+		next := 0
+		for {
+			stopped := false
+			select {
+			case <-stop:
+				stopped = true
+			default:
+			}
+			logMu.Lock()
+			pending := log[next:]
+			logMu.Unlock()
+			for _, rec := range pending {
+				muts := make([]engine.Mutation, 0, len(rec.deletes)+len(rec.puts))
+				for _, pk := range rec.deletes {
+					muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
+				}
+				for i, pk := range rec.puts {
+					val := codec.EncodePKEntry(codec.PKEntry{SegmentID: int64(rec.tt), PartitionID: rec.partIDs[i]})
+					muts = append(muts, engine.Mutation{Key: pk.Encode(), Value: val})
+				}
+				if len(muts) > 0 {
+					if err := eng.Write(ctx, muts); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				d.Observe(rec.tt, append(append([]PK(nil), rec.deletes...), rec.puts...))
+				next++
+			}
+			if stopped && len(pending) == 0 {
+				return
+			}
+		}
+	}()
+
+	const (
+		writers = 12
+		rounds  = 150
+		keys    = 32
+	)
+	partitions := []int64{10, 20, 30}
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(seed))
+			for i := 0; i < rounds; i++ {
+				vals := randomKeys(r, 1+r.Intn(4), keys)
+				pks := int64PKs(vals...)
+				op := r.Intn(10)
+				if op == 0 {
+					// AllPartitions Delete bypassing Decider.
+					appendLog(nil, nil, pks)
+					continue
+				}
+				wCtx, cancel := context.WithCancel(ctx)
+				if r.Intn(15) == 0 {
+					cancel()
+				}
+				if op <= 5 {
+					partIDs := make([]int64, len(pks))
+					for j := range partIDs {
+						partIDs[j] = partitions[r.Intn(len(partitions))]
+					}
+					intent, err := d.Decide(wCtx, DecideRequest{Kind: KindPut, PKs: pks, PartitionIDs: partIDs})
+					cancel()
+					if err != nil {
+						continue
+					}
+					if r.Intn(8) == 0 {
+						intent.NotAppended()
+						continue
+					}
+					tval := appendLog(pks, partIDs, intent.CompanionDeletePKs())
+					intent.Appended(tval)
+				} else {
+					partID := partitions[r.Intn(len(partitions))]
+					intent, err := d.Decide(wCtx, DecideRequest{Kind: KindDelete, PKs: pks, PartitionID: partID})
+					cancel()
+					if err != nil {
+						continue
+					}
+					matched := intent.MatchedIndices()
+					if len(matched) == 0 || r.Intn(8) == 0 {
+						intent.NotAppended()
+						continue
+					}
+					kept := make([]PK, len(matched))
+					for k, idx := range matched {
+						kept[k] = pks[idx]
+					}
+					tval := appendLog(nil, nil, kept)
+					intent.Appended(tval)
+				}
+			}
+		}(int64(w + 1))
+	}
+	wg.Wait()
+	close(stop)
+	<-obsDone
+
+	// Compute expected final state from sequential WAL log.
+	expected := make(map[int64]int64) // pk -> partitionID
+	for _, rec := range log {
+		for _, pk := range rec.deletes {
+			delete(expected, pk.Int64())
+		}
+		for i, pk := range rec.puts {
+			expected[pk.Int64()] = rec.partIDs[i]
+		}
+	}
+	for k := int64(0); k < keys; k++ {
+		vals, err := eng.MultiGet(ctx, [][]byte{Int64PK(k).Encode()})
+		require.NoError(t, err)
+		wantPart, ok := expected[k]
+		if !ok {
+			require.Nil(t, vals[0], "pk %d should be absent", k)
+		} else {
+			require.NotNil(t, vals[0], "pk %d should exist", k)
+			entry, err := codec.DecodePKEntry(vals[0])
+			require.NoError(t, err)
+			require.Equal(t, wantPart, entry.PartitionID)
+		}
+	}
+	require.Equal(t, 0, InflightLenForTest(d))
+	require.Nil(t, d.inflight.keys)
+}
+
 // The second writer of a key waits until the first one committed its time tick,
 // and then sees the key.
 func TestTwoWritersOnTheSamePK(t *testing.T) {
@@ -306,7 +455,7 @@ func TestTwoWritersOnTheSamePK(t *testing.T) {
 	first, _ := decideInsert(t, d, 1)
 	second := make(chan []PK)
 	go func() {
-		intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1)})
+		intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
 		if err != nil {
 			t.Error(err)
 			close(second)
@@ -347,14 +496,14 @@ func TestCanceledWaiterKeepsItsPlace(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(ctx)
 	canceled := make(chan error)
 	go func() {
-		_, err := d.Decide(canceledCtx, DecideRequest{PKs: int64PKs(1)})
+		_, err := d.Decide(canceledCtx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
 		canceled <- err
 	}()
 	require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, 5*time.Second, time.Millisecond)
 
 	third := make(chan []PK)
 	go func() {
-		intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1)})
+		intent, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
 		if err != nil {
 			t.Error(err)
 			close(third)
@@ -402,17 +551,14 @@ func TestMultiKeyWritesDoNotDeadlock(t *testing.T) {
 				if r.Intn(10) == 0 {
 					cancel()
 				}
-				intent, err := d.Decide(writeCtx, DecideRequest{PKs: int64PKs(values...)})
+				intent, err := d.Decide(writeCtx, DecideRequest{PKs: int64PKs(values...), PartitionIDs: []int64{10}})
 				cancel()
 				if err != nil {
 					continue
 				}
-				switch r.Intn(10) {
-				case 0:
+				if r.Intn(10) == 0 {
 					intent.NotAppended()
-				case 1:
-					intent.InDoubt(tt.Add(1))
-				default:
+				} else {
 					intent.Appended(tt.Add(1))
 				}
 			}
@@ -443,15 +589,6 @@ func randomKeys(r *rand.Rand, n int, space int) []int64 {
 	return values
 }
 
-// BenchmarkInflightLock measures the lock of the in-flight set with 32 writers
-// that hold it for a simulated 2 ms append, as the stripe lock comparison in the
-// design did. Each write is observed right after it fills in its time tick, so
-// the set stays small.
-//
-//	go test -tags dynamic,test -run '^$' -bench BenchmarkInflightLock -benchtime 2000x
-//
-// TODO: measure the throughput with the real append round trip of a WAL backend,
-// not a sleep.
 func BenchmarkInflightLock(b *testing.B) {
 	const (
 		writers   = 32
@@ -494,7 +631,7 @@ func BenchmarkInflightLock(b *testing.B) {
 							return
 						}
 						pks := int64PKs(c.keys(r, int(i))...)
-						intent, err := d.Decide(ctx, DecideRequest{PKs: pks})
+						intent, err := d.Decide(ctx, DecideRequest{PKs: pks, PartitionIDs: []int64{10}})
 						if err != nil {
 							b.Error(err)
 							return
@@ -503,7 +640,7 @@ func BenchmarkInflightLock(b *testing.B) {
 						time.Sleep(appendRTT)
 						t := tt.Add(1)
 						intent.Appended(t)
-						_ = ObserveForTest(ctx, d, t, int64(t), pks, nil)
+						_ = ObservePartitionForTest(ctx, d, t, int64(t), 10, pks, nil)
 					}
 				}(int64(w))
 			}
@@ -515,10 +652,6 @@ func BenchmarkInflightLock(b *testing.B) {
 	}
 }
 
-// BenchmarkInflightLockOnly measures only the lock part of the set: enqueue,
-// waitAhead, a simulated 2 ms append, commit and the removal by observe. It matches
-// the stripe lock and RowLock comparison of the design, which measured the locks
-// alone; BenchmarkInflightLock adds the decision and the engine.
 func BenchmarkInflightLockOnly(b *testing.B) {
 	const (
 		writers   = 32
@@ -536,15 +669,18 @@ func BenchmarkInflightLockOnly(b *testing.B) {
 				go func(seed int64) {
 					defer wg.Done()
 					r := rand.New(rand.NewSource(seed))
-					// keys are generated outside the timed loop body, so the
-					// benchmark measures the lock and not the generator.
 					batches := make([][]PK, 64)
 					for i := range batches {
 						batches[i] = int64PKs(randomKeys(r, n, 1<<30)...)
 					}
+					partIDs := []int64{10}
 					for i := 0; next.Add(1) <= uint64(b.N); i++ {
 						pks := batches[i%len(batches)]
-						w, ahead := s.enqueue(pks)
+						w, ahead, err := s.enqueue(KindPut, pks, partIDs)
+						if err != nil {
+							b.Error(err)
+							return
+						}
 						_ = s.waitAhead(context.Background(), w, ahead)
 						time.Sleep(appendRTT)
 						t := tt.Add(1)
@@ -559,11 +695,6 @@ func BenchmarkInflightLockOnly(b *testing.B) {
 	}
 }
 
-// BenchmarkWritePathOf1000Keys splits the work of one write of 1000 new keys
-// without contention: the lock alone (enqueue, waitAhead, commit and the removal by
-// observe), the engine probe alone, and the whole decision (lock, set check and
-// probe). The engine is the in-memory test engine, so the probe here is a lower
-// bound of a persistent engine probe.
 func BenchmarkWritePathOf1000Keys(b *testing.B) {
 	const n = 1000
 	batches := make([][]PK, 256)
@@ -574,13 +705,17 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		}
 		batches[i] = int64PKs(values...)
 	}
+	partIDs := []int64{10}
 
 	b.Run("lock", func(b *testing.B) {
 		var s inflightSet
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			pks := batches[i%len(batches)]
-			w, ahead := s.enqueue(pks)
+			w, ahead, err := s.enqueue(KindPut, pks, partIDs)
+			if err != nil {
+				b.Fatal(err)
+			}
 			_ = s.waitAhead(context.Background(), w, ahead)
 			tt := uint64(i + 1)
 			s.commit(w, tt)
@@ -592,7 +727,7 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		defer d.Close()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := d.probe(context.Background(), batches[i%len(batches)]); err != nil {
+			if _, err := d.probePresent(context.Background(), batches[i%len(batches)]); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -604,7 +739,7 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			pks := batches[i%len(batches)]
-			intent, err := d.Decide(ctx, DecideRequest{PKs: pks})
+			intent, err := d.Decide(ctx, DecideRequest{PKs: pks, PartitionIDs: partIDs})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -618,30 +753,37 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 func TestInflightHotKeyPrefixPopAndCompaction(t *testing.T) {
 	var s inflightSet
 	pk := Int64PK(42)
-	key := pk.lockKey()
 	const total = 200
 
 	for i := 1; i <= total; i++ {
-		w, ahead := s.enqueue([]PK{pk})
+		w, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{int64(i)})
+		require.NoError(t, err)
 		require.Empty(t, ahead)
 		s.commit(w, uint64(i))
 	}
-	require.Equal(t, total, s.len())
+	// Enqueue one pending writer at tail to verify compaction preserves pending cursor.
+	pendingW, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{999})
+	require.NoError(t, err)
+	require.Empty(t, ahead)
+	require.Equal(t, total+1, s.len())
 
 	compacted := false
 	for i := 1; i <= total; i++ {
 		s.observe(uint64(i), []PK{pk})
-		require.Equal(t, total-i, s.len())
-		if i < total {
-			s.mu.Lock()
-			q := s.keys[key]
-			if i >= 64 && q.head == 0 {
-				compacted = true
-			}
-			s.mu.Unlock()
+		require.Equal(t, total-i+1, s.len())
+		s.mu.Lock()
+		q := s.keys[pk]
+		if i >= 64 && q.head == 0 {
+			compacted = true
 		}
+		require.Equal(t, pendingW, q.items[q.pending].w)
+		s.mu.Unlock()
 	}
 	require.True(t, compacted, "hot-key queue must compact its discarded prefix before growing unbounded")
+	// statesAhead sees no committed predecessor now; commit + observe cleans up completely.
+	require.Nil(t, s.statesAhead(pendingW))
+	s.commit(pendingW, total+1)
+	s.observe(total+1, []PK{pk})
 	s.mu.Lock()
 	require.Nil(t, s.keys)
 	s.mu.Unlock()

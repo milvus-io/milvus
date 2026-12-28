@@ -1556,8 +1556,8 @@ func (t *DropCollectionTask) PreExecute(ctx context.Context) error {
 	_, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
 	if err != nil {
 		if errors.Is(err, merr.ErrCollectionNotFound) || errors.Is(err, merr.ErrDatabaseNotFound) {
-			// make dropping collection idempotent.
-			mlog.Warn(ctx, "drop non-existent collection", mlog.String("collection", t.GetCollectionName()), mlog.String("database", t.GetDbName()))
+			// Restore targets are hidden from the cache. Execute must still
+			// forward the drop to MixCoord for authoritative lookup by name.
 			return nil
 		}
 		return err
@@ -3306,6 +3306,9 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 	fieldIndexIDs := make(map[int64]int64)
 	for _, index := range infos {
 		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
 			continue
 		}
 		fid := index.GetFieldID()

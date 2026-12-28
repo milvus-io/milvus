@@ -3581,7 +3581,7 @@ func TestSnapshotExportCopyTimeSizes(t *testing.T) {
 				IsMetadata:      true,
 			})
 			require.Len(t, items, 3)
-			var copied, completed int64
+			var copied, completed, metadataCopies int64
 			copy := mockey.Mock((*snapshotPlanStore).Copy).To(func(_ *snapshotPlanStore, _ context.Context, req objectstore.CopyRequest) (int64, error) {
 				srcBucket := req.Source.Bucket
 				src := req.Source.Key
@@ -3593,6 +3593,7 @@ func TestSnapshotExportCopyTimeSizes(t *testing.T) {
 					if mode == "metadata failure" {
 						return 13, merr.ErrIoPermissionDenied
 					}
+					metadataCopies++
 					return 13, nil // Metadata is copied but excluded from data-byte statistics.
 				}
 				require.Contains(t, dst, "export/files/")
@@ -3622,7 +3623,9 @@ func TestSnapshotExportCopyTimeSizes(t *testing.T) {
 			switch mode {
 			case "data failure":
 				require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
-				require.EqualValues(t, 1, completed)
+				// The metadata copy can acquire the released permit before
+				// cancellation propagates. Only successful copies count.
+				require.Equal(t, 1+metadataCopies, completed)
 			case "metadata failure":
 				require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
 				require.EqualValues(t, 2, completed, "failed metadata copies do not report completion")

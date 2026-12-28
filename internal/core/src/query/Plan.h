@@ -17,7 +17,6 @@
 #include "PlanImpl.h"
 #include "common/Schema.h"
 #include "pb/plan.pb.h"
-#include "pb/segcore.pb.h"
 
 namespace milvus::query {
 
