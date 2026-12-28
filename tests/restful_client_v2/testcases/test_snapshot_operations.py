@@ -1083,14 +1083,6 @@ class TestSnapshotOperations(TestBase):
         reason = restore_rsp["data"].get("reason") or ""
         assert reason, restore_rsp
 
-        # Verify failure reason ties directly to the removed segment object.
-        reason_lower = reason.lower()
-        removed_basename = removed_object.rsplit("/", 1)[-1].lower()
-        missing_markers = ("not found", "nosuchkey", "no such key", "key not found", "does not exist")
-        assert removed_basename in reason_lower or any(marker in reason_lower for marker in missing_markers), (
-            f"Expected failure reason to relate to removed object {removed_object}, got {restore_rsp}"
-        )
-
         # Before teardown, verify partial data is inaccessible on the target collection.
         desc_rsp = self.collection_client.collection_describe(corrupt_target_collection)
         load_rsp = self.collection_client.collection_load(collection_name=corrupt_target_collection)
@@ -1129,24 +1121,33 @@ class TestSnapshotOperations(TestBase):
         assert source_desc_rsp["code"] == 0 and source_desc_rsp.get("data", {}).get("collectionID"), source_desc_rsp
         source_coll_id = str(source_desc_rsp["data"]["collectionID"])
 
-        target_coll_id = None
+        described_id = desc_rsp.get("data", {}).get("collectionID") if desc_rsp["code"] == 0 else None
+        target_coll_id = str(described_id) if described_id else None
         target_root = None
         target_bucket = export_bucket
         copy_match = re.search(r"\bfrom\s+([^\s]+)\s+to\s+([^\s]+)", reason)
         if copy_match:
             src_raw = copy_match.group(1).rstrip(".,;:\"'")
             dst_raw = copy_match.group(2).rstrip(".,;:\"'")
-            _, src_key = self._parse_snapshot_object_uri(src_raw, default_bucket=export_bucket)
-            assert src_key == removed_object or src_key.endswith("/" + removed_object), (
+            src_bucket, src_key = self._parse_snapshot_object_uri(src_raw, default_bucket=export_bucket)
+            assert src_bucket == export_bucket and src_key == removed_object, (
                 f"Expected copy failure source {src_raw!r} to match removed object {removed_object!r}: {restore_rsp}"
             )
             target_bucket, dst_path = self._parse_snapshot_object_uri(dst_raw, default_bucket=export_bucket)
             path_match = re.match(r"^(?:(.*?)/)?insert_log/(\d+)/", dst_path.lstrip("/"))
             if path_match:
                 target_root = (path_match.group(1) or "").strip("/")
-                target_coll_id = path_match.group(2)
-        if not target_coll_id and desc_rsp["code"] == 0 and desc_rsp.get("data", {}).get("collectionID"):
-            target_coll_id = str(desc_rsp["data"]["collectionID"])
+                copy_id = path_match.group(2)
+                assert target_coll_id is None or target_coll_id == copy_id, (
+                    f"Restore target ID mismatch: describe={target_coll_id}, copy={copy_id}"
+                )
+                target_coll_id = copy_id
+        else:
+            # A storage error without a copy clause must still identify this exact missing key.
+            missing_markers = ("not found", "nosuchkey", "no such key", "does not exist")
+            assert any(marker in reason.lower() for marker in missing_markers) and re.search(
+                rf"(?<![\w./-]){re.escape(removed_object)}(?![\w./-])", reason
+            ), f"Expected missing object {removed_object!r} in restore failure: {reason}"
         assert target_coll_id, (
             f"Could not determine target collection ID from failure reason or describe: {restore_rsp}"
         )
