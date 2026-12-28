@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
 	"github.com/milvus-io/milvus/internal/proxy/dml"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
@@ -8836,5 +8837,56 @@ func TestImportJobProgressLogicalWriteBytesJSON(t *testing.T) {
 				assert.Equal(t, tc.state.String(), data["state"])
 			})
 		}
+	}
+}
+
+// A handler may tolerate the failure of an auxiliary call (ignoreErr) and still
+// answer with code 0, as describe collection does when the collection has no
+// index. The error type of that call must not reach the access log of the
+// successful request. timeoutMiddleware copies the context keys back to the
+// original context, which is the one the access log reads.
+func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
+	failing := func(context.Context, any) (any, error) {
+		return nil, merr.WrapErrIndexNotFoundForCollection("books")
+	}
+	for _, tc := range []struct {
+		name      string
+		ignoreErr bool
+		wantCode  int32
+		wantType  string
+	}{
+		{"tolerated failure, request succeeds", true, 0, ""},
+		{"failure ends the request", false, merr.Code(merr.ErrIndexNotFound), merr.GetErrorType(merr.ErrIndexNotFound).String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outer *gin.Context
+			ginHandler := gin.New()
+			app := ginHandler.Group("/v2/vectordb", func(c *gin.Context) {
+				outer = c
+				c.Set(ContextUsername, util.UserRoot)
+			})
+			app.POST(CollectionCategory+DescribeAction, timeoutMiddleware(wrapperPost(
+				func() any { return &DatabaseReq{} },
+				func(ctx context.Context, c *gin.Context, req any, dbName string) (interface{}, error) {
+					_, err := (&HandlersV2{}).wrapperProxy(ctx, c, &milvuspb.DescribeIndexRequest{}, false, tc.ignoreErr, "/milvus.proto.milvus.MilvusService/DescribeIndex", failing)
+					if err != nil && !tc.ignoreErr {
+						return nil, err
+					}
+					HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil)})
+					return merr.Success(), nil
+				},
+			)))
+
+			req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, DescribeAction), bytes.NewReader([]byte(`{}`)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			ginHandler.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			body := &ReturnErrMsg{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), body))
+			require.Equal(t, tc.wantCode, body.Code)
+			require.Equal(t, tc.wantType, info.NewRestfulInfo(outer).ErrorType())
+		})
 	}
 }
