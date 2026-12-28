@@ -354,9 +354,18 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		c.schedulePassMu.Unlock()
 
 		for _, t := range candidates {
-			if _, isDropped := dropped[t.GetTaskProto().GetChannel()]; isDropped {
+			plan := t.GetTaskProto()
+			if _, isDropped := dropped[plan.GetChannel()]; isDropped {
 				canceledDuringHandoff = append(canceledDuringHandoff, t)
 				continue
+			}
+			// A restore may have been dropped after this task left the queue.
+			if plan.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction && c.LookupRestoreJob != nil {
+				job := c.LookupRestoreJob(context.TODO(), plan.GetTriggerID())
+				if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+					metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+					continue
+				}
 			}
 			c.addExecutingTaskLocked(t)
 			c.scheduler.Enqueue(t)
@@ -575,6 +584,65 @@ func (c *Inspector) Stop() {
 		close(c.stopCh)
 	})
 	c.stopWg.Wait()
+}
+
+// AbortRestoreCompactions also drains work already handed to the global
+// scheduler. DropVirtualChannel may already have removed the local queue entry.
+func (c *Inspector) AbortRestoreCompactions(ctx context.Context, jobID int64) error {
+	c.queueTasks.RemoveAll(func(t ctask.CompactionTask) bool {
+		plan := t.GetTaskProto()
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || plan.GetTriggerID() != jobID {
+			return false
+		}
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+		return true
+	})
+	remover, confirmsWorkerDrop := c.scheduler.(task.PendingTaskRemover)
+	waitingForCleanup := false
+	for _, plan := range c.compactionTaskMeta.GetCompactionTasksByTriggerID(jobID) {
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || ctask.IsCompactionTaskCleaned(plan) {
+			continue
+		}
+		id := plan.GetPlanID()
+		c.executingGuard.Lock()
+		c.removeExecutingTaskLocked(id)
+		c.executingGuard.Unlock()
+		if confirmsWorkerDrop {
+			if remover.HasTask(id) {
+				remover.CancelTask(id)
+				if !remover.TryRemovePendingTask(id) {
+					waitingForCleanup = true
+					continue
+				}
+			}
+			// Channel removal already owns cleanup. It releases the segment
+			// locks only after the scheduler confirms worker Drop.
+			c.cleaningGuard.RLock()
+			_, canceled := c.canceledTasks[id]
+			_, cleaning := c.cleaningTasks[id]
+			c.cleaningGuard.RUnlock()
+			if canceled || cleaning {
+				waitingForCleanup = true
+				continue
+			}
+		} else {
+			c.scheduler.AbortAndRemoveTask(id)
+			c.cleaningGuard.Lock()
+			delete(c.cleaningTasks, id)
+			c.cleaningGuard.Unlock()
+		}
+		plan.State = datapb.CompactionTaskState_cleaned
+		plan.TerminalState = datapb.CompactionTaskState_failed
+		plan.FailReason = "restore target dropped"
+		if err := c.compactionTaskMeta.SaveCompactionTask(ctx, plan); err != nil {
+			return err
+		}
+		c.meta.SetSegmentsCompacting(ctx, plan.GetInputSegments(), false)
+	}
+	if waitingForCleanup {
+		return merr.WrapErrServiceUnavailableMsg("waiting for restore compaction cleanup for job %d", jobID)
+	}
+	return nil
 }
 
 func (c *Inspector) addExecutingTaskLocked(t ctask.CompactionTask) {
@@ -1191,12 +1259,12 @@ type contextCompactionEnqueuer interface {
 }
 
 func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
-	// A truncate may have started since the policy selected the inputs.
+	// A truncate or snapshot may have started since the policy selected the inputs.
 	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
 	switch task.GetType() {
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
-		if policy.HasPendingTruncate(task.GetCollectionID()) {
-			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate")
+		if policy.HasPendingTruncateOrSnapshot(task.GetCollectionID()) {
+			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
 		}
 	}
 	if enqueuer, ok := inspector.(contextCompactionEnqueuer); ok {
@@ -1300,6 +1368,15 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 // recovery path and must never be re-stamped or have its reservations rolled back
 // by EnqueueCompaction's new-task failure handling.
 func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
+	// A visible sort changes the segment ID and clears CommitTimestamp.
+	// Recheck at admission in case a snapshot started after policy selection.
+	if t.GetType() == datapb.CompactionType_SortCompaction && policy.HasPendingSnapshot(t.GetCollectionID()) {
+		for _, seg := range c.meta.GetSegmentInfos(t.GetInputSegments()) {
+			if !seg.GetIsInvisible() && !seg.GetIsImporting() {
+				return nil, merr.WrapErrCompactionPlanConflict("collection has a pending snapshot")
+			}
+		}
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err

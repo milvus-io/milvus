@@ -1490,6 +1490,8 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
         size.bytes = std::min<uint64_t>(reads.storage_bytes, INT64_MAX);
         size.read_scratch = std::min<uint64_t>(reads.scratch_bytes, INT64_MAX);
         block.bytes = size.bytes;
+        block.encrypted = size.encrypted;
+        block.mapped = size.resident.file_bytes != 0;
         sizes.emplace_back(size);
         states.emplace_back(std::move(prepared));
     }

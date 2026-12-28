@@ -355,9 +355,7 @@ func TestBatchAndSharedScalarResultsKeepLogicalPositions(t *testing.T) {
 	}
 	result, err := reducer.ReduceForFinal(t.Context(), []*PartialAggregationResult{shard(1, 4), shard(2, 3)})
 	require.NoError(t, err)
-	columns, err := mapping.FinalizeBatch(t.Context(), result, testRescan(nil, []int64{1, 2, 3, 4}))
-	require.NoError(t, err)
-	fields, err := mapping.Finalize(columns)
+	fields, err := finalizeAll(t.Context(), mapping, result, testRescan(nil, []int64{1, 2, 3, 4}))
 	require.NoError(t, err)
 	require.Len(t, fields, 8)
 	for i, want := range []any{math.Sqrt(5.0 / 3), int64(2), 2.5, int64(4), 2.5, int64(10), 1.25, 5.0 / 3} {

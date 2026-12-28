@@ -23,10 +23,44 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestReconstructQueryOutputNames(t *testing.T) {
+	t.Run("preserve repeated projections and append missing exports once", func(t *testing.T) {
+		avg := &schemapb.FieldData{FieldName: "avg(val)"}
+		result := &milvuspb.QueryResults{
+			OutputFields: []string{"val", "val", "avg(val)", "avg(val)"},
+			FieldsData: []*schemapb.FieldData{
+				{FieldId: 101, FieldName: "val"},
+				{FieldId: 101, FieldName: "val"},
+				avg, avg,
+				{FieldName: "score"},
+				{FieldName: "rank"},
+				{FieldName: "score"},
+			},
+		}
+		reconstructStructFieldDataForQuery(result, testSchema())
+		assert.Equal(t, []string{"val", "val", "avg(val)", "avg(val)", "score", "rank"}, result.OutputFields)
+	})
+
+	t.Run("stored fields need no name set", func(t *testing.T) {
+		schema := testSchema()
+		result := &milvuspb.QueryResults{
+			OutputFields: []string{"val"},
+			FieldsData:   []*schemapb.FieldData{{FieldId: 100, FieldName: "pk"}, {FieldId: 101, FieldName: "val"}},
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			reconstructStructFieldDataForQuery(result, schema)
+		})
+		assert.Zero(t, allocs)
+		assert.Equal(t, []string{"val"}, result.OutputFields)
+	})
+}
 
 func Test_ParseGuaranteeTs(t *testing.T) {
 	strongTs := typeutil.Timestamp(0)

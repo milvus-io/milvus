@@ -102,6 +102,9 @@ GroupChunkTranslator::GroupChunkTranslator(
                                      column_group_info.main_field_id,
                                      column_group_info.field_id);
           }
+          ThrowInfo(ErrorCode::UnexpectedError,
+                    "unknown group chunk type: {}",
+                    static_cast<int>(group_chunk_type));
       }()),
       field_metas_(field_metas),
       column_group_info_(column_group_info),

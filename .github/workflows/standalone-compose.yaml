@@ -1,0 +1,66 @@
+name: Standalone Compose release assets
+
+on:
+  pull_request:
+    paths:
+      - deployments/docker/standalone/docker-compose.yml
+      - deployments/docker/gpu/standalone/docker-compose.yml
+      - .github/workflows/standalone-compose.yaml
+  push:
+    branches: [master, '3.0']
+    paths:
+      - deployments/docker/standalone/docker-compose.yml
+      - deployments/docker/gpu/standalone/docker-compose.yml
+      - .github/workflows/standalone-compose.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare and validate standalone Compose files
+        shell: bash
+        run: |
+          # Preserve volume substitutions and YAML anchors in the release files.
+          assets="$RUNNER_TEMP/standalone-compose"
+          mkdir -p "$assets"
+          cp deployments/docker/standalone/docker-compose.yml "$assets/milvus-standalone-docker-compose.yaml"
+          cp deployments/docker/gpu/standalone/docker-compose.yml "$assets/milvus-standalone-docker-compose-gpu.yaml"
+
+          standalone_image() {
+            echo "Checking $1" >&2
+            docker compose -f "$1" config --format json |
+              jq -er '.services.standalone |
+                if .environment.MQ_TYPE == "woodpecker" then .image
+                else error("Expected MQ_TYPE=woodpecker") end'
+          }
+
+          cpu=$(standalone_image "$assets/milvus-standalone-docker-compose.yaml")
+          gpu=$(standalone_image "$assets/milvus-standalone-docker-compose-gpu.yaml")
+          expected="$cpu"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            expected="milvusdb/milvus:$GITHUB_REF_NAME"
+          fi
+          if [[ "$cpu" != "$expected" || "$gpu" != "$expected-gpu" ]]; then
+            echo "::error::Expected $expected and $expected-gpu, got $cpu and $gpu"
+            exit 1
+          fi
+
+          {
+            echo '### Standalone Compose release checklist'
+            echo 'Use the artifact from the version-bump commit. The release tag may predate the image update.'
+            echo 'Before attaching both files, verify the CPU tag matches the release and the GPU tag adds `-gpu`.'
+            echo
+            printf -- '- Commit `%s`\n- CPU `%s`\n- GPU `%s`\n' "$GITHUB_SHA" "$cpu" "$gpu"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload standalone Compose release assets
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-compose
+          path: ${{ runner.temp }}/standalone-compose/*.yaml
+          if-no-files-found: error

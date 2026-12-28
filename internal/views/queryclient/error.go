@@ -138,6 +138,8 @@ func formatRPCContext(err error, info *viewpb.RPCRequestContext) error {
 	case viewpb.ViewQueryService_QueryOnView_FullMethodName,
 		viewpb.ViewQueryService_QueryOnViewStream_FullMethodName:
 		operation = "query"
+	case viewpb.ViewQueryService_ReadHitsOnView_FullMethodName:
+		operation = "read Search hits"
 	case viewpb.ViewQueryService_StatisticsOnView_FullMethodName:
 		operation = "get statistics"
 	case viewpb.QueryPlanService_GetQueryPlan_FullMethodName:

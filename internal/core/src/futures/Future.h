@@ -20,7 +20,6 @@
 #include "future_c_types.h"
 #include "LeakyResult.h"
 #include "Ready.h"
-#include "pb/cgo_msg.pb.h"
 #include <chrono>
 #include "monitor/Monitor.h"
 

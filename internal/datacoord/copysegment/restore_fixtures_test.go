@@ -47,6 +47,14 @@ func (*restoreCollectionTarget) CompleteRestoreCollection(context.Context, int64
 	panic("CompleteRestoreCollection must be patched")
 }
 
+func (*restoreCollectionTarget) FailRestoreCollection(context.Context, int64) error {
+	panic("FailRestoreCollection must be patched")
+}
+
 type restoreAllocatorTarget struct{ allocator.Allocator }
+
+func (*restoreAllocatorTarget) AllocID(context.Context) (int64, error) {
+	panic("AllocID must be patched")
+}
 
 func (*restoreAllocatorTarget) AllocN(int64) (int64, int64, error) { panic("AllocN must be patched") }

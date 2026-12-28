@@ -66,11 +66,12 @@ func ValidateSchema(schema *schemapb.CollectionSchema, paths []string) error {
 	nameToField := lo.KeyBy(schema.GetFields(), func(field *schemapb.FieldSchema) string {
 		return field.GetName()
 	})
+	allowInsertAutoID, _ := pkgcommon.IsAllowInsertAutoID(schema.GetProperties()...)
 	for name := range sourced {
 		field := nameToField[name]
 
-		// auto-id field must not provided
-		if typeutil.IsAutoPKField(field) {
+		// auto-id field must not be provided unless allow_insert_auto_id is enabled
+		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
 			return merr.WrapErrImportFailed(
 				fmt.Sprintf("the primary key '%s' is auto-generated, no need to provide", field.GetName()))
 		}

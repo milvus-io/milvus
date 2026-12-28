@@ -56,6 +56,7 @@
 #include "log/Log.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "nlohmann/json.hpp"
+#include "pb/index_coord.pb.h"
 #include "pb/schema.pb.h"
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
@@ -73,6 +74,39 @@ namespace milvus::storage {
 
 namespace {
 std::atomic<uint64_t> g_file_path_generation{0};
+static_assert(static_cast<int>(milvus::proto::index::IndexStorePathVersion::
+                                   INDEX_STORE_PATH_VERSION_BUILD_ROOTED) == 0,
+              "storage::IndexMeta and segcore::LoadIndexInfo rely on default "
+              "enum value 0");
+}  // namespace
+
+std::string
+FileManagerImpl::GetRemoteIndexObjectPrefix() const {
+    boost::filesystem::path prefix = rcm_->GetRootPath();
+    if (index_meta_.index_store_path_version ==
+        ::milvus::proto::index::IndexStorePathVersion::
+            INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED) {
+        AssertInfo(!index_meta_.index_file_prefix.empty(),
+                   "segment-rooted index requires an artifact prefix");
+        return index_meta_.index_file_prefix;
+    }
+    if (index_meta_.index_store_path_version >=
+        ::milvus::proto::index::IndexStorePathVersion::
+            INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED) {
+        // {root}/index_v1/{coll}/{part}/{seg}/{build}/{ver}
+        return NormalizePath(prefix / std::string(INDEX_ROOT_PATH_V1) /
+                             std::to_string(field_meta_.collection_id) /
+                             std::to_string(field_meta_.partition_id) /
+                             std::to_string(field_meta_.segment_id) /
+                             std::to_string(index_meta_.build_id) /
+                             std::to_string(index_meta_.index_version));
+    }
+    // {root}/index_files/{build}/{ver}/{part}/{seg}
+    return NormalizePath(prefix / std::string(INDEX_ROOT_PATH) /
+                         std::to_string(index_meta_.build_id) /
+                         std::to_string(index_meta_.index_version) /
+                         std::to_string(field_meta_.partition_id) /
+                         std::to_string(field_meta_.segment_id));
 }
 
 struct DiskFileManagerImpl::LocalDirState {

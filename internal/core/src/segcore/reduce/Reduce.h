@@ -49,6 +49,8 @@ class ReduceHelper {
         Initialize();
     }
 
+    virtual ~ReduceHelper() = default;
+
     // PreReduce prepares per-segment SearchResults for the Go-based reduce
     // pipeline: filter invalid rows, optionally apply Global Refine
     // (truncate + refine), and fill primary keys.

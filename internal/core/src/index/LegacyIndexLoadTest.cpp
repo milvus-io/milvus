@@ -107,6 +107,8 @@ class LegacyTestFileSystem final : public arrow::fs::SubTreeFileSystem {
 // Opaque native bytes let estimation prove it never opens the main index.
 class ValidityEstimateArtifact final : public storage::Artifact {
  public:
+    using storage::Artifact::Serialize;
+
     void
     Serialize(storage::FileSink& sink) const override {
         sink.WriteRawEntry("engine", arrow::Buffer::FromString("opaque"));
@@ -1936,6 +1938,8 @@ class LegacyEmptyLists final : public storage::Artifact {
           disk_(disk),
           rows_(rows) {
     }
+
+    using storage::Artifact::Serialize;
 
     void
     Serialize(storage::FileSink& sink) const override {

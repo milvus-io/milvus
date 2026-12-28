@@ -61,6 +61,16 @@ func TestSliceSparseEmbedding(t *testing.T) {
 		assert.False(t, ok)
 	})
 
+	t.Run("round trip dimension", func(t *testing.T) {
+		for _, positions := range [][]uint32{nil, {0}, {7, 1, 42}} {
+			se, err := NewSliceSparseEmbedding(positions, make([]float32, len(positions)))
+			require.NoError(t, err)
+			decoded, err := DeserializeSliceSparseEmbedding(se.Serialize())
+			require.NoError(t, err)
+			assert.Equal(t, se.Dim(), decoded.Dim())
+		}
+	})
+
 	t.Run("position values not match", func(t *testing.T) {
 		_, err := NewSliceSparseEmbedding([]uint32{1}, []float32{})
 		assert.Error(t, err)
