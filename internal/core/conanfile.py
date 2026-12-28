@@ -57,8 +57,9 @@ class MilvusConan(ConanFile):
         "simde/0.8.2#5e1edfd5cba92f25d79bf6ef4616b972",
         "xxhash/0.8.3#caa6d0af1b951c247922e38fbcebdbe6",
         "unordered_dense/4.4.0#6a855c992618cc4c63019109a2e47298",
-        # 1f912992 carries the macOS clang-23 fix (milvus-io/conanfiles#260).
-        "geos/3.12.0@milvus/dev#1f9129929d28ed7f323e5db0d160b7e3",
+        # 10ae1fba carries the macOS clang-23 fix (milvus-io/conanfiles#260) and
+        # reentrant C API thread-safety fixes (milvus-io/conanfiles#329, #331).
+        "geos/3.12.0@milvus/dev#10ae1fba79103c482a517da0504b32f1",
         "icu/74.2#cd1937b9561b8950a2ae6311284c5813",
         # ce1f01c7 carries the macOS clang-23 fix (milvus-io/conanfiles#263).
         "libavrocpp/1.12.1.1@milvus/dev#ce1f01c75fd37e4d265227499d2b2677",

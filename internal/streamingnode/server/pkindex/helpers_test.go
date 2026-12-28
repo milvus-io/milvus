@@ -39,6 +39,7 @@ import (
 const (
 	testVChannel     = "v0"
 	testCollectionID = int64(100)
+	testIndexID      = int64(200)
 	testTerm         = int64(3)
 	waitTimeout      = 10 * time.Second
 )
@@ -207,7 +208,12 @@ func (env *testEnv) channel(seed uint64) *PChannelIndexManager {
 func (env *testEnv) recoveredChannel(seed uint64, vchannels ...string) *PChannelIndexManager {
 	ch := env.openChannel(seed)
 	for _, v := range vchannels {
-		_, created, err := ch.CreateCollection(context.Background(), v, testCollectionID, schemapb.DataType_Int64)
+		_, created, err := ch.OpenIndex(context.Background(), IndexSpec{
+			VChannel:     v,
+			CollectionID: testCollectionID,
+			IndexID:      testIndexID,
+			PKDataType:   schemapb.DataType_Int64,
+		})
 		require.NoError(env.t, err)
 		require.True(env.t, created)
 	}
@@ -250,7 +256,12 @@ func (env *testEnv) waitFatal() error {
 
 // add opens the Index of vchannel and waits until it is ready.
 func (env *testEnv) add(ch *PChannelIndexManager, vchannel string) *Index {
-	idx, created, err := ch.CreateCollection(context.Background(), vchannel, testCollectionID, schemapb.DataType_Int64)
+	idx, created, err := ch.OpenIndex(context.Background(), IndexSpec{
+		VChannel:     vchannel,
+		CollectionID: testCollectionID,
+		IndexID:      testIndexID,
+		PKDataType:   schemapb.DataType_Int64,
+	})
 	require.NoError(env.t, err)
 	require.True(env.t, created)
 	require.NotNil(env.t, idx)
@@ -302,6 +313,18 @@ func segmentOf(t *testing.T, idx *Index, pk int64) int64 {
 	return e.SegmentID
 }
 
+// partitionOf returns the partition of pk in the engine, 0 when pk is absent.
+func partitionOf(t *testing.T, idx *Index, pk int64) int64 {
+	vs, err := idx.eng.MultiGet(context.Background(), [][]byte{codec.EncodeInt64PK(pk)})
+	require.NoError(t, err)
+	if vs[0] == nil {
+		return 0
+	}
+	e, err := codec.DecodePKEntry(vs[0])
+	require.NoError(t, err)
+	return e.PartitionID
+}
+
 func sstIDs(m ManifestView) []int64 {
 	ids := make([]int64, 0, len(m.SSTs))
 	for _, s := range m.SSTs {
@@ -339,7 +362,11 @@ func inHeap(ch *PChannelIndexManager, idx *Index) bool {
 }
 
 func insertRequest(pks ...int64) dedup.DecideRequest {
-	return dedup.DecideRequest{PKs: int64PKs(pks...)}
+	var partIDs []int64
+	if len(pks) > 0 {
+		partIDs = []int64{0}
+	}
+	return dedup.DecideRequest{PKs: int64PKs(pks...), PartitionIDs: partIDs}
 }
 
 // testIndex is a standalone Index of testVChannel over a countingStore and
@@ -419,7 +446,12 @@ func openTestIndex(t *testing.T) *testIndex {
 
 // open opens the Index over the local files under root. The Index is not ready.
 func (ti *testIndex) open(t *testing.T) {
-	idx, err := openIndex(context.Background(), ti.ch, testVChannel, testCollectionID, schemapb.DataType_Int64)
+	idx, err := openIndex(context.Background(), ti.ch, IndexSpec{
+		VChannel:     testVChannel,
+		CollectionID: testCollectionID,
+		IndexID:      testIndexID,
+		PKDataType:   schemapb.DataType_Int64,
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { idx.Close(context.Background()) })
 	ti.Index = idx
@@ -439,6 +471,10 @@ func (ti *testIndex) insert(t *testing.T, segmentID int64, pks ...int64) {
 
 func (ti *testIndex) segmentOf(t *testing.T, pk int64) int64 {
 	return segmentOf(t, ti.Index, pk)
+}
+
+func (ti *testIndex) partitionOf(t *testing.T, pk int64) int64 {
+	return partitionOf(t, ti.Index, pk)
 }
 
 func (ti *testIndex) handover(t *testing.T) bool {

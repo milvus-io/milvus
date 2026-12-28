@@ -248,7 +248,7 @@ func TestQueryPostProcessRoutingRejectsInvalidChains(t *testing.T) {
 		{"invalid parameter", func(p *schemapb.FunctionChain) { p.Ops[0].Expr.Params["mode"] = chainStringParam("bad") }, merr.ErrParameterInvalid},
 		{"system input", func(p *schemapb.FunctionChain) { p.Ops[0].Expr.Args[0] = columnArg("$score") }, merr.ErrParameterInvalid},
 		{"schema collision", func(p *schemapb.FunctionChain) { p.Ops[0].Outputs = []string{"id"} }, merr.ErrParameterInvalid},
-		{"constructor error code", func(p *schemapb.FunctionChain) { p.Ops[0].Outputs = []string{"combined", "extra"} }, merr.ErrServiceInternal},
+		{"output count mismatch", func(p *schemapb.FunctionChain) { p.Ops[0].Outputs = []string{"combined", "extra"} }, merr.ErrParameterInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := queryStageTestTask()

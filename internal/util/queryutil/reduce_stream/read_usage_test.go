@@ -44,7 +44,11 @@ func TestSplitRetrieveResultClonesCostAggregationAndReadUsage(t *testing.T) {
 		},
 	}
 
-	chunks, err := SplitRetrieveResult(result, 1)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 3)
 	require.True(t, proto.Equal(result.CostAggregation, chunks[0].GetCostAggregation()))

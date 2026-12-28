@@ -50,6 +50,11 @@ func pkTestMeta(vchannel string, collectionID int64) *streamingpb.VChannelMeta {
 		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: collectionID,
+			PkIndex: &streamingpb.PKIndexOfVChannel{
+				IndexId:            200,
+				FieldId:            pkTestFieldID,
+				CheckpointTimeTick: 1,
+			},
 			Schemas: []*streamingpb.CollectionSchemaOfVChannel{{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: pkTestFieldID, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			}}}},
@@ -288,7 +293,7 @@ func TestRecoveryStoragePKIndexVolatileTimeTickWakesWaitUntil(t *testing.T) {
 
 	idx := rec.Manager().IndexForTest("v1")
 	idx.Decider().WaitUntil(25)
-	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	var waitErr *dedup.WaitError
 	require.ErrorAs(t, err, &waitErr)
 
@@ -317,7 +322,7 @@ func TestRecoveryStoragePKIndexVolatileTimeTickWakesWaitUntil(t *testing.T) {
 
 	// Non-persisted MVCCBarrier must also release WaitUntil without moving lastObserved.
 	idx.Decider().WaitUntil(35)
-	_, err = idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	_, err = idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	require.ErrorAs(t, err, &waitErr)
 	doneBarrier := make(chan error, 1)
 	go func() { doneBarrier <- waitErr.Wait(ctx) }()
@@ -343,4 +348,19 @@ func TestRecoveryStoragePKIndexVolatileTimeTickWakesWaitUntil(t *testing.T) {
 	assert.Equal(t, uint64(10), rec.Manager().LastObserved(), "volatile MVCCBarrier must not move lastObserved")
 
 	rs.closeRecoveryResources()
+}
+
+func TestCheckNoActivePKIndexWhenManagerNil(t *testing.T) {
+	active := pkTestMeta("v1", 1)
+	err := checkNoActivePKIndexWhenManagerNil(map[string]*streamingpb.VChannelMeta{"v1": active})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "v1")
+
+	dropped := pkTestMeta("v2", 2)
+	dropped.State = streamingpb.VChannelState_VCHANNEL_STATE_DROPPED
+	require.NoError(t, checkNoActivePKIndexWhenManagerNil(map[string]*streamingpb.VChannelMeta{"v2": dropped}))
+
+	noPKIndex := pkTestMeta("v3", 3)
+	noPKIndex.CollectionInfo.PkIndex = nil
+	require.NoError(t, checkNoActivePKIndexWhenManagerNil(map[string]*streamingpb.VChannelMeta{"v3": noPKIndex}))
 }

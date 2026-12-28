@@ -17,7 +17,6 @@
 package segments
 
 import (
-	"math"
 	"strconv"
 	"testing"
 
@@ -33,32 +32,23 @@ func TestResizePools(t *testing.T) {
 	paramtable.Get().Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 	pt := paramtable.Get()
 
-	defer func() {
-		pt.Reset(pt.QueryNodeCfg.MaxReadConcurrency.Key)
-		pt.Reset(pt.QueryNodeCfg.CGOPoolSizeRatio.Key)
-		pt.Reset(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key)
-	}()
-
 	t.Run("SQPool", func(t *testing.T) {
-		expectedCap := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, strconv.FormatFloat(pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()*2, 'f', 10, 64))
-		expectedCap = int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, "0")
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap(), "pool shall not be resized when newSize is 0")
+		item := &pt.QueryNodeCfg.SearchPoolSize
+		defer pt.Reset(item.Key)
+		pool := GetSQPool()
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
+		const ratio = "queryNode.segcore.cgoPoolSizeRatio"
+		defer pt.Reset(ratio)
+		assert.NoError(t, pt.Save(ratio, "1"))
+		assert.Equal(t, hardware.GetCPUNum(), pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0.5"))
+		assert.Equal(t, (hardware.GetCPUNum()+1)/2, pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0"))
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0.001"))
+		assert.Equal(t, 1, pool.Cap())
+		assert.NoError(t, pt.Remove(item.Key))
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
 	})
 
 	t.Run("ChainPool", func(t *testing.T) {
@@ -74,27 +64,6 @@ func TestResizePools(t *testing.T) {
 			assert.Equal(t, sqCap, GetSQPool().Cap())
 		}
 		assert.NotSame(t, GetSQPool(), GetChainPool())
-	})
-
-	t.Run("LoadPool", func(t *testing.T) {
-		expectedCap := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, strconv.FormatFloat(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()*2, 'f', 10, 64))
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "0")
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
 	})
 
 	t.Run("MutatePool", func(t *testing.T) {
@@ -145,14 +114,4 @@ func TestResizePools(t *testing.T) {
 
 		assert.Equal(t, c, pool.Cap())
 	})
-}
-
-func TestCollectPoolStats(t *testing.T) {
-	paramtable.Init()
-	var names []string
-	for _, pool := range CollectPoolStats() {
-		names = append(names, pool.Name)
-		assert.Positive(t, pool.Cap)
-	}
-	assert.ElementsMatch(t, []string{"SQPool", "LoadPool", "ChainPool", "DynamicPool", "MutatePool"}, names)
 }

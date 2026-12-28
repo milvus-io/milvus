@@ -43,6 +43,8 @@ import (
 
 const (
 	// SnapshotFormatVersion identifies snapshots written by this implementation.
+	// The gated V6 storagev2_manifest_list.segment_meta extension requires upgraded
+	// readers before dataCoord.snapshot.inlineV3MetadataEnabled can be enabled.
 	// Future readers must retain V0-V5 binary decoding and V6 OCF support.
 	// Portable bundles must preserve compatibility with V6 readers: keep OCF
 	// framing and supported codecs, preserve existing field names, types and

@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -52,7 +53,12 @@ func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKey
 	if err != nil {
 		return nil, err
 	}
-	return broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	api, err := broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	// No task has been submitted yet, so even callers without an idempotency key can retry.
+	if err != nil && status.AsStreamingError(err).IsOnShutdown() {
+		return nil, merr.WrapErrServiceUnavailableErr(err, "failed to start local broadcast")
+	}
+	return api, err
 }
 
 // StartBroadcastWithSecondaryClusterResourceKey starts a broadcast with exclusive cluster resource key

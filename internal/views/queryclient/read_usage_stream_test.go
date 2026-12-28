@@ -70,7 +70,11 @@ func TestLegacySearchStreamAndBatchReadUsageParity(t *testing.T) {
 			return &viewpb.SearchOnViewResponse{LegacyResults: proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node))}, nil
 		},
 		searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-			chunks, err := searchreducestream.SplitSearchResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()))
+			var chunks []*internalpb.SearchResults
+			err := searchreducestream.SplitSearchResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -139,7 +143,11 @@ func TestLegacyHybridSearchStreamSkippedSubReqsReadUsage(t *testing.T) {
 					r := newTestSearchChunk(req.GetLegacyReq().GetTopk(), []int64{1, 2}, []float32{0.9, 0.8})
 					r.MetricType = req.GetLegacyReq().GetMetricType()
 					r.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 42, ValidityBits: map[int64]uint64{102: 4}}
-					chunks, err := searchreducestream.SplitSearchResult(r, int(req.GetStreamChunkBytes()))
+					var chunks []*internalpb.SearchResults
+					err := searchreducestream.SplitSearchResult(r, int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+						chunks = append(chunks, chunk)
+						return nil
+					})
 					if err != nil {
 						return nil, err
 					}
@@ -224,7 +232,11 @@ func TestLegacyQueryStreamAndBatchReadUsageParity(t *testing.T) {
 			return &viewpb.QueryOnViewResponse{LegacyResults: proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node))}, nil
 		},
 		queryOnViewStream: func(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-			chunks, err := queryreducestream.SplitRetrieveResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()))
+			var chunks []*internalpb.RetrieveResults
+			err := queryreducestream.SplitRetrieveResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -535,7 +547,11 @@ func TestMergeFeaturesPreservesZeroExecutionTopkFlag(t *testing.T) {
 							searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 								res, err := prunedWorker(r)
 								require.NoError(t, err)
-								chunks, err := searchreducestream.SplitSearchResult(res, 1)
+								var chunks []*internalpb.SearchResults
+								err = searchreducestream.SplitSearchResult(res, 1, func(chunk *internalpb.SearchResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								recv := make([]fakeSearchStreamRecv, len(chunks))
 								for i, c := range chunks {

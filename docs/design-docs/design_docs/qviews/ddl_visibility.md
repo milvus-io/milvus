@@ -159,8 +159,9 @@ After the marker, retries must not reapply Segment results or invalidate indexes
 
 The worker then publishes the external source/spec through RootCoord, reconciles
 the committed DataView, and uses Coordinator's shared QueryView readiness fence.
-Readiness also checks each Segment's required Manifest version; Reopen must
-load refreshed deltalogs before acknowledging that version.
+Readiness also checks each Segment's required Manifest version. A changed
+external Manifest requires a fresh physical base that loads the refreshed
+source deltalogs before acknowledging that version.
 Only after current serving views cover that publication (and optional index
 waiting completes) may the job report Finished/100%. Transient publication
 failures remain pending; remote waits happen outside the job lock. An unloaded

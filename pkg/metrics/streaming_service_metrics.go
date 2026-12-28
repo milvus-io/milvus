@@ -225,6 +225,11 @@ var (
 		Help: "Primary keys added to all-partitions delete effects derived by the primary key index",
 	})
 
+	StreamingNodePKIndexDeleteFilteredKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_delete_filtered_keys_total",
+		Help: "Primary keys filtered out of single-partition delete messages by the primary key index",
+	})
+
 	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
 		Name:    "pkindex_decide_duration_seconds",
 		Help:    "Duration of one primary key index write path decision, lock wait included",
@@ -786,6 +791,7 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMissedWrites)
 	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDeleteFilteredKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexHandoverTotal)

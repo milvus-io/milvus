@@ -178,18 +178,11 @@ func (s *dualVChannelReadUsageServer) SearchOnViewStream(stream viewpb.ViewQuery
 	s.searchExecCalls.Add(1)
 	s.streamCalls.Add(1)
 	req := initial.GetRequest()
-	chunks, err := searchreducestream.SplitSearchResult(s.searchResult(req), int(req.GetStreamChunkBytes()))
-	if err != nil {
-		return err
-	}
-	for _, chunk := range chunks {
-		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+	return searchreducestream.SplitSearchResult(s.searchResult(req), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+		return stream.Send(&viewpb.SearchOnViewStreamResponse{
 			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+		})
+	})
 }
 
 func (s *dualVChannelReadUsageServer) QueryOnView(_ context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -205,18 +198,11 @@ func (s *dualVChannelReadUsageServer) QueryOnViewStream(stream viewpb.ViewQueryS
 	s.queryExecCalls.Add(1)
 	s.streamCalls.Add(1)
 	req := initial.GetRequest()
-	chunks, err := queryreducestream.SplitRetrieveResult(s.queryResult(req), int(req.GetStreamChunkBytes()))
-	if err != nil {
-		return err
-	}
-	for _, chunk := range chunks {
-		if err := stream.Send(&viewpb.QueryOnViewStreamResponse{
+	return queryreducestream.SplitRetrieveResult(s.queryResult(req), int(req.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
+		return stream.Send(&viewpb.QueryOnViewStreamResponse{
 			Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk},
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+		})
+	})
 }
 
 type multiVChannelResolver struct {

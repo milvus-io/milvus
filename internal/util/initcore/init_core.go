@@ -746,13 +746,6 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		fanoutRatio := &paramtable.Get().QueryNodeCfg.SearchFanoutPoolSizeRatio
-		paramtable.Get().Watch(fanoutRatio.Key, config.NewHandler("querynode.searchfanout.poolsize", func(event *config.Event) {
-			if event.HasUpdated {
-				UpdateSearchFanoutThreadCoreCoefficient(fanoutRatio.GetAsFloat())
-			}
-		}))
-
 		paramtable.Get().CommonCfg.ThreadPoolMaxThreadsSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 			size, err := strconv.Atoi(newValue)
 			if err != nil {

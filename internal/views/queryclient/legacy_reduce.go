@@ -125,7 +125,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 				if i < 0 || i >= int64(len(buckets)) {
 					return nil, merr.WrapErrServiceInternalMsg("invalid sub-search result index %d", i)
 				}
-				buckets[i] = append(buckets[i], &internalpb.SearchResults{MetricType: sub.GetMetricType(), NumQueries: sub.GetNumQueries(), TopK: sub.GetTopK(), SlicedBlob: sub.GetSlicedBlob(), ResultData: sub.GetResultData(), SlicedNumCount: sub.GetSlicedNumCount(), SlicedOffset: sub.GetSlicedOffset()})
+				buckets[i] = append(buckets[i], &internalpb.SearchResults{HitLocations: sub.HitLocations, MetricType: sub.GetMetricType(), NumQueries: sub.GetNumQueries(), TopK: sub.GetTopK(), SlicedBlob: sub.GetSlicedBlob(), ResultData: sub.GetResultData(), SlicedNumCount: sub.GetSlicedNumCount(), SlicedOffset: sub.GetSlicedOffset()})
 			}
 		}
 		for i, sub := range req.GetSubReqs() {

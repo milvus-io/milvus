@@ -3945,6 +3945,7 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
     const auto target =
         native ? TargetType::ArrayValueView : TargetType::ArrayView;
     std::array<int64_t, 1024> lengths;
+    int64_t out_pos = 0;
     auto emit = [&](const ValueView& values,
                     ValidityView validity,
                     int64_t count) {
@@ -3955,10 +3956,14 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
                     const auto row = start + i;
                     lengths[i] = !validity || validity[row]
                                      ? int64_t(length_at(views[row]))
-                                     : -1;
+                                     : 0;
                 }
-                consume({lengths.data(), static_cast<size_t>(n)});
+                consume({out_pos,
+                         n,
+                         lengths.data(),
+                         validity ? validity.Subview(start) : ValidityView{}});
                 start += n;
+                out_pos += n;
             }
         };
         if (native)

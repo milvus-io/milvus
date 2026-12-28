@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -288,6 +289,12 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	}
 	if err := c.ValidateSnapshotPartitionTargets(ctx, collectionID, partitionIDs, options); err != nil {
 		return 0, false, err
+	}
+	// The imported rows do not go through the inserts of the WAL, so the
+	// primary key index would miss their keys. The check runs under the
+	// collection lock, which a CreateIndex also takes.
+	if index.HasLivePKIndex(c.IndexMeta, collectionID) {
+		return 0, false, index.ErrPKIndexRejects("import", collectionID)
 	}
 
 	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)

@@ -32,3 +32,11 @@ func BuildIndexKey(collectionID, indexID int64) string {
 func BuildSegmentIndexKey(collectionID, partitionID, segmentID, buildID int64) string {
 	return fmt.Sprintf("%s/%d/%d/%d/%d", util.SegmentIndexPrefix, collectionID, partitionID, segmentID, buildID)
 }
+
+func buildSnapshotKey(collectionID, snapshotID int64) string {
+	return fmt.Sprintf("%s/%d/%d", SnapshotPrefix, collectionID, snapshotID)
+}
+
+func buildSnapshotPayloadKey(collectionID, snapshotID int64) string {
+	return fmt.Sprintf("%s/%d/%d", SnapshotPayloadPrefix, collectionID, snapshotID)
+}

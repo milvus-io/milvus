@@ -241,7 +241,8 @@ FamilyFromPackedFileName(const std::string& path) {
 // stays a last resort.
 IndexFamily
 FamilyFromPhysicalMetaKeys(const nlohmann::json& metadata) {
-    if (metadata.contains(sort_format::kVersion) ||
+    if (metadata.contains(sort_format::kBlockVersion) ||
+        metadata.contains(sort_format::kVersion) ||
         metadata.contains(sort_format::kIndexLength)) {
         return families::kSort;
     }

@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +61,14 @@ class FileWriterTestAccessor {
 
     static void
     SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
+        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
+            hook();
+            return 0;
+        };
+    }
+
+    static void
+    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
         writer.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
@@ -193,6 +202,26 @@ TEST_F(FileWriterTest, FinishReportsCloseFailure) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
     }
     EXPECT_NO_THROW(writer.Finish());
+}
+
+TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    for (int final_error : {0, EIO}) {
+        FileWriter writer((test_dir_ / "sync_retry").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        int attempts = 0;
+        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+            errno = ++attempts <= 2 ? EINTR : final_error;
+            return errno == 0 ? 0 : -1;
+        });
+        if (final_error == 0) {
+            EXPECT_EQ(writer.Finish(), 1);
+        } else {
+            EXPECT_THROW(writer.Finish(), std::exception);
+        }
+        EXPECT_EQ(attempts, 3);
+    }
 }
 
 TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
@@ -1155,7 +1184,7 @@ TEST_F(FileWriterTest, LocalFileIOPoolUsesPriorityWorkerExecutor) {
     });
 
     auto thread_name = std::move(future).get();
-    EXPECT_EQ(thread_name.rfind("MILVUS_LF_IO_", 0), 0);
+    EXPECT_EQ(thread_name.rfind("SEGC_IO_", 0), 0);
     EXPECT_EQ(executor->getNumPriorities(), 3);
 }
 

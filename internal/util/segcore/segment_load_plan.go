@@ -39,11 +39,14 @@ import (
 // segment pinned through Execute and Close; these methods are not concurrent.
 type SegmentLoadPlan struct {
 	handle C.CSegmentLoadPlan
+	SegmentLoadEstimate
+}
+
+// SegmentLoadEstimate contains only values. Admission can inspect it without
+// receiving a handle that could execute or release the native plan.
+type SegmentLoadEstimate struct {
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
-	// AddedUsage is the unfiltered size of new native allocations before retiring old
-	// resources. Timestamp and interim index estimates are accounted separately.
-	AddedUsage loadresource.LoadResource
 	// SharedOverhead is uncapped demand, excluded from NativeLoading.
 	SharedOverhead loadresource.LoadResource
 	// NativeLoading contains private native costs after applying tiered policy.
@@ -104,6 +107,8 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), manifest.Native(), collection, loadFields, fieldCount))
 	}, cgo.WithName("prepare-segment-load-plan"))
 	defer future.Release()
+	// TODO: Ensure progress in both directions on the shared executor. Running loads can block
+	// preparation, and sustained HIGH preparations can starve queued NORMAL executions.
 	ptr, err := future.BlockAndLeakyGet()
 	if err != nil {
 		return nil, err
@@ -123,12 +128,11 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 		return nil, err
 	}
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
-	plan.AddedUsage = nativeLoadResource(estimate.profile.added_usage)
 	if !options.TieredEvictionEnabled {
 		plan.SharedOverhead = nativeLoadResource(estimate.profile.shared_overhead)
 	}
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
-		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
+		nativeLoadResource(estimate.profile.added_usage), nativeLoadResource(estimate.profile.private_overhead),
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		nativeLoadResource(estimate.non_evictable), int(estimate.mmap_field_count), options)
 	return plan, nil

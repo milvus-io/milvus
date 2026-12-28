@@ -10,5 +10,4 @@ packages:
     interfaces:
       SegmentManager:
       CollectionManager:
-      Loader:
       Segment:

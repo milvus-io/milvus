@@ -212,7 +212,11 @@ func TestQueryTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 					}
 					var children []queryreducestream.ReduceStream
 					for _, sr := range shardResults {
-						chunks, err := queryreducestream.SplitRetrieveResult(proto.CloneOf(sr), 1)
+						var chunks []*internalpb.RetrieveResults
+						err := queryreducestream.SplitRetrieveResult(proto.CloneOf(sr), 1, func(chunk *internalpb.RetrieveResults) error {
+							chunks = append(chunks, chunk)
+							return nil
+						})
 						require.NoError(t, err)
 						w := &fakeLegacyQueryStream{}
 						for _, c := range chunks {
@@ -371,7 +375,11 @@ func TestSearchTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 						}
 						subStreams := make([]searchreducestream.ReduceStream, 2)
 						for i, sr := range []*internalpb.SearchResults{s0, s1} {
-							chunks, err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1)
+							var chunks []*internalpb.SearchResults
+							err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1, func(chunk *internalpb.SearchResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							w := &fakeLegacySearchStream{}
 							for _, c := range chunks {
@@ -389,7 +397,11 @@ func TestSearchTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 					}
 					var children []searchreducestream.ReduceStream
 					for _, sr := range []*internalpb.SearchResults{s0, s1} {
-						chunks, err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1)
+						var chunks []*internalpb.SearchResults
+						err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1, func(chunk *internalpb.SearchResults) error {
+							chunks = append(chunks, chunk)
+							return nil
+						})
 						require.NoError(t, err)
 						w := &fakeLegacySearchStream{}
 						for _, c := range chunks {
@@ -742,7 +754,11 @@ func (s *barrierLegacySearchStream) Interrupt() (*internalpb.SearchResults, erro
 // multi-chunk splits drop SearchReadUsage on chunk 0.
 func legacyOldWorkerSplitSearch(t *testing.T, result *internalpb.SearchResults, chunkBytes int) []*internalpb.SearchResults {
 	t.Helper()
-	chunks, err := searchreducestream.SplitSearchResult(proto.CloneOf(result), chunkBytes)
+	var chunks []*internalpb.SearchResults
+	err := searchreducestream.SplitSearchResult(proto.CloneOf(result), chunkBytes, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	if len(chunks) > 1 {
 		chunks[0].SearchReadUsage = nil
@@ -774,7 +790,11 @@ func TestSearchRollingUpgradeMissingReadUsageFallback(t *testing.T) {
 		legacy.search = func(_ int) (*queryclient.LegacySearchResult, error) {
 			if legacy.lastSearchRequest.AllowStreaming {
 				streamCalls++
-				chunksNew, err := searchreducestream.SplitSearchResult(proto.CloneOf(newWorker), 1)
+				var chunksNew []*internalpb.SearchResults
+				err := searchreducestream.SplitSearchResult(proto.CloneOf(newWorker), 1, func(chunk *internalpb.SearchResults) error {
+					chunksNew = append(chunksNew, chunk)
+					return nil
+				})
 				require.NoError(t, err)
 				chunksOld := legacyOldWorkerSplitSearch(t, oldWorker, 1)
 				require.Greater(t, len(chunksOld), 1)
@@ -838,7 +858,11 @@ func TestSearchRollingUpgradeMissingReadUsageFallback(t *testing.T) {
 			if legacy.lastSearchRequest.AllowStreaming {
 				streamCalls++
 				// Sub 0 uses new worker; Sub 1 uses old worker (multi-chunk drops usage).
-				cNew, err := searchreducestream.SplitSearchResult(proto.CloneOf(s0), 1)
+				var cNew []*internalpb.SearchResults
+				err := searchreducestream.SplitSearchResult(proto.CloneOf(s0), 1, func(chunk *internalpb.SearchResults) error {
+					cNew = append(cNew, chunk)
+					return nil
+				})
 				require.NoError(t, err)
 				cOld := legacyOldWorkerSplitSearch(t, s1, 1)
 				w0, w1 := &fakeLegacySearchStream{}, &fakeLegacySearchStream{}

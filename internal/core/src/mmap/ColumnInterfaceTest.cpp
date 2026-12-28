@@ -17,14 +17,18 @@
 #include <gtest/gtest.h>
 
 #include <arrow/array/builder_binary.h>
+#include <arrow/array/builder_nested.h>
+#include <arrow/array/builder_primitive.h>
 #include <array>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,10 +36,12 @@
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
 #include "common/GroupChunk.h"
+#include "fmt/core.h"
 #include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "storage/Util.h"
 #include "test_utils/cachinglayer_test_utils.h"
 
 namespace milvus {
@@ -469,6 +475,111 @@ CreateNullableArrayColumn(const std::vector<std::vector<int64_t>>& first_rows,
             std::move(wrong_cell_buffer)};
 }
 
+// ARRAY lengths in input order; nullopt is a NULL row.
+using ArrayLengths = std::vector<std::optional<int64_t>>;
+
+// Reads lengths and checks that the batches cover the input once, in order.
+ArrayLengths
+CollectArrayLengths(const ColumnInterface& column,
+                    const ColumnInterface::ArrayLengthRows& rows) {
+    ArrayLengths lengths;
+    column.ReadArrayLengths(
+        nullptr, rows, [&](const ColumnInterface::ArrayLengthBatch& batch) {
+            EXPECT_EQ(batch.out_pos, static_cast<int64_t>(lengths.size()));
+            EXPECT_GT(batch.size, 0);
+            EXPECT_TRUE(!batch.validity || column.IsNullable());
+            for (int64_t i = 0; i < batch.size; ++i) {
+                lengths.push_back(!batch.validity || batch.validity[i]
+                                      ? std::optional<int64_t>(batch.lengths[i])
+                                      : std::nullopt);
+            }
+        });
+    return lengths;
+}
+
+ArrayLengths
+ExpectedArrayLengths(const std::vector<int64_t>& rows_per_cell, bool nullable) {
+    const auto total =
+        std::accumulate(rows_per_cell.begin(), rows_per_cell.end(), int64_t{0});
+    ArrayLengths lengths(total);
+    for (int64_t row = 0; row < total; ++row) {
+        if (!nullable || row % 5 != 3) {
+            lengths[row] = row * 7 % 13;
+        }
+    }
+    return lengths;
+}
+
+// A Raw ARRAY<INT64> column holding ExpectedArrayLengths: native list Cells
+// (with NULL elements) when `native`, serialized-row Cells otherwise.
+ColumnFixture
+CreateArrayLengthColumn(const std::vector<int64_t>& rows_per_cell,
+                        bool nullable,
+                        bool native) {
+    FieldMeta field_meta(FieldName("s[array]"),
+                         FieldId(kTestFieldId),
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         nullable,
+                         /*element_nullable=*/native,
+                         std::nullopt);
+    EXPECT_EQ(field_meta.is_native_list_array(), native);
+    const auto lengths = ExpectedArrayLengths(rows_per_cell, nullable);
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    int64_t row = 0;
+    for (const auto rows : rows_per_cell) {
+        std::shared_ptr<arrow::Array> array;
+        if (native) {
+            auto builder = storage::CreateArrowBuilder(field_meta);
+            auto* lists = dynamic_cast<arrow::ListBuilder*>(builder.get());
+            EXPECT_NE(lists, nullptr);
+            auto* values =
+                dynamic_cast<arrow::Int64Builder*>(lists->value_builder());
+            EXPECT_NE(values, nullptr);
+            for (int64_t i = 0; i < rows; ++i, ++row) {
+                if (!lengths[row]) {
+                    EXPECT_TRUE(lists->AppendNull().ok());
+                    continue;
+                }
+                EXPECT_TRUE(lists->Append().ok());
+                for (int64_t k = 0; k < *lengths[row]; ++k) {
+                    EXPECT_TRUE(
+                        (k % 3 == 1 ? values->AppendNull() : values->Append(k))
+                            .ok());
+                }
+            }
+            EXPECT_TRUE(builder->Finish(&array).ok());
+        } else {
+            arrow::BinaryBuilder builder;
+            for (int64_t i = 0; i < rows; ++i, ++row) {
+                if (!lengths[row]) {
+                    EXPECT_TRUE(builder.AppendNull().ok());
+                    continue;
+                }
+                ScalarFieldProto value;
+                for (int64_t k = 0; k < *lengths[row]; ++k) {
+                    value.mutable_long_data()->add_data(k);
+                }
+                EXPECT_TRUE(builder.Append(value.SerializeAsString()).ok());
+            }
+            EXPECT_TRUE(builder.Finish(&array).ok());
+        }
+        chunks.push_back(create_chunk(field_meta, {array}));
+    }
+    auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
+    auto translator = std::make_unique<CountingChunkTranslator>(
+        rows_per_cell,
+        fmt::format("cc_array_lengths_{}_{}", native, nullable),
+        std::move(chunks),
+        fetched);
+    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::move(translator), nullptr);
+    return {MakeChunkedColumnBase(DataType::ARRAY, std::move(slot), field_meta),
+            std::move(fetched),
+            std::make_shared<std::vector<std::vector<int64_t>>>(),
+            nullptr};
+}
+
 struct ChunkedColumnFactory {
     static ColumnFixture
     Create(const ColumnSpec& spec) {
@@ -655,7 +766,11 @@ TEST(ColumnInterfaceTest, RowPrefixRequiresCoverageFromSegmentZero) {
         EXPECT_TRUE(column.CoversRowPrefix(nullptr, 0));
         EXPECT_EQ(column.CoversRowPrefix(nullptr, 3), first == 0);
         EXPECT_FALSE(column.CoversRowPrefix(nullptr, 6));
-        column.PrefetchFrom(nullptr, 1, nullptr);
+        EXPECT_FALSE(column.CellsLoaded(&first, 1));
+        auto options = ScanOptions::ForData(1, TargetType::None);
+        options.prefetch = true;
+        auto cursor = column.Scan(nullptr, options);
+        EXPECT_EQ(cursor != nullptr, first == 0);
         EXPECT_TRUE(column.CellsLoaded(&first, 1));
     }
 }
@@ -1089,13 +1204,26 @@ TYPED_TEST(ColumnInterfaceTest, LogicalPrefetchRespectsStartAndValidity) {
                         DataType::INT32,
                         /*dense_nullable_payload=*/true};
         auto fx = TypeParam::Create(spec);
-        auto filter = std::make_shared<Filter>(
+        std::vector<int64_t> checked;
+        auto options = ScanOptions::ForData(7, TargetType::None);
+        options.prefetch = true;
+        options.filter = std::make_shared<Filter>(
             Filter::MetricsSource::PreloadedStatistics,
-            [](int64_t id) { return id == 1; },
+            [&checked](int64_t id) {
+                checked.push_back(id);
+                return id == 1;
+            },
             need_validity);
-        fx.column->PrefetchFrom(nullptr, 7, filter);
+        ASSERT_NE(fx.column->Scan(nullptr, options), nullptr);
         EXPECT_TRUE(fx.fetched->empty());
-        fx.column->PrefetchFrom(nullptr, 3, filter);
+
+        // Opening and discarding a cursor warms the suffix without reading a batch.
+        options.start_offset = 3;
+        ASSERT_NE(fx.column->Scan(nullptr, options), nullptr);
+        EXPECT_TRUE(fx.pin_requests->empty());
+        EXPECT_EQ(checked,
+                  (need_validity ? std::vector<int64_t>{}
+                                 : std::vector<int64_t>{1, 2}));
         EXPECT_EQ(*fx.fetched,
                   (need_validity ? std::set<cachinglayer::cid_t>{1, 2}
                                  : std::set<cachinglayer::cid_t>{2}));
@@ -2904,24 +3032,80 @@ TEST(ColumnInterfaceTest, RawTakeGetOwnPreservesValidEmptyArrayMetadata) {
 
 TEST(ColumnInterfaceTest, ReadArrayLengthsPreservesRowValidityAndOrder) {
     auto fx = CreateNullableArrayColumn({{}, {}});
-    std::vector<int64_t> lengths;
-    auto append = [&](auto batch) {
-        lengths.insert(lengths.end(), batch.begin(), batch.end());
-    };
-    fx.column->ReadArrayLengths(
-        nullptr, ColumnInterface::RowRange{1, 3}, append);
-    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, -1}));
-    lengths.clear();
-    fx.column->ReadArrayLengths(nullptr, OffsetView::Range(1, 3), append);
-    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, -1}));
-    lengths.clear();
+    constexpr auto null = std::nullopt;
+    EXPECT_EQ(CollectArrayLengths(*fx.column, ColumnInterface::RowRange{1, 3}),
+              (ArrayLengths{null, 0, null}));
+    EXPECT_EQ(CollectArrayLengths(*fx.column, OffsetView::Range(1, 3)),
+              (ArrayLengths{null, 0, null}));
     const int32_t offsets[]{3, 0, 2, 3};
-    fx.column->ReadArrayLengths(nullptr, OffsetView::From(offsets, 4), append);
-    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, 0, -1}));
-    EXPECT_THROW(fx.column->ReadArrayLengths(
-                     nullptr, ColumnInterface::RowRange{3, 2}, append),
+    EXPECT_EQ(CollectArrayLengths(*fx.column, OffsetView::From(offsets, 4)),
+              (ArrayLengths{null, 0, 0, null}));
+    EXPECT_THROW(
+        CollectArrayLengths(*fx.column, ColumnInterface::RowRange{3, 2}),
+        SegcoreError);
+}
+
+// Cells of 1500, 70 and 2100 rows: ranges and offsets cross the 1024-row
+// batch bound, Cell bounds and 64-row word bounds.
+class ColumnInterfaceArrayLengthTest
+    : public testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(ColumnInterfaceArrayLengthTest, RangesAndOffsetsAcrossCellsAndBatches) {
+    const auto [native, nullable] = GetParam();
+    const std::vector<int64_t> cells{1500, 70, 2100};
+    const auto fx = CreateArrayLengthColumn(cells, nullable, native);
+    const auto expected = ExpectedArrayLengths(cells, nullable);
+    const auto total = static_cast<int64_t>(expected.size());
+    ASSERT_EQ(static_cast<int64_t>(fx.column->NumRows()), total);
+    auto slice = [&](int64_t start, int64_t count) {
+        return ArrayLengths(expected.begin() + start,
+                            expected.begin() + start + count);
+    };
+
+    for (const auto& [start, count] :
+         std::vector<std::pair<int64_t, int64_t>>{{0, total},
+                                                  {0, 1},
+                                                  {1000, 700},
+                                                  {1499, 2},
+                                                  {1501, 1100},
+                                                  {total - 65, 65},
+                                                  {total, 0}}) {
+        EXPECT_EQ(CollectArrayLengths(*fx.column,
+                                      ColumnInterface::RowRange{start, count}),
+                  slice(start, count))
+            << "range " << start << "+" << count;
+    }
+
+    // Offsets that jump across Cells and back, repeat rows, and include a
+    // consecutive run longer than one batch.
+    std::vector<int64_t> offsets{5, 1600, 6, total - 1, 1569, 1570, 0, 1499};
+    for (int64_t row = 1400; row < 3000; ++row) {
+        offsets.push_back(row);
+    }
+    offsets.insert(offsets.end(), {7, 1500, 7, 3000, 2});
+    ArrayLengths expected_offsets;
+    for (const auto row : offsets) {
+        expected_offsets.push_back(expected[row]);
+    }
+    EXPECT_EQ(CollectArrayLengths(
+                  *fx.column,
+                  OffsetView::From(offsets.data(),
+                                   static_cast<int64_t>(offsets.size()))),
+              expected_offsets);
+
+    const int64_t outside[]{0, total};
+    EXPECT_THROW(CollectArrayLengths(*fx.column, OffsetView::From(outside, 2)),
                  SegcoreError);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Layouts,
+    ColumnInterfaceArrayLengthTest,
+    testing::Combine(testing::Bool(), testing::Bool()),
+    [](const testing::TestParamInfo<std::tuple<bool, bool>>& info) {
+        return std::string(std::get<0>(info.param) ? "Native" : "Legacy") +
+               (std::get<1>(info.param) ? "Nullable" : "NotNullable");
+    });
 
 TEST(ColumnInterfaceTest, ArrayTakeDataBindingFollowsEachPin) {
     for (const auto policy :

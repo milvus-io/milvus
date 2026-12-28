@@ -11,6 +11,9 @@
 
 #pragma once
 
+#include <bit>
+#include <cstdint>
+#include <cstring>
 #include <optional>
 
 #include <functional>
@@ -317,7 +320,7 @@ Utf8ValidatedCharByteLen(const char* str, size_t remaining) {
 // For invalid UTF-8 bytes (truncated sequences, lone continuation bytes),
 // returns 0 so that _ wildcard does NOT match them — consistent with RE2's
 // UTF-8 mode where [\s\S] only matches valid codepoints.
-inline size_t
+[[gnu::always_inline]] inline size_t
 Utf8WildcardCharByteLen(const char* str, size_t remaining) {
     if (remaining == 0) {
         return 0;
@@ -357,6 +360,35 @@ Utf8CharCount(const char* str, size_t byte_len) {
     return count;
 }
 
+// Returns the position of the first byte at or after pos that equals c or is
+// not ASCII, or size if there is none. Checks eight bytes per step.
+inline size_t
+FindByteOrNonAscii(const char* data, size_t size, size_t pos, char c) {
+    static_assert(std::endian::native == std::endian::little);
+    constexpr uint64_t kOnes = 0x0101010101010101ULL;
+    constexpr uint64_t kHighBits = 0x8080808080808080ULL;
+    const uint64_t pattern = kOnes * static_cast<unsigned char>(c);
+    for (; pos + sizeof(uint64_t) <= size; pos += sizeof(uint64_t)) {
+        uint64_t word;
+        std::memcpy(&word, data + pos, sizeof(word));
+        const uint64_t diff = word ^ pattern;
+        // (diff - kOnes) & ~diff & kHighBits sets the high bit of the first
+        // zero byte of diff, that is the first byte equal to c. It can also set
+        // bits of later bytes, which the lowest set bit below ignores.
+        const uint64_t stop =
+            ((diff - kOnes) & ~diff & kHighBits) | (word & kHighBits);
+        if (stop != 0) {
+            return pos + std::countr_zero(stop) / 8;
+        }
+    }
+    for (; pos < size; ++pos) {
+        if (data[pos] == c || static_cast<unsigned char>(data[pos]) >= 0x80) {
+            return pos;
+        }
+    }
+    return size;
+}
+
 // LikePatternMatcher - optimized for all LIKE patterns (both % and _)
 // For patterns like "a%b_c%d", uses simple string operations instead of regex
 // This is 5-15x faster than regex engines
@@ -382,6 +414,9 @@ class LikePatternMatcher {
         // E.g., for pattern "a_b_c", positions would be [1, 3]
         std::vector<size_t> underscore_char_positions;
         size_t char_count;  // Total character count including _ wildcards
+        // The first character is a literal, so a match needs text[0] at the
+        // first byte.
+        bool starts_with_literal = false;
     };
 
     void
@@ -456,20 +491,30 @@ class LikePatternMatcher {
         // the minimum is 1 byte (a single-byte UTF-8/ASCII character).
         // This gives a precise lower bound in bytes.
         min_required_bytes_ = 0;
-        for (const auto& seg : segments_) {
+        for (auto& seg : segments_) {
             min_required_bytes_ += seg.text.size() + seg.underscore_count;
+            seg.starts_with_literal =
+                !seg.text.empty() && (seg.underscore_char_positions.empty() ||
+                                      seg.underscore_char_positions[0] != 0);
         }
     }
 
     // Check if a segment matches at a specific byte position in the string
     // Returns the number of bytes consumed if match, std::nullopt if no match
+    // Always inlined: it runs once per candidate string position.
     template <typename StringType>
-    std::optional<size_t>
+    [[gnu::always_inline]] inline std::optional<size_t>
     SegmentMatchesAt(const Segment& seg,
                      const StringType& str,
                      size_t str_byte_pos) const {
         if (seg.char_count == 0) {
             return 0;  // Empty segment matches with 0 bytes consumed
+        }
+        // Reject on the first byte before the per-character walk below,
+        // which would fail at the same byte.
+        if (seg.starts_with_literal &&
+            (str_byte_pos >= str.size() || str[str_byte_pos] != seg.text[0])) {
+            return std::nullopt;
         }
 
         size_t str_pos = str_byte_pos;
@@ -570,6 +615,18 @@ class LikePatternMatcher {
         // Has underscores - need to check at each UTF-8 character boundary
         size_t pos = start_byte_pos;
         while (pos < str.size()) {
+            if (seg.starts_with_literal &&
+                static_cast<unsigned char>(str[pos]) < 0x80) {
+                // A match starts with the byte text[0]. Any other ASCII byte
+                // is a one-byte character at which the segment cannot start,
+                // so skip such bytes. A non-ASCII byte would stop the skip at
+                // once, so the skip starts only from an ASCII byte.
+                pos = FindByteOrNonAscii(
+                    str.data(), str.size(), pos, seg.text[0]);
+                if (pos == str.size()) {
+                    break;
+                }
+            }
             auto bytes_matched = SegmentMatchesAt(seg, str, pos);
             if (bytes_matched.has_value()) {
                 return {pos, *bytes_matched};
@@ -585,8 +642,10 @@ class LikePatternMatcher {
         return {std::string::npos, 0};
     }
 
+    // Always inlined, with the operator() specializations below, into the
+    // caller's row loop, so every caller runs the same fully inlined matcher.
     template <typename StringType>
-    bool
+    [[gnu::always_inline]] inline bool
     MatchImpl(const StringType& str) const {
         if (segments_.empty()) {
             return true;
@@ -675,13 +734,13 @@ class LikePatternMatcher {
 };
 
 template <>
-inline bool
+[[gnu::always_inline]] inline bool
 LikePatternMatcher::operator()(const std::string& operand) const {
     return MatchImpl(operand);
 }
 
 template <>
-inline bool
+[[gnu::always_inline]] inline bool
 LikePatternMatcher::operator()(const std::string_view& operand) const {
     return MatchImpl(operand);
 }

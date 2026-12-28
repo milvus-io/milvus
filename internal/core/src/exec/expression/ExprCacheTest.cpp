@@ -1886,8 +1886,8 @@ TEST(ExprResCacheManagerPerfTest, EndToEndPutGet) {
         "Get: avg=%lldus p50=%lldus p99=%lldus\n"
         "Disk usage: %zu bytes\n\n",
         num_entries,
-        put_total_us,
-        put_total_us / num_entries,
+        static_cast<long long>(put_total_us),
+        static_cast<long long>(put_total_us / num_entries),
         get_avg,
         get_p50,
         get_p99,

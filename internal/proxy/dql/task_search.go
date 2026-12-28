@@ -78,6 +78,7 @@ type SearchTask struct {
 	Condition
 	ctx context.Context
 	*internalpb.SearchRequest
+	preAllocFactor float64 // Shared by retries and Hybrid sub-searches for this request.
 
 	result  *milvuspb.SearchResults
 	request *milvuspb.SearchRequest
@@ -141,6 +142,7 @@ type SearchTask struct {
 	sched           *scheduler.TaskScheduler
 	viewQueryClient queryclient.Client
 	queryViewPlans  []queryclient.ShardPlan
+	physicalHits    *queryclient.SearchHitMaterialization
 	queryChannelsTs map[string]Timestamp
 	queryInfos      []*planpb.QueryInfo
 	relatedDataSize int64
@@ -493,7 +495,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 
 	// Currently, we get vectors by requery. Once we support getting vectors from search,
 	// searches with small result size could no longer need requery.
-	traceVal, _ := funcutil.GetAttrByKeyFromRepeatedKV(PipelineTraceKey, t.request.GetSearchParams())
+	traceVal, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(PipelineTraceKey, t.request.GetSearchParams())
 	t.traceEnabled = strings.EqualFold(traceVal, "true")
 	timezone, err := resolveTimezone(ctx, t.request.GetSearchParams(), collectionInfo)
 	if err != nil {
@@ -669,12 +671,10 @@ func (t *SearchTask) initSearchAggregation() error {
 		return merr.WrapErrParameterInvalidMsg("highlighter and search_aggregation cannot be used simultaneously")
 	}
 
-	groupByField, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	if err == nil && strings.TrimSpace(groupByField) != "" {
+	if groupByField, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams()); ok && strings.TrimSpace(groupByField) != "" {
 		return merr.WrapErrParameterInvalidMsg("group_by_field and search_aggregation cannot be used simultaneously")
 	}
-	groupByFields, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	if err == nil && strings.TrimSpace(groupByFields) != "" {
+	if groupByFields, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams()); ok && strings.TrimSpace(groupByFields) != "" {
 		return merr.WrapErrParameterInvalidMsg("group_by_fields and search_aggregation cannot be used simultaneously")
 	}
 
@@ -740,9 +740,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	// Old SDK hybrid callers pass only singular group_by_field; output must
 	// downgrade plural→singular the same way the non-advanced path does.
-	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	_, hasGroupByField := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, hasGroupByFields := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = hasGroupByField && !hasGroupByFields && t.request.GetSearchAggregation() == nil
 
 	var err error
 	var filterPlanSize int64
@@ -932,8 +932,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		}
 
 		// set analyzer name for sub search
-		analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, subReq.GetSearchParams())
-		if err == nil {
+		if analyzer, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnalyzerKey, subReq.GetSearchParams()); ok {
 			internalSubReq.AnalyzerName = analyzer
 		}
 
@@ -979,8 +978,8 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
-		t.retainRerankDynamicFields(plan)
-		plan.QuerynodeFunctionChains = querynodeFunctionChains
+		plan.DynamicFields = rerankDynamicFields(plan.DynamicFields, t.rerankMeta)
+		t.attachQueryNodeFunctionChains(plan, querynodeFunctionChains)
 
 		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
 		if err != nil {
@@ -1182,9 +1181,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
 
 	// Old SDK: group_by_field only, no group_by_fields, no agg → output as singular.
-	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	_, hasGroupByField := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, hasGroupByFields := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = hasGroupByField && !hasGroupByFields && t.request.GetSearchAggregation() == nil
 
 	plan, queryInfo, offset, isIterator, orderByFields, searchType, err := t.tryGeneratePlan(
 		t.request.GetSearchParams(),
@@ -1241,8 +1240,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("order_by and function rerank cannot be used together: they specify conflicting sort criteria")
 	}
 
-	analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, t.request.GetSearchParams())
-	if err == nil {
+	if analyzer, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnalyzerKey, t.request.GetSearchParams()); ok {
 		t.AnalyzerName = analyzer
 	}
 
@@ -1293,6 +1291,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 
 	if t.aggCtx != nil {
 		t.needRequery = false
+	} else if t.usesOrderByPipeline() {
+		// ORDER BY reads sort keys for all candidates before applying offset.
+		t.needRequery = true
 	} else {
 		allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
 		vectorOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
@@ -1339,8 +1340,8 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			}
 		}
 	}
-	t.retainRerankDynamicFields(plan)
-	plan.QuerynodeFunctionChains = querynodeFunctionChains
+	plan.DynamicFields = rerankDynamicFields(plan.DynamicFields, t.rerankMeta)
+	t.attachQueryNodeFunctionChains(plan, querynodeFunctionChains)
 
 	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
 	// segcore sees the derived topK / groupSize and plural GroupByFieldIds.
@@ -1453,24 +1454,34 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	return nil
 }
 
-// retainRerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
+// attachQueryNodeFunctionChains forwards the timezone only to plans with
+// L0/L1 chains. Hybrid sub-searches make this decision independently.
+func (t *SearchTask) attachQueryNodeFunctionChains(plan *planpb.PlanNode, chains []*schemapb.FunctionChain) {
+	if len(chains) == 0 {
+		return
+	}
+	plan.QuerynodeFunctionChains = chains
+	if plan.PlanOptions == nil {
+		plan.PlanOptions = &planpb.PlanOption{}
+	}
+	plan.PlanOptions.ResolvedTimezone = t.resolvedTimezoneStr
+}
+
+// rerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
 // root for ordinary Search and each Hybrid sub-search. Empty DynamicFields
 // already fetches the whole root; userOutputFields still owns client projection.
-func (t *SearchTask) retainRerankDynamicFields(plan *planpb.PlanNode) {
-	if len(plan.DynamicFields) == 0 || t.rerankMeta == nil {
-		return
+func rerankDynamicFields(dynamic []string, meta rerankMeta) []string {
+	if len(dynamic) == 0 || meta == nil || meta.GetInputPlan() == nil {
+		return dynamic
 	}
-	inputPlan := t.rerankMeta.GetInputPlan()
-	if inputPlan == nil {
-		return
-	}
-	fields := typeutil.NewSet[string](plan.DynamicFields...)
+	inputPlan := meta.GetInputPlan()
+	fields := typeutil.NewSet[string](dynamic...)
 	for _, input := range inputPlan.Inputs {
 		if input.FieldName == common.MetaFieldName && len(input.NestedPath) > 0 {
 			fields.Insert(input.NestedPath[0])
 		}
 	}
-	plan.DynamicFields = fields.Collect()
+	return fields.Collect()
 }
 
 // convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
@@ -1512,8 +1523,8 @@ func (t *SearchTask) tryGeneratePlan(
 	functionScore *schemapb.FunctionScore,
 	functionRerank bool,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
-	if err != nil || len(annsFieldName) == 0 {
+	annsFieldName, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
+	if !ok || len(annsFieldName) == 0 {
 		vecFields := typeutil.GetVectorFieldSchemas(t.schema.CollectionSchema)
 		if len(vecFields) == 0 {
 			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg(AnnsFieldKey + " not found in schema")
@@ -1638,6 +1649,8 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	enableReduceStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
+	returnHitLocations := t.aggCtx == nil && (t.needRequery || t.usesOrderByPipeline())
 	applyBatchResult := func(batch *queryclient.LegacySearchResult) {
 		for _, searchResult := range batch.Results {
 			t.resultBuf.Insert(searchResult)
@@ -1650,6 +1663,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         false,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
+			ReturnHitLocations:     returnHitLocations,
 		})
 		if batchErr != nil {
 			if enableReduceStream && ctx.Err() != nil {
@@ -1688,6 +1702,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			AllowStreaming:         true,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,
+			ReturnHitLocations:     returnHitLocations,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1702,6 +1717,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		if result == nil {
 			return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
 		}
+		t.physicalHits = result.Hits
 		if result.Stream == nil && result.SubStreams == nil {
 			applyBatchResult(result)
 			return nil
@@ -1822,6 +1838,7 @@ func appendFinalSearchChunk(
 	seenPerQuery []int64,
 	offset int64,
 	limit int64,
+	initialRows int64,
 	scoreInfo searchScoreInfo,
 	preserveCandidates bool,
 ) (int64, error) {
@@ -1841,12 +1858,17 @@ func appendFinalSearchChunk(
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK element index count %d does not match hit count %d", len(chunk.GetElementIndices().GetData()), hitCount)
 	}
 
-	totalTopK := int64(0)
-	for _, count := range chunkTopks {
+	var totalTopK, acceptedHits int64
+	for q, count := range chunkTopks {
 		if count < 0 {
 			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK contains a negative per-query hit count %d", count)
 		}
 		totalTopK += count
+		if !preserveCandidates {
+			// Only the overlap with this query's remaining page will be copied.
+			skip := min(count, max(0, offset-seenPerQuery[q])) // #nosec G602 -- chunkTopks and seenPerQuery lengths are checked above.
+			acceptedHits += min(count-skip, limit-output.Topks[q])
+		}
 	}
 	if totalTopK != int64(hitCount) {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK Topks total %d does not match hit count %d", totalTopK, hitCount)
@@ -1863,11 +1885,17 @@ func appendFinalSearchChunk(
 	var fieldIndexComputer *typeutil.FieldDataIdxComputer
 	if len(chunk.GetFieldsData()) > 0 {
 		if len(output.GetFieldsData()) == 0 {
-			output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), output.GetNumQueries()*limit)
+			output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), initialRows)
 		}
 		if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
 			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK field count %d does not match final result field count %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
 		}
+		maxRows := output.GetNumQueries() * limit
+		if preserveCandidates {
+			// Grouped Hybrid needs every candidate for fusion; TopK is not a bound here.
+			acceptedHits, maxRows = totalTopK, math.MaxInt64
+		}
+		growStreamDenseVectors(output.FieldsData, chunk.GetFieldsData(), acceptedHits, maxRows)
 		fieldIndexComputer = typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
 	} else if len(output.GetFieldsData()) > 0 && hitCount > 0 {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK is missing fields present in earlier CHUNKs")
@@ -1879,7 +1907,7 @@ func appendFinalSearchChunk(
 	var groupIndexComputer *typeutil.FieldDataIdxComputer
 	if len(chunkGroups) > 0 {
 		if len(output.GetGroupByFieldValues()) == 0 {
-			output.GroupByFieldValues = typeutil.PrepareResultFieldData(chunkGroups, output.GetNumQueries()*limit)
+			output.GroupByFieldValues = typeutil.PrepareResultFieldData(chunkGroups, initialRows)
 		}
 		if len(output.GetGroupByFieldValues()) != len(chunkGroups) {
 			return 0, merr.WrapErrServiceInternalMsg("Search Chunk group-by field count changed")
@@ -1905,7 +1933,7 @@ func appendFinalSearchChunk(
 
 			if fieldIndexComputer != nil {
 				fieldIndexes := fieldIndexComputer.Compute(rowIndex)
-				appendedSize += typeutil.AppendFieldData(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
+				appendedSize += queryclient.AppendSearchFields(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
 			}
 			if groupIndexComputer != nil {
 				// A Chunk with no nulls may omit validity; keep it aligned across Chunks.
@@ -1935,7 +1963,7 @@ func appendFinalSearchChunk(
 			output.Scores = append(output.Scores, score)
 			if chunk.GetElementIndices() != nil {
 				if output.ElementIndices == nil {
-					output.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, output.GetNumQueries()*limit)}
+					output.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, initialRows)}
 				}
 				output.ElementIndices.Data = append(output.ElementIndices.Data, chunk.GetElementIndices().GetData()[rowIndex])
 			}
@@ -1974,13 +2002,15 @@ func (t *SearchTask) consumeSearchResultStream(
 		return nil, scoreInfo, merr.WrapErrServiceInternalMsg("invalid final Search limit %d", limit)
 	}
 
+	initialRows := initialStreamResultRows(request.GetNq()*limit, t.preAllocFactor)
 	data := &schemapb.SearchResultData{
 		NumQueries: request.GetNq(),
 		TopK:       limit,
 		Ids:        &schemapb.IDs{},
-		Scores:     make([]float32, 0, request.GetNq()*limit),
+		Scores:     make([]float32, 0, initialRows),
 		Topks:      make([]int64, request.GetNq()),
 	}
+	var tags queryclient.HitRowTags
 	seenPerQuery := make([]int64, request.GetNq())
 	var resultSize int64
 	seenFirstChunk := false
@@ -2017,15 +2047,26 @@ func (t *SearchTask) consumeSearchResultStream(
 		if chunk.GetMetricType() != "" {
 			scoreInfo = newSearchScoreInfo(chunk.GetMetricType(), scoreInfo.Rewritten)
 		}
+		var restore func()
+		if t.physicalHits != nil {
+			restore, recvErr = tags.Attach(chunk.ResultData, chunk.HitLocations)
+			if recvErr != nil {
+				return nil, scoreInfo, recvErr
+			}
+		}
 		appendedSize, appendErr := appendFinalSearchChunk(
 			data,
 			chunk.GetResultData(),
 			seenPerQuery,
 			offset,
 			limit,
+			initialRows,
 			scoreInfo,
 			preserveCandidates,
 		)
+		if restore != nil {
+			restore()
+		}
 		if appendErr != nil {
 			return nil, scoreInfo, appendErr
 		}
@@ -2053,6 +2094,11 @@ func (t *SearchTask) consumeSearchResultStream(
 		var err error
 		data, err = regroupFinalSearchResult(data, groupByFieldIDs)
 		if err != nil {
+			return nil, scoreInfo, err
+		}
+	}
+	if t.physicalHits != nil {
+		if err := t.physicalHits.Capture(data, &tags); err != nil {
 			return nil, scoreInfo, err
 		}
 	}

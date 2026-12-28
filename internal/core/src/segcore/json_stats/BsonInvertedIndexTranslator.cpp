@@ -96,9 +96,7 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
                     *prepared_source_);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor(
-                {}, &load_ctx.ctx, milvus::ResolveLoadPriority(&load_ctx.ctx)),
-            inspect()));
+            storage::ResolveLoadExecutor({}, &load_ctx.ctx), inspect()));
         if (meta_.cache_warmup_policy ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
             prepared_source_.reset();
@@ -240,8 +238,7 @@ BsonInvertedIndexTranslator::get_cells_async(
         // Files are absolute remote paths (basePath already prepended by caller)
         if (use_async) {
             index = co_await folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, &load_ctx.ctx, priority),
-                load());
+                storage::ResolveLoadExecutor({}, &load_ctx.ctx), load());
         } else {
             index = co_await load();
         }

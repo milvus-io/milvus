@@ -203,7 +203,7 @@ class RandomScorer : public Scorer {
 
     expr::TypedExprPtr filter_;
     float weight_;
-    int64_t seed_;
+    int64_t seed_ = 0;
     FieldId field_;
 };
 }  // namespace milvus::rescores

@@ -374,8 +374,7 @@ NgramIndexReader::ConditionTreeCandidates(
 }
 
 bool
-NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
-    const auto [min_gram, max_gram] = index_->GramBounds();
+AcceptsNgramLiteral(std::string_view literal, PatternOp op, size_t min_gram) {
     const auto owned = OwnString(literal);
     switch (op) {
         case PatternOp::Match: {
@@ -402,16 +401,30 @@ NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
 }
 
 bool
-NgramIndexReader::CandidatesAreExact(std::string_view literal,
-                                     PatternOp op) const {
-    if (op != PatternOp::InnerMatch) {
+IsExactNgramLiteral(std::string_view literal,
+                    PatternOp op,
+                    size_t min_gram,
+                    size_t max_gram) {
+    if (op != PatternOp::InnerMatch || min_gram == 0 || max_gram < min_gram) {
         return false;
     }
-    const auto [min_gram, max_gram] = index_->GramBounds();
     // Both Rust candidate strategies query the complete, case-sensitive gram
     // in this range. Count UTF-8 characters, matching the indexed tokenizer.
     const auto length = Utf8CharCount(literal.data(), literal.size());
     return length >= min_gram && length <= max_gram;
+}
+
+bool
+NgramIndexReader::CanHandle(std::string_view literal, PatternOp op) const {
+    const auto [min_gram, max_gram] = index_->GramBounds();
+    return AcceptsNgramLiteral(literal, op, min_gram);
+}
+
+bool
+NgramIndexReader::CandidatesAreExact(std::string_view literal,
+                                     PatternOp op) const {
+    const auto [min_gram, max_gram] = index_->GramBounds();
+    return IsExactNgramLiteral(literal, op, min_gram, max_gram);
 }
 
 void

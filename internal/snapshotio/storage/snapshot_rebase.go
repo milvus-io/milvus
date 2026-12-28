@@ -76,6 +76,21 @@ func RebaseBareImportSelfContainedSnapshot(
 		return err
 	}
 	snapshot.ManifestPaths = rebasedManifests
+	if len(snapshot.SegmentManifestPaths) > 0 {
+		ids := make([]int64, 0, len(snapshot.SegmentManifestPaths))
+		paths := make([]string, 0, len(snapshot.SegmentManifestPaths))
+		for id, manifestPath := range snapshot.SegmentManifestPaths {
+			ids = append(ids, id)
+			paths = append(paths, manifestPath)
+		}
+		rebasedSegPaths, err := snapshotio.RebaseSegmentManifestPaths(paths, metadataFilePath, originalLocation)
+		if err != nil {
+			return err
+		}
+		for i, id := range ids {
+			snapshot.SegmentManifestPaths[id] = rebasedSegPaths[i]
+		}
+	}
 	for i, segment := range snapshot.Segments {
 		if segment == nil {
 			return merr.WrapErrDataIntegrityMsg("snapshot segment at index %d cannot be nil", i)

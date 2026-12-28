@@ -19,7 +19,7 @@
 #include <algorithm>
 #include <fmt/core.h>
 #include <limits>
-#include <numeric>
+#include <string_view>
 #include <utility>
 
 #include "common/Chunk.h"
@@ -218,7 +218,7 @@ TimestampIndexTranslator::meta() {
 }
 
 PkIndexTranslator::PkIndexTranslator(int64_t segment_id,
-                                     std::shared_ptr<ChunkStorage> column,
+                                     std::shared_ptr<ColumnInterface> column,
                                      DataType data_type,
                                      bool is_sorted_by_pk,
                                      const std::string& warmup_policy)
@@ -271,56 +271,87 @@ PkIndexTranslator::get_cells(milvus::OpContext* ctx,
     std::unique_ptr<OffsetMap> pk2offset;
     std::unique_ptr<CompressedInt64PkArray> offset2pk;
 
-    auto num_chunks = column_->num_chunks();
-    std::vector<int64_t> chunk_ids(num_chunks);
-    std::iota(chunk_ids.begin(), chunk_ids.end(), 0);
-    column_->PrefetchChunks(ctx, chunk_ids);
+    if (!IsPrimaryKeyDataType(data_type_)) {
+        ThrowInfo(DataTypeInvalid,
+                  "unsupported primary key data type {}",
+                  data_type_);
+    }
+    const bool is_int64 = data_type_ == DataType::INT64;
+    if (!is_sorted_by_pk_) {
+        pk2offset = create_offset_map(data_type_);
+    }
 
-    int64_t offset = 0;
-    switch (data_type_) {
-        case DataType::INT64: {
-            std::vector<int64_t> all_pks;
-            all_pks.reserve(column_->NumRows());
-            if (!is_sorted_by_pk_) {
-                pk2offset = create_offset_map(data_type_);
-            }
-            for (int64_t i = 0; i < num_chunks; ++i) {
-                auto pw = column_->DataOfChunk(ctx, i);
-                auto pks = reinterpret_cast<const int64_t*>(pw.get());
-                auto chunk_num_rows = column_->chunk_row_nums(i);
-                for (int64_t j = 0; j < chunk_num_rows; ++j) {
-                    auto pk = pks[j];
-                    all_pks.push_back(pk);
-                    if (pk2offset) {
-                        pk2offset->insert(pk, offset);
-                    }
-                    ++offset;
+    if (is_int64) {
+        // Keep the INT64 index even when a zero-cell Raw column cannot be scanned.
+        offset2pk = std::make_unique<CompressedInt64PkArray>();
+    }
+
+    const auto rows = static_cast<int64_t>(column_->NumRows());
+    if (rows > 0 && !is_int64 && !pk2offset) {
+        // Sorted VARCHAR only needs the warmup performed when opening the cursor.
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = true;
+        column_->Scan(ctx, options);
+    } else if (rows > 0) {
+        auto all_pks = is_int64
+                           ? std::make_unique_for_overwrite<int64_t[]>(rows)
+                           : nullptr;
+        auto cursor = column_->Scan(
+            ctx,
+            ScanOptions::ForData(
+                0,
+                is_int64 ? TargetType::Int64 : TargetType::StringView,
+                ScanPinPolicy::CursorOwned,
+                /*prefetch=*/true));
+        if (!cursor) {
+            ThrowInfo(ErrorCode::Unsupported,
+                      "primary key column in segment {} does not support Scan",
+                      segment_id_);
+        }
+        int64_t offset = 0;
+        while (offset < rows) {
+            ScanBatch batch;
+            CheckCancellation(
+                ctx, segment_id_, "PkIndexTranslator::get_cells()");
+            const bool has_batch = cursor->Next(
+                rows - offset, ScanReadMode::DataAndValidity, &batch);
+            AssertInfo(has_batch && batch.row_id_start == offset &&
+                           batch.size > 0 && batch.size <= rows - offset &&
+                           !batch.data_skipped,
+                       "invalid primary key scan at row {} of {}",
+                       offset,
+                       rows);
+            if (batch.validity) {
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    AssertInfo(batch.validity[i],
+                               "null primary key at row {}",
+                               offset + i);
                 }
             }
-            offset2pk = std::make_unique<CompressedInt64PkArray>();
-            offset2pk->build(all_pks.data(), all_pks.size());
-            break;
-        }
-        case DataType::VARCHAR: {
-            if (!is_sorted_by_pk_) {
-                pk2offset = create_offset_map(data_type_);
-            }
-            for (int64_t i = 0; i < num_chunks; ++i) {
-                auto pw = column_->StringViews(ctx, i);
-                auto& pks = pw.get().first;
-                for (auto pk : pks) {
-                    if (pk2offset) {
-                        pk2offset->insert(std::string(pk), offset);
+            // Consume borrowed values before the cursor advances. The INT64
+            // buffer also supplies aligned input for the compressed index.
+            if (is_int64) {
+                milvus::fastmem::FastMemcpy(all_pks.get() + offset,
+                                            batch.values.data_as<int64_t>(),
+                                            batch.size * sizeof(int64_t));
+                if (pk2offset) {
+                    for (int64_t i = offset; i < offset + batch.size; ++i) {
+                        pk2offset->insert(all_pks[i], i);
                     }
-                    ++offset;
+                }
+            } else {
+                const auto* keys = batch.values.data_as<std::string_view>();
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    pk2offset->insert(std::string(keys[i]), offset + i);
                 }
             }
-            break;
+            offset += batch.size;
         }
-        default:
-            ThrowInfo(DataTypeInvalid,
-                      "unsupported primary key data type {}",
-                      data_type_);
+        if (is_int64) {
+            // Release the last source pin before compressing the owned keys.
+            cursor.reset();
+            offset2pk->build(all_pks.get(), rows);
+        }
     }
 
     if (pk2offset) {
@@ -332,9 +363,8 @@ PkIndexTranslator::get_cells(milvus::OpContext* ctx,
         result;
     result.emplace_back(
         0,
-        std::make_unique<PkIndexCell>(std::move(pk2offset),
-                                      std::move(offset2pk),
-                                      data_type_ == DataType::INT64));
+        std::make_unique<PkIndexCell>(
+            std::move(pk2offset), std::move(offset2pk), is_int64));
     return result;
 }
 

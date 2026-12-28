@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <optional>
+#include <span>
 
 #include "folly/ScopeGuard.h"
 #include "folly/coro/WithCancellation.h"
@@ -68,13 +69,9 @@ RunPackedIndexLoad(PackedIndexSource& source,
         // Keep planning and finalization on the synchronous caller. Stream
         // tasks consume their slices on the existing HIGH/LOW executor.
         auto& entry_reader = **sync;
-        entry_reader.SetLoadContext(
-            priority == proto::common::LoadPriority::HIGH
-                ? ThreadPoolPriority::HIGH
-                : ThreadPoolPriority::LOW,
-            token);
-        auto reset = folly::makeGuard(
-            [&] { entry_reader.SetLoadContext(ThreadPoolPriority::HIGH, {}); });
+        entry_reader.SetLoadContext(context, token);
+        auto reset =
+            folly::makeGuard([&] { entry_reader.SetLoadContext(nullptr, {}); });
         storage::ThrowIfCancelled(token, "plan packed index");
         auto plan = make_plan(
             entry_reader.Directory(), entry_reader.IndexMeta(), options);
@@ -82,7 +79,13 @@ RunPackedIndexLoad(PackedIndexSource& source,
         for (const auto& file : files) {
             file->Prepare(storage::io::GetPriorityFromLoadPriority(priority));
         }
-        for (const auto& entry : plan.entries) {
+        const bool combined =
+            plan.coalesce &&
+            co_await entry_reader.TryReadContiguousAsync(plan.entries);
+        const auto remaining =
+            combined ? std::span<const storage::EntryLoadPlan>{}
+                     : std::span<const storage::EntryLoadPlan>(plan.entries);
+        for (const auto& entry : remaining) {
             storage::ThrowIfCancelled(token, "read packed index");
             const auto expected =
                 entry_reader.Directory().At(entry.name).plaintext_size;
@@ -208,7 +211,11 @@ RunPackedIndexLoad(PackedIndexSource& source,
         storage::ThrowIfCancelled(token, "read packed index");
         // The reader drains issued reads/writes before propagating failure;
         // plan targets must remain alive until this await completes.
-        co_await entry_reader.ReadEntriesAsync(plan->entries, priority, token);
+        if (!plan->coalesce || !(co_await entry_reader.TryReadContiguousAsync(
+                                   plan->entries, priority, token))) {
+            co_await entry_reader.ReadEntriesAsync(
+                plan->entries, priority, token);
+        }
         storage::ThrowIfCancelled(token, "initialize packed index");
         // Each family switches only its blocking file phases; CPU conversion
         // resumes on the caller's loading executor.

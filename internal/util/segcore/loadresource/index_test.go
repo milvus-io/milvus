@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -285,4 +286,130 @@ func TestBuildCLoadIndexInfoPreservesEncryptionState(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, state, info.GetEncryptionState())
 	}
+}
+
+func TestGpuIndexRequiresGpuLoadOverride(t *testing.T) {
+	params := paramtable.Get()
+	autoIndexKey := params.AutoIndexConfig.Enable.Key
+	oldAutoIndex := params.AutoIndexConfig.Enable.GetValue()
+	params.Save(autoIndexKey, "false")
+	t.Cleanup(func() { params.Save(autoIndexKey, oldAutoIndex) })
+	for _, indexType := range []string{"GPU_CAGRA", "GPU_CUVS_CAGRA"} {
+		t.Run(indexType, func(t *testing.T) {
+			loadKey := params.KnowhereConfig.IndexParam.KeyPrefix + indexType + ".load.adapt_for_cpu"
+			oldValue := params.GetWithDefault(loadKey, "")
+			t.Cleanup(func() {
+				if oldValue == "" {
+					params.Remove(loadKey)
+				} else {
+					params.Save(loadKey, oldValue)
+				}
+			})
+			for _, load := range []string{"true", "false"} {
+				params.Save(loadKey, load)
+				for _, stored := range []string{"true", "false"} {
+					t.Run("stored="+stored+"/load="+load, func(t *testing.T) {
+						indexParams := []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexType},
+							{Key: "adapt_for_cpu", Value: stored},
+						}
+						require.Equal(t, load == "false", IndexRequiresGPU(indexParams))
+						require.Equal(t, stored == "false", PreparedIndexRequiresGPU(indexParams))
+						field := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
+						index := &querypb.FieldIndexInfo{IndexParams: indexParams}
+						raw, err := buildCLoadIndexInfo(field, index)
+						require.NoError(t, err)
+						require.Equal(t, load, raw.GetIndexParams()["adapt_for_cpu"])
+						prepared, err := indexLoadInfo(field, index, true)
+						require.NoError(t, err)
+						require.Equal(t, stored, prepared.GetIndexParams()["adapt_for_cpu"])
+						require.Equal(t, stored, indexParams[1].Value)
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestGpuIndexRequiresGpu(t *testing.T) {
+	tests := []struct {
+		name     string
+		params   []*commonpb.KeyValuePair
+		expected bool
+	}{
+		{
+			name: "GPU_CAGRA adapt for CPU",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "GPU_CAGRA"},
+				{Key: "adapt_for_cpu", Value: "true"},
+			},
+			expected: false,
+		},
+		{
+			name: "GPU_CUVS_CAGRA adapt for CPU",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "GPU_CUVS_CAGRA"},
+				{Key: "adapt_for_cpu", Value: "1"},
+			},
+			expected: false,
+		},
+		{
+			name: "GPU_CAGRA without adapt for CPU",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "GPU_CAGRA"},
+			},
+			expected: true,
+		},
+		{
+			name: "GPU_CAGRA invalid adapt for CPU",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "GPU_CAGRA"},
+				{Key: "adapt_for_cpu", Value: "invalid"},
+			},
+			expected: true,
+		},
+		{
+			name: "other GPU index ignores adapt for CPU",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "GPU_IVF_FLAT"},
+				{Key: "adapt_for_cpu", Value: "true"},
+			},
+			expected: true,
+		},
+		{
+			name: "CPU index",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+			},
+			expected: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, IndexRequiresGPU(test.params))
+		})
+	}
+
+	t.Run("GPU_CAGRA adapt for CPU from load config", func(t *testing.T) {
+		params := paramtable.Get()
+		oldEnable := params.KnowhereConfig.Enable.GetValue()
+		adaptKey := params.KnowhereConfig.IndexParam.KeyPrefix + "GPU_CAGRA.load.adapt_for_cpu"
+		oldAdaptValue := params.GetWithDefault(adaptKey, "")
+		defer params.Save(params.KnowhereConfig.Enable.Key, oldEnable)
+		defer func() {
+			if oldAdaptValue == "" {
+				params.Remove(adaptKey)
+				return
+			}
+			params.Save(adaptKey, oldAdaptValue)
+		}()
+
+		params.Save(params.KnowhereConfig.Enable.Key, "true")
+		params.Save(adaptKey, "true")
+
+		assert.False(t, IndexRequiresGPU([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "GPU_CAGRA"},
+		}))
+	})
 }

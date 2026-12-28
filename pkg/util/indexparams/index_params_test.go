@@ -23,13 +23,76 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestDiskIndexParameterPrecedence(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		t.Run("auto="+strconv.FormatBool(auto), func(t *testing.T) {
+			var params paramtable.ComponentParam
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+			require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, strconv.FormatBool(auto)))
+			require.NoError(t, params.Save(params.AutoIndexConfig.IndexParams.Key,
+				`{"index_type":"DISKANN","max_degree":56,"search_list_size":100}`))
+			require.NoError(t, params.Save(params.AutoIndexConfig.ExtraParams.Key,
+				`{"build_ratio":"{\"pq_code_budget_gb\":0.1875,\"num_threads\":1.25}","prepare_ratio":"{\"search_cache_budget_gb\":0.225}"}`))
+			for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, SearchCacheBudgetRatioKey} {
+				require.NoError(t, params.Save("knowhere.DISKANN.build."+key, "999"))
+			}
+
+			input := map[string]string{
+				MaxDegreeKey: "32", SearchListSizeKey: "64", PQCodeBudgetRatioKey: "0.0625",
+				NumBuildThreadRatioKey: "0.5", SearchCacheBudgetRatioKey: "0.5",
+			}
+			want := map[string]string{
+				MaxDegreeKey: "32", SearchListSizeKey: "64", PQCodeBudgetRatioKey: "0.0625",
+				NumBuildThreadRatioKey: params.CommonCfg.BuildNumThreadsRatio.GetValue(), SearchCacheBudgetRatioKey: "0.5",
+			}
+			if auto {
+				want[MaxDegreeKey], want[SearchListSizeKey] = "56", "100"
+				want[PQCodeBudgetRatioKey], want[NumBuildThreadRatioKey], want[SearchCacheBudgetRatioKey] = "0.187500", "1.250000", "0.225000"
+			}
+
+			require.NoError(t, FillDiskIndexParams(&params, input))
+			_, err := params.KnowhereConfig.MergeIndexParams("DISKANN", paramtable.BuildStage, input)
+			require.NoError(t, err)
+			assert.Equal(t, want, input)
+
+			pairs := make([]*commonpb.KeyValuePair, 0, len(input))
+			for key, value := range input {
+				pairs = append(pairs, &commonpb.KeyValuePair{Key: key, Value: value})
+			}
+			pairs, err = UpdateDiskIndexBuildParams(&params, pairs)
+			require.NoError(t, err)
+			assert.Equal(t, want, funcutil.KeyValuePair2Map(pairs))
+		})
+	}
+
+	t.Run("missing values prefer common over knowhere YAML", func(t *testing.T) {
+		var params paramtable.ComponentParam
+		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		require.NoError(t, params.Save(params.CommonCfg.PQCodeBudgetGBRatio.Key, "0.25"))
+		require.NoError(t, params.Save(params.CommonCfg.SearchCacheBudgetGBRatio.Key, "0.25"))
+		require.NoError(t, params.Save("knowhere.DISKANN.build.pq_code_budget_gb_ratio", "0.125"))
+
+		input := map[string]string{}
+		require.NoError(t, FillDiskIndexParams(&params, input))
+		_, err := params.KnowhereConfig.MergeIndexParams("DISKANN", paramtable.BuildStage, input)
+		require.NoError(t, err)
+		assert.Equal(t, "0.25", input[PQCodeBudgetRatioKey])
+
+		updated, err := UpdateDiskIndexBuildParams(&params, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}})
+		require.NoError(t, err)
+		assert.Equal(t, "0.250000", GetIndexParams(updated, SearchCacheBudgetRatioKey))
+	})
+}
 
 func TestDiskIndexParams(t *testing.T) {
 	t.Run("fill index params without auto index param", func(t *testing.T) {
@@ -232,10 +295,20 @@ func TestDiskIndexParams(t *testing.T) {
 		_, ok := indexParams[SearchCacheBudgetKey]
 		assert.True(t, ok)
 
+		delete(indexParams, SearchCacheBudgetKey)
+		delete(indexParams, PQCodeBudgetKey)
 		indexParams[SearchCacheBudgetRatioKey] = "aabb"
+		indexParams[PQCodeBudgetRatioKey] = "abc"
 		err = SetDiskIndexBuildParams(indexParams, 100)
-		assert.Error(t, err)
+		assert.NoError(t, err)
+		assert.Equal(t, "aabb", indexParams[SearchCacheBudgetRatioKey])
+		assert.Equal(t, "abc", indexParams[PQCodeBudgetRatioKey])
+		_, ok = indexParams[SearchCacheBudgetKey]
+		assert.False(t, ok)
+		_, ok = indexParams[PQCodeBudgetKey]
+		assert.False(t, ok)
 
+		indexParams[PQCodeBudgetRatioKey] = "0.125"
 		delete(indexParams, SearchCacheBudgetRatioKey)
 		delete(indexParams, SearchCacheBudgetKey)
 		err = SetDiskIndexBuildParams(indexParams, 100)

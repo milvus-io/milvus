@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/quotasync"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -51,6 +52,7 @@ import (
 type localQuotaTestSource struct {
 	types.MixCoord
 	values, changes map[int64]*metricsinfo.CollectionQuotaSnapshot
+	indexInfo       map[int64][]*metricsinfo.DataCoordIndexInfo
 	forceFull       bool
 }
 
@@ -67,7 +69,7 @@ func (s *localQuotaTestSource) ReadQuotaSnapshot(ctx context.Context, full bool)
 	for _, v := range s.values {
 		total += v.Bytes
 	}
-	return &metricsinfo.QuotaSnapshot{Full: full, TotalBytes: total, Collections: maps.Clone(values)}, nil
+	return &metricsinfo.QuotaSnapshot{Full: full, TotalBytes: total, Collections: maps.Clone(values), IndexInfo: s.indexInfo}, nil
 }
 
 func (s *localQuotaTestSource) AcknowledgeQuotaSnapshot(_ *metricsinfo.QuotaSnapshot) {
@@ -86,6 +88,120 @@ func (s *localQuotaTestSource) put(id, bytes int64) {
 	value := &metricsinfo.CollectionQuotaSnapshot{Present: true, HasQuota: true, HasRows: true, Bytes: bytes, Rows: 12, PartitionBytes: map[int64]int64{id * 10: bytes}}
 	s.values[id] = value
 	s.changes[id] = value
+}
+
+func TestQuotaLocalReportsEntityMetrics(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	type entitySeries struct{ total, indexed map[string]float64 }
+	for _, tc := range []struct {
+		mode                                         string
+		initial, updated, cleared, droppedAndRenamed entitySeries
+	}{
+		{
+			mode: metrics.CollectionLevelMetricsModeFull,
+			initial: entitySeries{
+				total:   map[string]float64{"c100": 12, "c101": 12, "c102": 12},
+				indexed: map[string]float64{"c100,vec,true": 7, "c101,vec,true": 7, "c102,vec,true": 7},
+			},
+			updated: entitySeries{
+				total:   map[string]float64{"c100": 50, "c101": 12, "c102": 12},
+				indexed: map[string]float64{"c100,vec,true": 40, "c101,vec,true": 7, "c102,vec,true": 7},
+			},
+			cleared: entitySeries{
+				total:   map[string]float64{"c100": 50, "c102": 12},
+				indexed: map[string]float64{"c100,vec,true": 40, "c102,vec,true": 7},
+			},
+			droppedAndRenamed: entitySeries{
+				total:   map[string]float64{"renamed": 12},
+				indexed: map[string]float64{"renamed,vec,true": 7},
+			},
+		},
+		{
+			mode: metrics.CollectionLevelMetricsModeAggregate,
+			initial: entitySeries{
+				total:   map[string]float64{metrics.AllLabel: 36},
+				indexed: map[string]float64{metrics.AllLabel + ",vec,true": 21},
+			},
+			updated: entitySeries{
+				total:   map[string]float64{metrics.AllLabel: 74},
+				indexed: map[string]float64{metrics.AllLabel + ",vec,true": 54},
+			},
+			cleared: entitySeries{
+				total:   map[string]float64{metrics.AllLabel: 62},
+				indexed: map[string]float64{metrics.AllLabel + ",vec,true": 47},
+			},
+			droppedAndRenamed: entitySeries{
+				total:   map[string]float64{metrics.AllLabel: 12},
+				indexed: map[string]float64{metrics.AllLabel + ",vec,true": 7},
+			},
+		},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			previousMode := metrics.CollectionLevelMetricsMode()
+			metrics.SetCollectionLevelMetricsMode(tc.mode)
+			t.Cleanup(func() { metrics.SetCollectionLevelMetricsMode(previousMode) })
+			resetEntityMetricsForTest(t)
+
+			mixCoord := mocks.NewMixCoord(t)
+			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.QueryCoordTopology{}, nil)
+			// DataNodes report their node ID only.
+			mixCoord.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).
+				Return([]metricsinfo.DataNodeInfos{{
+					BaseComponentInfos: metricsinfo.BaseComponentInfos{ID: 12},
+					QuotaMetrics:       &metricsinfo.DataNodeQuotaMetrics{Effect: metricsinfo.NodeEffect{NodeID: 12}},
+				}}, nil)
+			source := &localQuotaTestSource{
+				MixCoord:  mixCoord,
+				values:    make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+				changes:   make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+				indexInfo: make(map[int64][]*metricsinfo.DataCoordIndexInfo),
+			}
+			putIndex := func(id, rows int64) {
+				source.indexInfo[id] = []*metricsinfo.DataCoordIndexInfo{{IndexName: "vec", IsVectorIndex: true, NumEntitiesIndexed: rows}}
+			}
+			meta := quotaMetaWithNamesForTest(3)
+			for id := range meta.collID2Meta {
+				source.put(id, 100)
+				putIndex(id, 7)
+			}
+			manager := proxyutil.NewMockProxyClientManager(t)
+			manager.EXPECT().GetProxyCount().Return(1)
+			q := NewQuotaCenter(manager, source, nil, meta)
+			t.Cleanup(q.cancel)
+			exported := func() entitySeries { return entitySeries{total: totalEntitySeries(t), indexed: indexedEntitySeries(t)} }
+
+			require.NoError(t, q.collectMetrics())
+			require.NotNil(t, q.localQuota)
+			require.Equal(t, tc.initial, exported())
+
+			// Only the changed collection is in the snapshot; the others keep their values.
+			source.put(100, 100)
+			source.values[100].Rows = 50
+			putIndex(100, 40)
+			require.NoError(t, q.collectMetrics())
+			require.Equal(t, tc.updated, exported())
+
+			// The collection still exists but has no segments left.
+			delete(source.values, 101)
+			source.changes[101] = &metricsinfo.CollectionQuotaSnapshot{}
+			require.NoError(t, q.collectMetrics())
+			require.Equal(t, tc.cleared, exported())
+
+			// DataCoord may still count a collection that RootCoord has dropped.
+			renamed := meta.collID2Meta[102].Clone()
+			renamed.Name = "renamed"
+			meta.ddLock.Lock()
+			meta.collID2Meta[102] = renamed
+			meta.invalidateQuotaMetadataLocked(102)
+			delete(meta.collID2Meta, 100)
+			meta.invalidateQuotaMetadataLocked(100)
+			meta.ddLock.Unlock()
+			require.NoError(t, q.collectMetrics())
+			require.Equal(t, tc.droppedAndRenamed, exported())
+		})
+	}
 }
 
 func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
@@ -122,7 +238,7 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 		t.Helper()
 		local.prepareLocalQuota()
 		require.NotNil(t, local.localQuota)
-		require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+		require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), false, nil, nil))
 		reference.clearMetrics()
 		reference.dataCoordMetrics = local.dataCoordMetrics
 		reference.queryNodeMetrics = local.queryNodeMetrics
@@ -267,7 +383,7 @@ func TestQuotaLocalCalculationMatchesReference(t *testing.T) {
 	meta.ddLock.Unlock()
 	source.put(100, 2*1024*1024)
 	local.prepareLocalQuota()
-	require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+	require.NoError(t, local.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), false, nil, nil))
 	allocator.GenerateTSOF = func(uint32) (uint64, error) { return 0, merr.ErrServiceNotReady }
 	lastComplete := sent
 	require.ErrorIs(t, local.calculateRates(), merr.ErrServiceNotReady)
@@ -507,7 +623,7 @@ func TestQuotaLocalVersionedPublication(t *testing.T) {
 	calculate := func() error {
 		t.Helper()
 		q.prepareLocalQuota()
-		require.NoError(t, q.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), nil, false))
+		require.NoError(t, q.collectLocalQuotaData(context.Background(), typeutil.NewSet[int64](), false, nil, nil))
 		return q.calculateRates()
 	}
 	round := func() {

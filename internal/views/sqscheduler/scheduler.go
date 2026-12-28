@@ -15,25 +15,30 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+const narrowYieldTurns = 1
+
 // SQScheduler dispatches ready Search and Query tasks on one worker. Scans,
 // reductions and other stages share its execution slots.
 type SQScheduler struct {
 	mu            sync.Mutex
 	changed       *sync.Cond
-	resizeWatcher config.EventHandler
+	unwatchResize func()
 	sequence      uint64 // admission order under mu
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
-	cpuAdmission  admissionQueue
-	gpuAdmission  admissionQueue
-	lastCleanup   atomic.Pointer[time.Time]
-	canceled      chan *SQHandle
-	stop          chan struct{}
-	closed        bool
-	wg            sync.WaitGroup
-	serverID      int64
-	metrics       *metrics.SQSchedulerMetrics
+
+	cpuNarrowTurns, gpuNarrowTurns         int
+	narrowCPUAdmission, narrowGPUAdmission admissionQueue
+	wideCPUAdmission, wideGPUAdmission     admissionQueue
+
+	lastCleanup atomic.Pointer[time.Time]
+	canceled    chan *SQHandle
+	stop        chan struct{}
+	closed      bool
+	wg          sync.WaitGroup
+	serverID    int64
+	metrics     *metrics.SQSchedulerMetrics
 }
 
 // A physical task claims one segment from each logical member. Each member
@@ -59,15 +64,25 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 		metrics:  observers,
 	}
 	s.changed = sync.NewCond(&s.mu)
-	s.resizeWatcher = config.NewHandler(fmt.Sprintf("sqscheduler.resize.%p", s), func(_ *config.Event) {
+	pt := paramtable.Get()
+	name := fmt.Sprintf("sqscheduler.resize.%p", s)
+	stopSearch := pt.WatchPoolSize(&pt.QueryNodeCfg.SearchPoolSize, name, func(limit int) {
+		s.mu.Lock()
+		s.slots.limit = limit
+		s.changed.Signal()
+		s.mu.Unlock()
+	})
+	gpuKey := pt.QueryNodeCfg.MaxGpuReadConcurrency.Key
+	gpuWatcher := config.NewHandler(name, func(_ *config.Event) {
 		s.mu.Lock()
 		s.changed.Signal()
 		s.mu.Unlock()
 	})
-	pt := paramtable.Get()
-	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
-	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Watch(gpuKey, gpuWatcher)
+	s.unwatchResize = func() {
+		stopSearch()
+		pt.Unwatch(gpuKey, gpuWatcher)
+	}
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -139,7 +154,7 @@ func (s *SQScheduler) dispatchLoop() {
 	for !s.closed {
 		var head *stageTask
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			head = s.queue.peek(s.slots.gpuAvailable(), s.cpuNarrowTurns > 0, s.gpuNarrowTurns > 0)
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -197,9 +212,21 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	s.slots.acquire(r.gpu)
+	// Account for the primary before removing a possible wide NQ follower.
+	// A FIFO narrow claim leaves this resource's yield available.
+	turns := &s.cpuNarrowTurns
+	if r.gpu {
+		turns = &s.gpuNarrowTurns
+	}
+	if !r.owner.narrow {
+		*turns = narrowYieldTurns
+	} else if *turns > 0 && s.queue.passedStartedWide(r.gpu, r.owner.rank) {
+		*turns--
+	}
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
+		entry.request.owner.started = true
 		s.observeExit(entry.request, 1, "dispatched")
 	}
 	s.observeDepth()
@@ -235,10 +262,7 @@ func (t *physicalTask) claim(e *stageTask) {
 
 func (s *SQScheduler) Close() {
 	// Unregister outside the scheduler lock: a config callback can be acquiring it.
-	pt := paramtable.Get()
-	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
-	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	s.unwatchResize()
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true

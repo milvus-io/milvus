@@ -33,8 +33,10 @@
 #include <vector>
 
 #include "common/EasyAssert.h"
+#include "folly/Try.h"
 #include "folly/executors/ManualExecutor.h"
 #include "storage/RemoteInputStream.h"
+#include "storage/artifact/DiskEngineFileHandle.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 
 namespace milvus::storage {
@@ -263,6 +265,89 @@ class AsyncOpenFileSystem : public arrow::fs::LocalFileSystem {
  private:
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> file_;
 };
+
+DiskEngineFileHandle
+MakeRemoteDiskHandle(std::shared_ptr<arrow::io::RandomAccessFile> file) {
+    class FileSystem : public arrow::fs::LocalFileSystem {
+     public:
+        explicit FileSystem(std::shared_ptr<arrow::io::RandomAccessFile> file)
+            : file_(std::move(file)) {
+        }
+
+        arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
+        OpenInputFile(const std::string&) override {
+            return file_;
+        }
+
+     private:
+        std::shared_ptr<arrow::io::RandomAccessFile> file_;
+    };
+    FileManagerContext ctx(FieldDataMeta{},
+                           IndexMeta{},
+                           std::make_shared<LocalChunkManager>("root"),
+                           std::make_shared<FileSystem>(std::move(file)));
+    return {ctx, DiskEngineFileMode::RemoteStreams, {"engine"}, {"engine"}};
+}
+
+TEST(RemoteInputStreamTest, DiskEngineStreamForwardsAsyncReadsAndErrors) {
+    auto file = std::make_shared<milvus::test::ControlledDirectReadFile>(
+        std::vector<uint8_t>{'a', 'b', 'c'});
+    auto handle = MakeRemoteDiskHandle(file);
+    auto stream = handle.Manager()->OpenInputStream("engine");
+    file->SetAutoComplete(false);
+    folly::ManualExecutor executor;
+    std::array<char, 4> data{};
+    auto read = stream->ReadAtAsync(data.data(), 1, data.size()).via(&executor);
+    executor.drain();
+    ASSERT_EQ(file->DirectReadCalls().size(), 1);
+    EXPECT_FALSE(read.isReady());
+    file->Complete(0);
+    executor.drain();
+    EXPECT_EQ(std::move(read).get(), 2);
+    EXPECT_EQ(data, (std::array<char, 4>{'b', 'c', 0, 0}));
+    EXPECT_NO_THROW(handle.RethrowFirstFailure());
+
+    auto pending = stream->ReadAtAsync(data.data(), 0, 1).via(&executor);
+    executor.drain();
+    ASSERT_EQ(file->DirectReadCalls().size(), 2);
+    EXPECT_FALSE(pending.isReady());
+    file->Complete(1, arrow::Status::IOError("remote read failed"));
+    executor.drain();
+    auto failed = std::move(pending).getTry();
+    const auto* error = failed.tryGetExceptionObject<SegcoreError>();
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->get_error_code(), ErrorCode::StorageError);
+    auto recorded = folly::makeTryWith([&] { handle.RethrowFirstFailure(); });
+    ASSERT_TRUE(recorded.hasException());
+    EXPECT_EQ(recorded.exception().to_exception_ptr(),
+              failed.exception().to_exception_ptr());
+    EXPECT_EQ(file->ReadAtCalls(), 0);
+}
+
+TEST(RemoteInputStreamTest, DiskEngineStreamPropagatesUnsupportedAsyncRead) {
+    class SyncOnlyFile : public milvus::test::AsyncTrackingRandomAccessFile {
+     public:
+        using AsyncTrackingRandomAccessFile::AsyncTrackingRandomAccessFile;
+        arrow::Future<std::shared_ptr<arrow::Buffer>>
+        ReadAsync(const arrow::io::IOContext&, int64_t, int64_t) override {
+            throw SegcoreError(ErrorCode::Unsupported, "sync only");
+        }
+    };
+    auto file = std::make_shared<SyncOnlyFile>(std::vector<uint8_t>{'a'});
+    auto handle = MakeRemoteDiskHandle(file);
+    auto stream = handle.Manager()->OpenInputStream("engine");
+    char data{};
+    auto failed = stream->ReadAtAsync(&data, 0, 1).getTry();
+    const auto* error = failed.tryGetExceptionObject<SegcoreError>();
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->get_error_code(), ErrorCode::Unsupported);
+    EXPECT_STREQ(error->what(), "sync only");
+    EXPECT_EQ(file->ReadAtCalls(), 0);
+    auto recorded = folly::makeTryWith([&] { handle.RethrowFirstFailure(); });
+    ASSERT_TRUE(recorded.hasException());
+    EXPECT_EQ(recorded.exception().to_exception_ptr(),
+              failed.exception().to_exception_ptr());
+}
 
 TEST(RemoteInputStreamTest, AsyncOpenCachesNativeSizeAndPreservesObjectPaths) {
     for (const bool is_index : {true, false}) {

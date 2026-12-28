@@ -4036,6 +4036,73 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		_, exists := sm.SnapshotID2Info.Get(int64(3))
 		assert.False(t, exists, "snapshot of a Dropping collection should be deleted")
 	})
+
+	t.Run("deleting MetaKV snapshot defers while materializing and retains record on S3 cleanup error", func(t *testing.T) {
+		sm := snapshot.CreateTestSnapshotMeta(t)
+		gc := setupGCTest(t, sm)
+		gc.Option.Cli = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		deletingSnap := &datapb.SnapshotInfo{
+			Id:             101,
+			CollectionId:   100,
+			Name:           "snap_deleting_metakv",
+			State:          datapb.SnapshotState_SnapshotStateDeleting,
+			StorageMode:    datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+			S3Materialized: true,
+		}
+
+		mockGetPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return(nil, nil).Build()
+		defer mockGetPending.UnPatch()
+		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return([]*datapb.SnapshotInfo{deletingSnap}, nil).Build()
+		defer mockGetDeleting.UnPatch()
+
+		var cleanupCalled bool
+		defer mockey.Mock((*datacoord.Catalog).LoadSnapshot).Return(deletingSnap, true, nil).Build().UnPatch()
+		mockCleanup := mockey.Mock((*datacoord.Catalog).DropSnapshotWithPayloadCAS).To(func(_ context.Context, expected *datapb.SnapshotInfo) error {
+			assert.Equal(t, deletingSnap, expected)
+			cleanupCalled = true
+			return nil
+		}).Build()
+		defer mockCleanup.UnPatch()
+
+		// Case 1: Active materialization defers GC cleanup completely.
+		materializing := true
+		var cancelAndCheck func(*snapshot.SnapshotMeta, int64) bool
+		mockMat := mockey.Mock((*snapshot.SnapshotMeta).CancelAndCheckMaterializing).Origin(&cancelAndCheck).To(func(sm *snapshot.SnapshotMeta, id int64) bool {
+			return materializing || cancelAndCheck(sm, id)
+		}).Build()
+		defer mockMat.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.False(t, cleanupCalled, "GC must not delete DELETING record while S3 materialization is active")
+
+		// Case 2: Materialization finished, but S3 cleanup fails with real IO error -> DELETING record retained.
+		materializing = false
+		s3Err := errors.New("s3 unavailable")
+		mockRemovePrefix := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).To(func(_ *storage.LocalChunkManager, _ context.Context, _ string) error {
+			return s3Err
+		}).Build()
+		defer mockRemovePrefix.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.False(t, cleanupCalled, "GC must not delete DELETING MetaKV record when S3 cleanup fails")
+
+		// Case 3: S3 Remove/RemoveWithPrefix returns ErrIoKeyNotFound (e.g. Azure BlobNotFound) -> treated as already absent.
+		s3Err = merr.WrapErrIoKeyNotFound("missing", "BlobNotFound")
+		mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(func(_ *storage.LocalChunkManager, _ context.Context, path string) error {
+			return merr.WrapErrIoKeyNotFound(path, "BlobNotFound")
+		}).Build()
+		defer mockRemove.UnPatch()
+
+		gc.recycleSnapshots(ctx, nil)
+		assert.True(t, cleanupCalled, "GC must proceed with CleanupDeletingSnapshot when S3 reports ErrIoKeyNotFound")
+
+		// Case 4: S3 cleanup succeeds -> CleanupDeletingSnapshot runs.
+		cleanupCalled = false
+		mockRemove.UnPatch()
+		s3Err = nil
+		gc.recycleSnapshots(ctx, nil)
+		assert.True(t, cleanupCalled, "GC must delete DELETING MetaKV record once writer exited and S3 cleanup succeeded")
+	})
 }
 
 func TestCheckDroppedSegmentGC_CommitTimestamp(t *testing.T) {
@@ -5125,14 +5192,14 @@ func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testin
 	defer removePatch.UnPatch()
 
 	cleanupFailedOnce := false
-	var cleanupOrigin func(*snapshot.SnapshotMeta, context.Context, *datapb.SnapshotInfo) error
-	cleanupPatch := mockey.Mock((*snapshot.SnapshotMeta).CleanupDeletingSnapshot).Origin(&cleanupOrigin).To(
-		func(sm *snapshot.SnapshotMeta, ctx context.Context, snap *datapb.SnapshotInfo) error {
+	var cleanupOrigin func(*datacoord.Catalog, context.Context, *datapb.SnapshotInfo) error
+	cleanupPatch := mockey.Mock((*datacoord.Catalog).DropSnapshotCAS).Origin(&cleanupOrigin).To(
+		func(cat *datacoord.Catalog, ctx context.Context, snap *datapb.SnapshotInfo) error {
 			if !cleanupFailedOnce {
 				cleanupFailedOnce = true
 				return assert.AnError
 			}
-			return cleanupOrigin(sm, ctx, snap)
+			return cleanupOrigin(cat, ctx, snap)
 		}).Build()
 	defer cleanupPatch.UnPatch()
 
@@ -5184,4 +5251,35 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.NoFileExists(t, metadataPath)
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
+}
+
+func TestGarbageCollector_DeletingScanSkipsReusedSnapshotID(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
+	defer gc.Close()
+
+	stale := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: "old", State: datapb.SnapshotState_SnapshotStateDeleting}
+	defer mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return([]*datapb.SnapshotInfo{stale}, nil).Build().UnPatch()
+	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+	for _, file := range []string{manifestPath, metadataPath} {
+		require.NoError(t, cm.Write(ctx, file, []byte("new")))
+	}
+	current := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: "new", State: datapb.SnapshotState_SnapshotStateCommitted, S3Location: metadataPath}
+	require.NoError(t, catalog.SaveSnapshot(ctx, current))
+
+	gc.recycleSnapshots(ctx, nil)
+
+	require.FileExists(t, manifestPath)
+	require.FileExists(t, metadataPath)
+	persisted, exists, err := catalog.LoadSnapshot(ctx, 100, 5000)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, current.Name, persisted.GetName())
+	require.Equal(t, current.State, persisted.GetState())
 }

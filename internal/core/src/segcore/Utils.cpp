@@ -62,6 +62,7 @@
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
+#include "storage/LoadContext.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
@@ -291,14 +292,8 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                       segment.get_segment_id(),
                       pk_field_id.get(),
                       "SearchIteratorV2TiePk");
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_context != nullptr) {
-        local_ctx.cancellation_token = op_context->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_context->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    storage::LoadContext read(op_context);
+    auto& local_ctx = read.ctx;
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
     const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();
@@ -1637,6 +1632,47 @@ ValidateAndParseIndexConfig(const LoadIndexInfo& load_index_info) {
     return config;
 }
 
+ScalarIndexRuntimeParams
+ParseScalarIndexRuntimeParams(std::string_view family,
+                              const LoadIndexInfo& info) {
+    const auto parse_positive_int =
+        [&](const char* key) -> std::optional<int64_t> {
+        const auto it = info.index_params.find(key);
+        if (it == info.index_params.end()) {
+            return std::nullopt;
+        }
+        const auto parsed = index::TryParseInt64Value(it->second);
+        if (!parsed.has_value() || *parsed <= 0) {
+            ThrowInfo(DataFormatBroken,
+                      "invalid {} '{}' for index {}",
+                      key,
+                      it->second,
+                      info.index_id);
+        }
+        return *parsed;
+    };
+
+    ScalarIndexRuntimeParams params;
+    if (family == index::families::kNgram) {
+        if (const auto min_gram = parse_positive_int(index::MIN_GRAM)) {
+            params.ngram.min_gram = static_cast<size_t>(*min_gram);
+        }
+        if (const auto max_gram = parse_positive_int(index::MAX_GRAM)) {
+            params.ngram.max_gram = static_cast<size_t>(*max_gram);
+        }
+    } else if (family == index::families::kFmIndex) {
+        if (const auto sample_rate =
+                parse_positive_int(index::FM_SA_SAMPLE_RATE)) {
+            params.fmindex.sa_sample_rate = *sample_rate;
+        }
+        if (const auto block_bytes =
+                parse_positive_int(index::FM_BLOCK_BYTES)) {
+            params.fmindex.block_bytes = *block_bytes;
+        }
+    }
+    return params;
+}
+
 }  // namespace
 
 void
@@ -1694,10 +1730,12 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
 
     IndexRegistration registration{IndexKey{
         FieldId(info.field_id), IndexIdentity::PreBuiltIndex(info.index_id)}};
-    bool is_ngram = !info.index_family.empty()
-                        ? info.index_family == index::families::kNgram
-                        : adapted.has_value() && adapted->adapted.family ==
-                                                     index::families::kNgram;
+    const std::string_view family =
+        !info.index_family.empty()
+            ? std::string_view(info.index_family)
+            : (adapted.has_value() ? std::string_view(adapted->adapted.family)
+                                   : std::string_view{});
+    const bool is_ngram = family == index::families::kNgram;
     if (info.field_type == DataType::JSON) {
         const auto path = info.index_params.find(JSON_PATH);
         const auto cast = info.index_params.find(JSON_CAST_TYPE);
@@ -1724,6 +1762,8 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
         pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT) {
         registration.pk_index_type = PkIndexType::STL_SORT;
     }
+    registration.family = std::string(family);
+    registration.params = ParseScalarIndexRuntimeParams(family, info);
 
     // Typed JSON projections determine caps.json_paths from persisted artifact
     // completeness metadata at load time; leave static_capability unset for them
@@ -1733,10 +1773,15 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     // Nested StructArray scalar indexes may be skipped at load time when
     // carrying incompatible legacy 2.6 row-domain metadata; leave
     // static_capability unset so ResolveCapability resolves and skips them.
+    // Legacy NGRAM indexes without min_gram/max_gram bounds also defer cap
+    // derivation until resolved.
+    const bool missing_ngram_bounds =
+        is_ngram && (registration.params.ngram.min_gram == 0 ||
+                     registration.params.ngram.max_gram == 0);
     std::optional<StaticIndexCapability> static_capability;
     if (adapted.has_value() &&
         adapted->adapted.family != index::families::kHybrid &&
-        !is_json_projection && !adapted->is_nested) {
+        !is_json_projection && !adapted->is_nested && !missing_ngram_bounds) {
         if (const auto loader_entry = index::LoaderRegistry::Instance().Lookup(
                 adapted->adapted.family);
             static_cast<bool>(loader_entry)) {
@@ -1764,6 +1809,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     meta.family = info.index_family;
     meta.value_type = info.index_value_type;
     meta.caps = info.index_caps;
+    meta.params = registration.params;
     return meta;
 }
 
@@ -1838,8 +1884,9 @@ bulk_script_field_data(
 }
 
 // sortEqualScoresOneNQ sorts an equal-score run within [nq_begin, nq_end) by
-// PK ASC, using in-place cyclic permutation. Handles optional element_indices_
-// and composite_group_by_values_ fields.
+// PK ASC (and element_index ASC when element_level_ is set), using in-place
+// cyclic permutation. Handles optional element_indices_ and
+// composite_group_by_values_ fields.
 static void
 sortEqualScoresOneNQ(size_t nq_begin,
                      size_t nq_end,
@@ -1862,17 +1909,26 @@ sortEqualScoresOneNQ(size_t nq_begin,
             indices.resize(end - start);
             std::iota(indices.begin(), indices.end(), 0);
 
-            std::sort(indices.begin(),
-                      indices.end(),
-                      [&search_result, start](size_t i, size_t j) {
-                          return search_result->primary_keys_[start + i] <
-                                 search_result->primary_keys_[start + j];
-                      });
-
             const bool has_element_level =
                 search_result->element_level_ &&
                 !search_result->element_indices_.empty();
             const bool has_group_by = search_result->HasGroupBy();
+
+            std::sort(
+                indices.begin(),
+                indices.end(),
+                [&search_result, start, has_element_level](size_t i, size_t j) {
+                    const auto& pk_i = search_result->primary_keys_[start + i];
+                    const auto& pk_j = search_result->primary_keys_[start + j];
+                    if (pk_i != pk_j) {
+                        return pk_i < pk_j;
+                    }
+                    if (has_element_level) {
+                        return search_result->element_indices_[start + i] <
+                               search_result->element_indices_[start + j];
+                    }
+                    return false;
+                });
 
             // In-place cyclic permutation over the equal-score run.
             for (size_t i = 0; i < indices.size();) {

@@ -223,24 +223,33 @@ func (l *RotateWriter) Write(p []byte) (n int, err error) {
 }
 
 func (l *RotateWriter) Close() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.closeOnce.Do(func() {
+		// Time rotation takes l.mu, so wait for it without holding the lock.
 		close(l.closeCh)
+		l.closeWg.Wait()
+
+		l.mu.Lock()
+		l.closed = true
+		l.mu.Unlock()
+
+		// Rotation hands files to the handler, so stop the handler last.
 		if l.handler != nil {
 			l.handler.Close()
 		}
-
-		l.closeWg.Wait()
-		l.closed = true
 	})
 
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.closeFile()
 }
 
 func (l *RotateWriter) Rotate() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.closed {
+		return merr.WrapErrParameterInvalidMsg("rotate closed writer")
+	}
 	return l.rotate()
 }
 

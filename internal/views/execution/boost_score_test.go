@@ -18,6 +18,7 @@ package execution
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -31,14 +32,18 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	boostnative "github.com/milvus-io/milvus/internal/util/function/boost/native"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 )
 
@@ -48,6 +53,11 @@ func TestBoostScoreColumn(t *testing.T) {
 }
 
 func withBoostScoreCheckedAllocator(t *testing.T) {
+	oldBinding := newL0ScoringSegment
+	newL0ScoringSegment = func(s segments.Segment, r *segcore.SearchRequest) boostnative.Segment {
+		return &testScoringSegment{s, r, segments.AsyncComputeScorerScoresOnChunkedOffsets}
+	}
+	t.Cleanup(func() { newL0ScoringSegment = oldBinding })
 	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	oldAllocator := defaultAllocator
 	defaultAllocator = pool
@@ -146,12 +156,12 @@ type boostScoreOutput struct {
 	hasScore []bool
 }
 
-func mockBoostScoreRunnerFactory(outputs ...boostScoreOutput) func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) expr.BoostScoreRunner {
+func mockBoostScoreSegmentFactory(outputs ...boostScoreOutput) func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) boostnative.Segment {
 	call := 0
-	return func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) expr.BoostScoreRunner {
+	return func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) boostnative.Segment {
 		idx := call
 		call++
-		return func(ctx context.Context, offsets *arrow.Chunked) (*arrow.Chunked, error) {
+		return testScoreSegmentFunc(func(ctx context.Context, offsets *arrow.Chunked, _ *planpb.ScoreFunction) (*arrow.Chunked, error) {
 			chunks := make([]arrow.Array, 0, len(offsets.Chunks()))
 			pos := 0
 			for _, offsetChunk := range offsets.Chunks() {
@@ -169,7 +179,7 @@ func mockBoostScoreRunnerFactory(outputs ...boostScoreOutput) func(boostScoreFun
 				chunks = append(chunks, chunk)
 			}
 			return newBoostScoreTestChunked(chunks), nil
-		}
+		})
 	}
 }
 
@@ -198,12 +208,12 @@ func newConstantBoostScoreTestChunked(offsets *arrow.Chunked, score float32) *ar
 func TestBuildBoostScoreChainSkipsFunctionCombineForSingleScorer(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(boostScoreOutput{
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(boostScoreOutput{
 		scores:   []float32{2.0},
 		hasScore: []bool{true},
 	})
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
 	defer df.Release()
@@ -232,12 +242,12 @@ func TestBuildBoostScoreChainSkipsFunctionCombineForSingleScorer(t *testing.T) {
 func TestBuildBoostScoreChainCombinesMultipleScorers(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(
 		boostScoreOutput{scores: []float32{2.0}, hasScore: []bool{true}},
 		boostScoreOutput{scores: []float32{3.0}, hasScore: []bool{true}},
 	)
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
 	defer df.Release()
@@ -267,12 +277,12 @@ func TestBuildBoostScoreChainCombinesMultipleScorers(t *testing.T) {
 func TestApplyBoostScoresPrunesTempsAndPreservesReduceSystemColumns(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(boostScoreOutput{
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(boostScoreOutput{
 		scores:   []float32{1.0, 10.0, 2.0},
 		hasScore: []bool{true, true, false},
 	})
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t,
 		[]int64{1, 2, 3},
@@ -315,12 +325,12 @@ func TestApplyBoostScoresPrunesTempsAndPreservesReduceSystemColumns(t *testing.T
 func TestApplyBoostScoresMultipleScorersCombinesScoresAndSorts(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(
 		boostScoreOutput{scores: []float32{2.0, 0.0, 3.0}, hasScore: []bool{true, false, true}},
 		boostScoreOutput{scores: []float32{4.0, 5.0, 0.0}, hasScore: []bool{true, true, false}},
 	)
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t,
 		[]int64{1, 2, 3},
@@ -373,12 +383,12 @@ func TestApplyBoostScoresNoScorersNoop(t *testing.T) {
 func TestApplyBoostScoresDistanceMetricKeepsInternalScoreDescending(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(boostScoreOutput{
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(boostScoreOutput{
 		scores:   []float32{1.0, 1.0, 0.25},
 		hasScore: []bool{true, true, true},
 	})
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t,
 		[]int64{1, 2, 3},
@@ -417,12 +427,12 @@ func TestApplyBoostScoresDistanceMetricKeepsInternalScoreDescending(t *testing.T
 func TestApplyBoostScoresDistanceMetricSumKeepsInternalScoreDescending(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(boostScoreOutput{
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(boostScoreOutput{
 		scores:   []float32{0.0, 0.0, 0.7},
 		hasScore: []bool{false, false, true},
 	})
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t,
 		[]int64{1, 2, 3},
@@ -461,12 +471,12 @@ func TestApplyBoostScoresDistanceMetricSumKeepsInternalScoreDescending(t *testin
 func TestApplyBoostScoresMultipleScorersAllMissKeepOriginalScores(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = mockBoostScoreRunnerFactory(
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = mockBoostScoreSegmentFactory(
 		boostScoreOutput{scores: []float32{0.0, 0.0}, hasScore: []bool{false, false}},
 		boostScoreOutput{scores: []float32{0.0, 0.0}, hasScore: []bool{false, false}},
 	)
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	df := makeBoostScoreTestDF(t,
 		[]int64{1, 2},
@@ -549,17 +559,17 @@ func TestExtractPlanScorers(t *testing.T) {
 func TestApplyBoostScoresUsesAsyncBoostScoreFunc(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	oldFactory := boostScoreSegmentFactory
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
-	boostScoreRunnerFactory = func(scoreFunc boostScoreFunc, segment segments.Segment, searchReq *segcore.SearchRequest, scorer *planpb.ScoreFunction) expr.BoostScoreRunner {
+	boostScoreSegmentFactory = func(scoreFunc boostScoreFunc, segment segments.Segment, searchReq *segcore.SearchRequest, scorer *planpb.ScoreFunction) boostnative.Segment {
 		require.Equal(t,
 			reflect.ValueOf(segments.AsyncComputeScorerScoresOnChunkedOffsets).Pointer(),
 			reflect.ValueOf(scoreFunc).Pointer(),
 		)
-		return func(ctx context.Context, offsets *arrow.Chunked) (*arrow.Chunked, error) {
+		return testScoreSegmentFunc(func(ctx context.Context, offsets *arrow.Chunked, _ *planpb.ScoreFunction) (*arrow.Chunked, error) {
 			return newConstantBoostScoreTestChunked(offsets, 1.0), nil
-		}
+		})
 	}
 
 	df := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
@@ -579,14 +589,14 @@ func TestApplyBoostScoresUsesAsyncBoostScoreFunc(t *testing.T) {
 func TestApplyBoostScoresRunsSegmentsConcurrently(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	oldFactory := boostScoreSegmentFactory
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	var started atomic.Int32
 	var releaseBoth sync.Once
 	bothStarted := make(chan struct{})
-	boostScoreRunnerFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) expr.BoostScoreRunner {
-		return func(ctx context.Context, offsets *arrow.Chunked) (*arrow.Chunked, error) {
+	boostScoreSegmentFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) boostnative.Segment {
+		return testScoreSegmentFunc(func(ctx context.Context, offsets *arrow.Chunked, _ *planpb.ScoreFunction) (*arrow.Chunked, error) {
 			if started.Add(1) == 2 {
 				releaseBoth.Do(func() { close(bothStarted) })
 			}
@@ -598,7 +608,7 @@ func TestApplyBoostScoresRunsSegmentsConcurrently(t *testing.T) {
 			}
 
 			return newConstantBoostScoreTestChunked(offsets, 1.0), nil
-		}
+		})
 	}
 
 	df1 := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
@@ -624,17 +634,17 @@ func TestApplyBoostScoresRunsSegmentsConcurrently(t *testing.T) {
 func TestApplyBoostScoresReleasesBoostedFramesOnError(t *testing.T) {
 	withBoostScoreCheckedAllocator(t)
 
-	oldFactory := boostScoreRunnerFactory
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	oldFactory := boostScoreSegmentFactory
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
 	var calls atomic.Int32
-	boostScoreRunnerFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) expr.BoostScoreRunner {
-		return func(ctx context.Context, offsets *arrow.Chunked) (*arrow.Chunked, error) {
+	boostScoreSegmentFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) boostnative.Segment {
+		return testScoreSegmentFunc(func(ctx context.Context, offsets *arrow.Chunked, _ *planpb.ScoreFunction) (*arrow.Chunked, error) {
 			if calls.Add(1) == 1 {
 				return newConstantBoostScoreTestChunked(offsets, 1.0), nil
 			}
 			return nil, errors.New("mock boost failure")
-		}
+		})
 	}
 
 	df1 := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
@@ -676,9 +686,10 @@ func TestPrepareBoostScore(t *testing.T) {
 		prepared, err := prepareBoostScore(plan)
 		require.NoError(t, err)
 		require.NotNil(t, prepared)
-		require.Equal(t, plan.GetScorers(), prepared.scorers)
-		require.Equal(t, expr.ModeSum, prepared.functionMode)
-		require.Equal(t, expr.ModeMultiply, prepared.boostMode)
+		require.Len(t, prepared.Operators, 4)
+		require.NotNil(t, prepared.Operators[0].Function.Prepared)
+		require.Equal(t, expr.ModeSum, prepared.Operators[2].Function.Params["mode"].GetStringValue())
+		require.Equal(t, expr.ModeMultiply, prepared.Operators[3].Function.Params["mode"].GetStringValue())
 	})
 
 	t.Run("invalid modes", func(t *testing.T) {
@@ -801,31 +812,164 @@ func TestBuildBoostScoreChainPropagatesBuilderErrors(t *testing.T) {
 	df := makeBoostScoreTestDF(t, []int64{1}, []float32{0.5}, []int64{10}, []int64{1})
 	defer df.Release()
 
-	oldFactory := boostScoreRunnerFactory
-	boostScoreRunnerFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) expr.BoostScoreRunner {
+	oldFactory := boostScoreSegmentFactory
+	boostScoreSegmentFactory = func(boostScoreFunc, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction) boostnative.Segment {
 		return nil
 	}
-	defer func() { boostScoreRunnerFactory = oldFactory }()
+	defer func() { boostScoreSegmentFactory = oldFactory }()
 
-	_, err := buildBoostScoreChain(
-		df,
-		nil,
-		nil,
-		[]*planpb.ScoreFunction{{Weight: 1}},
-		segments.ComputeScorerScoresOnChunkedOffsets,
-		expr.ModeSum,
-		expr.ModeMultiply,
-	)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "runner is nil")
+	fc, err := buildBoostScoreChain(df, nil, nil, []*planpb.ScoreFunction{{Weight: 1}}, segments.ComputeScorerScoresOnChunkedOffsets, expr.ModeSum, expr.ModeMultiply)
+	require.NoError(t, err)
+	_, err = fc.Execute(df)
+	require.ErrorContains(t, err, "segment binding is nil")
+	_, err = legacyBoostChainRepr([]*planpb.ScoreFunction{{Weight: 1}, {Weight: 2}}, "bad-mode", expr.ModeMultiply)
+	require.ErrorContains(t, err, "invalid mode")
+	_, err = legacyBoostChainRepr([]*planpb.ScoreFunction{{Weight: 1}}, expr.ModeSum, "bad-mode")
+	require.ErrorContains(t, err, "invalid mode")
+}
 
-	chainWithBadFunctionMode := chain.NewFuncChainWithAllocator(defaultAllocator)
-	_, err = appendFunctionScoreColumn(chainWithBadFunctionMode, []string{boostScoreColumn(0), boostScoreColumn(1)}, "bad-mode")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid mode")
+// Legacy test fixtures now build the same representation as production.
+type boostScoreFunc func(context.Context, segments.Segment, *segcore.SearchRequest, *planpb.ScoreFunction, *arrow.Chunked) (*arrow.Chunked, error)
 
-	chainWithBadBoostMode := chain.NewFuncChainWithAllocator(defaultAllocator)
-	err = appendFinalBoostScore(chainWithBadBoostMode, boostScoreColumn(0), "bad-mode")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid mode")
+var boostScoreSegmentFactory = func(f boostScoreFunc, s segments.Segment, r *segcore.SearchRequest, scorer *planpb.ScoreFunction) boostnative.Segment {
+	return testScoreSegmentFunc(func(ctx context.Context, offsets *arrow.Chunked, _ *planpb.ScoreFunction) (*arrow.Chunked, error) {
+		return f(ctx, s, r, scorer, offsets)
+	})
+}
+
+type testScoringSegment struct {
+	segment segments.Segment
+	request *segcore.SearchRequest
+	score   boostScoreFunc
+}
+
+func (s *testScoringSegment) ComputeScores(ctx context.Context, offsets *arrow.Chunked, req *planpb.ScoreFunction) (*arrow.Chunked, error) {
+	segment := boostScoreSegmentFactory(s.score, s.segment, s.request, req)
+	if segment == nil {
+		return nil, fmt.Errorf("segment binding is nil")
+	}
+	return segment.ComputeScores(ctx, offsets, req)
+}
+
+func buildBoostScoreChain(_ *chain.DataFrame, segment segments.Segment, request *segcore.SearchRequest, scorers []*planpb.ScoreFunction, score boostScoreFunc, functionMode, boostMode string) (*chain.FuncChain, error) {
+	repr, err := legacyBoostChainRepr(scorers, functionMode, boostMode)
+	if err != nil {
+		return nil, err
+	}
+	fc, err := chain.FuncChainFromReprWithContext(repr, defaultAllocator, types.FunctionBuildContext{L0: &types.L0BuildContext{Segment: &testScoringSegment{segment, request, score}}})
+	if err != nil {
+		return nil, err
+	}
+	return appendL0RerankReduceContract(fc), nil
+}
+
+func (t *Search) applyBoostScores(dfs []*chain.DataFrame, segments []segments.Segment, request *segcore.SearchRequest) error {
+	if len(dfs) != len(segments) {
+		return fmt.Errorf("DataFrame count does not match segment count")
+	}
+	plan, err := extractPlanWithScorers(t.req.GetReq().GetSerializedExprPlan())
+	if err != nil {
+		return fmt.Errorf("failed to parse search plan scorers: %w", err)
+	}
+	repr, err := prepareBoostScore(plan)
+	if err != nil {
+		return err
+	}
+	if repr == nil {
+		return nil
+	}
+	return t.applyPublicL0Rerank(dfs, &preparedL0Rerank{chain: repr}, &l0SegmentBinding{segments, request})
+}
+
+// testScoreSegmentFunc supplies the native interface directly, without a runner
+// constructor or alternate expression execution path.
+type testScoreSegmentFunc func(context.Context, *arrow.Chunked, *planpb.ScoreFunction) (*arrow.Chunked, error)
+
+func (f testScoreSegmentFunc) ComputeScores(ctx context.Context, offsets *arrow.Chunked, req *planpb.ScoreFunction) (*arrow.Chunked, error) {
+	return f(ctx, offsets, req)
+}
+
+func TestLegacyBoostChainReusesPreparedScorer(t *testing.T) {
+	scorer := &planpb.ScoreFunction{Weight: 2}
+	repr, err := legacyBoostChainRepr([]*planpb.ScoreFunction{scorer}, expr.ModeSum, expr.ModeMultiply)
+	require.NoError(t, err)
+	prepared, ok := repr.Operators[0].Function.Prepared.(*planpb.ScoreFunction)
+	require.True(t, ok)
+	require.Same(t, scorer, prepared)
+	_, err = legacyBoostChainRepr([]*planpb.ScoreFunction{nil}, expr.ModeSum, expr.ModeMultiply)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+// Candidate 0 matches both scorers, 1 only the first, 2 only the second,
+// and 3 neither. A zero weight is a real score and must not act as a miss.
+type boostParitySegment struct{}
+
+func (boostParitySegment) ComputeScores(_ context.Context, _ *arrow.Chunked, scorer *planpb.ScoreFunction) (*arrow.Chunked, error) {
+	builder := array.NewFloat32Builder(defaultAllocator)
+	defer builder.Release()
+	if scorer.Weight == 0 {
+		builder.AppendValues([]float32{0, 0, 0, 0}, []bool{true, true, false, false})
+	} else {
+		builder.AppendValues([]float32{3, 0, 3, 0}, []bool{true, false, true, false})
+	}
+	values := builder.NewArray()
+	defer values.Release()
+	return arrow.NewChunked(arrow.PrimitiveTypes.Float32, []arrow.Array{values}), nil
+}
+
+func TestPublicBoostChainMatchesLegacyCombinationModes(t *testing.T) {
+	withBoostScoreCheckedAllocator(t)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
+	for _, functionMode := range []string{"sum", "multiply"} {
+		for _, boostMode := range []string{"sum", "multiply"} {
+			t.Run(functionMode+"/"+boostMode, func(t *testing.T) {
+				boost := func(name string, weight float64) *schemapb.FunctionChainOp {
+					return executiontest.MapOpWithParams(name, "boost_score", map[string]*schemapb.FunctionParamValue{
+						"weight": {Value: &schemapb.FunctionParamValue_DoubleValue{DoubleValue: weight}},
+					})
+				}
+				combine := func(output, mode string, inputs ...string) *schemapb.FunctionChainOp {
+					args := make([]*schemapb.FunctionChainExprArg, 0, len(inputs))
+					for _, input := range inputs {
+						args = append(args, executiontest.ColumnArg(input))
+					}
+					return executiontest.MapOpWithParams(output, "num_combine", map[string]*schemapb.FunctionParamValue{
+						"mode": executiontest.StringParam(mode), "null_policy": executiontest.StringParam("skip"),
+					}, args...)
+				}
+				plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{executiontest.L0FunctionChain(
+					boost("a", 0), boost("b", 3), combine("combined", functionMode, "a", "b"), combine("$score", boostMode, "$score", "combined"),
+				)}}
+				public, err := prepareQueryNodeFunctionChainsFromPlan(plan, schema)
+				require.NoError(t, err)
+				legacy, err := legacyBoostChainRepr([]*planpb.ScoreFunction{{Weight: 0}, {Weight: 3}}, functionMode, boostMode)
+				require.NoError(t, err)
+				expected := []float32{0, 0, 0, 4}
+				aggregate := []float32{3, 0, 3}
+				if functionMode == "multiply" {
+					aggregate[0] = 0
+				}
+				for i := range aggregate {
+					expected[i] = float32(i+1) + aggregate[i]
+					if boostMode == "multiply" {
+						expected[i] = float32(i+1) * aggregate[i]
+					}
+				}
+				for _, repr := range []*chain.ChainRepr{legacy, public.l0.chain} {
+					fc, err := chain.FuncChainFromReprWithContext(repr, defaultAllocator, types.FunctionBuildContext{L0: &types.L0BuildContext{Segment: boostParitySegment{}}})
+					require.NoError(t, err)
+					df := makeBoostScoreTestDF(t, []int64{1, 2, 3, 4}, []float32{1, 2, 3, 4}, []int64{0, 1, 2, 3}, []int64{4})
+					result, err := fc.Execute(df)
+					require.NoError(t, err)
+					scores := result.Column(types.ScoreFieldName).Chunk(0).(*array.Float32)
+					require.Zero(t, scores.NullN())
+					require.Equal(t, expected, scores.Float32Values())
+					if result != df {
+						result.Release()
+					}
+					df.Release()
+				}
+			})
+		}
+	}
 }

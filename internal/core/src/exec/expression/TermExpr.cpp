@@ -33,6 +33,7 @@
 #include "common/bson_view.h"
 #include "common/type_c.h"
 #include "common/ScopedTimer.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/Element.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/JsonNumberComparison.h"
@@ -232,7 +233,7 @@ PhyTermFilterExpr::InitPkCacheOffset() {
     }
 
     cached_bits_.resize(active_count_, false);
-    segment_->search_ids(cached_bits_, *id_array, op_ctx_);
+    segment_->search_ids(cached_bits_, *id_array, op_ctx_, snapshot_);
     cached_bits_inited_ = true;
 }
 
@@ -335,21 +336,17 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
             }
             return false;
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             res[i] = executor(offset);
-        }
+        });
         processed_cursor += size;
     };
 
@@ -435,28 +432,24 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
                 processed_cursor += size;
                 return;
             }
-            bool has_bitmap_input = !bitmap_input.empty();
-            for (int i = 0; i < size; ++i) {
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
                 auto offset = i;
                 if constexpr (filter_type == FilterType::random) {
                     offset = (offsets) ? offsets[i] : i;
                 }
                 if (valid_data && !valid_data[offset]) {
                     res[i] = valid_res[i] = false;
-                    continue;
+                    return;
                 }
                 if (!HasArrayElementAt(data[offset], index)) {
                     res[i] = false;
                     valid_res[i] = false;
-                    continue;
-                }
-                if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                    continue;
+                    return;
                 }
                 auto value =
                     data[offset].template get_data_unchecked<GetType>(index);
                 res[i] = term_set->In(ValueType(value));
-            }
+            });
             processed_cursor += size;
         };
     };
@@ -536,26 +529,22 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
             }
             return std::make_pair(true, false);
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (size_t i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             res[i] = matched;
-        }
+        });
         processed_cursor += size;
     };
     int64_t processed_size;
@@ -835,31 +824,27 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                 return std::make_pair(true, terms->In(ValueType(x.value())));
             }
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (size_t i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             if (terms->Empty()) {
                 res[i] = false;
-                continue;
+                return;
             }
 
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
-            }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             res[i] = matched;
-        }
+        });
         processed_cursor += size;
     };
     int64_t processed_size;
@@ -1153,7 +1138,6 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
 
         // ── Path 1: SIMD batch (numeric, sequential, within threshold) ──
         if constexpr (filter_type == FilterType::sequential) {
@@ -1161,12 +1145,9 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
                 simd_filter_fn(data, size, res);
                 ApplyValidMask(valid_data, res, valid_res, size);
                 // Apply bitmap mask
-                if (has_bitmap_input) {
-                    for (int i = 0; i < size; ++i) {
-                        if (!bitmap_input[i + processed_cursor]) {
-                            res[i] = false;
-                        }
-                    }
+                if (!bitmap_input.empty()) {
+                    res.inplace_and(bitmap_input.view(processed_cursor, size),
+                                    size);
                 }
                 processed_cursor += size;
                 return;
@@ -1174,18 +1155,14 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
         }
 
         // ── Path 2: Per-row (string, bool, large numeric, random access) ──
-        // Check validity and bitmap first, then direct lookup without variant.
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[i + processed_cursor]) {
-                continue;
+                return;
             }
             // Direct lookup: skip variant construction
             if constexpr (std::is_same_v<T, std::string> ||
@@ -1203,7 +1180,7 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
                 res[i] = vals->In(MultiElement::ValueType(std::in_place_type<T>,
                                                           data[offset]));
             }
-        }
+        });
         processed_cursor += size;
     };
 
@@ -1250,6 +1227,53 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     return res_vec;
 }
 
+std::optional<ExprIndexRequirement>
+PhyTermFilterExpr::GetIndexRequirement() const {
+    if (expr_->column_.data_type_ == DataType::JSON &&
+        expr_->vals_.size() > 1) {
+        const auto expected_type = expr_->vals_[0].val_case();
+        for (size_t i = 1; i < expr_->vals_.size(); ++i) {
+            if (expr_->vals_[i].val_case() != expected_type) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    if (expr_->column_.data_type_ == DataType::JSON && expr_->is_in_field_) {
+        return std::nullopt;
+    }
+
+    auto data_type = expr_->column_.data_type_;
+    if (expr_->column_.element_level_) {
+        data_type = expr_->column_.element_type_;
+    }
+
+    // ARRAY type cannot use scalar index.
+    if (data_type == DataType::ARRAY) {
+        return std::nullopt;
+    }
+
+    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
+        std::all_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return val.has_float_val() && std::isnan(val.float_val());
+            })) {
+        return std::nullopt;
+    }
+
+    if (data_type == DataType::JSON &&
+        std::any_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return JsonNumericBoundRequiresPreciseInt64Comparison(val);
+            })) {
+        return std::nullopt;
+    }
+
+    auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
+    return req;
+}
+
 void
 PhyTermFilterExpr::DetermineExecPath() {
     // Validate before execution-path selection or asynchronous prefetch can
@@ -1275,47 +1299,15 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
-    if (expr_->column_.data_type_ == DataType::JSON && expr_->is_in_field_) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
-    }
-
     // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
     // index below serves this expression; see SegmentExpr::
     // FallbackToJsonStatsIfEligible().
-
-    auto data_type = expr_->column_.data_type_;
-    if (expr_->column_.element_level_) {
-        data_type = expr_->column_.element_type_;
-    }
-
-    // ARRAY type cannot use scalar index.
-    if (data_type == DataType::ARRAY) {
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
-
-    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
-        std::all_of(
-            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
-                return val.has_float_val() && std::isnan(val.float_val());
-            })) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
-    }
-
-    if (data_type == DataType::JSON &&
-        std::any_of(
-            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
-                return JsonNumericBoundRequiresPreciseInt64Comparison(val);
-            })) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
-    }
-
-    auto req = MakeIndexRequirement(RequiredReader::Predicate);
-    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndCreateIndexReader(req);
+    SelectAndCreateIndexReader(*req);
 }
 
 void

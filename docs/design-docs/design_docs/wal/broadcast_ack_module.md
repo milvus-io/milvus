@@ -51,14 +51,53 @@ Different lanes can make progress concurrently. A PChannel-level message such
 as FlushAll waits for all earlier tasks on the PChannel, including ordinary
 control copies. Later ordinary tasks in every lane wait for that ACK.
 
-An AlterReplicateConfig with `ForcePromote=true` follows the same PChannel-wide
-rule. It waits for earlier copies to finish their consuming ACKs, including
-copies still waiting for exclusive ownership or retrying an RPC. Later copies
-on every lane wait for the promotion ACK. A standby creates a replicated task
-on its first ACK. Once all promotion copies have ACKed, the coordinator takes
-one snapshot of incomplete broadcasts for repair. This ordering ensures the
-snapshot includes earlier replicated tasks even when a shard is missing.
-Earlier AckAll callbacks may still be pending.
+An AlterReplicateConfig with `ForcePromote=true` and `Ignore=false` is the
+exception. It still needs its own exclusive callback and cannot pass a
+previous promotion or a poisoned predecessor. The dispatcher checks the
+owner's poison state even while other consumers retain handles and the
+exclusive callback has yet to fire. It can pass other unfinished ACKs, including a replayed
+FlushAll or legacy CommitImport. Otherwise a BARRIER waiting for a collection
+DataView could prevent promotion from repairing the collection's missing shards.
+
+1. At dispatch, snapshot immutable messages for every unfinished earlier
+   replicated copy under the queue lock, in WAL order. Include copies whose
+   exclusive callbacks have not fired. Work behind the BARRIER may be waiting
+   for a flush and may never have contacted the coordinator.
+2. Inside persistence admission, recheck tasks under `ackTaskMu`. Skip
+   completed copies and stop promotion on a poisoned predecessor. Clone
+   every included owner under the lock. Release the lock before calling
+   the dedicated `Observe` RPC. Normally one batch suffices. Split larger
+   backlogs at 4 MiB of estimated message sizes, sending an oversized
+   message alone. Release all clones when the RPC returns, before retry
+   backoff, or immediately if a poisoned predecessor aborts the batch.
+   Resume at the failed batch and recheck its entries. Once all copies
+   have been observed or completed, recheck every unfinished predecessor
+   (observed or non-replicated) for poisoning before each consuming
+   promotion ACK attempt.
+3. Publish consuming ACK completion under the queue lock before releasing
+   the owner. A concurrent observation still holds its clone, so finalization,
+   checkpoint advancement past that copy and tombstone GC wait for the RPC.
+   An observation records only the WAL position. BARRIER keeps its
+   FlushBarrier through consuming ACK retries.
+4. Completing the promotion ACK removes only its own gate. A replayed
+   FlushAll continues to gate all later ordinary copies on the PChannel,
+   including supplements on other VChannels, until its consuming ACK.
+
+Rolling upgrades fail closed. Older coordinators return `Unimplemented`
+for `Observe`, so an observation cannot consume a copy. ForcePromote waits
+until all pending copies are observed or consumed. Upgrade coordinators
+first, including failover targets, to keep ForcePromote available. Ordinary
+ACKs retain their existing behavior. Downgrading coordinators is unsafe
+while unfinished etcd tasks carry `observed_checkpoints` or a superseded ForcePromote has
+`Ignore=true`. Let those tasks reach durable TOMBSTONE first.
+
+Once all promotion copies ACK, the coordinator can distinguish missing shards
+from observed copies awaiting consumption. It persists `Ignore=true` on
+superseded configurations, supplements missing copies in ascending
+BroadcastID order, and waits for every pre-promotion task to reach durable
+TOMBSTONE. See
+[ForcePromote repair](../../../agent_guides/streaming-system/coordination/broadcaster.md#forcepromote-repair)
+for persistence, callback ordering and recovery.
 
 This order applies to every ACK mode. Rename can change collection resource
 keys while keeping the same VChannel. Even an empty local ManualFlush behind a
@@ -83,7 +122,7 @@ and shutdown context. Coordinator-owned imports and CChannel copies skip it.
 Its presence depends on the historical CommitImport header, independently of
 ACK mode. See [Import commit ownership](#8-import-commit-ownership).
 
-Each attempt enters writer persistence admission before either RPC. Every RPC
+Each attempt enters writer persistence admission before sending any RPC. Every RPC
 error retries while the attempt context is live. Drain closes admission to new
 attempts and waits for admitted work. If the grace period cancels the attempt,
 even a late successful response leaves the fence and owner for replay.
@@ -206,8 +245,9 @@ receiving VChannel's local WAL position without pinning a DataView or
 blocking suffix flushes. Neither operation has an AckOnce callback. In
 particular a replicated truncate can ACK before collection publication.
 Compaction checks `broadcast.HasPendingBroadcast` for TruncateCollection on
-the collection. The broadcaster tracks each BroadcastID from registration
-(first ACK on a standby) through durable TOMBSTONE, rebuilding the index on
+the collection. The broadcaster's `pendingBroadcastIndex` tracks each
+BroadcastID from registration (first observation or consuming ACK on a
+standby) through durable TOMBSTONE, rebuilding the index on
 recovery. Completing one truncate leaves any overlapping truncate active.
 
 CChannel orders conflicting AckAll callbacks, so earlier CommitImport

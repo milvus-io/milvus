@@ -31,6 +31,7 @@
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
 #include "storage/EntryStreamUtils.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/FileWriter.h"
 #include "storage/LoadConfig.h"
@@ -55,19 +56,19 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
         old_window_ = storage::LoadFieldDataReadWindowSizeBytes();
         old_file_workers_ =
             storage::LocalFileIOPool::GetInstance().GetWorkerCount();
-        old_slots_ =
-            storage::LoadAdmissionController::GetInstance().CapacitySlots();
+        old_slots_ = cachinglayer::LoadAdmissionController::GetInstance()
+                         .CapacitySlots();
         storage::SetLoadAsyncReadEnabled(false);
-        old_budget_ =
-            storage::LoadAdmissionController::GetInstance().CapacityBytes();
-        storage::LoadAdmissionController::SetLoadTransientBudgetBytes(1);
+        old_budget_ = cachinglayer::LoadAdmissionController::GetInstance()
+                          .CapacityBytes();
+        cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(1);
     }
 
     void
     TearDown() override {
-        storage::LoadAdmissionController::SetLoadTransientBudgetBytes(
+        cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(
             old_budget_);
-        storage::LoadAdmissionController::GetInstance().SetCapacitySlots(
+        cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(
             old_slots_);
         storage::SetLoadAsyncReadEnabled(old_async_);
         storage::SetLoadFieldDataReadWindowSizeBytes(old_window_);
@@ -181,19 +182,20 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
 
 TEST_F(SegmentResourceEstimatorTest, SharedReadLimitUsesSlotsAndByteBudget) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacitySlots(2);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     storage::SetLoadFieldDataReadWindowSizeBytes(1);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes,
               2 * FieldDataLoadBatchTargetBytes());
     storage::SetLoadFieldDataReadWindowSizeBytes(64LL << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes, 256ULL << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().disk_bytes, 0);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(48ULL << 20);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(48ULL
+                                                                       << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes, 48ULL << 20);
     admission.SetCapacitySlots(0);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes,
               std::numeric_limits<uint64_t>::max());
 }
@@ -798,7 +800,7 @@ TEST_F(SegmentResourceEstimatorTest, MmapTextBuildReservesHeapSourceOnce) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     auto* mmap = input->mutable_schema()->add_properties();
@@ -826,7 +828,7 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     input->mutable_schema()->mutable_fields(0)->set_name("pk");
@@ -879,7 +881,7 @@ TEST_F(SegmentResourceEstimatorTest, CapturedManifestStatsAreNotLoadPaths) {
 
 TEST_F(SegmentResourceEstimatorTest,
        BM25SkippingOnlyAppliesToStatelessEstimates) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     for (const bool function_output : {false, true}) {
         for (const bool prefer_raw : {false, true}) {
             proto::cgo::BatchLoadResourceRequest request;
@@ -1097,7 +1099,7 @@ TEST_F(SegmentResourceEstimatorTest, InterimFallbackExcludesUnrelatedSources) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffPreservesIndexEncryptionState) {
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     auto* pk = input->mutable_schema()->add_fields();
@@ -1173,8 +1175,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffLoadsOnlyChangedBinlogProjection) {
 
 TEST_F(SegmentResourceEstimatorTest, SinglePlanCapsScratchButNotNewResources) {
     const uint64_t budget = FieldDataLoadBatchTargetBytes();
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     for (const bool mmap : {false, true}) {
         for (const int files : {1, 16}) {
             proto::cgo::BatchLoadResourceRequest request;
@@ -1377,7 +1379,7 @@ TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
@@ -1475,7 +1477,7 @@ TEST_F(SegmentResourceEstimatorTest,
 
 TEST_F(SegmentResourceEstimatorTest,
        DisjointProjectionsShareResidencyNotScratch) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     for (const bool fallback : {false, true}) {
         for (const int mmap_mode : {0, 1, 2}) {
@@ -1757,7 +1759,7 @@ TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {
 
 TEST_F(SegmentResourceEstimatorTest,
        MembershipFallbackDeduplicatesDescriptors) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000000);
@@ -2095,7 +2097,7 @@ TEST_F(SegmentResourceEstimatorTest, OversizedFieldTasksAreIndependent) {
 TEST_F(SegmentResourceEstimatorTest, SyncReadDemandIsUncapped) {
     const auto target = FieldDataLoadBatchTargetBytes();
     const auto budget = target / 4;
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment =
         AddFieldSegment(request, proto::schema::Int64, target / 8, 10, 2);
@@ -2347,10 +2349,10 @@ TEST_F(SegmentResourceEstimatorTest, ReportsCostsPerSegment) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, ReadDemandCanExceedExecutorBound) {
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     const auto bytes = 2 * FieldDataLoadBatchTargetBytes();
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(0);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(0);
     const auto workers = ThreadPools::GetLoadExecutorWorkers();
     const auto count = workers + 2;
     auto* segment = AddFieldSegment(request, proto::schema::Int64, bytes);
@@ -2364,7 +2366,7 @@ TEST_F(SegmentResourceEstimatorTest, ReadDemandCanExceedExecutorBound) {
 
 TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesWriterExecutor) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacitySlots(3);
     storage::LocalFileIOPool::GetInstance().Configure(1);
     proto::cgo::BatchLoadResourceRequest request;
@@ -2399,7 +2401,7 @@ TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesWriterExecutor) {
 
 TEST_F(SegmentResourceEstimatorTest, AsyncReadDemandIndependentOfSlots) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacityBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     constexpr uint64_t bytes = 1000;

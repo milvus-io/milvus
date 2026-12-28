@@ -1906,7 +1906,7 @@ TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
     // Explicit context mode must survive the opposite global rollout setting.
     milvus::storage::SetLoadAsyncReadEnabled(!use_async);
     OpContext operation;
-    operation.runtime_load_priority = proto::common::LoadPriority::LOW;
+    operation.runtime_load_priority = LoadSchedulingPriority::Low;
     Load("disable", &operation, use_async);
     EXPECT_EQ(load_index_->Count(), data_.size());
     EXPECT_FALSE(load_index_->GetShreddingFields("/int").empty());
@@ -1982,7 +1982,7 @@ TEST_F(JsonKeyStatsUploadLoadTest,
     BuildAndUpload();
     const auto original_files = index_files_;
     const auto original_fs = fs_;
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(1);
     auto restore =
@@ -2026,7 +2026,7 @@ TEST_F(JsonKeyStatsUploadLoadTest,
 }
 
 TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(1);
     auto restore =
@@ -2106,7 +2106,7 @@ TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
             ASSERT_TRUE(footer->WaitForSizeCall());
         }
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
+            admission.TryAcquire({0, 1}, LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

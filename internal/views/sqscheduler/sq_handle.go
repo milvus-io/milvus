@@ -55,6 +55,8 @@ type SQHandle struct {
 	meta              SQMeta
 	closed            bool
 	rank              uint64
+	narrow            bool // fixed at submission, even if execution capacity changes
+	started           bool // includes NQ followers that still have a queue budget
 	cpu, gpu          handleLane
 	run               *handleExecution
 	stages            []*stageRequest // current stage per independent branch

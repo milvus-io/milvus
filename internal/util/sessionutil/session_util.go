@@ -136,6 +136,7 @@ type SessionRaw struct {
 	IndexEngineVersion       IndexEngineVersion `json:"IndexEngineVersion,omitempty"`
 	ScalarIndexEngineVersion IndexEngineVersion `json:"ScalarIndexEngineVersion,omitempty"`
 	IndexNonEncoding         bool               `json:"IndexNonEncoding,omitempty"`
+	ShardSplitCapable        bool               `json:"ShardSplitCapable,omitempty"`
 	LeaseID                  *clientv3.LeaseID  `json:"LeaseID,omitempty"`
 
 	HostName     string                          `json:"HostName,omitempty"`
@@ -238,6 +239,12 @@ func WithScalarIndexEngineVersion(minimal, current, maximum int32) SessionOption
 func WithIndexNonEncoding() SessionOption {
 	return func(session *Session) {
 		session.IndexNonEncoding = true
+	}
+}
+
+func WithShardSplitCapable() SessionOption {
+	return func(session *Session) {
+		session.ShardSplitCapable = true
 	}
 }
 

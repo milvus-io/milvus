@@ -19,21 +19,33 @@ package ddl
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message.BroadcastResultCreateIndexMessageV2) error {
-	index := result.Message.MustBody().FieldIndex
-	if err := c.IndexMeta.CreateIndex(ctx, model.UnmarshalIndexModel(index)); err != nil {
+	fieldIndex := result.Message.MustBody().FieldIndex
+	idx := model.UnmarshalIndexModel(fieldIndex)
+	if index.IsPKIndex(idx) {
+		// The state of a primary key index is the decision of every data
+		// vchannel at the CreateIndex. The callback reads only the broadcast
+		// result, so a retry writes the same state, on a secondary too.
+		idx.State, idx.FailReason = index.PKIndexStateOf(result.Results)
+	}
+	if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
 		return err
 	}
-	if err := qvresource.PublishIndexes(ctx, index.IndexInfo.CollectionID); err != nil {
+	if index.IsPKIndex(idx) && idx.State == commonpb.IndexState_Failed && c.NotifyPKIndexFailed != nil {
+		c.NotifyPKIndexFailed(ctx, idx.CollectionID, idx.IndexID)
+	}
+	if err := qvresource.PublishIndexes(ctx, fieldIndex.IndexInfo.CollectionID); err != nil {
 		return err
 	}
 	select {
-	case c.NotifyIndexChan <- index.IndexInfo.CollectionID:
+	case c.NotifyIndexChan <- fieldIndex.IndexInfo.CollectionID:
 	default:
 	}
 	return nil

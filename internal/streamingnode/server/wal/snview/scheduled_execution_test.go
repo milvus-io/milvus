@@ -44,10 +44,7 @@ func (s observedGrowingSegment) Search(ctx context.Context, req *segcore.SearchR
 }
 
 func TestScheduledGrowingSearchBatch(t *testing.T) {
-	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
-	oldRatio := ratio.SwapTempValue("1")
-	defer ratio.SwapTempValue(oldRatio)
-	cfg := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
+	cfg := &paramtable.Get().QueryNodeCfg.SearchPoolSize
 	old := cfg.SwapTempValue("1")
 	defer cfg.SwapTempValue(old)
 	initcore.InitExecExpressionFunctionFactory()

@@ -710,3 +710,171 @@ TEST_F(SealedSegmentRegexQueryTest, RegexQueryOnUnsupportedIndex) {
     ASSERT_TRUE(final[3]);
     ASSERT_TRUE(final[4]);
 }
+
+namespace {
+
+std::vector<std::string_view>
+Utf8Chars(std::string_view text) {
+    std::vector<std::string_view> chars;
+    for (size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const size_t width = lead < 0x80   ? 1
+                             : lead < 0xE0 ? 2
+                             : lead < 0xF0 ? 3
+                                           : 4;
+        const auto n = std::min(width, text.size() - i);
+        chars.push_back(text.substr(i, n));
+        i += n;
+    }
+    return chars;
+}
+
+// LIKE over valid UTF-8: '%' matches any characters, '_' exactly one
+// character, and '\' makes the next character literal.
+bool
+ReferenceLike(std::string_view pattern, std::string_view value) {
+    enum class Token { kLiteral, kOne, kAny };
+    std::vector<std::pair<Token, std::string_view>> tokens;
+    const auto pattern_chars = Utf8Chars(pattern);
+    for (size_t i = 0; i < pattern_chars.size(); ++i) {
+        const auto c = pattern_chars[i];
+        if (c == "\\") {
+            tokens.emplace_back(Token::kLiteral, pattern_chars.at(++i));
+        } else if (c == "%") {
+            tokens.emplace_back(Token::kAny, c);
+        } else if (c == "_") {
+            tokens.emplace_back(Token::kOne, c);
+        } else {
+            tokens.emplace_back(Token::kLiteral, c);
+        }
+    }
+    const auto chars = Utf8Chars(value);
+    // matched[j]: the tokens so far match exactly chars [0, j).
+    std::vector<bool> matched(chars.size() + 1, false);
+    matched[0] = true;
+    for (const auto& [token, text] : tokens) {
+        std::vector<bool> next(chars.size() + 1, false);
+        for (size_t j = 0; j <= chars.size(); ++j) {
+            if (token == Token::kAny) {
+                next[j] = matched[j] || (j > 0 && next[j - 1]);
+            } else if (j > 0) {
+                next[j] = matched[j - 1] &&
+                          (token == Token::kOne || chars[j - 1] == text);
+            }
+        }
+        matched = std::move(next);
+    }
+    return matched.back();
+}
+
+std::string
+JsonQuoted(std::string_view text) {
+    std::string quoted = "\"";
+    for (const char c : text) {
+        if (c == '"' || c == '\\') {
+            quoted += '\\';
+            quoted += c;
+        } else if (c == '\n') {
+            quoted += "\\n";
+        } else {
+            quoted += c;
+        }
+    }
+    return quoted + "\"";
+}
+
+}  // namespace
+
+// LIKE on raw VARCHAR values and JSON string values of sealed and growing
+// segments.
+TEST(LikeExprTest, RawValuesMatchReference) {
+    const std::vector<std::string> values = {
+        "",           "a",          "b",           "ab",
+        "abc",        "aXc",        "a%c",         "a_c",
+        "a\\c",       "%",          "_",           "\\",
+        "%%",         "__",         "D",           "Dh",
+        "Dxh",        "DhD",        "Dhh",         "D日h",
+        "Déh",        "dh",         "S",           "Su",
+        "Sxu",        "Sxux",       "S日u",        "S日日u",
+        "Sxv",        "日",         "日本",        "日本語",
+        "本日",       "é",          "eé",          "x日y",
+        "100%",       "100_",       "10%_off",     "10%xoff",
+        "😀",          "a😀c",        "😀😀",          "a\nc",
+        "abcabc",     "aaa",        "Dhxh",        "SxuDh",
+        "日本語日本", "ééé",        "xxa日c",      "Sxua",
+        "ééDxh",      "bbbbbbba_c", "bbbbbbbba_c", "日本語xa日c",
+    };
+    const std::vector<std::string> patterns = {
+        "",          "%",      "%%",    "_",     "__",     "___",
+        "_%",        "%_",     "%_%",   "a%",    "%c",     "%b%",
+        "a%c",       "a_c",    "a__c",  "a\\%c", "a\\_c",  "\\%",
+        "\\_",       "\\\\",   "%\\%%", "%\\_%", "a\\\\c", "%\\\\%",
+        "D%h",       "S_u%",   "S_u",   "S%u",   "日%",    "%語",
+        "_本%",      "%本_",   "日_語", "a_c%",  "%a%a%",  "10\\%\\_off",
+        "10\\%_off", "100\\%", "_😀%",   "%😀",    "D%h%h",  "%x%",
+        "S_u%D_",    "é%",     "%é_",   "%a_c%", "%a_%",   "%_c%",
+        "%a__c%",    "%日_%",  "%é_h%", "%x_y%", "%D_h%",  "%S_u%D_%",
+        "%\\%_%",    "%😀_%",
+    };
+    auto schema = GenTestSchema();
+    const auto n = static_cast<int64_t>(values.size());
+    auto raw_data = DataGen(schema, n, 42);
+    auto* str_col = raw_data.raw_->mutable_fields_data()
+                        ->at(0)
+                        .mutable_scalars()
+                        ->mutable_string_data()
+                        ->mutable_data();
+    auto* json_col = raw_data.raw_->mutable_fields_data()
+                         ->at(2)
+                         .mutable_scalars()
+                         ->mutable_json_data()
+                         ->mutable_data();
+    for (int64_t i = 0; i < n; ++i) {
+        str_col->at(i) = values[i];
+        json_col->at(i) = "{\"s\":" + JsonQuoted(values[i]) + "}";
+    }
+    auto sealed = CreateSealedWithFieldDataLoaded(schema, raw_data);
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    growing->PreInsert(n);
+    growing->Insert(0,
+                    n,
+                    raw_data.row_ids_.data(),
+                    raw_data.timestamps_.data(),
+                    std::make_shared<InsertRecordProto>(*raw_data.raw_));
+    const std::vector<std::pair<std::string, const SegmentInternalInterface*>>
+        segments = {{"sealed", sealed.get()}, {"growing", growing.get()}};
+
+    for (auto pattern : patterns) {
+        for (const auto json : {false, true}) {
+            const auto& meta =
+                schema->operator[](FieldName(json ? "json" : "str"));
+            auto column_info =
+                test::GenColumnInfo(meta.get_id().get(),
+                                    json ? proto::schema::DataType::JSON
+                                         : proto::schema::DataType::VarChar,
+                                    false,
+                                    false);
+            if (json) {
+                column_info->add_nested_path("s");
+            }
+            auto unary_range_expr =
+                test::GenUnaryRangeExpr(OpType::Match, pattern);
+            unary_range_expr->set_allocated_column_info(column_info);
+            auto expr = test::GenExpr();
+            expr->set_allocated_unary_range_expr(unary_range_expr);
+            auto parsed = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, ProtoParser(schema).ParseExprs(*expr));
+            for (const auto& [name, segment] : segments) {
+                const auto result =
+                    ExecuteQueryExpr(parsed, segment, n, MAX_TIMESTAMP);
+                ASSERT_EQ(static_cast<int64_t>(result.size()), n);
+                for (int64_t i = 0; i < n; ++i) {
+                    const bool matched = result[i];
+                    EXPECT_EQ(matched, ReferenceLike(pattern, values[i]))
+                        << name << (json ? " json" : " varchar") << " LIKE '"
+                        << pattern << "' on '" << values[i] << "'";
+                }
+            }
+        }
+    }
+}

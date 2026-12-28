@@ -26,15 +26,18 @@ import "C"
 
 import (
 	"context"
+	"strconv"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -59,17 +62,23 @@ func EstimateIndexLoadResource(ctx context.Context, field *schemapb.FieldSchema,
 }
 
 func EstimateIndexLoadResourceWithRunner(_ context.Context, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, runner Runner) (IndexResourceUsage, error) {
-	if field == nil {
-		return IndexResourceUsage{}, merr.WrapErrServiceInternalMsg("field schema is nil")
-	}
-	if index == nil {
-		return IndexResourceUsage{}, merr.WrapErrServiceInternalMsg("field index info is nil")
-	}
-
 	info, err := buildCLoadIndexInfo(field, index)
 	if err != nil {
 		return IndexResourceUsage{}, err
 	}
+	return estimateIndexLoadResource(info, runner)
+}
+
+// EstimatePreparedIndexLoadResource uses the node-local index parameters already captured by the plan.
+func EstimatePreparedIndexLoadResource(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) (IndexResourceUsage, error) {
+	info, err := indexLoadInfo(field, index, true)
+	if err != nil {
+		return IndexResourceUsage{}, err
+	}
+	return estimateIndexLoadResource(info, nil)
+}
+
+func estimateIndexLoadResource(info *cgopb.LoadIndexInfo, runner Runner) (IndexResourceUsage, error) {
 	marshaled, err := proto.Marshal(info)
 	if err != nil {
 		return IndexResourceUsage{}, err
@@ -114,6 +123,16 @@ func consumeCStatus(status *C.CStatus) error {
 }
 
 func buildCLoadIndexInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) (*cgopb.LoadIndexInfo, error) {
+	return indexLoadInfo(field, index, false)
+}
+
+func indexLoadInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, prepared bool) (*cgopb.LoadIndexInfo, error) {
+	if field == nil {
+		return nil, merr.WrapErrServiceInternalMsg("field schema is nil")
+	}
+	if index == nil {
+		return nil, merr.WrapErrServiceInternalMsg("field index info is nil")
+	}
 	indexParams := funcutil.KeyValuePair2Map(index.GetIndexParams())
 	delete(indexParams, common.MmapEnabledKey)
 
@@ -121,16 +140,19 @@ func buildCLoadIndexInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexI
 	if indexType == "" {
 		return nil, merr.WrapErrServiceInternalMsg("index type is empty")
 	}
-	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
-		if err := indexparams.SetDiskIndexLoadParams(paramtable.Get(), indexParams, index.GetNumRows()); err != nil {
+	if !prepared {
+		// TODO: Share node-local parameter injection with segments.prepareIndexLoadParams.
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+			if err := indexparams.SetDiskIndexLoadParams(paramtable.Get(), indexParams, index.GetNumRows()); err != nil {
+				return nil, err
+			}
+		}
+		if indexType == indexparamcheck.IndexBitmap {
+			indexparams.SetBitmapIndexLoadParams(paramtable.Get(), indexParams)
+		}
+		if err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParams); err != nil {
 			return nil, err
 		}
-	}
-	if indexType == indexparamcheck.IndexBitmap {
-		indexparams.SetBitmapIndexLoadParams(paramtable.Get(), indexParams)
-	}
-	if err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParams); err != nil {
-		return nil, err
 	}
 	if _, ok := indexParams[common.WarmupKey]; !ok {
 		if warmupPolicy := getIndexWarmupPolicy(field, index); warmupPolicy != "" {
@@ -183,4 +205,46 @@ func indexResourceUsageFromC(estimate *C.LoadResourceRequest) IndexResourceUsage
 		FinalDiskBytes:   uint64(estimate.final_disk_cost),
 		HasRawData:       bool(estimate.has_raw_data),
 	}
+}
+
+// IndexRequiresGPU accounts for load-time CPU overrides on CAGRA indexes.
+func IndexRequiresGPU(indexParams []*commonpb.KeyValuePair) bool {
+	return indexRequiresGPU(indexParams, false)
+}
+
+// PreparedIndexRequiresGPU uses the plan's CAGRA override even if the live configuration has changed.
+func PreparedIndexRequiresGPU(indexParams []*commonpb.KeyValuePair) bool {
+	return indexRequiresGPU(indexParams, true)
+}
+
+func indexRequiresGPU(indexParams []*commonpb.KeyValuePair, prepared bool) bool {
+	indexParamMap := funcutil.KeyValuePair2Map(indexParams)
+	indexType := indexParamMap[common.IndexTypeKey]
+
+	switch indexType {
+	case "GPU_CAGRA", "GPU_CUVS_CAGRA":
+	case "GPU_BRUTE_FORCE", "GPU_CUVS_BRUTE_FORCE",
+		"GPU_IVF_FLAT", "GPU_CUVS_IVF_FLAT",
+		"GPU_IVF_PQ", "GPU_CUVS_IVF_PQ":
+		return true
+	default:
+		return false
+	}
+
+	if !prepared {
+		if err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParamMap); err != nil {
+			mlog.Warn(context.TODO(), "failed to append prepare load params for gpu index resource check",
+				mlog.String("indexType", indexType),
+				mlog.Err(err))
+		}
+	}
+
+	adaptForCPU, ok := indexParamMap["adapt_for_cpu"]
+	if ok {
+		enabled, err := strconv.ParseBool(adaptForCPU)
+		if err == nil && enabled {
+			return false
+		}
+	}
+	return true
 }

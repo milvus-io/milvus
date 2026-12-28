@@ -182,11 +182,11 @@ func (w *roWALAdaptorImpl) closeReader() {
 		if w.readViews != nil {
 			w.readViews.StopQueryAcquisition()
 		}
-	} else {
-		w.forceCancelAfterGracefulTimeout()
 	}
+	cancelAvailable := w.forceCancelAfterGracefulTimeout()
 	w.stopFollowing()
 	w.lifetime.Wait()
+	cancelAvailable()
 	if w.readViews != nil {
 		w.readViews.CloseForHandoff()
 	}
@@ -229,15 +229,20 @@ func (w *roWALAdaptorImpl) closeReader() {
 
 const walCloseGrace = 3 * time.Second
 
-// forceCancelAfterGracefulTimeout forces to cancel the context after the graceful timeout.
-func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() {
+// forceCancelAfterGracefulTimeout schedules availableCancel after walCloseGrace
+// and returns a cancel function that stops the timer and cancels immediately.
+func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() func() {
 	if w.availableCtx.Err() != nil {
-		return
+		return func() {}
 	}
-	time.AfterFunc(walCloseGrace, func() {
+	timer := time.AfterFunc(walCloseGrace, func() {
 		// perform a force cancel to avoid resource leak.
 		w.availableCancel()
 	})
+	return func() {
+		timer.Stop()
+		w.availableCancel()
+	}
 }
 
 func (w *roWALAdaptorImpl) TransformLog() wal.TransformLogAccesser {

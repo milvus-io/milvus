@@ -27,12 +27,12 @@ Explore is a separate layout: local temporary manifests live under
 - Writers use shared layout helpers: `storage.SegmentManifestBasePath`,
   `SegmentPartitionBasePath`, and the binlog/index helpers in `metautil`.
 - Primary key index objects live under
-  `minio.rootPath/pk_index/<collectionID>/<vchannel>/`: manifest bodies in
+  `minio.rootPath/pk_index/<collectionID>/<indexID>/<vchannel>/`: manifest bodies in
   `manifest/<version>-<uuid>.pb` and SSTs in `sst/<id>.sst`. All writers, the
-  manifest service and its GC build these keys with
+  manifest service, compaction, and its GC build these keys with
   `internal/pkindex/objpath.go`. `pk_index` is `common.PKIndexPath` and is
   listed in `InternalStorageRootSegments`. The manifest pointers are meta kv
-  keys under `pkindex-meta/manifest/`, built by
+  keys under `pkindex-meta/manifest/<collectionID>/<indexID>/<vchannel>`, built by
   `internal/datacoord/pkindex/manifest`. A flush also reads the streaming
   coordinator key `streamingcoord-meta/wal-topology/<pchannel>`, built by
   `TopologyKey` in `internal/metastore/kv/streamingcoord`.
@@ -203,12 +203,10 @@ The primary key index engine uses sibling `gen-N`, `staged-N`, and `retired-N`
 directories. `generationDir` creates the generation path and
 `existingGenerations` discovers it using the same `gen-` prefix. Engine `Open`
 does not migrate earlier generation directory names. The streaming-node
-primary key index stores per-vchannel local state under
-`<localStorage.path>/pk_index/_streaming/<vchannel>/{engine,sst}` (reserved
+primary key index stores per-vchannel, per-index local state under
+`<localStorage.path>/pk_index/_streaming/<vchannel>/<indexID>/{engine,sst}` (reserved
 under `common.PKIndexPath`, separate from `_compaction` and numeric collection
-directories). `pkindex.openIndex` currently removes leftover local `engine/`
-and `sst/` directories before opening an empty index; production recovery
-wiring remains follow-up work. These local names do not change the complete object keys built
+directories). These local names do not change the complete object keys built
 by `internal/pkindex/objpath.go`.
 
 The official Docker Compose and embedded standalone launchers run Milvus as the
@@ -313,11 +311,13 @@ behavior.
 - Therefore an uncommitted stats file inside a live V3 segment is not guaranteed
   to be reclaimed by DataCoord's orphan scan.
 - Primary key index: only the GC in `internal/datacoord/pkindex/gc` deletes
-  under `pk_index/`. It finds a vchannel only through its manifest pointer,
-  and keeps the manifest bodies of the retention and the SSTs that they
-  reference. The other orphan scans do not enter `pk_index/`. Nothing deletes
-  a `pk_index/<collectionID>/` prefix after a collection drop, or the objects
-  of a vchannel whose first manifest commit never succeeded.
+  under `pk_index/`. Per-vchannel GC finds live vchannels through their manifest
+  pointers and keeps the manifest bodies in the retention window and the SSTs
+  they reference. Whole-index GC (`index_gc.go`) scans manifest pointers and
+  `pk_index/<collectionID>/<indexID>/` prefixes, dropping pointers (and
+  notifying compaction via `Observer.ManifestDropped`) and deleting all objects
+  of deleted/missing indexes and dropped collections after their configured GC
+  tolerances. The other orphan scans do not enter `pk_index/`.
 - Legacy `R/M/insert_log` orphan/LOB layouts and old Explore temporary paths
   have separate cleanup gaps. Do not claim this PR repairs all such leftovers.
   Startup cannot recover indexes hidden with an old container's CWD.
@@ -403,15 +403,26 @@ owns bundle layouts, credentials and relocation.
   snapshots retain original paths.
 - Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
   PB delta/stats/BM25 supplements, never a segment-directory walk. Export
-  selects vector/scalar index artifacts from Avro IndexFiles alone (including an
-  empty inventory); non-external Restore retains manifest index fallback when
-  Avro IndexFiles is empty and ManifestHasIndex is not false. Missing
+  selects vector/scalar index artifacts from Avro `IndexFiles` for Avro-backed
+  segments, resolves deferred manifest indexes against `BuildIds` when
+  `IndexFilesFromManifest` is true, and selects live native manifest index
+  artifacts for inline V3 segments when `IndexFilesFromManifest` is false.
+  Non-external Restore resolves deferred manifest indexes when
+  `IndexFilesFromManifest` is true and retains manifest index fallback when
+  Avro `IndexFiles` is empty and `ManifestHasIndex` is not false. Missing
   references/read failures fail closed; they do not enable LIST fallback.
 - External Collection Restore also uses the pinned inventory. Before normalization,
   it excludes native references carrying a valid URI scheme and preserves them
   in the copied manifest. The manifest object and snapshot-selected indexes still
   copy. This is reference provenance, not a bucket-equality test; no directory walk
   supplies additional objects.
+- Small snapshots may store their self-describing payload inline in MetaKV under
+  `datacoord-meta/snapshot-payload/<collectionID>/<snapshotID>` (catalog record
+  marks `storage_mode = MetaKV`). When a reader needs an S3 location (for
+  example Export or external copy), DataCoord materializes a read-only S3 copy
+  under the standard snapshot manifest prefix and records `s3_materialized = true`;
+  `DropSnapshot` and GC own deleting both the MetaKV payload and any materialized
+  S3 directory.
 - Validate raw external URI ownership before key deduplication. Destination
   keys remain literal. Per-segment source/destination conflicts fail before that
   segment writes; there is no task/job-wide preparation barrier.

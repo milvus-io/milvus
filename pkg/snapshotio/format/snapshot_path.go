@@ -539,6 +539,14 @@ func RewriteSegmentFilePaths(
 	return nil
 }
 
+// RewriteTextIndexPaths rewrites text index file references on a segment.
+func RewriteTextIndexPaths(segment *datapb.SegmentDescription, rewrite SegmentPathRewriteFunc) error {
+	if segment == nil {
+		return nil
+	}
+	return rewriteTextIndexPaths(segment.GetTextIndexFiles(), segment.GetSegmentId(), rewrite)
+}
+
 func rewriteFieldBinlogPaths(fieldBinlogs []*datapb.FieldBinlog, fileType string, segmentID int64, rewrite SegmentPathRewriteFunc) error {
 	for fieldIdx, fieldBinlog := range fieldBinlogs {
 		if fieldBinlog == nil {
@@ -729,6 +737,16 @@ func RebaseSelfContainedSnapshotSegments(
 			return rebaser.rebasePath(src), nil
 		}); err != nil {
 			return err
+		}
+		if !includeManifestOwned {
+			// StorageV3 text index stats typically store full object paths
+			// (<base>/_stats/text_index.<fieldID>/...); rebase oldRoot-prefixed
+			// paths while keeping manifest-relative filenames unchanged.
+			if err := RewriteTextIndexPaths(segment, func(src, _ string) (string, error) {
+				return rebaser.rebasePath(src), nil
+			}); err != nil {
+				return err
+			}
 		}
 		rebasedManifest, err := rebaser.rebaseManifestPath(segment.GetManifestPath())
 		if err != nil {

@@ -50,11 +50,11 @@ CheckBitmapCache(bool offset_cache) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    std::vector<int32_t> priorities;
+    std::vector<LoadSchedulingPriority> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<
             std::unique_ptr<BitmapPostingStorage<std::string, Posting>>> {
-        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
+        priorities.push_back(ctx->runtime_load_priority.value());
         BitmapPostingMap<std::string, Posting> postings;
         if constexpr (std::is_same_v<Posting, roaring::Roaring>) {
             postings["apple"].add(0);
@@ -110,9 +110,9 @@ CheckBitmapCache(bool offset_cache) {
     };
     auto index = make_index();
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = 0;
+    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = 1;
+    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto first = index->CreateReader(&first_ctx);
     EXPECT_EQ(first->Count(), 2);
     EXPECT_TRUE(priorities.empty());
@@ -140,7 +140,9 @@ CheckBitmapCache(bool offset_cache) {
     EXPECT_EQ(predicates->In(1, &key).count(), 1);
     EXPECT_EQ(predicates->NotIn(1, &key).count(), 0);
     EXPECT_EQ(predicates->Range(key, CompareOp::NotEqual).count(), 0);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     EXPECT_EQ(first_ctx.storage_usage.scanned_total_bytes.load(),
               scanned_bytes);
     index.reset();
@@ -152,7 +154,9 @@ CheckBitmapCache(bool offset_cache) {
     const auto* nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 1);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(priorities,
+              (std::vector<LoadSchedulingPriority>{
+                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
     index.reset();
     second.reset();
     EXPECT_TRUE(slot_lifetime.expired());
@@ -383,6 +387,44 @@ TEST(BitmapIndexReaderTest, ProvidesVarcharQueries) {
                   reader.get()),
               nullptr);
     EXPECT_NE(dynamic_cast<const IPatternMatchReader*>(reader.get()), nullptr);
+}
+
+TEST(BitmapIndexReaderTest, OffsetCacheBooleanParams) {
+    ScalarTestData<int32_t> data({7, 8, 7});
+    const ScalarTestInput<int32_t> input(data);
+    const auto& builder =
+        ScalarReaderBackends().Get<int32_t>("BitmapInt32NonNull");
+    auto artifact = builder.Build(input.View(), {.row_count = 3});
+    const auto packed = SerializeV3(*artifact);
+    auto check = [&](const Config& params, bool enabled) {
+        SCOPED_TRACE(params.dump());
+        BackendCatalog catalog;
+        catalog.Add<int32_t>({.name = "bitmap",
+                              .family = families::kBitmap,
+                              .load_params = params});
+        const auto& backend = catalog.Get<int32_t>("bitmap");
+        EXPECT_EQ(backend.DeriveCaps().cheap_value_lookup, enabled);
+        const auto storage =
+            OpenV3Storage<BitmapIndexLoader, int32_t, TargetBitmap>(
+                backend, packed, {.row_count = 3});
+        ASSERT_EQ(storage->offset_cache.size(), enabled ? 3 : 0);
+        if (enabled) {
+            ASSERT_NE(storage->offset_cache[1], nullptr);
+            EXPECT_EQ(*storage->offset_cache[1], 8);
+        }
+    };
+    check(Config::object(), false);
+    check({{ENABLE_OFFSET_CACHE, true}}, true);
+    check({{ENABLE_OFFSET_CACHE, false}}, false);
+    for (const auto* value : {"true", "True", "TRUE", "1", "t", "T"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, true);
+    }
+    for (const auto* value : {"false", "False", "FALSE", "0", "f", "F"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
+    for (const auto* value : {"TrUe", "TrueXXXX", " true", "true ", ""}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
 }
 
 TEST(BitmapIndexReaderTest, NullablePackedWordBoundaryKeepsFinalAllocation) {

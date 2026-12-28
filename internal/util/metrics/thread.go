@@ -68,9 +68,11 @@ type threadStat struct {
 	unreadable bool
 }
 
+// Keep one rule per group. The watcher publishes CPU deltas once per rule.
 var threadNameGroupRules = []struct {
-	prefix string
-	group  string
+	prefix       string
+	legacyPrefix string
+	group        string
 }{
 	{prefix: "knowhere_build", group: "knowhere_build"},
 	{prefix: "knowhere_search", group: "knowhere_search"},
@@ -82,15 +84,21 @@ var threadNameGroupRules = []struct {
 	{prefix: "AwsHostResolver", group: "aws_crt_resolver"},
 	{prefix: "EvntLoopCleanup", group: "aws_crt_cleanup"},
 	{prefix: "MILVUS_FL_WR", group: "file_write"},
-	{prefix: "MILVUS_LF_IO", group: "local_file_io"},
-	{prefix: "MILVUS_ASYNC_LO", group: "async_load"},
-	{prefix: "MILVUS_PREFETCH", group: "prefetch"},
-	{prefix: "MILVUS_SEARCH", group: "milvus_search"},
-	{prefix: "MILVUS_LOAD", group: "milvus_load"},
+	{prefix: "SEGC_IO_", legacyPrefix: "MILVUS_LF_IO", group: "local_file_io"},
+	{prefix: "SEGC_ALOAD_", legacyPrefix: "MILVUS_ASYNC_LO", group: "async_load"},
+	{prefix: "SEGC_LOAD_", legacyPrefix: "MILVUS_LOAD", group: "milvus_load"},
+	{prefix: "SEGC_PFETCH_", legacyPrefix: "MILVUS_PREFETCH", group: "prefetch"},
+	// Match the longer fanout prefix before its shared search/query prefix.
+	{prefix: "SEGC_SQ_FAN_", legacyPrefix: "SRCH_FAN_POOL", group: "search_fanout"},
+	{prefix: "SEGC_SQ_", legacyPrefix: "MILVUS_SEARCH", group: "milvus_search"},
+	{prefix: "SEGC_JSON_", legacyPrefix: "MILVUS_JSON_STA", group: "json_stats_build"},
+	{prefix: "SEGC_GROW_", legacyPrefix: "growing_index_b", group: "growing_index_build"},
 	{prefix: "HIGH_SEGC_POOL", group: "segcore_high"},
 	{prefix: "MIDD_SEGC_POOL", group: "segcore_middle"},
 	{prefix: "LOW_SEGC_POOL", group: "segcore_low"},
 	{prefix: "CGO_SQ", group: "cgo_sq"},
+	{prefix: "CGO_CHAIN", group: "cgo_chain"},
+	{prefix: "CGO_MUTATE", group: "cgo_mutate"},
 	{prefix: "CGO_LOAD", group: "cgo_load"},
 	{prefix: "CGO_DYN", group: "cgo_dynamic"},
 	{prefix: "CGO_WARMUP", group: "cgo_warmup"},
@@ -305,7 +313,7 @@ func parseThreadStat(raw string) (threadStat, error) {
 
 func classifyThreadName(name string) (string, bool) {
 	for _, rule := range threadNameGroupRules {
-		if strings.HasPrefix(name, rule.prefix) {
+		if strings.HasPrefix(name, rule.prefix) || (rule.legacyPrefix != "" && strings.HasPrefix(name, rule.legacyPrefix)) {
 			return rule.group, true
 		}
 	}
