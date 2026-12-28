@@ -66,6 +66,9 @@ const (
 	milvusTableSourceRowCountProperty     = "milvus_table.source_row_count"
 )
 
+// lanceDatasetVersionProperty is milvus-storage's lance::kDatasetVersionProperty.
+const lanceDatasetVersionProperty = "dataset_version"
+
 // Manifest revision layout, mirroring milvus-storage's kMetadataDir /
 // kManifestFileNamePrefix / kManifestFileNameSuffix (cpp/common/layout.h).
 const (
@@ -219,6 +222,11 @@ func parseDeltaLakeMetadata(properties map[string]string) (deltaLakeMetadata, bo
 // milvus-table refreshes them in-place.
 func FragmentIdentity(f Fragment) string {
 	base := fmt.Sprintf("%s:%d:%d", ManifestPathKey(f.FilePath), f.StartRow, f.EndRow)
+	// Lance can delete rows without moving the fragment. The fingerprint
+	// covers its deletion file and stays stable across unrelated appends.
+	if fp := f.Properties["fingerprint"]; fp != "" && f.Properties[lanceDatasetVersionProperty] != "" {
+		return "lance|" + base + "|" + fp
+	}
 	if _, ok := parseDeltaLakeMetadata(f.Properties); ok {
 		return "deltalake|" + fragmentIdentityWithProperties(base, f.Properties)
 	}

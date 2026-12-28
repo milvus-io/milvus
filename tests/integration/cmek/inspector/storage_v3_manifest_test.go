@@ -78,7 +78,8 @@ const manifestV3TestSchema = `{"type":"record","name":"Manifest","fields":[
  {"name":"paths","type":{"type":"array","items":"string"}},{"name":"metadata","type":{"type":"map","values":"string"}}]}}},
  {"name":"lob_files","type":{"type":"array","items":{"type":"record","name":"LobFileInfo","fields":[
  {"name":"path","type":"string"},{"name":"field_id","type":"long"},
- {"name":"total_rows","type":"long"},{"name":"valid_rows","type":"long"},{"name":"file_size_bytes","type":"long"}]}}}
+ {"name":"total_rows","type":"long"},{"name":"valid_rows","type":"long"},{"name":"file_size_bytes","type":"long"}]}}},
+ {"name":"voe_group","type":{"type":"array","items":{"type":"record","name":"VoeGroup","fields":[{"name":"group_id","type":"long"}]}}}
  ]}`
 
 func manifestV3Fixture() map[string]any {
@@ -95,6 +96,7 @@ func manifestV3Fixture() map[string]any {
 		},
 		"stats":     map[string]any{"bloom_filter.100": map[string]any{"paths": []string{"_stats/bloom_filter.100/7"}, "metadata": map[string]string{}}},
 		"lob_files": []any{},
+		"voe_group": []any{},
 	}
 }
 
@@ -164,6 +166,33 @@ func TestManifestV3IgnoresUnrelatedMetadata(t *testing.T) {
 	objects, err := ParseParquetObjectsV3(output.Bytes(), "root/11")
 	require.NoError(t, err)
 	require.Equal(t, expected, objects)
+}
+
+func TestManifestV3Summary(t *testing.T) {
+	record := manifestV3Fixture()
+	want, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.NoError(t, err)
+
+	// Manifest v10 adds byte totals and missing-size masks to the v9 inventory.
+	const fields = `"name":"ManifestSummary","fields":[`
+	schema := strings.Replace(manifestV3TestSchema, `"fields":[`, `"fields":[
+		{"name":"summary","type":{"type":"record",`+fields+`
+		{"name":"file_size","type":"long"},{"name":"memory_size","type":"long"},
+		{"name":"file_size_missing_mask","type":"int"},{"name":"memory_size_missing_mask","type":"int"}]}},`, 1)
+	summary := map[string]any{
+		"file_size": int64(1024), "memory_size": int64(4096),
+		"file_size_missing_mask": int32(1), "memory_size_missing_mask": int32(5),
+	}
+	record["summary"] = summary
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.NoError(t, err)
+	require.Equal(t, want, objects)
+
+	schema = strings.Replace(schema, fields, fields+`{"name":"sidecar","type":"string"},`, 1)
+	summary["sidecar"] = "other.parquet"
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "sidecar")
+	require.Empty(t, objects)
 }
 
 func TestManifestV3RejectsUnknownData(t *testing.T) {
@@ -274,6 +303,14 @@ func TestManifestV3RejectsLOBObjects(t *testing.T) {
 	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
 	require.ErrorContains(t, err, "unexpected LOB objects in non-TEXT manifest")
 	require.Nil(t, objects, "LOB data must not be silently omitted from the inventory")
+}
+
+func TestManifestV3RejectsVOEObjects(t *testing.T) {
+	record := manifestV3Fixture()
+	record["voe_group"] = []any{map[string]any{"group_id": int64(1)}}
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected VOE objects in manifest")
+	require.Nil(t, objects, "VOE data must not be silently omitted from the inventory")
 }
 
 func TestManifestV3RejectsIncompleteAndMalformedObjects(t *testing.T) {

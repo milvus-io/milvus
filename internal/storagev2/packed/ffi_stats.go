@@ -133,6 +133,8 @@ func UpdateTransactionStat(
 		cKey,
 		&cFiles[0],
 		C.size_t(len(files)),
+		// The existing metadata is opaque. Zero marks unknown sizes in the manifest summary.
+		0, 0,
 		(**C.char)(unsafe.Pointer(cMetaKeysPtr)),
 		(**C.char)(unsafe.Pointer(cMetaValuesPtr)),
 		C.size_t(len(metadata)),

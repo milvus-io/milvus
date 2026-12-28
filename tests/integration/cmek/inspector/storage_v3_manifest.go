@@ -87,6 +87,15 @@ func LocateManifestsV3(segments []*datapb.SegmentInfo, collectionID int64) ([]Ma
 type manifestV3 struct {
 	ColumnGroups []manifestV3ColumnGroup `json:"column_groups"`
 	LOBFiles     []json.RawMessage       `json:"lob_files"`
+	VOEGroups    []json.RawMessage       `json:"voe_group"`
+	// Manifest v10 adds only numeric totals. Keep strict decoding inside
+	// summary so a new object reference cannot escape inspection.
+	Summary struct {
+		FileSize              int64 `json:"file_size"`
+		MemorySize            int64 `json:"memory_size"`
+		FileSizeMissingMask   int32 `json:"file_size_missing_mask"`
+		MemorySizeMissingMask int32 `json:"memory_size_missing_mask"`
+	} `json:"summary"`
 	// Each of these artifact families has its own inspection boundary.
 	DeltaLogs json.RawMessage `json:"delta_logs"`
 	Stats     json.RawMessage `json:"stats"`
@@ -182,6 +191,9 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, error) {
 	if len(manifest.LOBFiles) != 0 {
 		return nil, errors.New("unexpected LOB objects in non-TEXT manifest")
+	}
+	if len(manifest.VOEGroups) != 0 {
+		return nil, errors.New("unexpected VOE objects in manifest")
 	}
 	if len(manifest.ColumnGroups) == 0 {
 		return nil, errors.New("manifest has no column groups")

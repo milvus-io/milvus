@@ -209,11 +209,16 @@ func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := manifestTestStorageConfig(t)
+			// Older writers omit the property. An empty string is invalid JSON.
+			var properties map[string]string
+			if tc.stats != "" {
+				properties = map[string]string{columnUncompressedSizesProperty: tc.stats}
+			}
 			pointer, err := CommitManifestUpdates(MarshalManifestPath(filepath.Join(cfg.RootPath, "segment"), ManifestEarliest), cfg, &ManifestUpdates{
 				ColumnGroups: []ColumnGroupEntry{{
 					Columns: []string{"100", "105", "107", tc.extraColumn}, Format: "parquet",
 					Files: []ColumnGroupFileEntry{{
-						Path: "data", EndIndex: 3, Properties: map[string]string{columnUncompressedSizesProperty: tc.stats},
+						Path: "data", EndIndex: 3, Properties: properties,
 					}},
 				}},
 			})
@@ -514,10 +519,11 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 	}}
 
 	for _, tc := range []struct {
-		name     string
-		lobs     []LobFileInfo
-		want     map[int64]uint64
-		complete bool
+		name      string
+		lobs      []LobFileInfo
+		want      map[int64]uint64
+		complete  bool
+		commitErr string
 	}{
 		{
 			name:     "all inline text without lob files",
@@ -544,13 +550,12 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 			complete: true,
 		},
 		{
-			name: "duplicate lob path conflicting total_bytes fails closed",
+			name: "conflicting total_bytes rejected when committing the manifest",
 			lobs: []LobFileInfo{
 				{Path: "lobs/101/_data/f1.vortex", FieldID: 101, TotalRows: 10, ValidRows: 10, FileSizeBytes: 4000, TotalBytes: 100000},
 				{Path: "lobs/101/_data/f1.vortex", FieldID: 101, TotalRows: 10, ValidRows: 10, FileSizeBytes: 4000, TotalBytes: 200000},
 			},
-			want:     map[int64]uint64{100: 24, 102: 48, 103: 0},
-			complete: true,
+			commitErr: "Conflicting LOB total_bytes",
 		},
 		{
 			name: "legacy lob entry fails closed for text field only",
@@ -583,6 +588,10 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 					lobs[i] = lob
 				}
 				pointer, err = AddLobFilesToTransaction(pointer, cfg, lobs)
+				if tc.commitErr != "" {
+					require.ErrorContains(t, err, tc.commitErr)
+					return
+				}
 				require.NoError(t, err)
 			}
 			manifest, err := OpenLoadManifest(t.Context(), pointer, cfg)

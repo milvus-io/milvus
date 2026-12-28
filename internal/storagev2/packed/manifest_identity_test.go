@@ -44,3 +44,22 @@ func TestPaimonIdentityPreservesOpaqueDescriptor(t *testing.T) {
 	changed.Properties["metadata"] = `{"version":1,"read_path":"direct-file","snapshot_id":2,"future":{"id":9007199254740993}}`
 	require.NotEqual(t, identity, FragmentIdentity(changed), "unknown integer fields must not lose precision")
 }
+
+func TestLanceFragmentIdentity(t *testing.T) {
+	// A fixed-size prefix still spans [0, 100) after a deletion in a larger fragment.
+	f := Fragment{FilePath: "ds.lance?fragment_id=0", EndRow: 100, Properties: map[string]string{
+		lanceDatasetVersionProperty: "1",
+	}}
+	legacy := FragmentIdentity(f)
+	f.Properties["fingerprint"] = "v1:original"
+	initial := FragmentIdentity(f)
+	require.NotEqual(t, legacy, initial, "a legacy manifest cannot confirm the current row mapping")
+
+	f.Properties[lanceDatasetVersionProperty] = "2"
+	require.Equal(t, initial, FragmentIdentity(f), "an append leaves the old fragment intact")
+	f.Properties["fingerprint"] = "v1:deleted"
+	require.NotEqual(t, initial, FragmentIdentity(f), "deleting a row shifts the remaining rows")
+	f.Properties["fingerprint"] = "v1:original"
+	f.StartRow++
+	require.NotEqual(t, initial, FragmentIdentity(f), "the row bounds remain part of the identity")
+}

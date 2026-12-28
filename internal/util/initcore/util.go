@@ -299,11 +299,11 @@ func RegisterLoonReaderConfigWatchers(pt *paramtable.ComponentParam, source stri
 		}
 		// Report the effective pool size, not the requested one: non-zero
 		// values resize the pool either way, but 0 cannot destroy it, so
-		// rolling back to 0 leaves the existing pool serving reads. Note a
-		// reader latches the parallelism it saw at open only as an on/off
-		// gate; a reader opened with parallelism > 1 follows the pool's
-		// current size on every later round, so resizes also affect
-		// already-open readers.
+		// rolling back to 0 leaves the existing pool serving reads. A scan
+		// takes the pool and its size when it is opened. After a resize an
+		// open scan runs on the new number of threads, but still splits its
+		// reads for the old one, and a scan opened without a pool never uses
+		// one.
 		// GetParallelism() reports 1 when the pool does not exist, so
 		// requested == 0 with effective == 1 is the pool being absent (or
 		// sized 1) - not a failure to destroy it. Only warn when a real
