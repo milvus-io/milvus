@@ -685,9 +685,29 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 			return
 		}
 	}
+	// Settle the job's outputs before any later stage reads them.
+	unused, err := unusedImportSegments(c.Ctx, c.Meta, tasks)
+	if err != nil {
+		log.Warn(c.Ctx, "import tasks completed with an inconsistent segment", mlog.Err(err))
+		if updateErr := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(),
+			UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error())); updateErr != nil {
+			log.Warn(c.Ctx, "failed to update job state to Failed", mlog.Err(updateErr))
+		}
+		return
+	}
+	if len(unused) > 0 {
+		operators := lo.Map(unused, func(id int64, _ int) meta.UpdateOperator {
+			return meta.UpdateStatusOperator(id, commonpb.SegmentState_Dropped)
+		})
+		if err := c.Meta.UpdateSegmentsInfo(c.Ctx, operators...); err != nil {
+			log.Warn(c.Ctx, "failed to drop unused import segments, will retry", mlog.Int64s("segmentIDs", unused), mlog.Err(err))
+			return
+		}
+		log.Info(c.Ctx, "dropped import segments that received no data", mlog.Int64s("segmentIDs", unused))
+	}
 	segments := completedImportSegments(c.Meta, tasks)
 	snapshot := ComputeLogicalWriteBytes(job, segments)
-	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), snapshot.apply, UpdateJobState(internalpb.ImportJobState_Sorting))
+	err = c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), snapshot.apply, UpdateJobState(internalpb.ImportJobState_Sorting))
 	if err != nil {
 		log.Warn(c.Ctx, "failed to update job state to Sorting", mlog.Err(err))
 		return
@@ -696,6 +716,49 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 	importDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageImport, job.GetVersion().String()).Observe(float64(importDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job import done", mlog.Duration("jobTimeCost/import", importDuration))
+}
+
+// unusedImportSegments returns the segments that the given completed import
+// tasks reserved but never wrote.
+//
+// DataCoord reserves the segments of a task before the DataNode knows how the
+// rows spread over them, so a task may leave some of them without data. A
+// reserved segment is created in the Importing state and becomes Flushed only
+// when DataCoord accepts the result the DataNode reports for it, which happens
+// before the task is marked Completed. Completed is final for a task. A
+// segment of a completed task that is still Importing therefore has no
+// accepted result and will never get one.
+//
+// Such a segment must also hold no rows: the row count of an Importing segment
+// is the progress the DataNode reported for it, and it is cleared when the
+// task is retried. A segment that reported rows but was never accepted means
+// the result of the task does not cover the data it wrote, so an error is
+// returned instead of dropping it.
+//
+// Only the tasks passed in are examined, the same ones the caller found
+// completed. Segments in any other state are left alone, including Flushed L0
+// segments, which carry deletes and no rows.
+func unusedImportSegments(ctx context.Context, mt *meta.Meta, tasks []ImportTask) ([]int64, error) {
+	var unused []int64
+	for _, t := range tasks {
+		task, ok := t.(*Task)
+		if !ok {
+			continue
+		}
+		for _, id := range task.GetSegmentIDs() {
+			segment := mt.GetSegment(ctx, id)
+			if segment == nil || segment.GetState() != commonpb.SegmentState_Importing {
+				continue
+			}
+			if rows := segment.GetNumOfRows(); rows > 0 {
+				return nil, merr.WrapErrImportFailed(fmt.Sprintf(
+					"segment %d of completed import task %d reported %d rows but its result was not accepted",
+					id, task.GetTaskID(), rows))
+			}
+			unused = append(unused, id)
+		}
+	}
+	return unused, nil
 }
 
 func (c *Checker) CheckSortingJob(job ImportJob) {
