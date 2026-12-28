@@ -59,7 +59,7 @@ func createMockWAL(t *testing.T) (
 				AppendResults: result,
 			}, nil
 		}).Maybe()
-	broadcastServce.EXPECT().Ack(mock.Anything, mock.Anything).Return(nil).Maybe()
+	broadcastServce.EXPECT().Ack(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	coordClient.EXPECT().Broadcast().Return(broadcastServce).Maybe()
 	handler := mock_handler.NewMockHandlerClient(t)
 	c := mock_consumer.NewMockConsumer(t)
@@ -148,7 +148,6 @@ func TestWAL(t *testing.T) {
 
 	w.Close()
 
-	w.Local().GetLatestMVCCTimestampIfLocal(ctx, vChannel1)
 	w.Local().GetMetricsIfLocal(ctx)
 
 	resp = w.AppendMessages(ctx, newInsertMessage(vChannel1))

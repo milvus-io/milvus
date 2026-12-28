@@ -429,7 +429,9 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 				return nil, captureErr
 			}
 		}
+		// A delayed retry must not pin the previous attempt's bootstrap data.
 		resolved, err := m.resolveLoadInfo(ctx, view)
+		view = walview.VChannelWALView{VChannel: view.VChannel}
 		if err == nil {
 			err = runtime.Initialize(ctx, resolved)
 		}

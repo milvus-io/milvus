@@ -74,6 +74,59 @@ func TestMeta_AddGetSegmentChangeGroup(t *testing.T) {
 	require.Empty(t, m.GetSegmentChangeGroupsByCollection(ctx, 11))
 }
 
+func TestChangeGroupProjectionIsCollectionScoped(t *testing.T) {
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	ctx := t.Context()
+	for _, id := range []int64{1, 2, 3} {
+		g := NewTestGroup()
+		g.GroupID, g.SourceJobID = id, id
+		g.CollectionID = id
+		g.NewSegmentIDs, g.SupersededSegmentIDs = []int64{100 + id}, nil
+		require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+		if id == 2 {
+			g.State = model.SegmentChangeStateAborted
+			require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+		}
+	}
+	_, all := m.SelectSegmentsWithUnpublishedGroups(ctx, 1)
+	require.Len(t, all, 1)
+	require.EqualValues(t, 1, all[0].GroupID)
+	_, all = m.SelectSegmentsWithUnpublishedGroups(ctx, 2)
+	require.Len(t, all, 1)
+	require.EqualValues(t, 2, all[0].GroupID)
+}
+
+func TestMeta_RowStatisticsExcludePrivateProducerOutputs(t *testing.T) {
+	for _, source := range []model.SegmentChangeSource{
+		model.SegmentChangeSourceImportJob, model.SegmentChangeSourceCopySegment,
+		model.SegmentChangeSourceCDCReplicated, model.SegmentChangeSourceExternalRefresh,
+	} {
+		t.Run(source.String(), func(t *testing.T) {
+			m, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			ctx := t.Context()
+			for _, info := range []*datapb.SegmentInfo{
+				{ID: 1001, CollectionID: 10, PartitionID: 100, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 300, IsInvisible: true},
+				{ID: 2001, CollectionID: 10, PartitionID: 100, State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1, NumOfRows: 100},
+			} {
+				require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(info)))
+			}
+			group := NewTestGroup()
+			group.Source, group.SupersededSegmentIDs = source, nil
+			require.NoError(t, m.AddSegmentChangeGroup(ctx, group))
+			for _, state := range []model.SegmentChangeState{model.SegmentChangeStateStaged, model.SegmentChangeStateReady, model.SegmentChangeStateAborted} {
+				group.State = state
+				if state != model.SegmentChangeStateStaged {
+					require.NoError(t, m.UpdateSegmentChangeGroup(ctx, group))
+				}
+				require.EqualValues(t, 100, m.GetNumRowsOfCollection(ctx, 10))
+				require.EqualValues(t, 100, m.GetNumRowsOfPartition(ctx, 10, 100))
+			}
+		})
+	}
+}
+
 func TestMeta_AddSegmentChangeGroup_RejectsConflicts(t *testing.T) {
 	m, err := NewMemoryMeta(t)
 	require.NoError(t, err)
@@ -204,6 +257,8 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_Publish(t *testing.T) {
 
 	assertProjection := func(wantID int64) {
 		t.Helper()
+		require.EqualValues(t, 42, m.GetNumRowsOfCollection(ctx, group.CollectionID))
+		require.EqualValues(t, 42, m.GetNumRowsOfPartition(ctx, group.CollectionID, group.PartitionID))
 		projection, err := m.LoadableProjection(ctx, group.CollectionID, nil)
 		require.NoError(t, err)
 		require.Len(t, projection, 1)
@@ -258,8 +313,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok, "kv catalog must implement the DataView Catalog interface")
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
@@ -340,7 +394,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 
 	// The snapshot is durably persisted: reload lists both the skeleton (1,0)
 	// and the published (1,1) version.
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	require.NotNil(t, abortView)
@@ -361,8 +415,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok)
+	dataViewCatalog := m.Catalog
 	view := &viewpb.DataViewOfCollection{
 		CollectionId: 10,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1},
@@ -378,7 +431,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	err = m.UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx, view, nil)
 	require.NoError(t, err)
 
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, int64(10), views[0].GetCollectionId())
@@ -391,7 +444,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_RejectsForeignActions(t *testing
 	ctx := context.Background()
 
 	err = m.UpdateSegmentsInfoAndChangeGroups(ctx,
-		[]metastore.UpdateAction{metastore.AddSegment(&datapb.SegmentInfo{ID: 1})},
+		[]metastore.UpdateAction{metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1})},
 	)
 	require.Error(t, err)
 }
@@ -752,15 +805,24 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_SaveBinlogStale(t *testing.T) {
 
 		// A stale save-binlog-paths on an already-flushed segment returns
 		// errIgnoredSegmentMetaOperation; the composite must drop the stale
-		// segment and still persist the group action, returning nil.
+		// segment, its binlogs included, and still persist the group action,
+		// returning nil.
 		ready := group.Clone()
 		ready.State = model.SegmentChangeStateReady
+		stale := []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1}}}}
 		err := m.UpdateSegmentsInfoAndChangeGroups(ctx,
 			[]metastore.UpdateAction{metastore.SaveSegmentChangeGroup(ready)},
-			UpdateBinlogsFromSaveBinlogPathsOperator(1004, nil, nil, nil, nil),
+			UpdateBinlogsFromSaveBinlogPathsOperator(1004, stale, nil, nil, nil),
 		)
 		require.NoError(t, err)
 		require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, 10, 2).State)
+		stored, err := metastore.ListSegments(ctx, m.Catalog, 10, "")
+		require.NoError(t, err)
+		for _, segment := range stored {
+			if segment.GetID() == 1004 {
+				require.Empty(t, segment.GetBinlogs(), "the stale binlogs are not written")
+			}
+		}
 	})
 }
 

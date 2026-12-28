@@ -17,7 +17,7 @@ import (
 type TaskProgress any
 
 // ReshardProgress tracks rows hashed per source file of one reshard run. The
-// routing side counts a batch once HashDataBySchema has split it into buckets,
+// routing side counts a batch once RouteHashRows has visited its buckets,
 // so a file's rows count as imported at hash time rather than after the merge
 // flush. The routing side writes while a Query may read, so the map is
 // mutex-guarded.

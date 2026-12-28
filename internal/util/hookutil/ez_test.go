@@ -32,6 +32,49 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestIsSnapshotEncrypted(t *testing.T) {
+	ez := func(value string) *commonpb.KeyValuePair {
+		return &commonpb.KeyValuePair{Key: common.EncryptionEzIDKey, Value: value}
+	}
+	for _, tc := range []struct {
+		name               string
+		schema, collection []*commonpb.KeyValuePair
+		encrypted          bool
+		invalid            bool
+	}{
+		{name: "plaintext", schema: []*commonpb.KeyValuePair{nil, {Key: "other"}}},
+		{name: "max ID", schema: []*commonpb.KeyValuePair{ez("9223372036854775807")}, encrypted: true},
+		{name: "collection only", collection: []*commonpb.KeyValuePair{ez("17")}, encrypted: true},
+		{name: "matching IDs", schema: []*commonpb.KeyValuePair{ez("017")}, collection: []*commonpb.KeyValuePair{ez("17")}, encrypted: true},
+		{name: "conflicting IDs", schema: []*commonpb.KeyValuePair{ez("17")}, collection: []*commonpb.KeyValuePair{ez("18")}, invalid: true},
+		{name: "repeated ID", collection: []*commonpb.KeyValuePair{ez("17"), ez("17")}, invalid: true},
+		{name: "invalid mirror", schema: []*commonpb.KeyValuePair{ez("17")}, collection: []*commonpb.KeyValuePair{ez("0")}, invalid: true},
+		{name: "signed ID", schema: []*commonpb.KeyValuePair{ez("+17")}, invalid: true},
+		{name: "orphan key", collection: []*commonpb.KeyValuePair{{Key: common.EncryptionRootKeyKey}}, invalid: true},
+		{name: "extra marker", schema: []*commonpb.KeyValuePair{ez("17"), {Key: "cipher.unknown"}}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encrypted, err := IsSnapshotEncrypted(tc.schema, tc.collection)
+			if tc.invalid {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.encrypted, encrypted)
+		})
+	}
+}
+
+func TestTargetEzIDPreservesTargetSyntax(t *testing.T) {
+	id, found, err := parseTargetEzID([]*commonpb.KeyValuePair{
+		{Key: common.EncryptionEzIDKey, Value: "+17"},
+		{Key: common.EncryptionEnabledKey, Value: "true"},
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, int64(17), id)
+}
+
 type failingInitCipher struct {
 	testCipher
 }

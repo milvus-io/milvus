@@ -39,13 +39,13 @@
 namespace milvus::index {
 namespace {
 
-// The interface is written for signed integers up to 32 bits; wider or
-// unsigned types must be rejected at compile time rather than silently
-// overflowing the offset/bound arithmetic.
+// The interface is written for signed integers up to 64 bits; unsigned and
+// non-integer types must be rejected at compile time.
 static_assert(BitSlicedIndexValue<int8_t> && BitSlicedIndexValue<int16_t> &&
-              BitSlicedIndexValue<int32_t>);
-static_assert(!BitSlicedIndexValue<int64_t> && !BitSlicedIndexValue<uint32_t> &&
-              !BitSlicedIndexValue<bool> && !BitSlicedIndexValue<float>);
+              BitSlicedIndexValue<int32_t> && BitSlicedIndexValue<int64_t>);
+static_assert(!BitSlicedIndexValue<uint32_t> &&
+              !BitSlicedIndexValue<uint64_t> && !BitSlicedIndexValue<bool> &&
+              !BitSlicedIndexValue<float>);
 static_assert(std::is_same_v<BitSlicedIndexInt32, BitSlicedIndex<int32_t>>);
 // A column with a single distinct value (0 slices) always walks.
 static_assert(BitSlicedIndexInt32::MaxInRunWalks(0) ==

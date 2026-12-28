@@ -36,7 +36,7 @@ import (
 )
 
 type failNthSegmentChangeDeleteCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	failAt    int
 	deletedID []int64
 }
@@ -52,7 +52,7 @@ func (c *failNthSegmentChangeDeleteCatalog) Update(ctx context.Context, actions 
 			}
 		}
 	}
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func TestSegmentChangeCleanerWaitsForProducerAndRetirement(t *testing.T) {
@@ -220,7 +220,7 @@ func TestSegmentChangeCleanerPreservesImportPredecessorsAcrossRestart(t *testing
 	last := m.GetSegmentChangeGroup(ctx, 10, 1003)
 	last.State = model.SegmentChangeStateAborted
 	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, last))
-	failedCatalog := &failNthSegmentChangeDeleteCatalog{DataCoordCatalog: m.Catalog, failAt: 2}
+	failedCatalog := &failNthSegmentChangeDeleteCatalog{GenericCatalog: m.Catalog, failAt: 2}
 	m.Catalog = failedCatalog
 	cleaner.clean(ctx, m.GetSegmentChangeGroupsByCollection(ctx, 10))
 	require.Equal(t, []int64{1003, 1002}, failedCatalog.deletedID,

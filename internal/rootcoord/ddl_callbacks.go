@@ -27,12 +27,29 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// checkCollectionNotRestoring runs before any destructive side effects. A
+// missing collection can still need idempotent cleanup on replay.
+func (c *DDLCallback) checkCollectionNotRestoring(ctx context.Context, collectionID int64) error {
+	coll, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if coll.State == etcdpb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
+	}
+	return nil
+}
 
 // RegisterDDLCallbacks registers the ddl callbacks.
 func RegisterDDLCallbacks(core *Core) {
@@ -84,7 +101,6 @@ func (c *DDLCallback) registerCollectionCallbacks() {
 	registry.RegisterDropCollectionV1AckCallback(c.dropCollectionV1AckCallback)
 
 	registry.RegisterTruncateCollectionV2AckCallback(c.truncateCollectionV2AckCallback)
-	registry.RegisterTruncateCollectionV2AckOnceCallback(c.truncateCollectionV2AckOnceCallback)
 }
 
 // registerPartitionCallbacks registers the partition callbacks.

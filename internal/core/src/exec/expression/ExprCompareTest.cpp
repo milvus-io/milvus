@@ -19,6 +19,7 @@
 #include <folly/FBVector.h>
 #include <stddef.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -42,6 +43,7 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
 #include "gtest/gtest.h"
@@ -72,86 +74,120 @@ TEST_P(ExprTest, TestCall) {
         milvus::exec::expression::FunctionFactory::Instance();
     factory.Initialize();
 
-    auto schema = std::make_shared<Schema>();
-    schema->AddDebugField("fakevec", data_type, 16, metric_type);
-    auto varchar_fid = schema->AddDebugField("address", DataType::VARCHAR);
-    schema->set_primary_field_id(varchar_fid);
+    auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const bool previous_mmap = mmap_config.GetEnableGrowingMmap();
+    auto restore_mmap = std::shared_ptr<void>(nullptr, [&](void*) {
+        mmap_config.growing_enable_mmap = previous_mmap;
+    });
+    for (bool enable_mmap : {false, true}) {
+        mmap_config.growing_enable_mmap = enable_mmap;
 
-    auto seg = CreateGrowingSegment(schema, empty_index_meta);
-    int N = 1000;
-    std::vector<std::string> address_col;
-    int num_iters = 1;
-    for (int iter = 0; iter < num_iters; ++iter) {
-        auto raw_data = DataGen(schema, N, iter);
-        auto new_address_col = raw_data.get_col<std::string>(varchar_fid);
-        address_col.insert(
-            address_col.end(), new_address_col.begin(), new_address_col.end());
-        seg->PreInsert(N);
-        seg->Insert(iter * N,
+        for (bool nullable : {false, true}) {
+            auto schema = std::make_shared<Schema>();
+            schema->AddDebugField("fakevec", data_type, 16, metric_type);
+            auto varchar_fid =
+                schema->AddDebugField("address", DataType::VARCHAR, nullable);
+            auto pk = schema->AddDebugField("pk", DataType::INT64);
+            schema->set_primary_field_id(pk);
+
+            auto config = SegcoreConfig::default_config();
+            config.set_chunk_rows(128);
+            auto seg =
+                CreateGrowingSegment(schema, empty_index_meta, 1, config);
+            int N = 1000;
+            std::vector<std::string> address_col;
+            std::vector<bool> address_valid;
+            int num_iters = 1;
+            for (int iter = 0; iter < num_iters; ++iter) {
+                auto raw_data = DataGen(schema, N, iter);
+                auto new_address_col =
+                    raw_data.get_col<std::string>(varchar_fid);
+                auto valid = nullable ? raw_data.get_col_valid(varchar_fid)
+                                      : FixedVector<bool>(N, true);
+                for (int i = 0; i < N; ++i) {
+                    address_valid.push_back(valid[i]);
+                }
+
+                address_col.insert(address_col.end(),
+                                   new_address_col.begin(),
+                                   new_address_col.end());
+                seg->PreInsert(N);
+                seg->Insert(
+                    iter * N,
                     N,
                     raw_data.row_ids_.data(),
                     raw_data.timestamps_.data(),
                     std::make_shared<InsertRecordProto>(*raw_data.raw_));
-    }
+            }
 
-    auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
-    SetSchema(schema);
+            auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
+            SetSchema(schema);
 
-    std::tuple<std::string, std::function<bool(std::string&)>> test_cases[] = {
-        {"empty(address)", [](std::string& v) { return v.empty(); }},
-        {"starts_with(address, address)", [](std::string&) { return true; }}};
+            std::tuple<std::string, std::function<bool(std::string&)>>
+                test_cases[] = {{"empty(address)",
+                                 [](std::string& v) { return v.empty(); }},
+                                {"starts_with(address, address)",
+                                 [](std::string&) { return true; }}};
 
-    for (auto& [expr_str, ref_func] : test_cases) {
-        auto plan_str = create_search_plan_from_expr(expr_str);
-        auto plan =
-            CreateSearchPlanByExpr(schema, plan_str.data(), plan_str.size());
-        BitsetType final;
-        final = ExecuteQueryExpr(
-            plan->plan_node_->plannodes_->sources()[0]->sources()[0],
-            seg_promote,
-            N * num_iters,
-            MAX_TIMESTAMP);
-        EXPECT_EQ(final.size(), N * num_iters);
+            for (auto& [expr_str, ref_func] : test_cases) {
+                auto plan_str = create_search_plan_from_expr(expr_str);
+                auto plan = CreateSearchPlanByExpr(
+                    schema, plan_str.data(), plan_str.size());
+                BitsetType final;
+                final = ExecuteQueryExpr(
+                    plan->plan_node_->plannodes_->sources()[0]->sources()[0],
+                    seg_promote,
+                    N * num_iters,
+                    MAX_TIMESTAMP);
+                EXPECT_EQ(final.size(), N * num_iters);
 
-        // specify some offsets and do scalar filtering on these offsets
-        milvus::exec::OffsetVector offsets;
-        offsets.reserve(N * num_iters / 2);
-        for (auto i = 0; i < N * num_iters; ++i) {
-            if (i % 2 == 0) {
-                offsets.emplace_back(i);
+                // specify some offsets and do scalar filtering on these offsets
+                milvus::exec::OffsetVector offsets;
+                offsets.reserve(N * num_iters / 2);
+                for (auto i = 0; i < N * num_iters; ++i) {
+                    if (i % 2 == 0) {
+                        offsets.emplace_back(i);
+                    }
+                }
+                auto col_vec = milvus::test::gen_filter_res(
+                    plan->plan_node_->plannodes_->sources()[0]
+                        ->sources()[0]
+                        .get(),
+                    seg_promote,
+                    N * num_iters,
+                    MAX_TIMESTAMP,
+                    &offsets);
+                BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+                EXPECT_EQ(view.size(), N * num_iters / 2);
+
+                for (int i = 0; i < N * num_iters; ++i) {
+                    auto ans = final[i];
+
+                    ASSERT_EQ(ans,
+                              (address_valid[i] && ref_func(address_col[i])))
+                        << "@" << i << "!!" << address_col[i];
+                    if (i % 2 == 0) {
+                        ASSERT_EQ(
+                            view[int(i / 2)],
+                            (address_valid[i] && ref_func(address_col[i])))
+                            << "@" << i << "!!" << address_col[i];
+                    }
+                }
+            }
+
+            // Test incorrect function calls (wrong number of arguments)
+            std::string incorrect_test_cases[] = {
+                "empty(address, address)",  // empty() takes 1 arg, not 2
+                "starts_with(address)"      // starts_with() takes 2 args, not 1
+            };
+            for (auto& expr_str : incorrect_test_cases) {
+                EXPECT_ANY_THROW({
+                    auto plan_str = create_search_plan_from_expr(expr_str);
+                    CreateSearchPlanByExpr(
+                        schema, plan_str.data(), plan_str.size());
+                });
             }
         }
-        auto col_vec = milvus::test::gen_filter_res(
-            plan->plan_node_->plannodes_->sources()[0]->sources()[0].get(),
-            seg_promote,
-            N * num_iters,
-            MAX_TIMESTAMP,
-            &offsets);
-        BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
-        EXPECT_EQ(view.size(), N * num_iters / 2);
-
-        for (int i = 0; i < N * num_iters; ++i) {
-            auto ans = final[i];
-
-            ASSERT_EQ(ans, ref_func(address_col[i]))
-                << "@" << i << "!!" << address_col[i];
-            if (i % 2 == 0) {
-                ASSERT_EQ(view[int(i / 2)], ref_func(address_col[i]))
-                    << "@" << i << "!!" << address_col[i];
-            }
-        }
-    }
-
-    // Test incorrect function calls (wrong number of arguments)
-    std::string incorrect_test_cases[] = {
-        "empty(address, address)",  // empty() takes 1 arg, not 2
-        "starts_with(address)"      // starts_with() takes 2 args, not 1
-    };
-    for (auto& expr_str : incorrect_test_cases) {
-        EXPECT_ANY_THROW({
-            auto plan_str = create_search_plan_from_expr(expr_str);
-            CreateSearchPlanByExpr(schema, plan_str.data(), plan_str.size());
-        });
     }
 }
 
@@ -1536,6 +1572,204 @@ TEST_P(ExprTest, TestCompareExprNullable2) {
     expr = build_expr(DataType::DOUBLE);
     plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
     final = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+}
+
+TEST(SortedInt64PkValueLookupTest, SkipsColdUserIndexesAndReadsRawColumn) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto other_fid = schema->AddDebugField("other_int", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    constexpr int64_t N = 16;
+    auto raw_data = DataGen(schema, N);
+    auto pk_col = raw_data.get_col<int64_t>(pk_fid);
+    auto other_col = raw_data.get_col<int64_t>(other_fid);
+
+    auto make_cold_pk_index = [&](int64_t index_id,
+                                  const std::string& index_type,
+                                  std::atomic<int>& calls) {
+        LoadIndexInfo info{};
+        info.field_id = pk_fid.get();
+        info.field_type = DataType::INT64;
+        info.index_id = index_id;
+        info.index_engine_version = 5;
+        info.index_params = {{index::INDEX_TYPE, index_type}};
+        info.schema = (*schema)[pk_fid].ToProto();
+        info.lazy_index_factory =
+            [&calls](
+                milvus::OpContext*) -> segcore::IndexInventory::ResolvedData {
+            ++calls;
+            ThrowInfo(ErrorCode::UnexpectedError,
+                      "cold PK lazy slot must not be resolved");
+        };
+        return info;
+    };
+
+    // Sorted INT64 PK segment: both HYBRID (no static_capability) and STL_SORT
+    // (static value_lookup) cold slots must stay untouched across ValueLookup
+    // consumers while raw column reads produce exact results.
+    auto sorted_seg = CreateSealedSegment(schema,
+                                          empty_index_meta,
+                                          -1,
+                                          SegcoreConfig::default_config(),
+                                          /*is_sorted_by_pk=*/true);
+    LoadGeneratedDataIntoSegment(raw_data, sorted_seg.get(), false);
+    auto* sorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(sorted_seg.get());
+    ASSERT_NE(sorted_sealed, nullptr);
+    EXPECT_TRUE(sorted_sealed->is_sorted_by_pk());
+    EXPECT_TRUE(sorted_sealed->HasFieldData(pk_fid));
+    EXPECT_TRUE(
+        sorted_sealed->PreferRawColumnForValueLookup(pk_fid, DataType::INT64));
+    EXPECT_FALSE(sorted_sealed->PreferRawColumnForValueLookup(other_fid,
+                                                              DataType::INT64));
+
+    std::atomic<int> sorted_factory_calls{0};
+    auto hybrid_info = make_cold_pk_index(
+        9001, index::HYBRID_INDEX_TYPE, sorted_factory_calls);
+    auto sort_info =
+        make_cold_pk_index(9002, index::ASCENDING_SORT, sorted_factory_calls);
+    sorted_sealed->LoadIndex(hybrid_info);
+    sorted_sealed->LoadIndex(sort_info);
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 1. Direct ValueLookupSource skips user indexes on sorted INT64 PK.
+    exec::ValueLookupSource pk_lookup(
+        sorted_sealed, nullptr, pk_fid, DataType::INT64, N);
+    EXPECT_FALSE(pk_lookup.HasReader());
+    EXPECT_EQ(sorted_factory_calls.load(), 0);
+
+    // 2. CompareExpr (pk > other_int) uses raw column without waking cold slots.
+    {
+        auto cmp_expr =
+            std::make_shared<expr::CompareExpr>(pk_fid,
+                                                other_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                OpType::GreaterThan);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           cmp_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], pk_col[i] > other_col[i]) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // 3. BinaryArithOpEvalRangeExpr (pk + 1 > threshold) uses raw column
+    // without waking cold slots.
+    {
+        const int64_t threshold = pk_col[N / 2] + 1;
+        proto::plan::GenericValue right_op;
+        right_op.set_int64_val(1);
+        proto::plan::GenericValue val;
+        val.set_int64_val(threshold);
+        auto arith_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(pk_fid, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            proto::plan::ArithOpType::Add,
+            val,
+            right_op);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           arith_expr);
+        auto res = ExecuteQueryExpr(plan, sorted_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], (pk_col[i] + 1) > threshold) << "@" << i;
+        }
+        EXPECT_EQ(sorted_factory_calls.load(), 0);
+    }
+
+    // Unsorted pk_indexed INT64 PK segment: system STL_SORT PK lookup index
+    // enables PreferRawColumnForValueLookup so cold user PK slots stay untouched.
+    {
+        auto pk_indexed_seg =
+            CreateSealedSegment(schema,
+                                empty_index_meta,
+                                -1,
+                                SegcoreConfig::default_config(),
+                                /*is_sorted_by_pk=*/false);
+        LoadGeneratedDataIntoSegment(raw_data, pk_indexed_seg.get(), false);
+        auto* pk_indexed_sealed =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(pk_indexed_seg.get());
+        ASSERT_NE(pk_indexed_sealed, nullptr);
+        EXPECT_FALSE(pk_indexed_sealed->is_sorted_by_pk());
+        EXPECT_FALSE(pk_indexed_sealed->HasPkIndex());
+        auto before_load = pk_indexed_sealed->CaptureReadSnapshot();
+
+        std::atomic<int> pk_indexed_factory_calls{0};
+        auto system_pk_info = make_cold_pk_index(
+            9010, index::ASCENDING_SORT, pk_indexed_factory_calls);
+        system_pk_info.index_params[index::PK_INDEX_TYPE] =
+            index::PK_INDEX_TYPE_STL_SORT;
+        auto user_hybrid_info = make_cold_pk_index(
+            9011, index::HYBRID_INDEX_TYPE, pk_indexed_factory_calls);
+        pk_indexed_sealed->LoadIndex(system_pk_info);
+        pk_indexed_sealed->LoadIndex(user_hybrid_info);
+        EXPECT_TRUE(pk_indexed_sealed->HasPkIndex());
+        EXPECT_TRUE(pk_indexed_sealed->PreferRawColumnForValueLookup(
+            pk_fid, DataType::INT64));
+
+        exec::ValueLookupSource pk_lookup(
+            pk_indexed_sealed, nullptr, pk_fid, DataType::INT64, N);
+        EXPECT_FALSE(pk_lookup.HasReader());
+
+        // Loading the system PK index must not change an older request's
+        // choice of value source, even though the raw column is unchanged.
+        auto after_load = pk_indexed_sealed->CaptureReadSnapshot();
+        EXPECT_FALSE(pk_indexed_sealed->PreferRawColumnForValueLookup(
+            pk_fid, DataType::INT64, before_load.get()));
+        EXPECT_TRUE(pk_indexed_sealed->PreferRawColumnForValueLookup(
+            pk_fid, DataType::INT64, after_load.get()));
+        exec::ValueLookupSource pinned_lookup(pk_indexed_sealed,
+                                              nullptr,
+                                              pk_fid,
+                                              DataType::INT64,
+                                              N,
+                                              after_load.get());
+        EXPECT_FALSE(pinned_lookup.HasReader());
+
+        auto cmp_expr =
+            std::make_shared<expr::CompareExpr>(pk_fid,
+                                                other_fid,
+                                                DataType::INT64,
+                                                DataType::INT64,
+                                                OpType::GreaterThan);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           cmp_expr);
+        auto res =
+            ExecuteQueryExpr(plan, pk_indexed_seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), static_cast<size_t>(N));
+        for (int64_t i = 0; i < N; ++i) {
+            EXPECT_EQ(res[i], pk_col[i] > other_col[i]) << "@" << i;
+        }
+        EXPECT_EQ(pk_indexed_factory_calls.load(), 0);
+    }
+
+    // Control: unsorted sealed segment without a PK lookup index still resolves
+    // cold PK index normally.
+    auto unsorted_seg = CreateSealedSegment(schema,
+                                            empty_index_meta,
+                                            -1,
+                                            SegcoreConfig::default_config(),
+                                            /*is_sorted_by_pk=*/false);
+    LoadGeneratedDataIntoSegment(raw_data, unsorted_seg.get(), false);
+    auto* unsorted_sealed =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(unsorted_seg.get());
+    ASSERT_NE(unsorted_sealed, nullptr);
+    EXPECT_FALSE(unsorted_sealed->is_sorted_by_pk());
+    EXPECT_FALSE(unsorted_sealed->PreferRawColumnForValueLookup(
+        pk_fid, DataType::INT64));
+
+    std::atomic<int> unsorted_factory_calls{0};
+    auto unsorted_hybrid = make_cold_pk_index(
+        9003, index::HYBRID_INDEX_TYPE, unsorted_factory_calls);
+    unsorted_sealed->LoadIndex(unsorted_hybrid);
+    EXPECT_THROW(exec::ValueLookupSource(
+                     unsorted_sealed, nullptr, pk_fid, DataType::INT64, N),
+                 SegcoreError);
+    EXPECT_EQ(unsorted_factory_calls.load(), 1);
 }
 
 TEST_P(ExprTest, TestCompareNullableLeftWithOffsetInputSealed) {

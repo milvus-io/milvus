@@ -20,6 +20,7 @@ extern "C" {
 
 #include "common/common_type_c.h"
 #include "common/type_c.h"
+#include "segcore/segment_resource_c.h"
 #include "futures/future_c_types.h"
 #include "segcore/collection_c.h"
 #include "segcore/load_field_data_c.h"
@@ -63,6 +64,16 @@ NewSegmentWithLoadInfo(CCollection collection,
                        const uint8_t* load_info_blob,
                        const int64_t load_info_length);
 
+// Imports growing column groups from the same manifest as the size snapshot.
+CStatus
+NewGrowingSegmentWithManifest(CCollection collection,
+                              int64_t segment_id,
+                              CSegmentInterface* output,
+                              const uint8_t* load_blob,
+                              int64_t load_length,
+                              const void* manifest,
+                              bool manifest_sizes_complete);
+
 // Borrows CCollection for this call. The explicit empty scope loads no user
 // fields except required physical dependencies. Existing constructors retain
 // their legacy all-fields interpretation.
@@ -100,6 +111,46 @@ NewSealedSegmentWithManifest(CCollection collection,
  * @brief Opaque handle to a cancellation source for load operations
  */
 typedef void* CLoadCancellationSource;
+
+typedef void* CSegmentLoadPlan;
+
+typedef struct {
+    uint64_t timestamp_memory_bytes;
+    uint64_t interim_index_bytes;
+    uint64_t mmap_field_count;
+    CLoadResourceUsage non_evictable;
+    CLoadResourceProfile profile;
+    bool has_index_loads;
+} CSegmentLoadEstimate;
+
+// The caller pins segment until all futures finish and releases the plan.
+// Null load_blob prepares initial Load; otherwise collection supplies the reopen layout.
+// manifest is borrowed only during this call to import its column groups.
+// Keep the collection alive through execution. Field lists are copied here.
+CFuture*
+AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
+                            const uint8_t* load_blob,
+                            int64_t load_length,
+                            const void* manifest,
+                            CCollection collection,
+                            const int64_t* load_fields,
+                            int64_t field_count);
+
+// Finish estimates before executing the plan once. Execution consumes the
+// actions even on failure or a stale result. Release only after all estimates
+// and the execution future have completed. The estimate owns no plan buffers.
+CStatus
+EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
+                            CSegmentLoadEstimateOptions options,
+                            CSegmentLoadEstimate* result);
+
+// Future returns a bool: false means stale, with no payload load started.
+CFuture*
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan plan);
+void
+ReleaseSegmentLoadPlanResult(void* result);
+void
+ReleaseSegmentLoadPlan(CSegmentLoadPlan plan);
 
 /**
  * @brief Create a new cancellation source for load operations
@@ -192,11 +243,13 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                                      int64_t load_field_count,
                                      const void* manifest);
 
-// Return a read-only sealed facade. Retain c_segment until deleting the facade.
+// Publish the read state on the base without taking ownership of read_segment.
 CStatus
 AdoptSealedSegmentReadState(CSegmentInterface c_segment,
                             CSegmentInterface read_segment);
 
+// If c_segment is a previous read state, retain it through this call.
+// Keep the original base alive until DeleteSegment releases *read_segment.
 CStatus
 PinSealedSegmentReadState(CSegmentInterface c_segment,
                           CSegmentInterface* read_segment);
@@ -348,6 +401,16 @@ AsyncRetrieveIdentitiesByOffsets(CTraceContext c_trace,
 
 int64_t
 GetMemoryUsageInBytes(CSegmentInterface c_segment);
+
+// read_count identifies the prefix of fields with known sizes. Collection is
+// the optional read binding used to prepare a newer growing schema.
+CStatus
+GetGrowingFieldLogicalSizes(CSegmentInterface c_segment,
+                            CCollection collection,
+                            const int64_t* fields,
+                            int64_t field_count,
+                            CFieldLogicalSize* sizes,
+                            int64_t* read_count);
 
 int64_t
 GetRowCount(CSegmentInterface c_segment);

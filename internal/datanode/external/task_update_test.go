@@ -17,19 +17,25 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -42,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -723,8 +730,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_SameFragmentsM
 	manifestColumns := mockey.Mock(packed.ManifestMissingColumns).Return([]string{"score"}, nil).Build()
 	defer manifestColumns.UnPatch()
 
-	mockAppend := mockey.Mock(packed.AppendSegmentManifestColumns).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, storageConfig *indexpb.StorageConfig) (string, error) {
+	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -766,6 +773,59 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_SameFragmentsM
 	s.Empty(task.GetKeptSegmentIDs())
 	s.Len(task.GetUpdatedSegments(), 1)
 	s.Equal(int64(10), task.GetUpdatedSegments()[0].GetID())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_RefreshStructBindings() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{{FilePath: filepath.Join(dir, "source"), RowCount: 5, EndRow: 5}}
+	parent := &schemapb.StructArrayFieldSchema{Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+	}}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	initial, err := packed.CreateSegmentManifestWithBasePathAndExtfs(ctx, filepath.Join(dir, "seg"), "parquet", []string{"source"}, fragments, cfg, packed.ExternalSpecContext{StructBindings: packed.BuildExternalStructBindings(schema)})
+	s.Require().NoError(err)
+	seg := &datapb.SegmentInfo{
+		ID: 10, ManifestPath: initial, SchemaVersion: 1, NumOfRows: 5, StorageVersion: storage.StorageV3,
+		Binlogs: buildFakeBinlogs(10, 5, 40, schema, "parquet"),
+	}
+	parent.Fields = append(parent.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64})
+	req := &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec}
+	task := s.newTask(ctx, req)
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	current := packed.SegmentFragments{seg.ID: fragments}
+
+	samplingErr := merr.WrapErrDataIntegrityMsg("source has no child b")
+	failure := mockey.Mock(packed.SampleExternalFieldSizes).Return(nil, samplingErr).Build()
+	_, err = task.organizeSegments(ctx, current, fragments)
+	failure.UnPatch()
+	s.Require().ErrorIs(err, samplingErr)
+	s.Empty(task.GetUpdatedSegments())
+	s.Equal(initial, seg.GetManifestPath())
+	s.Equal(int32(1), seg.GetSchemaVersion())
+
+	sample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"source[a]": 8, "source[b]": 16}, nil).Build()
+	defer sample.UnPatch()
+	_, err = task.organizeSegments(ctx, current, fragments)
+	s.Require().NoError(err)
+	s.Require().Len(task.GetUpdatedSegments(), 1)
+	updated := task.GetUpdatedSegments()[0]
+	_, version, err := packed.UnmarshalManifestPath(updated.GetManifestPath())
+	s.Require().NoError(err)
+	s.EqualValues(2, version, "failed sampling must leave the next revision available")
+	s.Equal(schema.GetVersion(), updated.GetSchemaVersion())
+	s.ElementsMatch([]int64{101, 102}, updated.GetBinlogs()[0].GetChildFields())
+	s.Equal(int64(120), updated.GetBinlogs()[0].GetBinlogs()[0].GetMemorySize())
+
+	// Recovery discards fake binlogs. The persisted bindings still suffice.
+	updated.Binlogs = nil
+	req.CurrentSegments = []*datapb.SegmentInfo{updated}
+	_, err = task.organizeSegments(ctx, current, fragments)
+	s.Require().NoError(err)
+	s.Empty(task.GetUpdatedSegments())
+	s.Equal([]int64{10}, task.GetKeptSegmentIDs())
+	s.Equal(1, sample.Times())
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_PatchedSegmentCountsFunctionOutputMemory() {
@@ -825,8 +885,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_PatchedSegment
 	manifestColumns := mockey.Mock(packed.ManifestMissingColumns).Return([]string{"score"}, nil).Build()
 	defer manifestColumns.UnPatch()
 
-	mockAppend := mockey.Mock(packed.AppendSegmentManifestColumns).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, storageConfig *indexpb.StorageConfig) (string, error) {
+	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -957,7 +1017,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestRebuildSegmentFakeBinlogs() {
 				estimate := mockey.Mock(estimateFunctionOutputBytesPerRow).Return(int64(0), tc.outputErr).Build()
 				defer estimate.UnPatch()
 			}
-			appendColumns := mockey.Mock(packed.AppendSegmentManifestColumns).Return("", nil).Build()
+			appendColumns := mockey.Mock(packed.PatchExternalSegmentManifest).Return("", nil).Build()
 			defer appendColumns.UnPatch()
 			if tc.cancelBefore {
 				cancel()
@@ -1070,14 +1130,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestMissingExternalColumnsManifestF
 				}).Build()
 			defer read.UnPatch()
 
-			missing, err := task.missingExternalColumns(seg)
+			missing, err := task.missingExternalColumns(context.Background(), seg)
 			if tc.readErr != nil {
 				s.ErrorIs(err, tc.readErr)
 				s.ErrorContains(err, "check external columns for segment 10")
 			} else {
 				s.NoError(err)
 			}
-			s.Equal(tc.want, missing)
+			s.Equal(tc.want, missing.missingPhysicalColumns)
 			s.Equal(tc.wantColumns, gotColumns)
 			if tc.wantColumns == "" {
 				s.Zero(read.Times())
@@ -4527,4 +4587,1576 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_DeltaSnapshotC
 	s.Empty(task.GetKeptSegmentIDs())
 	s.Len(result, 1)
 	s.Equal(int64(2), result[0].GetID())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsChecksStructInLaterFile() {
+	ctx := s.T().Context()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	writeFile := func(file string, rows int, children ...string) packed.Fragment {
+		fields := make([]arrow.Field, 0, len(children))
+		for _, child := range children {
+			fields = append(fields, arrow.Field{Name: child, Type: arrow.PrimitiveTypes.Int64})
+		}
+		schema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.ListOf(arrow.StructOf(fields...))}}, nil)
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+		defer builder.Release()
+		list := builder.Field(0).(*array.ListBuilder)
+		items := list.ValueBuilder().(*array.StructBuilder)
+		for i := 0; i < rows; i++ {
+			list.Append(true)
+			items.Append(true)
+			for j := range children {
+				items.FieldBuilder(j).(*array.Int64Builder).Append(int64(i))
+			}
+		}
+		record := builder.NewRecord()
+		defer record.Release()
+		table := array.NewTableFromRecords(schema, []arrow.Record{record})
+		defer table.Release()
+		var buf bytes.Buffer
+		s.Require().NoError(pqarrow.WriteTable(table, &buf, 128, nil, pqarrow.DefaultWriterProps()))
+		s.Require().NoError(os.WriteFile(file, buf.Bytes(), 0o600))
+		return packed.Fragment{FilePath: file, EndRow: int64(rows), RowCount: int64(rows)}
+	}
+	first := writeFile(filepath.Join(dir, "first.parquet"), 120, "a", "b")
+	for _, tc := range []struct {
+		name         string
+		children     []string
+		missingChild bool
+		startRow     int64
+	}{
+		{name: "missing child", children: []string{"a"}, missingChild: true},
+		{name: "extra child and nonzero slice offset", children: []string{"a", "b", "c"}, startRow: 2},
+	} {
+		s.Run(tc.name, func() {
+			dir := s.T().TempDir()
+			second := writeFile(filepath.Join(dir, "second.parquet"), 10, tc.children...)
+			second.StartRow = tc.startRow
+			second.RowCount -= tc.startRow
+			fragments := []packed.Fragment{first, second}
+			rows := first.RowCount + second.RowCount
+			parent := &schemapb.StructArrayFieldSchema{FieldID: 100, Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			}}
+			schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+			base := filepath.Join(dir, "segment")
+			initial, err := packed.CreateSegmentManifestWithBasePathAndExtfs(ctx, base, "parquet", []string{"source"}, fragments, cfg, packed.ExternalSpecContext{StructBindings: packed.BuildExternalStructBindings(schema)})
+			s.Require().NoError(err)
+			seg := &datapb.SegmentInfo{
+				ID: 10, ManifestPath: initial, SchemaVersion: 1, NumOfRows: rows, StorageVersion: storage.StorageV3,
+				Binlogs: buildFakeBinlogs(10, rows, 8*rows, schema, "parquet"),
+			}
+			schema.Version++
+			parent.Fields = append(parent.Fields, &schemapb.FieldSchema{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			})
+			task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+			task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+			_, err = task.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+
+			if tc.missingChild {
+				s.Require().ErrorContains(err, "child 'b' not found")
+				s.Empty(task.GetUpdatedSegments())
+				_, err = packed.GetManifestStats(packed.MarshalManifestPath(base, 2), cfg)
+				s.Error(err, "validating a binding must not create a revision on failure")
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().Len(task.GetUpdatedSegments(), 1)
+			_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, task.GetUpdatedSegments()[0].ManifestPath, cfg, nil, packed.BuildExternalStructBindings(schema), packed.HasAddedExternalStructSubField(schema))
+			s.Require().NoError(err)
+			s.False(missing)
+		})
+	}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegmentsValidatesAllStructSegments() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	writeFile := func(file string, rows int, children ...string) packed.Fragment {
+		fields := make([]arrow.Field, 0, len(children))
+		for _, child := range children {
+			fields = append(fields, arrow.Field{Name: child, Type: arrow.PrimitiveTypes.Int64})
+		}
+		arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.ListOf(arrow.StructOf(fields...))}}, nil)
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer builder.Release()
+		list := builder.Field(0).(*array.ListBuilder)
+		items := list.ValueBuilder().(*array.StructBuilder)
+		for i := 0; i < rows; i++ {
+			list.Append(true)
+			items.Append(true)
+			for j := range children {
+				items.FieldBuilder(j).(*array.Int64Builder).Append(int64(i))
+			}
+		}
+		record := builder.NewRecord()
+		defer record.Release()
+		table := array.NewTableFromRecords(arrowSchema, []arrow.Record{record})
+		defer table.Release()
+		var buf bytes.Buffer
+		s.Require().NoError(pqarrow.WriteTable(table, &buf, 128, nil, pqarrow.DefaultWriterProps()))
+		s.Require().NoError(os.WriteFile(file, buf.Bytes(), 0o600))
+		return packed.Fragment{FilePath: file, EndRow: int64(rows), RowCount: int64(rows)}
+	}
+	// Two 10-row files with TargetRowsPerSegment=10 pack into two distinct segments.
+	// Segment 0 has both a and b; Segment 1 is missing b.
+	first := writeFile(filepath.Join(dir, "seg0.parquet"), 10, "a", "b")
+	second := writeFile(filepath.Join(dir, "seg1.parquet"), 10, "a")
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	orig := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetValue()
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, orig)
+	for _, samplePerSeg := range []bool{false, true} {
+		s.Run(fmt.Sprintf("samplePerSegment=%v", samplePerSeg), func() {
+			paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, fmt.Sprintf("%v", samplePerSeg))
+			req := &datapb.RefreshExternalCollectionTaskRequest{
+				CollectionID:         1,
+				PartitionID:          2,
+				Schema:               schema,
+				StorageConfig:        cfg,
+				ExternalSpec:         schema.ExternalSpec,
+				TargetRowsPerSegment: 10,
+				PreAllocatedSegmentIds: &datapb.IDRange{
+					Begin: 100,
+					End:   110,
+				},
+			}
+			task := s.newTask(ctx, req)
+			task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+			task.columns = []string{"source"}
+			task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+			task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+			segs, err := task.balanceFragmentsToSegments(ctx, []packed.Fragment{first, second})
+			s.Require().ErrorContains(err, "child 'b' not found")
+			s.Empty(segs)
+		})
+	}
+
+	s.Run("without_added_subfield_keeps_baseline_single_segment_sampling", func() {
+		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, "false")
+		initialParent := &schemapb.StructArrayFieldSchema{
+			FieldID: 100, Name: "items", ExternalField: "source",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+				{FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			},
+		}
+		initialSchema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{initialParent}}
+		req := &datapb.RefreshExternalCollectionTaskRequest{
+			CollectionID:           1,
+			PartitionID:            2,
+			Schema:                 initialSchema,
+			StorageConfig:          cfg,
+			ExternalSpec:           initialSchema.ExternalSpec,
+			TargetRowsPerSegment:   10,
+			PreAllocatedSegmentIds: &datapb.IDRange{Begin: 200, End: 210},
+		}
+		task := s.newTask(ctx, req)
+		task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+		task.columns = []string{"source"}
+		task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+		task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+		segs, err := task.balanceFragmentsToSegments(ctx, []packed.Fragment{first, second})
+		s.Require().NoError(err)
+		s.Len(segs, 2)
+	})
+}
+
+func writeTestOrdinaryStructParquet(s *RefreshExternalCollectionTaskSuite, file string, rows int, children ...string) packed.Fragment {
+	fields := make([]arrow.Field, 0, len(children))
+	for _, child := range children {
+		fields = append(fields, arrow.Field{Name: child, Type: arrow.PrimitiveTypes.Int64})
+	}
+	arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.ListOf(arrow.StructOf(fields...))}}, nil)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	list := builder.Field(0).(*array.ListBuilder)
+	items := list.ValueBuilder().(*array.StructBuilder)
+	for i := 0; i < rows; i++ {
+		list.Append(true)
+		items.Append(true)
+		for j := range children {
+			items.FieldBuilder(j).(*array.Int64Builder).Append(int64(i))
+		}
+	}
+	record := builder.NewRecord()
+	defer record.Release()
+	table := array.NewTableFromRecords(arrowSchema, []arrow.Record{record})
+	defer table.Release()
+	var buf bytes.Buffer
+	s.Require().NoError(pqarrow.WriteTable(table, &buf, 128, nil, pqarrow.DefaultWriterProps()))
+	s.Require().NoError(os.WriteFile(file, buf.Bytes(), 0o600))
+	return packed.Fragment{FilePath: file, EndRow: int64(rows), RowCount: int64(rows)}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsLegacyStructManifestAfterRestart() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{writeTestOrdinaryStructParquet(s, filepath.Join(dir, "source.parquet"), 5, "a", "b")}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	legacy, err := packed.CreateManifestForSegment(filepath.Join(dir, "legacy_seg"), []string{"source"}, "parquet", fragments, cfg)
+	s.Require().NoError(err)
+	seg := &datapb.SegmentInfo{ID: 10, ManifestPath: legacy, SchemaVersion: 1, NumOfRows: 5, StorageVersion: storage.StorageV3}
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	failIfSampled := mockey.Mock(packed.SampleExternalFieldSizes).Return(nil, merr.WrapErrServiceInternalMsg("legacy no-op must not re-sample")).Build()
+	_, err = task.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+	failIfSampled.UnPatch()
+	s.Require().NoError(err)
+	s.Empty(task.GetUpdatedSegments(), "unchanged legacy manifest must not be rewritten after restart")
+	s.Equal([]int64{seg.ID}, task.GetKeptSegmentIDs())
+
+	schema.Version = 2
+	parent.Fields = append(parent.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+	})
+	task2 := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{Schema: schema, CurrentSegments: []*datapb.SegmentInfo{seg}, StorageConfig: cfg, ExternalSpec: schema.ExternalSpec})
+	task2.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	_, err = task2.organizeSegments(ctx, packed.SegmentFragments{seg.ID: fragments}, fragments)
+	s.Require().NoError(err)
+	s.Require().Len(task2.GetUpdatedSegments(), 1)
+	_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, task2.GetUpdatedSegments()[0].ManifestPath, cfg, nil, packed.BuildExternalStructBindings(schema), true)
+	s.Require().NoError(err)
+	s.False(missing)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsHealsMixedVersionStructSegmentWithChildFields() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	fragments := []packed.Fragment{writeTestOrdinaryStructParquet(s, filepath.Join(dir, "source.parquet"), 5, "a", "b")}
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+	manifest, err := packed.CreateManifestForSegment(filepath.Join(dir, "mixed_seg"), []string{"source"}, "parquet", fragments, cfg)
+	s.Require().NoError(err)
+	seg := &datapb.SegmentInfo{
+		ID:             11,
+		ManifestPath:   manifest,
+		SchemaVersion:  2,
+		NumOfRows:      5,
+		StorageVersion: storage.StorageV3,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID:     0,
+			ChildFields: []int64{101, 102},
+			Binlogs:     []*datapb.Binlog{{EntriesNum: 5}},
+		}},
+	}
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		Schema:          schema,
+		CurrentSegments: []*datapb.SegmentInfo{seg},
+		StorageConfig:   cfg,
+		ExternalSpec:    schema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"source"}
+	currentFragments, err := task.buildCurrentSegmentFragments(ctx)
+	s.Require().NoError(err)
+	failSecondManifestOpen := mockey.Mock(packed.ManifestMissingColumnsAndStructBindings).
+		Return(nil, false, merr.WrapErrServiceInternalMsg("must not reopen manifest when pre-checked")).Build()
+	failMissingColsOpen := mockey.Mock(packed.ManifestMissingColumns).
+		Return(nil, merr.WrapErrServiceInternalMsg("must not reopen manifest for physical columns when pre-checked")).Build()
+	_, err = task.organizeSegments(ctx, currentFragments, fragments)
+	failMissingColsOpen.UnPatch()
+	failSecondManifestOpen.UnPatch()
+	s.Require().NoError(err)
+	s.Require().Len(task.GetUpdatedSegments(), 1, "segment with ChildFields but missing manifest bindings must be healed")
+	healedManifest := task.GetUpdatedSegments()[0].ManifestPath
+	_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, healedManifest, cfg, nil, packed.BuildExternalStructBindings(schema), true)
+	s.Require().NoError(err)
+	s.False(missing)
+
+	restartedSeg := &datapb.SegmentInfo{
+		ID:             11,
+		ManifestPath:   healedManifest,
+		SchemaVersion:  2,
+		NumOfRows:      5,
+		StorageVersion: storage.StorageV3,
+	}
+	restartedTask := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		Schema:          schema,
+		CurrentSegments: []*datapb.SegmentInfo{restartedSeg},
+		StorageConfig:   cfg,
+		ExternalSpec:    schema.ExternalSpec,
+	})
+	restartedTask.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	restartedTask.columns = []string{"source"}
+	restartedFragments, err := restartedTask.buildCurrentSegmentFragments(ctx)
+	s.Require().NoError(err)
+	failSecondManifestOpen = mockey.Mock(packed.ManifestMissingColumnsAndStructBindings).
+		Return(nil, false, merr.WrapErrServiceInternalMsg("must not reopen manifest after restart")).Build()
+	failMissingColsOpen = mockey.Mock(packed.ManifestMissingColumns).
+		Return(nil, merr.WrapErrServiceInternalMsg("must not reopen manifest for physical columns after restart")).Build()
+	_, err = restartedTask.organizeSegments(ctx, restartedFragments, fragments)
+	failMissingColsOpen.UnPatch()
+	failSecondManifestOpen.UnPatch()
+	s.Require().NoError(err)
+	s.Empty(restartedTask.GetUpdatedSegments())
+	s.Equal([]int64{restartedSeg.ID}, restartedTask.GetKeptSegmentIDs())
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestValidateExternalStructFilesDeduplicatesAndHonorsCancel() {
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+	good := writeTestOrdinaryStructParquet(s, filepath.Join(dir, "shared.parquet"), 10, "a", "b")
+	bad := writeTestOrdinaryStructParquet(s, filepath.Join(dir, "missing.parquet"), 10, "a")
+
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			{
+				FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+			},
+		},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+
+	slice1 := packed.Fragment{FilePath: good.FilePath, StartRow: 0, EndRow: 5, RowCount: 5}
+	slice2 := packed.Fragment{FilePath: good.FilePath, StartRow: 5, EndRow: 10, RowCount: 5}
+	s.Equal(
+		packed.ExternalStructFileValidationKey("parquet", slice1),
+		packed.ExternalStructFileValidationKey("parquet", slice2),
+	)
+	s.NoError(packed.ValidateExternalStructFiles(context.Background(), "parquet", []packed.Fragment{slice1, slice2}, 1, "", schema.ExternalSpec, schema, cfg))
+
+	err := packed.ValidateExternalStructFiles(context.Background(), "parquet", []packed.Fragment{slice1, slice2, bad}, 1, "", schema.ExternalSpec, schema, cfg)
+	s.Require().ErrorContains(err, "child 'b' not found")
+
+	task := s.newTask(context.Background(), &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:  1,
+		Schema:        schema,
+		StorageConfig: cfg,
+		ExternalSpec:  schema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	zeroSlice := packed.Fragment{FilePath: bad.FilePath, StartRow: 0, EndRow: 0, RowCount: 0}
+	s.Require().NoError(task.validateAddedStructFilesOnce(context.Background(), []packed.Fragment{zeroSlice}))
+	s.Require().ErrorContains(task.validateAddedStructFilesOnce(context.Background(), []packed.Fragment{bad}), "child 'b' not found")
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = packed.ValidateExternalStructFiles(canceledCtx, "parquet", []packed.Fragment{slice1}, 1, "", schema.ExternalSpec, schema, cfg)
+	s.Require().ErrorIs(err, context.Canceled)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsPatchesRetainedStructSegmentsWithSingleSample() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+
+	origSamplePerSeg := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetValue()
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, "false")
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, origSamplePerSeg)
+
+	parent := &schemapb.StructArrayFieldSchema{
+		FieldID: 100, Name: "items", ExternalField: "source",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[a]", ExternalField: "source[a]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+	}
+	baseSchema := &schemapb.CollectionSchema{Version: 1, ExternalSpec: `{"format":"parquet"}`, StructArrayFields: []*schemapb.StructArrayFieldSchema{parent}}
+
+	var currentSegs []*datapb.SegmentInfo
+	currentFragments := make(packed.SegmentFragments, 3)
+	var allFragments []packed.Fragment
+	for idx := 0; idx < 3; idx++ {
+		rows := 5 + idx*3
+		frag := writeTestOrdinaryStructParquet(s, filepath.Join(dir, fmt.Sprintf("seg_%d.parquet", idx)), rows, "a", "b")
+		segID := int64(50 + idx)
+		mp, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
+			ctx,
+			filepath.Join(dir, fmt.Sprintf("manifest_%d", idx)),
+			"parquet",
+			[]string{"source"},
+			[]packed.Fragment{frag},
+			cfg,
+			packed.ExternalSpecContext{StructBindings: packed.BuildExternalStructBindings(baseSchema)},
+		)
+		s.Require().NoError(err)
+		currentSegs = append(currentSegs, &datapb.SegmentInfo{
+			ID:             segID,
+			ManifestPath:   mp,
+			SchemaVersion:  1,
+			NumOfRows:      int64(rows),
+			StorageVersion: storage.StorageV3,
+			Binlogs:        buildFakeBinlogs(segID, int64(rows), int64(8*rows), baseSchema, "parquet"),
+		})
+		currentFragments[segID] = []packed.Fragment{frag}
+		allFragments = append(allFragments, frag)
+	}
+
+	evolvedSchema := proto.Clone(baseSchema).(*schemapb.CollectionSchema)
+	evolvedSchema.Version = 2
+	evolvedSchema.StructArrayFields[0].Fields = append(evolvedSchema.StructArrayFields[0].Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "items[b]", ExternalField: "source[b]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.StructSubFieldAddedKey, Value: "true"}},
+	})
+
+	var sampleCalls atomic.Int32
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		string, int, int64, string, string, *schemapb.CollectionSchema, *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		sampleCalls.Add(1)
+		return map[string]int64{"source[a]": 8, "source[b]": 16}, nil
+	}).Build()
+	defer mockSample.UnPatch()
+
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:    1,
+		PartitionID:     2,
+		Schema:          evolvedSchema,
+		CurrentSegments: currentSegs,
+		StorageConfig:   cfg,
+		ExternalSpec:    evolvedSchema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"source"}
+
+	_, err := task.organizeSegments(ctx, currentFragments, allFragments)
+	s.Require().NoError(err)
+	s.Equal(int32(1), sampleCalls.Load(), "samplePerSegment=false must sample row sizes only once across retained segments")
+	updated := task.GetUpdatedSegments()
+	s.Require().Len(updated, 3)
+	for idx, seg := range updated {
+		expectedRows := int64(5 + idx*3)
+		s.Equal(int64(50+idx), seg.GetID())
+		s.Equal(int32(2), seg.GetSchemaVersion())
+		s.Equal(24*expectedRows, seg.GetBinlogs()[0].GetBinlogs()[0].GetMemorySize())
+		_, missing, err := packed.ManifestMissingColumnsAndStructBindings(ctx, seg.GetManifestPath(), cfg, nil, packed.BuildExternalStructBindings(evolvedSchema), true)
+		s.Require().NoError(err)
+		s.False(missing)
+	}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegmentsSamplesEverySegmentWithMissingPhysicalColumns() {
+	ctx := context.Background()
+	dir := s.T().TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir, BucketName: dir}
+
+	origSamplePerSeg := paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.GetValue()
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, "false")
+	defer paramtable.Get().Save(paramtable.Get().QueryNodeCfg.ExternalCollectionSamplePerSegment.Key, origSamplePerSeg)
+
+	baseSchema := &schemapb.CollectionSchema{
+		Version:      1,
+		ExternalSpec: `{"format":"parquet"}`,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "c1", ExternalField: "c1", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	var currentSegs []*datapb.SegmentInfo
+	currentFragments := make(packed.SegmentFragments, 2)
+	var allFragments []packed.Fragment
+	for idx := 0; idx < 2; idx++ {
+		frag := packed.Fragment{
+			FilePath: filepath.Join(dir, fmt.Sprintf("top_%d.parquet", idx)),
+			StartRow: 0,
+			EndRow:   5,
+			RowCount: 5,
+		}
+		segID := int64(60 + idx)
+		mp, err := packed.CreateManifestForSegment(
+			filepath.Join(dir, fmt.Sprintf("top_manifest_%d", idx)),
+			[]string{"c1"},
+			"parquet",
+			[]packed.Fragment{frag},
+			cfg,
+		)
+		s.Require().NoError(err)
+		currentSegs = append(currentSegs, &datapb.SegmentInfo{
+			ID:             segID,
+			ManifestPath:   mp,
+			SchemaVersion:  1,
+			NumOfRows:      5,
+			StorageVersion: storage.StorageV3,
+			Binlogs:        buildFakeBinlogs(segID, 5, 40, baseSchema, "parquet"),
+		})
+		currentFragments[segID] = []packed.Fragment{frag}
+		allFragments = append(allFragments, frag)
+	}
+
+	evolvedSchema := proto.Clone(baseSchema).(*schemapb.CollectionSchema)
+	evolvedSchema.Version = 2
+	evolvedSchema.Fields = append(evolvedSchema.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "c2", ExternalField: "c2", DataType: schemapb.DataType_Int64, Nullable: true,
+	})
+
+	var sampleCalls atomic.Int32
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		string, int, int64, string, string, *schemapb.CollectionSchema, *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		sampleCalls.Add(1)
+		return map[string]int64{"c1": 8, "c2": 8}, nil
+	}).Build()
+	defer mockSample.UnPatch()
+
+	task := s.newTask(ctx, &datapb.RefreshExternalCollectionTaskRequest{
+		CollectionID:    1,
+		PartitionID:     2,
+		Schema:          evolvedSchema,
+		CurrentSegments: currentSegs,
+		StorageConfig:   cfg,
+		ExternalSpec:    evolvedSchema.ExternalSpec,
+	})
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"c1", "c2"}
+
+	_, err := task.organizeSegments(ctx, currentFragments, allFragments)
+	s.Require().NoError(err)
+	s.Equal(int32(2), sampleCalls.Load(), "segments with missing physical columns must each be sampled individually")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr() {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rawNoSuchUploadErr := packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload")
+	s.True(packed.IsNoSuchUpload(rawNoSuchUploadErr))
+	s.ErrorIs(rawNoSuchUploadErr, packed.ErrLoonTransient)
+
+	noSuchUploadErr := merr.Wrap(rawNoSuchUploadErr, "close output writer")
+	service503Err := merr.Wrap(
+		merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=110): ERROR: StorageTransientService 503"),
+		"close output writer",
+	)
+	embeddingRateLimitErr := merr.Wrap(
+		merr.Wrap(merr.WrapErrServiceUnavailable("call service failed, 429"), "text embedding"),
+		"execute functions",
+	)
+	s.False(isRetryableSegmentManifestErr(context.Background(), nil))
+	s.False(isRetryableSegmentManifestErr(canceledCtx, noSuchUploadErr))
+	s.False(isRetryableSegmentManifestErr(context.Background(), context.Canceled))
+	s.False(isRetryableSegmentManifestErr(context.Background(), context.DeadlineExceeded))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(packed.ErrLoonPermanent, "access denied")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(packed.ErrLoonPermanent, "commit manifest")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrParameterInvalidMsg("bad field")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrServiceInternalMsg("internal bug")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), embeddingRateLimitErr))
+	s.False(isRetryableSegmentManifestErr(context.Background(), service503Err))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(packed.ErrLoonTransient, "commit manifest")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(merr.ErrIoTooManyRequests, "throttled")))
+	s.False(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(merr.ErrIoUnexpectEOF, "read interrupted")))
+	s.True(isRetryableSegmentManifestErr(context.Background(), noSuchUploadErr))
+	s.True(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(rawNoSuchUploadErr, "commit manifest")))
+}
+
+func (s *RefreshExternalCollectionTaskSuite) newFunctionRefreshTask(idBegin, idEnd int64) *RefreshExternalCollectionTask {
+	schema := &schemapb.CollectionSchema{
+		Version:      1,
+		ExternalSpec: `{"format":"parquet"}`,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
+			{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+		},
+		Functions: []*schemapb.FunctionSchema{
+			{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{100}, OutputFieldIds: []int64{101}},
+		},
+	}
+	req := &datapb.RefreshExternalCollectionTaskRequest{
+		TaskID:                 100,
+		CollectionID:           s.collectionID,
+		PartitionID:            2000,
+		ExternalSource:         "s3://bucket/data",
+		ExternalSpec:           `{"format":"parquet"}`,
+		Schema:                 schema,
+		StorageConfig:          &indexpb.StorageConfig{RootPath: "files", StorageType: "minio"},
+		PreAllocatedSegmentIds: &datapb.IDRange{Begin: idBegin, End: idEnd},
+		TargetRowsPerSegment:   1000,
+	}
+	task := s.newTask(context.Background(), req)
+	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
+	task.columns = []string{"text_col"}
+	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
+	task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+	task.segmentManifestRetrySleep = time.Millisecond
+	return task
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetriesFunctionSegmentWithFreshIDOnNoSuchUpload() {
+	const idBegin = int64(3000)
+	task := s.newFunctionRefreshTask(idBegin, idBegin+10)
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	// Run through the real ExecuteFunctionsForSegment and streamBatches path,
+	// injecting AwsErrorNoSuchUpload only at the FFIPackedWriter.Close boundary.
+	var seenInputBasePaths []string
+	mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+		_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+		_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+	) (string, error) {
+		seenInputBasePaths = append(seenInputBasePaths, basePath)
+		return packed.MarshalManifestPath(basePath, 1), nil
+	}).Build()
+	defer mockCreateInput.UnPatch()
+
+	mockOpen := mockey.Mock(openInputReader).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+		_ *indexpb.StorageConfig, _ int64,
+	) (storage.RecordReader, error) {
+		return &fakeRecordReader{
+			records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"hello"})},
+		}, nil
+	}).Build()
+	defer mockOpen.UnPatch()
+
+	var runCalls atomic.Int32
+	mockRun := mockey.Mock(embedding.RunAll).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
+	) error {
+		runCalls.Add(1)
+		return nil
+	}).Build()
+	defer mockRun.UnPatch()
+	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+	defer mockAcc.UnPatch()
+	mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
+	defer mockWrite.UnPatch()
+
+	var writerBasePaths []string
+	var createdWriters []*packed.FFIPackedWriter
+	mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+		basePath string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+		_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+	) (*packed.FFIPackedWriter, error) {
+		w := &packed.FFIPackedWriter{}
+		writerBasePaths = append(writerBasePaths, basePath)
+		createdWriters = append(createdWriters, w)
+		return w, nil
+	}).Build()
+	defer mockNewWriter.UnPatch()
+
+	noSuchUploadErr := packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload")
+	s.True(packed.IsNoSuchUpload(noSuchUploadErr))
+	s.ErrorIs(noSuchUploadErr, packed.ErrLoonTransient)
+
+	var closeCalls atomic.Int32
+	mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(w *packed.FFIPackedWriter) (packed.WriterOutput, error) {
+		if closeCalls.Add(1) == 1 {
+			return nil, noSuchUploadErr
+		}
+		return new(packed.ColumnGroups), nil
+	}).Build()
+	defer mockClose.UnPatch()
+
+	var destroyedCount atomic.Int32
+	mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).To(func(*packed.FFIPackedWriter) {
+		destroyedCount.Add(1)
+	}).Build()
+	defer mockDestroy.UnPatch()
+
+	var statsBasePaths []string
+	mockStats := mockey.Mock(appendBM25Stats).To(func(
+		_ context.Context, _ map[int64]*storage.BM25Stats, _ *indexpb.StorageConfig, basePath string, _ *packed.ManifestUpdates,
+	) error {
+		statsBasePaths = append(statsBasePaths, basePath)
+		return nil
+	}).Build()
+	defer mockStats.UnPatch()
+
+	var committedInputManifests []string
+	mockCommit := mockey.Mock(packed.CommitManifestUpdates).To(func(
+		baseManifestPath string, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates,
+	) (string, error) {
+		committedInputManifests = append(committedInputManifests, baseManifestPath)
+		basePath, _, err := packed.UnmarshalManifestPath(baseManifestPath)
+		if err != nil {
+			return "", err
+		}
+		return packed.MarshalManifestPath(basePath, 2), nil
+	}).Build()
+	defer mockCommit.UnPatch()
+
+	var sampledManifest string
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).To(func(
+		manifestPath string, _ int, _ int64, _ string, _ string, _ *schemapb.CollectionSchema, _ *indexpb.StorageConfig,
+	) (map[string]int64, error) {
+		sampledManifest = manifestPath
+		return map[string]int64{"text_col": 32}, nil
+	}).Build()
+	defer mockSample.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Require().NoError(err)
+	s.Require().Len(segs, 1)
+	s.Require().Len(seenInputBasePaths, 2)
+	s.Require().Len(writerBasePaths, 2)
+	s.Require().Len(createdWriters, 2)
+	initialSegID := idBegin
+	initialBinlogID := idBegin + 1
+	retrySegID := idBegin + 2
+	s.NotSame(createdWriters[0], createdWriters[1], "retry must allocate a fresh FFIPackedWriter")
+	s.Contains(writerBasePaths[0], fmt.Sprintf("/%d", initialSegID))
+	s.Contains(writerBasePaths[1], fmt.Sprintf("/%d", retrySegID))
+	s.Equal(int32(2), runCalls.Load(), "whole-segment rebuild on NoSuchUpload replays function execution")
+	s.Equal(int32(2), closeCalls.Load())
+	s.Equal(int32(2), destroyedCount.Load())
+	s.Equal([]string{writerBasePaths[1]}, statsBasePaths, "failed attempt must not publish BM25 stats")
+	s.Equal([]string{packed.MarshalManifestPath(writerBasePaths[1], 1)}, committedInputManifests, "failed attempt must not commit output manifest")
+	s.Equal(retrySegID, segs[0].GetID())
+	s.Equal(packed.MarshalManifestPath(writerBasePaths[1], 2), segs[0].GetManifestPath())
+	s.Equal(segs[0].GetManifestPath(), sampledManifest)
+	s.Equal(initialBinlogID, segs[0].GetBinlogs()[0].GetBinlogs()[0].GetLogID())
+	s.Equal(retrySegID+1, task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetriesNonFunctionSegmentWithFreshID() {
+	const idBegin = int64(4000)
+	task := s.newFunctionRefreshTask(idBegin, idBegin+10)
+	task.req.Schema.Functions = nil
+	task.req.Schema.Fields = task.req.Schema.Fields[:1]
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 50, RowCount: 50}}
+
+	var seenBasePaths []string
+	mockCreate := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+		_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+		_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+	) (string, error) {
+		seenBasePaths = append(seenBasePaths, basePath)
+		if len(seenBasePaths) == 1 {
+			return "", merr.WrapErrStorage(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "loon_transaction_commit failed")
+		}
+		return packed.MarshalManifestPath(basePath, 1), nil
+	}).Build()
+	defer mockCreate.UnPatch()
+
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"text_col": 16}, nil).Build()
+	defer mockSample.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Require().NoError(err)
+	s.Require().Len(segs, 1)
+	s.Len(seenBasePaths, 2)
+	s.Contains(seenBasePaths[0], fmt.Sprintf("/%d", idBegin))
+	s.Contains(seenBasePaths[1], fmt.Sprintf("/%d", idBegin+2))
+	s.Equal(idBegin+2, segs[0].GetID())
+	s.Equal(idBegin+3, task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_DoesNotRetryNonStorageErrors() {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "loon permanent error",
+			err:  merr.Wrap(merr.Wrapf(packed.ErrLoonPermanent, "FFI operation failed (code=105): AccessDenied"), "close output writer"),
+		},
+		{
+			name: "input error",
+			err:  merr.WrapErrParameterInvalidMsg("missing external field"),
+		},
+		{
+			name: "text embedding service unavailable",
+			err:  merr.Wrap(merr.Wrap(merr.WrapErrServiceUnavailable("call service failed, 429"), "text embedding"), "execute functions"),
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			task := s.newFunctionRefreshTask(3000, 3010)
+			fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+			var calls atomic.Int32
+			mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+				_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+				_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+			) (string, error) {
+				calls.Add(1)
+				return "", tc.err
+			}).Build()
+			defer mockExec.UnPatch()
+
+			segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+			s.Error(err)
+			s.ErrorIs(err, tc.err)
+			s.Nil(segs)
+			s.Equal(int32(1), calls.Load())
+			s.Equal(int64(3002), task.nextAllocID)
+		})
+	}
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetryBudgetExhausted() {
+	task := s.newFunctionRefreshTask(3000, 3010)
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	var seenSegIDs []int64
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+	) (string, error) {
+		seenSegIDs = append(seenSegIDs, segmentID)
+		return "", merr.Wrap(
+			packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"),
+			"close output writer",
+		)
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Error(err)
+	s.True(packed.IsNoSuchUpload(err))
+	s.ErrorIs(err, packed.ErrLoonTransient)
+	s.Nil(segs)
+	s.Equal([]int64{3000, 3002, 3003}, seenSegIDs)
+	s.Equal(int64(3004), task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PreAllocatedIDExhaustedStopsRetry() {
+	// Only 2 IDs pre-allocated (segmentID=5000, binlogLogID=5001): no spare ID for rebuild.
+	task := s.newFunctionRefreshTask(5000, 5002)
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	var seenSegIDs []int64
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+	) (string, error) {
+		seenSegIDs = append(seenSegIDs, segmentID)
+		return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Error(err)
+	s.True(packed.IsNoSuchUpload(err))
+	s.ErrorIs(err, packed.ErrLoonTransient)
+	s.Nil(segs)
+	s.Equal([]int64{5000}, seenSegIDs)
+	s.Equal(int64(5002), task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_ContextCanceledDuringRetryBackoff() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	task := s.newFunctionRefreshTask(6000, 6010)
+	task.segmentManifestRetrySleep = 5 * time.Second
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	var calls atomic.Int32
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+	) (string, error) {
+		calls.Add(1)
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(ctx, fragments)
+	s.ErrorIs(err, context.Canceled)
+	s.Nil(segs)
+	s.Equal(int32(1), calls.Load())
+	s.Equal(int64(6002), task.nextAllocID, "canceled backoff must not consume a fresh segment ID")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_ConcurrentRetriesAllocateUniqueIDs() {
+	task := s.newFunctionRefreshTask(8000, 8020)
+	task.req.TargetRowsPerSegment = 100
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/b.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	var mu sync.Mutex
+	attemptsByFile := make(map[string]int)
+	seenSegIDs := make(map[int64]int)
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, frags []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, basePath string, _ string,
+	) (string, error) {
+		mu.Lock()
+		seenSegIDs[segmentID]++
+		attemptsByFile[frags[0].FilePath]++
+		attempt := attemptsByFile[frags[0].FilePath]
+		mu.Unlock()
+		if attempt == 1 {
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+		}
+		return packed.MarshalManifestPath(basePath, 2), nil
+	}).Build()
+	defer mockExec.UnPatch()
+
+	mockSample := mockey.Mock(packed.SampleExternalFieldSizes).Return(map[string]int64{"text_col": 24}, nil).Build()
+	defer mockSample.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Require().NoError(err)
+	s.Require().Len(segs, 2)
+	s.NotEqual(segs[0].GetID(), segs[1].GetID())
+	s.Equal(4, len(seenSegIDs), "2 initial + 2 retried segment IDs must all be distinct")
+	for segID, count := range seenSegIDs {
+		s.Equal(1, count, "segment ID %d must never be reused across concurrent retries", segID)
+	}
+	s.Equal(int64(8006), task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PermanentFailureCancelsSiblingRetry() {
+	task := s.newFunctionRefreshTask(9000, 9020)
+	task.segmentManifestRetrySleep = 5 * time.Second
+	task.req.TargetRowsPerSegment = 100
+	// Put trans.parquet first so Await encounters its context.Canceled before
+	// perm.parquet's terminal error, exercising cancellation replacement.
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/trans.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/perm.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	transientEntered := make(chan struct{})
+	var transientCalls atomic.Int32
+	var waitTimedOut atomic.Bool
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, frags []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+	) (string, error) {
+		if frags[0].FilePath == "s3://bucket/data/trans.parquet" {
+			if transientCalls.Add(1) == 1 {
+				close(transientEntered)
+			}
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+		}
+		select {
+		case <-transientEntered:
+		case <-time.After(5 * time.Second):
+			waitTimedOut.Store(true)
+		}
+		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	start := time.Now()
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	elapsed := time.Since(start)
+	s.Error(err)
+	s.ErrorIs(err, packed.ErrLoonPermanent, "must surface the real terminal failure rather than sibling context.Canceled")
+	s.Nil(segs)
+	s.False(waitTimedOut.Load(), "sibling must observe transient worker start without timing out")
+	s.Less(elapsed, 2*time.Second, "sibling retry backoff must abort immediately after terminal failure")
+	s.Equal(int32(1), transientCalls.Load(), "sibling must not start a retry after phase cancellation")
+	s.Equal(int64(9004), task.nextAllocID, "canceled sibling must not allocate a fresh segment ID")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetryPreservesIndependentTimeoutAttribution() {
+	task := s.newFunctionRefreshTask(9500, 9510)
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	var seenSegIDs []int64
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+	) (string, error) {
+		seenSegIDs = append(seenSegIDs, segmentID)
+		if len(seenSegIDs) == 1 {
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+		}
+		return "", merr.Wrap(context.DeadlineExceeded, "text embedding")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.Error(err)
+	s.ErrorIs(err, context.DeadlineExceeded, "must preserve the retry attempt's independent timeout instead of returning the earlier transient storage error")
+	s.Contains(err.Error(), "segment 9502")
+	s.Nil(segs)
+	s.Equal([]int64{9500, 9502}, seenSegIDs)
+	s.Equal(int64(9503), task.nextAllocID)
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_StreamErrorDestroysWriterAndHonorsCancel() {
+	s.Run("stream failure destroys writer", func() {
+		ctx := context.Background()
+		storageConfig := &indexpb.StorageConfig{RootPath: "files", StorageType: "local"}
+		basePath := "files/insert_log/1000/2000/3000"
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
+				{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+			},
+			Functions: []*schemapb.FunctionSchema{
+				{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{100}, OutputFieldIds: []int64{101}},
+			},
+		}
+
+		// Drive the real streamBatches loop via fakeRecordReader returning an error.
+		reader := &fakeRecordReader{errs: []error{merr.Wrap(packed.ErrLoonTransient, "read failed")}}
+		writer := &packed.FFIPackedWriter{}
+		mockCreate := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).Return(packed.MarshalManifestPath(basePath, 1), nil).Build()
+		defer mockCreate.UnPatch()
+		mockOpen := mockey.Mock(openInputReader).Return(reader, nil).Build()
+		defer mockOpen.UnPatch()
+		mockWriter := mockey.Mock(packed.NewFFIPackedWriter).Return(writer, nil).Build()
+		defer mockWriter.UnPatch()
+		var destroyed atomic.Bool
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).To(func(*packed.FFIPackedWriter) {
+			destroyed.Store(true)
+		}).Build()
+		defer mockDestroy.UnPatch()
+
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.Empty(manifestPath)
+		s.True(destroyed.Load(), "writer.Destroy must run when streamBatches fails before Close")
+	})
+
+	s.Run("streamBatches honors context cancellation before first write", func() {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		reader := &fakeRecordReader{}
+		rows, err := streamBatches(canceledCtx, nil, nil, nil, nil, nil, reader, nil, nil, "cluster")
+		s.ErrorIs(err, context.Canceled)
+		s.Equal(int64(0), rows)
+	})
+
+	s.Run("streamBatches completes remaining batches after first write", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		schema := &schemapb.CollectionSchema{DbName: "db"}
+		executionSchema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
+			},
+		}
+		reader := &fakeRecordReader{
+			records: []storage.Record{
+				s.makeStringStorageRecord(100, "text_col", []string{"batch-1"}),
+				s.makeStringStorageRecord(100, "text_col", []string{"batch-2"}),
+			},
+		}
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+		var writes atomic.Int32
+		mockWrite := mockey.Mock(writeOutputBatch).To(func(
+			_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+		) error {
+			if writes.Add(1) == 1 {
+				cancel()
+			}
+			return nil
+		}).Build()
+		defer mockWrite.UnPatch()
+
+		rows, err := streamBatches(ctx, schema, executionSchema, nil, nil,
+			typeutil.NewSet[int64](100), reader, &packed.FFIPackedWriter{}, nil, "cluster")
+		s.NoError(err)
+		s.Equal(int64(2), rows)
+		s.Equal(int32(2), writes.Load(), "must finish streaming once data has been written so caller reaches Close")
+	})
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SiblingFailureDoesNotInterruptInFlightWriter() {
+	task := s.newFunctionRefreshTask(9600, 9620)
+	task.req.TargetRowsPerSegment = 100
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/healthy.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/perm.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	firstBatchWritten := make(chan struct{})
+	phaseCanceled := make(chan struct{})
+	var closeCanceledOnce sync.Once
+	var origSubmit func(*conc.Pool[manifestBuildResult], func() (manifestBuildResult, error)) *conc.Future[manifestBuildResult]
+	mockSubmit := mockey.Mock((*conc.Pool[manifestBuildResult]).Submit).
+		Origin(&origSubmit).
+		To(func(p *conc.Pool[manifestBuildResult], method func() (manifestBuildResult, error)) *conc.Future[manifestBuildResult] {
+			return origSubmit(p, func() (manifestBuildResult, error) {
+				res, err := method()
+				if err != nil {
+					closeCanceledOnce.Do(func() { close(phaseCanceled) })
+				}
+				return res, err
+			})
+		}).Build()
+	defer mockSubmit.UnPatch()
+
+	mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+		_ context.Context, basePath string, _ string, _ []string, frags []packed.Fragment,
+		_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+	) (string, error) {
+		if frags[0].FilePath == "s3://bucket/data/perm.parquet" {
+			select {
+			case <-firstBatchWritten:
+			case <-time.After(5 * time.Second):
+				return "", fmt.Errorf("timed out waiting for healthy writer first batch")
+			}
+			return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
+		}
+		return packed.MarshalManifestPath(basePath, 1), nil
+	}).Build()
+	defer mockCreateInput.UnPatch()
+
+	mockOpen := mockey.Mock(openInputReader).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+		_ *indexpb.StorageConfig, _ int64,
+	) (storage.RecordReader, error) {
+		return &fakeRecordReader{
+			records: []storage.Record{
+				s.makeStringStorageRecord(100, "text_col", []string{"part-1"}),
+				s.makeStringStorageRecord(100, "text_col", []string{"part-2"}),
+			},
+		}, nil
+	}).Build()
+	defer mockOpen.UnPatch()
+
+	mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+		_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+		_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+	) (*packed.FFIPackedWriter, error) {
+		return &packed.FFIPackedWriter{}, nil
+	}).Build()
+	defer mockNewWriter.UnPatch()
+
+	mockRun := mockey.Mock(embedding.RunAll).To(func(
+		ctx context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
+	) error {
+		return ctx.Err()
+	}).Build()
+	defer mockRun.UnPatch()
+	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+	defer mockAcc.UnPatch()
+
+	var writes atomic.Int32
+	mockWrite := mockey.Mock(writeOutputBatch).To(func(
+		_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+	) error {
+		if writes.Add(1) == 1 {
+			close(firstBatchWritten)
+			select {
+			case <-phaseCanceled:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("timed out waiting for sibling phase cancellation")
+			}
+		}
+		return nil
+	}).Build()
+	defer mockWrite.UnPatch()
+
+	var closeCalls atomic.Int32
+	mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(*packed.FFIPackedWriter) (packed.WriterOutput, error) {
+		closeCalls.Add(1)
+		return new(packed.ColumnGroups), nil
+	}).Build()
+	defer mockClose.UnPatch()
+	mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).Return().Build()
+	defer mockDestroy.UnPatch()
+	mockAppendStats := mockey.Mock(appendBM25Stats).Return(nil).Build()
+	defer mockAppendStats.UnPatch()
+	mockCommit := mockey.Mock(packed.CommitManifestUpdates).To(func(
+		inputManifestPath string, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates,
+	) (string, error) {
+		basePath, _, err := packed.UnmarshalManifestPath(inputManifestPath)
+		if err != nil {
+			return "", err
+		}
+		return packed.MarshalManifestPath(basePath, 2), nil
+	}).Build()
+	defer mockCommit.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.ErrorIs(err, packed.ErrLoonPermanent)
+	s.Nil(segs)
+	s.Equal(int32(2), writes.Load(), "in-flight healthy writer must finish streaming instead of aborting mid-upload")
+	s.Equal(int32(1), closeCalls.Load(), "in-flight healthy writer must reach Close so started uploads finalize into GC-visible objects")
+	s.Equal(int64(9604), task.nextAllocID, "no fresh retry IDs should be allocated")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SubmittedUnstartedWorkerExitsOnPhaseCancel() {
+	task := s.newFunctionRefreshTask(9700, 9720)
+	task.req.TargetRowsPerSegment = 100
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/seg1.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/seg2.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	var workerEntered atomic.Int32
+	var worker2ExitedPreHandler atomic.Bool
+	var waitTimedOut atomic.Bool
+	worker2PausedBeforeBody := make(chan struct{})
+	releaseWorker2 := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseQueuedWorker := func() {
+		releaseOnce.Do(func() {
+			close(releaseWorker2)
+		})
+	}
+	testDone := make(chan struct{})
+	defer func() {
+		releaseQueuedWorker()
+		close(testDone)
+	}()
+
+	var origNewPool func(int, ...conc.PoolOption) *conc.Pool[manifestBuildResult]
+	mockPool := mockey.MockGeneric(conc.NewPool[manifestBuildResult]).
+		Origin(&origNewPool).
+		To(func(cap int, opts ...conc.PoolOption) *conc.Pool[manifestBuildResult] {
+			opts = append(opts, conc.WithPreHandler(func() {
+				if workerEntered.Add(1) == 2 {
+					close(worker2PausedBeforeBody)
+					select {
+					case <-releaseWorker2:
+					case <-time.After(5 * time.Second):
+						waitTimedOut.Store(true)
+					}
+					worker2ExitedPreHandler.Store(true)
+				}
+			}))
+			return origNewPool(cap, opts...)
+		}).Build()
+	defer mockPool.UnPatch()
+
+	var watchOnce sync.Once
+	var origRetry func(*RefreshExternalCollectionTask, context.Context, context.Context, int64, []packed.Fragment, func() (int64, bool)) (int64, string, error)
+	mockRetry := mockey.Mock((*RefreshExternalCollectionTask).createSegmentManifestWithRetry).
+		Origin(&origRetry).
+		To(func(t *RefreshExternalCollectionTask, attemptCtx, retryCtx context.Context, segID int64, frags []packed.Fragment, alloc func() (int64, bool)) (int64, string, error) {
+			watchOnce.Do(func() {
+				go func() {
+					select {
+					case <-retryCtx.Done():
+						releaseQueuedWorker()
+					case <-testDone:
+						releaseQueuedWorker()
+					case <-time.After(5 * time.Second):
+						waitTimedOut.Store(true)
+						releaseQueuedWorker()
+					}
+				}()
+			})
+			return origRetry(t, attemptCtx, retryCtx, segID, frags, alloc)
+		}).Build()
+	defer mockRetry.UnPatch()
+
+	var execCalls atomic.Int32
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+	) (string, error) {
+		execCalls.Add(1)
+		select {
+		case <-worker2PausedBeforeBody:
+		case <-time.After(5 * time.Second):
+			waitTimedOut.Store(true)
+		}
+		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.ErrorIs(err, packed.ErrLoonPermanent, "must preserve the real terminal error over queued worker cancellation")
+	s.Nil(segs)
+	s.False(waitTimedOut.Load(), "phase2 cancellation must release queued worker without timing out")
+	s.True(worker2ExitedPreHandler.Load(), "must wait for all submitted workers to exit")
+	s.Equal(int32(1), execCalls.Load(), "submitted-but-unstarted worker must exit at phase2Ctx.Err() without building")
+	s.Equal(int64(9704), task.nextAllocID, "must not allocate any fresh segment IDs")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_ContextCanceledAtCallbackEntry() {
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	s.Run("canceled at attempt 1 callback entry", func() {
+		task := s.newFunctionRefreshTask(9800, 9810)
+		retryCtx, cancelRetry := context.WithCancel(context.Background())
+		defer cancelRetry()
+
+		var ensureCalls atomic.Int32
+		var origEnsure func(context.Context) error
+		mockEnsure := mockey.Mock(ensureContext).Origin(&origEnsure).To(func(ctx context.Context) error {
+			if ensureCalls.Add(1) == 1 {
+				cancelRetry()
+			}
+			return origEnsure(ctx)
+		}).Build()
+		defer mockEnsure.UnPatch()
+
+		var execCalls atomic.Int32
+		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		) (string, error) {
+			execCalls.Add(1)
+			return "", nil
+		}).Build()
+		defer mockExec.UnPatch()
+
+		var allocCalls atomic.Int32
+		segID, manifestPath, err := task.createSegmentManifestWithRetry(
+			context.Background(), retryCtx, 9800, fragments,
+			func() (int64, bool) {
+				allocCalls.Add(1)
+				return 9802, true
+			},
+		)
+		s.ErrorIs(err, context.Canceled)
+		s.Empty(manifestPath)
+		s.Equal(int64(9800), segID)
+		s.Equal(int32(0), execCalls.Load())
+		s.Equal(int32(0), allocCalls.Load())
+	})
+
+	s.Run("canceled at attempt 2 callback entry before allocating fresh ID", func() {
+		task := s.newFunctionRefreshTask(9810, 9820)
+		retryCtx, cancelRetry := context.WithCancel(context.Background())
+		defer cancelRetry()
+
+		var ensureCalls atomic.Int32
+		var origEnsure func(context.Context) error
+		mockEnsure := mockey.Mock(ensureContext).Origin(&origEnsure).To(func(ctx context.Context) error {
+			if ensureCalls.Add(1) == 2 {
+				cancelRetry()
+			}
+			return origEnsure(ctx)
+		}).Build()
+		defer mockEnsure.UnPatch()
+
+		var execCalls atomic.Int32
+		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		) (string, error) {
+			execCalls.Add(1)
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
+		}).Build()
+		defer mockExec.UnPatch()
+
+		var allocCalls atomic.Int32
+		segID, manifestPath, err := task.createSegmentManifestWithRetry(
+			context.Background(), retryCtx, 9810, fragments,
+			func() (int64, bool) {
+				allocCalls.Add(1)
+				return 9812, true
+			},
+		)
+		s.ErrorIs(err, context.Canceled)
+		s.Empty(manifestPath)
+		s.Equal(int64(9810), segID)
+		s.Equal(int32(1), execCalls.Load(), "attempt 2 must not rebuild after callback-entry cancellation")
+		s.Equal(int32(0), allocCalls.Load(), "callback-entry cancellation must happen before allocating a fresh ID")
+	})
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_DoesNotRetryFunctionUploadOnGenericTransient503() {
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+	service503Err := merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=110): ERROR: StorageTransientService 503")
+
+	s.Run("last part 503 during Close does not rebuild", func() {
+		task := s.newFunctionRefreshTask(9900, 9910)
+
+		mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+			_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+			_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+		) (string, error) {
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}).Build()
+		defer mockCreateInput.UnPatch()
+
+		mockOpen := mockey.Mock(openInputReader).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+			_ *indexpb.StorageConfig, _ int64,
+		) (storage.RecordReader, error) {
+			return &fakeRecordReader{
+				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
+			}, nil
+		}).Build()
+		defer mockOpen.UnPatch()
+
+		mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+			_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+			_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+		) (*packed.FFIPackedWriter, error) {
+			return &packed.FFIPackedWriter{}, nil
+		}).Build()
+		defer mockNewWriter.UnPatch()
+
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+		mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
+		defer mockWrite.UnPatch()
+
+		var closeCalls atomic.Int32
+		mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(*packed.FFIPackedWriter) (packed.WriterOutput, error) {
+			closeCalls.Add(1)
+			return nil, service503Err
+		}).Build()
+		defer mockClose.UnPatch()
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).Return().Build()
+		defer mockDestroy.UnPatch()
+
+		segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.False(isRetryableSegmentManifestErr(context.Background(), err))
+		s.Nil(segs)
+		s.Equal(int32(1), closeCalls.Load(), "must not multiply potentially un-aborted multipart uploads on generic 503")
+		s.Equal(int64(9902), task.nextAllocID, "must not allocate a fresh segment ID when retry is suppressed")
+	})
+
+	s.Run("part 503 during writeOutputBatch does not rebuild", func() {
+		task := s.newFunctionRefreshTask(9920, 9930)
+
+		mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+			_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+			_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+		) (string, error) {
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}).Build()
+		defer mockCreateInput.UnPatch()
+
+		mockOpen := mockey.Mock(openInputReader).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+			_ *indexpb.StorageConfig, _ int64,
+		) (storage.RecordReader, error) {
+			return &fakeRecordReader{
+				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
+			}, nil
+		}).Build()
+		defer mockOpen.UnPatch()
+
+		mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+			_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+			_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+		) (*packed.FFIPackedWriter, error) {
+			return &packed.FFIPackedWriter{}, nil
+		}).Build()
+		defer mockNewWriter.UnPatch()
+
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+
+		var writeCalls atomic.Int32
+		mockWrite := mockey.Mock(writeOutputBatch).To(func(
+			_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+		) error {
+			writeCalls.Add(1)
+			return service503Err
+		}).Build()
+		defer mockWrite.UnPatch()
+
+		var destroyCalls atomic.Int32
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).To(func(*packed.FFIPackedWriter) {
+			destroyCalls.Add(1)
+		}).Build()
+		defer mockDestroy.UnPatch()
+
+		segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.False(isRetryableSegmentManifestErr(context.Background(), err))
+		s.Nil(segs)
+		s.Equal(int32(1), writeCalls.Load(), "must not retry after WriteRecordBatch may have started multipart upload")
+		s.Equal(int32(1), destroyCalls.Load(), "must destroy native writer handle on write failure")
+		s.Equal(int64(9922), task.nextAllocID, "must not allocate a fresh segment ID when retry is suppressed")
+	})
+
+	s.Run("bm25 stats 503 during packed.WriteFile does not rebuild", func() {
+		task := s.newFunctionRefreshTask(9940, 9950)
+
+		mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+			_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+			_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+		) (string, error) {
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}).Build()
+		defer mockCreateInput.UnPatch()
+
+		mockOpen := mockey.Mock(openInputReader).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+			_ *indexpb.StorageConfig, _ int64,
+		) (storage.RecordReader, error) {
+			return &fakeRecordReader{
+				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
+			}, nil
+		}).Build()
+		defer mockOpen.UnPatch()
+
+		mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+			_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+			_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+		) (*packed.FFIPackedWriter, error) {
+			return &packed.FFIPackedWriter{}, nil
+		}).Build()
+		defer mockNewWriter.UnPatch()
+
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).To(func(_ *storage.InsertData, acc map[int64]*storage.BM25Stats) error {
+			for _, st := range acc {
+				st.Append(map[uint32]float32{1: 1})
+			}
+			return nil
+		}).Build()
+		defer mockAcc.UnPatch()
+		mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
+		defer mockWrite.UnPatch()
+		mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).Return(new(packed.ColumnGroups), nil).Build()
+		defer mockClose.UnPatch()
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).Return().Build()
+		defer mockDestroy.UnPatch()
+
+		var writeFileCalls atomic.Int32
+		mockWriteFile := mockey.Mock(packed.WriteFile).To(func(_ *indexpb.StorageConfig, _ string, _ []byte) error {
+			writeFileCalls.Add(1)
+			return service503Err
+		}).Build()
+		defer mockWriteFile.UnPatch()
+
+		var commitCalls atomic.Int32
+		mockCommit := mockey.Mock(packed.CommitManifestUpdates).To(func(
+			_ string, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates,
+		) (string, error) {
+			commitCalls.Add(1)
+			return "", nil
+		}).Build()
+		defer mockCommit.UnPatch()
+
+		segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.False(isRetryableSegmentManifestErr(context.Background(), err))
+		s.Nil(segs)
+		s.Equal(int32(1), writeFileCalls.Load(), "must not retry BM25 stats upload 503 into another full segment rebuild")
+		s.Equal(int32(0), commitCalls.Load(), "failed BM25 stats upload must not commit output manifest")
+		s.Equal(int64(9942), task.nextAllocID, "must not allocate a fresh segment ID when retry is suppressed")
+	})
 }

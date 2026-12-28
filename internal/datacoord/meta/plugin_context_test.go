@@ -80,6 +80,10 @@ func TestWrapPluginContextImportV2AndV3(t *testing.T) {
 	require.NoError(t, WrapPluginContext(23, props, impV3Req))
 	require.Equal(t, wantTargetOnly, impV3Req.GetPluginContext())
 
+	copyReq := &datapb.CopySegmentRequest{}
+	require.NoError(t, WrapPluginContext(23, props, copyReq))
+	require.Equal(t, wantTargetOnly, copyReq.GetPluginContext())
+
 	// Missing target key must propagate retryable ErrServiceUnavailable.
 	cipher.targetKey = nil
 	err := WrapPluginContext(23, props, &datapb.CompactionPlan{})

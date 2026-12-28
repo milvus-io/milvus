@@ -111,6 +111,17 @@ func (w *walImpl) Truncate(ctx context.Context, id message.MessageID) error {
 	return w.l.Truncate(ctx, wpId.logMsgId)
 }
 
+func (w *walImpl) TruncatedMessageID(ctx context.Context, walName message.WALName) (message.MessageID, error) {
+	if walName != message.WALNameWoodpecker {
+		return nil, nil
+	}
+	truncated, err := w.l.GetTruncatedRecordId(ctx)
+	if err != nil || truncated == nil || truncated.SegmentId < 0 {
+		return nil, err
+	}
+	return NewWpID(truncated), nil
+}
+
 func (w *walImpl) Close() {
 	if w.p == nil {
 		w.mu.Lock()

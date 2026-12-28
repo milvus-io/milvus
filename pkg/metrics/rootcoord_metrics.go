@@ -239,6 +239,14 @@ var (
 			Help:      "querynode memory high water level",
 		})
 
+	QueryNodeMemoryAvgHighWaterLevel = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.RootCoordRole,
+			Name:      "qn_mem_avg_high_water_level",
+			Help:      "querynode average memory high water level",
+		})
+
 	DiskQuota = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -289,6 +297,7 @@ func RegisterMixCoord(registry *prometheus.Registry) {
 	registry.MustRegister(RootCoordIndexedNumEntities)
 
 	registry.MustRegister(QueryNodeMemoryHighWaterLevel)
+	registry.MustRegister(QueryNodeMemoryAvgHighWaterLevel)
 	registry.MustRegister(DiskQuota)
 
 	RegisterStreamingServiceClient(registry)
@@ -304,14 +313,14 @@ func CleanupRootCoordDBMetrics(dbName string) {
 	})
 }
 
-func CleanupRootCoordCollectionMetrics(dbName string, collectionName string) {
+func CleanupRootCoordCollectionMetrics(dbName string, collName string) {
 	RootCoordNumEntities.DeletePartialMatch(prometheus.Labels{
 		databaseLabelName: dbName,
-		collectionName:    collectionName,
+		collectionName:    collName,
 	})
 
-	RootCoordNumEntities.DeletePartialMatch(prometheus.Labels{
+	RootCoordIndexedNumEntities.DeletePartialMatch(prometheus.Labels{
 		databaseLabelName: dbName,
-		collectionName:    collectionName,
+		collectionName:    collName,
 	})
 }

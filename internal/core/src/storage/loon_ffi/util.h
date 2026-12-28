@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "common/FieldMeta.h"
 #include "common/type_c.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/ffi_c.h"
@@ -67,9 +68,19 @@ MakeStorageProperties(const ProtoStorageConfig& config) {
     });
 }
 
+// Set the read budget on a task's private manifest properties.
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes);
+
 // Normalize a private copy for Arrow/loon, without modifying shared properties.
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalProperties(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
+
+// Packed scans use eager prebuffering and split work by bytes. Keep these
+// defaults off the shared QueryNode segment-loading properties.
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties);
 
 /**
@@ -118,6 +129,23 @@ std::shared_ptr<milvus_storage::api::Manifest>
 GetLoonManifest(
     const std::string& path,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties);
+
+inline constexpr const char* kExternalStructBindingsStatKey =
+    "external.struct_bindings";
+
+struct ExternalStructBindings {
+    std::unordered_map<int64_t, std::string> field_bindings;
+};
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest);
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest);
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings);
 
 // Immutable source-to-target column bindings persisted by milvus-table.
 struct MilvusTableFieldIdMapping {
@@ -227,3 +255,8 @@ arrow::Status
 InitCredentialBrokerPolicy(const std::string& endpoints_json);
 arrow::Status
 CheckCredentialBrokerEndpoint(const std::string& endpoint);
+// Server-owned startup policy for External Table specs that read with this
+// process's own cloud identity (use_iam, role_arn or gcp_target_service_account
+// without a Broker). Denied until set to true.
+void
+SetExternalServerIdentityAllowed(bool allowed);

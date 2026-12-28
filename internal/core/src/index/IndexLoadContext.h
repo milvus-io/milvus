@@ -15,24 +15,17 @@
 
 #pragma once
 
-#include <optional>
-
-#include "common/OpContext.h"
+#include "storage/LoadContext.h"
 
 namespace milvus::index {
 
 // Each load owns its effective priority without mutating a shared caller context.
 // Storage counters are returned even when loading throws.
-class IndexLoadContext {
+class IndexLoadContext : public storage::LoadContext {
  public:
     IndexLoadContext(milvus::OpContext* parent, int32_t configured_priority)
-        : ctx(parent ? parent->cancellation_token : folly::CancellationToken{},
-              parent ? std::make_optional(parent->sequence_id) : std::nullopt),
-          parent_(parent) {
-        ctx.runtime_load_priority = configured_priority;
+        : LoadContext(parent, configured_priority), parent_(parent) {
         if (parent_ != nullptr) {
-            ctx.runtime_load_priority =
-                parent_->runtime_load_priority.value_or(configured_priority);
             ctx.coload_fields = parent_->coload_fields;
             ctx.pinned_segment_state = parent_->pinned_segment_state;
             ctx.pinned_state_owner = parent_->pinned_state_owner;
@@ -49,8 +42,6 @@ class IndexLoadContext {
                 ctx.storage_usage.scanned_total_bytes.load());
         }
     }
-
-    milvus::OpContext ctx;
 
  private:
     milvus::OpContext* parent_;

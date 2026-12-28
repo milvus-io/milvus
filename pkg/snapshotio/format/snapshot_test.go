@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -38,7 +39,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRebaseObjectPath(t *testing.T) {
@@ -755,6 +758,39 @@ func TestRebaseSelfContainedBareS3LocationWithFullURIManifestRefs(t *testing.T) 
 	require.Equal(t, "new-root/files/insert_log/100/1/10/1", segment.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
 }
 
+func TestRebaseSelfContainedV3TextAndJSONStatPaths(t *testing.T) {
+	segment := &datapb.SegmentDescription{
+		SegmentId:      10,
+		StorageVersion: storageV3,
+		ManifestPath:   storagev2.MarshalManifestPath("old-root/files/insert_log/100/1/10", 3),
+		TextIndexFiles: map[int64]*datapb.TextIndexStats{
+			101: {FieldID: 101, Files: []string{
+				"old-root/files/insert_log/100/1/10/_stats/text_index.101/0",
+				"manifest-owned/text",
+				"bare_index.v3",
+			}},
+		},
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			102: {FieldID: 102, Files: []string{"inverted_index_0"}},
+		},
+	}
+	err := RebaseSelfContainedSnapshotSegments(
+		[]*datapb.SegmentDescription{segment},
+		"old-root",
+		"new-root",
+		"old-root/snapshots/100/metadata/1.json",
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"new-root/files/insert_log/100/1/10/_stats/text_index.101/0",
+		"manifest-owned/text",
+		"bare_index.v3",
+	}, segment.GetTextIndexFiles()[101].GetFiles())
+	require.Equal(t, []string{"inverted_index_0"}, segment.GetJsonKeyIndexFiles()[102].GetFiles())
+	require.Equal(t, storagev2.MarshalManifestPath("new-root/files/insert_log/100/1/10", 3), segment.GetManifestPath())
+	require.NoError(t, RewriteTextIndexPaths(nil, func(src, _ string) (string, error) { return src, nil }))
+}
+
 func TestSnapshotFileRefCollectorJSONStatsClassification(t *testing.T) {
 	c := NewSnapshotFileRefCollector(false)
 	c.AddLegacySegment(&datapb.SegmentDescription{
@@ -799,4 +835,256 @@ func TestFilterJSONFlatIndexFiles(t *testing.T) {
 	require.Len(t, filtered[0].GetIndexFiles(), 2)
 	require.Equal(t, []int64{1002, 1004}, remaining)
 	require.Equal(t, []int64{1001, 1003}, retired)
+}
+
+func TestSelectManifestIndexFiles_InlineAndSummary(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, DataType: schemapb.DataType_JSON},
+		{FieldID: 102, DataType: schemapb.DataType_FloatVector},
+	}}
+	definition := &indexpb.IndexInfo{
+		IndexID: 2, FieldID: 102, IndexName: "captured",
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "AUTOINDEX"}},
+		TypeParams:  []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}},
+	}
+	live := LiveSnapshotIndexes(schema, []*indexpb.IndexInfo{
+		nil,
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+		{IndexID: 99, FieldID: 999, IndexName: "missing_field"},
+		definition,
+	})
+	require.Equal(t, map[int64]*indexpb.IndexInfo{2: definition}, live)
+	segment := &datapb.SegmentDescription{SegmentId: 10, PartitionId: 1}
+	manifest := storagev2.MarshalManifestPath("root/segment", 1)
+	entry := storagev2.ManifestIndexInfo{
+		IndexID: 2, FieldID: 102, BuildID: 42, IndexVersion: 1, IndexType: "FLAT", IndexName: "native",
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		Path:                  "root/segment/_index/42/1", IndexFileKeys: []string{"idx"},
+	}
+	entries := []storagev2.ManifestIndexInfo{{IndexID: 1}, {IndexID: 3, BuildID: 99}, entry}
+	files, err := SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, nil)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, "captured", files[0].IndexName)
+	require.Equal(t, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}, {Key: "dim", Value: "4"}}, files[0].IndexParams)
+	require.Equal(t, "AUTOINDEX", definition.IndexParams[0].Value)
+
+	badField, badPath := entry, entry
+	badField.FieldID = 103
+	badPath.Path = "root/other/_index/42/1"
+	for _, invalid := range [][]storagev2.ManifestIndexInfo{{badField}, {entry, entry}, {badPath}} {
+		files, err := SelectManifestIndexFiles("root", manifest, 100, segment, invalid, live, nil)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, files)
+	}
+
+	files, err = SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, typeutil.NewUniqueSet())
+	require.NoError(t, err)
+	require.Empty(t, files)
+	_, err = SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, typeutil.NewUniqueSet(99))
+	require.ErrorIs(t, err, merr.ErrDataIntegrity, "a selected build must have a definition")
+}
+
+func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
+	stats := &datapb.Statistics{
+		InsertBinlogSize:   128 * 1024 * 1024,
+		StatsBinlogSize:    4096,
+		DeltaBinlogSize:    2048,
+		DeleteNumRows:      42,
+		InsertBinlogCount:  3,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{100, 200, 300, 400, 500},
+		TimestampFrom:      90,
+		TimestampTo:        510,
+		DeltaTimestampFrom: 520,
+		DeltaTimestampTo:   550,
+		NullCounts:         map[int64]int64{101: 5, 102: 0},
+		LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 64 * 1024 * 1024},
+				{GroupId: 101, FieldIds: []int64{101}, MemorySize: 64 * 1024 * 1024},
+			},
+		},
+		Formats:            []string{"parquet", "lance"},
+		ValidElementCounts: map[int64]int64{103: 999},
+	}
+	// Preserve protobuf unknown fields across OCF persistence.
+	// Field number 99, wire type 0 (varint), value 7 => tag (99<<3)|0 = 792 (0x98, 0x06), val 0x07.
+	stats.ProtoReflect().SetUnknown([]byte{0x98, 0x06, 0x07})
+
+	segment := &datapb.SegmentDescription{
+		SegmentId:        7001,
+		PartitionId:      10,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ChannelName:      "ch0",
+		NumOfRows:        50000,
+		StorageVersion:   3,
+		ManifestHasIndex: proto.Bool(true),
+		Stats:            stats,
+	}
+
+	data, err := MarshalSegmentManifest(segment)
+	require.NoError(t, err)
+	restored, err := ParseSegmentManifest(data, SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.NotNil(t, restored.GetStats())
+	assert.True(t, proto.Equal(stats, restored.GetStats()))
+	assert.Equal(t, []byte{0x98, 0x06, 0x07}, []byte(restored.GetStats().ProtoReflect().GetUnknown()))
+
+	// Distinguish Stats == nil (Avro null) from Stats == &datapb.Statistics{} (0-byte payload).
+	nilStatsSeg := &datapb.SegmentDescription{SegmentId: 7002, StorageVersion: 3}
+	nilData, err := MarshalSegmentManifest(nilStatsSeg)
+	require.NoError(t, err)
+	restoredNil, err := ParseSegmentManifest(nilData, SnapshotFormatVersion)
+	require.NoError(t, err)
+	assert.Nil(t, restoredNil.GetStats())
+
+	emptyStatsSeg := &datapb.SegmentDescription{SegmentId: 7003, StorageVersion: 3, Stats: &datapb.Statistics{}}
+	emptyData, err := MarshalSegmentManifest(emptyStatsSeg)
+	require.NoError(t, err)
+	restoredEmpty, err := ParseSegmentManifest(emptyData, SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.NotNil(t, restoredEmpty.GetStats())
+	assert.Zero(t, restoredEmpty.GetStats().GetInsertBinlogSize())
+
+	// Forward compat: an old OCF reader struct without Stats skips the nullable bytes field.
+	decoder, err := ocf.NewDecoder(bytes.NewReader(data))
+	require.NoError(t, err)
+	require.True(t, decoder.HasNext())
+	var legacy struct {
+		SegmentID      int64 `avro:"segment_id"`
+		NumOfRows      int64 `avro:"num_of_rows"`
+		StorageVersion int64 `avro:"storage_version"`
+	}
+	require.NoError(t, decoder.Decode(&legacy))
+	assert.Equal(t, int64(7001), legacy.SegmentID)
+	assert.Equal(t, int64(50000), legacy.NumOfRows)
+	assert.Equal(t, int64(3), legacy.StorageVersion)
+
+	// Backward compat: V0-V5 raw binary and V6 OCF written with V5 schema decode Stats == nil.
+	for version := 0; version <= 6; version++ {
+		t.Run(fmt.Sprintf("legacy_v%d", version), func(t *testing.T) {
+			writerVersion := version
+			if version == 6 {
+				writerVersion = 5
+			}
+			schema, err := ManifestSchemaByVersion(writerVersion)
+			require.NoError(t, err)
+			require.NotContains(t, schema.String(), `"name":"stats","type":["null","bytes"]`)
+			record := SegmentToManifestEntry(segment)
+			var raw []byte
+			if version == 6 {
+				var buf bytes.Buffer
+				enc, err := ocf.NewEncoderWithSchema(schema, &buf)
+				require.NoError(t, err)
+				require.NoError(t, enc.Encode(record))
+				require.NoError(t, enc.Close())
+				raw = buf.Bytes()
+			} else {
+				raw, err = avro.Marshal(schema, record)
+				require.NoError(t, err)
+			}
+			parsed, err := ParseSegmentManifest(raw, version)
+			require.NoError(t, err)
+			assert.Nil(t, parsed.GetStats())
+		})
+	}
+
+	// Corrupt protobuf payload in Avro stats field returns ErrDataIntegrity.
+	corruptBytes := []byte{0xff, 0xff, 0xff, 0xff}
+	corruptEntry := SegmentToManifestEntry(&datapb.SegmentDescription{SegmentId: 7004})
+	corruptEntry.Stats = &corruptBytes
+	schema, err := ManifestSchema()
+	require.NoError(t, err)
+	var corruptBuf bytes.Buffer
+	corruptEnc, err := ocf.NewEncoderWithSchema(schema, &corruptBuf, ocf.WithSchemaMarshaler(ocf.FullSchemaMarshaler))
+	require.NoError(t, err)
+	require.NoError(t, corruptEnc.Encode(corruptEntry))
+	require.NoError(t, corruptEnc.Close())
+	parsedCorrupt, err := ParseSegmentManifest(corruptBuf.Bytes(), SnapshotFormatVersion)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	assert.Nil(t, parsedCorrupt)
+
+	// Invalid statistics counters (negative, NullCounts > NumOfRows, total size overflow)
+	// are rejected at the OCF deserialization boundary.
+	invalidCases := []*datapb.SegmentDescription{
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{InsertBinlogSize: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{StatsBinlogSize: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{DeltaBinlogSize: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{DeleteNumRows: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{InsertBinlogCount: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{DeltaBinlogCount: -1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{TimestampQuantiles: []int64{10, -1}}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{NullCounts: map[int64]int64{100: -1}}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{NullCounts: map[int64]int64{101: 101}}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{ValidElementCounts: map[int64]int64{101: -2}}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 0, MemorySize: -3}}}}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{InsertBinlogSize: math.MaxInt64, StatsBinlogSize: 1}},
+		{SegmentId: 7004, NumOfRows: 100, Stats: &datapb.Statistics{InsertBinlogSize: math.MaxInt64 - 5, StatsBinlogSize: 5, DeltaBinlogSize: 1}},
+	}
+	for _, badSeg := range invalidCases {
+		rawBad, marshalErr := MarshalSegmentManifest(badSeg)
+		require.NoError(t, marshalErr)
+		parsedBad, parseErr := ParseSegmentManifest(rawBad, SnapshotFormatVersion)
+		require.ErrorIs(t, parseErr, merr.ErrDataIntegrity)
+		assert.Nil(t, parsedBad)
+	}
+
+	// Invalid UTF-8 in proto3 string field triggers MarshalSegmentManifest error.
+	badStatsSeg := &datapb.SegmentDescription{
+		SegmentId: 7005,
+		Stats:     &datapb.Statistics{Formats: []string{"\xff"}},
+	}
+	_, err = MarshalSegmentManifest(badStatsSeg)
+	require.Error(t, err)
+
+	// Convenience wrappers round-trip valid Stats and drop corrupt bytes cleanly.
+	wrapped := ManifestEntryToSegment(SegmentToManifestEntry(segment))
+	assert.True(t, proto.Equal(stats, wrapped.GetStats()))
+	assert.Nil(t, ManifestEntryToSegment(corruptEntry).GetStats())
+}
+
+func TestInlineV3SegmentMetaPreservesAndValidatesStats(t *testing.T) {
+	stats := &datapb.Statistics{
+		InsertBinlogSize:   1024,
+		StatsBinlogSize:    256,
+		DeltaBinlogSize:    128,
+		DeleteNumRows:      5,
+		InsertBinlogCount:  2,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{100, 200},
+		NullCounts:         map[int64]int64{101: 3},
+		Formats:            []string{"parquet"},
+	}
+	seg := &datapb.SegmentDescription{
+		SegmentId:        7101,
+		PartitionId:      10,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ChannelName:      "ch0",
+		NumOfRows:        100,
+		StorageVersion:   3,
+		ManifestPath:     `{"base_path":"files/insert_log/100/10/7101","ver":2}`,
+		ManifestHasIndex: proto.Bool(true),
+		Stats:            stats,
+	}
+	meta := InlineV3SegmentMeta(seg, map[string]int32{"ch0": 0})
+	require.True(t, proto.Equal(stats, meta.GetStats()))
+
+	rebuilt, err := ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: meta,
+	}, []string{"ch0"})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(stats, rebuilt.GetStats()))
+
+	// Reject negative counters at inline reconstruction boundary.
+	badMeta := proto.Clone(meta).(*datapb.SnapshotSegmentMeta)
+	badMeta.Stats.InsertBinlogSize = -1
+	_, err = ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: badMeta,
+	}, []string{"ch0"})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

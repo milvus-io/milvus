@@ -160,6 +160,7 @@ func TestController_ListRetriesTransientEtcdError(t *testing.T) {
 	}{
 		{"leader change", rpctypes.ErrGRPCLeaderChanged},
 		{"request deadline", status.Error(codes.DeadlineExceeded, "range timed out")},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kv := &failingRangeServer{failures: 3, err: tc.err}

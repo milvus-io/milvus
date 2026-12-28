@@ -1,7 +1,6 @@
 package cgo
 
 import (
-	"math"
 	"runtime"
 	"time"
 
@@ -12,11 +11,8 @@ import (
 var caller *cgoCaller
 
 func initCaller(nodeID string) {
-	pt := paramtable.Get()
-	chSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-	if chSize <= 0 {
-		chSize = 1
-	}
+	// Search resizes must not change the shared limit for future creation and cleanup.
+	chSize := max(1, paramtable.Get().QueryNodeCfg.SearchPoolSize.GetAsInt())
 	caller = &cgoCaller{
 		ch:     make(chan struct{}, chSize),
 		nodeID: nodeID,

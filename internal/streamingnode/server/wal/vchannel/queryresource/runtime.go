@@ -90,17 +90,20 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	view.RuntimeContext = r.ctx
 	r.indexVersion = view.LoadInfoVersion
 	r.partitionScopes = map[uint64][]int64{view.LoadInfoVersion: append([]int64{}, view.PartitionIDs...)}
+	// These callbacks survive bootstrap. Capturing view here would keep the
+	// segment snapshot, WAL tail and Summary reader for the runtime's lifetime.
+	withLock, prepare, syncAssignments := view.WithResourceEventLock, view.PrepareQueryView, view.SyncShardAssignments
 	view.ResourceEventBarrier = func(ctx context.Context) error {
-		return r.resourceEventBarrier(ctx, view.WithResourceEventLock, nil)
+		return r.resourceEventBarrier(ctx, withLock, nil)
 	}
 	r.mu.Lock()
 	r.prepareView = func(ctx context.Context, required int64) error {
-		if view.SyncShardAssignments != nil {
-			if err := view.SyncShardAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
+		if syncAssignments != nil {
+			if err := syncAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
 				return err
 			}
 		}
-		return r.resourceEventBarrier(ctx, view.WithResourceEventLock, view.PrepareQueryView)
+		return r.resourceEventBarrier(ctx, withLock, prepare)
 	}
 	r.mu.Unlock()
 	for _, module := range r.modules {

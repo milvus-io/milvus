@@ -122,7 +122,7 @@ func TestReadyViewReadsDuringQueryNodeStop(t *testing.T) {
 		collection, err := segments.NewCollection(1, schema, index, nil)
 		require.NoError(t, err)
 		defer segments.DeleteCollection(collection)
-		native, err := collection.CreateCSegment(&segcore.CreateCSegmentRequest{SegmentID: 10, SegmentType: segcore.SegmentTypeGrowing})
+		native, err := collection.CreateCSegment(t.Context(), &segcore.CreateCSegmentRequest{SegmentID: 10, SegmentType: segcore.SegmentTypeGrowing})
 		require.NoError(t, err)
 		defer native.Release()
 		segment := segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{VChannel: "v1", CollectionID: 1}, native)

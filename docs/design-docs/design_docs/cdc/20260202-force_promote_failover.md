@@ -94,7 +94,7 @@ StreamingCoord (Assignment Service)
     │  1. Validate empty cluster/topology fields
     │  2. Use WithSecondaryClusterResourceKey() to acquire lock and verify secondary
     │  3. Auto-construct standalone primary config from existing meta
-    │  4. Build message with AckSyncUp=true (disable fast DDL ack)
+    │  4. Build message with SYNC_UP (wait for consuming-side ACK)
     │  5. Broadcast AlterReplicateConfigMessage with ForcePromote=true
     ▼
 StreamingNode (TxnBuffer)

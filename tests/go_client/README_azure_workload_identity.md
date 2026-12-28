@@ -11,7 +11,8 @@ pod that accesses external storage (including discovery, indexing and query
 workers). The server pods need `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and a readable
 `AZURE_FEDERATED_TOKEN_FILE`, with a matching federated identity configuration
 and Blob read access to the fixtures. For sovereign clouds, also configure the
-appropriate `AZURE_AUTHORITY_HOST`.
+appropriate `AZURE_AUTHORITY_HOST`. External Tables read with this identity
+only when the server sets `common.security.allowExternalTableServerIdentity=true`.
 
 The identity belongs to the **server**. Setting these variables only on the Go
 test runner does not configure Milvus. Use a dedicated test deployment with no

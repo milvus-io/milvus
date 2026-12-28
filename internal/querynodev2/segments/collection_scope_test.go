@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -42,8 +43,10 @@ func TestCollectionLoadScopesShareNativeSchema(t *testing.T) {
 	require.Equal(t, []int64{10}, left.GetPartitions())
 	require.Empty(t, owner.GetPartitions())
 
+	ctx := t.Context()
 	var captured, hints []int64
-	patch := mockey.Mock(segcore.CreateCSegment).To(func(req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+	patch := mockey.Mock(segcore.CreateCSegmentWithContext).To(func(loadCtx context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+		require.Same(t, ctx, loadCtx)
 		require.Same(t, owner.GetCCollection(), req.Collection)
 		require.True(t, req.ExplicitLoadScope)
 		captured = append([]int64(nil), req.LoadFields...)
@@ -51,11 +54,11 @@ func TestCollectionLoadScopesShareNativeSchema(t *testing.T) {
 		return nil, nil
 	}).Build()
 	defer patch.UnPatch()
-	_, err = left.CreateCSegment(&segcore.CreateCSegmentRequest{LoadInfo: &querypb.SegmentLoadInfo{}})
+	_, err = left.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{LoadInfo: &querypb.SegmentLoadInfo{}})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []int64{100, 101}, captured)
 	require.Equal(t, []int64{101}, hints)
-	_, err = right.CreateCSegment(&segcore.CreateCSegmentRequest{LoadInfo: &querypb.SegmentLoadInfo{}})
+	_, err = right.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{LoadInfo: &querypb.SegmentLoadInfo{}})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []int64{100, 102}, captured)
 	require.Empty(t, hints)

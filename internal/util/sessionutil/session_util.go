@@ -136,6 +136,7 @@ type SessionRaw struct {
 	IndexEngineVersion       IndexEngineVersion `json:"IndexEngineVersion,omitempty"`
 	ScalarIndexEngineVersion IndexEngineVersion `json:"ScalarIndexEngineVersion,omitempty"`
 	IndexNonEncoding         bool               `json:"IndexNonEncoding,omitempty"`
+	ShardSplitCapable        bool               `json:"ShardSplitCapable,omitempty"`
 	LeaseID                  *clientv3.LeaseID  `json:"LeaseID,omitempty"`
 
 	HostName     string                          `json:"HostName,omitempty"`
@@ -238,6 +239,12 @@ func WithScalarIndexEngineVersion(minimal, current, maximum int32) SessionOption
 func WithIndexNonEncoding() SessionOption {
 	return func(session *Session) {
 		session.IndexNonEncoding = true
+	}
+}
+
+func WithShardSplitCapable() SessionOption {
+	return func(session *Session) {
+		session.ShardSplitCapable = true
 	}
 }
 
@@ -440,10 +447,10 @@ func (s *Session) getServerID() (int64, error) {
 		}
 	}
 	var nodeID int64
-	// Embedded etcd may still be electing its leader when session
-	// initialization starts. A transient leader-election error (e.g.
-	// "etcdserver: leader changed") must be retried with backoff rather than
-	// propagated to Init, which would panic and terminate the whole process.
+	// Embedded or external etcd may still be electing its leader or hitting
+	// linearizable read timeouts when session initialization starts. Retry
+	// transient startup errors and server deadlines with backoff rather than
+	// propagating them to Init, which would panic and terminate the process.
 	err := retry.Do(s.ctx, func() error {
 		// Ensure the ID key exists inside the retry loop: if its creation
 		// txn failed with a transient error, the key stays absent and
@@ -455,7 +462,7 @@ func (s *Session) getServerID() (int64, error) {
 		var err error
 		nodeID, err = s.getServerIDWithKey(DefaultIDKey)
 		return err
-	}, retry.Attempts(uint(s.sessionRetryTimes)), retry.RetryErr(etcd.IsRetriableEtcdErr))
+	}, retry.Attempts(uint(s.sessionRetryTimes)), retry.RetryErr(etcd.IsRetriableStartupErr))
 	if err != nil {
 		return nodeID, err
 	}

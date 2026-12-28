@@ -18,115 +18,88 @@ namespace common {
 
 class ThreeValuedLogicOp {
  public:
-    // apply not operation to the left column vector
-    // and store the result in the left column vector
     static void
     Not(const ColumnVectorPtr& left) {
-        TargetBitmapView data(left->GetRawData(), left->size());
-        TargetBitmapView valid_data(left->GetValidRawData(), left->size());
-
-        data.flip();
-        data.inplace_and(valid_data, left->size());
+        auto* data = static_cast<uint64_t*>(left->MutableRawData());
+        if (left->GetValidityKind() == ValidityKind::AllValid) {
+            TargetBitmapView(data, left->size()).flip();
+            return;
+        }
+        for (size_t i = 0; i < WordCount(*left); ++i) {
+            data[i] = ~data[i] & left->ValidityWord(i);
+        }
     }
 
-    // apply and operation to the left and right column vectors
-    // and store the result in the left column vector (right is not modified)
-    //
-    // Three-valued logic AND truth table:
-    // | A     | B     | A AND B |
-    // |-------|-------|---------|
-    // | T     | T     | T       |
-    // | T     | F     | F       |
-    // | T     | NULL  | NULL    |
-    // | F     | T     | F       |
-    // | F     | F     | F       |
-    // | F     | NULL  | F       |  <- F AND NULL = F (determined)
-    // | NULL  | T     | NULL    |
-    // | NULL  | F     | F       |  <- NULL AND F = F (determined)
-    // | NULL  | NULL  | NULL    |
-    //
-    // result_valid = (left_valid & ~left_data) |    // left is definitely false
-    //                (right_valid & ~right_data) |  // right is definitely false
-    //                (left_valid & right_valid)     // both are valid
-    // =>
-    // result_valid = left_valid & (right_valid | ~left_data) |
-    //                right_valid & ~right_data
     static void
-    And(const ColumnVectorPtr& left, const ColumnVectorPtr& right) {
-        const size_t size = left->size();
-        TargetBitmapView left_data(left->GetRawData(), size);
-        TargetBitmapView left_valid(left->GetValidRawData(), size);
-        TargetBitmapView right_data(right->GetRawData(), size);
-        TargetBitmapView right_valid(right->GetValidRawData(), size);
-
-        // tmp = ~left_data | right_valid
-        TargetBitmap tmp(size, true);
-        tmp.inplace_xor(left_data, size);
-        tmp.inplace_or(right_valid, size);
-
-        // left_valid = left_valid & (right_valid | ~left_data)
-        left_valid.inplace_and(tmp, size);
-
-        // tmp = right_valid & ~right_data (reuse tmp)
-        tmp.set();
-        tmp.inplace_xor(right_data, size);   // tmp = ~right_data
-        tmp.inplace_and(right_valid, size);  // tmp = right_valid & ~right_data
-
-        // left_valid |= (right_valid & ~right_data)
-        left_valid.inplace_or(tmp, size);
-
-        // left_data = left_data & right_data
-        left_data.inplace_and(right_data, size);
+    And(const ColumnVectorPtr& left,
+        const ColumnVectorPtr& right,
+        bool null_rejecting = false) {
+        Combine<true>(*left, *right, null_rejecting);
     }
 
-    // apply or operation to the left and right column vectors
-    // and store the result in the left column vector (right is not modified)
-    //
-    // Three-valued logic OR truth table:
-    // | A     | B     | A OR B |
-    // |-------|-------|--------|
-    // | T     | T     | T      |
-    // | T     | F     | T      |
-    // | T     | NULL  | T      |  <- T OR NULL = T (determined)
-    // | F     | T     | T      |
-    // | F     | F     | F      |
-    // | F     | NULL  | NULL   |
-    // | NULL  | T     | T      |  <- NULL OR T = T (determined)
-    // | NULL  | F     | NULL   |
-    // | NULL  | NULL  | NULL   |
-    //
-    // result_valid = (left_valid & left_data) |     // left is definitely true
-    //                (right_valid & right_data) |   // right is definitely true
-    //                (left_valid & right_valid)     // both are valid
-    // =>
-    // result_valid = left_valid & (right_valid | left_data) |
-    //                right_valid & right_data
     static void
-    Or(const ColumnVectorPtr& left, const ColumnVectorPtr& right) {
-        const size_t size = left->size();
-        TargetBitmapView left_data(left->GetRawData(), size);
-        TargetBitmapView left_valid(left->GetValidRawData(), size);
-        TargetBitmapView right_data(right->GetRawData(), size);
-        TargetBitmapView right_valid(right->GetValidRawData(), size);
+    Or(const ColumnVectorPtr& left,
+       const ColumnVectorPtr& right,
+       bool null_rejecting = false) {
+        Combine<false>(*left, *right, null_rejecting);
+    }
 
-        // tmp = left_data | right_valid
-        TargetBitmap tmp(size);
-        tmp.inplace_or(left_data, size);
-        tmp.inplace_or(right_valid, size);
+ private:
+    // ColumnVector bitmaps own whole uint64_t words and start at bit 0.
+    // Padding is outside the logical size and never participates in a row.
+    static size_t
+    WordCount(const ColumnVector& v) {
+        return (v.size() + 63) / 64;
+    }
 
-        // left_valid = left_valid & (right_valid | left_data)
-        left_valid.inplace_and(tmp, size);
+    template <bool IsAnd>
+    static void
+    Combine(ColumnVector& left,
+            const ColumnVector& right,
+            bool null_rejecting) {
+        AssertInfo(left.size() == right.size(), "bitmap sizes differ");
+        auto* dst = static_cast<uint64_t*>(left.MutableRawData());
+        const auto* rhs = right.BitmapWords();
+        if (left.GetValidityKind() == ValidityKind::AllValid &&
+            right.GetValidityKind() == ValidityKind::AllValid) {
+            for (size_t i = 0; i < WordCount(left); ++i) {
+                dst[i] = IsAnd ? dst[i] & rhs[i] : dst[i] | rhs[i];
+            }
+            return;
+        }
 
-        // tmp = right_valid & right_data (reuse tmp)
-        tmp.reset();
-        tmp.inplace_or(right_data, size);
-        tmp.inplace_and(right_valid, size);
+        // A filter observes only TRUE. AND and OR compose TRUE sets by
+        // intersection and union. MarkNullRejecting stops at NOT.
+        if (null_rejecting) {
+            // After the first merge the accumulator already represents
+            // exactly the TRUE rows. Keep that loop free of mask dispatch.
+            if (left.GetValidityKind() == ValidityKind::AllValid) {
+                for (size_t i = 0; i < WordCount(left); ++i) {
+                    const auto b = rhs[i] & right.ValidityWord(i);
+                    dst[i] = IsAnd ? dst[i] & b : dst[i] | b;
+                }
+                return;
+            }
+            for (size_t i = 0; i < WordCount(left); ++i) {
+                const auto a = dst[i] & left.ValidityWord(i);
+                const auto b = rhs[i] & right.ValidityWord(i);
+                dst[i] = IsAnd ? a & b : a | b;
+            }
+            left.SetValidity({ValidityKind::AllValid});
+            return;
+        }
 
-        // left_valid |= (right_valid & right_data)
-        left_valid.inplace_or(tmp, size);
-
-        // left_data = left_data | right_data
-        left_data.inplace_or(right_data, size);
+        // Both valid, or one operand determines the answer on its own
+        // (FALSE for AND, TRUE for OR). Read both inputs before writing
+        // either output, including when left and right alias.
+        auto* valid = static_cast<uint64_t*>(left.GetValidRawData());
+        for (size_t i = 0; i < WordCount(left); ++i) {
+            const auto a = dst[i], b = rhs[i];
+            const auto av = valid[i], bv = right.ValidityWord(i);
+            valid[i] =
+                (av & bv) | (av & (IsAnd ? ~a : a)) | (bv & (IsAnd ? ~b : b));
+            dst[i] = IsAnd ? a & b : a | b;
+        }
     }
 };
 }  // namespace common

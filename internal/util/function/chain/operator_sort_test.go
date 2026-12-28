@@ -458,6 +458,38 @@ func (s *SortOpTestSuite) TestSortTieBreakByID() {
 	s.Equal(int64(5), ids.Value(4))
 }
 
+func (s *SortOpTestSuite) TestSortTieBreakNullsLast() {
+	builder := NewDataFrameBuilder().SetChunkSizes([]int64{7})
+	addColumn := func(name string, values []int64, valid []bool) {
+		b := array.NewInt64Builder(s.pool)
+		defer b.Release()
+		b.AppendValues(values, valid)
+		s.Require().NoError(builder.AddColumnFromChunks(name, []arrow.Array{b.NewArray()}))
+	}
+	addColumn(types.IDFieldName, []int64{1, 2, 3, 4, 5, 6, 7}, nil)
+	addColumn("price", []int64{10, 10, 10, 20, 20, 0, 0}, []bool{true, true, true, true, true, false, false})
+	addColumn("discount", []int64{0, 2, 0, 3, 1, 0, 4}, []bool{false, true, false, true, true, false, true})
+	df := builder.Build()
+	defer df.Release()
+
+	// Ties use ascending discounts with nulls last, even when both prices are null.
+	for _, tc := range []struct {
+		desc bool
+		want []int64
+	}{
+		{false, []int64{2, 1, 3, 5, 4, 7, 6}},
+		{true, []int64{5, 4, 2, 1, 3, 7, 6}},
+	} {
+		s.Run(fmt.Sprintf("desc=%t", tc.desc), func() {
+			ctx := types.NewFuncContextFull(context.TODO(), s.pool, "post_process")
+			result, err := ExecuteOperator(ctx, df, newSortOp("price", tc.desc, "discount"))
+			s.Require().NoError(err)
+			defer result.Release()
+			s.Equal(tc.want, result.Column(types.IDFieldName).Chunk(0).(*array.Int64).Int64Values())
+		})
+	}
+}
+
 func (s *SortOpTestSuite) TestSortTieBreakPartialTies() {
 	// Scores: 0.9, 0.5, 0.5, 0.5, 0.1 with IDs: 10, 30, 20, 40, 50
 	// Expected: ID 10 (0.9), then 20, 30, 40 (0.5 sorted by ID asc), then 50 (0.1)

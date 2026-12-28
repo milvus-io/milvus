@@ -19,7 +19,13 @@ type VChannelWALView struct {
 	CaptureQueryView func(*viewpb.QueryViewMeta, func(VChannelWALView)) bool
 	// CaptureQueryViewWithContext lets replica snapshots observe caller cancellation.
 	CaptureQueryViewWithContext func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
-	RuntimeContext              context.Context
+	// CaptureQueryMetadata takes the same ordered snapshot without a Delete
+	// replay stream for IDF bindings.
+	CaptureQueryMetadata func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	// CaptureReadSchema resolves only the requested historical schema. It
+	// makes no guarantee about segment or transform coverage.
+	CaptureReadSchema func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	RuntimeContext    context.Context
 
 	// WithResourceEventLock orders a barrier after all already observed WAL events.
 	WithResourceEventLock func(func())

@@ -1175,7 +1175,9 @@ func (rm *ResourceManager) GetResourceGroupsJSON(ctx context.Context) string {
 	return string(ret)
 }
 
-func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context) {
+// CheckNodesInResourceGroup reports offline members before unassigning them.
+// The callback runs under the resource manager lock.
+func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context, publishNodeDown func(int64)) {
 	rm.rwmutex.Lock()
 	defer rm.rwmutex.Unlock()
 
@@ -1188,6 +1190,7 @@ func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context) {
 			assignedNodes.Insert(node)
 			info := rm.nodeMgr.Get(node)
 			if info == nil {
+				publishNodeDown(node)
 				rm.handleNodeDown(ctx, node)
 			} else if info.GetState() == session.NodeStateStopping {
 				mlog.Warn(context.TODO(), "node is stopping", mlog.Int64("node", node))

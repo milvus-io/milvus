@@ -50,6 +50,9 @@ type FieldReader struct {
 
 	// structReader is non-nil when Struct Array field exists
 	structReader *StructFieldReader
+
+	// destination is set only on the local copy used by appendNext.
+	destination storage.FieldData
 }
 
 func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex int, field *schemapb.FieldSchema, timezone string) (*FieldReader, error) {
@@ -62,6 +65,7 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
 		dim, err = typeutil.GetDim(field)
 		if err != nil {
+			columnReader.Release()
 			return nil, err
 		}
 	}
@@ -100,6 +104,37 @@ func wrapParquetErr(err error) error {
 		return err
 	}
 	return common.WrapDecodeErr(err, "read parquet column data")
+}
+
+// appendNext lets column decoders fill the unused tail of the destination.
+// AppendRows commits the lengths, validity and memory accounting together
+// after validation. A failed decode never changes the visible rows.
+func (c FieldReader) appendNext(dst storage.FieldData, count int64) (bool, error) {
+	c.destination = dst
+	data, valid, err := c.Next(count)
+	if err != nil || data == nil {
+		return false, err
+	}
+	return true, dst.AppendRows(data, valid)
+}
+
+func columnValues[T any](c *FieldReader, count int) []T {
+	if c.destination != nil {
+		if values, ok := c.destination.GetDataRows().([]T); ok && cap(values)-len(values) >= count {
+			return values[len(values):]
+		}
+	}
+	return make([]T, 0, count)
+}
+
+func columnValidity(c *FieldReader, count int64) []bool {
+	if c.destination != nil {
+		valid := c.destination.GetValidData()
+		if int64(cap(valid)-len(valid)) >= count {
+			return valid[len(valid):]
+		}
+	}
+	return make([]bool, 0, count)
 }
 
 func (c *FieldReader) Next(count int64) (any, any, error) {
@@ -294,7 +329,8 @@ func ReadBoolData(pcr *FieldReader, count int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	data := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[bool](pcr, int(count))
 	for _, chunk := range chunked.Chunks() {
 		dataNums := chunk.Data().Len()
 		if chunk.NullN() > 0 {
@@ -344,8 +380,9 @@ func ReadNullableBoolData(pcr *FieldReader, count int64) (any, []bool, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]bool, 0, count)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[bool](pcr, int(count))
+	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
 		dataNums := chunk.Data().Len()
 		boolReader, ok := chunk.(*array.Boolean)
@@ -382,7 +419,8 @@ func ReadIntegerOrFloatData[T constraints.Integer | constraints.Float](pcr *Fiel
 	if err != nil {
 		return nil, err
 	}
-	data := make([]T, 0, count)
+	defer chunked.Release()
+	data := columnValues[T](pcr, int(count))
 	for _, chunk := range chunked.Chunks() {
 		dataNums := chunk.Data().Len()
 		if chunk.NullN() > 0 {
@@ -434,8 +472,9 @@ func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](p
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]T, 0, count)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[T](pcr, int(count))
+	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
 		dataNums := chunk.Data().Len()
 		switch chunk.DataType().ID() {
@@ -538,19 +577,21 @@ func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](p
 // Value type of "indices" is array.List, element type is array.Uint32
 // Value type of "values" is array.List, element type is array.Float32
 // The length of the list is equal to the length of chunked.Chunks()
+// The caller owns a reference to each returned child array.
 func ReadStructData(pcr *FieldReader, count int64) ([]map[string]arrow.Array, error) {
 	chunked, err := pcr.columnReader.NextBatch(count)
 	if err != nil {
 		return nil, err
 	}
-	data := make([]map[string]arrow.Array, 0, count)
+	defer chunked.Release()
+	data := make([]map[string]arrow.Array, 0, len(chunked.Chunks()))
 	for _, chunk := range chunked.Chunks() {
 		structReader, ok := chunk.(*array.Struct)
-		if structReader.NullN() > 0 {
-			return nil, WrapNullRowErr(pcr.field)
-		}
 		if !ok {
 			return nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
+		}
+		if structReader.NullN() > 0 {
+			return nil, WrapNullRowErr(pcr.field)
 		}
 
 		structType := structReader.DataType().(*arrow.StructType)
@@ -563,16 +604,23 @@ func ReadStructData(pcr *FieldReader, count int64) ([]map[string]arrow.Array, er
 	if len(data) == 0 {
 		return nil, nil
 	}
+	for _, fields := range data {
+		for _, child := range fields {
+			child.Retain()
+		}
+	}
 	return data, nil
 }
 
+// ReadNullableStructData returns retained child arrays for non-null rows.
 func ReadNullableStructData(pcr *FieldReader, count int64) ([]map[string]arrow.Array, []bool, error) {
 	chunked, err := pcr.columnReader.NextBatch(count)
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]map[string]arrow.Array, 0, count)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := make([]map[string]arrow.Array, 0, len(chunked.Chunks()))
+	validData := columnValidity(pcr, count)
 
 	for _, chunk := range chunked.Chunks() {
 		structReader, ok := chunk.(*array.Struct)
@@ -597,6 +645,11 @@ func ReadNullableStructData(pcr *FieldReader, count int64) ([]map[string]arrow.A
 	if len(data) == 0 && len(validData) == 0 {
 		return nil, nil, nil
 	}
+	for _, fields := range data {
+		for _, child := range fields {
+			child.Retain()
+		}
+	}
 	return data, validData, nil
 }
 
@@ -605,7 +658,8 @@ func ReadStringData(pcr *FieldReader, count int64, isVarcharField bool) (any, er
 	if err != nil {
 		return nil, err
 	}
-	data := make([]string, 0, count)
+	defer chunked.Release()
+	data := columnValues[string](pcr, int(count))
 	var maxLength int64
 	if isVarcharField {
 		maxLength, err = parameterutil.GetMaxLength(pcr.field)
@@ -622,8 +676,10 @@ func ReadStringData(pcr *FieldReader, count int64, isVarcharField bool) (any, er
 		if !ok {
 			return nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
 		}
+		values := string(stringReader.ValueBytes())
+		offsets := stringReader.ValueOffsets()
 		for i := 0; i < dataNums; i++ {
-			value := stringReader.Value(i)
+			value := values[offsets[i]-offsets[0] : offsets[i+1]-offsets[0]]
 			if isVarcharField {
 				if err = common.CheckValidString(value, maxLength, pcr.field); err != nil {
 					return nil, err
@@ -646,9 +702,10 @@ func readRawStringDataFromParquet(pcr *FieldReader, count int64) ([]string, []bo
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	dataType := pcr.field.GetDataType()
-	data := make([]string, 0, count)
-	validData := make([]bool, 0, count)
+	data := columnValues[string](pcr, int(count))
+	validData := columnValidity(pcr, count)
 	var maxLength int64
 	isVarcharField := typeutil.IsStringType(dataType) && !typeutil.IsTextType(dataType)
 	if isVarcharField {
@@ -670,12 +727,14 @@ func readRawStringDataFromParquet(pcr *FieldReader, count int64) ([]string, []bo
 			data = append(data, make([]string, dataNums)...)
 		} else {
 			validData = append(validData, bytesToValidData(dataNums, stringReader.NullBitmapBytes())...)
+			values := string(stringReader.ValueBytes())
+			offsets := stringReader.ValueOffsets()
 			for i := 0; i < dataNums; i++ {
 				if stringReader.IsNull(i) {
 					data = append(data, "")
 					continue
 				}
-				value := stringReader.Value(i)
+				value := values[offsets[i]-offsets[0] : offsets[i+1]-offsets[0]]
 				if isVarcharField {
 					if err = common.CheckValidString(value, maxLength, pcr.field); err != nil {
 						return nil, nil, err
@@ -897,6 +956,7 @@ func ReadBinaryData(pcr *FieldReader, count int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer chunked.Release()
 	data := make([]byte, 0, count)
 	for _, chunk := range chunked.Chunks() {
 		rows := chunk.Data().Len()
@@ -950,8 +1010,9 @@ func ReadNullableBinaryData(pcr *FieldReader, count int64) (any, []bool, error) 
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	data := make([]byte, 0, count)
-	validData := make([]bool, 0, count)
+	validData := columnValidity(pcr, count)
 
 	// Sparse storage: only store valid rows' data
 	for _, chunk := range chunked.Chunks() {
@@ -1233,6 +1294,13 @@ func ReadSparseFloatVectorData(pcr *FieldReader, count int64) (any, error) {
 		return nil, nil
 	}
 
+	defer func() {
+		for _, fields := range data {
+			for _, child := range fields {
+				child.Release()
+			}
+		}
+	}()
 	byteArr, maxDim, err := parseSparseFloatVectorStructs(data)
 	if err != nil {
 		return nil, err
@@ -1287,13 +1355,14 @@ func ReadNullableSparseFloatVectorData(pcr *FieldReader, count int64) (any, []bo
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	if chunked == nil || len(chunked.Chunks()) == 0 {
 		return nil, nil, nil
 	}
 
 	// Sparse storage: only store valid rows' data
 	byteArr := make([][]byte, 0, count)
-	validData := make([]bool, 0, count)
+	validData := columnValidity(pcr, count)
 	maxDim := uint32(0)
 
 	for _, chunk := range chunked.Chunks() {
@@ -1373,6 +1442,7 @@ func ReadBoolArrayData(pcr *FieldReader, count int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer chunked.Release()
 	data := make([][]bool, 0, count)
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
@@ -1401,8 +1471,9 @@ func ReadNullableBoolArrayData(pcr *FieldReader, count int64) (any, []bool, erro
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	data := make([][]bool, 0, count)
-	validData := make([]bool, 0, count)
+	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
 			// the chunk type may be *array.Null if the data in chunk is all null
@@ -1437,6 +1508,7 @@ func ReadIntegerOrFloatArrayData[T constraints.Integer | constraints.Float](pcr 
 	if err != nil {
 		return nil, err
 	}
+	defer chunked.Release()
 	data := make([][]T, 0, count)
 
 	for _, chunk := range chunked.Chunks() {
@@ -1473,7 +1545,8 @@ func ReadIntegerOrFloatFlatData[T constraints.Integer | constraints.Float](pcr *
 	if err != nil {
 		return nil, err
 	}
-	data := make([]T, 0, int(count)*pcr.dim)
+	defer chunked.Release()
+	data := columnValues[T](pcr, int(count)*pcr.dim)
 
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
@@ -1504,8 +1577,9 @@ func ReadNullableIntegerOrFloatArrayData[T constraints.Integer | constraints.Flo
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	data := make([][]T, 0, count)
-	validData := make([]bool, 0, count)
+	validData := columnValidity(pcr, count)
 
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
@@ -1546,8 +1620,9 @@ func ReadNullableFloatVectorData(pcr *FieldReader, count int64) (any, []bool, er
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]float32, 0, int(count)*pcr.dim)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[float32](pcr, int(count)*pcr.dim)
+	validData := columnValidity(pcr, count)
 
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
@@ -1611,7 +1686,8 @@ func ReadFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	data := make([]byte, 0, int(count)*pcr.dim*2)
+	defer chunked.Release()
+	data := columnValues[byte](pcr, int(count)*pcr.dim*2)
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
 			return nil, WrapNullRowErr(pcr.field)
@@ -1644,8 +1720,9 @@ func ReadNullableFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, []
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]byte, 0, int(count)*pcr.dim*2)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[byte](pcr, int(count)*pcr.dim*2)
+	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
 			rows := chunk.Data().Len()
@@ -1680,8 +1757,9 @@ func ReadNullableInt8VectorData(pcr *FieldReader, count int64) (any, []bool, err
 	if err != nil {
 		return nil, nil, err
 	}
-	data := make([]int8, 0, int(count)*pcr.dim)
-	validData := make([]bool, 0, count)
+	defer chunked.Release()
+	data := columnValues[int8](pcr, int(count)*pcr.dim)
+	validData := columnValidity(pcr, count)
 
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
@@ -1736,6 +1814,7 @@ func ReadStringArrayData(pcr *FieldReader, count int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer chunked.Release()
 	data := make([][]string, 0, count)
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
@@ -1770,8 +1849,9 @@ func ReadNullableStringArrayData(pcr *FieldReader, count int64) (any, []bool, er
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 	data := make([][]string, 0, count)
-	validData := make([]bool, 0, count)
+	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
 			// the chunk type may be *array.Null if the data in chunk is all null
@@ -2246,6 +2326,7 @@ func readVectorArrayData(pcr *FieldReader, count int64, nullable bool) ([]*schem
 	if err != nil {
 		return nil, nil, err
 	}
+	defer chunked.Release()
 
 	if chunked == nil || chunked.Len() == 0 {
 		return nil, nil, nil

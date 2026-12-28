@@ -1381,6 +1381,9 @@ func (mt *MetaTable) BeginTruncateCollection(ctx context.Context, collectionID U
 	if !ok {
 		return errAlterCollectionNotFound
 	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
+	}
 
 	// Apply the properties to override the existing properties.
 	newProperties := common.CloneKeyValuePairs(coll.Properties).ToMap()
@@ -1412,6 +1415,9 @@ func (mt *MetaTable) TruncateCollection(ctx context.Context, result message.Broa
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return errAlterCollectionNotFound
+	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
 
 	oldColl := coll.Clone()
@@ -1600,6 +1606,9 @@ func (mt *MetaTable) DropPartition(ctx context.Context, collectionID UniqueID, p
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return nil
+	}
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
 	for idx, part := range coll.Partitions {
 		if part.PartitionID == partitionID {

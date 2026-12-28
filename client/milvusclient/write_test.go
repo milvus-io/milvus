@@ -319,6 +319,191 @@ func (s *WriteSuite) TestInsert() {
 	})
 }
 
+func (s *WriteSuite) TestRowWriteRetriesWithNewStructField() {
+	defer s.resetMock()
+	const (
+		collName = "row_schema_retry"
+		staleTS  = uint64(10)
+		freshTS  = uint64(20)
+	)
+	sub := entity.NewStructSchema().WithField(entity.NewField().WithName("score").WithDataType(entity.FieldTypeInt64))
+	schema := entity.NewSchema().WithName(collName).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("clips").WithDataType(entity.FieldTypeArray).
+			WithElementType(entity.FieldTypeStruct).WithMaxCapacity(4).WithStructSchema(sub))
+	stale := entity.NewSchema().ReadProto(schema.ProtoMessage())
+	sub.WithField(entity.NewField().WithName("d").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+
+	for _, tc := range []struct {
+		name     string
+		upsert   bool
+		newChild bool
+	}{
+		{"Insert/new_child", false, true},
+		{"Upsert/new_child", true, true},
+		{"Insert/known_child", false, false},
+		{"Upsert/known_child", true, false},
+	} {
+		s.Run(tc.name, func() {
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
+				&entity.Collection{Name: collName, Schema: stale, UpdateTimestamp: staleTS})
+			s.resetMock()
+			s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status: merr.Success(), Schema: schema.ProtoMessage(), UpdateTimestamp: freshTS,
+			}, nil).Once()
+
+			type writeRequest interface {
+				GetSchemaTimestamp() uint64
+				GetFieldsData() []*schemapb.FieldData
+			}
+			var requests []writeRequest
+			write := func(req writeRequest) (*milvuspb.MutationResult, error) {
+				requests = append(requests, req)
+				if req.GetSchemaTimestamp() == staleTS {
+					return &milvuspb.MutationResult{Status: merr.Status(merr.ErrCollectionSchemaMismatch)}, nil
+				}
+				return &milvuspb.MutationResult{Status: merr.Success(), IDs: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}},
+				}}, nil
+			}
+			clips := map[string]any{"score": []int64{2}}
+			if tc.newChild {
+				clips["d"] = []int64{73}
+			}
+			opt := NewRowBasedInsertOption(collName, map[string]any{"id": int64(1), "clips": clips})
+			ctx := context.Background()
+			var err error
+			if tc.upsert {
+				s.mock.EXPECT().Upsert(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.UpsertRequest) (*milvuspb.MutationResult, error) {
+					return write(req)
+				})
+				_, err = s.client.Upsert(ctx, opt)
+			} else {
+				s.mock.EXPECT().Insert(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.InsertRequest) (*milvuspb.MutationResult, error) {
+					return write(req)
+				})
+				_, err = s.client.Insert(ctx, opt)
+			}
+			s.Require().NoError(err)
+			s.mock.AssertNumberOfCalls(s.T(), "DescribeCollection", 1)
+			if tc.newChild {
+				s.Require().Len(requests, 1)
+			} else {
+				s.Require().Len(requests, 2)
+				s.Equal(staleTS, requests[0].GetSchemaTimestamp())
+			}
+			fresh := requests[len(requests)-1]
+			s.Equal(freshTS, fresh.GetSchemaTimestamp())
+			fields := lo.KeyBy(fresh.GetFieldsData(), (*schemapb.FieldData).GetFieldName)
+			children := lo.KeyBy(fields["clips"].GetStructArrays().GetFields(), (*schemapb.FieldData).GetFieldName)
+			child, want := "score", int64(2)
+			if tc.newChild {
+				child, want = "d", 73
+			}
+			values := children[child].GetScalars().GetArrayData().GetData()
+			s.Require().Len(values, 1)
+			s.Equal([]int64{want}, values[0].GetLongData().GetData())
+		})
+	}
+}
+
+func (s *WriteSuite) TestUpsertRejectsStructSubFieldReplaceWithoutRetry() {
+	defer s.resetMock()
+	const collName = "replace_subfield_short_circuit"
+	sub := entity.NewStructSchema().WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64))
+	schema := entity.NewSchema().WithName(collName).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("profile").WithDataType(entity.FieldTypeArray).
+			WithElementType(entity.FieldTypeStruct).WithStructSchema(sub))
+
+	for _, tc := range []struct {
+		name string
+		opt  UpsertOption
+	}{
+		{
+			name: "column",
+			opt: NewColumnBasedInsertOption(collName).
+				WithInt64Column("id", []int64{1}).
+				WithFieldPartialOp("profile[age]", schemapb.FieldPartialUpdateOp_REPLACE),
+		},
+		{
+			name: "row",
+			opt: NewRowBasedInsertOption(collName, map[string]any{"id": int64(1)}).
+				WithFieldPartialOp("profile[age]", schemapb.FieldPartialUpdateOp_REPLACE),
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.resetMock()
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
+				&entity.Collection{Name: collName, Schema: schema, UpdateTimestamp: 10})
+
+			_, err := s.client.Upsert(context.Background(), tc.opt)
+			s.ErrorIs(err, merr.ErrParameterInvalid)
+			s.NotErrorIs(err, merr.ErrCollectionSchemaMismatch)
+			s.ErrorContains(err, `partial struct update is not supported for struct sub-field "profile[age]"`)
+			s.mock.AssertNotCalled(s.T(), "DescribeCollection", mock.Anything, mock.Anything)
+			s.mock.AssertNotCalled(s.T(), "Upsert", mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func (s *WriteSuite) TestWriteRejectsMixedRowAndColumnOptionsWithoutRetry() {
+	defer s.resetMock()
+	const collName = "mixed_row_column_short_circuit"
+	schema := entity.NewSchema().WithName(collName).
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithNullable(true))
+
+	for _, tc := range []struct {
+		name   string
+		upsert bool
+		addCol func(opt *rowBasedDataOption)
+	}{
+		{
+			name:   "Insert/vector_column",
+			upsert: false,
+			addCol: func(opt *rowBasedDataOption) { opt.WithFloatVectorColumn("vec", 2, [][]float32{{1, 2}}) },
+		},
+		{
+			name:   "Upsert/vector_column",
+			upsert: true,
+			addCol: func(opt *rowBasedDataOption) { opt.WithFloatVectorColumn("vec", 2, [][]float32{{1, 2}}) },
+		},
+		{
+			name:   "Insert/invalid_struct_column",
+			upsert: false,
+			addCol: func(opt *rowBasedDataOption) { opt.WithStructArrayColumn("clips", nil, []map[string]any{{}}) },
+		},
+		{
+			name:   "Upsert/invalid_struct_column",
+			upsert: true,
+			addCol: func(opt *rowBasedDataOption) { opt.WithStructArrayColumn("clips", nil, []map[string]any{{}}) },
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.resetMock()
+			s.client.collCache.collections.Insert(newCollectionCacheKey(s.client.getCurrentDB(), collName),
+				&entity.Collection{Name: collName, Schema: schema, UpdateTimestamp: 10})
+
+			opt := NewRowBasedInsertOption(collName, map[string]any{})
+			tc.addCol(opt)
+
+			var err error
+			if tc.upsert {
+				_, err = s.client.Upsert(context.Background(), opt)
+			} else {
+				_, err = s.client.Insert(context.Background(), opt)
+			}
+			s.ErrorIs(err, merr.ErrParameterInvalid)
+			s.NotErrorIs(err, merr.ErrCollectionSchemaMismatch)
+			s.ErrorContains(err, "column-based helpers cannot be combined with row-based write options")
+			s.mock.AssertNotCalled(s.T(), "DescribeCollection", mock.Anything, mock.Anything)
+			s.mock.AssertNotCalled(s.T(), "Insert", mock.Anything, mock.Anything)
+			s.mock.AssertNotCalled(s.T(), "Upsert", mock.Anything, mock.Anything)
+		})
+	}
+}
+
 func (s *WriteSuite) TestUpsert() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -409,6 +594,10 @@ func (s *WriteSuite) TestUpsert() {
 	s.Run("bad_input", func() {
 		collName := fmt.Sprintf("coll_%s", s.randString(6))
 		s.setupCache(collName, s.schema)
+		s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+			CollectionName: collName,
+			Schema:         s.schema.ProtoMessage(),
+		}, nil)
 
 		type badCase struct {
 			tag   string
@@ -601,6 +790,42 @@ func (s *WriteSuite) TestDelete() {
 			WithTemplateParam("id", nil))
 		s.ErrorContains(err, "invalid delete expression template parameter")
 	})
+}
+
+func (s *WriteSuite) TestDeleteEscapesVarCharIDs() {
+	for _, tc := range []struct {
+		name string
+		pk   string
+		expr string
+	}{
+		{"plain", "abc", `id in ["abc","other"]`},
+		{"double_quote", `a"b`, `id in ["a\"b","other"]`},
+		{"trailing_backslash", `a\`, `id in ["a\\","other"]`},
+		{"literal_escape", `a\n`, `id in ["a\\n","other"]`},
+		{"newline", "a\nb", `id in ["a\nb","other"]`},
+		{"unicode", "a中文", `id in ["a中文","other"]`},
+		{"single_quote", "a'b", `id in ["a'b","other"]`},
+		{"backslash_quote", `a\"b`, `id in ["a\\\"b","other"]`},
+		{"empty_string", "", `id in ["","other"]`},
+	} {
+		s.Run(tc.name, func() {
+			ctx := context.Background()
+			collectionName := s.randString(6)
+			ids := []string{tc.pk, "other"}
+			s.mock.EXPECT().Delete(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.DeleteRequest) (*milvuspb.MutationResult, error) {
+				s.Equal(tc.expr, req.GetExpr())
+				return &milvuspb.MutationResult{
+					Status:    merr.Success(),
+					DeleteCnt: 2,
+				}, nil
+			}).Once()
+
+			result, err := s.client.Delete(ctx, NewDeleteOption(collectionName).WithStringIDs("id", ids))
+			s.Require().NoError(err)
+			s.EqualValues(2, result.DeleteCount)
+			s.Equal([]string{tc.pk, "other"}, ids)
+		})
+	}
 }
 
 func TestWithIdempotencyKeyContext(t *testing.T) {

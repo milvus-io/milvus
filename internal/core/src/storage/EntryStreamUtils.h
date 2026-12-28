@@ -30,7 +30,7 @@
 #include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
 #include "pb/common.pb.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::storage {
@@ -73,7 +73,12 @@ ThrowIfCancelled(const folly::CancellationToken& cancellation_token,
 // Reserves one shared load slot without charging metadata bytes. Hold it until
 // issued I/O drains; release it before calling a child that acquires load slots.
 // Pending cancellation is reported as FollyCancel, including coroutine cancellation.
-[[nodiscard]] folly::coro::Task<LoadAdmissionLease>
+[[nodiscard]] folly::coro::Task<cachinglayer::LoadAdmissionLease>
+AcquireMetadataLoadSlotAsync(LoadSchedulingPriority priority,
+                             folly::CancellationToken token = {});
+
+// Legacy file readers still supply a two-class wire priority.
+[[nodiscard]] folly::coro::Task<cachinglayer::LoadAdmissionLease>
 AcquireMetadataLoadSlotAsync(proto::common::LoadPriority priority,
                              folly::CancellationToken token = {});
 
@@ -136,7 +141,7 @@ EntryStreamMaxTransientBytes(size_t total_transient_bytes,
     const auto pool_bound =
         SaturatingMultiply(max_task_transient_bytes, max_tasks);
     const auto capacity =
-        LoadAdmissionController::GetInstance().CapacityBytes();
+        cachinglayer::LoadAdmissionController::GetInstance().CapacityBytes();
     const auto budget_bound =
         capacity == 0 ? pool_bound
                       : std::min(std::max(capacity, max_task_transient_bytes),

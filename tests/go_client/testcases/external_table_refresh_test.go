@@ -5633,6 +5633,106 @@ func TestOrdinaryExternalStructNestedValues(t *testing.T) {
 	}
 }
 
+func TestOrdinaryExternalStructAddSubFields(t *testing.T) {
+	for _, format := range []string{"parquet", "lance-table", "vortex", "iceberg-table"} {
+		t.Run(format, func(t *testing.T) {
+			ctx := hp.CreateContext(t, 15*time.Minute)
+			mc := hp.CreateDefaultMilvusClient(ctx, t)
+			cfg := getMinIOConfig()
+			name := common.GenRandomString("alter_ext_struct", 8)
+			old := ordinaryStructSource(ctx, t, cfg, name+"_old", format, "basic")
+			spec := ordinaryStructSpec(cfg, format)
+			children := entity.NewStructSchema().WithField(entity.NewField().WithName("score").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+			schema := entity.NewSchema().WithName(name).WithExternalSource(old).WithExternalSpec(spec).
+				WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithExternalField("id")).
+				WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithExternalField("embedding")).
+				WithField(entity.NewField().WithName("items").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithMaxCapacity(4).WithNullable(true).WithExternalField("clips").WithStructSchema(children))
+			require.NoError(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema)))
+			t.Cleanup(func() {
+				require.NoError(t, mc.DropCollection(context.Background(), client.NewDropCollectionOption(name)))
+			})
+			refreshAndWait(ctx, t, mc, name)
+			indexAndLoadCollection(ctx, t, mc, name, "embedding")
+
+			add := func(field *entity.Field) {
+				t.Helper()
+				require.NoError(t, mc.AddCollectionField(ctx, client.NewAddCollectionFieldOption(name, field.WithNullable(true))))
+			}
+			add(entity.NewField().WithName("items[extra_str]").WithDataType(entity.FieldTypeVarChar).WithMaxLength(64).WithExternalField("extra_str"))
+			add(entity.NewField().WithName("items[tags]").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeVarChar).
+				WithMaxCapacity(4).WithMaxLength(64).WithExternalField("clips[tags]"))
+			checkOld := func() {
+				t.Helper()
+				rows, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter("element_filter(items, $[score] == 2)").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+				require.NoError(t, err)
+				require.Equal(t, 1, rows.ResultCount)
+				hits, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).WithANNSField("embedding").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+				require.NoError(t, err)
+				require.Len(t, hits, 1)
+				require.Equal(t, 1, hits[0].ResultCount)
+			}
+			checkOld()
+			for _, query := range []struct{ filter, output string }{
+				{"id == 2", "items[extra_str]"}, {`element_filter(items, ARRAY_CONTAINS($[tags], "2"))`, "id"},
+			} {
+				_, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter(query.filter).WithOutputFields(query.output).WithConsistencyLevel(entity.ClStrong))
+				require.ErrorContains(t, err, "current loaded external collection manifest")
+			}
+			_, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).
+				WithANNSField("embedding").WithOutputFields("items[extra_str]").WithConsistencyLevel(entity.ClStrong))
+			require.ErrorContains(t, err, "current loaded external collection manifest")
+			job, err := mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(name))
+			require.NoError(t, err)
+			waitRefreshTerminal(t, ctx, mc, job.JobID, entity.RefreshStateFailed)
+			failed, err := mc.GetRefreshExternalCollectionProgress(ctx, client.NewGetRefreshExternalCollectionProgressOption(job.JobID))
+			require.NoError(t, err)
+			require.Contains(t, failed.Reason, "extra_str")
+			checkOld()
+
+			reload := func() {
+				t.Helper()
+				task, err := mc.RefreshLoad(ctx, client.NewRefreshLoadOption(name))
+				require.NoError(t, err)
+				require.NoError(t, task.Await(ctx))
+			}
+			source := ordinaryStructSource(ctx, t, cfg, name+"_evolved", format, "evolved")
+			job, err = mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(name).WithExternalSource(source).WithExternalSpec(spec))
+			require.NoError(t, err)
+			waitForRefreshComplete(ctx, t, mc, job.JobID, 3*time.Minute)
+			reload()
+			rows, err := mc.Query(ctx, client.NewQueryOption(name).
+				WithFilter(`element_filter(items, $[extra_str] == "b" && ARRAY_CONTAINS($[tags], "2"))`).
+				WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+			require.NoError(t, err)
+			require.Equal(t, 1, rows.ResultCount)
+			id, err := rows.GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Equal(t, int64(2), id)
+			require.Equal(t, [][]int64{{1}}, rows.QueryElementOffsets)
+
+			// The vector already exists in this file. Only the binding changes
+			// on the retained segment when this refresh runs.
+			add(entity.NewField().WithName("items[vec]").WithDataType(entity.FieldTypeFloatVector).WithDim(2))
+			_, err = mc.Query(ctx, client.NewQueryOption(name).WithFilter("id == 2").WithOutputFields("items[vec]").WithConsistencyLevel(entity.ClStrong))
+			require.ErrorContains(t, err, "current loaded external collection manifest")
+			refreshAndWait(ctx, t, mc, name)
+			build, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(name, "items[vec]", index.NewAutoIndex(entity.L2)))
+			require.NoError(t, err)
+			require.NoError(t, build.Await(ctx))
+			reload()
+			hits, err := mc.Search(ctx, client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{2, 1}}).
+				WithANNSField("items[vec]").WithOutputFields("id").WithConsistencyLevel(entity.ClStrong))
+			require.NoError(t, err)
+			require.Len(t, hits, 1)
+			require.Equal(t, 1, hits[0].ResultCount)
+			id, err = hits[0].GetColumn("id").GetAsInt64(0)
+			require.NoError(t, err)
+			require.Equal(t, int64(2), id)
+			require.Equal(t, []int64{0}, hits[0].ElementOffsets)
+		})
+	}
+}
+
 func ordinaryStructSourceURI(cfg minioConfig, source, format string) string {
 	if format == "iceberg-table" {
 		return toMilvusS3URIForMinIO("s3://"+cfg.bucket+"/"+source, cfg.address)

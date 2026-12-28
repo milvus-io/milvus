@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storagev2"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
@@ -45,6 +47,24 @@ var (
 // ErrLoonCommitRetryable marks a native transaction commit failure eligible
 // for the StorageV3 manifest retry policy.
 var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
+
+var loonErrCodeAwsNoSuchUpload = int32(C.loon_errcode_aws_no_such_upload)
+
+type noSuchUploadError struct {
+	err error
+}
+
+func (e noSuchUploadError) Error() string { return e.err.Error() }
+func (e noSuchUploadError) Unwrap() error { return e.err }
+
+// IsNoSuchUpload reports whether err wraps an AwsErrorNoSuchUpload (code 101)
+// failure where the remote multipart upload ID is already gone (completed,
+// aborted, or expired), so rebuilding under a fresh path cannot multiply
+// unfinished multipart uploads.
+func IsNoSuchUpload(err error) bool {
+	var target noSuchUploadError
+	return errors.As(err, &target)
+}
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -70,7 +90,10 @@ var (
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
 
+	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
+
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
@@ -119,7 +142,8 @@ func ExtfsPrefixForCollection(collectionID int64) string {
 
 // Publish the server-owned policy for Go FFI readers.
 func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	policyJSON, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
@@ -129,6 +153,11 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 	if policyStatus.error_code != 0 {
 		defer C.free(unsafe.Pointer(policyStatus.error_msg))
 		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	identityStatus := C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	if identityStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(identityStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("external server identity policy initialization failed")
 	}
 	return nil
 }
@@ -220,9 +249,6 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyFSUseCustomPartUpload)
 	values = append(values, "true") // hardcoded to true as in the original code
-	// Preserve SDK I/O and its TLS minimum enforcement across the SDK upgrade.
-	keys = append(keys, PropertyFSS3UseCRT)
-	values = append(values, "false")
 
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)
@@ -230,6 +256,10 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, PropertyFSMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
+	}
+	if queueSizes := initcore.S3CRTQueueSizes(); queueSizes > 0 {
+		keys = append(keys, storagev2.PropertyFSS3CRTQueueSizes)
+		values = append(values, strconv.FormatUint(uint64(queueSizes), 10))
 	}
 
 	// Add TLS min version (skip "default" — consistent with C++ layer filtering)
@@ -245,6 +275,9 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	} else {
 		values = append(values, "false")
 	}
+
+	keys = append(keys, PropertyFSAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
@@ -395,6 +428,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and
@@ -448,19 +482,26 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 		if errMsg != nil {
 			errStr = C.GoString(errMsg)
 		}
-		// Classify by the err_code the FFI already carries instead of
-		// flattening every failure to transient: the producer's own
-		// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
-		// corrupt-data failure stops retry loops instead of spinning them.
-		code := int32(ffiResult.err_code)
-		if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
-			return merr.Wrapf(ErrLoonTransient,
-				"FFI operation failed (code=%d): %s", code, errStr)
-		}
-		return merr.Wrapf(ErrLoonPermanent,
-			"FFI operation failed (code=%d): %s", code, errStr)
+		return classifyLoonFFIError(int32(ffiResult.err_code), errStr)
 	}
 	return nil
+}
+
+func classifyLoonFFIError(code int32, errStr string) error {
+	// Classify by the err_code the FFI already carries instead of
+	// flattening every failure to transient: the producer's own
+	// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
+	// corrupt-data failure stops retry loops instead of spinning them.
+	if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
+		err := merr.Wrapf(ErrLoonTransient,
+			"FFI operation failed (code=%d): %s", code, errStr)
+		if code == loonErrCodeAwsNoSuchUpload {
+			return noSuchUploadError{err: err}
+		}
+		return err
+	}
+	return merr.Wrapf(ErrLoonPermanent,
+		"FFI operation failed (code=%d): %s", code, errStr)
 }
 
 type ManifestJSON = sharedstoragev2.ManifestJSON
@@ -649,21 +690,8 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 
 	// add all LOB files
 	for _, lobFile := range lobFiles {
-		cPath := C.CString(lobFile.Path)
-
-		cLobFile := C.LoonLobFileInfo{
-			path:            cPath,
-			field_id:        C.int64_t(lobFile.FieldID),
-			total_rows:      C.int64_t(lobFile.TotalRows),
-			valid_rows:      C.int64_t(lobFile.ValidRows),
-			file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
-		}
-
-		result := C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
-		C.free(unsafe.Pointer(cPath))
-
-		if err := HandleLoonFFIResult(result); err != nil {
-			return "", merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
+		if err := addLobFileToTransaction(cTransactionHandle, lobFile); err != nil {
+			return "", err
 		}
 	}
 
@@ -672,6 +700,59 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 		return "", merr.WrapErrStorage(err, "failed to commit transaction")
 	}
 	return newManifestPath, nil
+}
+
+func addLobFileToTransaction(handle C.LoonTransactionHandle, lobFile LobFileInfo) error {
+	var frees []unsafe.Pointer
+	defer func() {
+		for _, p := range frees {
+			C.free(p)
+		}
+	}()
+
+	cstr := func(s string) *C.char {
+		p := C.CString(s)
+		frees = append(frees, unsafe.Pointer(p))
+		return p
+	}
+
+	cLobFile := C.LoonLobFileInfo{
+		path:            cstr(lobFile.Path),
+		field_id:        C.int64_t(lobFile.FieldID),
+		total_rows:      C.int64_t(lobFile.TotalRows),
+		valid_rows:      C.int64_t(lobFile.ValidRows),
+		file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
+		total_bytes:     C.int64_t(lobFile.TotalBytes),
+	}
+
+	if numProps := len(lobFile.Properties); numProps > 0 {
+		keys := make([]string, 0, numProps)
+		for k := range lobFile.Properties {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		cKeysPtr := C.calloc(C.size_t(numProps), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		frees = append(frees, cKeysPtr)
+		cValsPtr := C.calloc(C.size_t(numProps), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		frees = append(frees, cValsPtr)
+
+		cKeys := unsafe.Slice((**C.char)(cKeysPtr), numProps)
+		cVals := unsafe.Slice((**C.char)(cValsPtr), numProps)
+		for i, k := range keys {
+			cKeys[i] = cstr(k)
+			cVals[i] = cstr(lobFile.Properties[k])
+		}
+		cLobFile.property_keys = (**C.char)(cKeysPtr)
+		cLobFile.property_values = (**C.char)(cValsPtr)
+		cLobFile.num_properties = C.uint32_t(numProps)
+	}
+
+	result := C.loon_transaction_add_lob_file(handle, &cLobFile)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
+	}
+	return nil
 }
 
 // GetManifestLobFiles retrieves LOB file information from a manifest.
@@ -694,13 +775,35 @@ func manifestLobFiles(cManifest *C.LoonManifest) []LobFileInfo {
 	if numFiles > 0 && cManifest.lob_files.files != nil {
 		// convert C array to Go slice
 		cFiles := unsafe.Slice(cManifest.lob_files.files, numFiles)
-		for _, cFile := range cFiles {
+		for i := range cFiles {
+			cFile := &cFiles[i]
+			var filePath string
+			if cFile.path != nil {
+				filePath = C.GoString(cFile.path)
+			}
+			var props map[string]string
+			if numProps := int(cFile.num_properties); numProps > 0 && cFile.property_keys != nil && cFile.property_values != nil {
+				cKeys := unsafe.Slice(cFile.property_keys, numProps)
+				cVals := unsafe.Slice(cFile.property_values, numProps)
+				props = make(map[string]string, numProps)
+				for j := range cKeys {
+					if cKeys[j] == nil || cVals[j] == nil {
+						continue
+					}
+					props[C.GoString(cKeys[j])] = C.GoString(cVals[j])
+				}
+				if len(props) == 0 {
+					props = nil
+				}
+			}
 			lobFiles = append(lobFiles, LobFileInfo{
-				Path:          C.GoString(cFile.path),
+				Path:          filePath,
 				FieldID:       int64(cFile.field_id),
 				TotalRows:     int64(cFile.total_rows),
 				ValidRows:     int64(cFile.valid_rows),
 				FileSizeBytes: int64(cFile.file_size_bytes),
+				TotalBytes:    int64(cFile.total_bytes),
+				Properties:    props,
 			})
 		}
 	}

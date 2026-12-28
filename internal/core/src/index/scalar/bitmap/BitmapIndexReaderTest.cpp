@@ -50,11 +50,11 @@ CheckBitmapCache(bool offset_cache) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    std::vector<int32_t> priorities;
+    std::vector<LoadSchedulingPriority> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<
             std::unique_ptr<BitmapPostingStorage<std::string, Posting>>> {
-        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
+        priorities.push_back(ctx->runtime_load_priority.value());
         BitmapPostingMap<std::string, Posting> postings;
         if constexpr (std::is_same_v<Posting, roaring::Roaring>) {
             postings["apple"].add(0);
@@ -110,9 +110,9 @@ CheckBitmapCache(bool offset_cache) {
     };
     auto index = make_index();
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = 0;
+    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = 1;
+    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto first = index->CreateReader(&first_ctx);
     EXPECT_EQ(first->Count(), 2);
     EXPECT_TRUE(priorities.empty());
@@ -140,7 +140,9 @@ CheckBitmapCache(bool offset_cache) {
     EXPECT_EQ(predicates->In(1, &key).count(), 1);
     EXPECT_EQ(predicates->NotIn(1, &key).count(), 0);
     EXPECT_EQ(predicates->Range(key, CompareOp::NotEqual).count(), 0);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     EXPECT_EQ(first_ctx.storage_usage.scanned_total_bytes.load(),
               scanned_bytes);
     index.reset();
@@ -152,7 +154,9 @@ CheckBitmapCache(bool offset_cache) {
     const auto* nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 1);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(priorities,
+              (std::vector<LoadSchedulingPriority>{
+                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
     index.reset();
     second.reset();
     EXPECT_TRUE(slot_lifetime.expired());
@@ -180,6 +184,19 @@ TEST(BitmapIndexOwnershipTest, RequestViewsShareKeysAndRetainTheIndex) {
     std::weak_ptr<IIndex> index_lifetime = index;
     auto first = index->CreateReader(nullptr);
     auto second = index->CreateReader(nullptr);
+    const auto* nulls = dynamic_cast<const INullReader*>(first.get());
+    const auto* other = dynamic_cast<const INullReader*>(second.get());
+    ASSERT_NE(nulls, nullptr);
+    ASSERT_NE(other, nullptr);
+    auto shared = nulls->SharedValidity();
+    ASSERT_TRUE(shared.has_value());
+    EXPECT_EQ(shared->kind, ValidityKind::Mixed);
+    ASSERT_NE(shared->bits, nullptr);
+    auto another = other->SharedValidity();
+    ASSERT_TRUE(another.has_value());
+    EXPECT_EQ(shared->bits, another->bits);
+    EXPECT_TRUE((*shared->bits)[0]);
+    EXPECT_FALSE((*shared->bits)[shared->bits->size() - 1]);
     ASSERT_NE(first.get(), second.get());
     EXPECT_EQ(index->Metadata().count, 3);
     EXPECT_TRUE(index->Metadata().caps.cheap_value_lookup);
@@ -247,6 +264,87 @@ TEST(BitmapIndexReaderTest, AdvertisesPrimitivePredicateMatrix) {
     ExpectPredicateProfiles<std::string_view>("Varchar");
 }
 
+TEST(BitmapIndexReaderTest, DenseUnionAcrossBlocksAndTail) {
+    constexpr size_t rows = 1025;
+    BitmapBitsetPostingMap<int64_t> postings;
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 12; ++key) {
+        keys.push_back(key);
+        TargetBitmap bits(rows);
+        for (size_t i = key; i < rows; i += 13) {
+            bits.set(i);
+        }
+        postings.emplace(key, std::move(bits));
+    }
+    auto reader = CreateBitmapIndexReader<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(rows, true),
+                             .total_num_rows = rows});
+    auto matches = reader->In(keys.size(), keys.data());
+    for (size_t i = 0; i < rows; ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 13 != 12);
+    }
+}
+
+TEST(BitmapIndexReaderTest, DenseUnionHandlesMissingAndDuplicateKeys) {
+    BitmapBitsetPostingMap<int64_t> postings;
+    for (int64_t key : {1, 2, 3}) {
+        TargetBitmap bits(65);
+        bits.set(key);
+        bits.set(64);
+        postings.emplace(key, std::move(bits));
+    }
+    auto index = CreateBitmapIndex<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(65, true),
+                             .total_num_rows = 65,
+                             .value_lookup = false});
+    auto reader = index->CreateReader(nullptr);
+    auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+    const int64_t keys[] = {9, 1, 1, 2, 3};
+    EXPECT_FALSE(predicate->SharedPosting(9));
+    auto posting = predicate->SharedPosting(1);
+    ASSERT_TRUE(posting);
+    EXPECT_EQ(posting, predicate->SharedPosting(1));
+    EXPECT_TRUE(predicate->In(0, nullptr).none());
+    EXPECT_TRUE(predicate->In(1, keys).none());
+    EXPECT_EQ(predicate->In(3, keys).count(), 2);
+    auto hits = predicate->In(5, keys);
+    EXPECT_EQ(hits.count(), 4);
+    EXPECT_TRUE(hits[64]);
+    EXPECT_EQ(predicate->NotIn(5, keys).count(), 61);
+    reader.reset();
+    index.reset();
+    EXPECT_EQ(posting->count(), 2);
+    EXPECT_TRUE((*posting)[64]);
+}
+
+TEST(BitmapIndexReaderTest, SingleRoaringPostingRequiresExactValidityCoverage) {
+    for (bool covers : {false, true}) {
+        BitmapRoaringPostingMap<int64_t> postings;
+        postings[1].add(0);
+        TargetBitmap valid(3, false);
+        valid.set(0);
+        if (!covers)
+            valid.set(2);
+        auto index = CreateBitmapIndex<int64_t>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = std::move(valid),
+                                 .total_num_rows = 3});
+        auto reader = index->CreateReader(nullptr);
+        auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(predicate, nullptr);
+        const int64_t keys[] = {9, 1};
+        EXPECT_EQ(bool(predicate->SharedPosting(1)), covers);
+        EXPECT_TRUE(predicate->In(1, keys).none());
+        EXPECT_EQ(predicate->In(2, keys).count(), 1);
+        EXPECT_EQ(predicate->NotIn(2, keys).count(), covers ? 0 : 1);
+    }
+}
+
 TEST(BitmapIndexReaderTest, ProvidesInt64Queries) {
     // This promise is checked without capability filtering, so a regression
     // cannot silently remove this backend from the shared query suites.
@@ -289,6 +387,44 @@ TEST(BitmapIndexReaderTest, ProvidesVarcharQueries) {
                   reader.get()),
               nullptr);
     EXPECT_NE(dynamic_cast<const IPatternMatchReader*>(reader.get()), nullptr);
+}
+
+TEST(BitmapIndexReaderTest, OffsetCacheBooleanParams) {
+    ScalarTestData<int32_t> data({7, 8, 7});
+    const ScalarTestInput<int32_t> input(data);
+    const auto& builder =
+        ScalarReaderBackends().Get<int32_t>("BitmapInt32NonNull");
+    auto artifact = builder.Build(input.View(), {.row_count = 3});
+    const auto packed = SerializeV3(*artifact);
+    auto check = [&](const Config& params, bool enabled) {
+        SCOPED_TRACE(params.dump());
+        BackendCatalog catalog;
+        catalog.Add<int32_t>({.name = "bitmap",
+                              .family = families::kBitmap,
+                              .load_params = params});
+        const auto& backend = catalog.Get<int32_t>("bitmap");
+        EXPECT_EQ(backend.DeriveCaps().cheap_value_lookup, enabled);
+        const auto storage =
+            OpenV3Storage<BitmapIndexLoader, int32_t, TargetBitmap>(
+                backend, packed, {.row_count = 3});
+        ASSERT_EQ(storage->offset_cache.size(), enabled ? 3 : 0);
+        if (enabled) {
+            ASSERT_NE(storage->offset_cache[1], nullptr);
+            EXPECT_EQ(*storage->offset_cache[1], 8);
+        }
+    };
+    check(Config::object(), false);
+    check({{ENABLE_OFFSET_CACHE, true}}, true);
+    check({{ENABLE_OFFSET_CACHE, false}}, false);
+    for (const auto* value : {"true", "True", "TRUE", "1", "t", "T"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, true);
+    }
+    for (const auto* value : {"false", "False", "FALSE", "0", "f", "F"}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
+    for (const auto* value : {"TrUe", "TrueXXXX", " true", "true ", ""}) {
+        check({{ENABLE_OFFSET_CACHE, value}}, false);
+    }
 }
 
 TEST(BitmapIndexReaderTest, NullablePackedWordBoundaryKeepsFinalAllocation) {
@@ -468,6 +604,87 @@ TEST(BitmapIndexReaderTest, ArrayRangeKeepsForwardSemantics) {
                 expected);
     EXPECT_TRUE(predicate->Range(int64_t{320}, true, kShared, true) ==
                 expected);
+}
+
+TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
+    BitmapRoaringPostingMap<double> postings;
+    postings[1.0].add(0);
+    TargetBitmap valid(2, false);
+    valid.set(0);
+    auto reader = CreateBitmapIndexReader<double>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = valid.clone(),
+                             .total_num_rows = 2,
+                             .value_type = DataType::DOUBLE});
+    const std::array<double, 2> mixed{std::numeric_limits<double>::quiet_NaN(),
+                                      1.0};
+    EXPECT_FALSE(reader->SharedPosting(mixed[0]));
+    EXPECT_TRUE(reader->SharedPosting(1.0));
+    EXPECT_TRUE(reader->In(1, mixed.data()).none());
+    EXPECT_TRUE(reader->In(2, mixed.data()) == valid);
+    EXPECT_TRUE(reader->NotIn(1, mixed.data()) == valid);
+}
+
+TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
+    constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    TargetBitmap empty(kRows, false);
+    TargetBitmap row0(kRows, false);
+    row0.set(0);
+    TargetBitmap valid(kRows, true);
+    valid.reset(3);
+    TargetBitmap valid_except_row0(kRows, false);
+    valid_except_row0.set(1);
+    valid_except_row0.set(2);
+
+    auto check_reader = [&](const BitmapIndexReader<double>& reader) {
+        const std::array<double, 2> mixed{1.0, nan};
+        const std::array<double, 2> all_nan{nan, nan};
+        EXPECT_FALSE(reader.SharedPosting(nan));
+        EXPECT_TRUE(reader.In(mixed.size(), mixed.data()) == row0);
+        EXPECT_TRUE(reader.In(all_nan.size(), all_nan.data()) == empty);
+        EXPECT_TRUE(reader.NotIn(mixed.size(), mixed.data()) ==
+                    valid_except_row0);
+        EXPECT_TRUE(reader.NotIn(all_nan.size(), all_nan.data()) == valid);
+
+        EXPECT_TRUE(reader.Range(nan, CompareOp::Equal) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::NotEqual) == valid);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessThan) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessEqual) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterThan) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterEqual) == empty);
+
+        EXPECT_TRUE(reader.Range(1.0, true, nan, true) == empty);
+        EXPECT_TRUE(reader.Range(nan, true, 3.0, true) == empty);
+        EXPECT_TRUE(reader.Range(nan, true, nan, true) == empty);
+    };
+
+    {
+        BitmapRoaringPostingMap<double> postings;
+        postings[1.0].add(0);
+        postings[2.0].add(1);
+        postings[3.0].add(2);
+        auto reader = CreateBitmapIndexReader<double>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = valid.clone(),
+                                 .total_num_rows = kRows,
+                                 .value_type = DataType::DOUBLE});
+        check_reader(*reader);
+    }
+    {
+        BitmapBitsetPostingMap<double> postings;
+        for (size_t i = 0; i < 3; ++i) {
+            TargetBitmap bm(kRows, false);
+            bm.set(i);
+            postings.emplace(static_cast<double>(i + 1), std::move(bm));
+        }
+        auto reader = CreateBitmapIndexReader<double>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = valid.clone(),
+                                 .total_num_rows = kRows,
+                                 .value_type = DataType::DOUBLE});
+        check_reader(*reader);
+    }
 }
 
 }  // namespace

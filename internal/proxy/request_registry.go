@@ -52,6 +52,13 @@ func (node *Proxy) registerRequest(ctx context.Context, info reqregistry.Info) (
 	if node.requests == nil {
 		return ctx, nil
 	}
+	if parent := reqregistry.FromContext(ctx); parent != nil &&
+		parent.Type() == reqregistry.TypeExecuteDQL && info.Type == reqregistry.TypeSearch {
+		// A batch's Search attempts share its identity and task linkage. Return
+		// no owned entry: finishing or unregistering a child must not end the
+		// batch, including when that child is about to be retried.
+		return ctx, nil
+	}
 	// The registry names the request itself, from the proxy id, the process
 	// start and a local sequence: registration takes no lock and no call to
 	// the coordinator, so it cannot fail.
@@ -146,7 +153,7 @@ func clientAddrFromContext(ctx context.Context) string {
 // kvInt64 returns the first of keys present in kvs as an int64, or 0.
 func kvInt64(kvs []*commonpb.KeyValuePair, keys ...string) int64 {
 	for _, key := range keys {
-		if raw, err := funcutil.GetAttrByKeyFromRepeatedKV(key, kvs); err == nil {
+		if raw, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(key, kvs); ok {
 			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
 				return v
 			}

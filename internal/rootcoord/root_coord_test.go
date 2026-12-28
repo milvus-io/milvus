@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
@@ -317,7 +318,10 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
 		if msg.MessageType() == message.MessageTypeAlterCollection {
-			require.True(t, msg.BroadcastHeader().AckSyncUp, "schema updates must reach SN history before cache invalidation")
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode, "schema updates must reach SN history before cache invalidation")
+		}
+		if msg.MessageType() == message.MessageTypeDropPartition || msg.MessageType() == message.MessageTypeTruncateCollection {
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 		}
 		// Stamp the header the way the real broadcaster does, control channel included.
 		msg = msg.OverwriteBroadcastHeader(1)
@@ -518,6 +522,26 @@ func TestRootCoord_DropCollection(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
+}
+
+func TestRetirementBroadcastAdmissionFailure(t *testing.T) {
+	ctx := t.Context()
+	core := &Core{meta: &MetaTable{}}
+	defer mockey.Mock((*MetaTable).GetCollectionByName).Return(&model.Collection{Name: "coll"}, nil).Build().UnPatch()
+	var lockedKeys []message.ResourceKey
+	admit := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, rks ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		lockedKeys = append([]message.ResourceKey(nil), rks...)
+		return nil, merr.ErrServiceNotReady
+	}).Build()
+	defer admit.UnPatch()
+
+	drop := &milvuspb.DropPartitionRequest{CollectionName: "coll", PartitionName: Params.CommonCfg.DefaultPartitionName.GetValue()}
+	require.ErrorIs(t, core.broadcastDropPartition(ctx, drop), merr.ErrParameterInvalid)
+	require.Zero(t, admit.Times())
+	drop.PartitionName = "p"
+	require.ErrorIs(t, core.broadcastDropPartition(ctx, drop), merr.ErrServiceNotReady)
+	require.ErrorIs(t, core.broadcastTruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{CollectionName: "alias_for_coll"}), merr.ErrServiceNotReady)
+	require.Contains(t, lockedKeys, message.NewExclusiveCollectionNameResourceKey("", "coll"))
 }
 
 func TestRootCoord_TruncateCollection(t *testing.T) {
@@ -2019,6 +2043,7 @@ func TestRootCoord_ServerExist(t *testing.T) {
 }
 
 func TestRootCoord_AddFileResource(t *testing.T) {
+	const defaultMaxFileSize int64 = 256 * 1024 * 1024
 	oldRoot := Params.CommonCfg.FileResourceAllowedPath.SwapTempValue("/path")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceAllowedPath.SwapTempValue(oldRoot) })
 	t.Run("not healthy", func(t *testing.T) {
@@ -2081,11 +2106,12 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("zero size limit uses safe default", func(t *testing.T) {
+	t.Run("zero size limit accepts files above the default", func(t *testing.T) {
 		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)
+		storageMock.EXPECT().Size(mock.Anything, "/path/to/file").Return(defaultMaxFileSize+1, nil).Once()
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2105,12 +2131,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size at limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size at default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(100), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize, nil)
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2131,12 +2154,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size exceeds limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size exceeds default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(101), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize+1, nil)
 
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().FindFileResource(mock.Anything, mock.Anything).Return(nil)
@@ -2225,7 +2245,7 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 	})
 
 	t.Run("negative file size", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
+		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)

@@ -16,6 +16,7 @@
 
 #include "GroupingSet.h"
 
+#include <algorithm>
 #include <cstddef>
 
 #include "common/BitUtil.h"
@@ -131,6 +132,7 @@ GroupingSet::getGlobalAggregationOutput(milvus::RowVectorPtr& result) {
     AssertInfo(lookup_->hits_.size() == 1,
                "GlobalAggregation should have exactly one output line");
     auto groups = lookup_->hits_.data();
+    result->resize(1);
     for (auto i = 0; i < aggregates_.size(); i++) {
         auto& function = aggregates_[i].function_;
         auto resultVector = result->child(aggregates_[i].output_);
@@ -152,7 +154,7 @@ GroupingSet::getOutput(milvus::RowVectorPtr& result) {
     const auto& all_rows = hash_table_->rows()->allRows();
     if (!all_rows.empty()) {
         extractGroups(result);
-        return true;
+        return result->size() > 0;
     }
     return false;
 }
@@ -176,10 +178,34 @@ void
 GroupingSet::extractGroups(const milvus::RowVectorPtr& result) {
     RowContainer* rows = hash_table_->rows();
     const auto& groups = rows->allRows();
-    result->resize(groups.size());
+    bool candidate_scan = !aggregates_.empty();
+    for (const auto& aggregate : aggregates_) {
+        candidate_scan &= aggregate.function_->isCandidateScan();
+    }
+
+    char** output_groups = const_cast<char**>(groups.data());
+    size_t output_count = groups.size();
+    std::vector<char*> selected_groups;
+    if (candidate_scan) {
+        selected_groups.reserve(groups.size());
+        for (auto* group : groups) {
+            const bool has_candidate = std::any_of(
+                aggregates_.begin(),
+                aggregates_.end(),
+                [group](const AggregateInfo& aggregate) {
+                    return aggregate.function_->hasCandidateOutput(group);
+                });
+            if (has_candidate) {
+                selected_groups.push_back(group);
+            }
+        }
+        output_groups = selected_groups.data();
+        output_count = selected_groups.size();
+    }
+
+    result->resize(output_count);
     auto totalKeys = rows->KeyTypes().size();
-    auto groups_range =
-        folly::Range<char**>(const_cast<char**>(groups.data()), groups.size());
+    auto groups_range = folly::Range<char**>(output_groups, output_count);
     for (auto i = 0; i < totalKeys; i++) {
         auto keyVector = result->child(i);
         rows->extractColumn(
@@ -187,7 +213,7 @@ GroupingSet::extractGroups(const milvus::RowVectorPtr& result) {
     }
     for (auto i = 0; i < aggregates_.size(); i++) {
         auto& function = aggregates_[i].function_;
-        auto aggregateVector = result->child(totalKeys + i);
+        auto aggregateVector = result->child(aggregates_[i].output_);
         function->extractValues(
             groups_range.data(), groups_range.size(), &aggregateVector);
     }

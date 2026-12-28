@@ -34,9 +34,9 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // explainTestNode is the taskmodel.TaskNode an explain needs: a meta cache
@@ -55,8 +56,6 @@ type explainTestNode struct {
 
 func (n *explainTestNode) GetMetaCache() metacache.Cache        { return n.cache }
 func (n *explainTestNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *explainTestNode) LBPolicy() shardclient.LBPolicy       { return nil }
-func (n *explainTestNode) ShardMgr() shardclient.ShardClientMgr { return nil }
 func (n *explainTestNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
 func (n *explainTestNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
 
@@ -98,17 +97,19 @@ func TestExplainSearch(t *testing.T) {
 	})
 	// A third collection with a VarChar field a highlighter can point at.
 	textCollName := "explain_search_text" + funcutil.GenRandomStr()
-	textSchema := mustNewSchemaInfo(constructCollectionSchemaByDataType(textCollName, map[string]schemapb.DataType{
+	textSchema := constructCollectionSchemaByDataType(textCollName, map[string]schemapb.DataType{
 		testInt64Field:    schemapb.DataType_Int64,
 		testFloatVecField: schemapb.DataType_FloatVector,
 		"text":            schemapb.DataType_VarChar,
-	}, testInt64Field, false))
+	}, testInt64Field, false)
+	textField := typeutil.GetFieldByName(textSchema, "text")
+	textField.TypeParams = append(textField.TypeParams, &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
 	infos := map[string]*collectionInfo{
 		// A TTL makes PreExecute derive the expiry window from the task
 		// timestamp, which ExplainSearch sets because no scheduler does.
 		collName:     {CollID: 1000, Schema: schema, CollectionTTL: uint64(15 * time.Second)},
 		funcCollName: {CollID: 1001, Schema: funcSchema},
-		textCollName: {CollID: 1002, Schema: textSchema},
+		textCollName: {CollID: 1002, Schema: mustNewSchemaInfo(textSchema)},
 	}
 	mockTestTo(t, (*metacache.MetaCache).GetCollectionID, func(_ *metacache.MetaCache, _ context.Context, _, name string) (int64, error) {
 		info, ok := infos[name]

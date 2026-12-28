@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -27,18 +28,29 @@ func shardTestField(id int64, values ...int64) *schemapb.FieldData {
 	return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
 }
 
+func shardTestPercentileField(rows ...[]int64) *schemapb.FieldData {
+	values := make([]*schemapb.ScalarField, len(rows))
+	for i, row := range rows {
+		values[i] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: row}}}
+	}
+	return &schemapb.FieldData{Type: schemapb.DataType_Array, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64, Data: values}}}}}
+}
+
 func TestLegacyShardQueryReduction(t *testing.T) {
 	setupTestReplicaRouting(t)
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
-	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 10, OutputFieldsId: []int64{101}}, Schema: schema}
+	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 10, OutputFieldsId: []int64{101}, CollectQueryReadUsage: true}, Schema: schema}
 	collector := newLegacyQueryCollector()
-	for _, input := range []*internalpb.RetrieveResults{
+	for i, input := range []*internalpb.RetrieveResults{
 		{Status: merr.Success(), Ids: shardTestIDs(1, 2), FieldsData: []*schemapb.FieldData{shardTestField(1, 10, 10), shardTestField(101, 11, 22)}, AllRetrieveCount: 2, ScannedTotalBytes: 4, CostAggregation: &internalpb.CostAggregation{ResponseTime: 10, TotalRelatedDataSize: 20}},
 		{Status: merr.Success(), Ids: shardTestIDs(1, 3), FieldsData: []*schemapb.FieldData{shardTestField(1, 20, 20), shardTestField(101, 99, 33)}, AllRetrieveCount: 2, ScannedTotalBytes: 6, HasMoreResult: true, CostAggregation: &internalpb.CostAggregation{ResponseTime: 5, TotalRelatedDataSize: 30}},
 	} {
+		input.CostAggregation.QueryReadUsage = &internalpb.QueryReadUsage{
+			DataBytes: uint64(i+1) * 10, ValidityBits: map[int64]uint64{101: 3},
+		}
 		require.NoError(t, collector.Add(id, &viewpb.QueryOnViewResponse{LegacyResults: input}))
 	}
 	results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
@@ -50,6 +62,8 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	require.EqualValues(t, 4, result.AllRetrieveCount)
 	require.EqualValues(t, 10, result.ScannedTotalBytes)
 	require.EqualValues(t, 50, result.CostAggregation.TotalRelatedDataSize)
+	require.EqualValues(t, 30, result.CostAggregation.GetQueryReadUsage().GetDataBytes())
+	require.EqualValues(t, 6, result.CostAggregation.GetQueryReadUsage().GetValidityBits()[101])
 	require.True(t, result.HasMoreResult)
 	require.EqualValues(t, 100, result.MvccTimestamp)
 	collector.ResetShard(id)
@@ -60,6 +74,56 @@ func TestLegacyShardQueryReduction(t *testing.T) {
 	require.Empty(t, results[0].GetFieldsData())
 	require.Zero(t, results[0].GetAllRetrieveCount())
 	require.EqualValues(t, 100, results[0].GetMvccTimestamp())
+}
+
+func TestMeteredQueryRequiresWorkerUsage(t *testing.T) {
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	plans := []ShardPlan{{ShardID: id}}
+	request := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectQueryReadUsage: true}}
+	collector := newLegacyQueryCollector()
+	empty, err := collector.Reduce(t.Context(), request, plans)
+	require.NoError(t, err)
+	require.NotNil(t, empty[0].GetCostAggregation().GetQueryReadUsage())
+	require.Zero(t, empty[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+
+	response := &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}
+	require.NoError(t, collector.Add(id, response))
+	_, err = collector.Reduce(t.Context(), request, plans)
+	require.ErrorContains(t, err, "query execution did not report read usage")
+}
+
+func TestLegacyShardPercentileReductionAppliesGroupTopK(t *testing.T) {
+	setupTestReplicaRouting(t)
+	paramtable.Init()
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	percentile := &planpb.Aggregate{Op: planpb.AggregateOp_percentile, FieldId: 101, InputType: schemapb.DataType_Int64}
+	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{
+		Limit:           2,
+		GroupByFieldIds: []int64{100},
+		OrderByFields:   []*planpb.OrderByField{{FieldId: 100, Ascending: true, NullsFirst: true}},
+		Aggregates:      []*planpb.Aggregate{percentile},
+	}, Schema: schema}
+	collector := newLegacyQueryCollector()
+	for _, input := range []*internalpb.RetrieveResults{
+		{Status: merr.Success(), FieldsData: []*schemapb.FieldData{shardTestField(100, 3, 1, 4), shardTestPercentileField([]int64{30}, []int64{10}, []int64{40})}},
+		{Status: merr.Success(), FieldsData: []*schemapb.FieldData{shardTestField(100, 1, 2, 3), shardTestPercentileField([]int64{11}, []int64{20}, []int64{31})}},
+	} {
+		require.NoError(t, collector.Add(id, &viewpb.QueryOnViewResponse{LegacyResults: input}))
+	}
+
+	results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, []int64{1, 2}, results[0].GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	arrays := results[0].GetFieldsData()[1].GetScalars().GetArrayData().GetData()
+	require.Len(t, arrays, 2)
+	require.Equal(t, []int64{10, 11}, arrays[0].GetLongData().GetData())
+	require.Equal(t, []int64{20}, arrays[1].GetLongData().GetData())
 }
 
 func TestLegacyShardSearchReduction(t *testing.T) {
@@ -75,21 +139,49 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			for i, ids := range [][]int64{{1, 2}, {1, 3}} {
 				data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: shardTestIDs(ids...), Scores: []float32{1, 0.5}}
 				r := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data, FeatureBits: uint64(1) << uint(i+1), ScannedTotalBytes: 10, IsRecallEvaluation: i == 1, CostAggregation: &internalpb.CostAggregation{ResponseTime: int64(i + 1), TotalRelatedDataSize: 10}}
+				loc := &internalpb.SearchHitLocations{SourceIndices: []uint32{uint32(i), uint32(i)}, SegmentIds: []int64{int64(i + 10), int64(i + 10)}, SegmentOffsets: []int64{0, 1}}
+				r.HitLocations = loc
 				if advanced {
+					r.HitLocations = nil
 					r.ResultData = nil
 					r.IsAdvanced = true
-					for j := int64(0); j < 2; j++ {
-						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
+					// Reverse the request order. Worker 1 wins the duplicate PK in
+					// request 1, while worker 0 wins the tie in request 0.
+					other := &schemapb.SearchResultData{
+						NumQueries: 1, TopK: 3, Topks: []int64{2},
+						Ids: shardTestIDs(4, int64(5+i)), Scores: []float32{float32(2 + i), 1},
+					}
+					otherLoc := &internalpb.SearchHitLocations{
+						SourceIndices: []uint32{uint32(i), uint32(i)},
+						SegmentIds:    []int64{int64(i + 20), int64(i + 20)}, SegmentOffsets: []int64{7, 8},
+					}
+					r.SubResults = []*internalpb.SubSearchResults{
+						{HitLocations: otherLoc, ReqIndex: 1, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: other},
+						{HitLocations: loc, ReqIndex: 0, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data},
 					}
 				}
 				inputs = append(inputs, r)
 			}
 			result, err := reduceLegacyShardSearch(t.Context(), req, inputs)
 			require.NoError(t, err)
+			checkLocations := func(loc *internalpb.SearchHitLocations) {
+				require.NotNil(t, loc)
+				require.Equal(t, []int64{10, 10, 11}, loc.SegmentIds)
+				require.Equal(t, []int64{0, 1, 1}, loc.SegmentOffsets)
+				require.Equal(t, []uint32{0, 0, 1}, loc.SourceIndices)
+			}
 			var data []*schemapb.SearchResultData
 			if advanced {
 				require.Len(t, result.SubResults, 2)
 				for i, sub := range result.SubResults {
+					if i == 0 {
+						checkLocations(sub.HitLocations)
+					} else {
+						require.NotNil(t, sub.HitLocations)
+						require.Equal(t, []int64{21, 20, 21}, sub.HitLocations.SegmentIds)
+						require.Equal(t, []int64{7, 8, 8}, sub.HitLocations.SegmentOffsets)
+						require.Equal(t, []uint32{1, 0, 1}, sub.HitLocations.SourceIndices)
+					}
 					require.EqualValues(t, i, sub.ReqIndex)
 					decoded := &schemapb.SearchResultData{}
 					if sub.ResultData != nil {
@@ -100,6 +192,7 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 					data = append(data, decoded)
 				}
 			} else {
+				checkLocations(result.HitLocations)
 				decoded := result.ResultData
 				if decoded == nil {
 					decoded = &schemapb.SearchResultData{}
@@ -107,8 +200,10 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 				}
 				data = append(data, decoded)
 			}
-			for _, d := range data {
-				require.Equal(t, []int64{1, 2, 3}, d.Ids.GetIntId().Data)
+			require.Equal(t, []int64{1, 2, 3}, data[0].Ids.GetIntId().Data)
+			if advanced {
+				require.Equal(t, []int64{4, 5, 6}, data[1].Ids.GetIntId().Data)
+				require.Equal(t, []float32{3, 1, 1}, data[1].Scores)
 			}
 			require.Equal(t, uint64((1<<1)|(1<<2)), result.GetFeatureBits())
 			require.EqualValues(t, 20, result.ScannedTotalBytes)
@@ -206,7 +301,7 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
 			plan.Mvcc = proto.Clone(req.GetQueryPlanMvcc()).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -252,7 +347,7 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
 			plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -291,7 +386,7 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 			if attempt == 1 {
 				plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
 			}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			if attempts.Load() == 1 {

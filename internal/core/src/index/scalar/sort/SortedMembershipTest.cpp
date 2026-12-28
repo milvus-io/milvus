@@ -135,6 +135,23 @@ TYPED_TEST(SortedMembershipTest, RandomizedScanOracle) {
                         hits += valid[row] && hit;
                     }
                     EXPECT_EQ(validations, hits);
+                    // The ranges cover exactly the visited entries, in
+                    // order, and merge whenever two of them touch.
+                    detail::SortedRanges ranges{{0, 0}};
+                    ASSERT_TRUE(detail::CollectSortedMatchRanges(
+                        first, last, n, n ? queries.get() : nullptr, ranges));
+                    std::vector<int> covered(row_count, 0);
+                    for (size_t i = 0; i < ranges.size(); ++i) {
+                        const auto [lo, hi] = ranges[i];
+                        EXPECT_LT(lo, hi);
+                        EXPECT_LE(hi, entries.size());
+                        if (i > 0) {
+                            EXPECT_LT(ranges[i - 1].second, lo);
+                        }
+                        for (auto e = lo; e < hi && hi <= entries.size(); ++e)
+                            ++covered[entries[e].idx_];
+                    }
+                    EXPECT_EQ(covered, visits);
                     if (n)
                         EXPECT_EQ(std::memcmp(original.data(),
                                               queries.get(),
@@ -151,7 +168,7 @@ class SortedFloatingMembershipTest : public testing::Test {};
 using FloatingMembershipTypes = testing::Types<float, double>;
 TYPED_TEST_SUITE(SortedFloatingMembershipTest, FloatingMembershipTypes);
 
-TYPED_TEST(SortedFloatingMembershipTest, NaNRetainsBinarySearchSemantics) {
+TYPED_TEST(SortedFloatingMembershipTest, NaNIsSkippedInSortedMembership) {
     using T = TypeParam;
     using Entry = IndexStructure<T>;
     std::vector<Entry> entries;
@@ -173,9 +190,17 @@ TYPED_TEST(SortedFloatingMembershipTest, NaNRetainsBinarySearchSemantics) {
         auto original = queries;
         std::vector<int32_t> expected, actual;
         size_t validations = 0;
-        // Independent copy of the pre-optimization lookup, including
-        // repeated visits and the values passed to the diagnostic callback.
+        std::vector<T> finite_queries;
         for (T value : queries) {
+            if (!std::isnan(value)) {
+                finite_queries.push_back(value);
+            }
+        }
+        std::sort(finite_queries.begin(), finite_queries.end());
+        finite_queries.erase(
+            std::unique(finite_queries.begin(), finite_queries.end()),
+            finite_queries.end());
+        for (T value : finite_queries) {
             auto lb =
                 std::lower_bound(entries.begin(), entries.end(), Entry(value));
             auto ub = std::upper_bound(lb, entries.end(), Entry(value));
@@ -188,11 +213,32 @@ TYPED_TEST(SortedFloatingMembershipTest, NaNRetainsBinarySearchSemantics) {
             queries.data(),
             [&](int32_t row) { actual.push_back(row); },
             [&](T value, const Entry& entry) {
-                EXPECT_TRUE(std::isnan(value) || entry.a_ == value);
+                EXPECT_FALSE(std::isnan(value));
+                EXPECT_EQ(entry.a_, value);
                 ++validations;
             });
         EXPECT_EQ(actual, expected);
         EXPECT_EQ(validations, expected.size());
+        // Ranges skip NaN and cover the exact same finite matches as VisitSortedMatches.
+        detail::SortedRanges ranges{{0, 1}};
+        ASSERT_TRUE(detail::CollectSortedMatchRanges(entries.begin(),
+                                                     entries.end(),
+                                                     queries.size(),
+                                                     queries.data(),
+                                                     ranges));
+        std::vector<int32_t> covered;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto [lo, hi] = ranges[i];
+            EXPECT_LT(lo, hi);
+            EXPECT_LE(hi, entries.size());
+            if (i > 0) {
+                EXPECT_LT(ranges[i - 1].second, lo);
+            }
+            for (size_t e = lo; e < hi && hi <= entries.size(); ++e) {
+                covered.push_back(entries[e].idx_);
+            }
+        }
+        EXPECT_EQ(covered, expected);
         EXPECT_EQ(
             std::memcmp(
                 queries.data(), original.data(), queries.size() * sizeof(T)),

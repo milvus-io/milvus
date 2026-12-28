@@ -21,12 +21,16 @@ package native
 import "C"
 
 import (
+	"math"
 	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -61,6 +65,16 @@ func ProjectManifestFiles(handle unsafe.Pointer, manifestPath string) (*Manifest
 // DecodeManifest uses the backup/restore-only codec. It borrows data for this
 // synchronous call; the returned inventory owns its strings after native cleanup.
 func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
+	return decodeManifest(data, basePath, false)
+}
+
+// DecodeManifestWithStats decodes one native manifest and also populates inline
+// Text/JSON stats metadata from the manifest stats section.
+func DecodeManifestWithStats(data []byte, basePath string) (*ManifestFiles, error) {
+	return decodeManifest(data, basePath, true)
+}
+
+func decodeManifest(data []byte, basePath string, includeStats bool) (*ManifestFiles, error) {
 	if len(data) == 0 || basePath == "" {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest bytes and base path are required")
 	}
@@ -113,13 +127,137 @@ func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
 			group.paths[i] = resolve(value, group.directory)
 		}
 	}
+	for i := range files.ColumnGroups {
+		for j, value := range files.ColumnGroups[i].Files {
+			files.ColumnGroups[i].Files[j] = resolve(value, "_data")
+		}
+	}
 	for i := range files.LobFiles {
 		files.LobFiles[i].Path = resolve(files.LobFiles[i].Path, "../lobs")
 	}
 	for i := range files.Indexes {
 		files.Indexes[i].Path = resolve(files.Indexes[i].Path, "_index")
 	}
+	if includeStats {
+		textStats, jsonStats, err := decodeTextAndJSONStats(basePath, manifest, resolve)
+		if err != nil {
+			return nil, err
+		}
+		files.TextIndexStats = textStats
+		files.JSONKeyStats = jsonStats
+	}
 	return files, nil
+}
+
+func decodeTextAndJSONStats(
+	basePath string,
+	manifest *C.LoonManifest,
+	resolve func(value, directory string) string,
+) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+	numStats := int(manifest.stats.num_stats)
+	if numStats == 0 {
+		return nil, nil, nil
+	}
+	stats := &manifest.stats
+	if stats.stat_keys == nil || stats.stat_files == nil || stats.stat_file_counts == nil ||
+		stats.stat_metadata_keys == nil || stats.stat_metadata_values == nil || stats.stat_metadata_counts == nil {
+		return nil, nil, merr.WrapErrDataIntegrityMsg("manifest %s has %d stats but incomplete top-level stat arrays", basePath, numStats)
+	}
+	statKeys := unsafe.Slice(stats.stat_keys, numStats)
+	statFiles := unsafe.Slice(stats.stat_files, numStats)
+	statFileCounts := unsafe.Slice(stats.stat_file_counts, numStats)
+	statMetaKeys := unsafe.Slice(stats.stat_metadata_keys, numStats)
+	statMetaValues := unsafe.Slice(stats.stat_metadata_values, numStats)
+	statMetaCounts := unsafe.Slice(stats.stat_metadata_counts, numStats)
+
+	textStats := make(map[int64]*datapb.TextIndexStats)
+	jsonStats := make(map[int64]*datapb.JsonKeyStats)
+	for i := range numStats {
+		if statKeys[i] == nil {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("manifest %s stat %d has no key", basePath, i)
+		}
+		key := C.GoString(statKeys[i])
+		var kind string
+		var fieldID int64
+		if suffix, ok := strings.CutPrefix(key, "text_index."); ok {
+			id, err := strconv.ParseInt(suffix, 10, 64)
+			if err != nil {
+				continue
+			}
+			kind, fieldID = "text_index", id
+		} else if suffix, ok := strings.CutPrefix(key, "json_stats."); ok {
+			id, err := strconv.ParseInt(suffix, 10, 64)
+			if err != nil {
+				continue
+			}
+			kind, fieldID = "json_stats", id
+		} else {
+			continue
+		}
+		rawPaths, err := manifestFilePaths(statFiles[i], int(statFileCounts[i]))
+		if err != nil {
+			return nil, nil, err
+		}
+		resolvedPaths := make([]string, len(rawPaths))
+		for j, p := range rawPaths {
+			resolvedPaths[j] = resolve(p, "_stats")
+		}
+		metaCount := int(statMetaCounts[i])
+		metadata := make(map[string]string, metaCount)
+		if metaCount > 0 {
+			if statMetaKeys[i] == nil || statMetaValues[i] == nil {
+				return nil, nil, merr.WrapErrDataIntegrityMsg("manifest %s stat %s has %d metadata entries but incomplete metadata arrays", basePath, key, metaCount)
+			}
+			mKeys := unsafe.Slice(statMetaKeys[i], metaCount)
+			mVals := unsafe.Slice(statMetaValues[i], metaCount)
+			for j := range metaCount {
+				if mKeys[j] == nil || mVals[j] == nil {
+					return nil, nil, merr.WrapErrDataIntegrityMsg("manifest %s stat %s metadata %d has nil entry", basePath, key, j)
+				}
+				metadata[C.GoString(mKeys[j])] = C.GoString(mVals[j])
+			}
+		}
+		version, _ := strconv.ParseInt(metadata["version"], 10, 64)
+		buildID, _ := strconv.ParseInt(metadata["build_id"], 10, 64)
+		logSize, _ := strconv.ParseInt(metadata["log_size"], 10, 64)
+		memorySize, _ := strconv.ParseInt(metadata["memory_size"], 10, 64)
+		switch kind {
+		case "text_index":
+			scalarVer, _ := strconv.ParseInt(metadata["current_scalar_index_version"], 10, 32)
+			entry := &datapb.TextIndexStats{
+				FieldID:                   fieldID,
+				Version:                   version,
+				BuildID:                   buildID,
+				Files:                     resolvedPaths,
+				LogSize:                   logSize,
+				MemorySize:                memorySize,
+				CurrentScalarIndexVersion: int32(scalarVer),
+			}
+			if existing, ok := textStats[fieldID]; !ok || version > existing.GetVersion() {
+				textStats[fieldID] = entry
+			}
+		case "json_stats":
+			dataFormat, _ := strconv.ParseInt(metadata["json_key_stats_data_format"], 10, 64)
+			prefix := strings.TrimRight(basePath, "/") + "/_stats/" + key + "/"
+			relPaths := make([]string, len(resolvedPaths))
+			for j, p := range resolvedPaths {
+				relPaths[j] = strings.TrimPrefix(p, prefix)
+			}
+			entry := &datapb.JsonKeyStats{
+				FieldID:                fieldID,
+				Version:                version,
+				BuildID:                buildID,
+				Files:                  relPaths,
+				LogSize:                logSize,
+				MemorySize:             memorySize,
+				JsonKeyStatsDataFormat: dataFormat,
+			}
+			if existing, ok := jsonStats[fieldID]; !ok || version > existing.GetVersion() {
+				jsonStats[fieldID] = entry
+			}
+		}
+	}
+	return textStats, jsonStats, nil
 }
 
 func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, error) {
@@ -133,28 +271,102 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		if group.num_of_files > 0 && group.files == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column files")
 		}
+		cgInfo := format.NativeColumnGroupInfo{}
+		if group.format != nil {
+			cgInfo.Format = strings.TrimSpace(C.GoString(group.format))
+		}
+		if group.num_of_columns > 0 && group.columns != nil {
+			allNumeric := true
+			fieldIDs := make([]int64, 0, int(group.num_of_columns))
+			for _, col := range unsafe.Slice(group.columns, int(group.num_of_columns)) {
+				if col == nil {
+					allNumeric = false
+					break
+				}
+				fieldID, parseErr := strconv.ParseInt(C.GoString(col), 10, 64)
+				if parseErr != nil {
+					allNumeric = false
+					break
+				}
+				fieldIDs = append(fieldIDs, fieldID)
+			}
+			if allNumeric && len(fieldIDs) > 0 {
+				slices.Sort(fieldIDs)
+				cgInfo.FieldIDs = slices.Compact(fieldIDs)
+			}
+		}
+		cgInfo.Files = make([]string, 0, int(group.num_of_files))
 		for _, file := range unsafe.Slice(group.files, int(group.num_of_files)) {
 			if file.path == nil || C.GoString(file.path) == "" {
 				return nil, merr.WrapErrDataIntegrityMsg("manifest has empty column file path")
 			}
-			files.ColumnFiles = append(files.ColumnFiles, C.GoString(file.path))
+			filePath := C.GoString(file.path)
+			files.ColumnFiles = append(files.ColumnFiles, filePath)
+			cgInfo.Files = append(cgInfo.Files, filePath)
 		}
+		files.ColumnGroups = append(files.ColumnGroups, cgInfo)
 	}
-	files.DeltaFiles, err = manifestFilePaths(manifest.delta_logs.delta_log_paths, int(manifest.delta_logs.num_delta_logs))
+	numDeltaLogs := int(manifest.delta_logs.num_delta_logs)
+	files.DeltaFiles, err = manifestFilePaths(manifest.delta_logs.delta_log_paths, numDeltaLogs)
 	if err != nil {
 		return nil, err
+	}
+	if numDeltaLogs > 0 && manifest.delta_logs.delta_log_num_entries != nil {
+		for _, entryCount := range unsafe.Slice(manifest.delta_logs.delta_log_num_entries, numDeltaLogs) {
+			n := int64(entryCount)
+			if n <= 0 {
+				continue
+			}
+			if n > math.MaxInt64-files.DeltaNumRows {
+				files.DeltaNumRows = math.MaxInt64
+				break
+			}
+			files.DeltaNumRows += n
+		}
 	}
 	stats := manifest.stats
 	if stats.num_stats > 0 && (stats.stat_files == nil || stats.stat_file_counts == nil || stats.stat_keys == nil) {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing stats files")
 	}
-	counts := unsafe.Slice(stats.stat_file_counts, int(stats.num_stats))
-	for i, paths := range unsafe.Slice(stats.stat_files, int(stats.num_stats)) {
+	numStats := int(stats.num_stats)
+	counts := unsafe.Slice(stats.stat_file_counts, numStats)
+	hasStatMetadata := numStats > 0 &&
+		stats.stat_metadata_keys != nil &&
+		stats.stat_metadata_values != nil &&
+		stats.stat_metadata_counts != nil
+	var statKeys []*C.char
+	var rawMetaKeys, rawMetaValues []**C.char
+	var rawMetaCounts []C.uint32_t
+	if hasStatMetadata {
+		statKeys = unsafe.Slice(stats.stat_keys, numStats)
+		rawMetaKeys = unsafe.Slice(stats.stat_metadata_keys, numStats)
+		rawMetaValues = unsafe.Slice(stats.stat_metadata_values, numStats)
+		rawMetaCounts = unsafe.Slice(stats.stat_metadata_counts, numStats)
+	}
+	for i, paths := range unsafe.Slice(stats.stat_files, numStats) {
 		values, err := manifestFilePaths(paths, int(counts[i]))
 		if err != nil {
 			return nil, err
 		}
 		files.StatsFiles = append(files.StatsFiles, values...)
+		if hasStatMetadata && statKeys[i] != nil && isStatsBinlogKey(C.GoString(statKeys[i])) {
+			mCount := int(rawMetaCounts[i])
+			if mCount > 0 && rawMetaKeys[i] != nil && rawMetaValues[i] != nil {
+				mKeys := unsafe.Slice(rawMetaKeys[i], mCount)
+				mVals := unsafe.Slice(rawMetaValues[i], mCount)
+				for j := range mKeys {
+					if mKeys[j] != nil && mVals[j] != nil && C.GoString(mKeys[j]) == "memory_size" {
+						if n, parseErr := strconv.ParseInt(C.GoString(mVals[j]), 10, 64); parseErr == nil && n > 0 {
+							if n > math.MaxInt64-files.StatsBlobSize {
+								files.StatsBlobSize = math.MaxInt64
+							} else {
+								files.StatsBlobSize += n
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	lobs := manifest.lob_files
 	if lobs.num_files > 0 && lobs.files == nil {
@@ -164,10 +376,29 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		if lob.path == nil || C.GoString(lob.path) == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has empty LOB path")
 		}
+		var props map[string]string
+		if numProps := int(lob.num_properties); numProps > 0 && lob.property_keys != nil && lob.property_values != nil {
+			cKeys := unsafe.Slice(lob.property_keys, numProps)
+			cVals := unsafe.Slice(lob.property_values, numProps)
+			props = make(map[string]string, numProps)
+			for j := range cKeys {
+				if cKeys[j] == nil || cVals[j] == nil {
+					continue
+				}
+				props[C.GoString(cKeys[j])] = C.GoString(cVals[j])
+			}
+			if len(props) == 0 {
+				props = nil
+			}
+		}
 		files.LobFiles = append(files.LobFiles, LobFileInfo{
-			Path:    C.GoString(lob.path),
-			FieldID: int64(lob.field_id), TotalRows: int64(lob.total_rows),
-			ValidRows: int64(lob.valid_rows), FileSizeBytes: int64(lob.file_size_bytes),
+			Path:          C.GoString(lob.path),
+			FieldID:       int64(lob.field_id),
+			TotalRows:     int64(lob.total_rows),
+			ValidRows:     int64(lob.valid_rows),
+			FileSizeBytes: int64(lob.file_size_bytes),
+			TotalBytes:    int64(lob.total_bytes),
+			Properties:    props,
 		})
 	}
 	files.Indexes, err = storageffi.ManifestIndexInfos(unsafe.Pointer(manifest), manifestPath)
@@ -189,6 +420,19 @@ func manifestFilePaths(paths **C.char, count int) ([]string, error) {
 		result = append(result, C.GoString(value))
 	}
 	return result, nil
+}
+
+func isStatsBinlogKey(key string) bool {
+	idx := strings.LastIndex(key, ".")
+	if idx < 0 {
+		return false
+	}
+	prefix := key[:idx]
+	if prefix != "bloom_filter" && prefix != "bm25" {
+		return false
+	}
+	_, err := strconv.ParseInt(key[idx+1:], 10, 64)
+	return err == nil
 }
 
 type LobFileInfo = format.LobFileInfo

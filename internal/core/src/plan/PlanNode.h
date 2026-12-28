@@ -556,8 +556,9 @@ class AggregationNode : public PlanNode {
         std::vector<DataType> rawInputTypes_;
 
         DataType resultType_;
+        DataType resultElementType_ = DataType::NONE;
+        std::shared_ptr<const proto::plan::PercentileScan> percentile_;
 
-     public:
         Aggregate(expr::CallExprPtr call) : call_(call) {
         }
     };

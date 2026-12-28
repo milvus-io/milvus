@@ -11,8 +11,9 @@ import (
 // PinnedSegment identifies the concrete read bound by the provider. A nil
 // identity excludes the segment from batching. Non-nil identities are comparable.
 type PinnedSegment struct {
-	Segment      segments.Segment
-	ReadIdentity any
+	Segment         segments.Segment
+	ReadIdentity    any
+	CanReadHitField func(int64) bool
 }
 
 type PinnedSegments struct {
@@ -52,7 +53,7 @@ func (r *PinnedSegments) IDs() []int64 {
 	return ids
 }
 
-func (r *PinnedSegments) selected() []segments.Segment {
+func (r *PinnedSegments) Selected() []segments.Segment {
 	selected := make([]segments.Segment, len(r.Segments))
 	for i, seg := range r.Segments {
 		selected[i] = seg.Segment

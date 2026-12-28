@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-# Run against an installed FIPS provider, or pass a config that points to a
+# Check the bundled FIPS provider, or pass a config that points to a
 # staged module and its integrity file. Use the target OpenSSL 3 CLI on PATH.
 if (( $# )); then
     if [[ "$1" != --installed-ciphers || $# -gt 2 ]]; then
@@ -47,7 +47,7 @@ fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
-unset GOFIPS140 MILVUS_FIPS_ENABLED MAKEFLAGS MFLAGS USE_ASAN USE_TSAN WITH_GPU
+unset GOFIPS140 MILVUS_FIPS_ENABLED MAKEFLAGS MFLAGS USE_ASAN USE_TSAN WITH_GPU WITH_SSL
 
 # Inspect the tags actually passed to the Go compiler with caller-supplied tags.
 plan=$(make -n build-go MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=dynamic custom')
@@ -65,8 +65,15 @@ fi
 
 plan=$(make -n install MILVUS_FIPS_ENABLED=ON)
 [[ "$plan" == *"/scripts/build_fips_provider.sh"* ]]
-plan=$(make -n install)
-[[ "$plan" != *"/scripts/build_fips_provider.sh"* ]]
+[[ "$plan" == *"scripts/check_fips_s2n.py"* ]]
+plan=$(make -n install OS=Linux WITH_SSL=system MILVUS_FIPS_ENABLED=ON)
+[[ "$plan" == *"scripts/check_fips_s2n.py"* ]]
+[[ "$plan" != *"/scripts/build_fips_provider.sh"* && "$plan" == *milvus_fips* ]]
+for ssl in "" system; do
+    plan=$(make -n install OS=Linux WITH_SSL="$ssl")
+    [[ "$plan" != *"scripts/check_fips_s2n.py"* ]]
+    [[ "$plan" != *"/scripts/build_fips_provider.sh"* && "$plan" != *milvus_fips* ]]
+done
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -81,14 +88,21 @@ printf '%s\n' conan >"$conan/fips.so"
 printf '%s\n' legacy >"$conan/legacy.so"
 printf '%s\n' validated >"$provider/fips.so"
 printf '%s\n' pedantic >"$provider/$module_config"
-printf '#!/bin/sh\nexit 0\n' >fake-bin/ldd
-printf '#!/bin/sh\necho "$1" >> "$OPENSSL_TEST_LOG"\n' >fake-bin/openssl
+touch "$conan/../libssl.so.3" "$conan/../libcrypto.so.3"
+cat >fake-bin/ldd <<'SH'
+#!/bin/sh
+echo "libssl.so.3 => /lib/libssl.so.3"
+echo "libcrypto.so.3 => /lib/libcrypto.so.3"
+echo "libs2n.so.1 => ${MOCK_S2N_PATH:-$PWD/lib/libs2n.so.1} (0x1234)"
+echo "$MOCK_OPENSSL_ERROR"
+SH
+printf '#!/bin/sh\necho "$1" >> "$OPENSSL_TEST_LOG"\n[ "$1" != info ] || echo "/usr/lib/ossl-modules"\n' >fake-bin/openssl
 chmod +x fake-bin/{ldd,openssl}
 export PATH="$scratch/fake-bin:$PATH" OPENSSL_TEST_LOG="$scratch/openssl.log"
 export GOPATH="$scratch/gopath" LIBRARY_PATH="$scratch/lib"
 
 test_image_install() {
-    local expected=$1 expected_status=${2:-0} image command status
+    local expected=$1 expected_status=${2:-0} image command status root="$scratch/"
     for image in ubuntu22.04 gpu/ubuntu22.04 amazonlinux2023 rockylinux9; do
         # Execute the actual Docker RUN command against the staged fixture.
         command=$(awk '/^RUN / {
@@ -97,9 +111,10 @@ test_image_install() {
             if (index(cmd, "openssl fipsinstall")) print cmd
         }' "$repo/build/docker/milvus/$image/Dockerfile")
         [[ -n "$command" ]] || { echo "Missing provider install in $image" >&2; exit 1; }
+        [[ ! -L lib/ossl-modules ]] || rm lib/ossl-modules
         : >"$OPENSSL_TEST_LOG"
         status=0
-        sh -ec "${command//\/milvus\//.\/}" || status=$?
+        sh -ec "${command//\/milvus\//$root}" || status=$?
         [[ "$status" == "$expected_status" ]] || { echo "Unexpected fipsinstall status $status in $image" >&2; exit 1; }
         [[ "$(cat "$OPENSSL_TEST_LOG")" == "$expected" ]] || { echo "Unexpected fipsinstall in $image" >&2; exit 1; }
     done
@@ -130,6 +145,43 @@ cmp "$conan/fips.so" lib/ossl-modules/fips.so
 cmp "$conan/legacy.so" lib/ossl-modules/legacy.so
 test ! -e "configs/ssl/$module_config"
 test_image_install fipsinstall
+
+# A system FIPS image supplies its own module and integrity configuration.
+MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh"
+mv "$provider" "$provider.saved"
+mkdir -p cmake_build/lib internal/core/output/lib64
+echo prebuilt >cmake_build/lib/libs2n.so.1
+cp cmake_build/lib/libs2n.so.1 "$conan/../libs2n.so.1"
+echo stale >internal/core/output/lib64/libs2n.so.1
+if WITH_SSL=system MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh" >install.log 2>&1; then
+    echo "System FIPS install accepted a stale s2n library" >&2
+    exit 1
+fi
+grep -q "Staged libs2n.so.1 differs" install.log
+rm internal/core/output/lib64/libs2n.so.1
+WITH_SSL=system MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh"
+cmp cmake_build/lib/libs2n.so.1 lib/libs2n.so.1
+[[ ! -e lib/libssl.so.3 && ! -e lib/libcrypto.so.3 && ! -e lib/ossl-modules ]]
+test ! -e "configs/ssl/$module_config"
+test -f lib/milvus-system-fips
+MOCK_S2N_PATH="not found" test_image_install "" 1
+MOCK_S2N_PATH=/usr/lib/libs2n.so.1 test_image_install "" 1
+test_image_install info
+[[ $(readlink lib/ossl-modules) == /usr/lib/ossl-modules ]]
+mv "$provider.saved" "$provider"
+for lib in libssl libcrypto; do
+    touch "lib/$lib.so.3"
+    test_image_install "" 1
+    rm "lib/$lib.so.3"
+done
+touch lib/libssl.so.3 lib/libcrypto.so.3
+test_image_install "" 1
+WITH_SSL=system bash "$repo/scripts/install_milvus.sh"
+test ! -e lib/milvus-system-fips
+[[ ! -e lib/libssl.so.3 && ! -e lib/libcrypto.so.3 && ! -e lib/ossl-modules ]]
+test_image_install info
+[[ $(readlink lib/ossl-modules) == /usr/lib/ossl-modules ]]
+MOCK_OPENSSL_ERROR="libssl.so.3: version 'OPENSSL_3.2.0' not found" test_image_install "" 1
 
 MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh"
 rm -rf -- "$conan"

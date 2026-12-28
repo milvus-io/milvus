@@ -138,8 +138,7 @@ func (c *columnNestedArrayBase[T]) slice(start, end int) *columnNestedArrayBase[
 }
 
 // AppendValue appends one row given as `[][]T`, or `[][]*T` where a nil pointer marks a null leaf.
-// A nil inner array is a null inner array when the column is element nullable, and an empty one
-// otherwise.
+// A nil inner array represents a null element and requires an element-nullable column.
 func (c *columnNestedArrayBase[T]) AppendValue(a any) error {
 	if a == nil {
 		return c.AppendNull()
@@ -169,7 +168,10 @@ func (c *columnNestedArrayBase[T]) appendLogicalRow(logical [][]*T) error {
 	elementValid := make([]bool, len(logical))
 	leafValid := make([][]bool, 0, len(logical))
 	for j, inner := range logical {
-		if inner == nil && c.elementNullable {
+		if inner == nil {
+			if !c.elementNullable {
+				return errors.Newf("element %d of nested array %q is nil but the column is not element nullable", j, c.name)
+			}
 			if c.elementSparse {
 				values = append(values, nil)
 				leafValid = append(leafValid, nil)

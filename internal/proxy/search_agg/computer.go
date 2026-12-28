@@ -27,7 +27,10 @@ type SearchAggregationComputer struct {
 	// sources, top_hits sort, user output) with group_by_field_values
 	// (composite group-by key columns). Field IDs never overlap between the
 	// two channels, so a single map is unambiguous.
-	fieldsByID map[int64]*schemapb.FieldData
+	fieldsByID   map[int64]*schemapb.FieldData
+	metricInputs []*agg.BatchView
+	scoreColumn  *schemapb.FieldData
+	fieldReaders map[int64]func(int) any
 }
 
 // NewSearchAggregationComputer wraps an already-reduced SearchResultData.
@@ -63,7 +66,9 @@ func NewSearchAggregationComputer(
 	}
 }
 
-func (c *SearchAggregationComputer) Compute(ctx context.Context) ([][]*AggBucketResult, error) {
+func (computer *SearchAggregationComputer) Compute(ctx context.Context) ([][]*AggBucketResult, error) {
+	c := *computer
+	c.fieldReaders = make(map[int64]func(int) any)
 	if c.ctx == nil {
 		return nil, merr.WrapErrServiceInternalMsg("search aggregation context is nil")
 	}
@@ -71,6 +76,8 @@ func (c *SearchAggregationComputer) Compute(ctx context.Context) ([][]*AggBucket
 		return nil, merr.WrapErrServiceInternalMsg("search aggregation context has no levels")
 	}
 
+	// Bind compact nullable columns once, outside the per-query and bucket loops.
+	c.metricInputs = make([]*agg.BatchView, len(c.ctx.Levels))
 	output := make([][]*AggBucketResult, c.ctx.NQ)
 	for qi := int64(0); qi < c.ctx.NQ; qi++ {
 		buckets, err := c.computeForQi(ctx, qi)
@@ -105,13 +112,25 @@ func (c *SearchAggregationComputer) computeLevel(ctx context.Context, qi int64, 
 	}
 	level := c.ctx.Levels[levelIdx]
 	isLeaf := levelIdx == len(c.ctx.Levels)-1
+	if len(rows) > 0 && len(level.metricPlans) > 0 && c.metricInputs[levelIdx] == nil {
+		input, err := level.core.BindInputs(c.metricColumn)
+		if err != nil {
+			return nil, err
+		}
+		c.metricInputs[levelIdx] = &input
+	}
 
 	// Hash-based lookup with collision chain: matches the pattern used by
 	// internal/agg/aggregate_reducer.go. No string canonicalization per row.
 	buckets := make(map[uint64][]*bucketState)
 	keyOrder := make([]*bucketState, 0)
 
-	for _, ref := range rows {
+	var indices, groups []int
+	if len(level.metricPlans) > 0 {
+		indices = make([]int, len(rows))
+		groups = make([]int, len(rows))
+	}
+	for i, ref := range rows {
 		values, err := c.extractOwnValues(ref, level.OwnFieldIDs)
 		if err != nil {
 			return nil, err
@@ -126,7 +145,7 @@ func (c *SearchAggregationComputer) computeLevel(ctx context.Context, qi int64, 
 			}
 		}
 		if bucket == nil {
-			bucket = newBucketState(values, level.metricPlans)
+			bucket = &bucketState{key: values, id: len(keyOrder)}
 			buckets[h] = append(buckets[h], bucket)
 			keyOrder = append(keyOrder, bucket)
 		}
@@ -134,8 +153,18 @@ func (c *SearchAggregationComputer) computeLevel(ctx context.Context, qi int64, 
 		bucket.count++
 		bucket.rows = append(bucket.rows, ref)
 
-		if err := c.updateMetrics(bucket, ref, level.metricPlans); err != nil {
+		if groups != nil {
+			indices[i], groups[i] = int(ref.RowIdx), bucket.id
+		}
+	}
+	var readers []func(int) any
+	if len(groups) > 0 {
+		out, err := level.core.Aggregate(*c.metricInputs[levelIdx], indices, groups, len(keyOrder))
+		if err != nil {
 			return nil, err
+		}
+		for _, col := range out {
+			readers = append(readers, typeutil.GetDataIterator(col))
 		}
 	}
 
@@ -151,12 +180,11 @@ func (c *SearchAggregationComputer) computeLevel(ctx context.Context, qi int64, 
 			Key:   keyValuesToMap(bucket.key, level.OwnFieldIDs),
 			Count: bucket.count,
 		}
-		metrics, err := finalizeMetrics(level.metricPlans, bucket.metricStates)
-		if err != nil {
-			return nil, err
-		}
-		if len(metrics) > 0 {
-			result.Metrics = metrics
+		if len(readers) > 0 {
+			result.Metrics = make(map[string]any, len(readers))
+			for i, read := range readers {
+				result.Metrics[level.metricPlans[i].OriginalName()] = read(bucket.id)
+			}
 		}
 		output = append(output, result)
 		bucketForResult[result] = bucket
@@ -347,40 +375,50 @@ func keyValuesToMap(values []any, ownFieldIDs []int64) map[int64]any {
 	return key
 }
 
-// updateMetrics reads each metric source once and delegates state updates to internal/agg.
-func (c *SearchAggregationComputer) updateMetrics(bucket *bucketState, ref reduce.RowRef, plans []metricPlan) error {
-	if len(plans) == 0 {
-		return nil
+func (c *SearchAggregationComputer) metricColumn(id int64) (*schemapb.FieldData, error) {
+	switch id {
+	case CountAllFieldID:
+		return &schemapb.FieldData{}, nil
+	case ScoreFieldID:
+		if c.scoreColumn != nil {
+			return c.scoreColumn, nil
+		}
+		scores := c.data.GetScores()
+		var rows int64
+		for _, count := range c.data.GetTopks() {
+			rows += count
+		}
+		if rows > int64(len(scores)) {
+			return nil, merr.WrapErrServiceInternalMsg("score index %d out of range", len(scores))
+		}
+		c.scoreColumn = &schemapb.FieldData{Type: schemapb.DataType_Float, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: scores}}}}}
+		return c.scoreColumn, nil
 	}
-	for _, plan := range plans {
-		targets := bucket.metricStates[plan.alias]
-		if targets == nil {
-			return merr.WrapErrServiceInternalMsg("metric %q: missing bucket state", plan.alias)
-		}
-
-		var raw any
-		isNull := false
-		if plan.spec.FieldID == CountAllFieldID {
-			// count(*) uses a synthetic always-present int64(1) source.
-			raw = int64(1)
-		} else {
-			v, null, err := c.readValueByFieldID(ref, plan.spec.FieldID)
-			if err != nil {
-				return err
-			}
-			raw = v
-			isNull = null
-		}
-		if isNull {
-			// Skip null inputs: matches internal/agg semantics.
-			continue
-		}
-
-		if err := plan.aggregate.UpdateState(targets, agg.NewFieldValue(raw)); err != nil {
-			return merr.WrapErrServiceInternalMsg("metric %q update failed: %v", plan.alias, err)
-		}
+	if col := c.fieldsByID[id]; col != nil {
+		return col, nil
 	}
-	return nil
+	return nil, merr.WrapErrServiceInternalMsg("field %d missing from fields_data", id)
+}
+
+// Compact nullable columns build a row index when the iterator is created.
+// Share it across grouping and top hits for this computation.
+func (c *SearchAggregationComputer) fieldReader(fieldID int64) (func(int) any, error) {
+	if reader := c.fieldReaders[fieldID]; reader != nil {
+		return reader, nil
+	}
+	var reader func(int) any
+	if fd := c.fieldsByID[fieldID]; fd != nil {
+		reader = typeutil.GetDataIterator(fd)
+	} else if c.ctx.IsGroupByField(fieldID) {
+		return nil, merr.WrapErrServiceInternalMsg("group-by field %d missing from group_by_field_values", fieldID)
+	} else {
+		return nil, merr.WrapErrServiceInternalMsg("field %d missing from fields_data", fieldID)
+	}
+	if c.fieldReaders == nil {
+		c.fieldReaders = make(map[int64]func(int) any)
+	}
+	c.fieldReaders[fieldID] = reader
+	return reader, nil
 }
 
 func (c *SearchAggregationComputer) readValueByFieldID(ref reduce.RowRef, fieldID int64) (any, bool, error) {
@@ -396,15 +434,10 @@ func (c *SearchAggregationComputer) readValueByFieldID(ref reduce.RowRef, fieldI
 		return scores[ref.RowIdx], false, nil
 	}
 
-	fd := c.fieldsByID[fieldID]
-	if fd == nil {
-		if c.ctx.IsGroupByField(fieldID) {
-			return nil, true, merr.WrapErrServiceInternalMsg("group-by field %d missing from group_by_field_values", fieldID)
-		}
-		return nil, true, merr.WrapErrServiceInternalMsg("field %d missing from fields_data", fieldID)
+	iter, err := c.fieldReader(fieldID)
+	if err != nil {
+		return nil, true, err
 	}
-
-	iter := typeutil.GetDataIterator(fd)
 	value := iter(int(ref.RowIdx))
 	if value == nil {
 		return nil, true, nil
@@ -413,40 +446,10 @@ func (c *SearchAggregationComputer) readValueByFieldID(ref reduce.RowRef, fieldI
 }
 
 type bucketState struct {
-	key          []any
-	count        int64
-	metricStates map[string][]*agg.FieldValue
-	rows         []reduce.RowRef
-}
-
-func newBucketState(key []any, plans []metricPlan) *bucketState {
-	state := &bucketState{
-		key:          key,
-		metricStates: make(map[string][]*agg.FieldValue, len(plans)),
-	}
-	for _, plan := range plans {
-		state.metricStates[plan.alias] = plan.aggregate.NewState()
-	}
-	return state
-}
-
-func finalizeMetrics(plans []metricPlan, states map[string][]*agg.FieldValue) (map[string]any, error) {
-	if len(plans) == 0 {
-		return nil, nil
-	}
-	metrics := make(map[string]any, len(plans))
-	for _, plan := range plans {
-		slots := states[plan.alias]
-		if plan.aggregate == nil {
-			return nil, merr.WrapErrServiceInternalMsg("metric %q: semantic aggregate is nil", plan.alias)
-		}
-		value, err := plan.aggregate.Terminate(slots)
-		if err != nil {
-			return nil, merr.WrapErrServiceInternalMsg("metric %q: %v", plan.alias, err)
-		}
-		metrics[plan.alias] = value
-	}
-	return metrics, nil
+	key   []any
+	count int64
+	id    int
+	rows  []reduce.RowRef
 }
 
 func compareNulls(a, b any, nullFirst bool) (int, bool) {

@@ -25,6 +25,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// credentialEndpointsDoc documents the credential_endpoints item of the providers
+// whose endpoint is set in the function params.
+// #nosec G101 -- documentation text, not a credential.
+const credentialEndpointsDoc = "Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it."
+
 type functionConfig struct {
 	GrepMaxArgumentBytes          ParamItem  `refreshable:"true"`
 	GrepMaxRegexBytes             ParamItem  `refreshable:"true"`
@@ -147,7 +152,7 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Version:      "3.1.0",
 		DefaultValue: "0",
 		Export:       true,
-		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between batches, so scans may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
+		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between matching groups, which may be smaller than a read batch when the remaining match quota is small. A group may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
 		Formatter: func(value string) string {
 			parsed, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || parsed < 0 {
@@ -190,6 +195,8 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 				return "Whether to enable TEI model service"
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "azure_openai.credential":
 				return "The name in the crendential configuration item"
 			case "azure_openai.url":
@@ -273,10 +280,14 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 			switch key {
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "tei.enable":
 				return "Whether to enable TEI rerank service"
 			case "vllm.credential":
 				return "The name in the crendential configuration item"
+			case "vllm.credential_endpoints":
+				return credentialEndpointsDoc
 			case "vllm.enable":
 				return "Whether to enable vllm rerank service"
 			case "siliconflow.credential":

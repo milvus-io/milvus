@@ -9,14 +9,15 @@ import (
 
 // CollectionDataView is the native (non-proto) DataView of one collection.
 type CollectionDataView struct {
-	SchemaVersion int32
-	CollectionID  int64
-	TotalRows     int64
-	LogicalSize   int64
-	DataVersion   qviews.DataVersion
-	Shards        []*ShardDataView
-	shardIndex    map[string]*ShardDataView
-	segments      map[int64]*SegmentDataView
+	SchemaVersion             int32
+	CollectionID              int64
+	TotalRows                 int64
+	LogicalSize               int64
+	DataVersion               qviews.DataVersion
+	MinimumHandoffDataVersion qviews.DataVersion
+	Shards                    []*ShardDataView
+	shardIndex                map[string]*ShardDataView
+	segments                  map[int64]*SegmentDataView
 }
 
 // ShardDataView is one vchannel's DataView within a collection.
@@ -46,13 +47,14 @@ type PartitionDataView struct {
 }
 
 // SegmentDataView carries physical rows and the scheduling size frozen by the
-// DataView manager. Neither statistic enters the viewpb wire format.
+// DataView manager. Only physical rows are published in QueryViews.
 type SegmentDataView struct {
 	SegmentID                   int64
 	ManifestVersion             int64
 	TransformStartAfterTimetick uint64
 	PartitionID                 int64
 	RowNum                      int64
+	MissingRowCount             bool // Distinguish legacy metadata from a known empty segment.
 	LogicalSize                 int64
 }
 

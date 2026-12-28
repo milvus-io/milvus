@@ -100,34 +100,3 @@ func DeserializeToMQWrapperID(msgID []byte, walName string) (common.MessageID, e
 		return nil, merr.WrapErrParameterInvalidMsg("unsupported mq type %s", walName)
 	}
 }
-
-func MustGetMessageIDFromMQWrapperIDBytesWithWALName(walName message.WALName, msgIDBytes []byte) message.MessageID {
-	wName := walName
-	if wName == message.WALNameUnknown {
-		walName = message.MustGetDefaultWALName()
-	}
-	var commonMsgID common.MessageID
-	switch walName {
-	case message.WALNameRocksmq:
-		id := server.DeserializeRmqID(msgIDBytes)
-		commonMsgID = &server.RmqID{MessageID: id}
-	case message.WALNamePulsar:
-		msgID, err := mqpulsar.DeserializePulsarMsgID(msgIDBytes)
-		if err != nil {
-			panic(err)
-		}
-		commonMsgID = mqpulsar.NewPulsarID(msgID)
-	case message.WALNameKafka:
-		id := mqkafka.DeserializeKafkaID(msgIDBytes)
-		commonMsgID = mqkafka.NewKafkaID(id)
-	case message.WALNameWoodpecker:
-		msgID, err := mqwoodpecker.DeserializeWoodpeckerMsgID(msgIDBytes)
-		if err != nil {
-			panic(err)
-		}
-		commonMsgID = mqwoodpecker.NewWoodpeckerID(msgID)
-	default:
-		panic("unsupported now")
-	}
-	return MustGetMessageIDFromMQWrapperID(commonMsgID)
-}

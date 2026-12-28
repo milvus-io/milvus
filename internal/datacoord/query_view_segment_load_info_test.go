@@ -31,27 +31,34 @@ import (
 )
 
 func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
+	manifest := packed.MarshalManifestPath("files/insert_log/1/2/10", 1)
 	segment := &datapb.SegmentInfo{
 		ID: 10, CollectionID: 1, PartitionID: 2, NumOfRows: 100,
-		StorageVersion: storage.StorageV3, ManifestPath: "segment/_manifest/1.manifest",
+		StorageVersion: storage.StorageV3, ManifestPath: manifest, TransformStartAfterTimetick: 1,
+		FieldLogicalSizesManifest: manifest,
 		Stats: &datapb.Statistics{
 			InsertBinlogSize: 1600, DeltaBinlogSize: 64,
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 800}}},
 			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
 				{GroupId: 100, FieldIds: []int64{100, 101}, MemorySize: 1600},
 			}},
 		},
 	}
-	info, err := (&Server{}).packQueryViewSegmentLoadInfo(segment, nil, nil, true)
+	original := proto.CloneOf(segment)
+	info, _, err := (&Server{}).getQueryViewSegmentLoadInfo(t.Context(), 1, 10, &meta.SegmentInfo{SegmentInfo: segment}, nil, nil, types.QueryViewIndexMetadataOnly)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(segment.GetStats(), info.GetStats()))
+	require.Nil(t, info.GetStats().GetFieldLogicalSizes())
+	require.EqualValues(t, 1600, info.GetStats().GetInsertBinlogSize())
+	require.True(t, proto.Equal(original, segment))
 	require.Empty(t, info.GetBinlogPaths())
 	require.Empty(t, info.GetDeltalogs())
-	binlogs, deltalogs := loadresource.ResolveSegmentEstimateLogs(&schemapb.CollectionSchema{}, info)
+	binlogs := loadresource.ResolveSegmentEstimateFields(&schemapb.CollectionSchema{}, info)
+	deltaBytes := loadresource.EstimateDeltaResources(&schemapb.CollectionSchema{}, info, 1, 0).MemoryBytes
 	require.Equal(t, []*datapb.FieldBinlog{{
 		FieldID: 100, ChildFields: []int64{100, 101},
 		Binlogs: []*datapb.Binlog{{EntriesNum: 100, MemorySize: 1600}},
 	}}, binlogs)
-	require.Equal(t, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}, deltalogs)
+	require.EqualValues(t, 128, deltaBytes)
 }
 
 func mockLoadIndexSnapshot(definitions []*model.Index, tasks map[int64]map[int64]*model.SegmentIndex) *mockey.Mocker {

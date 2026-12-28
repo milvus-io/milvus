@@ -19,6 +19,7 @@
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
 #include "common/LoadInfo.h"
+#include "segcore/indexing/FieldIndexCapability.h"
 #include "segcore/indexing/IndexLoadUtils.h"
 #include "index/contracts/Registry.h"
 #include "index/IndexCacheConfig.h"
@@ -71,6 +72,9 @@ class TextMatchIndexLoader {
         return meta_;
     }
 
+    static std::optional<StaticIndexCapability>
+    DeriveStaticCapability(const proto::schema::FieldSchema& schema);
+
  private:
     int64_t
     StorageBytes() const;
@@ -81,6 +85,7 @@ class TextMatchIndexLoader {
 
     TextMatchIndexLoadInfo load_info_;
     milvus::storage::FileManagerContext file_manager_context_;
+    int64_t estimated_document_count_;
     milvus::Config config_;
     std::string key_;
     milvus::cachinglayer::Meta meta_;

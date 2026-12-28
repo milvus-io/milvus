@@ -54,6 +54,42 @@ func extractPKsFromDeleteWithContext(ctx context.Context, msg message.BasicMessa
 	return keys, true, err
 }
 
+// extractUpdatePKs validates live UPDATE bodies before append. Recovery only needs the PKs.
+func extractUpdatePKs(ctx context.Context, msg message.BasicMessage) (primarykey.Keys, error) {
+	if immutable, ok := msg.(message.ImmutableMessage); ok {
+		update, err := message.AsImmutableUpdateMessageV2(immutable)
+		if err != nil {
+			return primarykey.Keys{}, status.NewUnrecoverableError("decode recovered update failed: %v", err)
+		}
+		body, err := decodeRecoveredBody(ctx, "update", update)
+		if err != nil {
+			return primarykey.Keys{}, err
+		}
+		return primarykey.KeysOfIDs(body.GetPrimaryKeys())
+	}
+	update, err := message.AsMutableUpdateMessageV2(msg.(message.MutableMessage))
+	if err != nil {
+		return primarykey.Keys{}, status.NewInvalidArgument("invalid UPDATE message: %s", err)
+	}
+	body, err := update.Body(ctx)
+	if errors.Is(err, message.ErrMalformedBody) {
+		return primarykey.Keys{}, status.NewInvalidArgument("invalid UPDATE payload: %s", err)
+	}
+	if err != nil {
+		return primarykey.Keys{}, err
+	}
+	if len(body.GetAssignments()) == 0 {
+		return primarykey.Keys{}, status.NewInvalidArgument("UPDATE requires at least one assignment")
+	}
+	for _, assignment := range body.GetAssignments() {
+		literal := assignment.GetLiteral()
+		if !literal.GetSetNull() && literal.GetScalarValue().GetData() == nil && literal.GetArrayValue().GetData() == nil {
+			return primarykey.Keys{}, status.NewInvalidArgument("UPDATE field %d requires a scalar, an array or set_null=true", assignment.GetFieldId())
+		}
+	}
+	return primarykey.KeysOfIDs(body.GetPrimaryKeys())
+}
+
 // extractPKsFromInsert extracts the PK column identified by fieldID from one
 // partial-update insert chunk.
 func extractPKsFromInsert(msg message.MutableMessage, fieldID int64) ([]any, error) {
@@ -89,23 +125,12 @@ func extractPKsFromCASInsertWithContext(
 ) (primarykey.Keys, casInsertScope, string, error) {
 	switch msg.MessageType() {
 	case message.MessageTypeUpsert:
-		header, err := message.ReadInsertOrUpsertHeader(msg)
-		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
-		}
-		body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
-		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
-		}
-		keys, err := extractPKsFromInsertOrUpsertProjection(header, body, descriptorGetter)
+		write, err := extractCASUpsert(ctx, msg, descriptorGetter)
 		if err != nil {
 			return primarykey.Keys{}, casInsertScope{}, "", err
 		}
-		encoded, err := message.EncodeProto(body.GetPartialUpdateCas())
-		if body.GetPartialUpdateCas() == nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.NewUnrecoverableError("partial update CAS proof is missing")
-		}
-		return keys, casInsertScope{collectionID: header.GetCollectionId(), schemaVersion: header.GetSchemaVersion()}, encoded, err
+		encoded, err := message.EncodeProto(write.proof)
+		return write.pks, write.scope, encoded, err
 	case message.MessageTypeInsert:
 		if msg.Version() == message.VersionV2 {
 			return primarykey.Keys{}, casInsertScope{}, "", status.NewUnrecoverableError("Insert V2 has no partial update CAS proof")

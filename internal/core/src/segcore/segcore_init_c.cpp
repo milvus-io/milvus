@@ -258,6 +258,34 @@ SegcoreSetGrowingIndexBuildThreadRate(const float value) {
 }
 
 extern "C" void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_enable_async_growing_index_build(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_finalize_budget_ms(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_catchup_deadline_ms(value);
+}
+
+extern "C" void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_growing_index_build_pool_ratio(value);
+}
+
+extern "C" void
 SegcoreSetKnowhereBuildThreadPoolNum(const uint32_t num_threads) {
     try {
         milvus::config::KnowhereInitBuildThreadPool(num_threads);
@@ -283,7 +311,10 @@ SegcoreSetKnowhereFetchThreadPoolNum(const uint32_t num_threads) {
 
 extern "C" void
 SegcoreSetPrefetchThreadPoolNum(const uint32_t num_threads) {
-    milvus::SetPrefetchThreadPoolSize(num_threads);
+    try {
+        milvus::SetPrefetchThreadPoolSize(num_threads);
+    }
+    CGO_CATCH_AND_LOG("SegcoreSetPrefetchThreadPoolNum")
 }
 
 extern "C" void
@@ -321,6 +352,24 @@ SegcoreSetSimdType(const char* value) {
 extern "C" void
 SegcoreEnableKnowhereScoreConsistency() {
     milvus::config::EnableKnowhereScoreConsistency();
+}
+
+namespace {
+std::atomic<CInFilterDecisionFn> g_in_filter_decision_hook{nullptr};
+}  // namespace
+
+extern "C" void
+SegcoreRegisterInFilterDecisionHook(CInFilterDecisionFn fn) {
+    g_in_filter_decision_hook.store(fn, std::memory_order_release);
+}
+
+extern "C" bool
+SegcoreEvaluateInFilterDecision(double filter_ratio,
+                                int64_t segment_rows,
+                                int64_t topk,
+                                bool is_disk_index) {
+    auto fn = g_in_filter_decision_hook.load(std::memory_order_acquire);
+    return fn != nullptr && fn(filter_ratio, segment_rows, topk, is_disk_index);
 }
 
 extern "C" void

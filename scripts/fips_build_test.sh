@@ -19,7 +19,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-unset GOFIPS140 MILVUS_FIPS_ENABLED USE_ASAN USE_TSAN WITH_GPU
+unset GOFIPS140 MILVUS_FIPS_ENABLED USE_ASAN USE_TSAN WITH_GPU WITH_SSL
 
 # Read the environment of a Make recipe, as seen by the Go toolchain.
 build_settings() {
@@ -46,7 +46,15 @@ check_settings "v1.0.0|dynamic,custom,use_asan,cuda,milvus_fips" \
     MILVUS_FIPS_ENABLED=ON GOFIPS140=inprocess MILVUS_GO_BUILD_TAGS=dynamic,custom USE_ASAN=ON WITH_GPU=ON
 
 check_settings "v1.0.0|dynamic,custom,milvus_fips" \
-    MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=dynamic   custom milvus_fips'
+    MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=custom   milvus_fips'
+
+check_settings "|dynamic,custom" OS=Linux WITH_SSL=system MILVUS_GO_BUILD_TAGS=custom
+check_settings "v1.0.0|dynamic,custom,milvus_fips" OS=Linux WITH_SSL=system \
+    MILVUS_FIPS_ENABLED=ON MILVUS_GO_BUILD_TAGS=custom
+if build_settings WITH_SSL=unknown >/dev/null 2>&1; then
+    echo "Unsupported WITH_SSL value was accepted" >&2
+    exit 1
+fi
 
 # Embedded quotes change how Go parses the entire list, including the required tag.
 for tags in "'dynamic' 'custom'" '"dynamic" "custom"'; do
@@ -65,3 +73,19 @@ selected=$(cd pkg && CGO_ENABLED=1 go list -tags "${tags#*|}" -f '{{join .CgoFil
 # External builds query the same selector used in the server recipe.
 module=$(make -s --no-print-directory MILVUS_FIPS_ENABLED=ON GOFIPS140=inprocess print-fips-go-module)
 [[ "$module" == v1.0.0 ]]
+
+# Exercise Tantivy's real CMake feature selection without compiling the native core.
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+printf 'cmake_minimum_required(VERSION 3.18)\nproject(check NONE)\nadd_subdirectory("%s" tantivy)\n' \
+    "$PWD/internal/core/thirdparty/tantivy" > "$scratch/CMakeLists.txt"
+analyzer_plan() {
+    cmake -S "$scratch" -B "$scratch/build" "$@" 2>&1 | sed -n 's/^Cargo command: //p'
+}
+plan=$(analyzer_plan -DMILVUS_FIPS_ENABLED=ON -DTANTIVY_ANALYZER_REMOTE_TLS=ON \
+    '-DTANTIVY_FEATURES_LIST=default,tantivy-binding/analyzer-remote-tls;lindera-ipadic')
+[[ "$plan" == *';--no-default-features;--features;lindera-ipadic,analyzer-offline' ]]
+plan=$(analyzer_plan -DMILVUS_FIPS_ENABLED=OFF -DTANTIVY_FEATURES_LIST=)
+[[ "$plan" == *';build;--release;--locked;--verbose' ]]
+plan=$(analyzer_plan -DTANTIVY_ANALYZER_REMOTE_TLS=OFF)
+[[ "$plan" == *';--no-default-features' ]]

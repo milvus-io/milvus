@@ -302,7 +302,14 @@ subscribers.
 An asynchronous refresh after an unkeyed notification would retain a stale
 cache window. QueryNode discovery waits for its initial resolver state before
 replaying listeners; registration can fail on context cancellation or shutdown.
+The resolver publishes session availability for Balancer and ViewSync.
+QueryCoord invalidates known Worker QN sessions in the Balancer cache before
+unassigning them on deletion, relist, or replacement at the same address.
+The invalidation lasts until resolver removal and survives intervening resolver
+updates and resource-group changes for that session.
 ResourceManager publishes membership at its committed in-memory update point.
+An alive Worker QN without a group can still serve an existing UpView and is
+absent from the placement index.
 
 ### 5.3 DataView ownership and row statistics
 

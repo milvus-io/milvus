@@ -50,7 +50,7 @@ constexpr int64_t kDim = 2;
 constexpr int64_t kLogicalRows = 4;
 
 IIndexReaderBasePtr
-LoadFloatVectors(const VectorBuildInput<float>& input, bool vector_array) {
+LoadFloatVectors(VectorBuildInput<float>&& input, bool vector_array) {
     auto adapted = AdaptIndexType({
         .index_type =
             vector_array ? knowhere::IndexEnum::INDEX_HNSW_SQ : "FLAT",
@@ -77,7 +77,7 @@ LoadFloatVectors(const VectorBuildInput<float>& input, bool vector_array) {
         return nullptr;
     }
 
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     TestArtifactData persisted;
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
     artifact->Serialize(sink);
@@ -103,14 +103,14 @@ OpenFloatVectors(bool all_null) {
     const std::vector<float> values =
         all_null ? std::vector<float>{}
                  : std::vector<float>{0.0F, 0.0F, 3.0F, 3.0F, 9.0F, 9.0F};
-    const VectorBuildInput<float> input{
+    VectorBuildInput<float> input{
         .physical_values = values,
         .logical_rows = kLogicalRows,
         .physical_rows = all_null ? 0 : 3,
         .dim = kDim,
         .parent_validity = ValidityView::FromExpanded(valid.data()),
     };
-    return LoadFloatVectors(input, false);
+    return LoadFloatVectors(std::move(input), false);
 }
 
 TEST(VectorIndexCacheTest, IteratorPinsExactEngineUntilReleased) {
@@ -452,7 +452,7 @@ TEST(VectorReaderContractTest, EmbeddingListRetrievalKeepsTerminalOffset) {
     const std::array<bool, 3> valid{true, false, true};
     const std::array<size_t, 3> offsets{0, 2, 2};
     const std::vector<float> values{1.0F, 2.0F, 3.0F, 4.0F};
-    const VectorBuildInput<float> input{
+    VectorBuildInput<float> input{
         .physical_values = values,
         .logical_rows = 3,
         .physical_rows = 2,
@@ -460,7 +460,7 @@ TEST(VectorReaderContractTest, EmbeddingListRetrievalKeepsTerminalOffset) {
         .parent_validity = ValidityView::FromExpanded(valid.data()),
         .embedding_offsets = std::span<const size_t>(offsets),
     };
-    auto reader = LoadFloatVectors(input, true);
+    auto reader = LoadFloatVectors(std::move(input), true);
     ASSERT_NE(reader, nullptr);
     const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
     ASSERT_NE(vectors, nullptr);
@@ -490,7 +490,7 @@ TEST(VectorReaderContractTest,
     const std::array<bool, 3> valid{true, false, true};
     const std::array<size_t, 3> offsets{0, 0, 0};
     const std::vector<float> values;
-    const VectorBuildInput<float> input{
+    VectorBuildInput<float> input{
         .physical_values = values,
         .logical_rows = 3,
         .physical_rows = 0,
@@ -498,7 +498,7 @@ TEST(VectorReaderContractTest,
         .parent_validity = ValidityView::FromExpanded(valid.data()),
         .embedding_offsets = std::span<const size_t>(offsets),
     };
-    auto reader = LoadFloatVectors(input, true);
+    auto reader = LoadFloatVectors(std::move(input), true);
     ASSERT_NE(reader, nullptr);
     const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
     ASSERT_NE(vectors, nullptr);
@@ -540,13 +540,13 @@ TEST(VectorReaderContractTest, SparseRetrievalRespectsRuntimeCapability) {
     std::array<SparseRow, 2> rows{SparseRow(1), SparseRow(1)};
     rows[0].set_at(0, 1, 2.0F);
     rows[1].set_at(0, 3, 4.0F);
-    const VectorBuildInput<sparse_u32_f32> input{
+    VectorBuildInput<sparse_u32_f32> input{
         .physical_values = rows,
         .logical_rows = 2,
         .physical_rows = 2,
         .dim = 8,
     };
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     ASSERT_NE(artifact, nullptr);
     TestArtifactData persisted;
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
@@ -607,14 +607,14 @@ TEST(VectorReaderContractTest, AllNullSparseIndexAcceptsEmptyRetrieval) {
             adapted.family, adapted.params);
     ASSERT_NE(builder, nullptr);
     const std::array<bool, kLogicalRows> valid{};
-    const VectorBuildInput<sparse_u32_f32> input{
+    VectorBuildInput<sparse_u32_f32> input{
         .physical_values = {},
         .logical_rows = kLogicalRows,
         .physical_rows = 0,
         .dim = 8,
         .parent_validity = ValidityView::FromExpanded(valid.data()),
     };
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     TestArtifactData persisted;
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
     artifact->Serialize(sink);

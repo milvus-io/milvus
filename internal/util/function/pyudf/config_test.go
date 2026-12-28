@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -103,6 +104,10 @@ func TestNewConfigInvalidValuesUseDefaults(t *testing.T) {
 				_, err = got.SupervisorArgs()
 				require.NoError(t, err)
 				isolateRuntimeConfig(t)
+				if fips.Enabled && want.Enabled {
+					require.ErrorIs(t, processConfig.initialize(context.Background()), merr.ErrParameterInvalid)
+					return
+				}
 				require.NoError(t, processConfig.initialize(context.Background()))
 				startup, err := RuntimeConfig()
 				require.NoError(t, err)
@@ -190,8 +195,22 @@ func TestCheckEnabled(t *testing.T) {
 	swapParam(t, item, "true")
 	require.ErrorIs(t, CheckEnabled(), merr.ErrParameterInvalid, "enabling requires restart")
 	processConfig = &runtimeConfiguration{}
+	if fips.Enabled {
+		err := StartSupervisor(context.Background())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "function.pyUDF.enabled=false")
+		require.ErrorIs(t, CheckEnabled(), merr.ErrServiceUnavailable, "a failed startup must not publish a runtime configuration")
+		return
+	}
 	require.NoError(t, processConfig.initialize(context.Background()))
 	assert.NoError(t, CheckEnabled())
+}
+
+func requirePyUDFRuntime(t *testing.T) {
+	t.Helper()
+	if fips.Enabled {
+		t.Skip("requires an enabled PyUDF runtime")
+	}
 }
 
 func isolateRuntimeConfig(t *testing.T) {
@@ -209,6 +228,7 @@ func TestRuntimeConfigRequiresInitialization(t *testing.T) {
 }
 
 func TestRuntimeConfigFrozenAfterStartup(t *testing.T) {
+	requirePyUDFRuntime(t)
 	isolateRuntimeConfig(t)
 	f := &paramtable.Get().FunctionCfg
 	swapParam(t, &f.PyUDFEnabled, "true")
@@ -249,6 +269,7 @@ func TestRuntimeConfigFrozenAfterStartup(t *testing.T) {
 }
 
 func TestRuntimeConfigFallbackIsFrozen(t *testing.T) {
+	requirePyUDFRuntime(t)
 	isolateRuntimeConfig(t)
 	f := &paramtable.Get().FunctionCfg
 	swapParam(t, &f.PyUDFEnabled, "true")
@@ -282,6 +303,7 @@ func TestRuntimeConfigInvalidEnabledDefaultsToDisabled(t *testing.T) {
 }
 
 func TestRuntimeConfigLogsFallbackOnce(t *testing.T) {
+	requirePyUDFRuntime(t)
 	isolateRuntimeConfig(t)
 	f := &paramtable.Get().FunctionCfg
 	swapParam(t, &f.PyUDFEnabled, "true")

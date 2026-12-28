@@ -58,8 +58,11 @@ cancellation cannot be distinguished from other cancellations at that boundary.
 | QueryNode / load_info | fetch | One segment resource's load-info fetch; includes batching and transport |
 | QueryNode / view_load | prepare | View resources acquired through local readiness; aborted prepares are counted and removed |
 | QueryNode / prepare | collection_runtime, collection_metadata | Collection runtime acquire and metadata load attempt |
-| QueryNode / segment_load | total, reserve, physical_load, release_reservation, on_loaded | One segment read preparation attempt; physical_load only when no reusable base exists; on_loaded prepares the read state |
-| QueryNode / physical_load | new_segment, load_segment, delta, pk | Actually entered phase of one segment load attempt |
+| QueryNode / physical_load | total | One physical attempt from preparation through cleanup and reservation release, including admission retries. Excludes metadata fetch and QV catchup |
+| QueryNode / physical_load_prepare | total | Manifest resolution and plan preparation through submission or failure |
+| QueryNode / physical_load_scheduler | total, queued, queue_high, queue_low, admission, worker, cleanup, pool_blocked | See [scheduler timing boundaries](physical-load-scheduler.md) for per-task, per-attempt and pool measurements |
+| QueryNode / physical_load | new_segment, execute_segment, csegment_load, sync_json_stats, sealed_post_load, execute_read, delta, pk | Each entered phase. Sealed subphases overlap execute_segment. Private reads include delta loading in execute_read |
+| QueryNode / segment_load | reserve, release_reservation | Each Pacer call that returns, across load paths |
 | QueryNode / segment_create | pool_wait, collection_lock_wait, collection_lock_hold, convert_load_info, marshal, cgo_create, commit_timestamp, initialize | Each entered call; cgo wall time is not C++ body time |
 | Storage / manifest | total, properties, transaction_begin, get_manifest, extract_stats_total | Go/FFI calls, not a claim of pure network time; extract_stats_total contains manifest access |
 | StreamingNode / view_load | prepare, catalog_save | View resource acquire to Ready; actual SaveQueryViews call returns before catalog_save ends |

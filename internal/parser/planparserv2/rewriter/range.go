@@ -499,7 +499,20 @@ func cmpGeneric(dt schemapb.DataType, a, b *planpb.GenericValue) int {
 			return 1
 		}
 		return 0
-	case schemapb.DataType_Float, schemapb.DataType_Double:
+	case schemapb.DataType_Float:
+		af, aOK := numericAsFloat32(a)
+		bf, bOK := numericAsFloat32(b)
+		if !aOK || !bOK {
+			return 0
+		}
+		if af < bf {
+			return -1
+		}
+		if af > bf {
+			return 1
+		}
+		return 0
+	case schemapb.DataType_Double:
 		switch a.GetVal().(type) {
 		case *planpb.GenericValue_Int64Val:
 			switch b.GetVal().(type) {
@@ -985,7 +998,8 @@ func (v *visitor) combineOrBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				}
 				replacement = newUnaryRangeExpr(g.col, op, merged.upper)
 			default:
-				if !canFoldPredicateToBoolConstant(g.col) {
+				if !canFoldPredicateToBoolConstant(g.col) ||
+					g.effDt == schemapb.DataType_Float || g.effDt == schemapb.DataType_Double {
 					continue
 				}
 				return []*planpb.Expr{newAlwaysTrueExpr()}

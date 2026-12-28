@@ -240,6 +240,12 @@ func normalizeStats(stats *datapb.Statistics, prunable map[int64]struct{}, copyO
 	return stats
 }
 
+// CanPruneNullCount reports whether a non-importing segment can omit the
+// field's zero null count without losing information used by readers.
+func CanPruneNullCount(field *schemapb.FieldSchema) bool {
+	return !field.GetNullable() && !typeutil.IsVectorArrayType(field.GetDataType())
+}
+
 // prunableFields returns the IDs of the fields of schema (struct sub-fields
 // included) whose NullCounts entries the coord need not keep: not-nullable
 // fields other than VectorArray ones. Such a field never has nulls, so its
@@ -253,7 +259,7 @@ func prunableFields(schema *schemapb.CollectionSchema) map[int64]struct{} {
 	}
 	prunable := make(map[int64]struct{})
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		if !field.GetNullable() && !typeutil.IsVectorArrayType(field.GetDataType()) {
+		if CanPruneNullCount(field) {
 			prunable[field.GetFieldID()] = struct{}{}
 		}
 	}

@@ -69,6 +69,11 @@ func (t *SyncTask) WithMetaWriter(metaWriter MetaWriter) *SyncTask {
 	return t
 }
 
+func (t *SyncTask) WithWriteBufferSize(size int64) *SyncTask {
+	t.writeBufferSize = size
+	return t
+}
+
 func (t *SyncTask) WithWriteRetryOptions(opts ...retry.Option) *SyncTask {
 	t.writeRetryOpts = opts
 	return t

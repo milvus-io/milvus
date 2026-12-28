@@ -151,12 +151,13 @@ class FloatVectorSource final : public GrowingVectorSource<float> {
                 static_cast<size_t>(row_count * 2)};
     }
 
-    void
+    std::shared_ptr<const void>
     CopyRows(int64_t physical_begin,
              int64_t row_count,
              float* output) const override {
         const auto rows = ContiguousRows(physical_begin, row_count);
         std::copy(rows.begin(), rows.end(), output);
+        return {};
     }
 
     const float*
@@ -185,12 +186,13 @@ class SparseVectorSource final : public GrowingVectorSource<SparseRow> {
         return {rows_.data() + physical_begin, static_cast<size_t>(row_count)};
     }
 
-    void
+    std::shared_ptr<const void>
     CopyRows(int64_t physical_begin,
              int64_t row_count,
              SparseRow* output) const override {
         const auto rows = ContiguousRows(physical_begin, row_count);
         std::copy(rows.begin(), rows.end(), output);
+        return {};
     }
 
     const SparseRow*
@@ -587,7 +589,11 @@ TEST(GrowingIndexContractTest, RTreeConcurrentAppendAndPinnedQueryProgress) {
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (progress.load(std::memory_order_relaxed) < kRows &&
+    // Wait for the writer to finish AND for the reader to observe at least one
+    // query. Under CPU contention the reader thread can be starved and never
+    // scheduled before `stop` is set, leaving observed_queries at 0.
+    while ((progress.load(std::memory_order_relaxed) < kRows ||
+            observed_queries.load(std::memory_order_relaxed) == 0) &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

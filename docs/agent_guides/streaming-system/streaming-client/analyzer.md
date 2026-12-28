@@ -345,7 +345,7 @@ use complete bucket-relative keys, defaulting to `<storage-root>/file_resource`
 (normally `files/file_resource`); they are not rebased or cleaned. Local sources
 use `<localStorage.path>/file_resource` by default, and relative request paths are
 resolved before persisting registration. Registration checks both reported size
-and actual streamed bytes against `common.fileResource.maxFileSize` (64 MiB by
+and actual streamed bytes against `common.fileResource.maxFileSize` (256 MiB by
 default). Already registered sources download from their recorded path without
 reapplying the operator directory/size policy. Downloads still bound reads to the
 reported object size and reject size changes without publishing a partial cache.

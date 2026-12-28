@@ -40,6 +40,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -406,33 +407,22 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	assert.Equal(t, []string{"score", "id"}, columns)
 }
 
-func TestAppendSegmentManifestColumnsUsesCommitManifestUpdates(t *testing.T) {
-	ctx := context.Background()
-	config := &indexpb.StorageConfig{StorageType: "local"}
-	oldManifestPath := MarshalManifestPath("segment", 3)
-	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
-
-	mockRead := mockey.Mock(readColumnGroupsFromManifest).Return(nil, nil).Build()
-	defer mockRead.UnPatch()
-
-	var gotBaseManifest string
-	var gotAddNewColumnGroups bool
-	mockCommit := mockey.Mock(CommitManifestUpdates).
-		To(func(baseManifest string, storageConfig *indexpb.StorageConfig, updates *ManifestUpdates) (string, error) {
-			gotBaseManifest = baseManifest
-			cgs, ok := updates.NewFiles.(*ColumnGroups)
-			require.True(t, ok)
-			require.NotNil(t, cgs.cColumnGroups)
-			gotAddNewColumnGroups = cgs.addNewColumnGroups
-			return MarshalManifestPath("segment", 4), nil
-		}).Build()
-	defer mockCommit.UnPatch()
-
-	got, err := AppendSegmentManifestColumns(ctx, oldManifestPath, "parquet", []string{"score"}, fragments, config)
+func TestAppendSegmentManifestColumnsPreservesExistingColumnGroup(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.RootPath, "segment")
+	fragments := []Fragment{{FilePath: filepath.Join(config.RootPath, "a.parquet"), EndRow: 10, RowCount: 10}}
+	initial, err := CreateManifestForSegment(base, []string{"id"}, "parquet", fragments, config)
 	require.NoError(t, err)
-	assert.Equal(t, MarshalManifestPath("segment", 4), got)
-	assert.Equal(t, oldManifestPath, gotBaseManifest)
-	assert.True(t, gotAddNewColumnGroups)
+
+	next, err := AppendSegmentManifestColumns(t.Context(), initial, "parquet", []string{"score"}, fragments, config)
+	require.NoError(t, err)
+	require.Equal(t, MarshalManifestPath(base, 2), next)
+	groups, err := readColumnGroupsFromManifest(next, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"id"}, groups[0].Columns)
+	require.Equal(t, []string{"score"}, groups[1].Columns)
+	require.Equal(t, groups[0].Fragments, groups[1].Fragments)
 }
 
 func TestAppendSegmentManifestColumnsValidationPaths(t *testing.T) {
@@ -1305,9 +1295,7 @@ func TestMakePropertiesFromStorageConfig_Talon(t *testing.T) {
 					assert.Equal(t, tc.wantExternalMode, loonPropertyString(props, "extfs.42.talon.mode"))
 					assert.Equal(t, "127.0.0.1:7000", loonPropertyString(props, "extfs.42.talon.coordinator"))
 					assert.Equal(t, "request-namespace", loonPropertyString(props, "extfs.42.talon.namespace"))
-					require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.mode"))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.namespace"))
+					require.ErrorIs(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`), ErrLoonPermanent)
 				})
 			}
 		})
@@ -2096,7 +2084,7 @@ func TestInjectExternalSpecProperties_PaimonScanMode(t *testing.T) {
 		{name: "invalid_type", field: `,"scan_mode":true`, wantErr: merr.ErrParameterInvalid},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}%s}`, test.field)
+			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}%s}`, test.field)
 			validationErr := externalspec.ValidateSourceAndSpec(source, spec)
 			config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 			props, err := MakePropertiesFromStorageConfig(config, nil)
@@ -2121,7 +2109,7 @@ func TestInjectExternalSpecProperties_LegacyKeys(t *testing.T) {
 	props, err := MakePropertiesFromStorageConfig(config, nil)
 	require.NoError(t, err)
 	defer FreeProperties(props)
-	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`
+	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}}`
 	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/table", spec))
 	require.Equal(t, "data-split", loonPropertyString(props, "paimon.scan_mode"))
 	require.Equal(t, "9007199254740993", loonPropertyString(props, "reader.exttable.snapshot_id"))
@@ -3135,6 +3123,8 @@ func TestMakePropertiesFromStorageConfig_LocalType(t *testing.T) {
 }
 
 func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(250)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:           "localhost:9000",
 		BucketName:        "test-bucket",
@@ -3168,12 +3158,35 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		PropertyFSGCPCredentialJSON: `{"type":"service_account"}`,
 		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
 		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
+		"fs.s3.crt_queue_sizes": "250",
 		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
-		PropertyFSS3UseCRT:            "false",
+		PropertyFSS3UseCRT:            "",
 		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
+		PropertyFSAzureForceFlatNamespace: "false",
 	} {
 		assert.Equal(t, want, loonPropertyString(props, key), key)
 	}
+
+	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", ""))
+	assert.Equal(t, "250", loonPropertyString(props, "extfs.42.s3.crt_queue_sizes"))
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".
@@ -3183,6 +3196,8 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 // It also feeds ArrowFileSystemConfig's cache key, so a "0" producer and a
 // "100" producer would resolve to two different cached filesystems.
 func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(0)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:          "localhost:9000",
 		BucketName:       "test-bucket",
@@ -3197,6 +3212,7 @@ func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.
 
 	assert.Empty(t, loonPropertyString(props, PropertyFSMaxConnections),
 		"unset MaxConnections must not be emitted as \"0\"")
+	assert.Empty(t, loonPropertyString(props, "fs.s3.crt_queue_sizes"))
 	// The neighboring integer field is still emitted, so this is a targeted
 	// guard rather than the whole block going missing.
 	assert.Equal(t, "5000", loonPropertyString(props, PropertyFSRequestTimeoutMS))
@@ -4061,6 +4077,61 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 			}
 			_, err = SampleExternalFieldSizes(manifest, 3, 42, "", schema.ExternalSpec, schema, cfg)
 			require.ErrorContains(t, err, "not found in schema")
+		})
+	}
+}
+
+func TestMilvusTableInlineV3RowsAndDeletes(t *testing.T) {
+	metadata := &datapb.SnapshotMetadata{FormatVersion: 6, Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+		{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+	}}
+	raw, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []FileInfo{{SourceSegmentID: 3, NumRows: 42, FilePath: metadata.Storagev2ManifestList[0].Manifest}}, files)
+	metadata.ManifestList = []string{"delete.avro"}
+	metadata.SegmentIds = []int64{1, 3}
+	raw, err = protojson.Marshal(metadata)
+	require.NoError(t, err)
+	l0 := &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{{FieldID: 1}}}
+	read := func(string, int32) (*datapb.SegmentDescription, error) { return l0, nil }
+	files, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.NoError(t, err)
+	require.Equal(t, l0.Deltalogs, files[0].Deltalogs)
+	l0.SegmentId = 3
+	_, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestBuildMilvusTableFileInfosFromSnapshotMetadata_SegmentIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []int64
+		want string
+	}{
+		{"extra inline segment", []int64{1, 2}, "unexpected segment 3"},
+		{"missing declared segment", []int64{1, 2, 3, 4}, "missing segment 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := protojson.Marshal(&datapb.SnapshotMetadata{
+				FormatVersion: 6, SegmentIds: tc.ids, ManifestList: []string{"delete.avro", "data.avro"},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+					{SegmentId: 2, Manifest: MarshalManifestPath("source/2", 1)},
+					{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+				},
+			})
+			require.NoError(t, err)
+			read := func(path string, _ int32) (*datapb.SegmentDescription, error) {
+				if path == "delete.avro" {
+					return &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0}, nil
+				}
+				return &datapb.SegmentDescription{SegmentId: 2, NumOfRows: 21}, nil
+			}
+			files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, files)
 		})
 	}
 }

@@ -1,5 +1,9 @@
 # MEP: Optimistic CAS for Partial Updates
 
+For a single Upsert body, [CAS autocommit Upsert](wal/partial_update_autocommit.md)
+supersedes the transaction wrapper and transport retry behavior below. Legacy
+CAS Insert and multi-message transactions retain their transaction protocol.
+
 - **Created:** 2026-06-01
 - **Feature DRI:** @weiliu1031
 - **Primary Approver:** @chyezh

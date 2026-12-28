@@ -149,7 +149,7 @@ recoveryTailBytes >= flush.sizeThreshold
   OR recoveryTailMessages >= flush.messageThreshold
   OR (recoveryTailBytes > flush.idleMinSize AND idle time >= flush.idleTimeout)
   -> request progress for the VChannel owning the oldest incomplete prefix
-  -> let Summary's independent worker seal its pending span
+  -> let Summary's independent worker flush through the continuously completed TimeTick
 ```
 
 Append Slowdown or Reject also keeps this periodic persistence loop active until
@@ -249,7 +249,7 @@ batches through the requested TimeTick inherit that priority, including work
 already queued or delayed. Pending final publication of L1 created before the
 target is also promoted because L0 materialization waits for it, even if its
 flush boundary is later than the target. Summary independently promotes chunk and manifest
-publication through its captured observed frontier. Later unrelated data work
+publication through AckTracker's continuously completed TimeTick. Later unrelated data work
 remains at -5; ordinary stall, size, age and explicit-flush triggers do not promote
 it. No running attempt is preempted and no retry deadline is shortened.
 

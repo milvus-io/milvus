@@ -1166,7 +1166,9 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 
 		gc.ackSignal(signal)
 
-		if _, referenced := protected[segmentID]; referenced {
+		// Pre-seal views can read A as growing even after every sealed view
+		// listing A has expired. Synchronous flushes have no group receipt.
+		if gc.retainedByDataView(segment, protected) {
 			continue
 		}
 
@@ -1203,6 +1205,11 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 
 		gc.RecycleDroppedSegment(ctx, io, segmentID)
 	}
+}
+
+func (gc *GarbageCollector) retainedByDataView(segment *meta.SegmentInfo, protected map[int64]struct{}) bool {
+	_, referenced := protected[segment.GetID()]
+	return referenced || gc.Meta.RetainsGrowingSource(segment.GetCollectionID(), segment.GetSealedAtDataVersion())
 }
 
 // dataViewCompactionProtection retains both the published bases and the
@@ -1616,7 +1623,7 @@ func (gc *GarbageCollector) removeDroppedSegmentIndexMeta(ctx context.Context, s
 }
 
 func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-chan gcCmd) {
-	channelCPs, err := gc.Meta.Catalog.ListChannelCheckpoint(ctx)
+	channelCPs, err := metastore.ListChannelCheckpoints(ctx, gc.Meta.Catalog)
 	if err != nil {
 		mlog.Warn(ctx, "recycleChannelCPMeta: failed to list channel checkpoints", mlog.Err(err))
 		return
@@ -3241,24 +3248,27 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("manifestDir", manifestDir),
 				mlog.String("metadataPath", metadataPath))
 
-			// Delete manifest directory using RemoveWithPrefix (no list needed)
-			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
+			cleaned, err := snapshotMeta.TryCleanupPendingSnapshot(ctx, snap, pendingTimeout, func(cleanCtx context.Context) error {
+				// Delete manifest directory using RemoveWithPrefix (no list needed)
+				// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
+				if err := gc.Option.Cli.RemoveWithPrefix(cleanCtx, manifestDir+"/"); err != nil {
+					snapshotLog.Warn(cleanCtx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
+					return err
+				}
+
+				// Delete metadata file
+				if err := gc.Option.Cli.Remove(cleanCtx, metadataPath); err != nil {
+					snapshotLog.Warn(cleanCtx, "failed to remove pending snapshot metadata file", mlog.Err(err))
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to clean up pending snapshot", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot metadata file", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
-				continue
-			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupPendingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop pending snapshot from catalog", mlog.Err(err))
+			if !cleaned {
+				snapshotLog.Info(ctx, "skipped pending snapshot cleanup because state changed concurrently")
 				continue
 			}
 
@@ -3289,32 +3299,22 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			gc.ackSignal(signal)
 
-			// Compute paths from collection_id + snapshot_id
-			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
-				gc.Option.Cli.RootPath(),
-				snap.GetCollectionId(),
-				snap.GetId(),
-			)
-
-			snapshotLog.Info(ctx, "cleaning up deleting snapshot",
-				mlog.String("manifestDir", manifestDir),
-				mlog.String("metadataPath", metadataPath))
-
-			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
+			cleaned, err := snapshotMeta.CleanupDeletingSnapshot(ctx, snap, func(cleanCtx context.Context) error {
+				manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
+					gc.Option.Cli.RootPath(), snap.GetCollectionId(), snap.GetId())
+				if err := gc.Option.Cli.RemoveWithPrefix(cleanCtx, manifestDir+"/"); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+					return merr.Wrap(err, "remove snapshot manifest directory")
+				}
+				if err := gc.Option.Cli.Remove(cleanCtx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+					return merr.Wrap(err, "remove snapshot metadata file")
+				}
+				return nil
+			})
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to clean up deleting snapshot", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
-				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				continue
-			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupDeletingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop deleting snapshot from catalog", mlog.Err(err))
+			if !cleaned {
 				continue
 			}
 

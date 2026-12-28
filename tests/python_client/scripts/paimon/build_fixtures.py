@@ -60,7 +60,7 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-FORMAT_PACKAGES = {"pyarrow": "23.0.1", "vortex-data": "0.56.0", "fastavro": "1.13.1", "backports.zstd": "1.8.0"}
+FORMAT_PACKAGES = {"pyarrow": "26.0.1", "vortex-data": "0.56.0", "fastavro": "1.13.1", "backports.zstd": "1.8.0"}
 JDK_VERSION = "17.0.21.0.11"
 JDK_SHA256 = {
     "x86_64": ("x64", "8f9a2ddb131ec5317419f2b0769240fe22ce27f8a0ae43f5346d53e1c8aec6a0"),
@@ -86,7 +86,7 @@ def dependency(url, digest, target):
                 with temporary.open("rb") as stream:
                     actual = hashlib.file_digest(stream, "sha256").hexdigest()
                 if actual != digest:
-                    raise ValueError(f"dependency digest mismatch: {url}")
+                    raise ValueError(f"dependency digest mismatch: {target.name}")
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)

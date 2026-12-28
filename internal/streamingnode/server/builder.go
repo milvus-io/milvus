@@ -1,12 +1,17 @@
 package server
 
 import (
+	"context"
+
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 
+	pkindexclient "github.com/milvus-io/milvus/internal/datacoord/pkindex/client"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/storage"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -68,17 +73,37 @@ func (b *ServerBuilder) WithMetaKV(kv kv.MetaKv) *ServerBuilder {
 
 // Build builds a streaming node server.
 func (b *ServerBuilder) Build() *Server {
+	// The index manager uses the same chunk manager as the resource. It reads
+	// the ID allocator from the resource only when a WAL opens, which is after
+	// resource.Init. Always initialize it regardless of streaming.pkindex.enabled
+	// (which only gates creating new KV primary key indexes) so existing indexes
+	// keep recovering and deduplicating across restarts and migrations.
+	store := objstore.New(b.chunkManager)
+	pkindexManifestClient := pkindexclient.NewClient(b.etcdClient)
+	pkindexMgr := snpkindex.Open(context.TODO(), snpkindex.OpenDeps{
+		Store:           store,
+		StorageRootPath: b.chunkManager.RootPath(),
+		AllocID: func(ctx context.Context) (int64, error) {
+			id, err := resource.Resource().IDAllocator().Allocate(ctx)
+			return int64(id), err
+		},
+		SyncIDAllocator: func() { resource.Resource().IDAllocator().Sync() },
+		Committer:       snpkindex.NewManifestServiceCommitter(pkindexManifestClient, store),
+	})
 	resource.Init(
 		resource.OptETCD(b.etcdClient),
 		resource.OptReplicaClient(b.etcdClient),
 		resource.OptChunkManager(b.chunkManager),
+		resource.OptPKIndexManager(pkindexMgr),
 		resource.OptMixCoordClient(b.mixc),
 		resource.OptStreamingNodeCatalog(streamingnode.NewCataLog(b.kv)),
 	)
 	s := &Server{
-		session:         b.session,
-		topologyCatalog: streamingcoord.NewReplicaTopologyCatalog(b.kv),
-		grpcServer:      b.grpcServer,
+		session:               b.session,
+		topologyCatalog:       streamingcoord.NewReplicaTopologyCatalog(b.kv),
+		grpcServer:            b.grpcServer,
+		pkindexManager:        pkindexMgr,
+		pkindexManifestClient: pkindexManifestClient,
 	}
 	s.init()
 	return s

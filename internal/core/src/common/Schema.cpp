@@ -153,7 +153,8 @@ Schema::Schema(const Schema& other)
       external_source_(other.external_source_),
       external_spec_(other.external_spec_),
       function_output_field_ids_(other.function_output_field_ids_),
-      is_milvus_table_external_(other.is_milvus_table_external_) {
+      is_milvus_table_external_(other.is_milvus_table_external_),
+      has_encryption_zone_(other.has_encryption_zone_) {
 }
 
 Schema&
@@ -192,6 +193,7 @@ Schema::operator=(const Schema& other) {
     std::swap(external_spec_, copied.external_spec_);
     std::swap(function_output_field_ids_, copied.function_output_field_ids_);
     std::swap(is_milvus_table_external_, copied.is_milvus_table_external_);
+    std::swap(has_encryption_zone_, copied.has_encryption_zone_);
     std::atomic_store(&loon_arrow_lob_schema_cache_, ArrowSchemaPtr{});
     return *this;
 }
@@ -303,6 +305,12 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
         }
         AssertInfo(found, "ttl field name not found in schema fields");
     }
+    // Match QueryNode's GetEzByCollProperties. The zone is inherited from
+    // the database, independently of whether this process has a cipher plugin.
+    schema->has_encryption_zone_ =
+        GetStringFromRepeatedKVs(schema_proto.properties(), "cipher.ezID")
+            .has_value();
+
     // Parse collection-level warmup policies
     schema->warmup_vector_index_ = GetStringFromRepeatedKVs(
         schema_proto.properties(), WARMUP_VECTOR_INDEX_KEY);

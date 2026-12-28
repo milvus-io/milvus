@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
@@ -82,10 +83,24 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 				return nil, err
 			}
 		}
-		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{CollectionID: collectionID, PartitionID: handle.PartitionID(), VChannel: channel}, handle.Segment())
+		selected[i].Segment = segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
+			CollectionID:   collectionID,
+			PartitionID:    handle.PartitionID(),
+			VChannel:       channel,
+			ReadCollection: handle.Collection(),
+		}, handle.Segment())
+		if fields, ok := handle.(interface{ CanReadHitField(int64) bool }); ok {
+			selected[i].CanReadHitField = fields.CanReadHitField
+		}
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), channel, selected, release), nil
 }
+
+var (
+	queryLease   = stage.New("streamingNode", "query_acquire", "lease")
+	queryVisible = stage.New("streamingNode", "query_acquire", "visibility_wait")
+	queryHandles = stage.New("streamingNode", "query_acquire", "segment_handles")
+)

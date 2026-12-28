@@ -68,7 +68,7 @@ Priority bands impose cumulative limits on running attempts:
 | --- | --- | --- |
 | -20 through -10 | 50% of workers | Reserved for lower-priority background work |
 | -9 through -1 | 75% of workers | Ordinary data tasks (-5) |
-| 0 through 20 | 100% of workers | Build/Ready (0), Release (5), pressure-triggered data (5), ACK (20) |
+| 0 through 20 | 100% of workers | Build/Ready (0), Release (5), pressure-triggered data (5) |
 
 Only negative priorities impose an additional cap. Each limit is rounded down,
 with a minimum of one worker. With 20 workers, the cumulative limits are 10, 15
@@ -109,11 +109,9 @@ Priority adds no worker, per-task goroutine or timer.
 The WAL recovery scoped scheduler forwards priority options and dynamic handle
 updates while retaining owner tracking, cancellation and Close behavior. A legacy
 inner handle without `PriorityTaskHandle` rejects dynamic updates with false.
-The wrapper does not close the shared executor. The broadcast ACK task supplies
-a 100 ms RPC deadline to the client and returns `ErrDelay` on failure, releasing its worker while
-waiting for retry. Its preceding legacy import completion RPC has no additional
-timeout, but remains cancelable; that transitional path can occupy a worker for
-longer than 100 ms. In-memory QueryView callbacks run in separate goroutines.
+The wrapper does not close the shared executor. Broadcast ACKs and their legacy
+import RPCs run in ordered recovery lanes outside NodeScheduler. In-memory
+QueryView callbacks run in separate goroutines.
 QueryView preparation now supplies an immutable Coord score in [-20, 20].
 Per-View ready tasks use that score; shared QN/SN preparation tasks use the maximum
 priority of their pending dependencies. Zero remains the default. See the

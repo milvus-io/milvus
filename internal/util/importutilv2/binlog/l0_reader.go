@@ -79,7 +79,7 @@ func NewL0Reader(ctx context.Context,
 			fmt.Sprintf("there should be one prefix, but got %s", importFile.GetPaths()))
 	}
 	path := importFile.GetPaths()[0]
-	deltaLogs, _, err := storage.ListAllChunkWithPrefix(context.Background(), r.cm, path, true)
+	deltaLogs, _, err := storage.ListAllChunkWithPrefix(ctx, r.cm, path, true)
 	if err != nil {
 		return nil, err
 	}

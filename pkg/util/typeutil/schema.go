@@ -57,7 +57,7 @@ func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFiel
 	}
 
 	switch fieldSchema.DataType {
-	case schemapb.DataType_VarChar:
+	case schemapb.DataType_VarChar, schemapb.DataType_Blob:
 		maxLengthPerRowValue, ok := paramsMap[common.MaxLengthKey]
 		if !ok {
 			return 0, merr.WrapErrParameterMissingMsg("the max_length was not specified, field type is %s", fieldSchema.DataType.String())
@@ -140,7 +140,7 @@ func estimateSizeBy(schema *schemapb.CollectionSchema, policy getVariableFieldLe
 			res += 4
 		case schemapb.DataType_Int64, schemapb.DataType_Double, schemapb.DataType_Timestamptz:
 			res += 8
-		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
+		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Blob, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
 			maxLengthPerRow, err := getVarFieldLength(fs, policy)
 			if err != nil {
 				return 0, err
@@ -467,6 +467,14 @@ func CreateSchemaHelper(schema *schemapb.CollectionSchema) (*SchemaHelper, error
 	return &schemaHelper, nil
 }
 
+// Returns CollectionSchema.Fields without traversing StructArrayFields.
+// Older schemas may store flattened children here; callers binding document
+// fields must also exclude names recognized by IsStructSubField.
+// The borrowed slice and field nodes must not be mutated.
+func (helper *SchemaHelper) TopLevelFields() []*schemapb.FieldSchema {
+	return helper.schema.GetFields()
+}
+
 // GetTimezone returns the timezone string associated with the schema.
 func (helper *SchemaHelper) GetTimezone() string {
 	return helper.timezone
@@ -771,6 +779,19 @@ func IsTimestamptzType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Timestamptz
 }
 
+func IsBlobType(dataType schemapb.DataType) bool {
+	return dataType == schemapb.DataType_Blob
+}
+
+func HasBlobField(schema *schemapb.CollectionSchema) bool {
+	for _, field := range schema.GetFields() {
+		if IsBlobType(field.GetDataType()) {
+			return true
+		}
+	}
+	return false
+}
+
 func IsArrayType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Array
 }
@@ -827,7 +848,7 @@ func IsArrayContainStringElementType(dataType schemapb.DataType, elementType sch
 }
 
 func IsVariableDataType(dataType schemapb.DataType) bool {
-	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType)
+	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType) || IsBlobType(dataType)
 }
 
 func IsPrimitiveType(dataType schemapb.DataType) bool {
@@ -919,6 +940,18 @@ func PrepareFieldData(fieldData *schemapb.FieldData, topK, vectorRows int64) *sc
 			scalar.Scalars.Data = &schemapb.ScalarField_GeometryWktData{
 				GeometryWktData: &schemapb.GeometryWktArray{
 					Data: make([]string, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_BytesData:
+			scalar.Scalars.Data = &schemapb.ScalarField_BytesData{
+				BytesData: &schemapb.BytesArray{
+					Data: make([][]byte, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_MolData:
+			scalar.Scalars.Data = &schemapb.ScalarField_MolData{
+				MolData: &schemapb.MolArray{
+					Data: make([][]byte, 0, topK),
 				},
 			}
 		case *schemapb.ScalarField_ArrayData:
@@ -1648,6 +1681,28 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetGeometryWktData().Data = append(dstScalar.GetGeometryWktData().Data, srcScalar.GeometryWktData.Data[idx])
 				}
+			case *schemapb.ScalarField_BytesData:
+				if dstScalar.GetBytesData() == nil {
+					dstScalar.Data = &schemapb.ScalarField_BytesData{
+						BytesData: &schemapb.BytesArray{
+							Data: [][]byte{srcScalar.BytesData.Data[idx]},
+						},
+					}
+				} else {
+					dstScalar.GetBytesData().Data = append(dstScalar.GetBytesData().Data, srcScalar.BytesData.Data[idx])
+				}
+				appendSize += int64(len(srcScalar.BytesData.Data[idx]))
+			case *schemapb.ScalarField_MolData:
+				if dstScalar.GetMolData() == nil {
+					dstScalar.Data = &schemapb.ScalarField_MolData{
+						MolData: &schemapb.MolArray{
+							Data: [][]byte{srcScalar.MolData.Data[idx]},
+						},
+					}
+				} else {
+					dstScalar.GetMolData().Data = append(dstScalar.GetMolData().Data, srcScalar.MolData.Data[idx])
+				}
+				appendSize += int64(len(srcScalar.MolData.Data[idx]))
 			}
 		case *schemapb.FieldData_Vectors:
 			dim := fieldType.Vectors.Dim
@@ -3056,6 +3111,25 @@ func GetAllFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSche
 		all = append(all, structField.Fields...)
 	}
 	return all
+}
+
+// FindFieldSchemaByID returns the first non-nil match in GetAllFieldSchemas
+// order (top-level fields, then struct sub-fields) without allocating a slice.
+// It returns nil if the field is absent.
+func FindFieldSchemaByID(schema *schemapb.CollectionSchema, fieldID int64) *schemapb.FieldSchema {
+	for _, field := range schema.GetFields() {
+		if field != nil && field.GetFieldID() == fieldID {
+			return field
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if field != nil && field.GetFieldID() == fieldID {
+				return field
+			}
+		}
+	}
+	return nil
 }
 
 // IsExternalCollection reports whether any field or Struct parent declares an

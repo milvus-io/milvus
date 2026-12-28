@@ -63,6 +63,7 @@
 #include "query/Plan.h"
 #include "query/PlanNode.h"
 #include "query/SearchOnGrowing.h"
+#include "mmap/ColumnGetter.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
@@ -70,7 +71,8 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "storage/LoadConfig.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionMetrics.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"
@@ -83,6 +85,30 @@ using namespace milvus::segcore;
 using namespace milvus;
 
 namespace {
+
+// Pins the legacy synchronous growing-index build for tests whose subject is
+// unrelated to build timing but whose fixtures assert index state right after
+// a threshold-crossing Insert (sync flips on a background thread when
+// asyncGrowingBuild is enabled). Async semantics are covered by
+// GrowingIndexAsyncBuildTest.
+class ScopedSyncGrowingBuild {
+ public:
+    explicit ScopedSyncGrowingBuild(SegcoreConfig& config)
+        : config_(config),
+          previous_(config.get_enable_async_growing_index_build()) {
+        config_.set_enable_async_growing_index_build(false);
+    }
+    ~ScopedSyncGrowingBuild() {
+        config_.set_enable_async_growing_index_build(previous_);
+    }
+    ScopedSyncGrowingBuild(const ScopedSyncGrowingBuild&) = delete;
+    ScopedSyncGrowingBuild&
+    operator=(const ScopedSyncGrowingBuild&) = delete;
+
+ private:
+    SegcoreConfig& config_;
+    bool previous_;
+};
 
 void
 AddStorageV3SystemFields(const SchemaPtr& schema) {
@@ -129,7 +155,18 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     auto cursor =
         column->Scan(nullptr, ScanOptions::ForData(1, TargetType::Int64));
     ASSERT_TRUE(cursor);
+    ColumnGetter<int64_t> cached(nullptr, *column);
+    ColumnGetter<int64_t> transient(
+        nullptr, *column, GetterPinPolicy::Transient);
     record.ack_responder_->AddSegment(5, 6);
+    // A getter keeps the published prefix it observed when opened, even if
+    // its first access is after another block has become visible.
+    EXPECT_THROW(cached.Get(5), SegcoreError);
+    EXPECT_THROW(transient.GetOwn(5), SegcoreError);
+    EXPECT_THROW(transient.Get(0), SegcoreError);
+    EXPECT_EQ(cached.Get(0), 10);
+    EXPECT_EQ(transient.GetOwn(3), 13);
+    EXPECT_FALSE(transient.GetOwn(1).has_value());
     ScanBatch batch;
     ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
@@ -171,7 +208,7 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     EXPECT_TRUE(owned.data_skipped[1]);
     EXPECT_FALSE(owned.validity[3]);
 
-    auto getter = column->OpenGetter<int64_t>(nullptr);
+    ColumnGetter<int64_t> getter(nullptr, *column);
     EXPECT_EQ(getter.Get(5), 15);
     EXPECT_FALSE(getter.Get(1).has_value());
 }
@@ -183,6 +220,8 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     InsertRecordGrowing record(schema, 2);
     const auto column = record.get_column(field);
     ASSERT_TRUE(column);
+    const ColumnInterface& logical = *column;
+    EXPECT_THROW(logical.GetChunkReadMode(TargetType::None), SegcoreError);
 
     // Validity reads must not dereference TEXT slots: body access belongs to LOB.
     DataArray data;
@@ -209,6 +248,112 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     EXPECT_FALSE(
         column->Scan(nullptr, ScanOptions::ForData(0, TargetType::StringView)));
     EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
+}
+
+TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
+    constexpr int64_t prefix_rows = 100;
+    constexpr int64_t batch_rows = 20;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    auto owned = CreateGrowingSegment(schema, empty_index_meta);
+    auto* segment = dynamic_cast<SegmentGrowingImpl*>(owned.get());
+    ASSERT_NE(segment, nullptr);
+
+    const std::array<int64_t, 2> fields = {value.get(), pk.get()};
+    auto expect_sizes = [&](int64_t published_rows) {
+        ASSERT_EQ(segment->get_row_count(), published_rows);
+        std::array<CFieldLogicalSize, 2> sizes{};
+        ASSERT_EQ(segment->GetFieldLogicalSizes(
+                      fields.data(), fields.size(), sizes.data()),
+                  fields.size());
+        for (const auto& size : sizes) {
+            EXPECT_EQ(size.payload_bytes, published_rows * sizeof(int64_t));
+            EXPECT_EQ(size.validity_bits, 0);
+        }
+    };
+
+    auto prefix = DataGen(schema, prefix_rows);
+    const auto first = segment->PreInsert(prefix_rows);
+    segment->Insert(first,
+                    prefix_rows,
+                    prefix.row_ids_.data(),
+                    prefix.timestamps_.data(),
+                    prefix.SharedRaw());
+    expect_sizes(prefix_rows);
+
+    auto batch = DataGen(schema, batch_rows, 42, prefix_rows);
+    const auto offset = segment->PreInsert(batch_rows);
+    ASSERT_EQ(offset, prefix_rows);
+    auto field_data = CreateFieldDataFromDataArray(
+        batch_rows, batch.get_col(value).get(), (*schema)[value]);
+    segment->load_field_data_common(
+        value, offset, {field_data}, pk, batch_rows);
+    expect_sizes(prefix_rows);
+
+    segment->Insert(offset,
+                    batch_rows,
+                    batch.row_ids_.data(),
+                    batch.timestamps_.data(),
+                    batch.SharedRaw());
+    expect_sizes(prefix_rows + batch_rows);
+}
+
+TEST(Growing, RetriedTextBackfillMetersOnlyPublishedRows) {
+    class BackfillSegment : public SegmentGrowingImpl {
+     public:
+        using SegmentGrowingImpl::fill_empty_field;
+        using SegmentGrowingImpl::SegmentGrowingImpl;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto config = SegcoreConfig::default_config();
+    config.set_chunk_rows(4);
+    BackfillSegment segment(schema, empty_index_meta, config, 3);
+    auto insert = [&](int64_t offset, int64_t count) {
+        auto batch = DataGen(schema, count, 42, offset);
+        segment.Insert(offset,
+                       count,
+                       batch.row_ids_.data(),
+                       batch.timestamps_.data(),
+                       batch.SharedRaw());
+    };
+    insert(segment.PreInsert(3), 3);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(2);
+    DefaultValueType default_text;
+    default_text.set_string_data("xy");
+    std::map<std::string, std::string> params;
+    const auto text = evolved->AddDebugVarcharField(FieldName("added"),
+                                                    DataType::TEXT,
+                                                    128,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    params,
+                                                    default_text);
+    segment.Reopen(evolved);
+
+    auto expect_size = [&](int64_t visible_rows) {
+        const auto id = text.get();
+        CFieldLogicalSize size{};
+        ASSERT_EQ(segment.get_row_count(), visible_rows);
+        ASSERT_EQ(segment.GetFieldLogicalSizes(&id, 1, &size), 1);
+        EXPECT_EQ(size.payload_bytes,
+                  visible_rows * default_text.string_data().size());
+        EXPECT_EQ(size.validity_bits, visible_rows);
+    };
+    const auto reserved = segment.PreInsert(11);
+    for (int64_t raw_rows : {10, 13, 14, 14}) {
+        segment.fill_empty_field((*evolved)[text], raw_rows);
+        expect_size(3);
+    }
+    insert(reserved, 11);
+    expect_size(14);
 }
 
 TEST(Growing, DeleteCount) {
@@ -288,7 +433,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     SetUp() override {
         async_enabled_ = storage::LoadAsyncReadEnabled();
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         bytes_ = admission.CapacityBytes();
         slots_ = admission.CapacitySlots();
         storage::SetLoadAsyncReadEnabled(GetParam());
@@ -299,7 +444,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     TearDown() override {
         storage::SetLoadAsyncReadEnabled(async_enabled_);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacityBytes(bytes_);
         admission.SetCapacitySlots(slots_);
     }
@@ -381,10 +526,10 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     const auto low_tasks =
         milvus::monitor::internal_storage_pool_task_submitted_total_low.Value();
     if (GetParam()) {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
-        auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadSchedulingPriority::High));
+        auto lease = folly::coro::blockingWait(
+            admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
         auto release_lease = folly::makeGuard([&] { lease.Release(); });
@@ -395,11 +540,11 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         do {
             admission.UpdateMetrics();
             pending_low =
-                milvus::monitor::internal_load_admission_pending_requests_low
-                    .Value();
+                cachinglayer::monitor::
+                    internal_load_admission_pending_requests_low.Value();
             pending_high =
-                milvus::monitor::internal_load_admission_pending_requests_high
-                    .Value();
+                cachinglayer::monitor::
+                    internal_load_admission_pending_requests_high.Value();
             if (pending_low + pending_high > 0) {
                 break;
             }
@@ -411,23 +556,17 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
                   std::future_status::timeout);
         lease.Release();
         load.get();
-        EXPECT_EQ(
-            milvus::monitor::internal_storage_pool_task_submitted_total_high
-                .Value(),
-            high_tasks);
     } else {
-        // Both optional admission limits are disabled; synchronous reads must
-        // still execute on the bounded HIGH pool.
+        // Each column group submits one synchronous batch to the LOW pool.
         segment->Load(trace_ctx, nullptr);
-        EXPECT_EQ(
-            milvus::monitor::internal_storage_pool_task_submitted_total_high
-                    .Value() -
-                high_tasks,
-            test_data.NumColumnGroups());
     }
-    EXPECT_EQ(
-        milvus::monitor::internal_storage_pool_task_submitted_total_low.Value(),
-        low_tasks);
+    EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_high
+                  .Value(),
+              high_tasks);
+    EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_low
+                      .Value() -
+                  low_tasks,
+              GetParam() ? 0 : test_data.NumColumnGroups());
     ASSERT_EQ(segment->get_row_count(), checkpoint_rows);
     EXPECT_EQ(segment->get_real_count(), checkpoint_rows);
 
@@ -672,6 +811,140 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsMissingDataFile) {
     EXPECT_EQ(segment->get_row_count(), 0);
 
     std::filesystem::remove_all(base_path);
+}
+
+TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestPreCancelled) {
+    auto schema = std::make_shared<Schema>();
+    AddStorageV3SystemFields(schema);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    auto base_path = (std::filesystem::path(TestLocalPath) /
+                      (GetParam() ? "growing_recovery_precancelled_async"
+                                  : "growing_recovery_precancelled_sync"))
+                         .string();
+    std::filesystem::remove_all(base_path);
+    auto cleanup =
+        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
+    milvus::test::V3SegmentTestData test_data(
+        schema, 1, 2, 1, TestLocalPath, base_path);
+
+    milvus::proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(5);
+    load_info.set_storageversion(STORAGE_V3);
+    load_info.set_num_of_rows(test_data.TotalRows());
+    load_info.set_manifest_path(test_data.ManifestPathJson());
+    load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+
+    auto segment =
+        CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
+    segment->SetLoadInfo(load_info);
+
+    folly::CancellationSource cancel_source;
+    cancel_source.requestCancellation();
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+    try {
+        segment->Load(trace_ctx, &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(segment->get_row_count(), 0);
+}
+
+TEST_P(GrowingManifestLoadTest,
+       LoadStorageV3ManifestCancelledWhileWaitingForAdmission) {
+    auto schema = std::make_shared<Schema>();
+    AddStorageV3SystemFields(schema);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    constexpr int64_t dim = 4;
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto base_path = (std::filesystem::path(TestLocalPath) /
+                      (GetParam() ? "growing_recovery_admission_cancel_async"
+                                  : "growing_recovery_admission_cancel_sync"))
+                         .string();
+    std::filesystem::remove_all(base_path);
+    auto cleanup =
+        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
+    milvus::test::V3SegmentTestData test_data(schema,
+                                              2,
+                                              3,
+                                              1,
+                                              TestLocalPath,
+                                              base_path,
+                                              "",
+                                              /*file_per_batch=*/true);
+
+    milvus::proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(6);
+    load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
+    load_info.set_num_of_rows(test_data.TotalRows());
+    load_info.set_manifest_path(test_data.ManifestPathJson());
+    load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+
+    auto segment =
+        CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
+    segment->SetLoadInfo(load_info);
+
+    // Occupy the only admission slot so LoadColumnGroup blocks inside
+    // ReadCellsAsync (async mode) or admission.AcquireAsync (sync mode).
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    admission.SetCapacitySlots(1);
+    auto lease = folly::coro::blockingWait(
+        admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+
+    folly::CancellationSource cancel_source;
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+    auto load = std::async(std::launch::async,
+                           [&] { segment->Load(trace_ctx, &op_ctx); });
+    // Declared after load so stack unwinding on any early ASSERT_* failure
+    // cancels and releases the admission slot before ~std::future waits.
+    auto cleanup_load = folly::makeGuard([&] {
+        cancel_source.requestCancellation();
+        lease.Release();
+    });
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    double pending = 0;
+    do {
+        admission.UpdateMetrics();
+        pending =
+            cachinglayer::monitor::internal_load_admission_pending_requests_low
+                .Value() +
+            cachinglayer::monitor::internal_load_admission_pending_requests_high
+                .Value();
+        if (pending > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_GT(pending, 0);
+    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+
+    // Cancel without releasing the admission lease: both async and sync modes
+    // must unblock promptly and surface ErrorCode::FollyCancel.
+    cancel_source.requestCancellation();
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    try {
+        load.get();
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(segment->get_row_count(), 0);
 }
 
 TEST(Growing, InsertSkipsMissingFunctionOutputField) {
@@ -979,7 +1252,18 @@ TEST(Growing, ReopenBackfillsStructChildBeforeInsertLengths) {
     append(1, 2);
     auto next = make_schema(2, true);
     segment->Reopen(next);
+    const auto* growing =
+        dynamic_cast<const SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(growing, nullptr);
+    const auto added_id = added.get();
+    CFieldLogicalSize size{};
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 2);
     append(2, 3);
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 5);
 
     auto offsets = segment->GetStructElementOffsets(added);
     ASSERT_NE(offsets, nullptr);
@@ -3707,6 +3991,10 @@ TEST(Growing, ConcurrentInsertResourceTracking) {
 }
 
 TEST(Growing, NullableVectorInsertBuildsMonotonicOffsetMapping) {
+    // Subject: offset-mapping monotonicity across inserts. Requires the sync
+    // build: once the (tiny-threshold) index syncs and owns raw data, later
+    // inserts stop appending to the raw mapping by design.
+    ScopedSyncGrowingBuild sync_build(SegcoreConfig::default_config());
     auto schema = std::make_shared<Schema>();
     constexpr int64_t dim = 8;
     auto vec = schema->AddDebugField(
@@ -3817,6 +4105,9 @@ TEST(Growing, NullableVectorInsertBuildsMonotonicOffsetMapping) {
 // SearchOnGrowing returns, reference releasable from another thread) lives in
 // SearchOnSealedIndexBitsetLifetimeTest.cpp.
 TEST(Growing, ChunkReclamationKeepsSharedStorageAlive) {
+    // Subject: chunk reclamation vs live storage references. Requires the
+    // sync build so "the index syncs inside this Insert" holds.
+    ScopedSyncGrowingBuild sync_build(SegcoreConfig::default_config());
     auto schema = std::make_shared<Schema>();
     constexpr int64_t dim = 8;
     auto vec = schema->AddDebugField(

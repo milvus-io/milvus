@@ -85,13 +85,13 @@ struct InputRow {
 
 SortBuffer::SortBuffer(const std::vector<DataType>& column_types,
                        const std::vector<SortKeyInfo>& sort_keys,
-                       int64_t limit)
+                       int64_t limit,
+                       const std::vector<DataType>& column_element_types)
     : column_types_(column_types), sort_keys_(sort_keys), limit_(limit) {
     AssertInfo(!sort_keys_.empty(),
                "SortBuffer requires at least one sort key");
     AssertInfo(!column_types_.empty(),
                "SortBuffer requires at least one column");
-
     // Validate sort key column indices
     for (const auto& sort_key : sort_keys_) {
         AssertInfo(sort_key.column_index >= 0 &&
@@ -100,11 +100,15 @@ SortBuffer::SortBuffer(const std::vector<DataType>& column_types,
                    "Sort key column_index {} out of range [0, {})",
                    sort_key.column_index,
                    column_types_.size());
+        AssertInfo(column_types_[sort_key.column_index] != DataType::ARRAY,
+                   "ARRAY column {} cannot be used as an ORDER BY key",
+                   sort_key.column_index);
     }
 
     // Create RowContainer with no accumulators (pure data storage)
     std::vector<Accumulator> empty_accumulators;
-    data_ = std::make_unique<RowContainer>(column_types_, empty_accumulators);
+    data_ = std::make_unique<RowContainer>(
+        column_types_, empty_accumulators, column_element_types);
 
     if (limit_ > 0) {
         candidate_capacity_ = limit_ > std::numeric_limits<int64_t>::max() /

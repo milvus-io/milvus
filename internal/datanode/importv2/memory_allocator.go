@@ -39,12 +39,8 @@ func GetMemoryAllocator() MemoryAllocator {
 	return globalMemoryAllocator
 }
 
-// MemoryAllocator handles memory allocation and deallocation for import tasks
+// MemoryAllocator reserves snapshot rows and deletes together across readers.
 type MemoryAllocator interface {
-	// BlockingAllocate blocks until memory is available and then allocates.
-	// It returns ctx.Err() when ctx is canceled before the allocation succeeds,
-	// in which case no memory is charged.
-	BlockingAllocate(ctx context.Context, taskID int64, size int64) error
 	// Allocate reserves snapshot row/delete budgets atomically and returns the
 	// admitted row buffer, shrinking it if needed to retain the full delete budget.
 	Allocate(ctx context.Context, taskID, preferredRowBuffer, deleteBudget int64) (int64, error)
@@ -78,31 +74,8 @@ func NewMemoryAllocator(systemTotalMemory int64) MemoryAllocator {
 	return ma
 }
 
-// BlockingAllocate blocks until memory is available and then allocates.
-func (ma *memoryAllocator) BlockingAllocate(ctx context.Context, taskID int64, size int64) error {
-	ma.mutex.Lock()
-	defer ma.mutex.Unlock()
-
-	percentage := paramtable.Get().DataNodeCfg.ImportMemoryLimitPercentage.GetAsFloat()
-	memoryLimit := int64(float64(ma.systemTotalMemory) * percentage / 100.0)
-
-	if err := ma.waitForMemory(ctx, taskID, size, memoryLimit); err != nil {
-		mlog.Warn(ctx, "task canceled while waiting for memory allocation",
-			mlog.FieldTaskID(taskID),
-			mlog.Int64("requestedSize", size),
-			mlog.Err(err))
-		return err
-	}
-	mlog.Info(ctx, "memory allocated successfully",
-		mlog.FieldTaskID(taskID),
-		mlog.Int64("allocatedSize", size),
-		mlog.Int64("usedMemory", ma.usedMemory),
-		mlog.Int64("availableMemory", memoryLimit-ma.usedMemory))
-	return nil
-}
-
 // Allocate reserves row and delete-map memory atomically for a typed snapshot
-// source. Keep BlockingAllocate and all legacy callers' behavior unchanged.
+// source.
 func (ma *memoryAllocator) Allocate(ctx context.Context, taskID, preferredRowBuffer, deleteBudget int64) (int64, error) {
 	ma.mutex.Lock()
 	defer ma.mutex.Unlock()

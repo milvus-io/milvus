@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -429,7 +430,24 @@ func (i *appendInterceptor) Acquire(ctx context.Context, msg message.MutableMess
 		return ctx, release, err
 	}
 	if message.HasPartialUpdateCAS(msg) {
-		return ctx, nil, status.NewUnrecoverableError("partial update CAS message must be transactional")
+		write, err := i.extractCASAutocommit(ctx, msg)
+		if err != nil {
+			return ctx, nil, err
+		}
+		attempt := &casWriteAttempt{write: write}
+		ctx = context.WithValue(ctx, casWriteContextKey{}, attempt)
+		ctx = interceptors.WithPreShardWriteValidator(ctx, func(m message.MutableMessage) error {
+			if m.ReplicateHeader() != nil {
+				return nil
+			}
+			if err := i.state.validateLocalCAS(m, attempt.write.scope.collectionID, attempt.write.pks, attempt.write.proof); err != nil {
+				return err
+			}
+			attempt.validated = true
+			return nil
+		})
+		release, err := i.state.rowLocks.acquire(ctx, msg.VChannel(), write.pks, true)
+		return ctx, release, err
 	}
 	set, err := i.extractOrdinaryWriteSet(ctx, msg)
 	if err != nil {
@@ -458,10 +476,15 @@ func (i *appendInterceptor) extractOrdinaryWriteSet(ctx context.Context, msg mes
 			return set, status.NewUnrecoverableError("partial update dropped collection has empty collection id")
 		}
 		set.droppedCollectionID = collectionID
-	} else if msg.MessageType() == message.MessageTypeUpsert {
-		set.pks, err = extractPKsFromInsertOrUpsert(ctx, msg, i.pkDescriptorGetter)
-	} else if msg.MessageType() == message.MessageTypeInsert {
-		set.pks, err = extractPKsFromOrdinaryInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+	} else {
+		switch msg.MessageType() {
+		case message.MessageTypeUpdate:
+			set.pks, err = extractUpdatePKs(ctx, msg)
+		case message.MessageTypeUpsert:
+			set.pks, err = extractPKsFromInsertOrUpsert(ctx, msg, i.pkDescriptorGetter)
+		case message.MessageTypeInsert:
+			set.pks, err = extractPKsFromOrdinaryInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+		}
 	}
 	return set, err
 }

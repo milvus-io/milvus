@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	streamingcoord "github.com/milvus-io/milvus/internal/streamingcoord/server"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/adminauth"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -193,10 +194,11 @@ func (s *mixCoordImpl) initInternal() error {
 	} else {
 		metaRootPath = Params.EtcdCfg.MetaRootPath.GetValue()
 	}
-	// The catalog rebuilds text log paths against the chunk manager's root, so
-	// it must use the same root the persistent chunk manager is built with.
-	catalog := dccatalog.NewCatalog(metaKV, storage.PersistentStorageRootPath(Params), metaRootPath)
-	s.metaStore = metacache.NewMetaStore(catalog)
+	catalog := dccatalog.NewCatalog(metaKV, metaRootPath)
+	// The MetaStore rebuilds text log paths against the chunk manager's root,
+	// so it must use the same root the persistent chunk manager is built with.
+	s.metaStore = metacache.NewMetaStore(catalog,
+		metacache.WithChunkManagerRootPath(storage.PersistentStorageRootPath(Params)))
 
 	// Create DC server with MetaStore injected via constructor option.
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
@@ -223,6 +225,8 @@ func (s *mixCoordImpl) initInternal() error {
 	}
 
 	s.rootcoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	s.rootcoordServer.SetRecoveredCollectionIDsReporter(s.datacoordServer.StartMetaPrefetch)
+	defer s.datacoordServer.CloseMetaPrefetch()
 	if err := s.rootcoordServer.Init(); err != nil {
 		mlog.Error(s.ctx, "rootCoord init failed", mlog.Err(err))
 		return err
@@ -1675,6 +1679,9 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	s.queryCoordServer.StartMetaPrefetch()
 	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	if err := s.datacoordServer.Init(); err != nil {
+		return err
+	}
+	if err := broadcast.AttachDataViews(s.ctx, s.datacoordServer.BroadcastDataViews()); err != nil {
 		return err
 	}
 	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)

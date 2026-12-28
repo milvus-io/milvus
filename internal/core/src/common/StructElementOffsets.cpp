@@ -32,6 +32,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
+#include "common/Utils.h"
 #include "common/VectorArray.h"
 #include "glog/logging.h"
 #include "log/Log.h"
@@ -440,6 +441,14 @@ StructElementOffsetsSealed::ElementBitsetToRowBitsetAny(
                            row_result);
 }
 
+uint64_t
+StructElementOffsetsSealed::EstimateBytes(uint64_t rows) {
+    const auto starts =
+        SaturatingMultiply(SaturatingAdd(rows, 1u), sizeof(int32_t));
+    return SaturatingAdd(starts,
+                         (rows / 64 + (rows % 64 != 0)) * sizeof(uint64_t));
+}
+
 std::shared_ptr<StructElementOffsetsSealed>
 StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
                                             const FieldMeta& field_meta,
@@ -461,7 +470,8 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
     std::vector<int32_t> row_to_element_start(row_count + 1);
     TargetBitmap row_validity(row_count, true);
 
-    column.Prepare(op_ctx);
+    // NumRows is available before lazy materialization. Scan and
+    // ReadArrayLengths prepare the column with op_ctx as needed.
     AssertInfo(
         column.NumRows() == row_count,
         "struct offsets require the full column: expected {} rows, got {}",
@@ -493,9 +503,17 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
 
     if (data_type == DataType::ARRAY) {
         column.ReadArrayLengths(
-            op_ctx, ColumnInterface::RowRange{0, row_count}, [&](auto lengths) {
-                for (const auto len : lengths)
-                    append_array_length(len < 0 ? 0 : len, len >= 0);
+            op_ctx,
+            ColumnInterface::RowRange{0, row_count},
+            [&](const ColumnInterface::ArrayLengthBatch& batch) {
+                AssertInfo(batch.out_pos == current_row_id,
+                           "ARRAY length batch at {}, expected {}",
+                           batch.out_pos,
+                           current_row_id);
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    const bool valid = !batch.validity || batch.validity[i];
+                    append_array_length(valid ? batch.lengths[i] : 0, valid);
+                }
             });
     } else {
         AssertInfo(data_type == DataType::VECTOR_ARRAY,
@@ -539,8 +557,7 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
 
     auto result = std::make_shared<StructElementOffsetsSealed>(
         std::move(row_to_element_start), std::move(row_validity));
-    result->resource_size_ = sizeof(int32_t) * (row_count + 1) +
-                             sizeof(uint64_t) * ((row_count + 63) / 64);
+    result->resource_size_ = EstimateBytes(row_count);
     cachinglayer::Manager::GetInstance().ChargeLoadedResource(
         cachinglayer::ResourceUsage{result->resource_size_, 0});
     return result;

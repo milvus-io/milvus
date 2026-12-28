@@ -76,7 +76,7 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 			return nil, err
 		}
 		collection := policy.Meta.GetCollection(collID)
-		if collection == nil {
+		if collection == nil || HasPendingTruncate(collID) {
 			continue
 		}
 		if collection.IsExternal() {
@@ -109,6 +109,9 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64) ([]view.CompactionView, int64, error) {
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
 	log.Info(ctx, "start trigger collection l0 compaction")
+	if HasPendingTruncate(collectionID) {
+		return nil, 0, nil
+	}
 	collection := policy.Meta.GetCollection(collectionID)
 	if collection == nil {
 		log.Warn(ctx, "collection not found in meta")

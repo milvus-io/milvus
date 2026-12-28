@@ -29,6 +29,38 @@ export PYTHONPATH="${ROOT}/tests/python_client${PYTHONPATH:+:${PYTHONPATH}}"
 # Match the repository log directory by default; preserve an Argo/caller path.
 export DATA_INTEGRITY_DIAGNOSTICS_PATH="${DATA_INTEGRITY_DIAGNOSTICS_PATH:-${CI_LOG_PATH:-/tmp/ci_logs}/case-events.jsonl}"
 
+# The Operator job passes the Proxy service and has no MixCoord Service.
+# Resolve only its management address. The tests check the live server policy.
+configure_mixcoord_uri() {
+  [[ -n "${MILVUS_NAMESPACE:-}" && -n "${MILVUS_IMAGE:-}" && -z "${MILVUS_MIXCOORD_MANAGEMENT_URI:-}" ]] || return 0
+  case "${MILVUS_EXPECTED_PK_POLICY-either}" in
+    either|pk_indexed) ;;
+    *) return 0 ;;
+  esac
+  local host='' release endpoint suffix
+  while (( $# )); do
+    case "$1" in
+      --collect-only|--co) return 0 ;;
+      --host) host="${2:-}" ;;
+      --host=*) host="${1#*=}" ;;
+      --uri|--uri=*) return 0 ;;
+    esac
+    shift
+  done
+  suffix="-milvus.${MILVUS_NAMESPACE}.svc.cluster.local"
+  release="${host%"${suffix}"}"
+  [[ "$release" != "$host" && "$release" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
+  # The 4am runner loses its in-cluster configuration with --request-timeout.
+  endpoint="$(timeout 10s kubectl -n "${MILVUS_NAMESPACE}" get pods \
+    -l "app.kubernetes.io/instance=${release},app.kubernetes.io/component=mixcoord" -o json |
+    jq -er '[.items[] | select(.metadata.deletionTimestamp == null and
+      any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .status.podIP | select(. != null and . != "")]
+      | if length == 1 then .[0] else error("expected one ready MixCoord pod") end')"
+  if [[ "$endpoint" == *:* ]]; then endpoint="[$endpoint]"; fi
+  export MILVUS_MIXCOORD_MANAGEMENT_URI="http://${endpoint}:9091"
+}
+configure_mixcoord_uri "$@"
+
 # Preserve caller connection options and filters; keep workload selection serial.
 exec pytest "$@" \
   -p common.data_integrity_diagnostics \

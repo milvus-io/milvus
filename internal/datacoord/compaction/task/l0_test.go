@@ -64,7 +64,7 @@ func TestL0CompactionUsesUnpublishedMembersFromMetaInterface(t *testing.T) {
 	require.Equal(t, int64(11), selected[0].GetID())
 	resource := task.GetTaskResource()
 
-	require.EqualValues(t, 128<<20, resource.Memory, "pricing must exclude the same unpublished target as dispatch")
+	require.EqualValues(t, 2*(128<<20), resource.Memory, "pricing must exclude the same unpublished target as dispatch")
 }
 
 func TestL0CompactionCommitsDeltalogsToV3Manifest(t *testing.T) {

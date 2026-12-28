@@ -138,7 +138,8 @@ OpenV3(const ReaderBackend& backend,
        const TestArtifactData& artifact,
        const BackendCaseMetadata& metadata = {},
        bool use_async = false,
-       milvus::OpContext* context = nullptr) {
+       milvus::OpContext* context = nullptr,
+       std::optional<int32_t> scalar_version = std::nullopt) {
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
@@ -150,6 +151,9 @@ OpenV3(const ReaderBackend& backend,
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
+    if (scalar_version) {
+        options.params[SCALAR_INDEX_ENGINE_VERSION] = *scalar_version;
+    }
     options.params = AnnotateJsonProjectionCompleteness(
         std::move(options.params), source->Directory(), source->IndexMeta());
     const auto family = ResolvePackedLoadFamily(

@@ -110,7 +110,7 @@ func TestReadSchemaLoadScopesIsolateIndexMetadata(t *testing.T) {
 	provider := fakeLoadInfoProvider{}
 	patch := mockey.Mock(fakeLoadInfoProvider.QueryViewLoadInfo).To(func(_ fakeLoadInfoProvider, _ context.Context, _ int64, version uint64) (QueryViewLoadInfo, error) {
 		field := int64(version)
-		return QueryViewLoadInfo{RequiredFields: loadFields(field), IndexInfos: []*indexpb.IndexInfo{index(field)}}, nil
+		return QueryViewLoadInfo{LoadFields: loadFields(100), RequiredFields: loadFields(100, field), IndexInfos: []*indexpb.IndexInfo{index(field)}}, nil
 	}).Build()
 	defer patch.UnPatch()
 	a := module.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, LoadInfoVersion: 101}).(*readSchemaBinding)
@@ -126,6 +126,9 @@ func TestReadSchemaLoadScopesIsolateIndexMetadata(t *testing.T) {
 	holder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 16)}}}})
 	require.NoError(t, err)
 	for field, binding := range map[int64]*readSchemaBinding{101: a, 102: b} {
+		handle := &readSchemaHandle{schema: binding.schema}
+		require.True(t, handle.CanReadHitField(field))
+		require.False(t, handle.CanReadHitField(999))
 		plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{VectorType: planpb.VectorType_FloatVector, FieldId: field, PlaceholderTag: "$0", QueryInfo: &planpb.QueryInfo{Topk: 10, MetricType: "COSINE", SearchParams: "{}", RoundDecimal: -1}}}})
 		require.NoError(t, err)
 		req, err := segcore.NewSearchRequest(binding.schema.collection, &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: plan, MetricType: "COSINE"}}, holder)

@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/c/abi.h"
+#include "arrow/c/bridge.h"
 #include "common/Consts.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
@@ -46,9 +48,9 @@
 #include "pb/schema.pb.h"
 #include "storage/FileManager.h"
 #include "storage/PluginLoader.h"
+#include "storage/StatusToErrorCode.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
-#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "storage/plugin/PluginInterface.h"
 
@@ -157,14 +159,7 @@ configure_manifest_file_manager_context(
                                      build_index_info.external_source(),
                                      build_index_info.external_spec());
     }
-    // Widen the per-round read window for index-build manifest reads when
-    // configured. With loon's 32MB default each prefetch round admits a
-    // single 64MB-class row group, so the whole raw-data download degrades
-    // to one S3 range read at a time; a wider window lets one round span
-    // multiple row groups whose column chunks are prefetched in parallel
-    // on the arrow IO thread pool.
-    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*loon_properties);
+    SetReadBatchBytes(*loon_properties, build_index_info.read_batch_bytes());
     file_manager_context.set_loon_ffi_properties(loon_properties);
 
     auto is_milvus_table =
@@ -281,6 +276,25 @@ LoadIndexData(CIndex index) {
         auto& session = RequireBuildSession(index);
         session.LoadData();
         return SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+LoadTextIndexData(CIndex index, ArrowArrayStream* input) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto& session = RequireBuildSession(index);
+        AssertInfo(input != nullptr && input->release != nullptr,
+                   "missing text index input");
+        auto reader = arrow::ImportRecordBatchReader(input);
+        if (!reader.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(reader),
+                      "import text index input: {}",
+                      reader.status().ToString());
+        }
+        session.LoadTextData(**reader);
+        return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }

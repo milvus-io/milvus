@@ -457,6 +457,9 @@ class ResponseChecker:
             log.warning("The function name is {} rather than {} or {}".format(func_name, "search", "hybrid_search"))
         if len(check_items) == 0:
             raise Exception("No expect values found in the check task")
+        if isinstance(search_res, Error):
+            log.error(f"search_results_check: {func_name} failed with error: {search_res}")
+            assert not isinstance(search_res, Error), f"{func_name} failed with error: {search_res}"
         if check_items.get("_async", None):
             if check_items["_async"]:
                 search_res.done()

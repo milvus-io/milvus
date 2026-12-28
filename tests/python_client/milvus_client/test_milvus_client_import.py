@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import re
 import time
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -14,6 +15,22 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.compaction_utils import (
+    imported_mix_outputs,
+    is_schema_bump_enabled,
+    reload_compaction_outputs,
+    wait_for_stable_flushed_segments,
+    wait_for_strict_pk_indexes,
+)
+from common.pk_lookup_oracle import (
+    assert_version,
+    assert_visible,
+    create_pk_collection,
+    make_row,
+    pk_value,
+    reload_collection,
+)
+from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
 from pymilvus import DataType, Function, FunctionType
@@ -75,7 +92,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
     @pytest.fixture
     def upload_import_file(self, minio_host, minio_bucket, tmp_path):
-        storage_client = Minio(f"{minio_host}:9000", access_key="minioadmin", secret_key="minioadmin", secure=False)
+        storage_client = new_minio_client(minio_host)
         prefix = f"bulkinsert_data/{uuid4()}"
         objects = []
 
@@ -563,6 +580,78 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, rows)
 
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("dtype", [DataType.INT64, DataType.VARCHAR])
+    def test_import_pk_lookup_interleaved_parquet(self, dtype, upload_import_file, tmp_path):
+        """Import two disjoint interleaved PK sets and check row identity through mutations and Mix."""
+        client = self._client()
+        name = create_pk_collection(self, client, dtype)
+        schema = pa.schema(
+            [
+                ("id", pa.int64() if dtype == DataType.INT64 else pa.string()),
+                ("row_token", pa.string()),
+                ("version", pa.int64()),
+                ("color", pa.string()),
+                ("vector", pa.list_(pa.float32())),
+            ]
+        )
+        rows = [make_row(dtype, i) for i in range(4096)]
+        # Independent jobs keep both inputs available for the manual merge.
+        sources = []
+        previous = set()
+        for part in range(2):
+            path = tmp_path / f"part_{part}.parquet"
+            table = pa.Table.from_pylist(rows[part::2][::-1], schema=schema)
+            pq.write_table(table, path, row_group_size=512)
+            assert pq.ParquetFile(path).num_row_groups == 4
+            self._import_and_wait(name, [[upload_import_file(path)]])
+            segments = self.wait_for_compaction_eligible_segments(
+                client, name, part + 1, index_name="vector", expected_rows=2048 * (part + 1), timeout=180
+            )
+            current = {segment.segment_id for segment in segments}
+            assert previous < current
+            wait_for_strict_pk_indexes(segments[0].collection_id, current)
+            sources.append(current - previous)
+            previous = current
+        self.refresh_load(client, name)
+        assert_visible(client, name, rows, [pk_value(dtype, 4096)])
+        old = [rows[i] for i in (0, 4095, 1, 4094)]
+        affected = [row["id"] for row in old]
+        changed = [make_row(dtype, i, 2) for i in (0, 4095)]
+        assert client.upsert(name, changed)["upsert_count"] == 2
+        rows[0], rows[-1] = changed
+        assert_visible(client, name, rows, affected=affected)
+        for row in changed:
+            assert_version(client, name, row, visible=True)
+        for row in old[:2]:
+            assert_version(client, name, row, visible=False)
+        deleted = affected[2:]
+        assert client.delete(name, ids=deleted)["delete_count"] == 2
+        assert_visible(client, name, [r for r in rows if r["id"] not in deleted], deleted, affected=affected)
+        rows[1] = make_row(dtype, 1, 3)
+        assert client.insert(name, [rows[1]])["insert_count"] == 1
+        rows.pop(4094)
+
+        def check_mutations():
+            assert_visible(client, name, rows, deleted[1:], affected=affected)
+            for row in [*changed, rows[1]]:
+                assert_version(client, name, row, visible=True)
+            for row in old:
+                assert_version(client, name, row, visible=False)
+
+        check_mutations()
+        client.flush(name)
+        reload_collection(client, name)
+        check_mutations()
+        segments = self.wait_for_compaction_eligible_segments(client, name, 2, index_name="vector", timeout=180)
+        compact_id = self.compact(client, name)[0]
+        self.wait_for_compaction_ready(client, compact_id, timeout=180)
+        plans = client.get_compaction_plans(compact_id).plans
+        outputs, retired = imported_mix_outputs({s.segment_id for s in segments}, sources, plans)
+        reload_compaction_outputs(client, name, outputs, retired)
+        wait_for_strict_pk_indexes(segments[0].collection_id, outputs)
+        check_mutations()
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_import_multi_file_auto_id_preserves_rows_and_file_progress(self, minio_host, minio_bucket, tmp_path):
         """
@@ -662,14 +751,20 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         progress = self._import_and_wait(
             collection_name, [files], {"sep": "|"} if damage == "csv_short_row" else {}, expected_state="Failed"
         )
-        expected_reason = {
-            "numpy_row_count": "not aligned",
-            "numpy_truncated": "eof",
-            "parquet_footer": "parquet",
-            "jsonl_tail": "eof",
-            "csv_short_row": "number of fields",
-        }
-        assert expected_reason[damage] in progress.get("reason", "").lower(), progress
+        reason = progress.get("reason", "").lower()
+        if damage == "numpy_row_count":
+            assert re.search(
+                r'numpy field "(?:id|vector)" has (?:31 rows, expected 32|32 rows, expected 31)',
+                reason,
+            ), progress
+        else:
+            expected_reason = {
+                "numpy_truncated": "eof",
+                "parquet_footer": "parquet",
+                "jsonl_tail": "eof",
+                "csv_short_row": "number of fields",
+            }
+            assert expected_reason[damage] in reason, progress
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
         self.release_collection(client, collection_name)
@@ -1274,7 +1369,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
     @pytest.fixture
     def copy_import_binlogs(self, minio_host, minio_bucket):
-        storage_client = Minio(f"{minio_host}:9000", access_key="minioadmin", secret_key="minioadmin", secure=False)
+        storage_client = new_minio_client(minio_host)
         root_path = os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
         backup_prefix = f"bulkinsert_data/{uuid4()}/binlog_backup"
         copied_objects = []
@@ -1320,19 +1415,14 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         for object_name in copied_objects:
             storage_client.remove_object(minio_bucket, object_name)
 
-    def _wait_for_sorted_binlog_segments(self, client, collection_name, row_count, timeout=120):
-        deadline = time.monotonic() + timeout
-        segments = []
-        while time.monotonic() < deadline:
-            segments = self.list_persistent_segments(client, collection_name)[0]
-            if (
-                segments
-                and sum(segment.num_rows for segment in segments) == row_count
-                and all(segment.state_name == "Flushed" and segment.is_sorted for segment in segments)
-            ):
-                return segments
-            time.sleep(2)
-        raise AssertionError(f"Sorted binlogs for {row_count} rows are not ready: {segments}")
+    def _wait_for_flushed_segments(self, client, collection_name, row_count, timeout=120):
+        return wait_for_stable_flushed_segments(
+            client._get_connection(),
+            collection_name,
+            context=client._generate_call_context(),
+            expected_rows=row_count,
+            timeout=timeout,
+        )
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
@@ -1355,7 +1445,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         old_rows = [{"id": i, "vector": [i / 8] * 8, "label": None if i % 3 == 0 else str(i)} for i in range(8)]
         self.insert(client, source, old_rows)
         self.flush(client, source)
-        old_segments = self._wait_for_sorted_binlog_segments(client, source, len(old_rows))
+        old_segments = self._wait_for_flushed_segments(client, source, len(old_rows))
         versions = {segment.storage_version for segment in old_segments}
         if versions == {3}:
             pytest.skip("Native StorageV3 backup requires snapshot export/restore coverage")
@@ -1384,7 +1474,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.insert(client, source, new_rows)
         self.flush(client, source)
         old_ids = {segment.segment_id for segment in old_segments}
-        all_segments = self._wait_for_sorted_binlog_segments(client, source, len(old_rows) + len(new_rows))
+        all_segments = self._wait_for_flushed_segments(client, source, len(old_rows) + len(new_rows))
         assert old_ids.issubset({segment.segment_id for segment in all_segments}), all_segments
         new_segments = [segment for segment in all_segments if segment.segment_id not in old_ids]
         assert new_segments and sum(segment.num_rows for segment in new_segments) == len(new_rows), new_segments
@@ -1563,3 +1653,159 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         assert imported["importedRows"] == imported["totalRows"] == 0, imported
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "source_type, storage_version",
+        [
+            pytest.param("binlog", 2, id="storage-v2-binlog"),
+            pytest.param("snapshot", 3, id="storage-v3-snapshot"),
+        ],
+    )
+    def test_import_preserves_evolved_struct_array(self, request, source_type, storage_version, copy_import_binlogs):
+        """
+        target: restore a StructArray after adding nullable scalar and vector children and dropping a sibling
+        method: import segments flushed on both sides of the add-field DDL from binlog or snapshot
+        expected: each old element gains NULL, explicit values stay aligned, and the dropped child is omitted
+        """
+        client = self._client()
+        source = cf.gen_collection_name_by_testcase_name()
+        target = f"{source}_restored"
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
+        children = self.create_struct_field_schema(client)[0]
+        children.add_field("value", DataType.INT64)
+        children.add_field("label", DataType.VARCHAR, max_length=16)
+        schema.add_field("clips", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=children, max_capacity=4)
+        indexes = self.prepare_index_params(client)[0]
+        indexes.add_index("vector", index_type="FLAT", metric_type="L2")
+        for collection in (source, target):
+            self.create_collection(
+                client,
+                collection,
+                schema=schema,
+                shards_num=1,
+                properties={"collection.autocompaction.enabled": "false"},
+            )
+            self.create_index(client, collection, indexes)
+
+        # Flush different element counts together, before either nullable column exists.
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 1,
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 10, "label": "A"}],
+                },
+                {
+                    "id": 2,
+                    "vector": [2.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 20, "label": "B"}, {"value": 30, "label": "C"}, {"value": 40, "label": "D"}],
+                },
+            ],
+        )
+        self.flush(client, source)
+        # Sort compaction may replace the flushed segment even with collection auto-compaction off.
+        old_segments = self._wait_for_flushed_segments(client, source, 2)
+        assert len(old_segments) == 1, old_segments
+        actual_version = old_segments[0].storage_version
+        assert actual_version in (2, 3), old_segments
+        if actual_version != storage_version:
+            pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
+        # V3 schema bump can replace segments even with collection auto-compaction disabled.
+        check_segment_ids = storage_version == 2 or not is_schema_bump_enabled()
+        old_segment_id = old_segments[0].segment_id
+
+        # Replay the DDL on the target so both collections retain the same physical field IDs.
+        for collection in (source, target):
+            self.add_collection_field(client, collection, "clips[score]", DataType.INT64, nullable=True)
+            self.add_collection_field(
+                client, collection, "clips[embedding]", DataType.FLOAT_VECTOR, dim=4, nullable=True
+            )
+        child_index = self.prepare_index_params(client)[0]
+        child_index.add_index("clips[embedding]", index_type="FLAT", metric_type="L2")
+        self.create_index(client, target, child_index)
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 3,
+                    "vector": [3.0, 0.0, 0.0, 0.0],
+                    "clips": [
+                        {"value": 50, "label": "E", "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                        {"value": 60, "label": "F", "score": 8, "embedding": None},
+                        {"value": 70, "label": "G", "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                    ],
+                }
+            ],
+        )
+        self.flush(client, source)
+        before_drop = self._wait_for_flushed_segments(client, source, 3)
+        input_segment_ids = {segment.segment_id for segment in before_drop}
+        assert len(input_segment_ids) >= 2, before_drop
+        # Adding nullable fields preserves the original ID. A delayed sort can replace an unsorted segment.
+        if check_segment_ids or old_segments[0].is_sorted:
+            assert old_segment_id in input_segment_ids, before_drop
+
+        for collection in (source, target):
+            self.drop_collection_field(client, collection, "clips[label]")
+        segments = self._wait_for_flushed_segments(client, source, 3)
+        # Dropping a field can rewrite each segment, but must preserve its row count in this fixture.
+        assert sorted(s.num_rows for s in segments) == sorted(s.num_rows for s in before_drop)
+        if check_segment_ids:
+            assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        assert {segment.storage_version for segment in segments} == {storage_version}, segments
+
+        options = {"backup": "true"}
+        if source_type == "binlog":
+            collection_id = self.describe_collection(client, source)[0]["collection_id"]
+            files, _ = copy_import_binlogs(collection_id, segments)
+            options["storage_version"] = str(storage_version)
+        else:
+            snapshot = f"{source}_snapshot"
+            self.create_snapshot(client, snapshot, source)
+            request.addfinalizer(lambda: self.drop_snapshot(client, snapshot, source))
+            info = self.describe_snapshot(client, snapshot, source)[0]
+            assert info.s3_location, info
+            # Local-storage standalone returns an absolute filesystem path.
+            if info.s3_location.startswith("/"):
+                pytest.skip("Snapshot-source import requires object storage")
+            files = [[info.s3_location]]
+            options["source_type"] = "snapshot"
+
+        progress = self._import_and_wait(target, files, options, partition_name="_default")
+        assert progress["importedRows"] == progress["totalRows"] == 3, progress
+        expected = [
+            {
+                "id": 1,
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "clips": [{"value": 10, "score": None, "embedding": None}],
+            },
+            {
+                "id": 2,
+                "vector": [2.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 20, "score": None, "embedding": None},
+                    {"value": 30, "score": None, "embedding": None},
+                    {"value": 40, "score": None, "embedding": None},
+                ],
+            },
+            {
+                "id": 3,
+                "vector": [3.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 50, "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                    {"value": 60, "score": 8, "embedding": None},
+                    {"value": 70, "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                ],
+            },
+        ]
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)
+        self.release_collection(client, target)
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)

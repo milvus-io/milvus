@@ -72,7 +72,6 @@ func IncreaseVersion(version int64) SegmentAction {
 type Manager struct {
 	Collection CollectionManager
 	Segment    SegmentManager
-	Loader     Loader
 }
 
 func NewManager() *Manager {
@@ -83,10 +82,6 @@ func NewManager() *Manager {
 	}
 
 	return manager
-}
-
-func (mgr *Manager) SetLoader(loader Loader) {
-	mgr.Loader = loader
 }
 
 type SegmentManager interface {

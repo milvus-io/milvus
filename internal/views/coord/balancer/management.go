@@ -193,6 +193,7 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 	for id, move := range moves {
 		stat := pl.Shards[id]
 		assignments := make(map[int64]map[int64][]int64)
+		rowCounts := make(map[int64]int64, len(stat.UpPlacement.Assignments))
 		for segment, node := range stat.UpPlacement.Assignments {
 			if destination, ok := move.Destinations[segment]; ok {
 				node = destination
@@ -201,13 +202,16 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 			if !ok {
 				return nil, merr.WrapErrServiceUnavailableMsg("segment %d left the DataView during manual balance", segment)
 			}
+			if !info.MissingRowCount {
+				rowCounts[segment] = info.RowNum
+			}
 			if assignments[node] == nil {
 				assignments[node] = make(map[int64][]int64)
 			}
 			assignments[node][info.PartitionID] = append(assignments[node][info.PartitionID], segment)
 		}
-		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(cfg, data.DataVersion, data.Shard(id.VChannel)), id.VChannel).
-			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
+		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(data, data.Shard(id.VChannel)), id.VChannel).
+			SetSegmentRowCounts(rowCounts).SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
 			SetPreparationPriority(priorities.preparationPriority(id))
 	}
 	for id, builder := range builders {

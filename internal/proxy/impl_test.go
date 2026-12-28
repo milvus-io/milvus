@@ -48,13 +48,15 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/dependency"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -71,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -87,9 +90,7 @@ func TestProxy_InvalidateCollectionMetaCache_AliasScanGating(t *testing.T) {
 
 	newNode := func(t *testing.T) (*Proxy, *MockCache) {
 		cache := NewMockCache(t)
-		shard := shardclient.NewMockShardClientManager(t)
-		shard.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-		node := &Proxy{metaCache: cache, shardMgr: shard}
+		node := &Proxy{metaCache: cache}
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 		return node, cache
 	}
@@ -151,10 +152,7 @@ func TestProxy_InvalidateCollectionMetaCache_DatabaseInvalidationScope(t *testin
 	t.Run("drop database still removes all database metadata", func(t *testing.T) {
 		cache := NewMockCache(t)
 		cache.EXPECT().RemoveDatabase(mock.Anything, "db").Return().Once()
-
-		shardMgr := shardclient.NewMockShardClientManager(t)
-		shardMgr.EXPECT().RemoveDatabase("db").Return().Once()
-		node := &Proxy{metaCache: cache, shardMgr: shardMgr}
+		node := &Proxy{metaCache: cache}
 		assert.NoError(t, node.initRateCollector())
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 		status, err := node.InvalidateCollectionMetaCache(context.Background(), &proxypb.InvalidateCollMetaCacheRequest{
@@ -680,6 +678,52 @@ func createTestProxy() *Proxy {
 	node.sched.Start()
 
 	return node
+}
+
+func TestSlowQueriesWithSameBeginTs(t *testing.T) {
+	node := createTestProxy()
+	defer node.resourceManager.Close()
+	defer node.sched.Close()
+	defer node.cancel()
+	old := Params.ProxyCfg.SlowQuerySpanInSeconds.SwapTempValue("0")
+	defer Params.ProxyCfg.SlowQuerySpanInSeconds.SwapTempValue(old)
+
+	// Local timestamps have millisecond precision. Complete the tasks at the
+	// same timestamp with distinct scheduler IDs.
+	ts := tsoutil.ComposeTS(1700000000000, 0)
+	var id UniqueID
+	enqueue := mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, task taskmodel.Task) error {
+		require.NoError(t, task.OnEnqueue())
+		id++
+		task.SetID(id)
+		task.SetTs(ts)
+		task.Notify(nil)
+		return nil
+	}).Build()
+	defer enqueue.UnPatch()
+	defer mockey.Mock((*searchTask).Result).Return(&milvuspb.SearchResults{Status: merr.Success()}).Build().UnPatch()
+	defer mockey.Mock((*queryTask).Result).Return(&milvuspb.QueryResults{Status: merr.Success()}).Build().UnPatch()
+
+	ctx := context.Background()
+	for _, expr := range []string{"id == 1", "id == 2"} {
+		qt := NewQueryTask(ctx, node, &milvuspb.QueryRequest{Expr: expr}, nil, &internalpb.RetrieveRequest{}, nil, false)
+		_, _, err := node.query(ctx, qt, trace.SpanFromContext(ctx))
+		require.NoError(t, err)
+	}
+	_, _, _, _, err := node.search(ctx, &milvuspb.SearchRequest{Nq: 1}, node.requestUsage(), false, false, false)
+	require.NoError(t, err)
+	_, _, _, err = node.hybridSearch(ctx, &milvuspb.HybridSearchRequest{
+		Requests: []*milvuspb.SearchRequest{{Nq: 1}},
+	}, node.requestUsage(), false, false)
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, []UniqueID{1, 2, 3, 4}, node.slowQueries.Keys())
+	queries := node.slowQueries.Values()
+	require.Len(t, queries, 4)
+	require.Equal(t, "id == 1", queries[0].QueryParams.Expr)
+	require.Equal(t, "id == 2", queries[1].QueryParams.Expr)
+	require.Equal(t, "Search", queries[2].Type)
+	require.Equal(t, "HybridSearch", queries[3].Type)
 }
 
 func TestProxy_SearchPreservesFunctionFailedStatus(t *testing.T) {
@@ -1718,8 +1762,17 @@ func TestProxy_Delete(t *testing.T) {
 	}
 	paramtable.Init()
 
-	t.Run("delete run failed", func(t *testing.T) {
+	t.Run("report only successful delete", func(t *testing.T) {
 		streaming.SetupNoopWALForTest()
+		oldRateCollector := rateCol
+		var err error
+		rateCol, err = ratelimitutil.NewRateCollector(ratelimitutil.DefaultWindow, ratelimitutil.DefaultGranularity, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { rateCol = oldRateCollector })
+		oldReporter := extension.RequestUsageReporter()
+		reporter := &queryUsageReporter{}
+		extension.SetRequestUsageReporter(reporter)
+		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1774,6 +1827,16 @@ func TestProxy_Delete(t *testing.T) {
 		resp, err := node.Delete(ctx, req)
 		assert.NoError(t, err)
 		assert.Error(t, merr.Error(resp.GetStatus()))
+		require.Empty(t, reporter.reports)
+
+		resp, err = node.Delete(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.Len(t, reporter.reports, 1)
+		report := reporter.reports[0].(map[string]any)
+		require.Equal(t, hookutil.OpTypeDelete, report[hookutil.OpTypeKey])
+		require.EqualValues(t, 24, report[hookutil.WriteBytesKey])
+		require.NotContains(t, report, hookutil.BytesKey)
 	})
 }
 
@@ -2047,11 +2110,17 @@ func TestProxy_ImportV2(t *testing.T) {
 
 		// normal case
 		mixCoord := mocks.NewMockMixCoordClient(t)
-		mixCoord.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{Status: merr.Success()}, nil)
+		mixCoord.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
+			Status:            merr.Success(),
+			State:             internalpb.ImportJobState_Completed,
+			Progress:          100,
+			LogicalWriteBytes: 4096,
+		}, nil)
 		node.mixCoord = mixCoord
 		rsp, err = node.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{})
 		assert.NoError(t, err)
 		assert.Equal(t, int32(0), rsp.GetStatus().GetCode())
+		assert.Equal(t, int64(4096), rsp.GetLogicalWriteBytes())
 	})
 
 	t.Run("ListImports", func(t *testing.T) {
@@ -2123,9 +2192,6 @@ func TestProxy_InvalidateShardLeaderCache(t *testing.T) {
 		node.UpdateStateCode(commonpb.StateCode_Healthy)
 
 		// set expectations
-		mockShardClientMgr := shardclient.NewMockShardClientManager(t)
-		mockShardClientMgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return()
-		node.shardMgr = mockShardClientMgr
 
 		resp, err := node.InvalidateShardLeaderCache(context.TODO(), &proxypb.InvalidateShardLeaderCacheRequest{})
 		assert.NoError(t, err)
@@ -2390,7 +2456,7 @@ func Test_GetCompactionPlansDatabaseHeaderRouting(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
+func Test_GetPersistentSegmentInfoFallbackFiltersChangedStates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2439,7 +2505,62 @@ func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoPreservesDroppedRaceError(t *testing.T) {
+func Test_GetPersistentSegmentInfoCollectionNotFound(t *testing.T) {
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+		&datapb.GetSegmentsByStatesResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(1))}, nil,
+	)
+	proxy := &Proxy{mixCoord: coord, metaCache: cache}
+	proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+		DbName: "db", CollectionName: "collection",
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionNotFound)
+	require.Empty(t, resp.GetInfos())
+}
+
+func Test_GetPersistentSegmentInfoUsesInfosOfSelectedSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []commonpb.SegmentState
+		infos  []*milvuspb.PersistentSegmentInfo
+		want   []int64
+	}{
+		{"default", nil, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 1, State: commonpb.SegmentState_Flushed, NumRows: 10, CompactionFrom: []int64{7, 8}},
+			{SegmentID: 2, State: commonpb.SegmentState_Sealed, NumRows: 20},
+		}, []int64{1, 2}},
+		{"dropped_history", []commonpb.SegmentState{commonpb.SegmentState_Dropped}, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 3, State: commonpb.SegmentState_Dropped, NumRows: 30},
+		}, []int64{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+			// No GetSegmentInfo expectation: a lookup by ID after the selection
+			// fails the test. That lookup is what a concurrent drop used to break.
+			coord := mocks.NewMockMixCoordClient(t)
+			coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+				&datapb.GetSegmentsByStatesResponse{Status: merr.Success(), Segments: tc.want, Infos: tc.infos}, nil,
+			)
+			proxy := &Proxy{mixCoord: coord, metaCache: cache}
+			proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+			resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+				DbName: "db", CollectionName: "collection", States: tc.states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Equal(t, tc.infos, resp.GetInfos())
+		})
+	}
+}
+
+// An older coordinator returns IDs only, so the proxy looks
+// the details up by ID. That lookup keeps its previous contract.
+func Test_GetPersistentSegmentInfoFallbackPreservesDroppedRaceError(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2793,6 +2914,63 @@ func searchByPKRequest(ids []int64) *milvuspb.SearchRequest {
 	}
 }
 
+// A collection without vector fields must be rejected with the collection-level
+// error whether or not anns_field is given, not with field-not-found.
+func TestHandleIfSearchByPK_RejectsVectorlessCollection(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	paramtable.Init()
+
+	schema := &schemapb.CollectionSchema{
+		Name: "test_collection",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "score", DataType: schemapb.DataType_Int32},
+		},
+	}
+
+	for _, annsField := range []string{"emb", ""} {
+		t.Run("anns_field="+annsField, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().
+				GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+				Return(&collectionInfo{Schema: mustNewSchemaInfo(schema)}, nil)
+			node := &Proxy{metaCache: cache}
+
+			req := searchByPKRequest([]int64{7})
+			req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: annsField}}
+			_, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "collection test_collection has no vector field, search is not supported")
+		})
+	}
+}
+
+func TestHandleIfSearchByPK_InvalidIDLookupCounts(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	mockey.PatchConvey("PK preflight versus lookup", t, func() {
+		paramtable.Init()
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}, nil)
+		node := &Proxy{metaCache: cache}
+		reads := 0
+		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			reads++
+			return searchByPKQueryResult([]int64{1}, []float32{1, 1}, nil), segcore.StorageCost{}, nil
+		}).Build()
+		// Duplicate IDs can be rejected before reading the vector column.
+		_, _, err := handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 1}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "duplicate IDs")
+		require.Zero(t, reads)
+
+		_, _, err = handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 999999}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "missing IDs = [999999]")
+		require.Equal(t, 1, reads)
+	})
+}
+
 // The query pipeline returns rows sorted by primary key ascending, but search
 // treats the Nq dimension positionally: result block N belongs to ids[N]. The
 // rewritten placeholder group must therefore follow the request's ID order.
@@ -3130,6 +3308,7 @@ func TestProxy_Search_SearchByPKCopiesRequestPerAttempt(t *testing.T) {
 		assert.NotSame(t, first, second)
 		assert.NotSame(t, request, first)
 		assert.NotSame(t, request, second)
+		first.GetIds().GetIntId().Data[0] = 99
 		first.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte("rewritten")}
 		assert.Equal(t, []int64{3, 1, 2}, request.GetIds().GetIntId().GetData())
 		assert.Equal(t, []int64{3, 1, 2}, second.GetIds().GetIntId().GetData())
@@ -3865,41 +4044,181 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 	})
 }
 
-func TestProxyAdmitsMilvusTableStructSubField(t *testing.T) {
-	node := createTestProxy()
-	defer node.sched.Close()
-	describe := mockey.Mock((*Proxy).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
-		Status: merr.Success(),
-		Schema: &schemapb.CollectionSchema{
-			Name: "external", ExternalSource: "s3://bucket/snapshot", ExternalSpec: `{"format":"milvus-table"}`,
-			Fields: []*schemapb.FieldSchema{{Name: "id", FieldID: 100, ExternalField: "id", DataType: schemapb.DataType_Int64}},
-		},
-	}, nil).Build()
-	defer describe.UnPatch()
-	boundary := merr.WrapErrServiceUnavailableMsg("reached DDL queue")
-	enqueueCalls := 0
-	enqueue := mockey.Mock((*scheduler.DdTaskQueue).Enqueue).To(func(*scheduler.DdTaskQueue, taskmodel.Task) error {
-		enqueueCalls++
-		return boundary
-	}).Build()
-	defer enqueue.UnPatch()
-	resp, err := node.AlterCollectionSchema(context.Background(), &milvuspb.AlterCollectionSchemaRequest{
-		CollectionName: "external",
-		Action: &milvuspb.AlterCollectionSchemaRequest_Action{
-			Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{
-				AddRequest: &milvuspb.AlterCollectionSchemaRequest_AddRequest{
-					FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{
-						FieldSchema: &schemapb.FieldSchema{
-							Name: "items[added]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
-						},
-					}},
-				},
+// The privilege check and the collection lookup must use the same database:
+// the request's db_name, or the connection's database when db_name is empty.
+// The request goes through DatabaseInterceptor and the privilege interceptor
+// in production order before it reaches the proxy.
+func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
+	paramtable.Init()
+	// With alias resolution on, the privilege check resolves the collection
+	// name once, in the database it authorizes against.
+	for key, value := range map[string]string{
+		Params.CommonCfg.AuthorizationEnabled.Key:    "true",
+		Params.ProxyCfg.ResolveAliasForPrivilege.Key: "true",
+	} {
+		previous, err := paramtable.GetBaseTable().Load(key)
+		require.NoError(t, err)
+		require.NoError(t, Params.Save(key, value))
+		t.Cleanup(func() { Params.Save(key, previous) })
+	}
+	// initMetaCache below installs process-wide roles and policies. Drop them
+	// and the cached privilege results when the test ends.
+	privilege.CleanPrivilegeCache()
+	t.Cleanup(privilege.ResetPrivilegeCacheForTest)
+	t.Cleanup(privilege.CleanPrivilegeCache)
+
+	// manifest_alice may insert into db1.col1 only, manifest_bob into default.col1 only.
+	client := &MockMixCoordClientInterface{}
+	client.listPolicy = func(ctx context.Context, in *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+		return &internalpb.ListPolicyResponse{
+			Status: merr.Success(),
+			PolicyInfos: []string{
+				funcutil.PolicyForPrivilege("manifest_role_db1", commonpb.ObjectType_Collection.String(), "col1", commonpb.ObjectPrivilege_PrivilegeInsert.String(), "db1"),
+				funcutil.PolicyForPrivilege("manifest_role_default", commonpb.ObjectType_Collection.String(), "col1", commonpb.ObjectPrivilege_PrivilegeInsert.String(), util.DefaultDBName),
 			},
-		},
-	})
+			UserRoles: []string{
+				funcutil.EncodeUserRoleCache("manifest_alice", "manifest_role_db1"),
+				funcutil.EncodeUserRoleCache("manifest_bob", "manifest_role_default"),
+			},
+		}, nil
+	}
+	_, err := initMetaCache(context.Background(), client)
 	require.NoError(t, err)
-	require.ErrorIs(t, merr.Error(resp.GetAlterStatus()), merr.ErrServiceUnavailable)
-	require.Equal(t, 1, enqueueCalls)
+
+	mockey.PatchConvey("TestProxy_BatchUpdateManifestDatabase", t, func() {
+		type dbCollection struct{ db, name string }
+		collectionIDs := map[dbCollection]UniqueID{{util.DefaultDBName, "col1"}: 100, {"db1", "col1"}: 200}
+		var aliasDBs, lookupDBs []string
+		metaCache := &MetaCache{}
+		mockey.Mock((*MetaCache).ResolveCollectionAlias).To(func(m *MetaCache, ctx context.Context, dbName, nameOrAlias string) (string, error) {
+			aliasDBs = append(aliasDBs, dbName)
+			return nameOrAlias, nil
+		}).Build()
+		mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+			lookupDBs = append(lookupDBs, dbName)
+			if dbName == "" {
+				// RootCoord resolves an empty database name to the default database.
+				dbName = util.DefaultDBName
+			}
+			id, ok := collectionIDs[dbCollection{dbName, collectionName}]
+			if !ok {
+				return 0, merr.WrapErrCollectionNotFound(collectionName)
+			}
+			return id, nil
+		}).Build()
+		mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+
+		mockey.Mock(paramtable.Init).Return().Build()
+		mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+
+		node := createTestProxy()
+		node.setMetaCache(metaCache)
+		defer node.sched.Close()
+
+		var sentCollectionIDs []int64
+		node.mixCoord = &grpcmixcoordclient.Client{}
+		mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+			sentCollectionIDs = append(sentCollectionIDs, req.GetCollectionId())
+			return merr.Success(), nil
+		}).Build()
+
+		databaseInterceptor := DatabaseInterceptor()
+		privilegeInterceptor := UnaryServerInterceptor(PrivilegeInterceptorWithMetaCache(func() Cache { return metaCache }))
+		info := &grpc.UnaryServerInfo{FullMethod: "/milvus.proto.milvus.MilvusService/BatchUpdateManifest"}
+		call := func(ctx context.Context, req *milvuspb.BatchUpdateManifestRequest) (any, error) {
+			return databaseInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+				return privilegeInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+					return node.BatchUpdateManifest(ctx, req.(*milvuspb.BatchUpdateManifestRequest))
+				})
+			})
+		}
+
+		for _, tc := range []struct {
+			name, user, header, body string
+			// db is the database the request is authorized against and, when
+			// allowed, the database its collection is resolved in.
+			db      string
+			allowed bool
+		}{
+			{"db_from_header", "manifest_alice", "db1", "", "db1", true},
+			{"db_from_header_denied", "manifest_bob", "db1", "", "db1", false},
+			{"body_overrides_header", "manifest_bob", "db1", util.DefaultDBName, util.DefaultDBName, true},
+			{"body_overrides_header_denied", "manifest_alice", "db1", util.DefaultDBName, util.DefaultDBName, false},
+			{"body_overrides_default_header", "manifest_alice", util.DefaultDBName, "db1", "db1", true},
+			{"body_overrides_default_header_denied", "manifest_bob", util.DefaultDBName, "db1", "db1", false},
+			{"header_and_body_agree", "manifest_alice", "db1", "db1", "db1", true},
+			{"db_from_body", "manifest_alice", "", "db1", "db1", true},
+			{"db_from_body_denied", "manifest_bob", "", "db1", "db1", false},
+			{"no_database", "manifest_bob", "", "", util.DefaultDBName, true},
+			{"no_database_denied", "manifest_alice", "", "", util.DefaultDBName, false},
+		} {
+			aliasDBs, lookupDBs, sentCollectionIDs = nil, nil, nil
+			ctx := GetContext(context.Background(), tc.user+":pwd")
+			if tc.header != "" {
+				ctx = GetContextWithDB(context.Background(), tc.user+":pwd", tc.header)
+			}
+			resp, err := call(ctx, &milvuspb.BatchUpdateManifestRequest{
+				DbName:         tc.body,
+				CollectionName: "col1",
+				Items:          []*milvuspb.BatchUpdateManifestItem{{SegmentId: 1, ManifestVersion: 10}},
+			})
+
+			assert.Equal(t, []string{tc.db}, aliasDBs, tc.name)
+			if !tc.allowed {
+				assert.ErrorContains(t, err, fmt.Sprintf("PrivilegeInsert: permission deny to %s in the `%s` database", tc.user, tc.db), tc.name)
+				assert.Empty(t, lookupDBs, tc.name)
+				assert.Empty(t, sentCollectionIDs, tc.name)
+				continue
+			}
+			if !assert.NoError(t, err, tc.name) {
+				continue
+			}
+			assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
+			assert.Equal(t, []string{tc.db}, lookupDBs, tc.name)
+			assert.Equal(t, []int64{collectionIDs[dbCollection{tc.db, "col1"}]}, sentCollectionIDs, tc.name)
+		}
+	})
+}
+
+func TestProxyAdmitsExternalStructSubField(t *testing.T) {
+	for _, format := range []string{"milvus-table", "parquet", "lance-table", "vortex", "iceberg-table", "paimon-table", "deltalake-table"} {
+		t.Run(format, func(t *testing.T) {
+			node := createTestProxy()
+			defer node.sched.Close()
+			describe := mockey.Mock((*Proxy).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{
+				Status: merr.Success(),
+				Schema: &schemapb.CollectionSchema{
+					Name: "external", ExternalSource: "s3://bucket/snapshot", ExternalSpec: fmt.Sprintf(`{"format":"%s"}`, format),
+					Fields: []*schemapb.FieldSchema{{Name: "id", FieldID: 100, ExternalField: "id", DataType: schemapb.DataType_Int64}},
+				},
+			}, nil).Build()
+			defer describe.UnPatch()
+			boundary := merr.WrapErrServiceUnavailableMsg("reached DDL queue")
+			enqueueCalls := 0
+			enqueue := mockey.Mock((*scheduler.DdTaskQueue).Enqueue).To(func(*scheduler.DdTaskQueue, taskmodel.Task) error {
+				enqueueCalls++
+				return boundary
+			}).Build()
+			defer enqueue.UnPatch()
+			resp, err := node.AlterCollectionSchema(context.Background(), &milvuspb.AlterCollectionSchemaRequest{
+				CollectionName: "external",
+				Action: &milvuspb.AlterCollectionSchemaRequest_Action{
+					Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{
+						AddRequest: &milvuspb.AlterCollectionSchemaRequest_AddRequest{
+							FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{
+								FieldSchema: &schemapb.FieldSchema{
+									Name: "items[added]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true,
+								},
+							}},
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetAlterStatus()), merr.ErrServiceUnavailable)
+			require.Equal(t, 1, enqueueCalls)
+		})
+	}
 }
 
 func TestProxy_AlterCollectionSchemaMilvusTableValidation(t *testing.T) {

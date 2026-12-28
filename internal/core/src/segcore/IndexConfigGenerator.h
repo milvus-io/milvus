@@ -38,6 +38,11 @@ class VecIndexConfig {
                    const SegmentType& segment_type,
                    const bool is_sparse);
 
+    // Static eligibility for prepared and direct-load plans. Runtime config
+    // and valid-row thresholds are checked separately when building the index.
+    static bool
+    SupportsInterimIndex(DataType type, const FieldIndexMeta& index_meta);
+
     static int64_t
     GetMinBuildRows(const SegcoreConfig& config) noexcept;
 

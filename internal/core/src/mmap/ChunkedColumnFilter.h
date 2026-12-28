@@ -34,6 +34,9 @@ class ColumnFilter final {
         LoadedPayload,
     };
 
+    // Scan and Take use the provider's pruning unit: a Raw chunk or a
+    // logical Vortex manifest slice, never a file-local Vortex Cell ID.
+    // A predicate must exclude every row in that unit to return true.
     using PhysicalCellPredicate = std::function<bool(int64_t)>;
 
     ColumnFilter(MetricsSource source,

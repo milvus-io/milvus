@@ -119,7 +119,6 @@ func TestHandlerClient(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, rcp)
 
-	handler.GetLatestMVCCTimestampIfLocal(ctx, "pchannel")
 	producer4, err := handler.CreateProducer(ctx, &ProducerOptions{PChannel: "pchannel"})
 	assert.NoError(t, err)
 	assert.NotNil(t, producer4)
@@ -150,8 +149,6 @@ func TestHandlerClient(t *testing.T) {
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, ErrClientClosed)
 	assert.Nil(t, consumer)
-
-	handler.GetLatestMVCCTimestampIfLocal(ctx, "pchannel")
 }
 
 func TestHandlerClient_GetSalvageCheckpoint(t *testing.T) {

@@ -88,6 +88,15 @@ func idKey(id int64) [8]byte {
 	return key
 }
 
+// groupCollectionKey spreads creation-ordered IDs across scale-out batches.
+// SplitMix64 permutes all 64 bits, so distinct collections never share a key.
+func groupCollectionKey(id int64) [8]byte {
+	x := uint64(id) + 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return idKey(int64(x ^ (x >> 31)))
+}
+
 func shardKey(id qviews.ShardID) []byte {
 	key := make([]byte, 8+len(id.VChannel))
 	putShardKey(key, id)

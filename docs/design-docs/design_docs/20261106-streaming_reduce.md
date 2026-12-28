@@ -537,9 +537,10 @@ applies the offset once. This qualifies only bounded plain Query ORDER BY.
 Group By + ORDER BY uses the grouped path described below. ORDER BY without a limit is rejected by
 shared Query validation before Batch/Streaming selection: segment-side sorting
 can materialize all matching rows, and Proxy's output quota does not protect that
-stage. Valid unlimited plain Query without ORDER BY remains streaming-eligible.
+stage. A grouped query that orders by an aggregate is exempt, because segments do
+not sort it. Valid unlimited plain Query without ORDER BY remains streaming-eligible.
 Sources: [eligibility](../../../internal/views/queryclient/legacy_client.go#L290),
-[ORDER BY validation](../../../internal/proxy/dql/task_query.go#L905).
+[ORDER BY validation](../../../internal/proxy/dql/task_query.go#L939).
 
 ### 6. Ordered Search
 
@@ -698,17 +699,21 @@ Group By + ORDER BY uses the same UnOrderedReduceStream at both levels. Before
 its first output Chunk, the final reducer has merged every child contribution;
 the emitted group order is unspecified. QueryTask must therefore receive until
 EOF and retain every grouped row, not stop or truncate at `offset + limit`.
-Its local collection limit is unlimited; the request's original limit remains
-unchanged. The existing Proxy pipeline finalizes aggregate columns, orders by
-group keys with the completed tie-break order, slices the page, and maps output
+Its local collection limit is unlimited. When the query orders by group keys, the
+worker request keeps its original limit. When it orders by an aggregate, the Proxy
+clears the limit and the sort order in the worker request, so no worker cuts its
+groups. The Proxy orders by group keys or by finalized aggregates, with the
+completed tie-break order, slices the page, and maps output
 fields (including AVG sum/count conversion). No requery or PK/timestamp
 deduplication is added for grouped partials. Without ORDER BY, QueryTask can still
 stop after enough fully merged groups have arrived for the requested page.
 
-Shared Query validation still requires an explicit limit for ORDER BY and only
-allows group keys as ordering columns, not aggregate expressions. Sources:
-[grouped consumption](../../../internal/proxy/dql/task_query.go#L1387),
-[final ordering](../../../internal/proxy/dql/query_pipeline.go#L160).
+Shared Query validation requires an explicit limit when the ordering columns are
+all group keys. [Ordering by an aggregate](20261208-grouped-query-order-by-count.md)
+does not need one. Sources:
+[grouped consumption](../../../internal/proxy/dql/task_query.go#L1443),
+[ordering by group keys](../../../internal/proxy/dql/query_pipeline.go#L199),
+[ordering by an aggregate](../../../internal/proxy/dql/query_grouped_aggregate_order.go#L121).
 
 ### 8. Worker-to-Proxy Execution
 
@@ -930,8 +935,8 @@ whereas an invalid request is not made valid by this feature.
 | Query | Bounded element-level Query and iterator | Ordered streaming; retain complete rows and matched-element indexes. |
 | Query | Group By and grouped COUNT/SUM/AVG/MIN/MAX, without ORDER BY | Unordered grouped streaming, then Proxy finalization. |
 | Query | Bounded plain ORDER BY | Drain/version-resolve each vchannel, sort and emit Chunks; final merge drains for cross-vchannel integrity checks. |
-| Query | Group By + ORDER BY | Unordered grouped streaming; Proxy collects all merged groups, then orders and paginates. Existing validation requires a limit and ordering by group keys. |
-| Query | ORDER BY without an explicit limit | Rejected by shared Query validation in both Batch and Streaming modes. |
+| Query | Group By + ORDER BY | Unordered grouped streaming; Proxy collects all merged groups, then orders and paginates. Ordering by group keys alone requires a limit. A query with a percentile uses Batch. |
+| Query | ORDER BY without an explicit limit | Rejected by shared Query validation in both Batch and Streaming modes, unless a grouped query orders by an aggregate. |
 | Query | Global COUNT/SUM/AVG/MIN/MAX without Group By | Unordered streaming; merge one partial across all children, then finalize at Proxy. |
 | Query | Valid QueryScan function chains | Ordered streaming; preserve separately named computed columns, row alignment, validity and empty schema. |
 | Search | Ordinary ANN with/without filters; plain ANN iterator | Ordered streaming. |
@@ -996,10 +1001,12 @@ for correct timestamp resolution and retains Batch's intermediate output quota.
 
 Group maps grow with distinct keys; their complete encoded output and Chunk list
 are additional materialization. Group By + ORDER BY also retains every merged
-group in QueryTask before sorting; its existing output-size guard still applies
-to that collection. Oversized Units can exceed `B`. Standard output
-quotas and gRPC message limits are independent of the Chunk threshold. Tests of
-retained input are not measurements of total RSS or Go heap.
+group in QueryTask before sorting. When the query orders by group keys, the
+existing output-size guard still applies to that collection. When it orders by an
+aggregate, only the returned page counts against the limit. Oversized Units can
+exceed `B`. Standard output quotas and gRPC message limits are independent of the
+Chunk threshold. Tests of retained input are not measurements of total RSS or Go
+heap.
 
 The current transport relies on gRPC's natural backpressure. Stopping application
 `Recv()` or calling `Close()` cannot retract Chunks already buffered or sent.

@@ -95,6 +95,8 @@ class ExprCacheHelper {
     struct CachedBitmaps {
         std::shared_ptr<TargetBitmap> result;
         std::shared_ptr<TargetBitmap> valid;
+        // Only a complete index miss can return a borrowed column.
+        ColumnVectorPtr column{};
     };
 
     // Return type of the compute lambda: (result_bitmap, valid_bitmap).
@@ -103,6 +105,22 @@ class ExprCacheHelper {
     struct ComputeResult {
         TargetBitmap result;
         TargetBitmap valid;
+        std::optional<BitmapValidity> validity{};
+        std::shared_ptr<const TargetBitmap> posting{};
+
+        CachedBitmaps
+        BorrowColumn() && {
+            if (posting) {
+                return {nullptr,
+                        nullptr,
+                        std::make_shared<ColumnVector>(std::move(posting),
+                                                       std::move(*validity))};
+            }
+            return {nullptr,
+                    nullptr,
+                    std::make_shared<ColumnVector>(std::move(result),
+                                                   std::move(*validity))};
+        }
     };
 
     // Try cache; on miss, call `compute`, put result into cache, return.
@@ -188,9 +206,10 @@ class ExprCacheHelper {
         const bool cache_can_write = cache_eligible && enable_cache_write;
         if (!cache_can_write) {
             ComputeResult out = compute();
-            auto result = std::make_shared<TargetBitmap>(std::move(out.result));
-            auto valid = std::make_shared<TargetBitmap>(std::move(out.valid));
-            return {result, valid};
+            if (out.validity) {
+                return std::move(out).BorrowColumn();
+            }
+            return OwnResult(std::move(out));
         }
 
         // Miss: run compute with timing for latency admission.
@@ -200,20 +219,38 @@ class ExprCacheHelper {
                            std::chrono::steady_clock::now() - t0)
                            .count();
 
-        auto result = std::make_shared<TargetBitmap>(std::move(out.result));
-        auto valid = std::make_shared<TargetBitmap>(std::move(out.valid));
+        // Keep cache hits and single-flight publications privately owned.
+        // A normal miss only needs to materialize if it passes both gates.
+        ExprResCacheManager::AdmissionTicket ticket;
+        if (out.validity) {
+            RunExprCacheBestEffort([&]() {
+                ticket = manager->ObserveMiss(
+                    MakeKey(segment, snapshot, expr_signature),
+                    active_count,
+                    segment->type(),
+                    eval_us);
+            });
+            if (!ticket.admitted) {
+                return std::move(out).BorrowColumn();
+            }
+        }
+        auto owned = OwnResult(std::move(out));
 
         RunExprCacheBestEffort([&]() {
             auto key = MakeKey(segment, snapshot, expr_signature);
             ExprResCacheManager::Value v;
-            v.result = result;
-            v.valid_result = valid;
+            v.result = owned.result;
+            v.valid_result = owned.valid;
             v.active_count = active_count;
             v.eval_duration_us = eval_us;
-            manager->Put(key, v);
+            if (ticket.admitted) {
+                manager->PutAdmitted(key, v, ticket);
+            } else {
+                manager->Put(key, v);
+            }
         });
 
-        return {result, valid};
+        return owned;
     }
 
  private:
@@ -226,6 +263,16 @@ class ExprCacheHelper {
 
     static CachedBitmaps
     OwnResult(ComputeResult out) {
+        if (out.posting) {
+            out.result = out.posting->clone();
+        }
+        if (out.validity) {
+            out.valid = out.validity->bits
+                            ? out.validity->bits->clone()
+                            : TargetBitmap(
+                                  out.result.size(),
+                                  out.validity->kind == ValidityKind::AllValid);
+        }
         return {std::make_shared<TargetBitmap>(std::move(out.result)),
                 std::make_shared<TargetBitmap>(std::move(out.valid))};
     }

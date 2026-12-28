@@ -71,12 +71,13 @@ class VectorMemLoader final : public IndexLoader {
     /**
      * @brief Populate Knowhere from buffers or an mmap file and load its
      * sidecars.
-     * @note Runs inside RunLegacyLoad; use_async controls source I/O only.
+     * @note Runs inside RunLegacyLoad; the executor is borrowed until completion.
      */
     static folly::coro::Task<std::unique_ptr<KnowhereEngine>>
     LoadEngine(storage::FileSource& source,
                const storage::LoadOptions& opts,
-               bool use_async);
+               bool use_async,
+               folly::Executor* executor);
 };
 
 }  // namespace milvus::index

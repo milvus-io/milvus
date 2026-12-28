@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	clientroaring "github.com/milvus-io/milvus/client/v3/membership/roaringfilter"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/normalization"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -1344,10 +1345,17 @@ func TestExpr_PhraseMatch(t *testing.T) {
 		`phrase_match(StringField, "phrase")`,
 		`phrase_match(StringField, "phrase", 1)`,
 		`phrase_match(VarCharField, "phrase", 11223)`,
+		`phrase_match(VarCharField, "phrase", 4294967295)`,
 		`phrase_match(StringField, "phrase", 0)`,
 	}
 	for _, exprStr := range exprStrs {
 		assertValidExpr(t, helper, exprStr)
+	}
+
+	for _, slop := range []string{`"1"`, "1.5", "true"} {
+		_, err := ParseExpr(helper, fmt.Sprintf(`phrase_match(VarCharField, "phrase", %s)`, slop), nil)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, slop)
+		require.ErrorContains(t, err, `"slop" should be a const integer expression`)
 	}
 
 	unsupported := []string{
@@ -2615,6 +2623,19 @@ func Test_InvalidJSONContains(t *testing.T) {
 	}
 }
 
+func TestParseExprTemplateConcurrentEmptyFilters(t *testing.T) {
+	// Empty filters share trueLiteral. Run with -race to catch writes to it.
+	var wg sync.WaitGroup
+	for _, filter := range []string{"", "   "} {
+		wg.Go(func() {
+			expr, err := ParseExprTemplate(nil, filter, nil)
+			assert.NoError(t, err)
+			assert.NotNil(t, expr.GetAlwaysTrueExpr())
+		})
+	}
+	wg.Wait()
+}
+
 func Test_isEmptyExpression(t *testing.T) {
 	type args struct {
 		s string
@@ -2933,6 +2954,38 @@ func Test_ArrayExpr(t *testing.T) {
 	}
 }
 
+func TestArrayIntegerLiterals(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	for _, tc := range []struct {
+		text        string
+		elementType schemapb.DataType
+		values      []*planpb.GenericValue
+	}{
+		{
+			`[0x10, 010, 0b11, 2 + 3, -9223372036854775808]`, schemapb.DataType_Int64,
+			[]*planpb.GenericValue{NewInt(16), NewInt(8), NewInt(3), NewInt(5), NewInt(math.MinInt64)},
+		},
+		{`[1.5, 2]`, schemapb.DataType_None, []*planpb.GenericValue{NewFloat(1.5), NewInt(2)}},
+		{`[2, 1.5]`, schemapb.DataType_None, []*planpb.GenericValue{NewInt(2), NewFloat(1.5)}},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			ret := handleExpr(schema, tc.text)
+			require.NoError(t, getError(ret))
+			array := getGenericValue(ret).GetArrayVal()
+			require.NotNil(t, array)
+			assert.Equal(t, tc.elementType, array.GetElementType())
+			assert.Equal(t, tc.elementType != schemapb.DataType_None, array.GetSameType())
+			require.Len(t, array.GetArray(), len(tc.values))
+			for i, want := range tc.values {
+				assert.True(t, proto.Equal(want, array.GetArray()[i]), "element %d", i)
+			}
+		})
+	}
+
+	var overflow *int64OverflowError
+	require.ErrorAs(t, getError(handleExpr(schema, `[1, 9223372036854775808]`)), &overflow)
+}
+
 func Test_EmptyArrayComparisonNormalization(t *testing.T) {
 	schema := newTestSchema(true)
 	for _, field := range schema.GetFields() {
@@ -3197,6 +3250,24 @@ func Test_SegmentScorers(t *testing.T) {
 		}
 	}
 
+	t.Run("reject plan-level operators in boost filters", func(t *testing.T) {
+		for _, filter := range []string{
+			"random_sample(0.5)",
+			"element_filter(struct_array, $[sub_int] > 0)",
+		} {
+			operator, _, _ := strings.Cut(filter, "(")
+			for _, predicate := range []string{filter, "Int64Field > 0 AND " + filter} {
+				_, err := ParseExpr(schema, predicate, nil)
+				require.NoError(t, err, predicate)
+
+				_, err = CreateSearchScorer(schema, makeBoostRanker(predicate, "1"), nil, nil)
+				require.ErrorIs(t, err, merr.ErrParameterInvalid, predicate)
+				require.Equal(t, merr.InputError, merr.GetErrorType(err))
+				require.ErrorContains(t, err, operator+" is not supported in boost filter")
+			}
+		}
+	})
+
 	t.Run("ok - single boost scorer", func(t *testing.T) {
 		fs := &schemapb.FunctionScore{
 			Functions: []*schemapb.FunctionSchema{
@@ -3420,10 +3491,42 @@ func Test_convertHanToASCII(t *testing.T) {
 		{`A in ["中国"]`, `A in ["\u4e2d\u56fd"]`},
 		{`A in ["\中国"]`, `A in ["\中国"]`},
 		{`A in ["\\中国"]`, `A in ["\\\u4e2d\u56fd"]`},
+		{`A in ["中𠮷"]`, `A in ["\u4e2d𠮷"]`},
 	}
 
 	for _, c := range testcases {
 		assert.Equal(t, c.target, convertHanToASCII(c.source))
+	}
+}
+
+// Han characters above U+FFFF do not fit into \uXXXX. Cut to four digits,
+// 𤸭 (U+24E2D) turns into 中 (U+4E2D).
+func TestExpr_HanAboveFFFF(t *testing.T) {
+	schema := newTestSchema(true)
+	enableMatch(schema)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		expr  string
+		path  []string
+		value string
+	}{
+		{`VarCharField == "𤸭"`, nil, "𤸭"},
+		{`VarCharField == '中𤸭'`, nil, "中𤸭"},
+		{`VarCharField in ["𤸭"]`, nil, "𤸭"},
+		{`VarCharField like "𤸭%"`, nil, "𤸭"},
+		{`VarCharField =~ "𤸭"`, nil, "𤸭"},
+		{`text_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`phrase_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`JSONField["中𤸭"] == "𤸭"`, []string{"中𤸭"}, "𤸭"},
+		{`$meta["𤸭"] == "𤸭"`, []string{"𤸭"}, "𤸭"},
+	} {
+		expr, err := ParseExpr(helper, c.expr, nil)
+		require.NoError(t, err, c.expr)
+		got := expr.GetUnaryRangeExpr()
+		assert.Equal(t, c.value, got.GetValue().GetStringVal(), c.expr)
+		assert.Equal(t, c.path, got.GetColumnInfo().GetNestedPath(), c.expr)
 	}
 }
 
@@ -4557,6 +4660,45 @@ func TestExpr_StructIndexNestedArrayAsArray(t *testing.T) {
 	assertExprErrorContains(t, helper, `array_length(struct_array[0][deeper]) == 1`, deeperErr)
 	assertExprErrorContains(t, helper, `array_length(struct_array[0][sub_int]) == 1`,
 		"array_length on struct_array[index][sub_field] requires an Array<scalar> struct sub-field")
+}
+
+func TestNormalizeNestedEmptyArrayMembership(t *testing.T) {
+	helper := newStructRowFilterSchema(t)
+	empty := generateTemplateArrayValue(schemapb.DataType_VarChar, []string{})
+	values := map[string]*schemapb.TemplateValue{
+		"v": generateTemplateValue(schemapb.DataType_Array,
+			generateTemplateArrayValue(schemapb.DataType_Array, []*schemapb.TemplateArrayValue{empty})),
+	}
+	for _, tc := range []struct {
+		expr   string
+		params map[string]*schemapb.TemplateValue
+		negate bool
+	}{
+		{"struct_array[nested] in [[]]", nil, false},
+		{"struct_array[nested] not in [[]]", nil, true},
+		{"struct_array[nested] in {v}", values, false},
+		{"struct_array[nested] not in {v}", values, true},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			// Capture the bound predicate before the legacy rewriter mutates it.
+			var bound *planpb.Expr
+			_, err := CreateRetrievePlanArgs(helper, tc.expr, tc.params, &ParserVisitorArgs{
+				OnParsedExpr: func(expr *planpb.Expr) { bound = proto.Clone(expr).(*planpb.Expr) },
+			})
+			require.NoError(t, err)
+			got := normalization.Normalize(bound)
+			if tc.negate {
+				require.Equal(t, planpb.UnaryExpr_Not, got.GetUnaryExpr().GetOp())
+				got = got.GetUnaryExpr().GetChild()
+			}
+			length := got.GetBinaryArithOpEvalRangeExpr()
+			require.NotNil(t, length)
+			require.Equal(t, int64(10001), length.GetColumnInfo().GetFieldId())
+			require.Equal(t, planpb.ArithOpType_ArrayLength, length.GetArithOp())
+			require.Equal(t, planpb.OpType_Equal, length.GetOp())
+			require.Equal(t, &planpb.GenericValue_Int64Val{Int64Val: 0}, length.GetValue().GetVal())
+		})
+	}
 }
 
 func TestExpr_StructSubFieldRowFilterRejections(t *testing.T) {
@@ -6215,7 +6357,7 @@ func TestStructTextMatchOperand(t *testing.T) {
 	require.NoError(t, err)
 	for _, filter := range []string{
 		`ELEMENT_FILTER(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
-		`ELEMENT_FILTER(struct_array, PHRASE_MATCH($[sub_str], "a b", 2))`,
+		`ELEMENT_FILTER(struct_array, PHRASE_MATCH($[sub_str], "a b", 1+1))`,
 		`MATCH_ANY(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
 		`MATCH_EXACT(struct_array, PHRASE_MATCH($[sub_str], "a b", 2), threshold=1)`,
 	} {
@@ -6252,6 +6394,7 @@ func TestStructTextMatchOperand(t *testing.T) {
 		`TEXT_MATCH($[sub_str], "x")`, `TEXT_MATCH(StringArrayField, "x")`,
 		`TEXT_MATCH_FUZZY($[sub_str], "x", max_edit_distance=1)`,
 		`MATCH_ANY(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
+		`MATCH_ANY(struct_array, PHRASE_MATCH($[sub_str], "x", "1"))`,
 		`MATCH_ANY(struct_array, TEXT_MATCH_FUZZY($[sub_int], "x", max_edit_distance=1))`,
 		`element_filter(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
 		`element_filter(struct_array, TEXT_MATCH($[missing], "x"))`,

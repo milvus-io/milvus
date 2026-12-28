@@ -63,7 +63,7 @@ There is no generic top-level recovery-module interface. The PChannel manager,
 BroadcastAck, SegmentView, and L0Materializer keep separate APIs because their
 ownership and completion conditions differ.
 
-Asynchronous recovery tasks share the process-level NodeScheduler, which owns
+Asynchronous data recovery tasks share the process-level NodeScheduler, which owns
 execution concurrency and delayed retries. Each RecoveryStorage keeps a scoped
 task tracker only to cancel and wait for its own tasks during shutdown; it has
 no per-PChannel concurrency limit or separate pending queue. Scheduling fairness
@@ -71,13 +71,37 @@ between PChannels is future work in NodeScheduler. The scoped tracker forwards
 submission priority and `PriorityTaskHandle.SetPriority` to the shared executor;
 this does not interrupt running work or advance delayed retries. NodeScheduler
 provides task-level starvation protection within cumulative worker limits,
-not PChannel shares. ACK uses priority 20, QueryView release 5, build/ready the immutable View priority
+not PChannel shares. QueryView release uses priority 5, build/ready the immutable View priority
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
-ACK tasks yield with ErrDelay when Broadcast.Ack
-fails or reaches its 100ms timeout. The preceding legacy import completion RPC has no
-additional timeout, but remains cancelable during shutdown. Standalone QueryView
-notifications use independent goroutines.
+Broadcast ACKs run in independent retry goroutines. Each VChannel and the
+CChannel preserve FIFO order. Ordinary PChannel-wide tasks wait for earlier
+consuming ACKs and gate later ACKs on that PChannel.
+[ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
+unfinished earlier replicated copies in WAL order through the batch
+`Observe` RPC before its own consuming ACK. Each RPC retains a handle for
+every included copy to prevent checkpoint advancement. Retries resume
+at the failed batch. Poisoned predecessors and previous promotions block
+promotion. Earlier PChannel-wide gates still apply to later ordinary copies.
+The coordinator uses ACK positions and
+`observed_checkpoints` to supplement only missing copies in ascending
+BroadcastID order. All pre-promotion tasks must reach durable TOMBSTONE before
+the final promotion callback. Rolling upgrades fail closed because older
+coordinators return `Unimplemented` for `Observe` without consuming any
+copy. Upgrade coordinators first, including failover targets, to keep
+ForcePromote available. Delay coordinator downgrades until unfinished tasks
+with `observed_checkpoints` or `Ignore=true` reach durable TOMBSTONE.
+BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+
+No production DDL registers a business AckOnce callback. CommitImport exposes
+durable business-channel ACK positions through the broadcaster until AckAll
+persists the fences in `ImportJob.TransformCommitTimeticks` and the task
+reaches durable TOMBSTONE. TruncateCollection uses SYNC_UP. Compaction queries
+the broadcaster for active truncates by collection ID. Each BroadcastID stays
+indexed until its own TOMBSTONE is durable, including after recovery and when
+truncates overlap.
+See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
+Standalone QueryView notifications use independent goroutines.
 See the
 [NodeScheduler contract](../../../../pkg/util/nodescheduler/README.md).
 

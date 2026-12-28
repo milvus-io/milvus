@@ -278,13 +278,10 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		levelZeroIDs = make(typeutil.UniqueSet)
 	)
 
-	// cannot use GetSegmentsByChannel since dropped segments are needed here
-	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
-
-	// R10: staged (invisible) members of uncommitted groups are excluded from the
-	// segments view — they are unpublished by construction and must not leak
-	// into growingIDs.
-	unpublished := h.s.meta.UnpublishedSegmentMembers(ctx, channel.GetCollectionID())
+	// Dropped segments are needed here. R10: staged (invisible) members of
+	// uncommitted groups are left out — they are unpublished by construction
+	// and must not leak into growingIDs.
+	segments := h.s.meta.PublishedSegmentsForChannel(channel.GetCollectionID(), channel.GetName())
 
 	validSegmentInfos := make(map[int64]*meta.SegmentInfo)
 	for _, s := range segments {
@@ -305,10 +302,6 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
 			continue
 		}
-		if unpublished.Contain(s.GetID()) {
-			continue
-		}
-
 		validSegmentInfos[s.GetID()] = s
 		switch {
 		case s.GetState() == commonpb.SegmentState_Dropped:
@@ -343,6 +336,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		DroppedSegmentIDs:   droppedIDs.Collect(),
 		L0SegmentIDs:        levelZeroIDs.Collect(),
 		ImportingSegmentIDs: importingIDs.Collect(),
+		Segments:            validSegmentInfos,
 	}
 }
 
@@ -659,7 +653,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	// get delta logs from compactTo segments
-	lo.ForEach(segmentInfos, func(segInfo *datapb.SegmentInfo, _ int) {
+	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
@@ -667,10 +661,15 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				mlog.Uint64("snapshotTs", snapshotTs),
 				mlog.FieldSegmentID(segInfo.GetID()),
 				mlog.Err(err))
-			return
+			continue
 		}
-		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
-	})
+		if len(deltalogs) > 0 {
+			segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
+			if segInfo.GetStorageVersion() >= storage.StorageV3 {
+				mergeSnapshotDeltaStats(segInfo.Stats, deltalogs)
+			}
+		}
+	}
 
 	var rootPath string
 	if h.s.meta.ChunkManager != nil {
@@ -691,6 +690,16 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		var fieldSizes *datapb.FieldLogicalSizes
 		if !collInfo.IsExternal() {
 			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
+		}
+		var stats *datapb.Statistics
+		if segInfo.GetStorageVersion() >= storage.StorageV3 {
+			stats = segInfo.GetStats()
+			if stats != nil {
+				stats.FieldLogicalSizes = nil
+			}
+			if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+				stats = nil
+			}
 		}
 		segDescList = append(segDescList, &datapb.SegmentDescription{
 			SegmentId:         segInfo.GetID(),
@@ -713,6 +722,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			ManifestPath:      segInfo.GetManifestPath(),
 			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
 			FieldLogicalSizes: fieldSizes,
+			Stats:             stats,
 		})
 	}
 
@@ -827,4 +837,31 @@ func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID 
 	}
 
 	return getChildrenDelta(segmentID)
+}
+
+// mergeSnapshotDeltaStats incrementally folds compactTo deltalogs into stats
+// without resetting previously accumulated manifest-owned delta counters.
+func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.FieldBinlog) {
+	if stats == nil || len(addedDeltalogs) == 0 {
+		return
+	}
+	deltaInc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, addedDeltalogs)
+	if inc := deltaInc.GetDeltaBinlogSize(); inc > 0 {
+		headroom := snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), math.MaxInt64)
+		if stats.DeltaBinlogSize >= headroom {
+			stats.DeltaBinlogSize = headroom
+		} else if inc > headroom-stats.DeltaBinlogSize {
+			stats.DeltaBinlogSize = headroom
+		} else {
+			stats.DeltaBinlogSize += inc
+		}
+	}
+	stats.DeltaBinlogCount += deltaInc.GetDeltaBinlogCount()
+	stats.DeleteNumRows += deltaInc.GetDeleteNumRows()
+	if tsFrom := deltaInc.GetDeltaTimestampFrom(); tsFrom != 0 && (stats.DeltaTimestampFrom == 0 || tsFrom < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = tsFrom
+	}
+	if tsTo := deltaInc.GetDeltaTimestampTo(); tsTo > stats.DeltaTimestampTo {
+		stats.DeltaTimestampTo = tsTo
+	}
 }

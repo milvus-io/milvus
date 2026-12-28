@@ -259,7 +259,7 @@ func TestPreparePartitionsCancellationDuringCatchup(t *testing.T) {
 			return true
 		}}
 		require.NoError(t, r.Prepare(t.Context(), view))
-		r.appliedGrowingTimeTick.Store(10)
+		r.markGrowingTimeTick(10)
 		event := walview.VChannelResourceEvent{Message: newTestTransformDeleteMessage(t, "v1", 11)}
 		var staged *Runtime
 		mockey.Mock((*Runtime).prepareSegments).To(func(next *Runtime, _ context.Context, _ walview.VChannelWALView) error {
@@ -280,7 +280,33 @@ func TestPreparePartitionsCancellationDuringCatchup(t *testing.T) {
 		require.False(t, r.closed)
 		require.False(t, r.partitionLoaded(20))
 		require.True(t, r.partitionLoaded(10))
-		require.EqualValues(t, 10, r.appliedGrowingTimeTick.Load())
+		require.EqualValues(t, 10, r.AppliedGrowingTimeTick())
 		require.Zero(t, r.queryRefs)
 	})
+}
+
+func TestPartitionMergeTracksPendingReplayRelease(t *testing.T) {
+	r := newRuntime()
+	defer r.Close()
+	meta := &viewpb.QueryViewMeta{}
+	version := qviews.DataVersion{}
+	view := walview.VChannelWALView{
+		PartitionIDs: []int64{10},
+		CaptureQueryView: func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+			install(walview.VChannelWALView{SegmentSnapshot: walview.VisibleSegmentSnapshot{
+				FlushedSegments: []walview.FlushedSegment{{SegmentID: 2, PartitionID: 20, FlushTimeTick: 50, SealedAtDataVersion: version}},
+			}})
+			return true
+		},
+	}
+	require.NoError(t, r.Prepare(t.Context(), view))
+	r.Truncate(version)
+	require.False(t, r.hasPendingRelease.Load())
+	require.NoError(t, r.PreparePartitions(t.Context(), meta, []int64{20}))
+	require.True(t, r.hasPendingRelease.Load())
+	r.markTimeTicks(50, 51)
+	require.Equal(t, []int64{2}, r.SegmentIDs())
+	r.markTimeTicks(51, 51)
+	require.False(t, r.hasPendingRelease.Load())
+	require.Empty(t, r.SegmentIDs())
 }

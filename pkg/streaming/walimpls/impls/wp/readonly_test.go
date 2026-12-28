@@ -81,4 +81,19 @@ func TestReadOnlyOpenPreservesWriter(t *testing.T) {
 	_, err = o.Open(ctx, opt)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	patch.UnPatch()
+
+	// TruncatedMessageID reports nil before truncation, and returns the exact
+	// inclusive truncation ID after Truncate (and nil for non-woodpecker WALName).
+	inspector := w.(walimpls.TruncationInspector)
+	got, err := inspector.TruncatedMessageID(ctx, message.WALNamePulsar)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	got, err = inspector.TruncatedMessageID(ctx, message.WALNameWoodpecker)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.NoError(t, w.Truncate(ctx, first))
+	got, err = inspector.TruncatedMessageID(ctx, message.WALNameWoodpecker)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.True(t, first.EQ(got))
 }

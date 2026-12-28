@@ -38,7 +38,7 @@ func TestManualPlacement(t *testing.T) {
 	b := NewDefaultBalancer(c, &coordview.ShardViewRegistry{}, policy, nil)
 	manager := &coordview.ShardViewManager{}
 	var accepted []*viewpb.QueryViewOfShard
-	source := qviews.NewQueryViewAtCoordBuilder(10, syntheticDataView(cfg, dv, c.GetCollection(1).DataView().Shard(id.VChannel)), id.VChannel).
+	source := qviews.NewQueryViewAtCoordBuilder(10, syntheticDataView(c.GetCollection(1).DataView(), c.GetCollection(1).DataView().Shard(id.VChannel)), id.VChannel).
 		SetAssignments(map[int64]map[int64][]int64{1: {100: {101, 102}}}).SetSchemaVersion(7).SetLoadInfoVersion(1)
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock((*coordview.ShardViewRegistry).Get).Return(manager).Build(),
@@ -189,7 +189,7 @@ func TestManualPlacePartialSubmission(t *testing.T) {
 		c.PublishShard(id, upStats(data.DataVersion, placement(collection*1000, 1, 1, coordview.SegmentStateUp)))
 		manager := &coordview.ShardViewManager{}
 		managers[id] = manager
-		sources[manager] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(c.GetCollection(collection).LoadConfig(), data.DataVersion, data.Shard(id.VChannel)), id.VChannel).
+		sources[manager] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(data, data.Shard(id.VChannel)), id.VChannel).
 			SetAssignments(map[int64]map[int64][]int64{1: {1: {collection * 1000}}}).SetLoadInfoVersion(1)
 	}
 	publishTestNodes(c, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"}, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
@@ -264,7 +264,7 @@ func TestManualPlacementPreservesReplicaIsolation(t *testing.T) {
 	require.Len(t, pl.Nodes[10], 1)
 	require.Len(t, pl.Nodes[11], 1)
 	require.NotEqual(t, pl.Nodes[10], pl.Nodes[11])
-	before := qviews.NewQueryViewAtCoordBuilder(10, syntheticDataView(cfg, qviews.DataVersion{StreamingVersion: 1}, c.GetCollection(1).DataView().Shard(id.VChannel)), id.VChannel).
+	before := qviews.NewQueryViewAtCoordBuilder(10, syntheticDataView(c.GetCollection(1).DataView(), c.GetCollection(1).DataView().Shard(id.VChannel)), id.VChannel).
 		SetAssignments(map[int64]map[int64][]int64{pl.Nodes[10][0]: {1: {100}}}).Build()
 	manager := &coordview.ShardViewManager{}
 	for _, patch := range []*mockey.Mocker{

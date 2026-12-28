@@ -66,7 +66,7 @@ func TestExprCacheFlightConfigRefresh(t *testing.T) {
 	require.NoError(t, pt.Remove(enabled))
 	assert.False(t, current().enabled)
 	// No callback changes the ordinary cache enable flag.
-	assert.False(t, pt.QueryNodeCfg.ExprResCacheEnabled.GetAsBool())
+	assert.True(t, pt.QueryNodeCfg.ExprResCacheEnabled.GetAsBool())
 }
 
 func TestExprCacheFlightConfigValidation(t *testing.T) {

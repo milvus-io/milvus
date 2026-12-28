@@ -27,6 +27,7 @@ import (
 
 	pb "github.com/milvus-io/milvus-proto/go-api/v3/tokenizerpb"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -42,6 +43,11 @@ func (s *mockServer) Tokenize(ctx context.Context, req *pb.TokenizationRequest) 
 		})
 	}
 	return &pb.TokenizationResponse{Tokens: ret}, nil
+}
+
+// make test-go can build a FIPS native library without the Go milvus_fips tag.
+func offlineAnalyzerBuild() bool {
+	return fips.Enabled || os.Getenv("MILVUS_FIPS_ENABLED") == "ON"
 }
 
 func TestAnalyzer(t *testing.T) {
@@ -183,7 +189,15 @@ func TestAnalyzer(t *testing.T) {
 	}
 
 	// grpc tokenizer.
-	{
+	if offlineAnalyzerBuild() {
+		for _, scheme := range []string{"http", "https"} {
+			params := fmt.Sprintf(`{"tokenizer":{"type":"grpc","endpoint":"%s://127.0.0.1:1"}}`, scheme)
+			_, err := NewAnalyzer(params, "")
+			require.ErrorContains(t, err, "remote gRPC tokenizers are disabled")
+			_, err = ValidateAnalyzer(params, "")
+			require.ErrorContains(t, err, "remote gRPC tokenizers are disabled")
+		}
+	} else {
 		lis, _ := net.Listen("tcp", "127.0.0.1:0")
 		s := grpc.NewServer()
 		pb.RegisterTokenizerServer(s, &mockServer{})
@@ -229,6 +243,10 @@ func TestAnalyzer(t *testing.T) {
 	{
 		m := "{\"tokenizer\": {\"type\":\"lindera\", \"dict_kind\": \"ipadic\"}}"
 		tokenizer, err := NewAnalyzer(m, "")
+		if offlineAnalyzerBuild() && err != nil {
+			require.ErrorContains(t, err, "online download is disabled")
+			return
+		}
 		require.NoError(t, err)
 		defer tokenizer.Destroy()
 
@@ -556,6 +574,9 @@ func testAnalyzerRuntimePreservesResourceBindingOrigin(t *testing.T) {
 }
 
 func testAnalyzerTLSFiles(t *testing.T) {
+	if offlineAnalyzerBuild() {
+		t.Skip("FIPS builds disable the remote tokenizer before loading TLS credentials")
+	}
 	paramtable.Init()
 	root := t.TempDir()
 	setting := &paramtable.Get().TLSAllowedPath

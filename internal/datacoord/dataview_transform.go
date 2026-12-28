@@ -22,12 +22,25 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// importCommitFence spans the handoff from durable ACKs to the ImportJob.
+// Retries can overlap, so preserve the earliest known position on this channel.
+func importCommitFence(job bulkimport.ImportJob, channel string) uint64 {
+	stored := job.(*bulkimport.Job).GetTransformCommitTimeticks()[channel]
+	pending := broadcast.PendingCommitImportAckTimeTick(job.GetCollectionID(), job.GetJobID(), channel)
+	if stored == 0 || (pending != 0 && pending < stored) {
+		return pending
+	}
+	return stored
+}
 
 // transformFrontierBounds is only used to migrate legacy snapshots without W/A.
 // It captures K before any metadata projection. Including
@@ -51,9 +64,8 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 	// persisted all Segment cursors, so its removal cannot create a gap.
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(collectionID), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
-			stored := job.(*bulkimport.Job)
 			for _, channel := range job.GetVchannels() {
-				start := stored.GetTransformCommitTimeticks()[channel]
+				start := importCommitFence(job, channel)
 				if start == 0 {
 					return nil, merr.WrapErrServiceNotReadyMsg("import job %d Transform fence for %s is not ready", job.GetJobID(), channel)
 				}
@@ -97,7 +109,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	// projector before applying the new Flush certificate or recalculating A.
 	// An import without a CommitImport fence freezes W rather than blocking
 	// unrelated membership publication. Its future commit cannot precede this
-	// already accepted WAL prefix; once AckOnce records the actual fence, that
+	// already accepted WAL prefix. Once the ACK checkpoint is durable, its
 	// fence protects publication instead. This also survives coordinator restart.
 	previousW := make(map[string]uint64, len(view.GetShards()))
 	for _, shard := range view.GetShards() {
@@ -112,7 +124,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
 			for _, channel := range job.GetVchannels() {
-				start := job.(*bulkimport.Job).GetTransformCommitTimeticks()[channel]
+				start := importCommitFence(job, channel)
 				if start == 0 {
 					start = previousW[channel]
 					if start == 0 {
@@ -133,8 +145,41 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	}
 	// Read task pins before Segment metadata: completion first installs the
 	// Segment coverage, so a completed task cannot disappear from both sets.
-	for _, segment := range metadata.SelectSegments(ctx, meta.WithCollection(view.GetCollectionId())) {
-		if _, ok := selected[segment.GetID()]; ok || segment.GetLevel() == datapb.SegmentLevel_L0 || !meta.IsSegmentHealthy(segment) {
+	segments, groups := metadata.SelectSegmentsWithUnpublishedGroups(ctx, view.GetCollectionId())
+	importFences := make(map[int64]uint64)
+	retiredImports := make(map[int64]bool)
+	for _, group := range groups {
+		if !group.AwaitCommitFence ||
+			(group.Source != model.SegmentChangeSourceImportJob && group.Source != model.SegmentChangeSourceCDCReplicated) {
+			continue
+		}
+		if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
+			for _, id := range group.NewSegmentIDs {
+				retiredImports[id] = true
+			}
+			continue
+		}
+		start := group.CommitTS
+		if start == 0 {
+			start = previousW[group.VChannel]
+		}
+		for _, id := range group.NewSegmentIDs {
+			importFences[id] = start
+		}
+	}
+	for _, segment := range segments {
+		if _, ok := selected[segment.GetID()]; ok || retiredImports[segment.GetID()] || segment.GetLevel() == datapb.SegmentLevel_L0 || !meta.IsSegmentHealthy(segment) {
+			continue
+		}
+		if start, owned := importFences[segment.GetID()]; owned {
+			// Registration clears IsImporting for async preparation before the
+			// publication transaction installs the member cursor. Sibling groups
+			// must use their durable WAL fence, rather than block each other on
+			// those private zero cursors. Before ACK, retain the accepted W.
+			if start == 0 {
+				return nil, merr.WrapErrServiceNotReadyMsg("import group member %d has no Transform fence", segment.GetID())
+			}
+			pin(segment.GetInsertChannel(), start)
 			continue
 		}
 		if segment.GetIsImporting() {

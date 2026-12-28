@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
@@ -222,8 +223,9 @@ func TestImportTaskV3CreateTaskOnWorkerCreatesSegmentBeforeRunning(t *testing.T)
 	task := NewImportTaskV3(&datapb.ImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Pending,
 		RunId: 1, NodeId: meta.NullNodeID, SegmentId: 100, PartitionId: 3, Vchannel: "v0",
-		LogRange: &datapb.IDRange{Begin: 1000, End: 2000},
-		Rows:     5, Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5}},
+		LogRange:           &datapb.IDRange{Begin: 1000, End: 2000},
+		SegmentTargetBytes: 128 << 20,
+		Rows:               5, Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5, LogicalBytes: 1024}},
 	}, importMeta, mt, alloc)
 
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job).Maybe()
@@ -238,7 +240,9 @@ func TestImportTaskV3CreateTaskOnWorkerCreatesSegmentBeforeRunning(t *testing.T)
 		}
 		return nil
 	}).Once()
-	cluster.EXPECT().CreateImportV3(int64(7), mock.Anything, int64(2), mock.Anything).Return(nil).Once()
+	cluster.EXPECT().CreateImportV3(int64(7), mock.MatchedBy(func(req *datapb.ImportTaskV3Request) bool {
+		return req.GetReadBasisBytes() == 1024
+	}), int64(2), mock.Anything).Return(nil).Once()
 
 	task.CreateTaskOnWorker(7, cluster, task.GetTaskResource())
 
@@ -398,15 +402,15 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskV3Type)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Maybe()
 
 	importMeta, err := NewImportMeta(ctx, catalog, nil, mt)
 	require.NoError(t, err)
@@ -426,10 +430,27 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 	_, err = addImportSegment(ctx, mt, 103, 998, 998, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateStatusOperator(103, commonpb.SegmentState_Dropped)))
+	droppedAt := mt.GetSegment(ctx, 103).GetDroppedAt()
+	require.NotZero(t, droppedAt)
+	// A flushed segment can still be importing. Keep both orphan IDs (102 and
+	// 104) across visits, but leave the committed segment (105) alone.
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 104, CollectionID: 2, PartitionID: 3, InsertChannel: "v0",
+		State: commonpb.SegmentState_Flushed, IsImporting: true,
+	})))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 105, CollectionID: 2, PartitionID: 3, InsertChannel: "v0",
+		State: commonpb.SegmentState_Flushed,
+	})))
+	// Only the V2 task's sorted segment list references this segment.
+	_, err = addImportSegment(ctx, mt, 106, 1, 11, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	require.NoError(t, err)
 
 	v3task := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, TaskId: 10, CollectionId: 2, SegmentId: 100}, importMeta, mt, nil)
 	require.NoError(t, importMeta.AddTask(ctx, v3task))
-	v2taskProto := &datapb.ImportTaskV2{JobID: 1, TaskID: 11, CollectionID: 2, SegmentIDs: []int64{101}}
+	v2taskProto := &datapb.ImportTaskV2{
+		JobID: 1, TaskID: 11, CollectionID: 2, SegmentIDs: []int64{101}, SortedSegmentIDs: []int64{106},
+	}
 	v2task := &Task{meta: mt, ImportMeta: importMeta}
 	v2task.Task.Store(v2taskProto)
 	require.NoError(t, importMeta.AddTask(ctx, v2task))
@@ -439,8 +460,15 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 101).GetState())
-	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 102).GetState())
+	for _, id := range []int64{102, 104} {
+		segment := mt.GetSegment(ctx, id)
+		require.Equal(t, commonpb.SegmentState_Dropped, segment.GetState(), "orphan %d", id)
+		require.NotZero(t, segment.GetDroppedAt(), "orphan %d", id)
+	}
 	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 103).GetState())
+	require.Equal(t, droppedAt, mt.GetSegment(ctx, 103).GetDroppedAt())
+	require.Equal(t, commonpb.SegmentState_Flushed, mt.GetSegment(ctx, 105).GetState())
+	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 106).GetState())
 }
 
 // TestImportTaskV3QueryRetryPreparesFreshRun pins the Retry branch of the query

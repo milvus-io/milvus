@@ -28,10 +28,9 @@ import (
 
 func TestNewAggregationFieldMap_GroupByInvalidField(t *testing.T) {
 	// GROUP BY query with an output field that's neither group_by column nor aggregate
-	countAggs, err := NewAggregate("count", 500, "count(*)", 0)
+	count, err := NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggs := make([]AggregateBase, len(countAggs))
-	copy(aggs, countAggs)
+	aggs := []LogicalAggregate{count}
 
 	_, err = NewAggregationFieldMap(
 		[]string{"category", "count(*)", "invalid_field"}, // "invalid_field" is not groupBy or agg
@@ -46,10 +45,9 @@ func TestNewAggregationFieldMap_GroupByInvalidField(t *testing.T) {
 
 func TestNewAggregationFieldMap_GlobalAggInvalidField(t *testing.T) {
 	// Global aggregation (no GROUP BY) with a regular column mixed in
-	countAggs, err := NewAggregate("count", 500, "count(*)", 0)
+	count, err := NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggs := make([]AggregateBase, len(countAggs))
-	copy(aggs, countAggs)
+	aggs := []LogicalAggregate{count}
 
 	_, err = NewAggregationFieldMap(
 		[]string{"count(*)", "int64"}, // "int64" is not an aggregate
@@ -63,10 +61,9 @@ func TestNewAggregationFieldMap_GlobalAggInvalidField(t *testing.T) {
 }
 
 func TestNewAggregationFieldMap_ValidGroupBy(t *testing.T) {
-	countAggs, err := NewAggregate("count", 500, "count(*)", 0)
+	count, err := NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggs := make([]AggregateBase, len(countAggs))
-	copy(aggs, countAggs)
+	aggs := []LogicalAggregate{count}
 
 	aggMap, err := NewAggregationFieldMap(
 		[]string{"category", "count(*)"},
@@ -80,10 +77,9 @@ func TestNewAggregationFieldMap_ValidGroupBy(t *testing.T) {
 }
 
 func TestNewAggregationFieldMap_ValidGlobalAgg(t *testing.T) {
-	countAggs, err := NewAggregate("count", 500, "count(*)", 0)
+	count, err := NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggs := make([]AggregateBase, len(countAggs))
-	copy(aggs, countAggs)
+	aggs := []LogicalAggregate{count}
 
 	aggMap, err := NewAggregationFieldMap(
 		[]string{"count(*)"},
@@ -95,10 +91,22 @@ func TestNewAggregationFieldMap_ValidGlobalAgg(t *testing.T) {
 	assert.Equal(t, "count(*)", aggMap.NameAt(0))
 }
 
-// TestComputeVarianceFromCountAndM2 covers [1, 2, 3, NULL] (count 3, M2 2),
+func finalizeTestColumns(op LogicalAggregate, cols ...*schemapb.FieldData) (*schemapb.FieldData, error) {
+	mapping, err := NewAggregationFieldMap([]string{op.OriginalName()}, nil, []LogicalAggregate{op})
+	if err != nil {
+		return nil, err
+	}
+	fields, err := mapping.Finalize(cols)
+	if err != nil {
+		return nil, err
+	}
+	return fields[0], nil
+}
+
+// TestVarianceFinalization covers [1, 2, 3, NULL] (count 3, M2 2),
 // an empty or all-NULL group (count 0), a singleton, 2 values and an M2 that
 // overflowed to +Inf.
-func TestComputeVarianceFromCountAndM2(t *testing.T) {
+func TestVarianceFinalization(t *testing.T) {
 	count := genEmptyLongFieldData(schemapb.DataType_Int64, []int64{3, 0, 1, 2, 2})
 	m2, err := genEmptyFieldDataByType(schemapb.DataType_Double)
 	require.NoError(t, err)
@@ -106,6 +114,12 @@ func TestComputeVarianceFromCountAndM2(t *testing.T) {
 	m2.GetScalars().GetDoubleData().Data = []float64{2, 0, 0, 0.5, inf}
 	m2.ValidData = []bool{true, false, true, true, true}
 
+	mean, err := genEmptyFieldDataByType(schemapb.DataType_Double)
+	require.NoError(t, err)
+	mean.GetScalars().GetDoubleData().Data = []float64{2, 0, 1, 1.5, 1}
+	finalize := func(op string, m2 *schemapb.FieldData) (*schemapb.FieldData, error) {
+		return finalizeTestColumns(newVarianceAggregate(op, 101, op), mean, count, m2)
+	}
 	nan := math.NaN()
 	for op, want := range map[string][]float64{
 		"var_pop":     {2.0 / 3, nan, 0, 0.25, inf},
@@ -113,7 +127,7 @@ func TestComputeVarianceFromCountAndM2(t *testing.T) {
 		"stddev_pop":  {math.Sqrt(2.0 / 3), nan, 0, 0.5, inf},
 		"stddev_samp": {1, nan, nan, math.Sqrt(0.5), inf},
 	} {
-		res, err := ComputeVarianceFromCountAndM2(op, count, m2)
+		res, err := finalize(op, m2)
 		require.NoError(t, err)
 		require.Equal(t, schemapb.DataType_Double, res.GetType())
 		got := res.GetScalars().GetDoubleData().GetData()
@@ -128,14 +142,14 @@ func TestComputeVarianceFromCountAndM2(t *testing.T) {
 
 	for _, bad := range []float64{-1, nan} {
 		m2.GetScalars().GetDoubleData().Data[0] = bad
-		_, err = ComputeVarianceFromCountAndM2("var_pop", count, m2)
+		_, err = finalize("var_pop", m2)
 		require.ErrorContains(t, err, "invalid variance state", "m2 %v", bad)
 	}
 	m2.GetScalars().GetDoubleData().Data[0] = 2
 	m2.ValidData[0] = false
-	_, err = ComputeVarianceFromCountAndM2("var_pop", count, m2)
+	_, err = finalize("var_pop", m2)
 	require.ErrorContains(t, err, "invalid variance state")
-	_, err = ComputeVarianceFromCountAndM2("var_pop", count, count)
+	_, err = finalize("var_pop", count)
 	require.ErrorContains(t, err, "invalid variance state")
 }
 
@@ -148,7 +162,7 @@ func TestAggregationFieldMapFinalize(t *testing.T) {
 	vp, err := NewAggregate(kVarPop, 101, "var_pop(x)", schemapb.DataType_Double)
 	require.NoError(t, err)
 	fields := []string{"var_pop(x)", "avg(x)", "var_pop(x)", "avg(x)"}
-	fieldMap, err := NewAggregationFieldMap(fields, nil, append(vp, avg...))
+	fieldMap, err := NewAggregationFieldMap(fields, nil, []LogicalAggregate{vp, avg})
 	require.NoError(t, err)
 	double := func(v float64) *schemapb.FieldData {
 		fd, err := genEmptyFieldDataByType(schemapb.DataType_Double)
@@ -158,7 +172,7 @@ func TestAggregationFieldMapFinalize(t *testing.T) {
 	}
 	long := func(v int64) *schemapb.FieldData { return genEmptyLongFieldData(schemapb.DataType_Int64, []int64{v}) }
 	// var_pop of {1, 3}: mean 2, count 2, m2 2. avg: sum 4, count 2.
-	cols := []*schemapb.FieldData{double(2), long(2), double(2), double(4), long(2)}
+	cols := []*schemapb.FieldData{double(2), long(2), double(2), double(4)}
 	out, err := fieldMap.Finalize(cols)
 	require.NoError(t, err)
 	require.Len(t, out, 4)
@@ -167,9 +181,9 @@ func TestAggregationFieldMapFinalize(t *testing.T) {
 		require.InDelta(t, want, out[i].GetScalars().GetDoubleData().GetData()[0], 1e-15, fields[i])
 	}
 
-	// A plan that was not deduplicated gives var_pop(x) 6 columns.
-	fieldMap, err = NewAggregationFieldMap([]string{"var_pop(x)"}, nil, append(vp, vp...))
-	require.NoError(t, err)
-	_, err = fieldMap.Finalize(append(cols[:3:3], cols[:3]...))
-	require.ErrorContains(t, err, "has 6 state columns")
+	_, err = fieldMap.Finalize(append(cols, long(2)))
+	require.ErrorContains(t, err, "column count")
+	// Repeated output fields should only have one logical declaration.
+	_, err = NewAggregationFieldMap([]string{"var_pop(x)"}, nil, []LogicalAggregate{vp, vp})
+	require.ErrorContains(t, err, "duplicate aggregate plan")
 }

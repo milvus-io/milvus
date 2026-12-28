@@ -57,7 +57,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -1034,13 +1033,6 @@ func TestProxy(t *testing.T) {
 	assert.NoError(t, err)
 	proxy.SetMixCoordClient(rootCoordClient)
 	mlog.Info(context.TODO(), "Proxy set mix coordinator client")
-
-	mockShardMgr := shardclient.NewMockShardClientManager(t)
-	mockShardMgr.EXPECT().SetClientCreatorFunc(mock.Anything).Return().Maybe()
-	proxy.shardMgr = mockShardMgr
-
-	proxy.SetQueryNodeCreator(shardclient.DefaultQueryNodeClientCreator)
-	mlog.Info(context.TODO(), "Proxy set query coordinator client")
 
 	proxy.UpdateStateCode(commonpb.StateCode_Initializing)
 	err = proxy.Init()
@@ -2115,52 +2107,6 @@ func TestProxy(t *testing.T) {
 		resp, err := proxy.Search(ctx, req)
 		assert.NoError(t, err)
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.Status.ErrorCode)
-	})
-
-	t.Run("calculate distance", func(t *testing.T) {
-		opLeft := &milvuspb.VectorsArray{
-			Array: &milvuspb.VectorsArray_DataArray{
-				DataArray: &schemapb.VectorField{
-					Dim: int64(dim),
-					Data: &schemapb.VectorField_FloatVector{
-						FloatVector: &schemapb.FloatArray{
-							Data: testutils.GenerateFloatVectors(nq, dim),
-						},
-					},
-				},
-			},
-		}
-
-		opRight := &milvuspb.VectorsArray{
-			Array: &milvuspb.VectorsArray_DataArray{
-				DataArray: &schemapb.VectorField{
-					Dim: int64(dim),
-					Data: &schemapb.VectorField_FloatVector{
-						FloatVector: &schemapb.FloatArray{
-							Data: testutils.GenerateFloatVectors(nq, dim),
-						},
-					},
-				},
-			},
-		}
-
-		// resp, err := proxy.CalcDistance(ctx, &milvuspb.CalcDistanceRequest{
-		_, err := proxy.CalcDistance(ctx, &milvuspb.CalcDistanceRequest{
-			Base:    nil,
-			OpLeft:  opLeft,
-			OpRight: opRight,
-			Params: []*commonpb.KeyValuePair{
-				{
-					Key:   common.MetricTypeKey,
-					Value: metric.L2,
-				},
-			},
-		})
-		assert.NoError(t, err)
-		// assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		// TODO(dragondriver): compare distance
-
-		// TODO(dragondriver): use primary key to calculate distance
 	})
 
 	t.Run("get dd channel", func(t *testing.T) {

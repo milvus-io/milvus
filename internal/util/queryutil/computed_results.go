@@ -152,6 +152,8 @@ func computedScalarLength(sf *schemapb.ScalarField) (int, schemapb.DataType) {
 		return len(sf.GetIntData().GetData()), schemapb.DataType_Int32
 	case *schemapb.ScalarField_LongData:
 		return len(sf.GetLongData().GetData()), schemapb.DataType_Int64
+	case *schemapb.ScalarField_TimestamptzData:
+		return len(sf.GetTimestamptzData().GetData()), schemapb.DataType_Timestamptz
 	case *schemapb.ScalarField_FloatData:
 		return len(sf.GetFloatData().GetData()), schemapb.DataType_Float
 	case *schemapb.ScalarField_DoubleData:

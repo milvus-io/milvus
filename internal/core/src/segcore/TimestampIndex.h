@@ -22,6 +22,15 @@ inline constexpr int64_t kTimestampIndexSliceRows = 4096;
 
 class TimestampIndex {
  public:
+    static TimestampIndex
+    Constant(int64_t size, Timestamp value) {
+        // Equal bounds let get_active_range answer without any slice metadata.
+        TimestampIndex index;
+        index.size_ = size;
+        index.min_timestamp_ = index.max_timestamp_ = value;
+        return index;
+    }
+
     void
     set_length_meta(std::vector<int64_t> lengths);
 

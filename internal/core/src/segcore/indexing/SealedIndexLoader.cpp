@@ -36,7 +36,6 @@
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LocalFileIOPool.h"
-#include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/artifact/LoadOptions.h"
@@ -81,9 +80,8 @@ MakeRemoteSource(const index::IndexFamily& requested_family,
             storage::ArtifactStorageNamespace::Index,
             layout);
     }
-    const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
     return folly::coro::blockingWait(folly::coro::co_withExecutor(
-        storage::ResolveLoadExecutor({}, options.op_ctx, priority),
+        storage::ResolveLoadExecutor({}, options.op_ctx),
         storage::V1RemoteSource::OpenAsync(
             context,
             remote_paths,
@@ -104,9 +102,10 @@ SealedIndexLoader::SealedIndexLoader(
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
       config_(std::move(config)),
-      index_key_(fmt::format("seg_{}_si_{}",
+      index_key_(fmt::format("seg_{}_si_{}_{}",
                              load_index_info->segment_id,
-                             load_index_info->field_id)),
+                             load_index_info->field_id,
+                             load_index_info->index_id)),
       index_load_info_({load_index_info->enable_mmap,
                         load_index_info->mmap_dir_path,
                         load_index_info->field_type,
@@ -151,7 +150,6 @@ SealedIndexLoader::SealedIndexLoader(
             .value_or(0));
     const auto& token = metadata_ctx.ctx.cancellation_token;
     storage::ThrowIfCancelled(token, "inspect sealed index metadata");
-    const auto priority = milvus::ResolveLoadPriority(&metadata_ctx.ctx);
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
             milvus::storage::LoadAsyncReadEnabled());
@@ -200,7 +198,8 @@ SealedIndexLoader::SealedIndexLoader(
             config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
-        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE) &&
+        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
+         index_type_ == index::BSI_INDEX_TYPE) &&
         !IsVectorDataType(index_load_info_.field_type);
     storage::LoadOptions metadata_options;
     metadata_options.op_ctx = &metadata_ctx.ctx;
@@ -235,8 +234,7 @@ SealedIndexLoader::SealedIndexLoader(
         if (*file_manager_context_.use_async_load) {
             resolved_family =
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveLoadExecutor(
-                        {}, &metadata_ctx.ctx, priority),
+                    storage::ResolveLoadExecutor({}, &metadata_ctx.ctx),
                     index::ResolveLoadFamilyAsync(
                         adapted.family, *source, config_)));
         } else {
@@ -263,8 +261,7 @@ SealedIndexLoader::SealedIndexLoader(
         const bool is_compatible_nested =
             *file_manager_context_.use_async_load
                 ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                      storage::ResolveLoadExecutor(
-                          {}, &metadata_ctx.ctx, priority),
+                      storage::ResolveLoadExecutor({}, &metadata_ctx.ctx),
                       folly::coro::co_withCancellation(token,
                                                        std::move(check))))
                 : folly::coro::blockingWait(std::move(check));
@@ -310,8 +307,7 @@ SealedIndexLoader::SealedIndexLoader(
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
                     storage::ResolveLoadExecutor(
                         storage::LocalFileIOPool::GetInstance().GetExecutor(),
-                        &metadata_ctx.ctx,
-                        priority),
+                        &metadata_ctx.ctx),
                     index::LegacyScalarIndexLoadResourceAsync(
                         index_load_info_.field_type,
                         index_load_info_.index_size,
@@ -353,8 +349,7 @@ SealedIndexLoader::SealedIndexLoader(
             folly::coro::blockingWait(folly::coro::co_withExecutor(
                 storage::ResolveLoadExecutor(
                     storage::LocalFileIOPool::GetInstance().GetExecutor(),
-                    &metadata_ctx.ctx,
-                    priority),
+                    &metadata_ctx.ctx),
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,
                     Family() == index::families::kVectorDisk,
@@ -437,7 +432,8 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
             config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
-        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE) &&
+        (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
+         index_type_ == index::BSI_INDEX_TYPE) &&
         !IsVectorDataType(index_load_info_.field_type);
     const auto loader_entry =
         milvus::index::LoaderRegistry::Instance().Lookup(Family());

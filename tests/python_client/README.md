@@ -284,9 +284,12 @@ bundle after complete snapshot/provenance/blob/GT validation and atomic
 publication. Generation failures, interrupted preparation and missing or
 invalid dependencies fail setup explicitly for all workers. Each new run
 regenerates the tables and reader GT; no previously generated data bundle
-is reused. `generation.log` and `status.json` in that run's `paimon-*`
-workspace record preparation output, duration and the generated content hash.
+is reused. The run's `paimon-*` workspace contains `status.json` with the
+preparation state and, on success, the duration and generated content hash.
 The hash protects sharing within this run and is not tied to an older ZIP.
+The generator writes its full output to `generation.log` in that workspace
+or to `$CI_LOG_PATH/paimon-<run-id>-generation.log` when CI collects logs.
+Workers and retries include the log tail when reporting a generation failure.
 
 Run from `tests/python_client`:
 

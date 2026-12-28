@@ -86,6 +86,16 @@ const (
 	SegmentChangeSourceCDCReplicated
 )
 
+// PreservesLogicalData reports whether publication only replaces the physical layout.
+func (s SegmentChangeSource) PreservesLogicalData() bool {
+	switch s {
+	case SegmentChangeSourceSortCompaction, SegmentChangeSourceMixCompaction, SegmentChangeSourceClustering, SegmentChangeSourceForceMerge, SegmentChangeSourceStorageVersion:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s SegmentChangeSource) String() string {
 	switch s {
 	case SegmentChangeSourceImportJob:

@@ -28,15 +28,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// executeSnapshotSharedRead shares prepared row masks only within this execution.
+// submitSnapshotReaders shares prepared row masks only within this execution.
 // The first runnable pool worker admits memory and folds deletes before any data
 // reader starts. Workers drain a common file queue; even one admitted worker can
 // finish the task without waiting for more execution-pool slots.
-func executeSnapshotSharedRead(ctx context.Context, task Task, manager TaskManager, fileCount int,
+func submitSnapshotReaders(ctx context.Context, cancel context.CancelCauseFunc, task Task, fileCount int,
 	load func(context.Context, int64, int64) (*binlog.SnapshotL0Deletes, error),
 	read func(context.Context, int, int64, int64, *binlog.SnapshotL0Deletes) error,
 ) []*conc.Future[any] {
-	ctx, cancel := context.WithCancelCause(ctx)
 	pool := GetExecPool()
 	workers := min(fileCount, pool.Cap())
 	budget := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
@@ -121,6 +120,17 @@ func executeSnapshotSharedRead(ctx context.Context, task Task, manager TaskManag
 			}
 		}))
 	}
+	return futures
+}
+
+// PreImport has no output writers. Import joins these same workers in
+// importOutputs.finish before draining its writes and publishing failure.
+func (t *PreImportTask) executeSnapshotSharedRead(ctx context.Context, fileCount int,
+	load func(context.Context, int64, int64) (*binlog.SnapshotL0Deletes, error),
+	read func(context.Context, int, int64, int64, *binlog.SnapshotL0Deletes) error,
+) []*conc.Future[any] {
+	ctx, cancel := context.WithCancelCause(ctx)
+	futures := submitSnapshotReaders(ctx, cancel, t, fileCount, load, read)
 	// AwaitAll returns on the first error. BlockOnAll also waits for every
 	// sibling to close its reader, so the returned future covers cleanup.
 	return []*conc.Future[any]{conc.Go(func() (any, error) {
@@ -130,7 +140,7 @@ func executeSnapshotSharedRead(ctx context.Context, task Task, manager TaskManag
 			err = cause
 		}
 		if err != nil {
-			manager.Update(task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
+			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
 		}
 		return nil, err
 	})}

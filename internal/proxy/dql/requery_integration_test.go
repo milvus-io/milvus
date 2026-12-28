@@ -24,7 +24,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
@@ -32,9 +31,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -43,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // TestSearchTask_Requery exercises the requeryOperator: it builds a requery
@@ -80,7 +78,8 @@ func TestSearchTask_Requery(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"_default": UniqueID(1)}, nil)
 	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, nil)
 
-	node := &namespaceRequeryMockNode{}
+	legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
+	node := &namespaceRequeryMockNode{client: &fakeLegacyViewQueryClient{legacy: legacy}}
 
 	t.Run("Test normal", func(t *testing.T) {
 		resultIDs := &schemapb.IDs{
@@ -114,13 +113,12 @@ func TestSearchTask_Requery(t *testing.T) {
 			},
 			schema:                 schema,
 			resolvedDBName:         canonicalDB,
+			queryViewPlans:         []queryclient.ShardPlan{{}},
 			resolvedCollectionName: collection,
 			tr:                     timerecord.NewTimeRecorder("search"),
 			node:                   node,
 			translatedOutputFields: outputFields,
-			queryChannelsNode:      typeutil.NewConcurrentMap[string, int64](),
 		}
-		qt.queryChannelsNode.Insert("mock_qn", 1)
 		require.False(t, qt.IsSubTask())
 
 		// The requery query task is executed on the host node's QueryRunner.
@@ -130,6 +128,9 @@ func TestSearchTask_Requery(t *testing.T) {
 			require.Equal(t, metrics.ReQueryLabel, queryTask.GetQueryLabel())
 			require.True(t, queryTask.ReQuery())
 			require.True(t, queryTask.IsSubTask())
+			queryTask.schema = queryTask.boundReadSchema
+			require.NoError(t, queryTask.Execute(ctx))
+			require.Equal(t, []queryclient.ShardPlan{{}}, legacy.lastQuery.Plans)
 			require.Equal(t, canonicalDB, queryTask.Request().GetDbName())
 			require.Equal(t, collection, queryTask.Request().GetCollectionName())
 			pinnedID, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryTask.Request().GetQueryParams())
@@ -210,9 +211,7 @@ func TestSearchTask_Requery(t *testing.T) {
 			tr:                     timerecord.NewTimeRecorder("search"),
 			node:                   node,
 			translatedOutputFields: outputFields,
-			queryChannelsNode:      typeutil.NewConcurrentMap[string, int64](),
 		}
-		qt.queryChannelsNode.Insert("mock_qn", 1)
 
 		mockTestTo(t, (*namespaceRequeryMockNode).ExecuteQuery, func(_ *namespaceRequeryMockNode, _ context.Context, _ taskmodel.Task, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 			return nil, segcore.StorageCost{}, errors.New("mock requery failure")
@@ -310,9 +309,7 @@ func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
 }
 
 // TestSearchTask_ErrExecute exercises the error propagation of SearchTask
-// execution. The shard dispatch is stubbed at the lb level: Execute runs the
-// workload, whose Exec invokes the query node client; each scenario returns a
-// different failure and verifies the surfaced error.
+// execution through the QueryView client.
 func TestSearchTask_ErrExecute(t *testing.T) {
 	ctx := context.TODO()
 	collectionName := t.Name() + funcutil.GenRandomStr()
@@ -337,16 +334,7 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollID: collectionID, Schema: schemaInfo}, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"_default": 1}, nil)
 
-	qn := getQueryNodeClient()
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(qn, nil).Maybe()
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"mock_qn"}, nil).Maybe()
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]shardclient.NodeInfo{
-		{NodeID: 1, Address: "mock_qn", Serviceable: true},
-	}, nil).Maybe()
-	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-	lb := shardclient.NewMockLBPolicy(t)
-
+	legacy := &fakeLegacyQueryClient{}
 	task := &SearchTask{
 		baseTask:  baseTask{MetaCache: cache},
 		Condition: NewTaskCondition(ctx),
@@ -371,8 +359,7 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 			Nq:             1,
 			DslType:        commonpb.DslType_BoolExprV1,
 		},
-		lb:             lb,
-		shardClientMgr: mgr,
+		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
 	}
 	for i := 0; i < len(fieldName2Types); i++ {
 		task.OutputFieldsId[i] = int64(common.StartOfUserFieldID + i)
@@ -388,25 +375,13 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 		assert.NoError(t, task.PreExecute(ctx))
 	}
 
-	// stub shard dispatch: Execute runs the workload against the mock qn and
-	// propagates the query node error back through lb.
-	lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "mock_qn")
-		}).Maybe()
-	lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Return().Maybe()
+	legacy.err = context.Canceled
+	cancelErr := task.Execute(ctx)
+	require.True(t, errors.Is(cancelErr, context.Canceled))
+	require.Equal(t, merr.CanceledCode, merr.Code(cancelErr))
 
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(nil, errors.New("mock error")).Once()
-	assert.Error(t, task.Execute(ctx))
-
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{
-		Status: merr.Status(merr.ErrChannelNotAvailable),
-	}, nil).Once()
-	err := task.Execute(ctx)
-	assert.ErrorIs(t, err, merr.ErrChannelNotAvailable)
-
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{
-		Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_UnexpectedError},
-	}, nil).Once()
-	assert.Error(t, task.Execute(ctx))
+	for _, cause := range []error{merr.ErrChannelNotAvailable, merr.ErrServiceInternal} {
+		legacy.err = cause
+		require.ErrorIs(t, task.Execute(ctx), cause)
+	}
 }

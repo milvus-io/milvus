@@ -49,6 +49,17 @@ func init() {
 // when some retirable error occurs, it will record it as `RetryLabel` instead of failure one
 // when other interceptor rejects the request, it will record it as `RejectedLabel`
 func UnaryRequestStatsInterceptor(ctx context.Context, req any, rpcInfo *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return unaryRequestStats(ctx, req, rpcInfo, handler, true)
+}
+
+// unaryRequestStatsWithoutLatencyInterceptor records ProxyFunctionCall and
+// failure logs for in-process ExecuteDQL child Search attempts without adding
+// samples to the standalone gRPC entry latency histogram.
+func unaryRequestStatsWithoutLatencyInterceptor(ctx context.Context, req any, rpcInfo *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return unaryRequestStats(ctx, req, rpcInfo, handler, false)
+}
+
+func unaryRequestStats(ctx context.Context, req any, rpcInfo *grpc.UnaryServerInfo, handler grpc.UnaryHandler, recordLatency bool) (interface{}, error) {
 	methodTag := FullMethodName2Tag(rpcInfo.FullMethod)
 	db, _ := requestutil.GetDbNameFromRequest(req)
 	collection, _ := requestutil.GetCollectionNameFromRequest(req)
@@ -60,30 +71,7 @@ func UnaryRequestStatsInterceptor(ctx context.Context, req any, rpcInfo *grpc.Un
 
 	start := time.Now()
 	resp, err := handler(ctx, req)
-	label, cause := requestutil.ParseMetricLabel(resp, err)
-
-	resourceGroup := requestMetrics.ResourceGroup()
-	// Attribute total and outcome together, after the hook has selected an RG.
-	metrics.ProxyFunctionCall.WithLabelValues(
-		strconv.FormatInt(paramtable.GetNodeID(), 10),
-		methodTag,
-		metrics.TotalLabel,
-		metrics.CauseNA,
-		dbName,
-		collectionName,
-		resourceGroup,
-	).Inc()
-
-	// set metrics for state code
-	metrics.ProxyFunctionCall.WithLabelValues(
-		strconv.FormatInt(paramtable.GetNodeID(), 10),
-		methodTag,
-		label,
-		cause,
-		dbName,
-		collectionName,
-		resourceGroup,
-	).Inc()
+	label, cause := requestMetrics.Record(methodTag, dbName, collectionName, resp, err)
 
 	// Mirror the metric's cause into the logs so a failed request can be
 	// filtered by error_type the same way the metric is. System failures are
@@ -108,13 +96,15 @@ func UnaryRequestStatsInterceptor(ctx context.Context, req any, rpcInfo *grpc.Un
 		}
 	}
 
-	// set metrics for latency
-	metrics.ProxyGRPCLatency.WithLabelValues(
-		strconv.FormatInt(paramtable.GetNodeID(), 10),
-		methodTag,
-		label,
-		cause,
-	).Observe(float64(time.Since(start).Milliseconds()))
+	if recordLatency {
+		// set metrics for latency
+		metrics.ProxyGRPCLatency.WithLabelValues(
+			strconv.FormatInt(paramtable.GetNodeID(), 10),
+			methodTag,
+			label,
+			cause,
+		).Observe(float64(time.Since(start).Milliseconds()))
+	}
 
 	return resp, err
 }

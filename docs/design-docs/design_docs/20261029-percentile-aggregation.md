@@ -18,7 +18,7 @@ Proxy obtains a QueryView plan for each shard. In the first scan, each
 segment sorts its matching values and builds an equal-depth summary.
 Proxy can return an approximate observed value from those summaries. When
 an exact result needs more values, Proxy reuses the same shard plans for a
-second scan and reconstructs the required ranks from candidates and counts.
+candidate scan and reconstructs the required ranks from candidates and counts.
 
 This reduces the values collected by upstream reducers without retaining
 complete sample arrays between RPCs. It does not eliminate the first round's
@@ -47,9 +47,9 @@ must define its own population, such as ANN candidates or returned hits;
 percentiles over those populations must not be presented as percentiles over
 all records matching the scalar filter.
 
-The input types covered here are direct Int8, Int16, Int32, Int64, Float, and
-Double fields. This proposal does not add aggregation-result pagination through
-Query iterator.
+The input types covered here are direct Int8, Int16, Int32, Int64, Float,
+Double, and Timestamptz fields. This proposal does not add aggregation-result
+pagination through Query iterator.
 
 ## Public interface and result contract
 
@@ -65,16 +65,22 @@ client.query(
         "service",
         "percentile_cont(latency_ms, 0.95)",
         "percentile_disc(latency_ms, 0.95)",
-        "approx_percentile(latency_ms, 0.95)",
+        "approx_percentile(latency_ms, 0.95, 512)",
     ],
 )
 ```
 
 Omitting `group_by_fields` requests a global aggregate. SDK and REST Query
 entry points will expose the same expressions, grouping semantics, and result types.
-Each expression accepts one finite numeric constant `p` in `[0, 1]`. Multiple
-expressions can request different percentiles of the same field; arrays of
-percentiles and arbitrary input expressions are outside this interface.
+Each expression accepts one finite numeric constant `p` in `[0, 1]`, parsed
+as Double. Rank positions use double-precision arithmetic. Floating-point
+rounding can affect which rank is selected near an integer boundary.
+`approx_percentile(field, p[, buckets])` accepts an optional integer bucket
+count in `[1, 65536]`. All percentile expressions on the same input field
+share the explicitly specified count, or `common.percentile.defaultBuckets`
+(default `1024`) if none specifies one. Different explicit counts for the same
+field return a parameter error. Different fields can use different counts.
+Arrays of percentiles and arbitrary input expressions are outside this interface.
 
 If a request includes `percentile_cont` or `percentile_disc`, Proxy rejects
 a filter containing `random_sample()` with a parameter error before execution.
@@ -86,9 +92,9 @@ including duplicates. All ranks below are one-based.
 
 | Expression | Definition | Return type |
 |---|---|---|
-| `percentile_cont(field, p)` | R-7: `h = 1 + p * (N - 1)`, `i = floor(h)`, `j = ceil(h)`, `f = h - i`; return `(1 - f) * x[i] + f * x[j]`. | Double |
-| `percentile_disc(field, p)` | Return `x[max(1, ceil(p * N))]`. | Input numeric type |
-| `approx_percentile(field, p)` | Use the discrete target rank and return the first-round estimate defined below. | Input numeric type |
+| `percentile_cont(field, p)` | R-7: `h = p * (N - 1)`, `i = 1 + floor(h)`, `j = 1 + ceil(h)`, `f = h - floor(h)`. Return `(1 - f) * x[i] + f * x[j]`. | Double for numeric inputs, Timestamptz for Timestamptz inputs |
+| `percentile_disc(field, p)` | Return `x[max(1, ceil(p * N))]`. | Input type |
+| `approx_percentile(field, p[, buckets])` | Use the discrete target rank and return the first-round estimate defined below. | Input type |
 
 The result rules are:
 
@@ -97,24 +103,34 @@ The result rules are:
    target field contains no valid samples. A group must not disappear solely
    because its percentile input is all NULL.
 3. At `p = 0` and `p = 1`, use the exact minimum and maximum from the first
-   round. With one valid sample, all three expressions return that value,
-   converted to Double for `percentile_cont`.
+   round. With one valid sample, all three expressions return that value
+   using their declared return type.
 4. Preserve integer values for sorting, summary boundaries, and candidates.
-   Only the continuous result is converted to Double. All integers in
-   `[-2^53, 2^53]` are exactly representable as Double; larger integers can
-   round, for example `2^53 + 1` becomes `2^53`.
+   Numeric continuous results are converted to Double. All integers in
+   `[-2^53, 2^53]` are exactly representable as Double. Larger integers can
+   round, for example `2^53 + 1` becomes `2^53`. Timestamptz values are ordered
+   and interpolated as UTC microseconds. A continuous timestamp result rounds
+   to the nearest microsecond, with half-microsecond ties rounded toward the
+   later instant. Timestamp results use the query's time zone formatting.
 5. Preserve Milvus's finite-number constraint: NaN and positive or negative
    infinity cause an error, rather than being silently skipped.
-6. ORDER BY in an aggregate query can reference grouping columns, not
-   percentile or other aggregate expressions. Required contributions to a
-   returned group must be merged before producing its percentile.
+6. A grouped query can order by grouping columns or finalized aggregate
+   expressions, including percentiles. For a percentile sort key, merge
+   each group's contributions and determine its sort value before ranking.
+   Defer other percentiles until the page is known. See
+   [grouped ordering](20261208-grouped-query-order-by-count.md#percentile-ordering).
 7. Invalid fields, types, or percentiles return an explicit error. A failed
    request returns neither partial answers nor a fabricated zero, and exact
    requests never fall back automatically to approximate results.
 
-## Two-round algorithm
+## Summary and candidate scans
 
-Planning precedes both scans. For each shard, Proxy calls `GetQueryPlan` on the
+A query normally uses one summary round and up to one candidate round.
+A grouped query with different exact sort and output percentiles can use
+two candidate rounds, one for ranking and one for the selected page.
+The diagram shows one candidate round. Both reuse the same original plans.
+
+Planning precedes all scans. For each shard, Proxy calls `GetQueryPlan` on the
 StreamingNode (SN) that owns its primary WAL. It uses the plan to dispatch
 `QueryOnView` directly to the SN query executor for growing segments and to
 the assigned Worker QueryNodes (QNs) for sealed segments. Each executor
@@ -156,8 +172,8 @@ flowchart TD
 
 The unit of calculation is one **group and input field**. For this unit,
 segment `i` has `n_i` valid samples, `N = sum(n_i)`, and `M` is the number of
-nonempty segment summaries. `M` is not the number of QueryNodes. The server
-selects a positive bucket count `B` for the request.
+nonempty segment summaries. `M` is not the number of QueryNodes. The bucket
+count `B` is resolved per input field and applies to every group and segment.
 
 Each segment sorts its valid samples, then divides them by sorted position
 using cuts `e_j = ceil(j * n_i / B)`, for `j = 0, ..., B`. Each nonempty
@@ -171,7 +187,13 @@ minimum, and maximum. Group existence is preserved even when the target
 field has no valid samples.
 
 SN and Worker QNs concatenate local summaries, preserving their segment
-identity and bucket order. Proxy associates each reply with its shard plan.
+identity and bucket order. Proxy attaches a percentile merge rule to each shared summary and to each
+rescan aggregate using the positions of that scan. The percentile operator
+reads borrowed ARRAY cells and owns summary
+encoding and candidate-record packing. Proxy retains opaque batch states
+until it knows which groups need each percentile, then invokes the percentile
+batch finalizer.
+Proxy associates each reply with its shard plan.
 The bounds use the original segment summaries without recompression.
 All requested percentiles of the same input field share a summary. Other
 aggregate states can accompany the first round and are not counted again
@@ -181,20 +203,22 @@ during the second scan.
 
 For each bucket, let `prev` be the preceding nonempty bucket's maximum in the
 same segment, or negative infinity for the first bucket. Every sample in the
-bucket lies between `prev` and `b`, inclusive. From the summaries, define:
+bucket lies between `prev` and `b`, inclusive. The maximum `b` is itself a
+sample, so at most `s - 1` samples of the bucket are at or below a `v < b`.
+From the summaries, define:
 
 ```text
 L(v) = sum(s for buckets with b <= v)
-U(v) = sum(s for buckets with prev <= v)
+U(v) = L(v) + sum(s - 1 for buckets with prev <= v < b)
 ```
 
 Thus `L(v) <= count(x <= v) <= U(v)`. If `C` is the sorted set of distinct
 bucket maxima, `L` and `U` are constant between consecutive members of `C`.
-Define:
+At most one bucket per segment has `prev <= v < b`. Define:
 
 ```text
-Delta = sum(ceil(n_i / B))
-U(v) - L(v) <= Delta <= N / B + M
+Delta = sum(ceil(n_i / B) - 1)
+U(v) - L(v) <= Delta < N / B
 ```
 
 An exact discrete percentile requires rank `k = max(1, ceil(p * N))`.
@@ -210,27 +234,30 @@ omega = smallest v in C with L(v) >= k_high
 Then `alpha <= x[k_low] <= x[k_high] <= omega`. Handle `N = 0` and the
 minimum/maximum shortcuts before requesting a second round.
 
+The same rules bound the value at each required rank separately. When the two
+bounds of every required rank meet, the summaries already determine the exact
+result and no second round is needed. This is always the case when no segment
+has more than `B` valid samples in the group, because `U = L`.
+
 ### Approximate result
 
 For `approx_percentile`, locate `alpha` using the discrete target rank
 `k = max(1, ceil(p * N))`. Return `alpha`, or the global minimum if `alpha`
 is negative infinity. The result is an observed value, with no interpolation.
 
-For finite `alpha`, `alpha <= x[k]`, and there exists a rank
-`r` in `[max(1, k - Delta), k]` for which `alpha = x[r]`. Equivalently, the distance
+The returned value is at most `x[k]`, and there exists a rank
+`r` in `[max(1, k - Delta), k]` for which it equals `x[r]`. Equivalently, the distance
 from `k` to the duplicate-value rank interval of the returned value is at
 most `Delta`. The normalized bound is:
 
 ```text
-rank_error / N <= Delta / N <= 1 / B + M / N
+rank_error / N <= Delta / N < 1 / B
 ```
 
-The same worst-case bound applies to every `p`; actual errors can differ.
-Relating the integer target rank back to the nominal discrete proportion `p` adds
-at most `1 / N` for rounding. This is a deterministic discrete-rank guarantee,
-not a relative numeric-value error guarantee or an approximation contract for
-R-7 interpolation. The estimate can undershoot the exact discrete value; it
-can also equal it.
+The same worst-case bound applies to every selected target rank `k` and does
+not depend on the number of segments; actual errors can differ. This is a
+deterministic discrete-rank guarantee. The estimate can undershoot or equal
+the discrete value at `k`.
 
 Approximate-only requests finish after the first round. If a request also
 contains exact percentiles, keep its approximate results and return the whole
@@ -287,17 +314,17 @@ Continuous P50 has `h = 8.5`, so it needs ranks
 
 | Boundary `v` | `L(v)` | `U(v)` |
 |---|---:|---:|
-| 20 | 2 | 6 |
-| 25 | 6 | 10 |
-| 45 | 8 | 12 |
-| 60 | 10 | 14 |
+| 20 | 2 | 4 |
+| 25 | 6 | 8 |
+| 45 | 8 | 10 |
+| 60 | 10 | 12 |
 
 The first boundary where `U` reaches rank 8 is 25; the first where `L`
 reaches rank 9 is 60. Hence `alpha = 25`, `omega = 60`, and
-`Delta = ceil(8/4) + ceil(8/4) = 4`.
+`Delta = (ceil(8/4) - 1) + (ceil(8/4) - 1) = 2`.
 
 The approximate branch returns 25. In the original data, 25 occupies ranks
-4 through 6, so its distance from target rank 8 is 2, within the bound of 4.
+4 through 6, so its distance from target rank 8 is 2, which is the bound.
 For the exact branch, Proxy sends `[25, 60]` back to those two executors
 with the original `ShardPlan`. Their replies give the following counts and values:
 
@@ -325,7 +352,7 @@ selections. Alongside the plans, it keeps the read schema, resolved partitions,
 filter, grouping and input fields, and the collection and entity TTL cutoffs
 used for the first scan. Recomputing a cutoff could expire a row between scans.
 
-**Rescan on the retained plans.** Round 2 follows the same dispatch pattern
+**Rescan on the retained plans.** Each candidate round follows the same dispatch pattern
 as QueryView requery. Proxy calls `QueryOnView` for the original work nodes with
 the same view version, MVCC and selection. The request adds the candidate
 intervals for each group. Worker QNs apply the original selection within the
@@ -337,9 +364,9 @@ can be released as soon as the first-round summaries are built.
 **Retry at the scope of the result already computed.** Before Proxy has
 computed global bounds, the query client can discard a failed shard's partial
 results and replan that shard on a retryable error. Once the bounds exist,
-publishing a newer view does not interrupt round 2 while the original version
+publishing a newer view does not interrupt a rescan while the original version
 remains servable. If any shard's retained view is missing or invalidated
-during round 2, Proxy cancels the attempt and discards every shard's summaries,
+during either rescan, Proxy cancels the attempt and discards every shard's summaries,
 the global bounds, and any candidates already received. It replans all shards
 and restarts round 1 within the original deadline and retry budget. Replanning
 just the failed shard could combine values from a new population with old bounds.
@@ -351,6 +378,10 @@ query error policy. Non-retryable failures, cancellation, timeout, exhausted
 retries and output overflow return an error to the caller.
 
 ## Resource boundaries
+
+Proxy checks [the percentile calculation limit](20261208-grouped-query-order-by-count.md#percentile-calculation-limit)
+before finalizing the query. `common.percentile.maxCells` defaults to 1,000,000
+values across sort keys and the result page combined.
 
 For one group and one 8-byte numeric field, a summary pair contains an
 8-byte boundary and an 8-byte count. With at most `B` pairs per source:
@@ -370,9 +401,10 @@ groups, fields, and requested intervals; many small groups can eliminate the
 summary's size advantage.
 
 Use the existing `quotaAndLimits.limits.maxOutputSize` threshold, whose
-default is 100 MiB, as an **output post-check**. The SN, Worker QNs and Proxy
-include summaries, candidates and counts when sizing their respective outputs.
-Construct the output, check its size, and fail the request explicitly on overflow.
+default is 100 MiB, as an **output post-check** in the SN query executor and
+Worker QNs. The existing checks count bucket summaries, candidate values, and
+counts in their output sizes. Each executor rejects oversized output before
+sending it, limiting memory pressure from retaining and transferring results.
 
 The threshold is not an execution-memory budget. It does not prevent the
 segment from allocating complete matching samples and sorting scratch space

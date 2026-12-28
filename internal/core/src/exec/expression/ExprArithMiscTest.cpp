@@ -46,6 +46,7 @@
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
+#include "exec/expression/BinaryArithOpEvalRangeExpr.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
@@ -921,6 +922,61 @@ TEST(Expr, TestNullPredicatesAcrossScalarTypes) {
             }
         }
     }
+}
+
+TEST(Expr, ArithmeticIndexGatherPreservesOffsetsAndNulls) {
+    struct Reader final : milvus::index::IScalarValueReader<int64_t> {
+        mutable size_t batches = 0;
+
+        bool
+        HasValueLookup() const override {
+            return true;
+        }
+
+        std::optional<int64_t>
+        Lookup(int64_t) const override {
+            ADD_FAILURE() << "arithmetic scan should gather rows in batches";
+            return std::nullopt;
+        }
+
+        void
+        Gather(const int64_t* rows,
+               int64_t count,
+               const std::function<void(int64_t, const int64_t*, bool)>& out)
+            const override {
+            ++batches;
+            for (int64_t i = count; i-- > 0;) {
+                const bool valid = rows[i] != 2;
+                out(i, valid ? &rows[i] : nullptr, valid);
+            }
+        }
+    } reader;
+
+    using milvus::exec::ArithOpIndexFunc;
+    using milvus::exec::FilterType;
+    ArithOpIndexFunc<int64_t,
+                     proto::plan::OpType::Equal,
+                     proto::plan::ArithOpType::Mod,
+                     FilterType::sequential>
+        scan;
+    constexpr size_t n = 300001;
+    const auto result = scan(&reader, n, 0, 2);
+    EXPECT_GT(reader.batches, 1);
+    EXPECT_LT(reader.batches, 10);
+    EXPECT_EQ(result.count(), (n + 1) / 2 - 1);
+    EXPECT_FALSE(result[2]);
+    EXPECT_TRUE(result[n - 1]);
+
+    ArithOpIndexFunc<int64_t,
+                     proto::plan::OpType::Equal,
+                     proto::plan::ArithOpType::Mod,
+                     FilterType::random>
+        gather;
+    const int32_t offsets[] = {4, 2, 3, 4, 0};
+    const auto hits = gather(&reader, 5, 0, 2, offsets);
+    EXPECT_EQ(hits.count(), 3);
+    EXPECT_TRUE(hits[0] && hits[3] && hits[4]);
+    EXPECT_EQ(gather(&reader, 0, 0, 2).count(), 0);
 }
 
 // issue #56291: integer division / modulo by -1. INT64_MIN / -1 overflows (and

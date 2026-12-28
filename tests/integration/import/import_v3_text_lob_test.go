@@ -55,7 +55,6 @@ type ImportV3TextLOBSuite struct {
 
 func (s *ImportV3TextLOBSuite) SetupSuite() {
 	configureImportV3(&s.MiniClusterSuite)
-	s.WithMilvusConfig(paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key, "0.5")
 	s.WithMilvusConfig(paramtable.Get().DataNodeCfg.TextInlineThreshold.Key, "256")
 	s.MiniClusterSuite.SetupSuite()
 }

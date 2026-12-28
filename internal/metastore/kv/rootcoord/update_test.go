@@ -78,7 +78,7 @@ func TestCatalog_Update_RejectsForeignEntry(t *testing.T) {
 	c := NewCatalog(txnkv)
 	err := c.Update(context.TODO(), 0, metastore.UpdateAction{
 		Type:  metastore.ActionUpdate,
-		Entry: metastore.SegmentEntry{},
+		Entry: struct{}{},
 	})
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
 }

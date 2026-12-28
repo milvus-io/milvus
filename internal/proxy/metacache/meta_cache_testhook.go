@@ -34,24 +34,29 @@ type StateSnapshotForTest struct {
 }
 
 func (m *MetaCache) SnapshotForTest() StateSnapshotForTest {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
 
 	snapshot := StateSnapshotForTest{
-		Collections:        make(map[typeutil.UniqueID]*CollectionInfo, len(m.collections)),
+		Collections:        make(map[typeutil.UniqueID]*CollectionInfo),
 		NameIdx:            copyNestedIDMap(m.nameIdx),
 		AliasInfo:          copyNestedStringMap(m.aliasInfo),
 		DBInfo:             make(map[string]*DatabaseInfo, len(m.dbInfo)),
-		PartitionCacheKeys: make([]string, 0, len(m.partitionCache)),
-	}
-	for id, info := range m.collections {
-		snapshot.Collections[id] = info
+		PartitionCacheKeys: make([]string, 0),
 	}
 	for db, info := range m.dbInfo {
 		snapshot.DBInfo[db] = info
 	}
-	for key := range m.partitionCache {
-		snapshot.PartitionCacheKeys = append(snapshot.PartitionCacheKeys, key)
+	for i := range m.shards {
+		shard := &m.shards[i]
+		shard.mu.RLock()
+		for id, node := range shard.collections {
+			snapshot.Collections[id] = node.info
+		}
+		for id := range shard.partitionCache {
+			snapshot.PartitionCacheKeys = append(snapshot.PartitionCacheKeys, buildPartitionCacheKey(id))
+		}
+		shard.mu.RUnlock()
 	}
 	slices.Sort(snapshot.PartitionCacheKeys)
 	return snapshot
@@ -80,8 +85,8 @@ func copyNestedStringMap(in map[string]map[string]string) map[string]map[string]
 }
 
 func (m *MetaCache) SetAliasLockedForTest(database, alias, realName string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
+	defer m.idxMu.Unlock()
 	m.setAliasLocked(database, alias, realName)
 }
 
@@ -90,9 +95,10 @@ func (m *MetaCache) GetCollectionForTest(database, collectionName string, collec
 }
 
 func (m *MetaCache) LiveLockedForTest(collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.liveLocked(collectionID)
+	shard := m.shardFor(collectionID)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	return m.liveLocked(shard, collectionID)
 }
 
 func (m *MetaCache) SafeGetDBInfoForTest(database string) *DatabaseInfo {
@@ -100,50 +106,68 @@ func (m *MetaCache) SafeGetDBInfoForTest(database string) *DatabaseInfo {
 }
 
 func (m *MetaCache) SeedDBInfoForTest(database string, info *DatabaseInfo) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
+	defer m.idxMu.Unlock()
 	if m.dbInfo == nil {
 		m.dbInfo = map[string]*DatabaseInfo{}
 	}
-	m.dbInfo[database] = info
+	m.dbInfo[normalizeDBName(database)] = info
 }
 
 func (m *MetaCache) SeedCollectionForTest(db, name string, id typeutil.UniqueID, aliases ...string) *CollectionInfo {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.collections == nil {
-		m.collections = map[typeutil.UniqueID]*CollectionInfo{}
-	}
-	if m.nameIdx == nil {
-		m.nameIdx = map[string]map[string]typeutil.UniqueID{}
-	}
-	if m.aliasInfo == nil {
-		m.aliasInfo = map[string]map[string]string{}
-	}
 	info := &CollectionInfo{
 		CollID:  id,
 		DBName:  db,
 		Schema:  mustNewSchemaInfoForTest(name),
 		Aliases: slices.Clone(aliases),
 	}
-	m.collections[id] = info
-	db = normalizeDBName(db)
-	if _, ok := m.nameIdx[db]; !ok {
-		m.nameIdx[db] = map[string]typeutil.UniqueID{}
+
+	shard := m.shardFor(id)
+	m.idxMu.Lock()
+	shard.mu.Lock()
+	shard.ensureInitLocked()
+
+	if m.nameIdx == nil {
+		m.nameIdx = map[string]map[string]typeutil.UniqueID{}
 	}
-	m.nameIdx[db][name] = id
+	if m.aliasInfo == nil {
+		m.aliasInfo = map[string]map[string]string{}
+	}
+
+	if prev, ok := shard.collections[id]; ok {
+		prev.info = info
+	} else {
+		node := &cacheNode{
+			info:      info,
+			queueKind: queueSmall,
+		}
+		node.elem = shard.smallQueue.PushBack(node)
+		shard.collections[id] = node
+		if len(shard.collections) > shard.peakCollLen {
+			shard.peakCollLen = len(shard.collections)
+		}
+		m.totalEntries.Add(1)
+	}
+
+	normDB := normalizeDBName(db)
+	if _, ok := m.nameIdx[normDB]; !ok {
+		m.nameIdx[normDB] = map[string]typeutil.UniqueID{}
+	}
+	m.nameIdx[normDB][name] = id
 	for _, alias := range aliases {
-		m.setAliasLocked(db, alias, name)
+		m.setAliasLocked(normDB, alias, name)
 	}
+	shard.mu.Unlock()
+	m.idxMu.Unlock()
 	return info
 }
 
 func (m *MetaCache) SetCollectionAliasesForTest(collectionID typeutil.UniqueID, aliases ...string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if info, ok := m.collections[collectionID]; ok {
-		info.Aliases = slices.Clone(aliases)
+	shard := m.shardFor(collectionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if node, ok := shard.collections[collectionID]; ok && node.info != nil {
+		node.info.Aliases = slices.Clone(aliases)
 	}
 }
 
@@ -160,40 +184,73 @@ func newCollectionSchemaForTest(name string) *schemapb.CollectionSchema {
 }
 
 func (m *MetaCache) SeedPartitionCacheForTest(collectionID typeutil.UniqueID, infos []*PartitionInfo, hasPartitionKey bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.partitionCache == nil {
-		m.partitionCache = map[string]*PartitionInfos{}
+	parsed := parsePartitionsInfo(infos, hasPartitionKey)
+
+	shard := m.shardFor(collectionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.ensureInitLocked()
+	if _, existed := shard.partitionCache[collectionID]; !existed {
+		m.totalPartEntries.Add(1)
 	}
-	m.partitionCache[buildPartitionCacheKey(collectionID)] = parsePartitionsInfo(infos, hasPartitionKey)
+	shard.partitionCache[collectionID] = parsed
+	if len(shard.partitionCache) > shard.peakPartLen {
+		shard.peakPartLen = len(shard.partitionCache)
+	}
 }
 
 func (m *MetaCache) DeleteCollectionForTest(collectionID typeutil.UniqueID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.collections, collectionID)
-}
-
-func (m *MetaCache) DeleteCollectionAndNameHintForTest(database, name string, collectionID typeutil.UniqueID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.collections, collectionID)
-	if ids, ok := m.nameIdx[normalizeDBName(database)]; ok {
-		delete(ids, name)
+	shard := m.shardFor(collectionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if node, ok := shard.collections[collectionID]; ok {
+		if node.elem != nil {
+			if node.queueKind == queueSmall {
+				shard.smallQueue.Remove(node.elem)
+			} else {
+				shard.mainQueue.Remove(node.elem)
+			}
+			node.elem = nil
+		}
+		m.totalEntries.Add(-1)
+		delete(shard.collections, collectionID)
 	}
 }
 
+func (m *MetaCache) DeleteCollectionAndNameHintForTest(database, name string, collectionID typeutil.UniqueID) {
+	shard := m.shardFor(collectionID)
+	m.idxMu.Lock()
+	shard.mu.Lock()
+	if node, ok := shard.collections[collectionID]; ok {
+		if node.elem != nil {
+			if node.queueKind == queueSmall {
+				shard.smallQueue.Remove(node.elem)
+			} else {
+				shard.mainQueue.Remove(node.elem)
+			}
+			node.elem = nil
+		}
+		m.totalEntries.Add(-1)
+		delete(shard.collections, collectionID)
+	}
+	if ids, ok := m.nameIdx[normalizeDBName(database)]; ok {
+		delete(ids, name)
+	}
+	shard.mu.Unlock()
+	m.idxMu.Unlock()
+}
+
 func (m *MetaCache) DeleteNameHintForTest(database, name string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.idxMu.Lock()
+	defer m.idxMu.Unlock()
 	if ids, ok := m.nameIdx[normalizeDBName(database)]; ok {
 		delete(ids, name)
 	}
 }
 
 func (m *MetaCache) AliasTargetForTest(database, alias string) (string, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
 	if db, ok := m.aliasInfo[normalizeDBName(database)]; ok {
 		target, ok := db[alias]
 		return target, ok
@@ -202,8 +259,8 @@ func (m *MetaCache) AliasTargetForTest(database, alias string) (string, bool) {
 }
 
 func (m *MetaCache) HasNameHintForTest(database, name string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
 	if db, ok := m.nameIdx[normalizeDBName(database)]; ok {
 		_, ok := db[name]
 		return ok
@@ -212,8 +269,8 @@ func (m *MetaCache) HasNameHintForTest(database, name string) bool {
 }
 
 func (m *MetaCache) NameHintForTest(database, name string) (typeutil.UniqueID, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
 	if db, ok := m.nameIdx[normalizeDBName(database)]; ok {
 		id, ok := db[name]
 		return id, ok
@@ -222,22 +279,21 @@ func (m *MetaCache) NameHintForTest(database, name string) (typeutil.UniqueID, b
 }
 
 func (m *MetaCache) CollectionCountForTest() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return len(m.collections)
+	return int(m.totalEntries.Load())
 }
 
 func (m *MetaCache) HasPartitionCacheForTest(collectionID typeutil.UniqueID) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, ok := m.partitionCache[buildPartitionCacheKey(collectionID)]
+	shard := m.shardFor(collectionID)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	_, ok := shard.partitionCache[collectionID]
 	return ok
 }
 
 func (m *MetaCache) HasDBInfoForTest(database string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, ok := m.dbInfo[database]
+	m.idxMu.RLock()
+	defer m.idxMu.RUnlock()
+	_, ok := m.dbInfo[normalizeDBName(database)]
 	return ok
 }
 
@@ -254,4 +310,19 @@ func (m *MetaCache) SetBeforeSingleflightReturnHookForTest(h func()) func() {
 func (m *MetaCache) SetInvalidateCollectionMetaMidMutationHookForTest(h func()) func() {
 	m.testHookInvalidateCollectionMetaMidMutation = h
 	return func() { m.testHookInvalidateCollectionMetaMidMutation = nil }
+}
+
+func (m *MetaCache) SetAfterIdxLookupHookForTest(h func()) func() {
+	m.testHookAfterIdxLookup = h
+	return func() { m.testHookAfterIdxLookup = nil }
+}
+
+func (m *MetaCache) SetAfterTrimBatchHookForTest(h func()) func() {
+	m.testHookAfterTrimBatch = h
+	return func() { m.testHookAfterTrimBatch = nil }
+}
+
+func (m *MetaCache) SetBeforeTrimShardLockHookForTest(h func()) func() {
+	m.testHookBeforeTrimShardLock = h
+	return func() { m.testHookBeforeTrimShardLock = nil }
 }

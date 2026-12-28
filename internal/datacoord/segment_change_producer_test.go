@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -121,10 +123,13 @@ func TestSegmentChangeImportSubgroupsWaitForFence(t *testing.T) {
 	}
 	s := &Server{meta: m}
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 8000, CollectionID: 10, Vchannels: []string{"ch-1"}}}
+	meta.DrainStatsBuildChForTest()
+	t.Cleanup(func() { meta.DrainStatsBuildChForTest() })
 	groups, handled, err := s.stageImportGroups(t.Context(), job, "ch-1", []int64{1001, 1002}, 0, model.SegmentChangeSourceImportJob)
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.Len(t, groups, 2)
+	require.ElementsMatch(t, []int64{1001, 1002}, meta.DrainStatsBuildChForTest())
 	require.Equal(t, groups[0].GroupID, groups[1].PreviousGroupID)
 	sortTask := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID: 9001, CollectionID: 10, PartitionID: 100, Channel: "ch-1", Type: datapb.CompactionType_SortCompaction,
@@ -163,6 +168,74 @@ func TestSegmentChangeImportSubgroupsWaitForFence(t *testing.T) {
 	}
 }
 
+func TestSegmentChangeImportPublishesCommitTransformCursor(t *testing.T) {
+	for _, source := range []model.SegmentChangeSource{model.SegmentChangeSourceImportJob, model.SegmentChangeSourceCDCReplicated} {
+		t.Run(source.String(), func(t *testing.T) {
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+			m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": 100})
+			require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed,
+				IsImporting: true, IsSorted: true, NumOfRows: 10, Binlogs: []*datapb.FieldBinlog{{FieldID: 2}},
+			})))
+			s := &Server{meta: m, allocator: meta.NewMockAllocator(t)}
+			job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 8000, CollectionID: 10, Vchannels: []string{"ch-1"}}}
+			groups, handled, err := s.stageImportGroups(t.Context(), job, "ch-1", []int64{1001}, 0, source)
+			require.True(t, handled)
+			require.NoError(t, err)
+			inspector := newSegmentChangeInspector(t.Context(), m, s.allocator)
+			defer inspector.Stop()
+			inspector.checkAllGroups(t.Context())
+			require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(t.Context(), 10, groups[0].GroupID).State)
+			require.Zero(t, m.GetSegment(t.Context(), 1001).GetTransformStartAfterTimetick())
+			g := m.GetSegmentChangeGroup(t.Context(), 10, groups[0].GroupID)
+			g.CommitTS = 200
+			require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), g))
+			// Replay the inspector's pre-ACK snapshot after the WAL fence is durable.
+			inspector.evaluateStaged(t.Context(), groups[0])
+			require.Equal(t, g.CommitTS, m.GetSegmentChangeGroup(t.Context(), 10, g.GroupID).CommitTS)
+			conflict := g.Clone()
+			conflict.CommitTS++
+			require.ErrorIs(t, m.UpdateSegmentChangeGroup(t.Context(), conflict), merr.ErrDataIntegrity)
+			before, err := m.DataViewManager.Latest(t.Context(), 10)
+			require.NoError(t, err)
+			defer before.Deref()
+			failure := mockey.Mock((*kvcatalog.Catalog).Update).Return(context.DeadlineExceeded).Build()
+			t.Cleanup(func() { failure.UnPatch() })
+			failedCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+			err = m.PublishGroup(failedCtx, g, s.allocator)
+			cancel()
+			failure.UnPatch()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Zero(t, m.GetSegment(t.Context(), 1001).GetCommitTimestamp())
+			require.Zero(t, m.GetSegment(t.Context(), 1001).GetTransformStartAfterTimetick())
+			require.True(t, m.GetSegment(t.Context(), 1001).GetIsInvisible())
+			afterFailure, err := m.DataViewManager.Latest(t.Context(), 10)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(before.DataView(), afterFailure.DataView()), "failed catalog write must not expose the projected import cursor")
+			afterFailure.Deref()
+			handled, err = s.stageImportChangeFromSource(t.Context(), job, "ch-1", nil, 200, source)
+			require.True(t, handled)
+			require.NoError(t, err)
+			require.EqualValues(t, 200, m.GetSegment(t.Context(), 1001).GetTransformStartAfterTimetick())
+			ref, err := m.DataViewManager.Latest(t.Context(), 10)
+			require.NoError(t, err)
+			defer ref.Deref()
+			found := false
+			for _, shard := range ref.DataView().GetShards() {
+				for _, partition := range shard.GetPartitions() {
+					for i, id := range partition.GetSegmentIds() {
+						if id == 1001 {
+							require.EqualValues(t, 200, partition.GetSegmentTransformStartAfterTimeticks()[i])
+							found = true
+						}
+					}
+				}
+			}
+			require.True(t, found)
+		})
+	}
+}
+
 func TestSegmentChangeImportCommittedFenceCannotBeAbandoned(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	m, _, _ := seedMixProducer(t)
@@ -179,7 +252,7 @@ func TestSegmentChangeImportCommittedFenceCannotBeAbandoned(t *testing.T) {
 	aborted.State = model.SegmentChangeStateAborted
 	require.ErrorIs(t, m.UpdateSegmentChangeGroup(t.Context(), aborted), merr.ErrDataIntegrity)
 	seg := m.GetSegment(t.Context(), 1001)
-	require.NoError(t, m.Catalog.DropSegment(t.Context(), seg.SegmentInfo))
+	require.NoError(t, metastore.DropSegment(t.Context(), m.Catalog, seg.SegmentInfo))
 	recovered := reloadSegmentChangeMeta(t, m)
 	require.ErrorIs(t, recovered.ReconcileSegmentChangeGroups(t.Context(), nil, liveSegmentChangeCollection), merr.ErrDataIntegrity)
 }
@@ -401,6 +474,91 @@ func TestSegmentChangeExternalRefreshMembership(t *testing.T) {
 	require.NoError(t, externalrefresh.ApplySegmentUpdateWithGroupForTest(t.Context(), m, 10, 8000, []int64{2001, 2002}, []int64{2002}, []*datapb.SegmentInfo{incoming}))
 }
 
+// gatedCatalog holds its first Update until release is closed, as a slow etcd write would.
+type gatedCatalog struct {
+	metastore.GenericCatalog
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (c *gatedCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+// A listing that overlaps a publication covers the 84 rows once, whether or
+// not the replacements name the segments they replace in CompactionFrom.
+func TestGetSegmentsByStatesDuringPublication(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	for _, tc := range []struct {
+		name    string
+		groupID int64
+		stage   func(t *testing.T) *meta.Meta
+	}{
+		{"mix_compaction", 5000, func(t *testing.T) *meta.Meta {
+			m, task, result := seedMixProducer(t)
+			_, err := m.CompleteCompactionMutation(t.Context(), task, result)
+			require.NoError(t, err)
+			return m
+		}},
+		{"external_refresh", 8000, func(t *testing.T) *meta.Meta {
+			m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": 123})
+			m.GetCollection(10).Schema = readinessExternalSchema()
+			m.GetCollection(10).Partitions = []int64{100}
+			require.NoError(t, externalrefresh.ApplySegmentUpdateWithGroupForTest(t.Context(), m, 10, 8000, []int64{2001, 2002}, nil, []*datapb.SegmentInfo{{
+				ID: 1001, CollectionID: 10, NumOfRows: 84, StorageVersion: 3, ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/1001", 1),
+				Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: 1001, EntriesNum: 84}}}},
+			}}))
+			require.NoError(t, m.UpdateSegmentsInfo(t.Context(), func(pack *meta.UpdateSegmentPack) bool {
+				pack.Get(1001).JsonKeyStats = map[int64]*datapb.JsonKeyStats{2: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}}
+				return true
+			}))
+			return m
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.stage(t)
+			gate := &gatedCatalog{GenericCatalog: m.Catalog, entered: make(chan struct{}), release: make(chan struct{})}
+			inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+			inspector.evaluateStaged(t.Context(), m.GetSegmentChangeGroup(t.Context(), 10, tc.groupID))
+			m.Catalog = gate
+			published := make(chan struct{})
+			go func() {
+				defer close(published)
+				inspector.checkAllGroups(t.Context())
+			}()
+			<-gate.entered
+
+			server := &Server{meta: m}
+			server.handler = newServerHandler(server)
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			listed := make(chan *datapb.GetSegmentsByStatesResponse)
+			go func() {
+				resp, _ := server.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+					CollectionID: 10, PartitionID: -1, States: []commonpb.SegmentState{commonpb.SegmentState_Flushed},
+				})
+				listed <- resp
+			}()
+			// Let the listing read whatever it can before the write lands.
+			time.Sleep(50 * time.Millisecond)
+			close(gate.release)
+			resp := <-listed
+			<-published
+
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			var rows int64
+			for _, id := range resp.GetSegments() {
+				rows += m.GetSegment(t.Context(), id).GetNumOfRows()
+			}
+			require.EqualValues(t, 84, rows, "listed %v", resp.GetSegments())
+			require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, tc.groupID).State)
+		})
+	}
+}
+
 func TestSegmentChangeExternalRefreshMixedPatchKeepsLegacyApply(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	const origin uint64 = 123
@@ -456,11 +614,11 @@ func TestSegmentChangeClusteringPublication(t *testing.T) {
 	require.Equal(t, model.SegmentChangeStateCommitted, g.State)
 	require.Equal(t, []int64{1001}, segmentChangeViewIDs(t, m))
 	require.Equal(t, int64(5000), m.GetSegment(t.Context(), 1001).GetPartitionStatsVersion())
-	infos, err := m.Catalog.ListPartitionStatsInfos(t.Context())
+	infos, err := metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
 	require.NoError(t, err)
 	require.Len(t, infos, 1)
 	require.Equal(t, []int64{1001}, infos[0].GetSegmentIDs())
-	version, err := m.Catalog.GetCurrentPartitionStatsVersion(t.Context(), 10, 100, "ch-1")
+	version, err := metastore.GetCurrentPartitionStatsVersion(t.Context(), m.Catalog, 10, 100, "ch-1")
 	require.NoError(t, err)
 	require.Equal(t, int64(5000), version)
 	require.NoError(t, ct.CompleteTaskForTest())
@@ -483,14 +641,14 @@ func TestSegmentChangeClusteringEmptyStats(t *testing.T) {
 	inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
 	inspector.checkAllGroups(t.Context())
 	inspector.checkAllGroups(t.Context())
-	infos, err := m.Catalog.ListPartitionStatsInfos(t.Context())
+	infos, err := metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
 	require.NoError(t, err)
 	require.Len(t, infos, 1)
 	require.Empty(t, infos[0].GetSegmentIDs(), "zero-row results are not partition stats members")
 	require.Empty(t, segmentChangeViewIDs(t, m))
 	require.NoError(t, ct.CompleteTaskForTest())
 	require.True(t, ct.Clean())
-	infos, err = m.Catalog.ListPartitionStatsInfos(t.Context())
+	infos, err = metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
 	require.NoError(t, err)
 	require.Len(t, infos, 1)
 }

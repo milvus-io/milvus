@@ -41,8 +41,10 @@ type reader struct {
 	fileSize *atomic.Int64
 	paths    []string
 
-	count int64
-	frs   map[int64]*FieldReader // fieldID -> FieldReader
+	count      int64
+	bufferSize int
+	remaining  int64
+	frs        map[int64]*FieldReader // fieldID -> FieldReader
 }
 
 // ValidateSchema rejects a NumPy import that cannot fill the collection: struct
@@ -64,11 +66,12 @@ func ValidateSchema(schema *schemapb.CollectionSchema, paths []string) error {
 	nameToField := lo.KeyBy(schema.GetFields(), func(field *schemapb.FieldSchema) string {
 		return field.GetName()
 	})
+	allowInsertAutoID, _ := pkgcommon.IsAllowInsertAutoID(schema.GetProperties()...)
 	for name := range sourced {
 		field := nameToField[name]
 
-		// auto-id field must not provided
-		if typeutil.IsAutoPKField(field) {
+		// auto-id field must not be provided unless allow_insert_auto_id is enabled
+		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
 			return merr.WrapErrImportFailed(
 				fmt.Sprintf("the primary key '%s' is auto-generated, no need to provide", field.GetName()))
 		}
@@ -119,51 +122,67 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 	if err != nil {
 		return nil, err
 	}
-	crs := make(map[int64]*FieldReader)
 	readers, err := CreateReaders(ctx, cm, schema, paths)
 	if err != nil {
 		return nil, err
 	}
+	r := &reader{
+		ctx:        ctx,
+		cm:         cm,
+		cmrs:       readers,
+		schema:     schema,
+		fileSize:   atomic.NewInt64(0),
+		paths:      paths,
+		count:      count,
+		bufferSize: bufferSize,
+		frs:        make(map[int64]*FieldReader, len(readers)),
+	}
 	timezone := common.GetSchemaTimezone(schema)
-	for fieldID, r := range readers {
-		cr, err := NewFieldReader(r, fields[fieldID], timezone)
+	for fieldID, file := range readers {
+		cr, err := NewFieldReader(file, fields[fieldID], timezone)
 		if err != nil {
-			for _, opened := range readers {
-				_ = opened.Close()
-			}
+			r.Close()
 			return nil, err
 		}
-		crs[fieldID] = cr
+		rows := int64(cr.npyReader.Header.Descr.Shape[0])
+		if rows < 0 {
+			r.Close()
+			return nil, merr.WrapErrImportFailedMsg("numpy field %q has a negative row count", fields[fieldID].GetName())
+		}
+		if len(r.frs) > 0 && rows != r.remaining {
+			r.Close()
+			return nil, merr.WrapErrImportFailedMsg("numpy field %q has %d rows, expected %d", fields[fieldID].GetName(), rows, r.remaining)
+		}
+		r.remaining = rows
+		r.frs[fieldID] = cr
 	}
-
-	return &reader{
-		ctx:      ctx,
-		cm:       cm,
-		cmrs:     readers,
-		schema:   schema,
-		fileSize: atomic.NewInt64(0),
-		paths:    paths,
-		count:    count,
-		frs:      crs,
-	}, nil
+	return r, nil
 }
 
 func (r *reader) Read() (*storage.InsertData, error) {
-	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().Build()
+	if r.remaining == 0 {
+		return nil, io.EOF
+	}
+	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
-	for fieldID, cr := range r.frs {
-		data, validData, err := cr.Next(r.count)
-		if err != nil {
-			return nil, err
+	// The schema's maximum width bounds one decode step. Accumulate complete
+	// column sets until the decoded batch reaches the shared read budget.
+	for r.remaining > 0 {
+		count := min(r.count, r.remaining)
+		for fieldID, cr := range r.frs {
+			data, validData, err := cr.Next(count)
+			if err != nil {
+				return nil, err
+			}
+			if err := insertData.Data[fieldID].AppendRows(data, validData); err != nil {
+				return nil, err
+			}
 		}
-		if data == nil {
-			return nil, io.EOF
-		}
-		err = insertData.Data[fieldID].AppendRows(data, validData)
-		if err != nil {
-			return nil, err
+		r.remaining -= count
+		if common.ReadBatchFull(r.schema, insertData, r.bufferSize) {
+			break
 		}
 	}
 	common.RemoveUnpopulatedFunctionOutputFields(r.schema, insertData)

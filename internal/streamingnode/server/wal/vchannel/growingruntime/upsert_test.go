@@ -45,12 +45,12 @@ func TestUpsertDecodeFailurePropagatesFromApply(t *testing.T) {
 		msg := message.NewUpsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, DeleteRows: 1, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 100}}}}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(40).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(40))
 		broken := message.WithTestMessageBody(msg, []byte{0xff}).IntoImmutableMessage(msg.MessageID())
 		if !growing {
-			runtime.appliedGrowingTimeTick.Store(40)
+			runtime.markGrowingTimeTick(40)
 		}
-		initialGrowing := runtime.appliedGrowingTimeTick.Load()
+		initialGrowing := runtime.AppliedGrowingTimeTick()
 		require.Error(t, runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: broken}))
-		require.Equal(t, initialGrowing, runtime.appliedGrowingTimeTick.Load())
-		require.Zero(t, runtime.appliedTransformTimeTick.Load())
+		require.Equal(t, initialGrowing, runtime.AppliedGrowingTimeTick())
+		require.Zero(t, runtime.AppliedTransformTimeTick())
 		runtime.Close()
 	}
 }

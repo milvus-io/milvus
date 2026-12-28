@@ -66,6 +66,10 @@ func TestQueryViewCollectionRuntimeManager_AcquireRefsCollectionAndReleaseUnrefs
 	assert.Empty(t, collection.putLoadMeta.GetPartitionIDs())
 	assert.Empty(t, collection.putLoadMeta.GetLoadFields())
 
+	guard.Retain()
+	guard.Release()
+	assert.Zero(t, collection.unrefCount)
+	assert.Equal(t, localCollection.ID(), guard.Collection().ID())
 	guard.Release()
 	assert.Equal(t, int64(1), collection.unrefCollection)
 	assert.Equal(t, uint32(1), collection.unrefCount)
@@ -204,14 +208,14 @@ func TestQueryViewCollectionRuntimeClassifiesStreamingErrors(t *testing.T) {
 }
 
 func newTestQueryViewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, collection qvCollectionManager, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
-	manager := newQueryViewCollectionRuntimeManager(meta, schemas)
+	manager := NewCollectionRuntimeManager(meta, schemas)
 	manager.newCollections = func() qvCollectionManager { return collection }
 	return manager
 }
 
 func TestQueryViewCollectionRuntimeIsolatesReadGenerations(t *testing.T) {
 	paramtable.Init()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, mockQueryViewSchemaClient(t))
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, mockQueryViewSchemaClient(t))
 	acquire := func(schema int32, load uint64) qnview.CollectionRuntimeGuard {
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
 			CollectionId: 1, Vchannel: "p_1v0", SchemaVersion: schema, LoadInfoVersion: load,
@@ -248,7 +252,7 @@ func TestQueryViewCollectionRuntimeIgnoresPerChannelSchemaTicks(t *testing.T) {
 			}, nil
 		}).Build()
 	defer patch.UnPatch()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
 	var first qnview.CollectionRuntimeGuard
 	for _, channel := range []string{"p_1v0", "p_1v1", "p_1v0"} {
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, Vchannel: channel, SchemaVersion: 2, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{NodeId: 1}).(*qviews.QueryViewAtQueryNode)
@@ -297,7 +301,7 @@ func TestCollectionRuntimeRejectsMismatchedLoadIdentity(t *testing.T) {
 			provider := &fakeQVLoadMetadataProvider{}
 			patch := mockey.Mock((*fakeQVLoadMetadataProvider).GetQueryViewLoadInfo).Return(info, nil).Build()
 			defer patch.UnPatch()
-			manager := newQueryViewCollectionRuntimeManager(provider, nil)
+			manager := NewCollectionRuntimeManager(provider, nil)
 			_, err := manager.loadInfo(context.Background(), &viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7})
 			require.ErrorIs(t, err, merr.ErrServiceNotReady)
 			require.True(t, isRetryableCollectionRuntimeError(err))
@@ -310,7 +314,7 @@ func TestCollectionRuntimePreservesEmptyRequiredFields(t *testing.T) {
 		CollectionID: 1, Version: 7,
 	}, nil).Build()
 	defer patch.UnPatch()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, nil)
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, nil)
 	info, err := manager.loadInfo(t.Context(), &viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7})
 	require.NoError(t, err)
 	require.Empty(t, info.RequiredFields)

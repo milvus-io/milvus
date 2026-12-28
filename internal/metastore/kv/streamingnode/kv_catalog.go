@@ -70,7 +70,25 @@ func (c *catalog) ListVChannel(ctx context.Context, pchannelName string) ([]*str
 	if err != nil {
 		return nil, err
 	}
-	return c.newVChannelMetaFromKV(prefix, keys, values)
+	return c.newVChannelMetaFromKV(prefix, keys, values, "")
+}
+
+// GetVChannelWithSchemas reads the base and its schema history at one KV
+// snapshot. The base itself is the prefix, so v1 can also match v10. Filter
+// these neighbors before decoding any values, including malformed ones.
+func (c *catalog) GetVChannelWithSchemas(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error) {
+	if vchannelName == "" {
+		return nil, nil
+	}
+	keys, values, err := c.metaKV.LoadWithPrefix(ctx, buildVChannelKey(pchannelName, vchannelName))
+	if err != nil {
+		return nil, err
+	}
+	metas, err := c.newVChannelMetaFromKV(buildVChannelPrefix(pchannelName), keys, values, vchannelName)
+	if err != nil || len(metas) == 0 {
+		return nil, err
+	}
+	return metas[0], nil
 }
 
 func (c *catalog) GetVChannelBase(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error) {
@@ -92,12 +110,15 @@ func (c *catalog) GetVChannelBase(ctx context.Context, pchannelName, vchannelNam
 }
 
 // newVChannelMetaFromKV groups the vchannel meta by the vchannel name.
-func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []string) ([]*streamingpb.VChannelMeta, error) {
+func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []string, onlyVChannel string) ([]*streamingpb.VChannelMeta, error) {
 	keys = removePrefix(prefix, keys)
 	vchannels := make(map[string]*streamingpb.VChannelMeta, len(keys))
 	schemas := make(map[string][]*streamingpb.CollectionSchemaOfVChannel, len(keys))
 	for idx, key := range keys {
 		ks := strings.Split(key, "/")
+		if onlyVChannel != "" && ks[0] != onlyVChannel {
+			continue
+		}
 		switch len(ks) {
 		case 1:
 			// the vchannel vchannel path.
@@ -138,6 +159,9 @@ func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []s
 		}
 		if len(visibleSchemas) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("vchannel %s missing schemas in recovery info", vchannelName)
+		}
+		if vchannel.CollectionInfo == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("vchannel %s missing collection info in recovery metadata", vchannelName)
 		}
 		sort.Slice(visibleSchemas, func(i, j int) bool {
 			// order by checkpoint time tick.

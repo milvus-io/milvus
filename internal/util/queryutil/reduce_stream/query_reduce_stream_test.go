@@ -81,7 +81,7 @@ func TestQueryStreamComputedColumnValidation(t *testing.T) {
 			winner := proto.Clone(valid).(*internalpb.RetrieveResults)
 			winner.FieldsData = append(winner.FieldsData, makeTimestampField([]int64{10}))
 			child := &queryTestStream{recv: []queryTestRecv{{chunk: winner}, {chunk: invalid}}}
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{child}, 1)
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{child}, 1)
 			require.NoError(t, err)
 			_, err = stream.Recv()
 			require.Error(t, err)
@@ -105,7 +105,7 @@ func TestQueryStreamComputedColumnValidation(t *testing.T) {
 					first, second = second, first
 				}
 				second.Ids.GetIntId().Data[0] = 2
-				stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil,
+				stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil,
 					[]ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: second}}}}, 1)
 				require.NoError(t, err)
 				_, err = stream.Recv()
@@ -147,7 +147,7 @@ func TestQueryStreamPreservesNullableFields(t *testing.T) {
 	for _, chunk := range chunks {
 		child.recv = append(child.recv, queryTestRecv{chunk: chunk})
 	}
-	stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{child}, 1<<20)
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{child}, 1<<20)
 	require.NoError(t, err)
 	merged, err := stream.Recv()
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestOrderedReduceStreamElementFilter(t *testing.T) {
 			}
 			children = append(children, child)
 		}
-		stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 4}, nil, children, chunkBytes)
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 4}, nil, children, chunkBytes)
 		require.NoError(t, err)
 		var results []*internalpb.RetrieveResults
 		for {
@@ -286,7 +286,7 @@ func TestOrderedReduceStreamValidatesElementChunks(t *testing.T) {
 		} else {
 			chunk.ElementIndices = nil
 		}
-		stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 10}, nil, children, 1)
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 10}, nil, children, 1)
 		require.NoError(t, err)
 		_, err = stream.Recv()
 		require.ErrorContains(t, err, "element")
@@ -297,7 +297,7 @@ func TestOrderedReduceStreamValidatesElementChunks(t *testing.T) {
 func TestOrderedReduceStreamEmptyElementResult(t *testing.T) {
 	input := makeElementLevelResult(nil, nil, nil)
 	input.Status, input.HasMoreResult = merr.Success(), true
-	stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
 		&queryTestStream{recv: []queryTestRecv{{chunk: input}}},
 	}, 1)
 	require.NoError(t, err)
@@ -320,6 +320,7 @@ func TestOrderedReduceStreamMergesChildChunks(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{2, 4, 6}, []int64{20, 40, 60})},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{IsIterator: true, Limit: 5},
 		nil,
 		[]ReduceStream{childA, childB},
@@ -348,14 +349,14 @@ func TestOrderedReduceStreamMergesChildChunks(t *testing.T) {
 
 func TestOrderedReduceStreamUnlimitedQuery(t *testing.T) {
 	req := &internalpb.RetrieveRequest{Limit: typeutil.Unlimited}
-	stream, err := NewReduceStream(req, nil, nil, 1)
+	stream, err := NewReduceStream(t.Context(), req, nil, nil, 1)
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
 
 	req.OrderByFields = []*planpb.OrderByField{{FieldId: 101}}
-	_, err = NewReduceStream(req, nil, nil, 1)
+	_, err = NewReduceStream(t.Context(), req, nil, nil, 1)
 	require.Error(t, err)
 }
 
@@ -364,6 +365,7 @@ func TestOrderedReduceStreamAcceptsBoundedOrdinaryQuery(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{1, 2}, []int64{10, 20})},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{Limit: 2},
 		nil,
 		[]ReduceStream{child},
@@ -384,6 +386,7 @@ func TestOrderedReduceStreamMergesByOrderByField(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{3, 1}, []int64{20, 40})},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{
 			Limit: 4,
 			OrderByFields: []*planpb.OrderByField{
@@ -418,6 +421,7 @@ func TestOrderedReduceStreamDefersOversizedUnitToNextChunk(t *testing.T) {
 	require.Greater(t, largeUnitBytes, chunkBytes)
 
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{IsIterator: true, Limit: 2},
 		nil,
 		[]ReduceStream{child},
@@ -436,6 +440,7 @@ func TestOrderedReduceStreamRejectsDuplicatePK(t *testing.T) {
 	childA := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1}, []int64{10})}}}
 	childB := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1}, []int64{20})}}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{IsIterator: true, Limit: 2},
 		nil,
 		[]ReduceStream{childA, childB},
@@ -481,7 +486,7 @@ func TestUnOrderedReduceStreamGlobalPartials(t *testing.T) {
 				wantErr = merr.ErrServiceInternal
 				child.recv = append(child.recv, queryTestRecv{chunk: payload([]int64{1, 2})})
 			}
-			stream, err := NewReduceStream(request, schema, []ReduceStream{child}, 1)
+			stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, stream.Close()) })
 			chunk, err := stream.Recv()
@@ -517,6 +522,7 @@ func TestUnOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{
 			Limit:           1, // All group contributions must be merged before Proxy applies LIMIT.
 			GroupByFieldIds: []int64{100},
@@ -574,7 +580,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 			children := make([]ReduceStream, 0, 3)
 			if test.emptyShard {
 				for range 2 {
-					shard, err := NewReduceStream(request, schema, nil, 1)
+					shard, err := NewReduceStream(t.Context(), request, schema, nil, 1)
 					require.NoError(t, err)
 					children = append(children, shard)
 				}
@@ -593,7 +599,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, chunks, 1)
 				worker := &queryTestStream{recv: []queryTestRecv{{chunk: chunks[0]}}}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				children = append(children, shard)
 				expectedCount, expectedBytes, expectedCost, expectedMVCC = 3, 11, 101, 20
@@ -605,7 +611,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				payload.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 202}
 				payload.MvccTimestamp = 30
 				worker := &queryTestStream{recv: []queryTestRecv{{chunk: payload}}}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				children = append(children, shard)
 				expectedCount += 2
@@ -613,7 +619,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				expectedCost += 202
 				expectedMVCC = 30
 			}
-			root, err := NewReduceStream(request, schema, children, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, children, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			result, err := root.Recv()
@@ -689,15 +695,17 @@ func TestUnOrderedReduceStreamPartialContracts(t *testing.T) {
 						worker.recv = append(worker.recv, queryTestRecv{chunk: part})
 					}
 				}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				shards = append(shards, shard)
 			}
-			root, err := NewReduceStream(request, schema, shards, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			seen := map[int64]bool{}
 			var count int64
+			mapping, err := agg.NewAggregationFieldMap([]string{"avg(value)"}, nil, []agg.LogicalAggregate{agg.NewAvgAggregate(101, "avg(value)")})
+			require.NoError(t, err)
 			for {
 				chunk, err := root.Recv()
 				if errors.Is(err, io.EOF) {
@@ -723,8 +731,9 @@ func TestUnOrderedReduceStreamPartialContracts(t *testing.T) {
 					require.Equal(t, []int64{want}, field.GetScalars().GetLongData().GetData())
 				}
 				if test.average {
-					average, err := agg.ComputeAvgFromSumAndCount(field, chunk.FieldsData[2])
+					fields, err := mapping.Finalize(chunk.FieldsData[1:3])
 					require.NoError(t, err)
+					average := fields[0]
 					switch group {
 					case 7:
 						require.Equal(t, []float64{18}, average.GetScalars().GetDoubleData().GetData())
@@ -774,11 +783,15 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 	}
 	for _, groupBy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "global", true: "grouped"}[groupBy], func(t *testing.T) {
-			request := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{
-				{Op: planpb.AggregateOp_mean, FieldId: 101},
-				{Op: planpb.AggregateOp_count, FieldId: 101},
-				{Op: planpb.AggregateOp_m2, FieldId: 101},
-			}}
+			count, err := agg.NewAggregate("count", 101, "count(value)", schemapb.DataType_Double)
+			require.NoError(t, err)
+			variance, err := agg.NewAggregate("var_pop", 101, "var_pop(value)", schemapb.DataType_Double)
+			require.NoError(t, err)
+			ops := []agg.LogicalAggregate{count, variance}
+			plan, err := agg.CompileAggregationPlan(ops)
+			require.NoError(t, err)
+			require.Len(t, plan.Physical, 3)
+			request := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
 			// Values: group 7 holds 1, 2 on shard 0 and 3, 4 on shard 1, group 8
 			// holds 10, and group 9 has no values. The global query sees 1 to 4.
 			inputs := [][]*internalpb.RetrieveResults{
@@ -804,15 +817,17 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 						worker.recv = append(worker.recv, queryTestRecv{chunk: part})
 					}
 				}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				shards = append(shards, shard)
 			}
-			root, err := NewReduceStream(request, schema, shards, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			got := map[int64]float64{}
 			nulls := 0
+			mapping, err := plan.FieldMap([]string{"var_pop(value)", "count(value)"}, nil)
+			require.NoError(t, err)
 			for {
 				chunk, err := root.Recv()
 				if errors.Is(err, io.EOF) {
@@ -820,12 +835,15 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 				}
 				require.NoError(t, err)
 				cols := chunk.GetFieldsData()
-				varPop, err := agg.ComputeVarianceFromCountAndM2("var_pop", cols[len(cols)-2], cols[len(cols)-1])
+				fields, err := mapping.Finalize(cols[len(cols)-3:])
 				require.NoError(t, err)
+				varPop := fields[0]
 				group := int64(0)
 				if groupBy {
 					group = cols[0].GetScalars().GetLongData().GetData()[0]
 				}
+				wantCount := map[int64]int64{0: 4, 7: 4, 8: 1, 9: 0}
+				require.Equal(t, []int64{wantCount[group]}, fields[1].GetScalars().GetLongData().GetData())
 				if !typeutil.GetFieldDataValidData(varPop)[0] {
 					nulls++
 					continue
@@ -856,7 +874,7 @@ func TestUnOrderedReduceStreamRejectsMalformedPartials(t *testing.T) {
 				typeutil.SetFieldDataValidData(payload.FieldsData[1], []bool{true, false})
 			}
 			child := &queryTestStream{recv: []queryTestRecv{{chunk: payload}}}
-			stream, err := NewReduceStream(request, schema, []ReduceStream{child}, 64)
+			stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 64)
 			require.NoError(t, err)
 			chunk, err := stream.Recv()
 			require.Nil(t, chunk)
@@ -988,4 +1006,22 @@ func (s *queryTestStream) closeCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closeCalls
+}
+
+func TestGroupedAggregationStreamCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	child := &queryTestStream{recv: []queryTestRecv{{chunk: newGroupQueryTestChunk([]int64{1}, []int64{2})}}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}}}
+	stream, err := NewShardReduceStream(ctx, req, schema, []ReduceStream{child}, 1024)
+	require.NoError(t, err)
+	cancel()
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, child.closeCount())
 }
