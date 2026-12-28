@@ -86,7 +86,7 @@ func waitForPreparedSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
 			}
 		}
 		return false
-	}, 2*time.Minute, 25*time.Millisecond)
+	}, 2*time.Minute, 10*time.Millisecond)
 	return prepared
 }
 
@@ -96,8 +96,9 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 	_, err := c.do(ctx, "partitions/create", object{"partitionName": "before_split"}, "")
 	require.NoError(t, err)
 	key := uploadSplitImport(t, c, []object{splitImportRow(c.threshold*8+1, 1), splitImportRow(c.threshold*8+2, 1)})
+	rowCount := max(c.threshold+c.threshold/2, 1024)
 	var rows []object
-	for id := 0; id < c.threshold+c.threshold/2; id++ {
+	for id := 0; id < rowCount; id++ {
 		rows = append(rows, splitImportRow(id, 1))
 	}
 	_, err = c.do(ctx, "entities/insert", object{"data": rows}, "")
@@ -219,6 +220,10 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	c := connect(t, false, false)
 	ctx := t.Context()
+	_, err := c.do(ctx, "indexes/create", object{"indexParams": []object{indexParams()}}, "")
+	require.NoError(t, err)
+	_, err = c.do(ctx, "collections/load", object{}, "")
+	require.NoError(t, err)
 	// A one-shard collection's first split owns residues 0 and 1.
 	keys := make(map[uint32]int, 2)
 	for pk := c.threshold * 8; len(keys) < 2; pk++ {
@@ -227,12 +232,12 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 		keys[hash%2] = pk
 	}
 	key := uploadSplitImport(t, c, []object{splitImportRow(keys[0], 81), splitImportRow(keys[1], 82)})
-	n := c.threshold + c.threshold/2
+	n := max(c.threshold+c.threshold/2, 1024)
 	preexisting := make([]object, 0, n)
 	for pk := 0; pk < n; pk++ {
 		preexisting = append(preexisting, splitImportRow(pk, 0))
 	}
-	_, err := c.do(ctx, "entities/insert", object{"data": preexisting}, "")
+	_, err = c.do(ctx, "entities/insert", object{"data": preexisting}, "")
 	require.NoError(t, err)
 	c.flush(t)
 	split := waitForPreparedSplit(t, c)
@@ -288,10 +293,6 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	awaitState("Completed")
 	done := c.await(t, 1, nil)[0]
 	require.Equal(t, split.TaskId, done.TaskId)
-	_, err = c.do(ctx, "indexes/create", object{"indexParams": []object{indexParams()}}, "")
-	require.NoError(t, err)
-	_, err = c.do(ctx, "collections/load", object{}, "")
-	require.NoError(t, err)
 	_, residuesByShard := c.collectionRouting(t)
 	for _, target := range done.TargetVchannels {
 		residues := residuesByShard[target]

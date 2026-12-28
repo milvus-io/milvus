@@ -49,8 +49,9 @@ func NewMilvusClient(ctx context.Context, cluster *commonpb.MilvusCluster) (Milv
 func NewPeerClient(ctx context.Context, cluster *commonpb.MilvusCluster) (*milvusclient.Client, error) {
 	connParam := cluster.GetConnectionParam()
 	config := &milvusclient.ClientConfig{
-		Address: connParam.GetUri(),
-		APIKey:  connParam.GetToken(),
+		Address:         connParam.GetUri(),
+		APIKey:          connParam.GetToken(),
+		TelemetryConfig: &milvusclient.TelemetryConfig{Enabled: false},
 	}
 
 	// Build TLS config from per-cluster paramtable config.

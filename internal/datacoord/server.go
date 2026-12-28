@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/milvusclient"
 	globalIDAllocator "github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
@@ -209,6 +210,8 @@ type Server struct {
 	splitQueryViews        SplitQueryViews
 	splitRetirePublisher   func(context.Context, *datapb.ShardSplitTaskInfo) error
 	splitSecondaries       SplitSecondaries
+	splitPeerClientsMu     sync.Mutex
+	splitPeerClients       map[splitPeerClientKey]*milvusclient.Client
 	splitWALAppendCooldown sync.Map
 	splitDeferredLog       sync.Map
 	splitWakeCh            chan struct{}
@@ -1572,6 +1575,7 @@ func (s *Server) Stop() error {
 
 	s.stopServerLoop()
 	mlog.Info(s.ctx, "datacoord stopServerLoop stopped")
+	s.closeSplitPeerClients()
 
 	s.globalScheduler.Stop()
 	s.importInspector.Close()

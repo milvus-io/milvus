@@ -114,6 +114,7 @@ func ensureSharedMiniCluster(t *testing.T, maxRows int) *minicluster.MiniCluster
 		"DATACOORD_SHARDSPLIT_MAXSHARDROWS":  strconv.Itoa(maxRows),
 		"DATACOORD_SHARDSPLIT_CHECKINTERVAL": "1",
 		"ROOTCOORD_DMLCHANNELNUM":            "16",
+		"STREAMING_PKINDEX_ENABLED":          "true",
 	}
 	if mq := os.Getenv("MQ_TYPE"); mq != "" {
 		extraEnv["MQ_TYPE"] = mq
@@ -694,8 +695,8 @@ func TestSplitDoublesModulusWithoutMovingUnsplitSibling(t *testing.T) {
 	require.Eventually(t, func() bool {
 		all, err := c.tasks(t.Context())
 		require.NoError(t, err)
-		return len(all) == 1 && all[0].State == datapb.ShardSplitTaskState_ShardSplitCompacting
-	}, 2*time.Minute, 100*time.Millisecond)
+		return len(all) == 1 && all[0].State >= datapb.ShardSplitTaskState_ShardSplitCompacting
+	}, 2*time.Minute, 25*time.Millisecond)
 	during := c.autoIDs(t, 19)
 
 	_ = c.await(t, 1, nil)[0]

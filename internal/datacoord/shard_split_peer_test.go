@@ -39,9 +39,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/milvusclient"
+	"github.com/milvus-io/milvus/internal/cdc/cluster"
+	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -119,6 +123,7 @@ func TestSplitPreconditionRequiresEachStandbyAndTheExactTask(t *testing.T) {
 	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) { return current, nil }).Build()
 	defer get.UnPatch()
 	s := &Server{}
+	t.Cleanup(s.closeSplitPeerClients)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
 	ready, err := s.CheckShardSplitSecondaries(t.Context(), task)
 	require.NoError(t, err)
@@ -195,6 +200,7 @@ func TestSplitPreconditionContinuesAcrossMidSplitSwitchOverAndSecondaryDetach(t 
 		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "peerA", TargetClusterId: local}},
 	}
 	s := &Server{}
+	t.Cleanup(s.closeSplitPeerClients)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0", State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
 	ready, err := s.CheckShardSplitSecondaries(ctx, task)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
@@ -344,6 +350,7 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 	config := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
 	defer config.UnPatch()
 	s := &Server{}
+	t.Cleanup(s.closeSplitPeerClients)
 	v, err := s.ShardSplitTopology(t.Context())
 	require.NoError(t, err)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p_31v0"}
@@ -526,4 +533,150 @@ func TestStandbySplitReadinessEnforcesSecondaryNodeCapabilities(t *testing.T) {
 	proof = shardSplitPeerProof{}
 	require.NoError(t, json.Unmarshal([]byte(out), &proof))
 	require.True(t, proof.Ready)
+}
+
+func TestStandbySplitReadinessGuardsCompactionHooksAndImports(t *testing.T) {
+	ctx := t.Context()
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "primary", Pchannels: []string{"p0", "p1"}},
+			{ClusterId: local, Pchannels: []string{"p0", "p1"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "primary", TargetClusterId: local},
+		},
+	}
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
+	defer topoPatch.UnPatch()
+
+	s, task, _, _ := splitFixture(t)
+	task.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+	v, err := shardSplitTopologyVersion(cfg)
+	require.NoError(t, err)
+
+	admissionReq, err := json.Marshal(map[string]any{"topology": v})
+	require.NoError(t, err)
+	prewarmReq, err := json.Marshal(map[string]any{
+		"collection_id":   task.CollectionId,
+		"task_id":         task.TaskId,
+		"source_vchannel": task.SourceVchannel,
+		"topology":        v,
+	})
+	require.NoError(t, err)
+
+	// 1. Compaction disabled on secondary rejects admission probe (task_id == 0).
+	splitConfig(t, &Params.DataCoordCfg.EnableCompaction, "false")
+	_, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(admissionReq))
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "compaction disabled")
+	splitConfig(t, &Params.DataCoordCfg.EnableCompaction, "true")
+
+	// 2. Missing split runtime hooks on secondary rejects admission probe.
+	savedViews := s.splitQueryViews
+	s.splitQueryViews = nil
+	_, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(admissionReq))
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "runtime hooks are not initialized")
+	s.splitQueryViews = savedViews
+
+	// 3. Active split import on secondary keeps prewarm readiness Ready=false until cleared.
+	require.NoError(t, s.importMeta.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{
+		JobID:        77,
+		CollectionID: task.CollectionId,
+		Vchannels:    []string{task.TargetVchannels[0]},
+		State:        internalpb.ImportJobState_Uncommitted,
+	})))
+	out, err := s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(prewarmReq))
+	require.NoError(t, err)
+	var proof shardSplitPeerProof
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.False(t, proof.Ready)
+	require.False(t, proof.PrewarmReady)
+
+	require.NoError(t, s.importMeta.RemoveJob(ctx, 77))
+	out, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(prewarmReq))
+	require.NoError(t, err)
+	proof = shardSplitPeerProof{}
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.True(t, proof.Ready)
+	require.True(t, proof.PrewarmReady)
+}
+
+func TestSplitPeerClientPoolReuseEvictionAndCausePreservation(t *testing.T) {
+	ctx := t.Context()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var ready atomic.Bool
+	var failRPC atomic.Bool
+	srv := grpc.NewServer()
+	milvuspb.RegisterMilvusServiceServer(srv, &splitPeerEndpoint{query: func(q gjson.Result) shardSplitPeerProof {
+		return shardSplitPeerProof{
+			Cluster:      "peer",
+			Topology:     q.Get("topology").Uint(),
+			Collection:   31,
+			Task:         9,
+			Source:       "peer_31v0",
+			PrewarmReady: ready.Load(),
+			Ready:        ready.Load(),
+		}
+	}})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	conn := &commonpb.ConnectionParam{Uri: lis.Addr().String(), Token: "tok-1"}
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: local, Pchannels: []string{"p0"}},
+			{ClusterId: "peer", Pchannels: []string{"peer"}, ConnectionParam: conn},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: local, TargetClusterId: "peer"},
+		},
+	}
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
+	defer topoPatch.UnPatch()
+
+	var dialCount atomic.Int32
+	var origNewPeer func(context.Context, *commonpb.MilvusCluster) (*milvusclient.Client, error)
+	dialPatch := mockey.Mock(cluster.NewPeerClient).Origin(&origNewPeer).To(func(c context.Context, m *commonpb.MilvusCluster) (*milvusclient.Client, error) {
+		dialCount.Add(1)
+		if failRPC.Load() {
+			return nil, merr.ErrPrivilegeNotPermitted
+		}
+		return origNewPeer(c, m)
+	}).Build()
+	defer dialPatch.UnPatch()
+
+	s := &Server{}
+	t.Cleanup(s.closeSplitPeerClients)
+	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
+	v, err := shardSplitTopologyVersion(cfg)
+	require.NoError(t, err)
+
+	// Repeated polls while standby is still prewarming reuse the single cached client.
+	ok, err := s.CheckShardSplitSecondaries(ctx, task)
+	require.False(t, ok)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	ready.Store(true)
+	ok, err = s.CheckShardSplitSecondaries(ctx, task)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int32(1), dialCount.Load())
+
+	// Rotating token replaces the cached client cleanly.
+	conn.Token = "tok-2"
+	ok, err = s.CheckShardSplitSecondaries(ctx, task)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, int32(2), dialCount.Load())
+
+	// Closing cached clients clears the pool and next call dials again; dial errors preserve cause.
+	s.closeSplitPeerClients()
+	failRPC.Store(true)
+	err = s.CheckShardSplitPeersReachable(ctx, v)
+	require.ErrorIs(t, err, merr.ErrPrivilegeNotPermitted)
+	require.Equal(t, "permission_denied", classifySplitDeferredReason(err))
 }

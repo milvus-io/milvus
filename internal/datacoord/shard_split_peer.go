@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/milvusclient"
 	"github.com/milvus-io/milvus/internal/cdc/cluster"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -36,6 +37,94 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type splitPeerClientKey struct {
+	clusterID string
+	uri       string
+	token     string
+}
+
+func newSplitPeerClientKey(member *commonpb.MilvusCluster) splitPeerClientKey {
+	conn := member.GetConnectionParam()
+	return splitPeerClientKey{
+		clusterID: member.GetClusterId(),
+		uri:       conn.GetUri(),
+		token:     conn.GetToken(),
+	}
+}
+
+func (s *Server) getSplitPeerClient(ctx context.Context, member *commonpb.MilvusCluster) (*milvusclient.Client, splitPeerClientKey, error) {
+	key := newSplitPeerClientKey(member)
+	s.splitPeerClientsMu.Lock()
+	if cli := s.splitPeerClients[key]; cli != nil {
+		s.splitPeerClientsMu.Unlock()
+		return cli, key, nil
+	}
+	s.splitPeerClientsMu.Unlock()
+
+	cli, err := cluster.NewPeerClient(ctx, member)
+	if err != nil {
+		return nil, key, err
+	}
+
+	var stale []*milvusclient.Client
+	s.splitPeerClientsMu.Lock()
+	if s.splitPeerClients == nil {
+		s.splitPeerClients = make(map[splitPeerClientKey]*milvusclient.Client)
+	}
+	if existing := s.splitPeerClients[key]; existing != nil {
+		s.splitPeerClientsMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Close(closeCtx)
+		cancel()
+		return existing, key, nil
+	}
+	for k, old := range s.splitPeerClients {
+		if k.clusterID == key.clusterID {
+			stale = append(stale, old)
+			delete(s.splitPeerClients, k)
+		}
+	}
+	s.splitPeerClients[key] = cli
+	s.splitPeerClientsMu.Unlock()
+
+	for _, old := range stale {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = old.Close(closeCtx)
+		cancel()
+	}
+	return cli, key, nil
+}
+
+func (s *Server) evictSplitPeerClient(key splitPeerClientKey, cli *milvusclient.Client) {
+	if cli == nil {
+		return
+	}
+	evicted := false
+	s.splitPeerClientsMu.Lock()
+	if s.splitPeerClients[key] == cli {
+		delete(s.splitPeerClients, key)
+		evicted = true
+	}
+	s.splitPeerClientsMu.Unlock()
+	if evicted {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Close(closeCtx)
+		cancel()
+	}
+}
+
+func (s *Server) closeSplitPeerClients() {
+	s.splitPeerClientsMu.Lock()
+	clients := s.splitPeerClients
+	s.splitPeerClients = nil
+	s.splitPeerClientsMu.Unlock()
+	for _, cli := range clients {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Close(closeCtx)
+		cancel()
+	}
+}
 
 // Peer versions exclude connection credentials and keep channel order, since
 // CDC matches channels by position across sites.
@@ -89,8 +178,15 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	if proof.Task == 0 {
 		// Admission-time reachability probe before PrepareShardSplit creates the task
 		// on secondaries: verify secondary role, matching live topology/channel mapping,
-		// and that every live node on the secondary advertises shard split capability.
+		// compaction & runtime hooks readiness, and that every live node advertises
+		// shard split capability.
 		if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology {
+			if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
+				return "", merr.WrapErrServiceNotReadyMsg("standby %s has compaction disabled for shard split", local)
+			}
+			if !s.splitRuntimeHooksReady() {
+				return "", merr.WrapErrServiceNotReadyMsg("standby %s shard split runtime hooks are not initialized", local)
+			}
 			if err := s.checkSplitClusterCapabilities(ctx); err != nil {
 				return "", err
 			}
@@ -169,11 +265,10 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 				PrewarmReady: true,
 				Ready:        true,
 			}
-			client, err := cluster.NewPeerClient(ctx, member)
+			client, key, err := s.getSplitPeerClient(ctx, member)
 			if err != nil {
 				return err
 			}
-			defer client.Close(ctx)
 			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
@@ -187,6 +282,7 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 			}
 			res, err := client.GetService().GetMetrics(ctx, req)
 			if err = merr.CheckRPCCall(res, err); err != nil {
+				s.evictSplitPeerClient(key, client)
 				return err
 			}
 			var got shardSplitPeerProof
@@ -238,11 +334,10 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 		}
 		g.Go(func() error {
 			want := shardSplitPeerProof{Cluster: member.GetClusterId(), Topology: version, Ready: true}
-			client, err := cluster.NewPeerClient(ctx, member)
+			client, key, err := s.getSplitPeerClient(ctx, member)
 			if err != nil {
-				return merr.WrapErrServiceNotReadyMsg("standby %s is unreachable for split admission: %v", want.Cluster, err)
+				return merr.Wrapf(err, "standby %s is unreachable for split admission", want.Cluster)
 			}
-			defer client.Close(ctx)
 			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
@@ -253,6 +348,7 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 			}
 			res, err := client.GetService().GetMetrics(ctx, req)
 			if err = merr.CheckRPCCall(res, err); err != nil {
+				s.evictSplitPeerClient(key, client)
 				return merr.Wrapf(err, "standby %s rejected split admission probe", want.Cluster)
 			}
 			var got shardSplitPeerProof

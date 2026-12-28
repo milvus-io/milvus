@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -47,7 +48,13 @@ type metadataPrivilegeCoordinator struct {
 	policies      []string
 	describeCalls int
 	metadataCalls int
+	metricsCalls  int
 	collectionIDs []int64
+}
+
+func (c *metadataPrivilegeCoordinator) GetMetrics(context.Context, *milvuspb.GetMetricsRequest, ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
+	c.metricsCalls++
+	return &milvuspb.GetMetricsResponse{Status: merr.Success(), Response: `{"ready":true}`}, nil
 }
 
 func (c *metadataPrivilegeCoordinator) ListPolicy(context.Context, *internalpb.ListPolicyRequest, ...grpc.CallOption) (*internalpb.ListPolicyResponse, error) {
@@ -442,4 +449,66 @@ func TestProxyCollectionMetadataDatabaseContext(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestProxyGetMetricsShardSplitPreconditionPrivilege(t *testing.T) {
+	coord, _ := setupMetadataPrivileges(t)
+	node := &Proxy{mixCoord: coord}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	splitReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+		metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition,
+	})
+	require.NoError(t, err)
+	sysReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+		metricsinfo.MetricTypeKey: metricsinfo.SystemInfoMetrics,
+	})
+	require.NoError(t, err)
+	badReq := &milvuspb.GetMetricsRequest{Request: `{invalid`}
+
+	// 1. Unauthenticated caller is rejected with ErrPrivilegeNotAuthenticated on all requests.
+	for _, req := range []*milvuspb.GetMetricsRequest{splitReq, sysReq, badReq} {
+		resp, callErr := node.GetMetrics(context.Background(), req)
+		require.NoError(t, callErr)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrPrivilegeNotAuthenticated)
+	}
+	require.Zero(t, coord.metricsCalls)
+
+	// 2. Unprivileged user is rejected on shard_split_precondition.
+	unprivCtx := NewContextWithMetadata(context.Background(), "reader", "")
+	resp, callErr := node.GetMetrics(unprivCtx, splitReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrPrivilegeNotPermitted)
+	require.Zero(t, coord.metricsCalls)
+
+	// 3. Dedicated CDC user with PrivilegeUpdateReplicateConfiguration (Global) is allowed
+	// for shard_split_precondition, while still denied for system_info and malformed JSON.
+	coord.policies = []string{
+		funcutil.PolicyForPrivilege("metadata_reader", commonpb.ObjectType_Global.String(), util.AnyWord, commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String(), util.AnyWord),
+	}
+	require.NoError(t, privilege.InitPrivilegeCache(context.Background(), coord))
+	replCtx := NewContextWithMetadata(context.Background(), "reader", "")
+
+	resp, callErr = node.GetMetrics(replCtx, splitReq)
+	require.NoError(t, callErr)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Equal(t, 1, coord.metricsCalls)
+
+	resp, callErr = node.GetMetrics(replCtx, sysReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrPrivilegeNotPermitted)
+
+	resp, callErr = node.GetMetrics(replCtx, badReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrPrivilegeNotPermitted)
+
+	// 4. Cluster admin (PrivilegeManageOwnership) is allowed for shard_split_precondition.
+	coord.policies = []string{
+		funcutil.PolicyForPrivilege("metadata_reader", commonpb.ObjectType_Global.String(), util.AnyWord, commonpb.ObjectPrivilege_PrivilegeManageOwnership.String(), util.AnyWord),
+	}
+	require.NoError(t, privilege.InitPrivilegeCache(context.Background(), coord))
+	resp, callErr = node.GetMetrics(replCtx, splitReq)
+	require.NoError(t, callErr)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Equal(t, 2, coord.metricsCalls)
 }

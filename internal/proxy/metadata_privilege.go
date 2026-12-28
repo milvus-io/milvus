@@ -157,3 +157,15 @@ const getQuotaMetricsFullMethod = "/milvus.proto.milvus.MilvusService/GetQuotaMe
 func authorizeClusterDiagnostics(ctx context.Context, req interface{}, fullMethod string) error {
 	return CheckClusterPrivilege(ctx, req, fullMethod, commonpb.ObjectPrivilege_PrivilegeManageOwnership.String())
 }
+
+// authorizeShardSplitPrecondition guards cross-cluster shard split readiness
+// probes. Cluster administrators (PrivilegeManageOwnership) and dedicated CDC
+// replication credentials (PrivilegeUpdateReplicateConfiguration) are both
+// permitted so replicated clusters do not require full cluster-admin tokens.
+func authorizeShardSplitPrecondition(ctx context.Context, req interface{}, fullMethod string) error {
+	err := authorizeClusterDiagnostics(ctx, req, fullMethod)
+	if err == nil || !errors.Is(err, merr.ErrPrivilegeNotPermitted) {
+		return err
+	}
+	return CheckClusterPrivilege(ctx, req, fullMethod, commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String())
+}

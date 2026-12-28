@@ -4456,22 +4456,27 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 			Status: merr.Status(err),
 		}, nil
 	}
-	if err := authorizeClusterDiagnostics(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
+	ret := gjson.Parse(req.GetRequest())
+	metricType, parseErr := metricsinfo.ParseMetricRequestType(ret)
+	if parseErr == nil && metricType == metricsinfo.ShardSplitPrecondition {
+		if err := authorizeShardSplitPrecondition(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
+			return &milvuspb.GetMetricsResponse{
+				Status: merr.Status(err),
+			}, nil
+		}
+	} else if err := authorizeClusterDiagnostics(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
 		return &milvuspb.GetMetricsResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
-
-	ret := gjson.Parse(req.GetRequest())
-	metricType, err := metricsinfo.ParseMetricRequestType(ret)
-	if err != nil {
+	if parseErr != nil {
 		mlog.Warn(context.TODO(), "Proxy.GetMetrics failed to parse metric type",
 			mlog.Int64("nodeID", paramtable.GetNodeID()),
 			mlog.String("req", req.Request),
-			mlog.Err(err))
+			mlog.Err(parseErr))
 
 		return &milvuspb.GetMetricsResponse{
-			Status: merr.Status(err),
+			Status: merr.Status(parseErr),
 		}, nil
 	}
 
