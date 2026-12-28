@@ -2454,7 +2454,8 @@ MakeExecPathFixture(const std::vector<std::string>& rows,
     ExecPathFixture f;
     f.schema = std::make_shared<Schema>();
     f.json_fid = f.schema->AddDebugField("json", DataType::JSON);
-    f.segment = segcore::CreateSealedSegment(f.schema, empty_index_meta, ids + 3);
+    f.segment =
+        segcore::CreateSealedSegment(f.schema, empty_index_meta, ids + 3);
     f.n = static_cast<int64_t>(rows.size());
     if (with_stats) {
         auto stats = BuildAndLoadJsonKeyStats(rows,
