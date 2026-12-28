@@ -20,6 +20,7 @@ import (
 )
 
 type schemaRefresh struct {
+	capturing            bool
 	sealCoverageKnown    bool
 	appliedSealedVersion int64
 	timeTick             uint64
@@ -29,6 +30,11 @@ type schemaRefresh struct {
 }
 
 func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
+	if s.capturing {
+		// The snapshot includes WAL messages through installation. Seal sync
+		// can advance independently after the segment baseline was read.
+		return event.SealedVersionCovered != nil || event.SegmentSealed != nil
+	}
 	if event.Message != nil {
 		return event.Message.TimeTick() > s.timeTick
 	}
@@ -107,7 +113,20 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		stop := context.AfterFunc(base.RuntimeContext, cancel)
 		defer stop()
 	}
-	stage := &schemaRefresh{}
+	// Start buffering seals before reading the baseline. A concurrent View
+	// can finish assignment sync before Capture installs our snapshot.
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return context.Canceled
+	}
+	stage := &schemaRefresh{
+		capturing:            true,
+		sealCoverageKnown:    r.sealCoverageKnown,
+		appliedSealedVersion: r.appliedSealedVersion,
+	}
+	r.refresh = stage
+	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.refresh = nil; r.cond.Broadcast(); r.mu.Unlock() }()
 	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); stage.err = ctx.Err(); r.cond.Broadcast(); r.mu.Unlock() })
 	defer stop()
@@ -117,9 +136,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
 		stage.version = v.SegmentSnapshot.DataVersion
-		stage.sealCoverageKnown = r.sealCoverageKnown
-		stage.appliedSealedVersion = r.appliedSealedVersion
-		r.refresh = stage
+		stage.capturing = false
 		r.mu.Unlock()
 	}) {
 		return merr.WrapErrServiceNotReadyMsg("BM25 schema snapshot is not ready")

@@ -244,7 +244,9 @@ func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion, 
 func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for r.refresh != nil && r.refresh.err == nil && len(r.refresh.pending) >= 1024 && !r.closed {
+	// Capture needs the WAL owner lock to install its snapshot. Until then,
+	// blocking dispatch could stall an observer holding that same lock.
+	for r.refresh != nil && !r.refresh.capturing && r.refresh.err == nil && len(r.refresh.pending) >= 1024 && !r.closed {
 		r.cond.Wait()
 	}
 	if r.closed {

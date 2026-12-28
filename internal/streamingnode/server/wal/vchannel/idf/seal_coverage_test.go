@@ -2,6 +2,7 @@ package idf
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,8 +13,10 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func coveredThrough(version int64) walview.VChannelResourceEvent {
@@ -232,4 +235,118 @@ func TestShardCoverageCannotReplaceDirectSeal(t *testing.T) {
 		require.NoError(t, r.ensureMaterialized(ctx))
 		require.EqualValues(t, 1, r.currentStats[102].NumRow())
 	}
+}
+
+func TestFieldCaptureReplaysConcurrentShardSeal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lazy     bool
+		compact  int64
+		sealedID int64
+	}{
+		{"eager direct", false, 0, 20},
+		{"lazy direct", true, 0, 20},
+		{"eager compacted", false, 1, 30},
+		{"lazy compacted", true, 1, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			params := paramtable.Get()
+			key := params.QueryViewCfg.IDFLazyLoadSealedStats.Key
+			require.NoError(t, params.Save(key, strconv.FormatBool(tc.lazy)))
+			defer params.Reset(key)
+
+			base, resource := newTestOracle(t)
+			base.provider.client = datapb.NewDataCoordClient(nil)
+			module := &Runtime{provider: base.provider}
+			defer module.Close()
+			target := qviews.DataVersion{StreamingVersion: 3, CompactVersion: tc.compact}
+			var resources []*datapb.StreamingNodeBM25Resource
+			mockViewResources(t, base, &target, &resources)
+			insert := bm25Insert(t, 20, 4)
+			view := walview.VChannelWALView{
+				CollectionID: 1, VChannel: "v1", Schema: base.schema, BaseGrowingTimeTick: 10,
+				SegmentSnapshot:      walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 2}},
+				SyncShardAssignments: func(context.Context, int64, func(walview.VChannelResourceEvent) bool) error { return nil },
+			}
+			view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+				// The baseline has already been read. Only the WAL insert is in the snapshot.
+				snapshot := view
+				snapshot.SegmentSnapshot.Segments = []walview.VisibleSegment{{
+					SegmentID: 20, PartitionID: 10, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{insert}},
+				}}
+				require.NoError(t, module.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: insert}))
+				require.NoError(t, module.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+					SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 3},
+				}}))
+				require.NoError(t, module.ApplyLiveEvent(ctx, coveredThrough(3)))
+				install(snapshot)
+				return true
+			}
+			binding, err := prepareTestView(t, module, view)
+			require.NoError(t, err)
+			defer binding.Release()
+			oracle := binding.fields[0].oracle
+			require.Equal(t, tc.lazy, oracle.lazy)
+			require.EqualValues(t, 3, oracle.appliedSealedVersion)
+			require.Contains(t, oracle.growingStore.segments, int64(20))
+			require.EqualValues(t, 1, oracle.growingStore.segments[20].stats[102].NumRow())
+			if tc.lazy {
+				require.Nil(t, oracle.currentStats)
+			} else {
+				require.EqualValues(t, 1, oracle.currentStats[102].NumRow())
+			}
+
+			// Sync has already advanced its cursor and will not send the seal again.
+			resources = []*datapb.StreamingNodeBM25Resource{resource(tc.sealedID, 4)}
+			require.NoError(t, binding.advance(ctx, target, 3))
+			_, avg, err := oracle.BuildIDF(ctx, target, 102, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, oracle.currentStats[102].NumRow())
+			require.Equal(t, float64(4), avg)
+			require.Contains(t, oracle.currentSealed, tc.sealedID)
+			require.NotContains(t, oracle.currentGrowing, int64(20))
+			require.NotContains(t, oracle.growingStore.segments, int64(20))
+		})
+	}
+}
+
+func TestFieldCaptureDoesNotBlockSealDispatcher(t *testing.T) {
+	ctx := t.Context()
+	module := &Runtime{}
+	defer module.Close()
+	view := walview.VChannelWALView{Schema: fieldTestSchema(1)}
+	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+		finished := make(chan error, 1)
+		go func() {
+			for id := int64(1); id <= 1024; id++ {
+				err := module.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+					SegmentID: id, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 3},
+				}})
+				if err != nil {
+					finished <- err
+					return
+				}
+			}
+			finished <- module.ApplyLiveEvent(ctx, coveredThrough(3))
+		}()
+		select {
+		case err := <-finished:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("seal dispatcher waited for a capture that cannot install until dispatch progresses")
+		}
+		require.NotNil(t, module.refresh)
+		require.Len(t, module.refresh.pending, 1025)
+		require.Zero(t, module.refresh.appliedSealedVersion)
+		require.EqualValues(t, 3, module.refresh.pending[1024].SealedVersionCovered.StreamingVersion)
+		install(view)
+		require.False(t, module.refresh.capturing)
+		require.Zero(t, module.refresh.appliedSealedVersion, "install must preserve the pre-capture watermark")
+		return true
+	}
+	binding, err := prepareTestView(t, module, view)
+	require.NoError(t, err)
+	binding.Release()
+	require.Nil(t, module.refresh)
 }

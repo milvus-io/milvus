@@ -2,7 +2,9 @@ package vchannel
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -62,15 +65,18 @@ func observeReplicaBM25Flush(q *ReplicaQueries, tick uint64, id int64, tf float3
 
 func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		writer   bool
-		compact  int64
-		sealedID int64
+		name          string
+		writer        bool
+		compact       int64
+		sealedID      int64
+		duringCapture bool
 	}{
-		{"RW", true, 0, 1},
-		{"RW compacted", true, 1, 30},
-		{"RO", false, 0, 1},
-		{"RO compacted", false, 1, 30},
+		{name: "RW", writer: true, sealedID: 1},
+		{name: "RW compacted", writer: true, compact: 1, sealedID: 30},
+		{name: "RO", sealedID: 1},
+		{name: "RO compacted", compact: 1, sealedID: 30},
+		{name: "RO concurrent capture direct", sealedID: 20, duringCapture: true},
+		{name: "RO concurrent capture compacted", compact: 1, sealedID: 30, duringCapture: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -83,6 +89,8 @@ func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 				Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102},
 			}}}
 			vc.CollectionInfo.Schemas[1].Schema = schema
+			scheduler := nodescheduler.New(2)
+			defer scheduler.Close()
 			q := NewReplicaQueries(ctx, "p", replica.NewBuffer(30), 30)
 			defer q.Close()
 			if tc.writer {
@@ -126,21 +134,32 @@ func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 			}).Build()
 			t.Cleanup(func() { patch.UnPatch() })
 			manager := queryresource.NewManager(queryresource.Config{
-				Dispatcher: q.dispatch, CaptureView: q.capture, NewAssignmentCheck: q.newAssignmentCheck,
+				Scheduler: scheduler, Dispatcher: q.dispatch, CaptureView: q.capture, NewAssignmentCheck: q.newAssignmentCheck,
 				RetryFailedPreparation: q.RetryFailedPreparation, LoadInfoProvider: load,
 				Builders: []queryresource.QueryRuntimeModuleBuilder{idf.NewProvider(client, idf.WithChunkManager(cm))},
 			})
 			q.active.Insert("v1", &queryChannel{resources: manager, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
+			checkStats := func() {
+				t.Helper()
+				oracle := binding.(interface {
+					BuildIDFBatch(context.Context, []queryresource.IDFRequest) ([]queryresource.IDFResult, error)
+				})
+				row := typeutil.CreateAndSortSparseFloatRow(map[uint32]float32{7: 1})
+				got, err := oracle.BuildIDFBatch(ctx, []queryresource.IDFRequest{{FieldID: 102, TFs: &schemapb.SparseFloatArray{Contents: [][]byte{row}}}})
+				require.NoError(t, err)
+				require.Equal(t, []queryresource.IDFResult{{Avgdl: expected.GetAvgdl(), Vectors: [][]byte{expected.BuildIDF(row)}}}, got)
+			}
+
+			if tc.duringCapture {
+				prepareReplicaIDFDuringCapture(t, q, source, tc.compact)
+				checkStats()
+				return
+			}
+
 			var previous qviews.QueryViewKey
 			acquire := func(streaming, compact, required int64) {
 				t.Helper()
-				meta := replicaCaptureMeta("v1", streaming)
-				meta.Version.DataVersion.CompactVersion = compact
-				meta.Version.QueryVersion = 1
-				meta.RequiredStreamingVersion = required
-				key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
-				ready := make(chan bool, 1)
-				q.Acquire(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready <- true }, OnUnrecoverable: func() { ready <- false }})
+				key, ready := startReplicaIDFView(q, streaming, compact, required)
 				expectReplicaAdmission(t, ready, true)
 				if streaming == 1 {
 					previous = key
@@ -150,13 +169,7 @@ func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 				q.Release(snview.ReleaseResource{Key: previous, OnDropped: func() { dropped <- true }})
 				expectReplicaAdmission(t, dropped, true)
 				previous = key
-				oracle := binding.(interface {
-					BuildIDFBatch(context.Context, []queryresource.IDFRequest) ([]queryresource.IDFResult, error)
-				})
-				row := typeutil.CreateAndSortSparseFloatRow(map[uint32]float32{7: 1})
-				got, err := oracle.BuildIDFBatch(ctx, []queryresource.IDFRequest{{FieldID: 102, TFs: &schemapb.SparseFloatArray{Contents: [][]byte{row}}}})
-				require.NoError(t, err)
-				require.Equal(t, []queryresource.IDFResult{{Avgdl: expected.GetAvgdl(), Vectors: [][]byte{expected.BuildIDF(row)}}}, got)
+				checkStats()
 			}
 
 			acquire(1, 0, 0)
@@ -184,4 +197,76 @@ func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startReplicaIDFView(q *ReplicaQueries, streaming, compact, required int64) (qviews.QueryViewKey, <-chan bool) {
+	meta := replicaCaptureMeta("v1", streaming)
+	meta.Version.DataVersion.CompactVersion = compact
+	meta.Version.QueryVersion = 1
+	meta.RequiredStreamingVersion = required
+	key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
+	ready := make(chan bool, 1)
+	q.Acquire(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready <- true }, OnUnrecoverable: func() { ready <- false }})
+	return key, ready
+}
+
+// Two real Ready tasks share a runtime. Pause the first field's RO metadata
+// capture after ListSegmentAssignment, before it takes the event lock to install.
+func prepareReplicaIDFDuringCapture(t *testing.T, q *ReplicaQueries, source *replicaCaptureSource, compact int64) {
+	t.Helper()
+	growing := replicaTestSegment(20, 10, 0)
+	growing.Stat.CreateSegmentTimeTick, growing.CheckpointTimeTick = 31, 31
+	source.segments = []*streamingpb.SegmentAssignmentMeta{growing}
+	observeReplicaBM25Flush(q, 31, 20, 2)
+
+	read, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var baseline func(*ReplicaQueries, context.Context, string, captureScope) (captureBaseline, error)
+	capture := mockey.Mock((*ReplicaQueries).captureBaseline).Origin(&baseline).To(func(r *ReplicaQueries, ctx context.Context, vc string, scope captureScope) (captureBaseline, error) {
+		base, err := baseline(r, ctx, vc, scope)
+		if scope == captureMetadata && err == nil && len(base.segments) == 1 && base.segments[0].SealedAtDataVersion == nil {
+			close(read)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return captureBaseline{}, ctx.Err()
+			}
+		}
+		return base, err
+	}).Build()
+	t.Cleanup(func() { capture.UnPatch() })
+
+	// Wait for the real assignment sync and its FIFO barrier. Subsequent Ready
+	// retries see covered=3 and cannot repair a dropped SegmentSealed event.
+	synced := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(synced) })
+	var prepare func(*queryresource.QueryRuntime, context.Context, int64) error
+	fence := mockey.Mock((*queryresource.QueryRuntime).PrepareQueryViewForVersion).Origin(&prepare).To(func(r *queryresource.QueryRuntime, ctx context.Context, required int64) error {
+		err := prepare(r, ctx, required)
+		if required == 3 && err == nil {
+			notify()
+		}
+		return err
+	}).Build()
+	t.Cleanup(func() { fence.UnPatch() })
+
+	_, first := startReplicaIDFView(q, 2, 0, 0)
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first view did not read the growing assignment")
+	}
+	sealed := replicaTestSegment(20, 10, 3)
+	sealed.Stat.CreateSegmentTimeTick, sealed.CheckpointTimeTick = 31, 33
+	source.segments = []*streamingpb.SegmentAssignmentMeta{sealed}
+	_, second := startReplicaIDFView(q, 3, compact, 3)
+	select {
+	case <-synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second view did not apply the shard seal before installation")
+	}
+	unblock()
+	expectReplicaAdmission(t, first, true)
+	expectReplicaAdmission(t, second, true)
 }
