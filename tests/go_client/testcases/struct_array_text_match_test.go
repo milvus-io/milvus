@@ -693,14 +693,26 @@ func TestStructArrayTextMatchAnalyzers(t *testing.T) {
 	})
 }
 
-// TestStructArrayTextMatchMultiAnalyzerKnownBug56595 is a strict regression test for
-// https://github.com/milvus-io/milvus/issues/56595:
-// CreateCollection MUST reject invalid multi_analyzer_params JSON on StructArray VarChar
-// sub-fields, and valid multi_analyzer_params MUST NOT silently fall back to standard analyzer.
+// TestStructArrayTextMatchMultiAnalyzerKnownBug56595 is a regression test for
+// https://github.com/milvus-io/milvus/issues/56595 (fixed on master by #56777):
+// CreateCollection MUST reject multi_analyzer_params (both malformed and valid JSON)
+// on StructArray VarChar sub-fields with the specific validation error.
 func TestStructArrayTextMatchMultiAnalyzerKnownBug56595(t *testing.T) {
-	t.Skip("blocked by https://github.com/milvus-io/milvus/issues/56595")
+	t.Skip("3.0 still accepts multi_analyzer_params on StructArray sub-fields pending a backport of #56777")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout*2)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
+
+	assertUnsupportedMultiAnalyzerErr := func(t *testing.T, collName string, err error) {
+		t.Helper()
+		if err == nil {
+			stmRegisterCleanup(t, mc, collName)
+		}
+		require.Error(t, err, "regression #56595: multi_analyzer_params on StructArray sub-field must be rejected at CreateCollection")
+		require.ErrorContains(t, err, "multi_analyzer_params is only supported on top-level VARCHAR/TEXT fields")
+		has, hasErr := mc.HasCollection(ctx, client.NewHasCollectionOption(collName))
+		common.CheckErr(t, hasErr, true)
+		require.False(t, has, "rejected collection %s must not exist", collName)
+	}
 
 	t.Run("invalid_multi_analyzer_json_must_be_rejected", func(t *testing.T) {
 		collName := common.GenRandomString(stmPrefix+"_bug56595", 6)
@@ -712,13 +724,10 @@ func TestStructArrayTextMatchMultiAnalyzerKnownBug56595(t *testing.T) {
 			WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(stmDim))
 		schema := stmBaseCollectionSchema(collName, ss)
 		err := mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema))
-		if err == nil {
-			stmRegisterCleanup(t, mc, collName)
-		}
-		require.Error(t, err, "known bug #56595: invalid multi_analyzer_params JSON must be rejected at CreateCollection")
+		assertUnsupportedMultiAnalyzerErr(t, collName, err)
 	})
 
-	t.Run("valid_multi_analyzer_must_either_reject_or_honor_english_stemming", func(t *testing.T) {
+	t.Run("valid_multi_analyzer_must_be_rejected_on_struct_subfield", func(t *testing.T) {
 		collName := common.GenRandomString(stmPrefix+"_bug56595v", 6)
 		ss := entity.NewStructSchema().
 			WithField(entity.NewField().WithName("body").WithDataType(entity.FieldTypeVarChar).WithMaxLength(256).WithNullable(true).
@@ -737,29 +746,7 @@ func TestStructArrayTextMatchMultiAnalyzerKnownBug56595(t *testing.T) {
 			WithField(entity.NewField().WithName("reviews").WithDataType(entity.FieldTypeArray).
 				WithElementType(entity.FieldTypeStruct).WithMaxCapacity(stmMaxCapacity).WithNullable(true).WithStructSchema(ss))
 		err := mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong))
-		if err != nil {
-			// Explicitly rejecting unsupported multi_analyzer_params on Struct sub-field is valid!
-			return
-		}
-		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
-		_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
-			WithInt64Column("pk", []int64{1}).
-			WithVarcharColumn("doc_lang", []string{"en"}).
-			WithFloatVectorColumn("embedding", stmDim, [][]float32{stmVec(1, stmDim)}).
-			WithStructArrayColumn("reviews", ss, []map[string]any{{
-				"body": []*string{stmStrPtr("runners are running quickly")},
-				"vec":  [][]float32{stmVec(11, stmDim)},
-			}}))
-		common.CheckErr(t, err, true)
-		stmFlushAndWait(t, ctx, mc, collName)
-		pks, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, TEXT_MATCH($[body], "run"))`)
-		require.Equal(t, []int64{1}, pks, "known bug #56595: accepted multi_analyzer_params silently fell back to standard analyzer (failed to stem 'running'->'run')")
+		assertUnsupportedMultiAnalyzerErr(t, collName, err)
 	})
 }
 
