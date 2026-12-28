@@ -2626,12 +2626,6 @@ func TestDataCoordCompactionFallbackAndReconcileConfig(t *testing.T) {
 
 	cfg := &params.DataCoordCfg
 
-	assert.Equal(t, "dataCoord.compaction.fullFallback.enabled", cfg.CompactionFullFallbackEnabled.Key)
-	assert.Equal(t, "true", cfg.CompactionFullFallbackEnabled.DefaultValue)
-	assert.True(t, cfg.CompactionFullFallbackEnabled.GetAsBool())
-	base.Save(cfg.CompactionFullFallbackEnabled.Key, "false")
-	assert.False(t, cfg.CompactionFullFallbackEnabled.GetAsBool())
-
 	assert.Equal(t, "dataCoord.compaction.fullFallback.interval", cfg.CompactionFullFallbackInterval.Key)
 	assert.Equal(t, "1800", cfg.CompactionFullFallbackInterval.DefaultValue)
 	assert.Equal(t, 1800*time.Second, cfg.CompactionFullFallbackInterval.GetAsDuration(time.Second))
@@ -2651,7 +2645,6 @@ func TestDataCoordCompactionFallbackAndReconcileConfig(t *testing.T) {
 	assert.Equal(t, 900*time.Second, cfg.StatsReconcileInterval.GetAsDuration(time.Second))
 
 	for _, fieldName := range []string{
-		"CompactionFullFallbackEnabled",
 		"CompactionFullFallbackInterval",
 		"IndexReconcileInterval",
 		"StatsReconcileInterval",

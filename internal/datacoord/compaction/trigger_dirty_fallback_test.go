@@ -19,11 +19,13 @@ package compaction
 import (
 	"context"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -37,9 +39,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -50,13 +54,12 @@ func TestCompactionTriggerDirtyAndFullFallback(t *testing.T) {
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
 	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches of 2 for 6 collections
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
 		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.SegmentMaxSize.Key)
 	}()
 
@@ -64,10 +67,10 @@ func TestCompactionTriggerDirtyAndFullFallback(t *testing.T) {
 	segs := meta.NewSegmentsInfo(store)
 	mt := &meta.Meta{MetaStore: store, Segments: segs}
 
-	// Register 5 collections: coll 1..4 normal, coll 5 has collection TTL.
-	for collID := int64(1); collID <= 5; collID++ {
+	// Register 6 collections: coll 1..5 normal, coll 6 has collection TTL.
+	for collID := int64(1); collID <= 6; collID++ {
 		var props []*commonpb.KeyValuePair
-		if collID == 5 {
+		if collID == 6 {
 			props = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
 		}
 		store.PutCollection(&meta.CollectionInfo{
@@ -115,17 +118,25 @@ func TestCompactionTriggerDirtyAndFullFallback(t *testing.T) {
 	tr := NewCompactionTrigger(mt, im, &recordingInspector{}, alloc, handler, index.NewTestVersionManager())
 	tr.fallbackMinBatch = 2 // force small batches for deterministic multi-tick testing
 
-	// 1. fullFallback.enabled=false: only TTL collection (5) is inspected when clean.
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
-	resetVisited()
-	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{5}, getVisited())
+	// 1. Periodic batched fallback is always active: cursor smoothly covers all 6 collections across 3 ticks.
+	seenFallback := typeutil.NewUniqueSet()
+	for i := 0; i < 3; i++ {
+		resetVisited()
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		v := getVisited()
+		assert.Contains(t, v, int64(6), "TTL collection must be inspected on every global tick")
+		assert.LessOrEqual(t, len(v), 3, "each tick scans only a bounded fallback batch plus TTL collection")
+		seenFallback.Insert(v...)
+	}
+	assert.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6}, seenFallback.Collect())
+	assert.Equal(t, 0, tr.fallbackCursor)
 
-	// 2. Marking collection 2 dirty via segment publish wakes it on next global tick.
-	segs.SetSegment(22, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID:            22,
-		CollectionID:  2,
-		PartitionID:   200,
+	// 2. Marking collection 5 dirty via segment publish prioritizes it immediately on next tick
+	// even though fallback batch 1 is [1, 2].
+	segs.SetSegment(52, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            52,
+		CollectionID:  5,
+		PartitionID:   500,
 		InsertChannel: "ch-1",
 		State:         commonpb.SegmentState_Flushed,
 		Level:         datapb.SegmentLevel_L1,
@@ -134,67 +145,261 @@ func TestCompactionTriggerDirtyAndFullFallback(t *testing.T) {
 	}))
 	resetVisited()
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{2, 5}, getVisited())
+	v := getVisited()
+	require.NotEmpty(t, v)
+	assert.Equal(t, int64(5), v[0], "dirty collection must be inspected ahead of TTL and fallback batch")
+	assert.ElementsMatch(t, []int64{1, 2, 5, 6}, v)
 
-	// Next global tick without new changes inspects only TTL collection (5).
+	// Next global tick without new changes inspects only TTL (6) and fallback batch 2 ([3, 4]).
 	resetVisited()
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{5}, getVisited())
+	assert.ElementsMatch(t, []int64{3, 4, 6}, getVisited())
 
-	// 3. Manual / single-collection signal (collectionID > 0) always bypasses dirty filter.
+	// 3. Manual / single-collection signal (collectionID > 0) always bypasses dirty/fallback filter.
 	resetVisited()
 	require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(3).WithIsForce(true)))
 	assert.ElementsMatch(t, []int64{3}, getVisited())
 
-	// 4. Segment SetIsCompacting(..., false) marks collection dirty.
-	segs.SetIsCompacting(41, true)
+	// 4. Segment SetIsCompacting(..., false) marks already-passed collection 1 dirty immediately,
+	// whereas SetIsCompacting(..., true) does not.
+	segs.SetIsCompacting(11, true)
 	resetVisited()
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{5}, getVisited())
-	segs.SetIsCompacting(41, false)
-	resetVisited()
-	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{4, 5}, getVisited())
+	assert.ElementsMatch(t, []int64{5, 6}, getVisited(), "batch 3 completes sweep without re-visiting coll 1")
+	assert.Equal(t, 0, tr.fallbackCursor)
 
-	// 5. Dynamic config change triggers one full pass over all collections even with fullFallback=false.
+	// Advance cursor past batch 1 ([1, 2]) so coll 1 is no longer in the next fallback batch.
+	resetVisited()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.ElementsMatch(t, []int64{1, 2, 6}, getVisited())
+	assert.Equal(t, 2, tr.fallbackCursor)
+
+	segs.SetIsCompacting(11, false)
+	resetVisited()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.ElementsMatch(t, []int64{1, 3, 4, 6}, getVisited(), "SetIsCompacting(false) must wake coll 1 immediately")
+	assert.Equal(t, 4, tr.fallbackCursor)
+
+	// 5. Dynamic compaction config change resets fallback cursor to restart from batch 1 ([1, 2])
+	// instead of continuing to batch 3 ([5, 6]).
 	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "2048")
-	seenAcrossConfigPass := typeutil.NewUniqueSet()
-	for i := 0; i < 3; i++ {
+	resetVisited()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.ElementsMatch(t, []int64{1, 2, 6}, getVisited(), "config change must restart fallback sweep from batch 1")
+	assert.Equal(t, 2, tr.fallbackCursor)
+
+	seenAcrossConfigPass := typeutil.NewUniqueSet(getVisited()...)
+	for i := 0; i < 2; i++ {
 		resetVisited()
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		seenAcrossConfigPass.Insert(getVisited()...)
 	}
-	assert.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, seenAcrossConfigPass.Collect())
-	// Once config refresh pass completes, returns to TTL-only (5).
-	resetVisited()
-	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{5}, getVisited())
+	assert.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6}, seenAcrossConfigPass.Collect())
+	assert.Equal(t, 0, tr.fallbackCursor)
+}
 
-	// 6. fullFallback.enabled=true: cursor smoothly covers all 5 collections across 3 ticks (batch size 2).
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
-	seenFallback := typeutil.NewUniqueSet()
-	batchSizes := make([]int, 0, 3)
-	for i := 0; i < 3; i++ {
-		resetVisited()
+func TestCompactionTriggerFallbackPicksUpQuiescentCollection(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches of 2 for 6 collections
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+	}()
+
+	setup := func(t *testing.T) (*compactionTrigger, *recordingInspector, int64) {
+		t.Helper()
+		const targetCollID int64 = 6
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		for collID := int64(1); collID <= 6; collID++ {
+			store.PutCollection(&meta.CollectionInfo{
+				ID:     collID,
+				State:  etcdpb.CollectionState_CollectionCreated,
+				Schema: &schemapb.CollectionSchema{Name: "c"},
+			})
+		}
+		// Pre-populate compactable segments on coll 6 BEFORE creating compactionTrigger
+		// (simulates restart-ready segments with no post-start dirty notification).
+		for segID := int64(600); segID < 612; segID++ {
+			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segID,
+				CollectionID:  targetCollID,
+				PartitionID:   60,
+				InsertChannel: "ch-6",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+		handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(collID), nil
+		})
+		insp := &recordingInspector{}
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.fallbackMinBatch = 2
+		return tr, insp, targetCollID
+	}
+
+	t.Run("picks up restart-ready non-dirty collection via periodic fallback", func(t *testing.T) {
+		tr, insp, targetCollID := setup(t)
+
+		// Tick 1 ([1, 2]) and Tick 2 ([3, 4]) do not reach quiescent coll 6.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-		v := getVisited()
-		batchSizes = append(batchSizes, len(v))
-		seenFallback.Insert(v...)
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Tick 3 ([5, 6]) automatically picks up quiescent coll 6 and enqueues compaction.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		tasks := append([]*datapb.CompactionTask(nil), insp.tasks...)
+		insp.mu.Unlock()
+		require.NotEmpty(t, tasks, "periodic fallback must pick up restart-ready quiescent collection")
+		assert.Equal(t, targetCollID, tasks[0].GetCollectionID())
+	})
+
+	t.Run("picks up quiescent collection after snapshot protection expires without segment mutation", func(t *testing.T) {
+		tr, insp, targetCollID := setup(t)
+
+		pendingSnapshot := true
+		defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
+			return pendingSnapshot && collectionID == targetCollID && slices.Contains(types, message.MessageTypeCreateSnapshot)
+		}).Build().UnPatch()
+
+		// Tick 1: coll 6 is dirty while snapshot is pending -> deferred and dirty flag is consumed.
+		tr.MarkCollectionDirty(targetCollID)
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks, "pending snapshot must defer compaction on tick 1")
+		insp.mu.Unlock()
+
+		// Snapshot protection clears without any segment mutation (coll 6 stays clean/quiescent).
+		pendingSnapshot = false
+
+		// Tick 2 ([3, 4]) does not visit coll 6 yet.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Tick 3 ([5, 6]) reaches coll 6 via always-on periodic fallback and enqueues compaction.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		tasks := append([]*datapb.CompactionTask(nil), insp.tasks...)
+		insp.mu.Unlock()
+		require.NotEmpty(t, tasks, "periodic fallback must pick up quiescent collection after snapshot protection expires")
+		assert.Equal(t, targetCollID, tasks[0].GetCollectionID())
+	})
+}
+
+func TestCompactionTriggerFallbackIntervalNonPositiveAndDynamic(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+	}()
+
+	store := metacache.NewMetaStore(nil)
+	segs := meta.NewSegmentsInfo(store)
+	mt := &meta.Meta{MetaStore: store, Segments: segs}
+	for collID := int64(1); collID <= 60; collID++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
 	}
-	assert.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, seenFallback.Collect())
-	// Each tick only scanned a bounded subset (2 fallback + TTL coll 5 deduplicated), never all 5 at once.
-	for _, sz := range batchSizes {
-		assert.LessOrEqual(t, sz, 3)
+	_, alloc := newIncrementingRootCoordAllocator(t)
+
+	// Non-positive fallback intervals (0 and negative) must safely fall back to the default (1800s -> 30 batches of 2)
+	// rather than scanning all 60 collections in one tick or panicking.
+	for _, rawVal := range []string{"1800", "0", "-60"} {
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, rawVal)
+		tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
+		tr.fallbackMinBatch = 1
+		batch, start, end, legacy := tr.peekFallbackBatch()
+		assert.False(t, legacy, "interval=%s", rawVal)
+		assert.Equal(t, 0, start, "interval=%s", rawVal)
+		assert.Equal(t, 2, end, "interval=%s must fall back to 1800s (30 batches of 2 for 60 collections)", rawVal)
+		assert.Equal(t, []UniqueID{1, 2}, batch, "interval=%s", rawVal)
 	}
+
+	// Dynamic interval update takes effect on the next tick without losing cursor progress.
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "1800")
+	tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
+	tr.fallbackMinBatch = 1
+	plan1 := tr.selectGlobalTargetCollections()
+	assert.Len(t, plan1.targets, 2)
+	processed1 := map[UniqueID]struct{}{1: {}, 2: {}}
+	tr.commitFallbackProgress(&plan1, processed1)
+	assert.Equal(t, 2, tr.fallbackCursor)
+
+	// Tighten interval dynamically from 1800s (30 batches) to 300s (5 batches -> batch size 12).
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "300")
+	plan2 := tr.selectGlobalTargetCollections()
+	assert.Equal(t, 2, plan2.fallbackStart)
+	assert.Equal(t, 14, plan2.fallbackEnd)
+	assert.Len(t, plan2.targets, 12)
+	processed2 := make(map[UniqueID]struct{}, len(plan2.targets))
+	for _, id := range plan2.targets {
+		processed2[id] = struct{}{}
+	}
+	tr.commitFallbackProgress(&plan2, processed2)
+	assert.Equal(t, 14, tr.fallbackCursor)
+
+	// Tighten interval to 60s (1 batch) -> sweeps all remaining 46 collections and resets cursor.
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "60")
+	plan3 := tr.selectGlobalTargetCollections()
+	assert.Equal(t, 14, plan3.fallbackStart)
+	assert.Equal(t, 60, plan3.fallbackEnd)
+	assert.Len(t, plan3.targets, 46)
+	processed3 := make(map[UniqueID]struct{}, len(plan3.targets))
+	for _, id := range plan3.targets {
+		processed3[id] = struct{}{}
+	}
+	tr.commitFallbackProgress(&plan3, processed3)
+	assert.Equal(t, 0, tr.fallbackCursor)
+	assert.Nil(t, tr.fallbackIDs)
+
+	// Non-positive fallbackMinBatch safely falls back to defaultCompactionFallbackMinBatch (64).
+	for collID := int64(61); collID <= 100; collID++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
+	}
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "3600") // 60 batches -> 2 per batch < default min 64
+	trMin := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
+	trMin.fallbackMinBatch = 0
+	batch, start, end, legacy := trMin.peekFallbackBatch()
+	assert.False(t, legacy)
+	assert.Equal(t, 0, start)
+	assert.Equal(t, defaultCompactionFallbackMinBatch, end)
+	assert.Len(t, batch, defaultCompactionFallbackMinBatch)
 }
 
 func TestCompactionTriggerSkipsAutoCompactionDisabledBeforeIndexFilter(t *testing.T) {
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 	}()
 
 	store := metacache.NewMetaStore(nil)
@@ -247,13 +452,11 @@ func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) 
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
 	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
 	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "60")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
 		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
 		pt.Reset(pt.DataCoordCfg.SegmentMaxSize.Key)
@@ -289,23 +492,22 @@ func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) 
 	tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
 	tr.fallbackMinBatch = 4
 
-	// Trigger a config refresh sweep while fullFallback.enabled=false.
+	// Trigger a fallback sweep and interrupt mid-batch when inspector reports full.
 	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "2048")
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 	assert.Equal(t, []int64{1, 2}, visited, "first tick should stop cleanly after 2 collections")
-	assert.True(t, tr.configRefreshPending, "configRefreshPending must remain true until full sweep completes")
 	assert.Equal(t, 2, tr.fallbackCursor, "fallbackCursor must only advance past processed collections")
 
-	// Next tick with inspector available must resume at coll 3 & 4 and then clear configRefreshPending.
+	// Next tick with inspector available must resume at coll 3 & 4 and then complete the sweep.
 	insp.fullFn = func() bool { return false }
 	visited = nil
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 	assert.Equal(t, []int64{3, 4}, visited, "second tick must resume unprocessed fallback collections without skipping")
-	assert.False(t, tr.configRefreshPending, "configRefreshPending must clear once sweep finishes")
 	assert.Equal(t, 0, tr.fallbackCursor)
+	assert.Nil(t, tr.fallbackIDs)
 
-	// Second early-interrupt scenario: context cancellation mid-batch must preserve fallbackCursor,
-	// keep configRefreshPending=true, and restore remaining dirty collections.
+	// Second early-interrupt scenario: context cancellation mid-batch must preserve fallbackCursor
+	// and commit only the contiguous prefix processed before cancellation.
 	ctxVisited := make([]int64, 0, 4)
 	var trCtx *compactionTrigger
 	ctxHandler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
@@ -324,7 +526,6 @@ func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) 
 	err := trCtx.handleSignal(NewCompactionSignal())
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, ctxVisited, 2)
-	assert.True(t, trCtx.configRefreshPending, "configRefreshPending must remain true when canceled mid-sweep")
 	assert.Equal(t, 1, trCtx.fallbackCursor, "fallbackCursor must commit only the contiguous prefix processed before cancel")
 }
 
@@ -332,11 +533,9 @@ func TestCompactionTriggerRestoresDirtyOnTransientErrors(t *testing.T) {
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 	}()
 
 	t.Run("transient getCollection failure restores dirty collection while ErrCollectionNotFound does not", func(t *testing.T) {
@@ -415,11 +614,9 @@ func TestCompactionTriggerRestoresDirtyOnTransientErrors(t *testing.T) {
 func TestCompactionTriggerFallbackIntervalMaxInt64NoOverflow(t *testing.T) {
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
 		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 	}()
 
 	store := metacache.NewMetaStore(nil)
@@ -444,7 +641,8 @@ func TestCompactionTriggerFallbackIntervalMaxInt64NoOverflow(t *testing.T) {
 		assert.Equal(t, []UniqueID{1}, batch)
 	})
 
-	// Case 2: raw math.MaxInt64 seconds (wraps inside GetAsDuration) must also never panic.
+	// Case 2: raw math.MaxInt64 seconds (wraps to negative inside GetAsDuration) falls back
+	// safely to the positive default (1800s) and never panics.
 	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, strconv.FormatInt(math.MaxInt64, 10))
 	tr2 := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, nil, index.NewTestVersionManager())
 	tr2.fallbackMinBatch = 1
@@ -452,9 +650,8 @@ func TestCompactionTriggerFallbackIntervalMaxInt64NoOverflow(t *testing.T) {
 		batch, start, end, legacy := tr2.peekFallbackBatch()
 		assert.False(t, legacy)
 		assert.Equal(t, 0, start)
-		assert.GreaterOrEqual(t, end, 1)
-		assert.LessOrEqual(t, end, 5)
-		assert.Equal(t, end-start, len(batch))
+		assert.Equal(t, 1, end)
+		assert.Equal(t, []UniqueID{1}, batch)
 	})
 }
 
@@ -463,14 +660,12 @@ func TestCompactionTriggerCrossBatchDeletedCollectionsSkipGetCollection(t *testi
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
 	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
 	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
 	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches of 2 for 6 collections
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
 		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
 	}()
@@ -734,13 +929,11 @@ func TestCompactionTriggerDroppingTOCTOUBetweenPrecheckAndGetCollection(t *testi
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
 	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
 	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "60")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
 		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
 	}()
@@ -850,18 +1043,16 @@ func TestCompactionTriggerDroppingTOCTOUBetweenPrecheckAndGetCollection(t *testi
 	}
 }
 
-func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testing.T) {
-	setupScenario := func(t *testing.T) (
+func TestCompactionTriggerIndexReadinessRelaxationWakesImmediately(t *testing.T) {
+	setupScenario := func(t *testing.T, totalColls int64, targetCollID UniqueID) (
 		*compactionTrigger,
 		*index.IndexMeta,
 		*recordingInspector,
 		*metastoremocks.GenericCatalog,
 		UniqueID,
-		UniqueID,
 	) {
 		t.Helper()
 		const (
-			collID      UniqueID = 10
 			vecFieldID  UniqueID = 101
 			scalFieldID UniqueID = 102
 			vecIdxID    UniqueID = 1001
@@ -879,11 +1070,17 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testin
 		store := metacache.NewMetaStore(nil)
 		segs := meta.NewSegmentsInfo(store)
 		mt := &meta.Meta{MetaStore: store, Segments: segs}
-		store.PutCollection(&meta.CollectionInfo{
-			ID:     collID,
-			State:  etcdpb.CollectionState_CollectionCreated,
-			Schema: schema,
-		})
+		for id := int64(1); id <= totalColls; id++ {
+			s := &schemapb.CollectionSchema{Name: "other_coll"}
+			if id == targetCollID {
+				s = schema
+			}
+			store.PutCollection(&meta.CollectionInfo{
+				ID:     id,
+				State:  etcdpb.CollectionState_CollectionCreated,
+				Schema: s,
+			})
+		}
 
 		cat := metastoremocks.NewGenericCatalog(t)
 		im := &index.IndexMeta{
@@ -897,16 +1094,16 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testin
 			}
 			return nil
 		})
-		im.Indexes[collID] = map[UniqueID]*model.Index{
-			vecIdxID:  {CollectionID: collID, FieldID: vecFieldID, IndexID: vecIdxID, IndexName: "vec_idx"},
-			scalIdxID: {CollectionID: collID, FieldID: scalFieldID, IndexID: scalIdxID, IndexName: "scal_idx"},
+		im.Indexes[targetCollID] = map[UniqueID]*model.Index{
+			vecIdxID:  {CollectionID: targetCollID, FieldID: vecFieldID, IndexID: vecIdxID, IndexName: "vec_idx"},
+			scalIdxID: {CollectionID: targetCollID, FieldID: scalFieldID, IndexID: scalIdxID, IndexName: "scal_idx"},
 		}
 
 		// 12 sorted small L1 segments: vector index Finished, scalar index Failed.
 		for segID := int64(1); segID <= 12; segID++ {
 			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
 				ID:            segID,
-				CollectionID:  collID,
+				CollectionID:  targetCollID,
 				PartitionID:   100,
 				InsertChannel: "ch-1",
 				State:         commonpb.SegmentState_Flushed,
@@ -921,7 +1118,7 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testin
 			tmap := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
 			tmap.Insert(vecIdxID, &model.SegmentIndex{
 				SegmentID:     segID,
-				CollectionID:  collID,
+				CollectionID:  targetCollID,
 				IndexID:       vecIdxID,
 				BuildID:       segID*10 + 1,
 				IndexState:    commonpb.IndexState_Finished,
@@ -929,7 +1126,7 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testin
 			})
 			tmap.Insert(scalIdxID, &model.SegmentIndex{
 				SegmentID:    segID,
-				CollectionID: collID,
+				CollectionID: targetCollID,
 				IndexID:      scalIdxID,
 				BuildID:      segID*10 + 2,
 				IndexState:   commonpb.IndexState_Failed,
@@ -944,82 +1141,95 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testin
 		insp := &recordingInspector{}
 		_, alloc := newIncrementingRootCoordAllocator(t)
 		tr := NewCompactionTrigger(mt, im, insp, alloc, handler, index.NewTestVersionManager())
-		tr.MarkCollectionDirty(collID)
-		return tr, im, insp, cat, collID, scalIdxID
+		tr.fallbackMinBatch = 2
+		tr.MarkCollectionDirty(targetCollID)
+		return tr, im, insp, cat, scalIdxID
 	}
 
-	t.Run("dropping failed scalar index wakes collection on next tick with fallback disabled", func(t *testing.T) {
+	t.Run("dropping failed scalar index wakes collection immediately before fallback cursor reaches it", func(t *testing.T) {
 		pt := paramtable.Get()
 		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
 		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
 		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "true")
-		pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+		pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "240") // 4 batches of 2 for 8 collections
 		defer func() {
 			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
 			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 			pt.Reset(pt.DataCoordCfg.DVForceAllIndexReady.Key)
-			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+			pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
 		}()
 
-		tr, im, insp, cat, collID, scalIdxID := setupScenario(t)
+		const targetCollID UniqueID = 8
+		tr, im, insp, cat, scalIdxID := setupScenario(t, 8, targetCollID)
 
-		// Tick 1: dirty consumed, segments filtered out due to failed scalar index -> 0 tasks.
+		// Tick 1: dirty coll 8 consumed (filtered out due to failed scalar index -> 0 tasks); fallback scans [1, 2].
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		assert.Empty(t, insp.tasks)
 		insp.mu.Unlock()
+		assert.Equal(t, 2, tr.fallbackCursor)
 
-		// Tick 2: clean & fallback disabled -> still 0 tasks.
+		// Tick 2: fallback scans [3, 4] (coll 8 not visited) -> still 0 tasks.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		assert.Empty(t, insp.tasks)
 		insp.mu.Unlock()
+		assert.Equal(t, 4, tr.fallbackCursor)
 
 		// Drop the failed scalar index: MarkIndexAsDeleted notifies trigger outside locks.
 		cat.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Once()
-		require.NoError(t, im.MarkIndexAsDeleted(context.Background(), collID, []UniqueID{scalIdxID}))
+		require.NoError(t, im.MarkIndexAsDeleted(context.Background(), targetCollID, []UniqueID{scalIdxID}))
 
-		// Tick 3: next global tick must wake collection immediately and enqueue compaction.
+		// Tick 3: fallback scans [5, 6] (still before coll 8), yet coll 8 wakes immediately via dirty mark.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 6, tr.fallbackCursor)
 		insp.mu.Lock()
-		assert.NotEmpty(t, insp.tasks, "dropping failed scalar index must schedule compaction on next tick even with fallback disabled")
+		assert.NotEmpty(t, insp.tasks, "dropping failed scalar index must schedule compaction on next tick without waiting for fallback cursor")
 		insp.mu.Unlock()
 	})
 
-	t.Run("hot-updating DVForceAllIndexReady=false wakes collection on next tick with fallback disabled", func(t *testing.T) {
+	t.Run("hot-updating DVForceAllIndexReady=false resets fallback sweep to revisit collection immediately", func(t *testing.T) {
 		pt := paramtable.Get()
 		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
 		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
 		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "true")
-		pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+		pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches of 2 for 6 collections
 		defer func() {
 			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
 			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
 			pt.Reset(pt.DataCoordCfg.DVForceAllIndexReady.Key)
-			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+			pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
 		}()
 
-		tr, _, insp, _, _, _ := setupScenario(t)
+		const targetCollID UniqueID = 1
+		tr, _, insp, _, _ := setupScenario(t, 6, targetCollID)
 
-		// Tick 1: dirty consumed, segments filtered out due to failed scalar index -> 0 tasks.
+		// Tick 1: coll 1 inspected (dirty + batch [1, 2]), filtered out due to failed scalar index -> 0 tasks.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		assert.Empty(t, insp.tasks)
 		insp.mu.Unlock()
+		assert.Equal(t, 2, tr.fallbackCursor)
 
-		// Tick 2: clean & fallback disabled -> still 0 tasks.
+		// Tick 2: fallback scans [3, 4] (coll 1 already passed) -> still 0 tasks.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		assert.Empty(t, insp.tasks)
 		insp.mu.Unlock()
+		assert.Equal(t, 4, tr.fallbackCursor)
 
-		// Hot-update DVForceAllIndexReady=false: config signature change triggers refresh sweep.
+		// Hot-update DVForceAllIndexReady=false: config signature change resets fallback cursor to 0.
 		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "false")
 
-		// Tick 3: next global tick must inspect collection and enqueue compaction.
+		// Tick 3: fallback restarts at [1, 2] instead of continuing to [5, 6] and enqueues compaction for coll 1.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 2, tr.fallbackCursor)
 		insp.mu.Lock()
-		assert.NotEmpty(t, insp.tasks, "hot-updating DVForceAllIndexReady=false must schedule compaction on next tick even with fallback disabled")
+		assert.NotEmpty(t, insp.tasks, "hot-updating DVForceAllIndexReady=false must reset fallback sweep and schedule compaction on next tick")
 		insp.mu.Unlock()
 	})
 }

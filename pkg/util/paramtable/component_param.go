@@ -7014,7 +7014,6 @@ type dataCoordConfig struct {
 	CompactionCheckIntervalInSeconds           ParamItem `refreshable:"false"` // deprecated
 	CompactionScheduleInterval                 ParamItem `refreshable:"false"`
 	MixCompactionTriggerInterval               ParamItem `refreshable:"false"`
-	CompactionFullFallbackEnabled              ParamItem `refreshable:"true"`
 	CompactionFullFallbackInterval             ParamItem `refreshable:"true"`
 	L0CompactionTriggerInterval                ParamItem `refreshable:"false"`
 	GlobalCompactionInterval                   ParamItem `refreshable:"false"`
@@ -7840,19 +7839,10 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 	}
 	p.MixCompactionTriggerInterval.Init(base.mgr)
 
-	p.CompactionFullFallbackEnabled = ParamItem{
-		Key:          "dataCoord.compaction.fullFallback.enabled",
-		Version:      "3.0.6",
-		Doc:          "Whether the global compaction trigger performs batched full fallback scans over quiescent collections in addition to dirty and TTL collections.",
-		DefaultValue: "true",
-		Export:       true,
-	}
-	p.CompactionFullFallbackEnabled.Init(base.mgr)
-
 	p.CompactionFullFallbackInterval = ParamItem{
 		Key:          "dataCoord.compaction.fullFallback.interval",
 		Version:      "3.0.6",
-		Doc:          "Target full fallback sweep cycle in seconds for quiescent collections when dataCoord.compaction.fullFallback.enabled is true.",
+		Doc:          "Target full fallback sweep cycle in seconds for quiescent collections. Non-positive values fall back to the default (1800s).",
 		DefaultValue: "1800",
 		Export:       true,
 	}

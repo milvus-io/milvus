@@ -119,7 +119,10 @@ func (cs *CompactionSignal) Notify(result error) {
 
 var _ Trigger = (*compactionTrigger)(nil)
 
-const defaultCompactionFallbackMinBatch = 64
+const (
+	defaultCompactionFallbackMinBatch     = 64
+	defaultCompactionFullFallbackInterval = 1800 * time.Second
+)
 
 type compactionConfigSignature struct {
 	enableAutoCompaction           bool
@@ -216,7 +219,6 @@ type compactionTrigger struct {
 	fallbackCursor       int
 	fallbackIDs          []UniqueID
 	fallbackMinBatch     int
-	configRefreshPending bool
 	configSigInitialized bool
 	lastConfigSig        compactionConfigSignature
 
@@ -427,9 +429,9 @@ type globalTickPlan struct {
 }
 
 // peekFallbackBatch returns the next smooth cursor slice of quiescent collections
-// WITHOUT advancing fallbackCursor or clearing configRefreshPending. Callers must
-// invoke commitFallbackProgress after processing the returned collections so early
-// interruption (inspectorFull / cancellation / error) never skips unprocessed items.
+// WITHOUT advancing fallbackCursor. Callers must invoke commitFallbackProgress
+// after processing the returned collections so early interruption
+// (inspectorFull / cancellation / error) never skips unprocessed items.
 // Returns legacyFullScan=true only when MetaStore has no registered collections
 // (legacy unit tests that insert segments directly into SegmentsInfo).
 func (t *compactionTrigger) peekFallbackBatch() (batch []UniqueID, start int, end int, legacyFullScan bool) {
@@ -441,7 +443,6 @@ func (t *compactionTrigger) peekFallbackBatch() (batch []UniqueID, start int, en
 		if len(ids) == 0 {
 			t.fallbackIDs = nil
 			t.fallbackCursor = 0
-			t.configRefreshPending = false
 			return nil, 0, 0, true
 		}
 		slices.Sort(ids)
@@ -452,6 +453,9 @@ func (t *compactionTrigger) peekFallbackBatch() (batch []UniqueID, start int, en
 	total := len(t.fallbackIDs)
 	tickInterval := Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second)
 	fallbackInterval := Params.DataCoordCfg.CompactionFullFallbackInterval.GetAsDuration(time.Second)
+	if fallbackInterval <= 0 {
+		fallbackInterval = defaultCompactionFullFallbackInterval
+	}
 	batches := 1
 	if tickInterval > 0 && fallbackInterval > tickInterval {
 		q := int64(fallbackInterval) / int64(tickInterval)
@@ -494,8 +498,8 @@ func (t *compactionTrigger) peekFallbackBatch() (batch []UniqueID, start int, en
 }
 
 // commitFallbackProgress advances fallbackCursor only through the contiguous
-// prefix of the peeked fallback batch that was actually processed, and clears
-// configRefreshPending only after the full sweep reaches the end of fallbackIDs.
+// prefix of the peeked fallback batch that was actually processed, and resets
+// the snapshot once the full sweep reaches the end of fallbackIDs.
 func (t *compactionTrigger) commitFallbackProgress(plan *globalTickPlan, processed map[UniqueID]struct{}) {
 	if plan == nil || !plan.hasFallbackBatch || len(t.fallbackIDs) == 0 {
 		return
@@ -511,7 +515,6 @@ func (t *compactionTrigger) commitFallbackProgress(plan *globalTickPlan, process
 	if t.fallbackCursor >= len(t.fallbackIDs) {
 		t.fallbackIDs = nil
 		t.fallbackCursor = 0
-		t.configRefreshPending = false
 	}
 }
 
@@ -523,27 +526,16 @@ func (t *compactionTrigger) selectGlobalTargetCollections() globalTickPlan {
 	if t.checkConfigChanged() {
 		t.fallbackIDs = nil
 		t.fallbackCursor = 0
-		t.configRefreshPending = true
 	}
 
 	dirtySet := t.drainDirtyCollections()
 	ttlColls := t.snapshotTTLCollections()
 
-	var (
-		fallbackBatch    []UniqueID
-		fallbackStart    int
-		fallbackEnd      int
-		hasFallbackBatch bool
-	)
-	fallbackEnabled := Params.DataCoordCfg.CompactionFullFallbackEnabled.GetAsBool()
-	if fallbackEnabled || t.configRefreshPending {
-		var legacyFullScan bool
-		fallbackBatch, fallbackStart, fallbackEnd, legacyFullScan = t.peekFallbackBatch()
-		if legacyFullScan && len(dirtySet) == 0 && len(ttlColls) == 0 {
-			return globalTickPlan{legacyFullScan: true}
-		}
-		hasFallbackBatch = !legacyFullScan && len(fallbackBatch) > 0
+	fallbackBatch, fallbackStart, fallbackEnd, legacyFullScan := t.peekFallbackBatch()
+	if legacyFullScan && len(dirtySet) == 0 && len(ttlColls) == 0 {
+		return globalTickPlan{legacyFullScan: true}
 	}
+	hasFallbackBatch := !legacyFullScan && len(fallbackBatch) > 0
 
 	totalCap := len(dirtySet) + len(ttlColls) + len(fallbackBatch)
 	if totalCap == 0 {

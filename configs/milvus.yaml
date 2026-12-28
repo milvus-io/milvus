@@ -1031,8 +1031,7 @@ dataCoord:
     mix:
       triggerInterval: 60 # The time interval in seconds to trigger mix compaction
     fullFallback:
-      enabled: true # Whether the global compaction trigger performs batched full fallback scans over quiescent collections in addition to dirty and TTL collections.
-      interval: 1800 # Target full fallback sweep cycle in seconds for quiescent collections when dataCoord.compaction.fullFallback.enabled is true.
+      interval: 1800 # Target full fallback sweep cycle in seconds for quiescent collections. Non-positive values fall back to the default (1800s).
     levelzero:
       triggerInterval: 10 # The time interval in seconds for trigger L0 compaction
       forceTrigger:
