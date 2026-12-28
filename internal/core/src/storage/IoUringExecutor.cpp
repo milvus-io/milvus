@@ -87,8 +87,9 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     }
 
     struct Request {
-        io_uring_sqe sqe;
-        folly::CancellationToken token;
+        // Submit owns both parameters until the request completes.
+        const io_uring_sqe& sqe;
+        const folly::CancellationToken& token;
         LoadOrder order;
         boost::intrusive::set_member_hook<> hook{};
         bool
