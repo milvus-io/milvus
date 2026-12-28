@@ -622,12 +622,68 @@ var (
 			Name:      "shard_split_admission_deferred_total",
 			Help:      "Total number of automatic shard split admissions deferred by reason",
 		}, []string{nodeIDLabelName, "reason"})
+
+	DataCoordShardSplitActiveTasks = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_active_tasks",
+			Help:      "Current number of active shard split tasks grouped by lifecycle state",
+		}, []string{nodeIDLabelName, "state"})
+
+	DataCoordShardSplitTasksTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_tasks_total",
+			Help:      "Total number of shard split tasks by lifecycle status (started, completed, dropped)",
+		}, []string{nodeIDLabelName, statusLabelName})
+
+	DataCoordShardSplitStageLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_stage_latency",
+			Help:      "Duration of shard split lifecycle stages and end-to-end total in milliseconds",
+			Buckets:   longTaskBuckets,
+		}, []string{nodeIDLabelName, "stage"})
+
+	DataCoordShardSplitWriteSwitchWindow = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_write_switch_window",
+			Help:      "WAL write switch window duration from source fence T_switch to target genesis G_control in milliseconds",
+			Buckets:   buckets,
+		}, []string{nodeIDLabelName})
+
+	DataCoordShardSplitCompactionRowsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_compaction_rows_total",
+			Help:      "Total number of rows rewritten by HashSplitCompaction",
+		}, []string{nodeIDLabelName})
+
+	DataCoordShardSplitCompactionBytesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "shard_split_compaction_bytes_total",
+			Help:      "Total number of bytes rewritten by HashSplitCompaction",
+		}, []string{nodeIDLabelName})
 )
 
 // RegisterDataCoord registers DataCoord metrics
 func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordQuotaCacheWork, DataCoordQuotaCachePending)
 	registry.MustRegister(DataCoordShardSplitAdmissionDeferredTotal)
+	registry.MustRegister(DataCoordShardSplitActiveTasks)
+	registry.MustRegister(DataCoordShardSplitTasksTotal)
+	registry.MustRegister(DataCoordShardSplitStageLatency)
+	registry.MustRegister(DataCoordShardSplitWriteSwitchWindow)
+	registry.MustRegister(DataCoordShardSplitCompactionRowsTotal)
+	registry.MustRegister(DataCoordShardSplitCompactionBytesTotal)
 	registry.MustRegister(DataCoordNumDataNodes)
 	registry.MustRegister(DataCoordNumSegments)
 	registry.MustRegister(DataCoordNumCollections)

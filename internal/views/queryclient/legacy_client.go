@@ -187,7 +187,7 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacySearchResult, error) {
+	return withReadTopology(ctx, readOpSearch, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacySearchResult, error) {
 		return c.searchOnChannels(ctx, req, vchannels)
 	})
 }
@@ -361,7 +361,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	if req.Plans != nil {
 		return c.queryRetainedPlans(ctx, req)
 	}
-	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacyQueryResult, error) {
+	return withReadTopology(ctx, readOpQuery, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*LegacyQueryResult, error) {
 		return c.queryOnChannels(ctx, req, vchannels)
 	})
 }

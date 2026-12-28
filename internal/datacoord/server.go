@@ -214,6 +214,7 @@ type Server struct {
 	splitPeerClients       map[splitPeerClientKey]*milvusclient.Client
 	splitWALAppendCooldown sync.Map
 	splitDeferredLog       sync.Map
+	splitMetrics           shardSplitMetrics
 	splitWakeCh            chan struct{}
 	splitWakeOnce          sync.Once
 

@@ -179,6 +179,8 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err := s.meta.SaveShardSplitTask(ctx, nil, n); err != nil {
 				return err
 			}
+			s.splitMetrics.recordTaskStarted(n.GetTaskId(), n.GetState())
+			s.updateShardSplitActiveMetrics()
 			s.wakeSplitLoop()
 			return nil
 		}
@@ -199,6 +201,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err := s.meta.DropUnbroadcastShardSplit(ctx, t); err != nil {
 				return err
 			}
+			s.splitMetrics.recordTaskDropped(t.GetTaskId())
 			n := &datapb.ShardSplitTaskInfo{
 				TaskId:          h.GetSplitTaskId(),
 				CollectionId:    h.GetCollectionId(),
@@ -209,6 +212,8 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err := s.meta.SaveShardSplitTask(ctx, nil, n); err != nil {
 				return err
 			}
+			s.splitMetrics.recordTaskStarted(n.GetTaskId(), n.GetState())
+			s.updateShardSplitActiveMetrics()
 			s.wakeSplitLoop()
 			return nil
 		}
@@ -220,6 +225,8 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if err := s.meta.SaveShardSplitTask(ctx, t, n); err != nil {
 			return err
 		}
+		s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), n.GetState())
+		s.updateShardSplitActiveMetrics()
 		s.wakeSplitLoop()
 		return nil
 	case splitControl[*message.SwitchShardSplitMessageHeader, *message.SwitchShardSplitMessageBody]:
@@ -263,6 +270,9 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if err := s.meta.SwitchShardSplitView(ctx, t, switchTick, tick); err != nil {
 			return err
 		}
+		s.splitMetrics.recordWriteSwitchWindow(switchTick, tick)
+		s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), datapb.ShardSplitTaskState_ShardSplitDraining)
+		s.updateShardSplitActiveMetrics()
 		s.wakeSplitLoop()
 		return nil
 	default:

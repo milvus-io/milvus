@@ -40,7 +40,8 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	}
 
 	rows := &splitWriteRows{}
-	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
+	routeRetry := newSplitRouteRetry(splitWriteOpInsert, it.routeUpdateTS)
+	defer routeRetry.finish()
 	var committedResps types.AppendResponses
 	projectPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
 		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {

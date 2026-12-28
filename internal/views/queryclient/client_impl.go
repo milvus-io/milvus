@@ -81,7 +81,7 @@ func (c *viewQueryClientImpl) Legacy() LegacyClient {
 // Search implements ViewQueryClient.Search.
 func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (result *SearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*SearchResult, error) {
+	return withReadTopology(ctx, readOpSearch, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*SearchResult, error) {
 		return c.searchOnChannels(ctx, req, vchannels)
 	})
 }
@@ -179,7 +179,7 @@ func (c *viewQueryClientImpl) searchOnChannels(ctx context.Context, req *SearchR
 // Query implements ViewQueryClient.Query.
 func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (result *QueryResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	return withReadTopology(ctx, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*QueryResult, error) {
+	return withReadTopology(ctx, readOpQuery, c.shardResolver, req.Req.GetCollectionID(), func(ctx context.Context, vchannels []string) (*QueryResult, error) {
 		return c.queryOnChannels(ctx, req, vchannels)
 	})
 }

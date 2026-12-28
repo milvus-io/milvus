@@ -156,6 +156,7 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 			case <-wakeCh:
 			}
 			active := s.meta.ActiveShardSplits()
+			s.updateShardSplitActiveMetrics()
 			activeSet := make(map[int64]struct{}, len(active))
 			now := time.Now()
 			for _, t := range active {
@@ -421,6 +422,8 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if err = s.meta.SaveShardSplitTask(ctx, nil, t); err != nil {
 		return nil, err
 	}
+	s.splitMetrics.recordTaskStarted(t.GetTaskId(), t.GetState())
+	s.updateShardSplitActiveMetrics()
 	s.wakeSplitLoop()
 	return t, nil
 }
@@ -442,7 +445,12 @@ func (s *Server) splitTopology(ctx context.Context, repl bool) (uint64, error) {
 func (s *Server) saveSplitState(ctx context.Context, t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) error {
 	n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
 	n.State = state
-	return s.meta.SaveShardSplitTask(ctx, t, n)
+	if err := s.meta.SaveShardSplitTask(ctx, t, n); err != nil {
+		return err
+	}
+	s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), state)
+	s.updateShardSplitActiveMetrics()
+	return nil
 }
 
 func (s *Server) CheckShardSplitOperation(ctx context.Context, collection int64, op string) error {
@@ -454,8 +462,16 @@ func (s *Server) BeginDroppedShardSplit(ctx context.Context, collection int64) e
 }
 
 func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
+	active, _ := s.meta.ActiveShardSplit(ctx, collection)
 	s.clearSplitDeferredLog(collection)
-	return s.meta.CompleteDroppedShardSplit(ctx, collection)
+	if err := s.meta.CompleteDroppedShardSplit(ctx, collection); err != nil {
+		return err
+	}
+	if active != nil {
+		s.splitMetrics.recordTaskDropped(active.GetTaskId())
+	}
+	s.updateShardSplitActiveMetrics()
+	return nil
 }
 
 // stepShardSplit drives the forward-only 8-state shard split lifecycle:
@@ -465,12 +481,22 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 	switch t.GetState() {
 	case datapb.ShardSplitTaskState_ShardSplitPlanning:
 		if !primary {
-			return s.meta.DropUnbroadcastShardSplit(ctx, t)
+			if err := s.meta.DropUnbroadcastShardSplit(ctx, t); err != nil {
+				return err
+			}
+			s.splitMetrics.recordTaskDropped(t.GetTaskId())
+			s.updateShardSplitActiveMetrics()
+			return nil
 		}
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitPreparing)
 	case datapb.ShardSplitTaskState_ShardSplitPreparing:
 		if !primary {
-			return s.meta.DropUnbroadcastShardSplit(ctx, t)
+			if err := s.meta.DropUnbroadcastShardSplit(ctx, t); err != nil {
+				return err
+			}
+			s.splitMetrics.recordTaskDropped(t.GetTaskId())
+			s.updateShardSplitActiveMetrics()
+			return nil
 		}
 		return s.broadcastShardSplit(ctx, t)
 	case datapb.ShardSplitTaskState_ShardSplitCompacting:
@@ -553,7 +579,12 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		if err != nil || !ready {
 			return err
 		}
-		return s.meta.FinishShardSplitDrain(ctx, t)
+		if err := s.meta.FinishShardSplitDrain(ctx, t); err != nil {
+			return err
+		}
+		s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), datapb.ShardSplitTaskState_ShardSplitRetiringSource)
+		s.updateShardSplitActiveMetrics()
+		return nil
 	case datapb.ShardSplitTaskState_ShardSplitRetiringSource:
 		if s.splitRetirePublisher == nil {
 			return merr.WrapErrServiceNotReadyMsg("shard split retire publisher is not initialized")

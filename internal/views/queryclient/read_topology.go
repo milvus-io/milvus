@@ -4,11 +4,20 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+const (
+	readOpSearch     = metrics.SearchLabel
+	readOpQuery      = metrics.QueryLabel
+	readOpStatistics = "statistics"
 )
 
 var (
@@ -18,23 +27,38 @@ var (
 
 // Every collection attempt uses one immutable channel list and one reducer.
 type readTopology struct {
-	resolver     resolver.ShardResolver
-	collectionID int64
-	channels     []string
-	mu           sync.Mutex
-	next         []string
+	op              string
+	resolver        resolver.ShardResolver
+	collectionID    int64
+	channels        []string
+	firstRetryStart *atomic.Int64
+	mu              sync.Mutex
+	next            []string
 }
 type readTopologyKey struct{}
 
 var errReadTopologyChanged = errors.New("published read channels changed")
 
-func withReadTopology[T any](ctx context.Context, directory resolver.ShardResolver, collectionID int64, run func(context.Context, []string) (T, error)) (result T, err error) {
+func withReadTopology[T any](ctx context.Context, op string, directory resolver.ShardResolver, collectionID int64, run func(context.Context, []string) (T, error)) (result T, err error) {
 	channels, err := directory.ResolveVChannels(ctx, collectionID)
 	if err != nil {
 		return result, err
 	}
+	var firstRetryStart atomic.Int64
+	defer func() {
+		if startNano := firstRetryStart.Load(); startNano > 0 {
+			elapsed := float64(time.Since(time.Unix(0, startNano)).Microseconds()) / 1000.0
+			metrics.ProxyShardSplitReadUnavailableLatency.WithLabelValues(paramtable.GetStringNodeID(), op).Observe(elapsed)
+		}
+	}()
 	for {
-		topology := &readTopology{resolver: directory, collectionID: collectionID, channels: channels}
+		topology := &readTopology{
+			op:              op,
+			resolver:        directory,
+			collectionID:    collectionID,
+			channels:        channels,
+			firstRetryStart: &firstRetryStart,
+		}
 		result, err = run(context.WithValue(ctx, readTopologyKey{}, topology), channels)
 		if !errors.Is(err, errReadTopologyChanged) {
 			return result, err
@@ -63,6 +87,8 @@ func refreshReadTopology(ctx context.Context) error {
 		return refreshErr
 	}
 	if !slices.Equal(fresh, topology.channels) {
+		topology.firstRetryStart.CompareAndSwap(0, time.Now().UnixNano())
+		metrics.ProxyShardSplitReadRetryTotal.WithLabelValues(paramtable.GetStringNodeID(), topology.op).Inc()
 		topology.next = fresh
 		return errReadTopologyChanged
 	}
@@ -78,6 +104,7 @@ func waitReadTopologyChange(ctx context.Context) error {
 	if topology == nil {
 		return nil
 	}
+	topology.firstRetryStart.CompareAndSwap(0, time.Now().UnixNano())
 	delay := splitReadTopologyBaseDelay
 	for {
 		if err := refreshReadTopology(ctx); err != nil {

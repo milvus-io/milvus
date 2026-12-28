@@ -212,6 +212,16 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		UpdateCompactionSegmentSizeMetrics(result.GetSegments())
+		if t.GetTaskProto().GetType() == datapb.CompactionType_HashSplitCompaction {
+			var totalRows, totalBytes int64
+			for _, seg := range result.GetSegments() {
+				totalRows += seg.GetNumOfRows()
+				totalBytes += getCompactedSegmentSize(seg)
+			}
+			nodeID := paramtable.GetStringNodeID()
+			metrics.DataCoordShardSplitCompactionRowsTotal.WithLabelValues(nodeID).Add(float64(totalRows))
+			metrics.DataCoordShardSplitCompactionBytesTotal.WithLabelValues(nodeID).Add(float64(totalBytes))
+		}
 		t.processMetaSaved()
 	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
 		return
