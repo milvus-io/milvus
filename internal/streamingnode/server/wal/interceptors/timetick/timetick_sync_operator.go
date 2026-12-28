@@ -2,10 +2,9 @@ package timetick
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync/atomic"
-
-	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -19,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -68,7 +68,6 @@ type timeTickSyncOperator struct {
 	sourceID              int64                               // source id of the time tick sync operator.
 	metrics               *metricsutil.TimeTickMetrics
 	walShutdownOrFenced   atomic.Bool
-	queryBarriers         map[string]uint64 // scoped frontiers for the current serialized Sync
 	lastPublishedTick     uint64
 }
 
@@ -88,22 +87,39 @@ func (impl *timeTickSyncOperator) MVCCManager() *mvcc.MVCCManager {
 }
 
 func (impl *timeTickSyncOperator) Sync(ctx context.Context, persisted bool) {
-	_, _ = impl.sync(ctx, persisted, nil)
+	_, _ = impl.sync(ctx, syncRequest{persist: persisted})
 }
 
 func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, persisted bool, barriers map[string]uint64) (map[string]uint64, error) {
-	tick, err := impl.sync(ctx, persisted, barriers)
-	if err != nil || tick == 0 {
-		return nil, err
-	}
-	published := make(map[string]uint64, len(barriers))
-	for channel := range barriers {
-		published[channel] = tick
-	}
-	return published, nil
+	published, _, err := impl.syncBarriers(ctx, syncRequest{persist: persisted, barriers: barriers})
+	return published, err
 }
 
-func (impl *timeTickSyncOperator) sync(ctx context.Context, persisted bool, barriers map[string]uint64) (uint64, error) {
+// SyncRecoveryBarrier shares the confirmed prefix with pending scoped barriers.
+// A blocked ACK prefix yields no publication, even after a previous successful sync.
+func (impl *timeTickSyncOperator) SyncRecoveryBarrier(ctx context.Context, barriers map[string]uint64) (map[string]uint64, bool, error) {
+	return impl.syncBarriers(ctx, syncRequest{persist: true, recovery: true, barriers: barriers})
+}
+
+type syncRequest struct {
+	persist  bool
+	recovery bool
+	barriers map[string]uint64
+}
+
+func (impl *timeTickSyncOperator) syncBarriers(ctx context.Context, req syncRequest) (map[string]uint64, bool, error) {
+	tick, err := impl.sync(ctx, req)
+	if err != nil || tick == 0 {
+		return nil, false, err
+	}
+	published := make(map[string]uint64, len(req.barriers))
+	for channel := range req.barriers {
+		published[channel] = tick
+	}
+	return published, true, nil
+}
+
+func (impl *timeTickSyncOperator) sync(ctx context.Context, req syncRequest) (uint64, error) {
 	impl.interceptorBuildParam.TimeTickSyncMu.Lock()
 	defer impl.interceptorBuildParam.TimeTickSyncMu.Unlock()
 	if impl.walShutdownOrFenced.Load() {
@@ -119,7 +135,7 @@ func (impl *timeTickSyncOperator) sync(ctx context.Context, persisted bool, barr
 	}
 
 	var target uint64
-	for _, tick := range barriers {
+	for _, tick := range req.barriers {
 		target = max(target, tick)
 	}
 	if target > impl.lastPublishedTick {
@@ -127,9 +143,7 @@ func (impl *timeTickSyncOperator) sync(ctx context.Context, persisted bool, barr
 			return 0, err
 		}
 	}
-	impl.queryBarriers = barriers
 	impl.lastPublishedTick = 0
-	defer func() { impl.queryBarriers = nil }()
 
 	err = impl.sendTsMsg(ctx, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		appendResult, err := wal.Append(ctx, msg)
@@ -137,7 +151,7 @@ func (impl *timeTickSyncOperator) sync(ctx context.Context, persisted bool, barr
 			return nil, err
 		}
 		return appendResult.MessageID, nil
-	}, persisted)
+	}, req)
 	if err != nil {
 		impl.logger.Warn(ctx, "send time tick sync message failed", mlog.Err(err))
 		if s := status.AsStreamingError(err); s.IsFenced() || s.IsOnShutdown() {
@@ -160,7 +174,7 @@ func (impl *timeTickSyncOperator) Close() {
 
 // sendTsMsg sends first timestamp message to wal.
 // TODO: TT lag warning.
-func (impl *timeTickSyncOperator) sendTsMsg(ctx context.Context, appender func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error), forcePersisted bool) error {
+func (impl *timeTickSyncOperator) sendTsMsg(ctx context.Context, appender func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error), req syncRequest) error {
 	// Sync the timestamp acknowledged details.
 	impl.syncAcknowledgedDetails(ctx)
 
@@ -173,26 +187,28 @@ func (impl *timeTickSyncOperator) sendTsMsg(ctx context.Context, appender func(c
 	// Construct time tick message.
 	ts := impl.ackDetails.LastAllAcknowledgedTimestamp()
 	lastConfirmedMessageID := impl.ackDetails.EarliestLastConfirmedMessageID()
-	persist := !impl.ackDetails.IsNoPersistedMessage() || forcePersisted || (len(impl.queryBarriers) > 0 && impl.Channel().WALReplicaID != 0)
+	req.persist = !impl.ackDetails.IsNoPersistedMessage() || req.persist || (len(req.barriers) > 0 && impl.Channel().WALReplicaID != 0)
 
-	return impl.sendTsMsgToWAL(ctx, ts, lastConfirmedMessageID, persist, appender)
+	return impl.sendTsMsgToWAL(ctx, ts, lastConfirmedMessageID, req, appender)
 }
 
-// sendPersistentTsMsg sends persistent time tick message to wal.
+// sendTsMsgToWAL publishes the confirmed prefix and delivers it to the WAB.
 func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 	ts uint64,
 	lastConfirmedMessageID message.MessageID,
-	persist bool,
+	req syncRequest,
 	appender func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error),
 ) error {
-	var channels []string
-	msg := NewTimeTickMsg(ts, lastConfirmedMessageID, impl.sourceID, persist)
-	if len(impl.queryBarriers) != 0 {
-		channels = make([]string, 0, len(impl.queryBarriers))
-		for channel := range impl.queryBarriers {
-			channels = append(channels, channel)
-		}
-		slices.Sort(channels)
+	persist := req.persist
+	channels := slices.Sorted(maps.Keys(req.barriers))
+	var msg message.MutableMessage
+	switch {
+	case req.recovery:
+		msg = message.NewRecoveryBarrierMessageBuilderV2().
+			WithHeader(&message.RecoveryBarrierMessageHeader{}).
+			WithBody(&message.RecoveryBarrierMessageBody{}).
+			WithAllVChannel().MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(lastConfirmedMessageID)
+	case len(channels) > 0:
 		// All pending scopes share one confirmation. Its properties must fit one
 		// physical record; WAL admission/append panic if that invariant is broken.
 		builder := message.NewMVCCBarrierMessageBuilderV2().
@@ -202,6 +218,8 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			builder.WithNotPersisted()
 		}
 		msg = builder.MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(lastConfirmedMessageID)
+	default:
+		msg = NewTimeTickMsg(ts, lastConfirmedMessageID, impl.sourceID, persist)
 	}
 	if !persist {
 		// there's no persisted message, so no need to send persistent time tick message.
@@ -212,10 +230,20 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 		})
 	}
 
-	// ACKed data already forms a complete durable prefix. Publish its query
-	// targets before the confirmation can reach any WAL/WAB consumer and
-	// expose a newer View. Queries still wait for runtime data visibility.
-	impl.MVCCManager().QueryMVCC().Publish(func(yield func(message.ImmutableMessage, bool) bool) {
+	// Append it to wal.
+	msgID, err := appender(ctx, msg)
+	if err != nil {
+		return merr.Wrapf(err,
+			"append time tick msg to wal failed, timestamp: %d, previous message counter: %d",
+			impl.ackDetails.LastAllAcknowledgedTimestamp(),
+			impl.ackDetails.Len(),
+		)
+	}
+
+	// A failed confirmation leaves the ACKs pending for the next sync.
+	// Publish the complete prefix before delivering it through the WAB.
+	query := impl.MVCCManager().QueryMVCC()
+	query.Publish(func(yield func(message.ImmutableMessage, bool) bool) {
 		impl.ackDetails.Range(func(detail *ack.AckDetail) bool {
 			if detail.IsSync || detail.Err != nil {
 				return true
@@ -224,16 +252,6 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			return yield(detail.Message, insertOnly)
 		})
 	}, ts, channels)
-
-	// Append it to wal.
-	msgID, err := appender(ctx, msg)
-	if err != nil {
-		return errors.Wrapf(err,
-			"append time tick msg to wal failed, timestamp: %d, previous message counter: %d",
-			impl.ackDetails.LastAllAcknowledgedTimestamp(),
-			impl.ackDetails.Len(),
-		)
-	}
 
 	// metrics updates
 	impl.metrics.CountTimeTickSync(ts, persist)

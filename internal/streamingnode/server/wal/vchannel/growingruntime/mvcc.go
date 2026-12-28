@@ -3,6 +3,7 @@ package growingruntime
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -12,6 +13,10 @@ func (r *Runtime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, t
 		return merr.WrapErrServiceInternalMsg("growing runtime is nil")
 	}
 	if err := ctx.Err(); err != nil {
+		// A zero RO wait budget is a non-blocking probe of both watermarks.
+		if snview.ROWaitExpired(ctx) && r.growingWatermark.Current() >= growingTimetick && r.transformWatermark.Current() >= transformTimetick {
+			return nil
+		}
 		return err
 	}
 	if _, err := r.growingWatermark.Wait(ctx, growingTimetick); err != nil {

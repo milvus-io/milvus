@@ -54,7 +54,7 @@ func TestHandlerClient(t *testing.T) {
 	service.EXPECT().GetService(mock.Anything).Return(handlerServiceClient, nil)
 	rb := mock_resolver.NewMockBuilder(t)
 	rb.EXPECT().Close().Run(func() {})
-	w := mock_assignment.NewMockWatcher(t)
+	w := writerOnlyWatcher{mock_assignment.NewMockWatcher(t)}
 	w.EXPECT().Close().Run(func() {})
 
 	p := mock_producer.NewMockProducer(t)
@@ -160,7 +160,7 @@ func TestHandlerClient_GetSalvageCheckpoint(t *testing.T) {
 	service := mock_lazygrpc.NewMockService[streamingpb.StreamingNodeHandlerServiceClient](t)
 	rb := mock_resolver.NewMockBuilder(t)
 	rb.EXPECT().Close().Run(func() {})
-	w := mock_assignment.NewMockWatcher(t)
+	w := writerOnlyWatcher{mock_assignment.NewMockWatcher(t)}
 	w.EXPECT().Close().Run(func() {})
 	// Always return the assignment so the create func is invoked.
 	w.EXPECT().Get(mock.Anything, mock.Anything).Return(assignment)
@@ -229,7 +229,7 @@ func TestHandlerClientReadOnlyAssignmentWaitsForNextAssignment(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			w := mock_assignment.NewMockWatcher(t)
+			w := writerOnlyWatcher{mock_assignment.NewMockWatcher(t)}
 			w.EXPECT().Get(mock.Anything, "pchannel").Return(assignment)
 			w.EXPECT().Watch(mock.Anything, "pchannel", assignment).Return(context.Canceled)
 
@@ -259,7 +259,7 @@ func TestHandlerClient_GetReplicateCheckpointReplicateViolation(t *testing.T) {
 		nil, status.NewReplicateViolation("wal is not a secondary cluster in replicating topology"))
 	service.EXPECT().GetService(mock.Anything).Return(handlerServiceClient, nil)
 
-	w := mock_assignment.NewMockWatcher(t)
+	w := writerOnlyWatcher{mock_assignment.NewMockWatcher(t)}
 	// Always return the assignment so the create func is invoked.
 	w.EXPECT().Get(mock.Anything, mock.Anything).Return(assignment)
 	// Watch is intentionally NOT expected: an immediate return must not enter the
@@ -292,4 +292,23 @@ func TestDial(t *testing.T) {
 	assert.NotNil(t, handler)
 	time.Sleep(100 * time.Millisecond)
 	handler.Close()
+}
+
+// Existing producer and consumer tests only provide a writer.
+type writerOnlyWatcher struct{ *mock_assignment.MockWatcher }
+
+func (w writerOnlyWatcher) SnapshotReplicas(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
+	return w.GetAllReplicas(ctx, channel), 0
+}
+
+func (w writerOnlyWatcher) WatchRevision(context.Context, uint64) error {
+	return context.Canceled
+}
+
+func (w writerOnlyWatcher) GetAllReplicas(ctx context.Context, channel string) []types.PChannelInfoAssigned {
+	return fakeAssignmentWatcher{assignment: w.Get(ctx, channel)}.GetAllReplicas(ctx, channel)
+}
+
+func (w writerOnlyWatcher) HasReplica(ctx context.Context, channel string, node, id int64) bool {
+	return fakeAssignmentWatcher{assignment: w.Get(ctx, channel)}.HasReplica(ctx, channel, node, id)
 }

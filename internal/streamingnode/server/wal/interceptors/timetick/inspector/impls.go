@@ -25,13 +25,14 @@ func NewTimeTickSyncInspector() TimeTickSyncInspector {
 }
 
 type timeTickSyncInspectorImpl struct {
-	taskNotifier *syncutil.AsyncTaskNotifier[struct{}]
-	syncNotifier *syncNotifier
-	operators    *typeutil.ConcurrentMap[string, TimeTickSyncOperator]
-	wg           sync.WaitGroup
-	working      typeutil.ConcurrentSet[string]
-	barrierMu    sync.Mutex
-	barriers     map[types.PChannelInfo]*barrierState
+	taskNotifier     *syncutil.AsyncTaskNotifier[struct{}]
+	syncNotifier     *syncNotifier
+	operators        *typeutil.ConcurrentMap[string, TimeTickSyncOperator]
+	wg               sync.WaitGroup
+	working          typeutil.ConcurrentSet[string]
+	barrierMu        sync.Mutex
+	barriers         map[types.PChannelInfo]*barrierState
+	recoveryBarriers map[string]struct{}
 	// lastPersistedSync records the last time a persisted time tick sync was
 	// triggered for each pchannel.
 	lastPersistedSync *typeutil.ConcurrentMap[string, time.Time]
@@ -39,6 +40,20 @@ type timeTickSyncInspectorImpl struct {
 
 func (s *timeTickSyncInspectorImpl) TriggerSync(pChannelInfo types.PChannelInfo, persisted bool) {
 	s.syncNotifier.AddAndNotify(pChannelInfo, persisted)
+}
+
+func (s *timeTickSyncInspectorImpl) TriggerRecoveryBarrier(channel types.PChannelInfo) {
+	s.barrierMu.Lock()
+	defer s.barrierMu.Unlock()
+	state := s.barriers[channel]
+	if state == nil || state.ctx.Err() != nil {
+		return
+	}
+	if _, pending := s.recoveryBarriers[channel.Name]; pending {
+		return
+	}
+	s.recoveryBarriers[channel.Name] = struct{}{}
+	s.syncNotifier.AddAndNotify(channel, true)
 }
 
 func (s *timeTickSyncInspectorImpl) GetOperator(pChannelInfo types.PChannelInfo) (TimeTickSyncOperator, bool) {
@@ -65,6 +80,7 @@ func (s *timeTickSyncInspectorImpl) RegisterSyncOperator(operator TimeTickSyncOp
 	}
 	if s.barriers == nil {
 		s.barriers = make(map[types.PChannelInfo]*barrierState)
+		s.recoveryBarriers = make(map[string]struct{})
 	}
 	ctx, cancel := context.WithCancel(s.taskNotifier.Context()) //nolint:gosec // Ownership transfers to barrierState; Unregister cancels it, Close cancels the parent.
 	s.barriers[operator.Channel()] = &barrierState{ctx: ctx, cancel: cancel, waiters: make(map[*barrierWaiter]struct{})}
@@ -82,6 +98,7 @@ func (s *timeTickSyncInspectorImpl) UnregisterSyncOperator(operator TimeTickSync
 	if state := s.barriers[operator.Channel()]; state != nil {
 		state.cancel()
 		delete(s.barriers, operator.Channel())
+		delete(s.recoveryBarriers, operator.Channel().Name)
 	}
 }
 
@@ -155,6 +172,8 @@ func (s *timeTickSyncInspectorImpl) asyncSync(pchannelName string, persisted boo
 	}
 	state := s.barriers[operator.Channel()]
 	targets, revision := state.targets()
+	_, wantRecovery := s.recoveryBarriers[pchannelName]
+	delete(s.recoveryBarriers, pchannelName)
 	s.barrierMu.Unlock()
 
 	s.wg.Add(1)
@@ -169,6 +188,20 @@ func (s *timeTickSyncInspectorImpl) asyncSync(pchannelName string, persisted boo
 			s.barrierMu.Unlock()
 			s.wg.Done()
 		}()
+		if recovery, ok := operator.(recoveryBarrierSyncOperator); wantRecovery && ok {
+			ticks, published, err := recovery.SyncRecoveryBarrier(state.ctx, targets)
+			s.completeBarriers(state, ticks, err)
+			if !published {
+				// Retry on the next periodic sync. Immediate rescheduling would
+				// spin while an earlier append still owns the oldest Acker.
+				s.barrierMu.Lock()
+				if state.ctx.Err() == nil {
+					s.recoveryBarriers[pchannelName] = struct{}{}
+				}
+				s.barrierMu.Unlock()
+			}
+			return
+		}
 		if len(targets) == 0 {
 			operator.Sync(s.taskNotifier.Context(), persisted)
 			return

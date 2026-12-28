@@ -62,17 +62,25 @@ func locationRequest(req *viewpb.SearchOnViewRequest) *viewpb.SearchOnViewReques
 }
 
 func (c *locationSearchClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	result, err := c.ViewQueryServiceClient.SearchOnView(ctx, node, locationRequest(req))
+	var executed *types.PChannelInfoAssigned
+	result, err := c.ViewQueryServiceClient.SearchOnView(contextutil.WithQueryWALReplicaSink(ctx, &executed), node, locationRequest(req))
 	if err == nil {
+		if executed != nil {
+			ctx = contextutil.WithQueryWALReplica(ctx, executed)
+		}
 		err = c.routes.recorder(ctx, node, req)(result.GetLegacyResults())
 	}
 	return result, err
 }
 
 func (c *locationSearchClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
-	stream, err := c.ViewQueryServiceClient.SearchOnViewStream(ctx, node, locationRequest(req))
+	var executed *types.PChannelInfoAssigned
+	stream, err := c.ViewQueryServiceClient.SearchOnViewStream(contextutil.WithQueryWALReplicaSink(ctx, &executed), node, locationRequest(req))
 	if err != nil {
 		return nil, err
+	}
+	if executed != nil {
+		ctx = contextutil.WithQueryWALReplica(ctx, executed)
 	}
 	return &locationStream{ReduceStream: stream, record: c.routes.recorder(ctx, node, req)}, nil
 }

@@ -423,12 +423,15 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
+		roWAL.replicaPublisher.SetPersistedTimeTick(param.MVCCManager.GetConfirmedTimeTick)
 		readSide.stopFollowing()
 		if cp != nil {
 			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
 		}
 		readSide.replicaBuffer.SetCacheEnabled(false)
 		readSide.readQueries.SetWriter(true)
+		// Discard any window retained across demotion before this writer starts reporting.
+		_ = readSide.readViews.TakeViewFeedback()
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
 		wal.replicaViews.persistence = roWAL.writerPersistence
@@ -523,6 +526,7 @@ func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WAL
 		replica.WithCheckpointID(cp.MessageID), replica.WithRangeReader(r), replica.WithCacheEnabled(cacheEnabled),
 		replica.WithL1MaxBytes(stream.WALReplicaReadAheadBufferMemoryCapacity.GetAsSize()),
 		replica.WithDiskBudget(dir, stream.WALReplicaReadAheadBufferDiskSegmentSize.GetAsSize(), o.diskBudget))
+	r.queryMVCC = r.replicaBuffer.QueryMVCC()
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	if recoverViews {
 		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)

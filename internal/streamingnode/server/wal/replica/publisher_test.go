@@ -190,3 +190,35 @@ func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
 	p.PublishView(view, viewpb.QueryViewState_QueryViewStateDown)
 	check(false)
 }
+
+func TestPublisherConfirmedPersistedTimeTick(t *testing.T) {
+	p := NewPublisher(nil)
+	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+	check := func(want uint64) {
+		t.Helper()
+		tick, ok := p.ConfirmedPersistedTimeTick()
+		require.Equal(t, want, tick)
+		require.Equal(t, want > 0, ok)
+	}
+	changed := p.ConfirmedChanged()
+	p.SetMembers(topology, true)
+	<-changed
+	check(0)
+	var persisted uint64
+	p.SetPersistedTimeTick(func() uint64 {
+		// A callback can acquire the publisher lock without nesting it.
+		p.ConfirmedChanged()
+		return persisted
+	})
+	check(0)
+	persisted = 100
+	check(100)
+	p.SetMembers(topology, false)
+	check(0)
+	changed = p.ConfirmedChanged()
+	p.SetMembers(topology, true)
+	<-changed
+	check(100)
+	p.Close()
+	check(0)
+}
