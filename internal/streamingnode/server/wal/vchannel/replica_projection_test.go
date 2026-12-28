@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -170,4 +171,71 @@ func TestReplicaCaptureIDFAndGrowingRefresh(t *testing.T) {
 	require.Len(t, handler.events, 2)
 	require.EqualValues(t, 35, handler.events[0].Entry.GetTimeTick())
 	require.EqualValues(t, 40, handler.events[1].SyncUp.TimeTick)
+}
+
+func TestReplicaCaptureConcurrentTailAndDelta(t *testing.T) {
+	source := mockReplicaCaptureSource(t)
+	source.segments = []*streamingpb.SegmentAssignmentMeta{replicaTestSegment(1, 10, 0)}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	buffer := replica.NewBuffer(30)
+	defer buffer.Close()
+	q := NewReplicaQueries(ctx, "p", buffer, 30)
+	defer q.Close()
+	batch := func(tt uint64) []message.ImmutableMessage {
+		del := message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{
+				Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete}, CollectionID: 1, PartitionID: 10, Timestamps: []uint64{tt},
+				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+		return []message.ImmutableMessage{replicaInsert(tt-1, 1), del}
+	}
+	tail, delta := batch(35), batch(45)
+	buffer.Observe(tail, 40)
+	q.Observe(tail, 40)
+	started, resume := make(chan struct{}), make(chan struct{})
+	var observe func(*walsummary.QueryStreamBuilder, context.Context, []message.ImmutableMessage)
+	defer mockey.Mock((*walsummary.QueryStreamBuilder).Observe).Origin(&observe).To(func(b *walsummary.QueryStreamBuilder, ctx context.Context, msgs []message.ImmutableMessage) {
+		if len(msgs) > 0 && msgs[0].TimeTick() == 34 {
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		}
+		observe(b, ctx, msgs)
+	}).Build().UnPatch()
+	result := startReplicaCapture(ctx, q, "v1", 1)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("initial replay did not start")
+	}
+	buffer.Observe(delta, 50)
+	q.Observe(delta, 50)
+	close(resume)
+	captured := <-result
+	require.NoError(t, captured.err)
+	view := captured.view
+	require.EqualValues(t, 50, view.BaseGrowingTimeTick)
+	require.EqualValues(t, 50, view.BaseTransformTimeTick)
+	require.Len(t, view.SegmentSnapshot.Segments, 1)
+	inserts := view.SegmentSnapshot.Segments[0].Data.InsertMessages
+	require.Len(t, inserts, 2)
+	require.EqualValues(t, 34, inserts[0].TimeTick())
+	require.EqualValues(t, 44, inserts[1].TimeTick())
+	handler := &replicaReplayEvents{done: make(chan struct{})}
+	sub, err := view.TransformLogStream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel: "v1", StartAfterTimeTick: 30, EndTimeTick: 50, Handler: handler,
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	<-handler.done
+	require.NoError(t, ctx.Err())
+	require.NoError(t, view.TransformLogStream.Error())
+	require.Len(t, handler.events, 3)
+	require.EqualValues(t, 35, handler.events[0].Entry.GetTimeTick())
+	require.EqualValues(t, 45, handler.events[1].Entry.GetTimeTick())
+	require.EqualValues(t, 50, handler.events[2].SyncUp.TimeTick)
 }

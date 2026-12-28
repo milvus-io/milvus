@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -107,10 +108,25 @@ func TestReplicaViewReplaysUpsertRowsAfterSegmentCheckpoint(t *testing.T) {
 			}}).MustBuildMutable().WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
 	}
 	tail := []message.ImmutableMessage{upsert(30), upsert(40)}
+	decode := mockey.Mock(messageutil.InsertSelections).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer decode.UnPatch()
 	view, err := buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 40)
 	require.NoError(t, err)
 	require.Len(t, view.SegmentSnapshot.Segments, 1)
 	require.Equal(t, tail[1:], view.SegmentSnapshot.Segments[0].Data.InsertMessages)
+
+	// Both inner inserts precede the checkpoint, but the outer commit is later.
+	seg := replicaTestSegment(1, 10, 0)
+	seg.CheckpointTimeTick = 37
+	tail = []message.ImmutableMessage{replicaTxn(t), replicaInsert(39, 1)}
+	view, err = buildReplicaView(t.Context(), meta, NewVChannelViewFromMeta(restoreSchemaTestMeta()), map[int64]*streamingpb.SegmentAssignmentMeta{1: seg}, tail, 40)
+	require.NoError(t, err)
+	require.Equal(t, tail, view.SegmentSnapshot.Segments[0].Data.InsertMessages)
+	require.Zero(t, decode.Times())
+
+	badTxn := struct{ message.ImmutableMessage }{replicaTxn(t)}
+	_, err = buildReplicaView(t.Context(), meta, nil, segments, []message.ImmutableMessage{badTxn}, 40)
+	require.ErrorContains(t, err, "invalid txn WAL message")
 }
 
 func TestReplicaQueryPrefixIsMonotonic(t *testing.T) {
@@ -1089,4 +1105,39 @@ func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
 	close(reader.release)
 	require.NoError(t, <-done)
 	require.EqualValues(t, 60, captured.BaseGrowingTimeTick)
+}
+
+func TestReplicaCaptureReplayFailure(t *testing.T) {
+	mockReplicaCaptureSource(t)
+	bad := []message.ImmutableMessage{struct{ message.ImmutableMessage }{replicaTxn(t)}}
+	for _, stage := range []string{"window", "tail", "delta", "delta read"} {
+		t.Run(stage, func(t *testing.T) {
+			buffer := replica.NewBuffer(30)
+			defer buffer.Close()
+			q := NewReplicaQueries(t.Context(), "p", buffer, 30)
+			defer q.Close()
+			defer mockey.Mock((*replica.RecoveryCursor).Window).To(func(_ *replica.RecoveryCursor, _ context.Context, _ uint64, _ string) ([]message.ImmutableMessage, error) {
+				switch stage {
+				case "window":
+					return nil, io.ErrUnexpectedEOF
+				case "tail":
+					return bad, nil
+				case "delta":
+					buffer.Observe(bad, 40)
+				}
+				// A reader missing the confirmed prefix must reject the delta.
+				q.Observe(nil, 40)
+				return nil, nil
+			}).Build().UnPatch()
+			got := <-startReplicaCapture(t.Context(), q, "v1", 1)
+			if stage == "window" || stage == "delta read" {
+				require.ErrorIs(t, got.err, io.ErrUnexpectedEOF)
+			} else {
+				require.ErrorContains(t, got.err, "invalid txn WAL message")
+			}
+			require.Empty(t, got.view.VChannel)
+			require.True(t, q.events.TryLock(), "failed capture left Observe blocked")
+			q.events.Unlock()
+		})
+	}
 }

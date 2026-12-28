@@ -5,6 +5,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -15,8 +16,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -306,6 +309,21 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if handled, err := q.tryCaptureFromWriter(ctx, meta, scope, install); handled {
 		return err
 	}
+	start := time.Now()
+	var baseline, waitWAL, window, buildTail, deltaTime time.Duration
+	var tailCount, deltaCount int
+	defer func() {
+		total := time.Since(start)
+		log := mlog.Debug
+		if total >= 500*time.Millisecond {
+			log = mlog.Info
+		}
+		log(ctx, "capture replica query view", mlog.FieldVChannel(meta.Vchannel),
+			mlog.Duration("baseline", baseline), mlog.Duration("waitWAL", waitWAL),
+			mlog.Duration("window", window), mlog.Duration("buildTail", buildTail),
+			mlog.Duration("delta", deltaTime), mlog.Duration("total", total),
+			mlog.Int("tailCount", tailCount), mlog.Int("deltaCount", deltaCount))
+	}()
 	// Each caller protects its own WAL suffix before joining a catalog read.
 	// No other request's cancellation or frontier can release this pin.
 	cursor, floor, err := q.buffer.Pin(false)
@@ -320,6 +338,7 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	} else {
 		base, err = q.captureBaseline(ctx, meta.Vchannel, scope)
 	}
+	baseline = time.Since(start)
 	// A canceled waiter may have raced a result, including a shared read
 	// failure. Do not report that failure for a retired registration.
 	if ctx.Err() != nil {
@@ -342,36 +361,58 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 			segments[s.SegmentId] = proto.CloneOf(s)
 		}
 	}
+	before := time.Now()
 	q.events.Lock()
-	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
-		q.events.Unlock()
-		return err
-	}
+	err = q.waitForWALLocked(ctx, max(floor, base.frontier))
 	target := q.through
 	q.events.Unlock()
-	// Run potentially slow L2 disk or L3 durable WAL reads outside q.events so
-	// concurrent Observe delivery for other VChannels on this PChannel never stalls.
-	tail, err := cursor.Window(ctx, target, meta.Vchannel)
+	waitWAL = time.Since(before)
 	if err != nil {
 		return err
 	}
-	q.events.Lock()
-	tail, err = q.catchUpDeltaLocked(ctx, cursor, target, meta.Vchannel, tail)
+	// The cursor pins the initial suffix and any concurrent Observe delta.
+	// Keep both disk reads and initial replay off the live delivery lock.
+	before = time.Now()
+	tail, err := cursor.Window(ctx, target, meta.Vchannel)
+	window, tailCount = time.Since(before), len(tail)
 	if err != nil {
+		return err
+	}
+	before = time.Now()
+	builder := newReplicaViewBuilder(meta, vc, segments)
+	if scope == captureGrowing {
+		builder.summary = base.summary.NewStreamBuilder()
+	}
+	err = builder.apply(ctx, tail)
+	buildTail = time.Since(before)
+	if err != nil {
+		return err
+	}
+	before = time.Now()
+	q.events.Lock()
+	delta, err := q.catchUpDeltaLocked(ctx, cursor, target, meta.Vchannel)
+	if err != nil {
+		deltaTime = time.Since(before)
 		return err
 	}
 	defer q.events.Unlock()
-	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
+	deltaCount = len(delta)
+	err = builder.apply(ctx, delta)
+	deltaTime = time.Since(before)
 	if err != nil {
 		return err
 	}
-	if scope == captureGrowing {
-		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
+	view, err := builder.build(q.through)
+	if err != nil {
+		return err
+	}
+	if builder.summary != nil {
+		view.TransformLogStream = builder.summary.Build(q.through)
 	}
 	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
 }
 
-// catchUpDeltaLocked appends (target, q.through] to tail without holding
+// catchUpDeltaLocked collects (target, q.through] without holding
 // q.events across L2 disk or L3 durable WAL reads. The caller must hold
 // q.events on entry; on success it remains locked, and on error it is unlocked.
 func (q *ReplicaQueries) catchUpDeltaLocked(
@@ -379,8 +420,8 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 	cursor *replica.RecoveryCursor,
 	target uint64,
 	vchannel string,
-	tail []message.ImmutableMessage,
 ) ([]message.ImmutableMessage, error) {
+	var tail []message.ImmutableMessage
 	for q.through > target {
 		delta, ok, err := cursor.TryWindowRangeL1(target, q.through, vchannel)
 		if err != nil {
@@ -619,11 +660,29 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 // A nil segment map requests only schema history. Replay the same lifecycle
 // and schema DDL and enforce the same admission floor as a full capture.
 func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
-	var empty walview.VChannelWALView
-	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
-	inserts := make(map[int64][]message.ImmutableMessage)
+	builder := newReplicaViewBuilder(meta, vc, segments)
+	if err := builder.apply(ctx, tail); err != nil {
+		return walview.VChannelWALView{}, err
+	}
+	return builder.build(through)
+}
+
+type replicaViewBuilder struct {
+	meta     *viewpb.QueryViewMeta
+	vc       *VChannelView
+	segments map[int64]*streamingpb.SegmentAssignmentMeta
+	inserts  map[int64][]message.ImmutableMessage
+	summary  *walsummary.QueryStreamBuilder
+}
+
+func newReplicaViewBuilder(meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta) *replicaViewBuilder {
+	return &replicaViewBuilder{meta: meta, vc: vc, segments: segments, inserts: make(map[int64][]message.ImmutableMessage)}
+}
+
+func (b *replicaViewBuilder) apply(ctx context.Context, tail []message.ImmutableMessage) error {
+	vc, segments := b.vc, b.segments
 	for _, msg := range tail {
-		if msg.VChannel() != meta.Vchannel {
+		if msg.VChannel() != b.meta.Vchannel {
 			continue
 		}
 		switch msg.MessageType() {
@@ -672,20 +731,47 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 			if segments == nil {
 				continue
 			}
-			seen := make(map[int64]bool)
-			err := walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(i walview.SegmentInsertMessage) error {
-				id := i.Assignment.GetSegmentAssignment().GetSegmentId()
-				if s := segments[id]; s != nil && i.TimeTick > s.CheckpointTimeTick && !seen[id] {
-					inserts[id] = append(inserts[id], msg)
-					seen[id] = true
-				}
-				return nil
-			})
-			if err != nil {
-				return empty, err
+			if err := b.recordInserts(msg); err != nil {
+				return err
 			}
 		}
 	}
+	b.vc = vc
+	if b.summary != nil {
+		b.summary.Observe(ctx, tail)
+	}
+	return nil
+}
+
+// Only assignment headers are needed here. Retain the outer message once per
+// segment and compare its commit tick, including for transactional inserts.
+func (b *replicaViewBuilder) recordInserts(msg message.ImmutableMessage) error {
+	seen := make(map[int64]bool)
+	visit := func(inner message.ImmutableMessage) error {
+		_, assignments, _ := messageutil.AsInsertRowsReader(inner)
+		for _, assignment := range assignments {
+			id := assignment.GetSegmentAssignment().GetSegmentId()
+			if s := b.segments[id]; s != nil && msg.TimeTick() > s.CheckpointTimeTick && !seen[id] {
+				b.inserts[id] = append(b.inserts[id], msg)
+				seen[id] = true
+			}
+		}
+		return nil
+	}
+	if msg.MessageType() == message.MessageTypeTxn {
+		txn := message.AsImmutableTxnMessage(msg)
+		if txn == nil {
+			return merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+		}
+		return txn.RangeOver(visit)
+	}
+	return visit(msg)
+}
+
+func (b *replicaViewBuilder) build(through uint64) (walview.VChannelWALView, error) {
+	var empty walview.VChannelWALView
+	meta, vc, segments := b.meta, b.vc, b.segments
+	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
 	if vc == nil || !vc.IsActive() || !version.GTE(vc.SegmentDataVersionSummary()) {
 		return empty, merr.WrapErrServiceNotReadyMsg("query replica vchannel %s is unavailable at requested version", meta.Vchannel)
 	}
@@ -713,7 +799,7 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 		if s.State == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED && s.SealedAtDataVersion == nil {
 			continue
 		}
-		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: inserts[s.SegmentId]}})
+		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: b.inserts[s.SegmentId]}})
 	}
 	after := max(deleteReplayStartAfter(snapshot), meta.TransformStartAfterTimetick)
 	if len(snapshot.Segments) == 0 {

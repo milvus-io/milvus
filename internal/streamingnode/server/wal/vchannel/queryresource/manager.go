@@ -3,6 +3,7 @@ package queryresource
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -371,6 +372,19 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 	withOwnerLock := view.WithResourceEventLock
 	var task *resourceBuildTask
 	task = newResourceBuildTask(func(ctx context.Context) (*QueryRuntime, error) {
+		start := time.Now()
+		var check, capture, resolve, initialize time.Duration
+		defer func() {
+			total := time.Since(start)
+			log := mlog.Debug
+			if total >= 500*time.Millisecond {
+				log = mlog.Info
+			}
+			log(ctx, "query runtime build attempt", mlog.FieldVChannel(meta.GetVchannel()),
+				mlog.Duration("checkAssignments", check), mlog.Duration("capture", capture),
+				mlog.Duration("resolveLoadInfo", resolve), mlog.Duration("initialize", initialize),
+				mlog.Duration("total", total))
+		}()
 		if err := ctx.Err(); err != nil {
 			return runtime, err
 		}
@@ -398,11 +412,17 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 			m.mu.Unlock()
 			if m.captureView != nil {
 				if target.checkAssignments != nil {
-					if err := target.checkAssignments(ctx); err != nil {
+					before := time.Now()
+					err := target.checkAssignments(ctx)
+					check = time.Since(before)
+					if err != nil {
 						return nil, err
 					}
 				}
-				if err := m.captureView(ctx, target.meta, install); err != nil {
+				before := time.Now()
+				err := m.captureView(ctx, target.meta, install)
+				capture = time.Since(before)
+				if err != nil {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
@@ -430,10 +450,14 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 			}
 		}
 		// A delayed retry must not pin the previous attempt's bootstrap data.
+		before := time.Now()
 		resolved, err := m.resolveLoadInfo(ctx, view)
+		resolve = time.Since(before)
 		view = walview.VChannelWALView{VChannel: view.VChannel}
 		if err == nil {
+			before = time.Now()
 			err = runtime.Initialize(ctx, resolved)
+			initialize = time.Since(before)
 		}
 		if err == nil {
 			return runtime, nil

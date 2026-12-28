@@ -148,6 +148,19 @@ func (s *Snapshot) QuerySnapshots(store *Store, vchannels []string) map[string]*
 // NewStream gives each capture its own manifest, cache and pending records.
 // Coverage bounds every durable section, including chunks omitted above.
 func (s *QuerySnapshot) NewStream(ctx context.Context, suffix []message.ImmutableMessage, through uint64) *Stream {
+	builder := s.NewStreamBuilder()
+	builder.Observe(ctx, suffix)
+	return builder.Build(through)
+}
+
+// QueryStreamBuilder accumulates ordered, disjoint WAL windows for one
+// capture. Only Build exposes the reader to subscribers.
+type QueryStreamBuilder struct {
+	reader   *Manager
+	vchannel string
+}
+
+func (s *QuerySnapshot) NewStreamBuilder() *QueryStreamBuilder {
 	reader := NewManager(ManagerConfig{Store: s.store})
 	reader.manifest.Coverage = proto.CloneOf(s.coverage)
 	reader.manifest.TransformFastForwardTimeTick = map[string]uint64{s.vchannel: s.fastForward}
@@ -157,18 +170,26 @@ func (s *QuerySnapshot) NewStream(ctx context.Context, suffix []message.Immutabl
 	for _, chunk := range s.chunks {
 		reader.chunkIndex.chunks = append(reader.chunkIndex.chunks, reader.chunkIndex.newChunk(chunk, nil))
 	}
+	return &QueryStreamBuilder{reader: reader, vchannel: s.vchannel}
+}
+
+func (b *QueryStreamBuilder) Observe(ctx context.Context, suffix []message.ImmutableMessage) {
 	// Physical control messages carry no Delete records. The scanner's
 	// complete prefix below covers them even on an idle VChannel.
 	for _, msg := range suffix {
-		if msg.VChannel() == s.vchannel {
-			reader.ObserveMessage(ctx, msg)
+		if msg.VChannel() == b.vchannel {
+			b.reader.ObserveMessage(ctx, msg)
 		}
 	}
+}
+
+func (b *QueryStreamBuilder) Build(through uint64) *Stream {
+	reader := b.reader
 	reader.mu.Lock()
 	reader.advanceReadableLocked(through)
 	reader.mu.Unlock()
 	stream := NewStream(reader)
-	stream.projected, stream.projectedVChannel = true, s.vchannel
+	stream.projected, stream.projectedVChannel = true, b.vchannel
 	return stream
 }
 
