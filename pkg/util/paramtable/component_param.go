@@ -3451,7 +3451,7 @@ please adjust in embedded Milvus: false`,
 
 	p.HedgingEnabled = ParamItem{
 		Key: "proxy.hedging.enabled", DefaultValue: "true", Version: "3.0.0",
-		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.", Export: true,
+		Doc: "Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. QueryView allows at most one planning hedge and one execution hedge per shard across all retry rounds.", Export: true,
 	}
 	p.HedgingEnabled.Init(base.mgr)
 
@@ -3823,7 +3823,7 @@ Disabled if the value is less or equal to 0.`,
 		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Use Streaming Reduce (SearchOnViewStream/QueryOnViewStream) for supported requests. Both streaming and batch (SearchOnView/QueryOnView) use Proxy replica selection and one fail-fast overload switch to a different replica.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
@@ -6102,9 +6102,9 @@ However, this optimization may come at the cost of a slight decrease in query la
 	p.MaxQueueWaitRatio = ParamItem{
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0.15",
+		DefaultValue: "0.2",
 		Doc: `Share of the remaining RPC deadline allocated to initial QueryView queueing.
-A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+A sustained wait above half this budget rejects new submissions (with the default 0.2, 10% of the remaining deadline). The first primary claim ends the budget.
 A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.`,
 		Export: true,
 	}

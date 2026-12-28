@@ -14,6 +14,8 @@ import (
 
 // ViewQueryClientConfig holds configuration for the ViewQueryClient.
 type ViewQueryClientConfig struct {
+	// SelectionConfig is sampled once per shard. Nil keeps uniform selection.
+	SelectionConfig func() SelectionConfig
 	// QueryHook is initialized and owned by the hosting process.
 	QueryHook optimizers.QueryHook
 	// LoadInfoClient confirms current load intent when no usable View exists.

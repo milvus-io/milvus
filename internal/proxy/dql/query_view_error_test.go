@@ -240,18 +240,52 @@ func TestStreamReceiveRetryAdmission(t *testing.T) {
 		ctx := queryclient.WithQueryRetryContext(t.Context(), r)
 		start := time.Now()
 		for _, err := range []error{merr.ErrServiceTooManyRequests, merr.WrapErrAsInputError(merr.ErrServiceUnavailable), queryclient.ToMilvusError(viewerror.NewAllCandidatesExcluded()), merr.ErrParameterInvalid} {
-			require.False(t, retryStreamReceive(ctx, 1, err))
+			require.False(t, retryStreamReceive(ctx, 1, err, nil))
 		}
 		require.Equal(t, time.Duration(0), time.Since(start))
 		require.True(t, r.TryBeginWholeRetry(1, nil))
-		require.True(t, retryStreamReceive(ctx, 1, merr.ErrQueryViewNotReady))
+		require.True(t, retryStreamReceive(ctx, 1, merr.ErrQueryViewNotReady, nil))
 		require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
 		require.LessOrEqual(t, time.Since(start), 150*time.Millisecond)
-		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable))
+		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable, nil))
 		ctx, cancel := context.WithTimeout(queryclient.EnsureQueryRetryContext(t.Context()), 5*time.Millisecond)
 		defer cancel()
 		start = time.Now()
-		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable))
+		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable, nil))
 		require.Equal(t, 5*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestHybridReceiveAdmissionAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: merr.ErrServiceTooManyRequests}}}
+		sibling := &fakeLegacySearchStream{}
+		first := &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{failed, sibling}}
+		legacy := &fakeLegacyQueryClient{maxRetries: 2}
+		legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
+			if attempt == 1 {
+				return first, nil
+			}
+			return &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{&fakeLegacySearchStream{}, &fakeLegacySearchStream{}}}, nil
+		}
+		task := newQueryViewSearchTask(t, legacy, 2)
+		task.IsIterator, task.IsAdvanced = false, true
+		task.rerankMeta = &legacyRerankMeta{}
+		task.SubReqs = []*internalpb.SubSearchRequest{
+			{Nq: 1, Topk: 2, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
+			{Nq: 1, Topk: 2, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
+		}
+		admission := mockey.Mock((*queryclient.QueryRetryContext).AdmitStreamReceiveRetry).To(func(_ *queryclient.QueryRetryContext, id int64, result *queryclient.LegacySearchResult, err error) bool {
+			require.Equal(t, task.GetCollectionID(), id)
+			require.Same(t, first, result)
+			require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+			require.Equal(t, 1, failed.closeCalls)
+			require.Equal(t, 1, sibling.closeCalls)
+			return true
+		}).Build()
+		defer admission.UnPatch()
+		require.NoError(t, task.Execute(t.Context()))
+		require.Equal(t, 1, admission.Times())
+		require.Equal(t, 2, legacy.searchCalled)
 	})
 }

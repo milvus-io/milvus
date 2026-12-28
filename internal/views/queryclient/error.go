@@ -24,6 +24,14 @@ func IsAllCandidatesExcluded(err error) bool {
 	return err != nil && (errors.Is(err, errAllCandidatesExcluded) || viewerror.AsViewError(err).IsAllCandidatesExcluded())
 }
 
+// Only the winning worker failure authorizes a charged whole-request retry.
+// Other shards may have completed successfully or been canceled by fanout.
+func (r *QueryRetryContext) markWholeChargeLocked(worker *workNodeFailure) {
+	if class := classifyQueryError(worker); class == queryNodeFailure || class == queryTransient {
+		r.markChargeLocked(logicalShard{worker.collectionID, worker.shardID.VChannel}, worker)
+	}
+}
+
 // publicError records the authoritative stage outcome. A recovered RPC must
 // not make a later local resolver or reducer failure eligible for whole retry.
 func (r *QueryRetryContext) publicError(err error) error {
@@ -31,6 +39,9 @@ func (r *QueryRetryContext) publicError(err error) error {
 	attributed := errors.As(err, &worker)
 	r.mu.Lock()
 	r.workerAttributedFailure = attributed
+	if attributed {
+		r.markWholeChargeLocked(worker)
+	}
 	r.mu.Unlock()
 	return ToMilvusError(err)
 }
@@ -42,6 +53,7 @@ func (r *QueryRetryContext) publicStreamError(err error) error {
 	if errors.As(err, &worker) && classifyQueryError(err) != queryCanceled {
 		r.mu.Lock()
 		r.workerAttributedFailure = true
+		r.markWholeChargeLocked(worker)
 		r.mu.Unlock()
 	}
 	return ToMilvusError(err)

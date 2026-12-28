@@ -32,7 +32,7 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 					b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
 					key := breakerTestKey("p_1v0", 1, 1, 1)
 					ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
-					client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b}, inner: &fakeViewQueryServiceClient{}}
+					client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b, stats: &qnStatsStore{}}, inner: &fakeViewQueryServiceClient{}}
 					var err error
 					switch method {
 					case "search":
@@ -82,7 +82,7 @@ func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
 	client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b}}
 	key := breakerTestKey("p_1v0", 1, 1, 1)
 	failure := viewerror.NewViewInvalidated("old WAL owner closed")
-	_, err := observeViewRPC(context.Background(), client, qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel), key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) { return 0, failure })
+	_, err := observeViewRPC(context.Background(), client, qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel), 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) { return 0, failure })
 	require.ErrorIs(t, err, failure)
 	_, next := beginBreakerTest(t, b, key.ShardID.VChannel)
 	require.Empty(t, next.constraints.ExcludedQueryViews)
@@ -97,7 +97,7 @@ func TestStreamingWorkerAttributionPrefersActualServer(t *testing.T) {
 	for _, server := range []int64{11, 12} {
 		ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
 		ctx = contextutil.WithQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
-		_, err := observeViewRPC(ctx, client, sn, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
+		_, err := observeViewRPC(ctx, client, sn, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
 			if server == 11 {
 				return 0, merr.ErrServiceUnavailable
 			}

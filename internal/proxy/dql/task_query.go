@@ -1134,7 +1134,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 				if closeErr != nil {
 					mlog.Warn(ctx, "failed to close Query result stream", mlog.Err(closeErr))
 				}
-				if t.queryViewPlans == nil && retryStreamReceive(ctx, t.GetCollectionID(), recvErr) {
+				if t.queryViewPlans == nil && retryStreamReceive(ctx, t.GetCollectionID(), recvErr, nil) {
 					continue
 				}
 				if ctx.Err() != nil {

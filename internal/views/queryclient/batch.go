@@ -110,7 +110,7 @@ func runMirror[T any](ctx context.Context, s *shardViewQueryClient, primary *pla
 	return result
 }
 
-func batch[T any](s *shardViewQueryClient,
+func batch[T any](s *shardViewQueryClient, params *shardExecParams,
 	prepare func(context.Context, *plannedShard, *searchOptimization) error,
 	dispatch func(context.Context, qviews.WorkNode, *executionPlan, qviews.ShardID, *searchOptimization) (*T, error),
 	reducer batchReducer[T],
@@ -138,6 +138,9 @@ func batch[T any](s *shardViewQueryClient,
 		var result attemptResult[*batchResponses[T]]
 		if primary.mirror != nil {
 			result = runMirror(ctx, s, primary, run)
+		} else if params.selection.HedgeEnabled && primary.hasDifferentReplica &&
+			params.retryState.overload == nil && params.retryState.retry.CanClaimExecHedge(params.retryState.key) {
+			result = runHedge(ctx, s, params.retryState, params.selection, primary, run)
 		} else {
 			result.plan = primary.plan
 			result.value = &batchResponses[T]{values: make([]*T, 0, len(primary.plan.WorkNodes))}
@@ -160,7 +163,7 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 	params := req.params()
 	params.allowMirror = true
 	channelCount, collectUsage := req.TotalChannelNum, req.Req.GetCollectSearchReadUsage()
-	params.execute = batch(s, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
+	params.execute = batch(s, params, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
 		return s.prepareSearchOptimization(ctx, a.response, a.plan.ShardID, channelCount, stage, nil)
 	}, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, stage *searchOptimization) (*viewpb.SearchOnViewResponse, error) {
 		resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
@@ -186,7 +189,7 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 	params := req.params()
 	params.allowMirror = true
 	collectUsage := req.Req.GetCollectQueryReadUsage()
-	params.execute = batch(s, nil, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
+	params.execute = batch(s, params, nil, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
 		resp, err := s.queryServiceClient.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{
 			LegacyReq:        legacyRetrieveRequestForNode(plan, node),
 			SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),

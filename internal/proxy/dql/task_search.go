@@ -1702,7 +1702,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			if closeErr != nil {
 				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))
 			}
-			if retryStreamReceive(ctx, t.GetCollectionID(), recvErr) {
+			if retryStreamReceive(ctx, t.GetCollectionID(), recvErr, result) {
 				continue
 			}
 			if ctx.Err() != nil {

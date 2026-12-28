@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -17,11 +18,12 @@ import (
 
 // ResolvedPlan owns one Phase 1 response. All groups and routes are immutable.
 type ResolvedPlan struct {
-	VChannel   string
-	WALReplica *types.PChannelInfoAssigned
-	MVCC       *viewpb.QueryPlanMVCC
-	Groups     []*ResolvedGroup
-	Routes     []*CandidateRoute
+	CollectionID int64
+	VChannel     string
+	WALReplica   *types.PChannelInfoAssigned
+	MVCC         *viewpb.QueryPlanMVCC
+	Groups       []*ResolvedGroup
+	Routes       []*CandidateRoute
 }
 
 type ResolvedGroup struct {
@@ -53,7 +55,7 @@ func resolvePlan(req *viewpb.GetQueryPlanRequest, resp *viewpb.GetQueryPlanRespo
 	if err := qviews.RestoreQueryPlanPayloads(resp, req); err != nil {
 		return nil, err
 	}
-	plan := &ResolvedPlan{VChannel: req.Vchannel, WALReplica: source, MVCC: resp.Mvcc}
+	plan := &ResolvedPlan{CollectionID: req.CollectionId, VChannel: req.Vchannel, WALReplica: source, MVCC: resp.Mvcc}
 	byReplica := make(map[int64][]*CandidateRoute)
 	for _, wire := range resp.Groups {
 		g := &ResolvedGroup{
@@ -108,6 +110,7 @@ func resolvePlan(req *viewpb.GetQueryPlanRequest, resp *viewpb.GetQueryPlanRespo
 
 // RouteFilter is rebuilt from the current admission snapshot before each pick.
 type RouteFilter struct {
+	selection                                     SelectionConfig
 	Exclusions                                    *qviews.QueryRoutingExclusions
 	TriedRoutes                                   map[qviews.QueryViewKey]struct{}
 	TriedReplicas                                 map[int64]struct{}
@@ -158,8 +161,13 @@ func (r *CandidateRoute) touches(ids map[int64]struct{}) bool {
 	return false
 }
 
-func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
-	var result SelectionResult
+type candidatePool struct {
+	ids                 []int64
+	live                map[int64][]*CandidateRoute
+	hasDifferentReplica bool
+}
+
+func filterCandidatePool(plan *ResolvedPlan, f RouteFilter) candidatePool {
 	live := make(map[int64][]*CandidateRoute)
 	var fresh, used []int64
 	for _, r := range plan.Routes {
@@ -176,9 +184,6 @@ func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f Rou
 		}
 		live[id] = append(live[id], r)
 	}
-	if len(live) == 0 || ctx.Err() != nil {
-		return result, false
-	}
 	pool := fresh
 	if len(pool) == 0 {
 		pool = used
@@ -188,7 +193,15 @@ func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f Rou
 	if len(f.FailedQueryNodes) > 0 && len(pool) > 1 {
 		var disjoint []int64
 		for _, id := range pool {
-			for _, r := range live[id] {
+			routes := live[id]
+			if f.BypassHandoff {
+				// Only the newest eligible version can be dispatched on a retry.
+				if !pickRoute(routes, true).touches(f.FailedQueryNodes) {
+					disjoint = append(disjoint, id)
+				}
+				continue
+			}
+			for _, r := range routes {
 				if !r.touches(f.FailedQueryNodes) {
 					disjoint = append(disjoint, id)
 					break
@@ -199,8 +212,31 @@ func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f Rou
 			pool = disjoint
 		}
 	}
-	routes := live[pool[rand.IntN(len(pool))]]
-	result.HasDifferentReplica = len(fresh) > 1
+	return candidatePool{ids: pool, live: live, hasDifferentReplica: len(fresh) > 1}
+}
+
+func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
+	f.selection.LatencyWeighted = false
+	return (latencyWeightedSelector{}).Select(ctx, plan, f)
+}
+
+type latencyWeightedSelector struct{ stats *qnStatsStore }
+
+func (s latencyWeightedSelector) Select(ctx context.Context, plan *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
+	pool := filterCandidatePool(plan, f)
+	if len(pool.ids) == 0 || ctx.Err() != nil {
+		return SelectionResult{}, false
+	}
+	id := pool.ids[0]
+	if len(pool.ids) > 1 {
+		if f.selection.LatencyWeighted {
+			id = s.pickReplica(plan.CollectionID, pool, f, time.Now())
+		} else {
+			id = pool.ids[rand.IntN(len(pool.ids))]
+		}
+	}
+	routes := pool.live[id]
+	result := SelectionResult{HasDifferentReplica: pool.hasDifferentReplica}
 	result.Primary = pickRoute(routes, f.BypassHandoff)
 	for _, r := range routes {
 		if r == result.Primary {
@@ -211,7 +247,7 @@ func (RandomRouteSelector) Select(ctx context.Context, plan *ResolvedPlan, f Rou
 			result.WarmupTimeoutMs = r.Dispatch.WarmupTimeoutMs
 		}
 	}
-	result.HasLocalAlternative = len(live) > 1 || len(routes) > 1 && result.Mirror == nil
+	result.HasLocalAlternative = len(pool.live) > 1 || len(routes) > 1 && result.Mirror == nil
 	return result, true
 }
 
@@ -226,13 +262,7 @@ func pickRoute(routes []*CandidateRoute, bypass bool) *CandidateRoute {
 		}
 		return a
 	}
-	weight := func(r *CandidateRoute) float64 {
-		if r.Dispatch == nil {
-			return 1
-		}
-		return r.Dispatch.Weight
-	}
-	x, y := weight(a), weight(b)
+	x, y := a.weight(), b.weight()
 	if x+y == 0 {
 		return routes[rand.IntN(len(routes))]
 	}
@@ -240,6 +270,110 @@ func pickRoute(routes []*CandidateRoute, bypass bool) *CandidateRoute {
 		return a
 	}
 	return b
+}
+
+func (r *CandidateRoute) weight() float64 {
+	if r.Dispatch == nil {
+		return 1
+	}
+	return r.Dispatch.Weight
+}
+
+const minNodeCost = 100 * time.Microsecond
+
+func (r *CandidateRoute) cost(nodes map[int64]nodeEstimate, fallback time.Duration) float64 {
+	cost := float64(minNodeCost)
+	for _, worker := range r.WorkNodes {
+		if qn, ok := worker.(qviews.QueryNode); ok {
+			est := nodes[qn.ID]
+			mean := est.mean
+			if !est.known {
+				mean = fallback
+			}
+			cost = max(cost, float64(max(mean, est.penalty, minNodeCost))*float64(est.inflight+1))
+		}
+	}
+	return cost
+}
+
+func replicaCost(routes []*CandidateRoute, nodes map[int64]nodeEstimate, fallback time.Duration) float64 {
+	if len(routes) == 1 {
+		return routes[0].cost(nodes, fallback)
+	}
+	a, b := routes[0], routes[1]
+	x, y := a.weight(), b.weight()
+	if x+y == 0 {
+		x, y = 1, 1
+	}
+	return (a.cost(nodes, fallback)*x + b.cost(nodes, fallback)*y) / (x + y)
+}
+
+// Only include routes that can contribute to the replica's cost. A lone
+// surviving mirror can serve as primary, as in pickRoute.
+func costRoutes(routes []*CandidateRoute, bypass bool) []*CandidateRoute {
+	if len(routes) == 1 {
+		return routes
+	}
+	if bypass {
+		if pickRoute(routes, true) == routes[0] {
+			return routes[:1]
+		}
+		return routes[1:]
+	}
+	if routes[0].Dispatch.GetMirror() {
+		return routes[1:]
+	}
+	if routes[1].Dispatch.GetMirror() {
+		return routes[:1]
+	}
+	return routes
+}
+
+func (s latencyWeightedSelector) pickReplica(collectionID int64, pool candidatePool, f RouteFilter, now time.Time) int64 {
+	nodes := make(map[int64]nodeEstimate)
+	var total float64
+	var known int
+	for _, id := range pool.ids {
+		routes := costRoutes(pool.live[id], f.BypassHandoff)
+		for _, route := range routes {
+			for _, worker := range route.WorkNodes {
+				qn, ok := worker.(qviews.QueryNode)
+				if !ok {
+					continue
+				}
+				if _, found := nodes[qn.ID]; found {
+					continue
+				}
+				est := s.stats.estimate(qnKey{collectionID, qn.ID}, now, f.selection.Decay)
+				nodes[qn.ID] = est
+				if est.known {
+					total += float64(est.mean)
+					known++
+				}
+			}
+		}
+	}
+	fallback := minNodeCost
+	if known > 0 {
+		fallback = time.Duration(total / float64(known))
+	}
+	weights := make([]float64, len(pool.ids))
+	sum := 0.0
+	for i, id := range pool.ids {
+		routes := costRoutes(pool.live[id], f.BypassHandoff)
+		weights[i] = 1 / replicaCost(routes, nodes, fallback)
+		sum += weights[i]
+	}
+	n := float64(len(pool.ids))
+	floor := min(f.selection.MinShare, 1/n)
+	draw := rand.Float64()
+	for i, w := range weights[:len(weights)-1] {
+		draw -= floor + (1-floor*n)*w/sum
+		if draw < 0 {
+			return pool.ids[i]
+		}
+	}
+	return pool.ids[len(pool.ids)-1]
 }
 
 // executionPlan owns a branch's mutable tuning state before FilterOnly or ANN.

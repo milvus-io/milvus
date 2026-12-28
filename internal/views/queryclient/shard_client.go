@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"io"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -30,6 +32,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// SelectionConfig is a snapshot shared by all attempts of a shard execution.
+type SelectionConfig struct {
+	LatencyWeighted bool
+	Decay           time.Duration
+	MinShare        float64
+	HedgeEnabled    bool
+	HedgeMinDelay   time.Duration
+}
+
+func (s *shardViewQueryClient) selectionConfig() SelectionConfig {
+	var cfg SelectionConfig
+	if s.config != nil {
+		cfg = s.config()
+	}
+	if cfg.Decay <= 0 {
+		cfg.Decay = 10 * time.Second
+	}
+	if math.IsNaN(cfg.MinShare) || cfg.MinShare <= 0 || cfg.MinShare >= 1 {
+		cfg.MinShare = 0.001
+	}
+	if cfg.HedgeMinDelay <= 0 {
+		cfg.HedgeMinDelay = 200 * time.Millisecond
+	}
+	return cfg
+}
+
 // shardViewQueryClient executes two-phase queries at the shard granularity.
 // It owns consistency routing, Phase 1 (GetQueryPlan),
 // Phase 2 (SearchOnView/QueryOnView) dispatch, and shard-level retry.
@@ -38,6 +66,9 @@ import (
 // opens one request-scoped per-vchannel ReduceStream per Search sub-request.
 type shardViewQueryClient struct {
 	selector           RouteSelector
+	config             func() SelectionConfig
+	stats              *qnStatsStore
+	retryBudget        *lbstats.RetryBudget
 	queryHook          optimizers.QueryHook
 	maxRetries         int
 	loadChecks         *collectionLoadChecks
@@ -148,8 +179,11 @@ func newShardViewQueryClient(
 	queryServiceClient ViewQueryServiceClient,
 ) *shardViewQueryClient {
 	ctx, cancel := context.WithCancel(context.Background())
+	stats := &qnStatsStore{}
 	s := &shardViewQueryClient{
-		selector:           RandomRouteSelector{},
+		selector:           latencyWeightedSelector{stats: stats},
+		stats:              stats,
+		retryBudget:        lbstats.NewRetryBudget(),
 		maxRetries:         maxRetries,
 		loadChecks:         newCollectionLoadChecks(nil),
 		breaker:            NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{}),
@@ -168,6 +202,7 @@ const shardRetryInterval = 100 * time.Millisecond
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
+	round           *hybridReceiveRound
 	TotalChannelNum int32
 	VChannel        string
 	Req             *internalpb.SearchRequest
@@ -199,6 +234,8 @@ type ShardQueryRequest struct {
 // shardExecParams parameterizes the per-shard Phase 1 + Phase 2 execution.
 // Search and Query use executeShard with these callbacks.
 type shardExecParams struct {
+	selection        SelectionConfig
+	streaming        bool
 	collectionID     int64                     // Collection used for load-state checks.
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
 	mvcc             *viewpb.QueryPlanMVCC     // Optional executor snapshot retained by the caller.
@@ -207,6 +244,7 @@ type shardExecParams struct {
 	retryState       *shardRetryState          // Streaming keeps setup and receive retries in one budget.
 
 	allowMirror  bool // Only batch Search and Query can race a warmup plan.
+	round        *hybridReceiveRound
 	hybrid       bool // Hybrid sub-searches share setup and cannot restart independently.
 	buildPlanReq func(string) *viewpb.GetQueryPlanRequest
 	execute      func(context.Context, *plannedShard) (*ShardPlan, error)
@@ -232,13 +270,17 @@ type shardRetryState struct {
 	retry *QueryRetryContext
 	key   logicalShard
 
-	hasDifferentReplica bool
-	overload            error
-	replanning          bool
-	previous            *routingAttempt
-	resolved            *ResolvedPlan
-	tried               map[qviews.QueryViewKey]struct{}
-	replicas            map[int64]struct{}
+	hasDifferentReplica    bool
+	overload               error
+	forcedExcludeReplicaID int64
+	fromOverloadSwitch     bool
+	attemptStarted         time.Time
+	replanning             bool
+	denied                 bool
+	previous               *routingAttempt
+	resolved               *ResolvedPlan
+	tried                  map[qviews.QueryViewKey]struct{}
+	replicas               map[int64]struct{}
 }
 
 func waitForRetry(ctx context.Context, delay time.Duration, changed <-chan struct{}) error {
@@ -257,36 +299,47 @@ func retryJitter() time.Duration {
 	return 30*time.Millisecond + rand.N(50*time.Millisecond)
 }
 
+// decideRetry leaves candidate admission, waits and token consumption to the
+// caller. An overload switch is always the last attempt.
+func decideRetry(class queryErrorClass, switched, alternative, exhausted bool) (retry, charge bool) {
+	if switched || exhausted {
+		return false, false
+	}
+	switch class {
+	case queryQNOverload:
+		return alternative, alternative
+	case queryNodeFailure, queryTransient:
+		return true, true
+	case queryViewFailure:
+		return true, false
+	default:
+		return false, false
+	}
+}
+
 func (r *shardRetryState) prepareRetry(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return selectFailure(ctx, []error{err})
 	}
 	class := classifyQueryError(err)
-	if r.overload != nil {
-		// The single switch is fail-fast, including alternate admission
-		// failures. A terminal or schema error still takes precedence.
-		if class == queryQNOverload || retryableQueryError(err) {
+	exhausted := r.retry.ShardAttempts(r.key.collectionID, r.key.vchannel) >= r.retry.maxShardAttempts
+	retry, charge := decideRetry(class, r.overload != nil, r.hasDifferentReplica, exhausted)
+	if !retry {
+		if r.overload != nil && (class == queryQNOverload || retryableQueryError(err)) {
 			return r.overload
 		}
 		return err
 	}
-	switch class {
-	case queryQNOverload:
-		if !r.hasDifferentReplica {
-			return err
-		}
+	if class == queryQNOverload {
 		r.overload = err
-	case queryViewFailure, queryNodeFailure, queryTransient:
-		if class != queryTransient && !r.hasDifferentReplica {
-			// An independent Q4 on a sibling must not delay the selected
-			// Q2 retry. With no alternative there is no soft node to avoid.
-			r.retry.takeTransient(r.key)
-		}
-		if r.retry.ShardAttempts(r.key.collectionID, r.key.vchannel) >= r.retry.maxShardAttempts {
-			return err
-		}
-	default:
-		return err
+		r.fromOverloadSwitch = true
+	}
+	if (class == queryNodeFailure || class == queryViewFailure) && !r.hasDifferentReplica {
+		// An independent Q4 on a sibling must not delay the selected Q2 retry.
+		r.retry.takeTransient(r.key)
+	}
+	if charge {
+		r.retry.markCharge(r.key, err)
 	}
 	return nil
 }
@@ -305,11 +358,27 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 	r := params.retryState
 	if r == nil {
 		r = &shardRetryState{}
+		params.retryState = r
 	}
 	r.retry, r.key = QueryRetryContextFromContext(ctx), logicalShard{params.collectionID, vchannel}
+	if params.hybrid {
+		if pending := r.retry.takeOverload(r.key); pending != nil {
+			r.overload = pending.err
+			r.forcedExcludeReplicaID = pending.replicaID
+			r.fromOverloadSwitch = true
+		}
+	}
 	if r.overload == nil && r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
 		return nil, merr.WrapErrServiceUnavailableMsg("query shard attempt budget exhausted for %s", vchannel)
 	}
+	started := time.Now()
+	if !params.streaming {
+		params.selection = s.selectionConfig()
+	}
+	if r.retry.TryMarkDeposited(r.key) {
+		s.retryBudget.Deposit(started)
+	}
+	ctx = context.WithValue(ctx, qnScopeKey{}, qnScope{params.collectionID, params.selection.Decay})
 	var loadCheck *collectionLoadCheck
 	stalls := 0
 	for {
@@ -336,9 +405,17 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 			}
 		}
 		metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
+		r.attemptStarted = time.Now()
 		plan, err := s.executeRoutingAttempt(attemptCtx, vchannel, params, routing, r)
 		if err == nil {
+			if !params.streaming {
+				now := time.Now()
+				s.stats.recordShard(params.collectionID, now, now.Sub(started), params.selection.Decay)
+			}
 			return plan, nil
+		}
+		if r.denied {
+			return nil, err
 		}
 		if plan != nil || r.overload != nil {
 			if err := r.prepareRetry(ctx, err); err != nil {
@@ -349,7 +426,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 		}
 		// Phase 1 has no worker attribution. In particular, an exhausted
 		// WAL group never authorizes switching a QueryView replica.
-		switch classifyQueryError(err) {
+		switch class := classifyQueryError(err); class {
 		case queryExcluded:
 			stalls++
 			if soft {
@@ -375,8 +452,13 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 				if _, loadErr := loadCheck.check(ctx); loadErr != nil {
 					return nil, loadErr
 				}
-			} else if !r.retry.consumeShard(r.key, false) || r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
-				return nil, err
+			} else {
+				if !r.retry.consumeShard(r.key, false) || r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
+					return nil, err
+				}
+				if class == queryNodeFailure {
+					r.retry.markCharge(r.key, err)
+				}
 			}
 			if err := waitForRetry(ctx, shardRetryInterval, changed); err != nil {
 				return nil, err
@@ -396,6 +478,7 @@ func (s *shardViewQueryClient) selectLocal(ctx context.Context, r *shardRetrySta
 		r.previous = nil
 	}
 	return s.selector.Select(ctx, r.resolved, RouteFilter{
+		selection:        params.selection,
 		FailedQueryNodes: failed,
 		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, routing.constraints),
 		TriedRoutes:      r.tried, TriedReplicas: r.replicas,
@@ -427,6 +510,10 @@ func (s *shardViewQueryClient) planShard(ctx context.Context, vchannel string, p
 	r.resolved = plan
 	r.tried = make(map[qviews.QueryViewKey]struct{})
 	r.replicas = make(map[int64]struct{})
+	// Preserve the failed replica across fresh plans, including RO fallback.
+	if r.forcedExcludeReplicaID != 0 {
+		r.replicas[r.forcedExcludeReplicaID] = struct{}{}
+	}
 	return nil
 }
 
@@ -473,7 +560,12 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !r.retry.consumeShard(r.key, r.overload != nil) {
+	admitted, denied := r.retry.admitShard(r.key, r.overload != nil, s.retryBudget)
+	if denied != nil {
+		r.denied = true
+		return nil, denied
+	}
+	if !admitted {
 		if r.overload != nil {
 			return nil, r.overload
 		}
@@ -496,6 +588,20 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	}
 	r.hasDifferentReplica = primary.hasDifferentReplica
 	return plan, err
+}
+
+// An empty slot explicitly disables speculative planning for statistics.
+type planHedgeSlot struct {
+	retry *QueryRetryContext
+	key   logicalShard
+}
+
+func (s planHedgeSlot) Available() bool {
+	return s.retry != nil && s.retry.CanClaimPlanHedge(s.key)
+}
+
+func (s planHedgeSlot) TryClaim() bool {
+	return s.retry != nil && s.retry.TryClaimPlanHedge(s.key)
 }
 
 // executeGetQueryPlan preserves the requested snapshot or consistency level for Phase 1.
@@ -521,6 +627,11 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 			planReq.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: params.consistencyLevel}
 		}
 	}
+	var slot planHedgeSlot
+	if planReq.GetStatisticsRequest() == nil {
+		slot = planHedgeSlot{QueryRetryContextFromContext(ctx), logicalShard{params.collectionID, vchannel}}
+	}
+	ctx = contextutil.WithQueryPlanHedgeSlot(ctx, slot)
 	var source *types.PChannelInfoAssigned
 	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), vchannel, planReq)
 	return resp, source, err

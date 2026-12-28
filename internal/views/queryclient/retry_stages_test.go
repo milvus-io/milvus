@@ -229,7 +229,7 @@ func TestFailedStreamChunkRetainsWorkerIdentity(t *testing.T) {
 	key := breakerTestKey("p_1v0", 1, 5, 7)
 	node := qviews.NewQueryNode(11)
 	for _, cause := range []error{merr.ErrServiceUnavailable, merr.ErrServiceTooManyRequests, merr.ErrIoTooManyRequests} {
-		stream, err := observeViewStream(ctx, client.queryServiceClient.(*circuitBreakingViewClient), node, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchreducestream.ReduceStream, error) {
+		stream, err := observeViewStream(ctx, client.queryServiceClient.(*circuitBreakingViewClient), node, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchreducestream.ReduceStream, error) {
 			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: &internalpb.SearchResults{Status: merr.Status(cause)}}}}, nil
 		})
 		require.NoError(t, err)

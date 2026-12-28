@@ -55,6 +55,7 @@ type LegacySearchRequest struct {
 }
 
 type LegacySearchResult struct {
+	round   *hybridReceiveRound
 	Hits    *SearchHitMaterialization
 	Results []*internalpb.SearchResults
 	Stream  searchreducestream.ReduceStream
@@ -155,6 +156,7 @@ func newLegacyClient(
 		shardClient.breaker = cfg.CircuitBreaker
 	}
 	shardClient.queryHook = cfg.QueryHook
+	shardClient.config = cfg.SelectionConfig
 	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
 	return &legacyClient{
 		shardClient:   shardClient,
@@ -276,7 +278,9 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 	}
 
 	requests := []*internalpb.SearchRequest{req.Req}
+	var round *hybridReceiveRound
 	if req.Req.GetIsAdvanced() {
+		round = &hybridReceiveRound{}
 		requests, err = viewquery.BuildSubSearchRequests(req.Req)
 		if err != nil {
 			return nil, err
@@ -293,6 +297,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				wholeRetry:      len(req.RetryErrors) > 0,
 				setupCtx:        setupCtx,
 				registerCancel:  register,
+				round:           round,
 			}, chunkBytes)
 		}, func(streams []searchreducestream.ReduceStream) {
 			for _, stream := range streams {
@@ -328,10 +333,10 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		}
 	}
 	for i, stream := range finalStreams {
-		finalStreams[i] = &publicStream[*internalpb.SearchResults]{ReduceStream: stream, retry: QueryRetryContextFromContext(ctx)}
+		finalStreams[i] = &publicStream[*internalpb.SearchResults]{ReduceStream: stream, retry: QueryRetryContextFromContext(ctx), round: round}
 	}
 	if req.Req.GetIsAdvanced() {
-		return &LegacySearchResult{SubStreams: finalStreams, Plans: shardPlans, streamPlans: streamPlans}, nil
+		return &LegacySearchResult{round: round, SubStreams: finalStreams, Plans: shardPlans, streamPlans: streamPlans}, nil
 	}
 	return &LegacySearchResult{Stream: finalStreams[0], Plans: shardPlans, streamPlans: streamPlans}, nil
 }
