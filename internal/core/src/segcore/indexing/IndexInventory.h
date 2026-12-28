@@ -29,7 +29,7 @@
 #include <folly/synchronization/DistributedMutex.h>
 
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/IIndex.h"
 #include "segcore/indexing/FieldIndexCapability.h"
 #include "index/contracts/query/IIndexReaderBase.h"

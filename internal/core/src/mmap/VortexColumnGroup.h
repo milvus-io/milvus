@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "mmap/SparseVortexFileSystem.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/properties.h"

@@ -32,7 +32,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/Json.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 

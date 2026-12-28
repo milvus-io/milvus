@@ -29,7 +29,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Utils.h"
 #include "common/ValidityView.h"
 #include "index/Meta.h"

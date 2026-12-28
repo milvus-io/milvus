@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "boost/container_hash/hash.hpp"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 
 namespace milvus {

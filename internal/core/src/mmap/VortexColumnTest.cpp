@@ -52,6 +52,7 @@
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
 #include "storage/Util.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace {

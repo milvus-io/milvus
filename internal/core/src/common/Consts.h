@@ -17,7 +17,7 @@
 #pragma once
 
 #include <stdint.h>
-#include "Types.h"
+#include "common/Types_fwd.h"
 
 #include "knowhere/comp/index_param.h"
 

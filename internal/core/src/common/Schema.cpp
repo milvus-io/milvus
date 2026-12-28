@@ -35,6 +35,7 @@
 #include "nlohmann/json.hpp"
 #include "pb/common.pb.h"
 #include "protobuf_utils.h"
+#include "common/TypesArrow.h"
 
 namespace milvus {
 

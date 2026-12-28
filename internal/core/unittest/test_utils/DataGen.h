@@ -28,6 +28,7 @@
 #include "common/EasyAssert.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/Geometry.h"
 #include "common/Utils.h"
 #include "index_test_utils.h"
 #include "segcore/Collection.h"

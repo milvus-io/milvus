@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "segcore/InsertRecord.h"

@@ -33,6 +33,7 @@
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/type_c.h"
 #include "exec/QueryContext.h"
 #include "expr/ITypeExpr.h"

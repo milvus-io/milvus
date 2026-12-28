@@ -25,6 +25,7 @@
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 

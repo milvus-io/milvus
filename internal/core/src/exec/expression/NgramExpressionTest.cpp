@@ -30,6 +30,7 @@
 #include "test_utils/GenExprProto.h"
 #include "exec/QueryContext.h"
 #include <algorithm>
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::query;

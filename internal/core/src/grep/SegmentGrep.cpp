@@ -29,6 +29,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/arrow_field_utils.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::grep {
 using namespace milvus::segcore;

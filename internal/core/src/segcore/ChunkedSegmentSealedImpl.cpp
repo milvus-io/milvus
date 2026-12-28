@@ -51,6 +51,8 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "Utils.h"
 #include "arrow/array.h"
 #include "arrow/result.h"

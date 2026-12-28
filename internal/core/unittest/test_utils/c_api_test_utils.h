@@ -23,6 +23,7 @@
 #include <unordered_set>
 
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/type_c.h"
 #include "common/VectorTrait.h"
 #include "index/contracts/query/IIndexReaderBase.h"

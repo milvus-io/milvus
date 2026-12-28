@@ -45,6 +45,7 @@
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/Utils.h"
 #include "common/VirtualPK.h"
 #include "futures/Executor.h"

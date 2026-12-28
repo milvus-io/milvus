@@ -21,7 +21,11 @@
 #include <string>
 #include <vector>
 
-#include "Types.h"
+#include "common/Types_fwd.h"
+
+namespace milvus::proto::common {
+enum LoadPriority : int;
+}  // namespace milvus::proto::common
 
 // Resolved field-loading settings owned by a prepared action.
 struct FieldLoadPolicy {
@@ -53,7 +57,7 @@ struct LoadFieldDataInfo {
     std::map<int64_t, FieldBinlogInfo> field_infos;
     int64_t storage_version = 0;
     milvus::proto::common::LoadPriority load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+        static_cast<milvus::proto::common::LoadPriority>(0);
     std::vector<int64_t> child_field_ids;
     std::string shard;
 };

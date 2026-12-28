@@ -26,6 +26,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "storage/Util.h"
 
 using milvus::storage::CanonicalizeArrowVariants;

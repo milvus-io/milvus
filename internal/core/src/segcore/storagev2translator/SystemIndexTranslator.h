@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "cachinglayer/Translator.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "mmap/ChunkStorage.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/TimestampIndex.h"
