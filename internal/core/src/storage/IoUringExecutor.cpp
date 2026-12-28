@@ -113,12 +113,16 @@ class FileIoBackend final : public folly::IoUringBackend {
 
  public:
     FileIoBackend() : IoUringBackend(MakeOptions()) {
+    }
+
+    bool
+    InstallPolls() {
         needsDelayedInit_ = false;
-        if (!addTimerFd() || !addSignalFds()) {
-            // Discard the unsubmitted poll as the base closes this ring.
-            waitingToSubmit_ = 0;
-            throw NotAvailable("Cannot submit io_uring startup polls");
-        }
+        if (addTimerFd() && addSignalFds())
+            return true;
+        // Discard the unsubmitted poll as the base closes this ring.
+        waitingToSubmit_ = 0;
+        return false;
     }
 
     int
@@ -286,13 +290,17 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
 
     // The event loop and file operations share the one kernel ring.
     void
-    Run(std::promise<void> ready) {
+    Run(std::promise<int> ready) {
         std::unique_ptr<folly::EventBase> base;
         try {
             folly::setThreadName("MILVUS_URING");
+            auto io = std::make_unique<FileIoBackend>();
+            if (!io->InstallPolls()) {
+                ready.set_value(-EOPNOTSUPP);
+                return;
+            }
             folly::EventBase::Options options;
-            options.setBackendFactory(
-                [] { return std::make_unique<FileIoBackend>(); });
+            options.setBackendFactory([&io] { return std::move(io); });
             base = std::make_unique<folly::EventBase>(std::move(options));
             folly::EventBaseManager::get()->setEventBase(base.get(), false);
             backend = static_cast<folly::IoUringBackend*>(base->getBackend());
@@ -301,7 +309,7 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             ready.set_exception(std::current_exception());
             return;
         }
-        ready.set_value();
+        ready.set_value(0);
         event_base->loopForever();
         // The loop may exit before terminateLoopSoon finishes using the base.
         stop_requested.wait();
@@ -314,10 +322,10 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
         if (result < 0)
             return result;
         try {
-            std::promise<void> ready;
+            std::promise<int> ready;
             auto started = ready.get_future();
             worker = std::thread(&Impl::Run, this, std::move(ready));
-            started.get();
+            return started.get();
         } catch (const folly::IoUringBackend::NotAvailable&) {
             return -EOPNOTSUPP;
         } catch (const std::system_error& error) {
@@ -325,7 +333,6 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
                       "Cannot start io_uring EventBase: {}",
                       error.what());
         }
-        return 0;
     }
 
     // Resuming may immediately release the coroutine frame; never touch it afterward.
