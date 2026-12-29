@@ -59,6 +59,8 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	idx.sstStore.resetEpoch++
 	oldInstalled := idx.sstStore.installedPaths
 	idx.sstStore.installedPaths = nil
+	oldRetained := idx.sstStore.retainedDownloads
+	idx.sstStore.retainedDownloads = nil
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
@@ -66,7 +68,9 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	dirtied = idx.markDirty()
 	idx.sstStore.mu.Unlock()
 
-	idx.sstStore.removeLinks(ctx, oldInstalled)
+	idx.cancelRefresh()
+	idx.sstStore.removeObsolete(ctx, oldInstalled)
+	idx.sstStore.removeObsolete(ctx, oldRetained)
 	if oldPending != nil {
 		idx.sstStore.removeLinks(ctx, oldPending.local)
 	}
@@ -86,4 +90,20 @@ func (idx *Index) resetSince(epoch uint64) bool {
 	idx.sstStore.mu.Lock()
 	defer idx.sstStore.mu.Unlock()
 	return idx.sstStore.resetEpoch != epoch
+}
+
+// cancelRefresh cancels any in-flight periodic manifest refresh on idx so an
+// urgent handover (explicit flush, tail, or stall) or Reset is not blocked
+// behind a background download.
+func (idx *Index) cancelRefresh() {
+	idx.refreshMu.Lock()
+	cancel := idx.refreshCancel
+	idx.refreshCancel = nil
+	if cancel == nil && idx.schedule.running.Load() == scheduleRefresh {
+		idx.refreshCanceled = true
+	}
+	idx.refreshMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }

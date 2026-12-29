@@ -492,7 +492,11 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath))
 	}
 	installStart := time.Now()
-	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, installGuard{checkEpoch: true, epoch: p.epoch}, p.gens...)
+	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, installGuard{
+		checkEpoch:           true,
+		epoch:                p.epoch,
+		keepDownloadsOnError: true,
+	}, p.gens...)
 	observeHandoverDuration(stageInstall, installStart)
 	if err != nil {
 		if errors.Is(err, errResetDuringCommit) {
