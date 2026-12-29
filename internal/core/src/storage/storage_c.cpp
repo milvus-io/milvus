@@ -185,8 +185,8 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
 }
 
 bool
-InitLoadCPUIdle(void) {
-    return milvus::storage::EnableLoadCPUIdle();
+InitLoadCPUQoS(const char* policy) {
+    return policy && milvus::storage::EnableLoadCPUQoS(policy);
 }
 
 CStatus

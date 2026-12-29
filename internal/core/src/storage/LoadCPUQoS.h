@@ -17,16 +17,17 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 #include <folly/executors/thread_factory/ThreadFactory.h>
 
 namespace milvus::storage {
 
-// Startup only. No filesystem access unless idle scheduling was requested.
+// Startup only. No filesystem access when disabled.
 bool
-EnableLoadCPUIdle() noexcept;
+EnableLoadCPUQoS(std::string_view policy) noexcept;
 
 bool
-LoadCPUIdleEnabled() noexcept;
+LoadCPUQoSEnabled() noexcept;
 
 // Foreground workers may be spawned by a background submitter. Explicitly
 // place both kinds of worker before Folly starts consuming tasks.

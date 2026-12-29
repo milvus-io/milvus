@@ -5897,17 +5897,21 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Version:      "3.1.0",
 		DefaultValue: "off",
 		Export:       false,
-		Doc:          "Linux CPU scheduling for load workers. idle uses a threaded cgroup v2 child with cpu.idle=1. Requires delegation and a restart. Defaults to off.",
+		Doc:          "Linux cgroup v2 CPU policy for load workers. Choose off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Requires delegation and a restart.",
 		Formatter: func(v string) string {
-			switch strings.ToLower(strings.TrimSpace(v)) {
-			case "idle":
-				return "idle"
-			case "off":
-				return "off"
-			default:
-				mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off", mlog.String("configured", v))
-				return "off"
+			policy := strings.ToLower(strings.TrimSpace(v))
+			switch policy {
+			case "off", "idle", "cpu.idle=1":
+				return policy
 			}
+			key, raw, _ := strings.Cut(policy, "=")
+			value, err := strconv.Atoi(raw)
+			if err == nil && ((key == "cpu.weight" && value >= 1 && value <= 10000) ||
+				(key == "cpu.weight.nice" && value >= -20 && value <= 19)) {
+				return key + "=" + strconv.Itoa(value)
+			}
+			mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off", mlog.String("configured", v))
+			return "off"
 		},
 	}
 	p.LoadCPUQoS.Init(base.mgr)

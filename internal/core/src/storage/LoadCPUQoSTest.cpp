@@ -34,6 +34,19 @@ TEST(LoadCPUQoSTest, DisabledPreservesFactory) {
     EXPECT_EQ(WithLoadCPUQoS(factory, false), factory);
 }
 
+TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
+    for (const auto* policy : {"off",
+                               "cpu.idle=0",
+                               "cpu.weight=0",
+                               "cpu.weight=10001",
+                               "cpu.weight.nice=-21",
+                               "cpu.weight.nice=20",
+                               "cpu.weight=1,cpu.weight.nice=10",
+                               "../cpu.weight=1"}) {
+        EXPECT_FALSE(InitLoadCPUQoS(policy));
+    }
+}
+
 #ifdef __linux__
 std::string
 Membership() {
@@ -56,21 +69,29 @@ TEST(LoadCPUQoSTest, Placement) {
     const auto parent = Membership();
     ASSERT_FALSE(parent.empty());
     if (std::string(mode) == "fallback") {
-        EXPECT_FALSE(InitLoadCPUIdle());
-        EXPECT_FALSE(LoadCPUIdleEnabled());
+        EXPECT_FALSE(InitLoadCPUQoS("cpu.weight=10"));
+        EXPECT_FALSE(LoadCPUQoSEnabled());
         EXPECT_EQ(Membership(), parent);
         return;
     }
-    ASSERT_STREQ(mode, "idle");
-    ASSERT_TRUE(InitLoadCPUIdle());
-    ASSERT_TRUE(LoadCPUIdleEnabled());
+    const std::string requested(mode);
+    const auto sep = requested.find('=');
+    ASSERT_NE(sep, std::string::npos);
+    ASSERT_TRUE(InitLoadCPUQoS(mode));
+    ASSERT_TRUE(LoadCPUQoSEnabled());
     EXPECT_EQ(Membership(), parent);
     const auto child =
         parent + (parent.ends_with("/") ? "" : "/") + "milvus-load";
-    std::ifstream policy("/sys/fs/cgroup" + child.substr(3) + "/cpu.idle");
-    int idle = 0;
-    ASSERT_TRUE(policy >> idle);
-    EXPECT_EQ(idle, 1);
+    const auto path = "/sys/fs/cgroup" + child.substr(3) + "/";
+    std::ifstream policy(path + requested.substr(0, sep));
+    std::string value;
+    ASSERT_TRUE(policy >> value);
+    EXPECT_EQ(value, requested.substr(sep + 1));
+    std::ifstream idle(path + "cpu.idle");
+    if (idle) {
+        ASSERT_TRUE(idle >> value);
+        EXPECT_EQ(value, requested == "cpu.idle=1" ? "1" : "0");
+    }
 
     auto high = ResolveLoadExecutor({}, LoadSchedulingPriority::High);
     auto urgent =

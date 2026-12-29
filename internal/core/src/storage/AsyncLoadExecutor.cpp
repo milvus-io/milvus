@@ -82,7 +82,7 @@ GetDefaultAsyncLoadExecutor() {
 
 folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent) {
-    if (!LoadCPUIdleEnabled()) {
+    if (!LoadCPUQoSEnabled()) {
         return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
     }
     // Rebinding may change priority. Only redirect our own async pools,
