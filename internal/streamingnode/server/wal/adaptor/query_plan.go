@@ -109,7 +109,33 @@ func requestIgnoresGrowing(req *viewpb.GetQueryPlanRequest) bool {
 	return false
 }
 
+// A disabled budget still permits immediate acquisition of a serving view.
+func readWALWaitDeadline(ctx context.Context) time.Time {
+	budget := readWALWaitBudget(ctx)
+	return time.Now().Add(budget)
+}
+
+// Reserve at least half of the caller's remaining time for fallback and execution.
+func readWALWaitBudget(ctx context.Context) time.Duration {
+	cfg := paramtable.Get()
+	multiplier := cfg.QueryViewCfg.ReadWaitTimeTickMultiplier.GetAsFloat()
+	tickInterval := cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond)
+	if multiplier <= 0 || tickInterval <= 0 {
+		return 0
+	}
+	configured := time.Duration(multiplier * float64(tickInterval))
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		return min(configured, remaining/2)
+	}
+	return configured
+}
+
 func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+	readyWaitDeadline := readWALWaitDeadline(ctx)
 	totalTimer := planTotal.Begin()
 	defer totalTimer.EndError(&err)
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
@@ -135,7 +161,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}()
 
-	planner := queryPlanner{views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
+	planner := queryPlanner{readyWaitDeadline: readyWaitDeadline, views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
 	if w.readSide != nil {
 		planner.resources = w.readSide.readQueries
 	} else if w.viewResourceManager != nil {
@@ -145,10 +171,11 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 }
 
 type queryPlanner struct {
-	roWaitDeadline time.Time
-	views          *snview.SNQueryViewHandler
-	resolve        func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
-	resources      interface {
+	readyWaitDeadline time.Time
+	roWaitDeadline    time.Time
+	views             *snview.SNQueryViewHandler
+	resolve           func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources         interface {
 		GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
 	}
 }
@@ -171,18 +198,20 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest)
 		schemaVersion = request.LegacyRetrieveRequest.GetSchemaVersion()
 	}
 	leaseTimer := planLease.Begin()
-	var lease *snview.QueryViewLease
-	if req.GetStatisticsRequest() != nil {
-		// Statistics sums physical segment row counts, which layout-only
-		// compaction can change within a handoff window. Always use the latest View.
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, snview.PlanningOptions{RecoveryWaitDeadline: p.roWaitDeadline, BypassHandoff: true})
-	} else {
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, snview.PlanningOptions{
-			RecoveryWaitDeadline: p.roWaitDeadline,
-			BypassHandoff:        req.GetBypassHandoff() || requestIgnoresGrowing(req),
-			PrimaryOnly:          req.GetPrimaryOnly(),
-		})
+	opts := snview.PlanningOptions{
+		ReadyWaitDeadline:    p.readyWaitDeadline,
+		RecoveryWaitDeadline: p.roWaitDeadline,
+		BypassHandoff:        req.GetBypassHandoff() || requestIgnoresGrowing(req),
+		PrimaryOnly:          req.GetPrimaryOnly(),
 	}
+	schema := &schemaVersion
+	if req.GetStatisticsRequest() != nil {
+		// Layout-only compaction can change physical row counts. Statistics
+		// always reads the latest view, independent of the request schema.
+		schema = nil
+		opts.BypassHandoff = true
+	}
+	lease, err := views.AcquireUpViewForPlanning(ctx, shardID, schema, opts)
 	leaseTimer.End(err)
 	if err != nil {
 		return nil, err

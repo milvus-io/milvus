@@ -10,6 +10,7 @@ import (
 // NewMVCCManager creates a new mvcc timestamp manager.
 func NewMVCCManager(lastConfirmedTimeTick uint64) *MVCCManager {
 	return &MVCCManager{
+		confirmedTimeTick:      lastConfirmedTimeTick,
 		query:                  NewQueryMVCCManager(lastConfirmedTimeTick),
 		pchannelMVCCTimestamp:  lastConfirmedTimeTick,
 		recoveryTimeTick:       lastConfirmedTimeTick,
@@ -26,7 +27,8 @@ type MVCCManager struct {
 	mu                     sync.Mutex
 	retiredTimeTick        uint64            // shared fence for retired/unknown identities, without per-shard tombstones.
 	recoveryTimeTick       uint64            // fixed WAL opening timestamp; query targets never precede recovery.
-	pchannelMVCCTimestamp  uint64            // the last confirmed timetick of the pchannel.
+	pchannelMVCCTimestamp  uint64            // Last persisted confirmation.
+	confirmedTimeTick      uint64            // Includes volatile confirmations on idle channels.
 	vchannelMVCCTimestamps map[string]uint64 // map the vchannel to the maximum timetick that is persisted into the wal.
 }
 
@@ -52,19 +54,26 @@ func (cm *MVCCManager) GetConfirmedTimeTick() uint64 {
 	return cm.pchannelMVCCTimestamp
 }
 
-// ProbePersistedTimeTick compares completed writes with the durable prefix.
-// Query publication can clear pending entries before durable confirmation.
-// Sample confirmation first so a concurrent write can only make us conservative.
-func (cm *MVCCManager) ProbePersistedTimeTick() (uint64, bool) {
-	tt := cm.GetConfirmedTimeTick()
-	cm.query.mu.RLock()
-	defer cm.query.mu.RUnlock()
-	return tt, cm.query.latestWrite > tt
+// GetReplicaTimeTick samples a consistent physical and logical confirmation pair.
+func (cm *MVCCManager) GetReplicaTimeTick() (persisted, confirmed uint64) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.pchannelMVCCTimestamp, cm.confirmedTimeTick
 }
 
 // UpdateMVCC updates the mvcc state by incoming message.
 func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	cm.query.ObserveAppend(msg)
+	if message.IsTimeTickConfirmBarrier(msg) {
+		tt := msg.TimeTick()
+		cm.mu.Lock()
+		cm.confirmedTimeTick = max(cm.confirmedTimeTick, tt)
+		if msg.IsPersisted() {
+			cm.pchannelMVCCTimestamp = max(cm.pchannelMVCCTimestamp, tt)
+		}
+		cm.mu.Unlock()
+		return
+	}
 	if !msg.IsPersisted() {
 		// Volatile confirmations do not change durable MVCC. Scoped query
 		// progress is handled separately by QueryMVCCManager.
@@ -80,11 +89,6 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	defer cm.mu.Unlock()
 	// Confirmation can race ahead of this callback: Acker.Ack runs before
 	// UpdateMVCC. Never discard a successful write merely because tt <= C.
-	if message.IsTimeTickConfirmBarrier(msg) {
-		cm.pchannelMVCCTimestamp = max(cm.pchannelMVCCTimestamp, tt)
-		return
-	}
-
 	// Only the commit makes a transaction visible, including bodies recovered
 	// from before this WAL's opening fence.
 	if isTxn && msgType != message.MessageTypeCommitTxn {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type WALReplicaService struct {
@@ -106,12 +108,11 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	if r := resource.Resource(); r != nil && r.TimeTickInspector() != nil {
 		r.TimeTickInspector().TriggerRecoveryBarrier(route)
 	}
-	snapshot.SupportsPersistedTimeTickProbe = true
+
 	if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: snapshot}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(stream.Context())
-	probes := make(chan *streamingpb.WALReplicaPersistedTimeTick)
 	go func() {
 		for {
 			request, err := stream.Recv()
@@ -119,18 +120,12 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 				cancel(err)
 				return
 			}
-			if floor, ok := request.Request.(*streamingpb.WatchWALReplicaStateRequest_BufferFloor); ok {
-				sub.ReportFloor(floor.BufferFloor)
+			if floor := request.GetBufferFloor(); floor != nil {
+				sub.ReportFloor(floor.TimeTick)
 				continue
 			}
-			if probe := request.GetPersistedTimeTickProbe(); probe != nil {
-				if reply := sub.Probe(probe); reply != nil {
-					select {
-					case probes <- reply:
-					case <-ctx.Done():
-						return
-					}
-				}
+			if access := request.GetShardAccess(); access != nil {
+				sub.ReportShardAccess(access)
 				continue
 			}
 			report := request.GetViewReport()
@@ -162,9 +157,23 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			}
 		}
 	})
-	// Only the RPC goroutine sends, including replies to reader probes.
+	// Only the RPC goroutine sends. Each stream starts with its own sample.
+	var lastPersisted, lastConfirmed uint64
+	sendTimeTick := func() error {
+		persisted, confirmed, ok := pub.ReplicaTimeTick()
+		if !ok || (persisted == lastPersisted && confirmed == lastConfirmed) {
+			return nil
+		}
+		lastPersisted, lastConfirmed = persisted, confirmed
+		tick := &streamingpb.WALReplicaTimeTick{PersistedTimeTick: persisted, ConfirmedTimeTick: confirmed}
+		return stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: tick}})
+	}
+	if err := sendTimeTick(); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(replicaTimeTickPushInterval())
+	defer ticker.Stop()
 	for {
-		response := &streamingpb.WatchWALReplicaStateResponse{}
 		select {
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), io.EOF) {
@@ -172,14 +181,25 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			}
 			return context.Cause(ctx)
 		case changes := <-updates:
-			response.Response = &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}
-		case reply := <-probes:
-			response.Response = &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: reply}
-		}
-		if err := stream.Send(response); err != nil {
-			return err
+			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
+				return err
+			}
+		case <-ticker.C:
+			if err := sendTimeTick(); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func replicaTimeTickPushInterval() time.Duration {
+	cfg := paramtable.Get()
+	tick := max(100*time.Millisecond, cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
+	grace := cfg.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+	if grace <= 0 {
+		return min(time.Second, max(tick, 200*time.Millisecond))
+	}
+	return min(time.Second, max(tick, grace/2))
 }
 
 func (s *WALReplicaService) PreparingWALHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest) (*streamingpb.PreparingWALHandoffResponse, error) {

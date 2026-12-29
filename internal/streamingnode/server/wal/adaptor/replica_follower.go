@@ -146,7 +146,7 @@ func (f *replicaFollower) nextRequest(ctx context.Context, buffer *replica.Buffe
 		if f.sentFloor == nil || floor != *f.sentFloor {
 			f.sentFloor = &floor
 			f.mu.Unlock()
-			return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_BufferFloor{BufferFloor: floor}}, nil
+			return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_BufferFloor{BufferFloor: &streamingpb.WALReplicaBufferFloor{TimeTick: floor}}}, nil
 		}
 		f.mu.Unlock()
 		select {

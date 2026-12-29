@@ -497,10 +497,13 @@ func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease,
 	return s.acquireUpViewForSchema(ctx, nil)
 }
 
-// tryAcquireUpViewForSchema returns a notification only when a matching view
-// is recovering and no matching Up view can serve. Inspecting state and taking
-// the notification under the same mutex prevents a lost recovery wakeup.
-func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, <-chan struct{}, error) {
+// Capture the notification with its predicate under the shard mutex.
+type planningWait struct {
+	changed    <-chan struct{}
+	recovering bool
+}
+
+func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, *planningWait, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -568,21 +571,28 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return lease, nil, nil
 	}
 	if recovering {
-		return nil, s.recoveryChangedLocked(), nil
+		return nil, &planningWait{changed: s.recoveryChangedLocked(), recovering: true}, nil
+	}
+	if !opts.ReadyWaitDeadline.IsZero() {
+		for _, entry := range s.views {
+			if entry.sm.State() == qviews.QueryViewStateReady && !entry.leaseDisabled && (schema == nil || planningMeta(entry).GetSchemaVersion() == *schema) {
+				return nil, &planningWait{changed: s.recoveryChangedLocked()}, nil
+			}
+		}
 	}
 	return nil, nil, viewerror.NewViewNotFound("latest up query view %s is not found", s.shardID.String())
 }
 
 func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, error) {
 	for {
-		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, PlanningOptions{})
-		if changed == nil {
+		lease, wait, err := s.tryAcquireUpViewForSchema(ctx, schema, PlanningOptions{})
+		if wait == nil {
 			return lease, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-changed:
+		case <-wait.changed:
 		}
 	}
 }

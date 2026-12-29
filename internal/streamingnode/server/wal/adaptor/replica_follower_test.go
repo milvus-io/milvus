@@ -106,7 +106,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ready, report.LocalState)
 	sub.Report(report)
-	require.NoError(t, writer.WaitReports(ctx, key, ready))
+	require.NoError(t, writer.WaitReports(ctx, key, ready, time.Now().Add(time.Second)))
 
 	// The subscription coalesces Up and Down while the follower is still Ready.
 	durable := []*viewpb.QueryViewOfShard{newQueryShutdownTestView("p_1v0", 10, up)}
@@ -288,7 +288,7 @@ func TestReplicaWatchReportsPinnedFloorAndResendsOnReconnect(t *testing.T) {
 		req, err := f.nextRequest(ctx, b)
 		require.NoError(t, err)
 		require.IsType(t, &streamingpb.WatchWALReplicaStateRequest_BufferFloor{}, req.Request)
-		return req.GetBufferFloor()
+		return req.GetBufferFloor().GetTimeTick()
 	}
 	require.EqualValues(t, 90, floor())
 	b.Observe(nil, 130)
@@ -908,7 +908,8 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	b := replica.NewBuffer(10, replica.WithRangeReader(w), replica.WithL1MaxBytes(0))
 	w.replicaBuffer = b
 	w.readQueries = vchannel.NewReplicaQueries(ctx, "p", b, 10)
-	w.follower = newFollower("p", nil, nil)
+	w.readViews = snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, w.readQueries, nil)
+	w.follower = newFollower("p", w.readViews, nil)
 	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
 	id := walimplstest.NewTestMessageID(12)
 	applied := make(chan error, 1)

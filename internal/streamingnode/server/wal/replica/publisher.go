@@ -5,10 +5,12 @@ import (
 	"io"
 	"maps"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -17,14 +19,14 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
-	selfReplicaID     int64
-	persistedTimeTick func() (uint64, bool)
-	mergeAccess       func(qviews.ShardID, uint64)
-	topology          *streamingpb.WALReplicaTopology
-	members           map[int64]bool
-	confirmed         bool
-	reportChanged     chan struct{}
-	cleanupChanged    chan struct{}
+	selfReplicaID  int64
+	sampleTimeTick func() (uint64, uint64)
+	mergeAccess    func(qviews.ShardID, uint64)
+	topology       *streamingpb.WALReplicaTopology
+	members        map[int64]bool
+	confirmed      bool
+	reportChanged  chan struct{}
+	cleanupChanged chan struct{}
 
 	mu            sync.Mutex
 	viewRevision  uint64
@@ -59,46 +61,38 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption
 	return p
 }
 
-// SetProbeHandler binds the recovered writer before watch admission.
-func (p *Publisher) SetProbeHandler(sample func() (uint64, bool), merge func(qviews.ShardID, uint64)) {
+// SetReplicaHooks binds the recovered writer before watch admission.
+func (p *Publisher) SetReplicaHooks(sample func() (uint64, uint64), merge func(qviews.ShardID, uint64)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.persistedTimeTick, p.mergeAccess = sample, merge
+	p.sampleTimeTick, p.mergeAccess = sample, merge
 }
 
-// ConfirmedPersistedTimeTick samples MVCC outside the publisher lock.
-func (p *Publisher) ConfirmedPersistedTimeTick() (uint64, bool, bool) {
+// ReplicaTimeTick samples MVCC outside the publisher lock.
+func (p *Publisher) ReplicaTimeTick() (persisted, confirmed uint64, ok bool) {
 	p.mu.Lock()
-	if p.closed || !p.confirmed || p.persistedTimeTick == nil {
-		p.mu.Unlock()
-		return 0, false, false
-	}
-	fn := p.persistedTimeTick
+	sample := p.sampleTimeTick
+	enabled := !p.closed && p.confirmed && sample != nil
 	p.mu.Unlock()
-	tt, pending := fn()
-	return tt, pending, tt > 0
+	if !enabled {
+		return 0, 0, false
+	}
+	persisted, confirmed = sample()
+	return persisted, confirmed, confirmed > 0
 }
 
-// Probe accepts feedback only from the current subscription. Counts are
-// best effort and independent of the availability of a confirmed sample.
-func (s *Subscription) Probe(probe *streamingpb.WALReplicaPersistedTimeTickProbe) *streamingpb.WALReplicaPersistedTimeTick {
+// ReportShardAccess accepts feedback only from the current subscription.
+func (s *Subscription) ReportShardAccess(report *streamingpb.WALReplicaShardAccessReport) {
 	p := s.publisher
 	p.mu.Lock()
 	active, merge := p.subscriptions[s.id] == s, p.mergeAccess
 	p.mu.Unlock()
-	if !active {
-		return nil
+	if !active || merge == nil {
+		return
 	}
-	if merge != nil {
-		for _, access := range probe.ShardAccess {
-			merge(qviews.ShardID{ReplicaID: access.ReplicaId, VChannel: access.Vchannel}, access.RequestCount)
-		}
+	for _, access := range report.GetShardAccess() {
+		merge(qviews.ShardID{ReplicaID: access.GetReplicaId(), VChannel: access.GetVchannel()}, access.GetRequestCount())
 	}
-	tt, pending, ok := p.ConfirmedPersistedTimeTick()
-	if !ok {
-		return nil
-	}
-	return &streamingpb.WALReplicaPersistedTimeTick{TimeTick: tt, ProbeSeq: probe.Seq, HasUnconfirmedWrites: pending}
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
@@ -366,50 +360,66 @@ func (p *Publisher) notifyReportsLocked() {
 	p.reportChanged = make(chan struct{})
 }
 
-// WaitReports waits for acknowledgements on the current streams. Losing a
-// stream withdraws its earlier report until a replacement reports again.
-func (p *Publisher) WaitReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState) error {
-	return p.WithReports(ctx, key, want, nil)
+// WaitReports bounds the time spent collecting acknowledgements for Coord.
+func (p *Publisher) WaitReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time) error {
+	return p.WithReports(ctx, key, want, deadline, nil)
 }
 
-// WithReports snapshots the immutable topology when all current streams agree.
-// The catalog compares this topology and the writer term in the transaction.
-// Never hold the publisher lock across catalog I/O: control probes need it too.
-func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, commit func(*streamingpb.WALReplicaTopology) error) error {
+// WithReports can skip lagging reports but a catalog commit always needs a
+// confirmed topology. The catalog compares that snapshot and the writer term.
+func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time, commit func(*streamingpb.WALReplicaTopology) error) error {
+	var timeout <-chan time.Time
+	if remaining := time.Until(deadline); remaining > 0 {
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return io.EOF
 		}
-		ready := p.confirmed
+		expired := timeout == nil || !time.Now().Before(deadline)
+		var lagging []int64
 		for id := range p.members {
-			s := p.subscriptions[id]
-			if s == nil {
-				ready = false
-				break
-			}
-			report := s.reports[key]
-			matches := report == want || (want == viewpb.QueryViewState_QueryViewStateDown && report == viewpb.QueryViewState_QueryViewStateDropped) || (want == viewpb.QueryViewState_QueryViewStateReady && report == viewpb.QueryViewState_QueryViewStateUp)
-			if !matches {
-				ready = false
-				break
+			sub := p.subscriptions[id]
+			if sub == nil || !matchesReport(sub.reports[key], want) {
+				lagging = append(lagging, id)
+				if !expired {
+					break
+				}
 			}
 		}
 		changed := p.reportChanged
-		if ready {
-			topology := p.topology
-			p.mu.Unlock()
-			if err := ctx.Err(); err != nil || commit == nil {
+		topology := p.topology
+		ready := p.confirmed && len(lagging) == 0
+		proceed := ready || (expired && (commit == nil || p.confirmed))
+		p.mu.Unlock()
+		if proceed {
+			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if len(lagging) > 0 {
+				mlog.RatedWarn(ctx, 1, "WAL replica QueryView sync timed out", mlog.String("view", key.String()), mlog.String("target", want.String()), mlog.Int64s("laggingReplicaIDs", lagging))
+			}
+			if commit == nil {
+				return nil
 			}
 			return commit(topology)
 		}
-		p.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-changed:
+		case <-timeout:
+			timeout = nil
 		}
 	}
+}
+
+func matchesReport(report, want viewpb.QueryViewState) bool {
+	return report == want ||
+		(want == viewpb.QueryViewState_QueryViewStateDown && report == viewpb.QueryViewState_QueryViewStateDropped) ||
+		(want == viewpb.QueryViewState_QueryViewStateReady && report == viewpb.QueryViewState_QueryViewStateUp)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -38,15 +39,15 @@ func TestSnapshotChangesAndReplacement(t *testing.T) {
 	first.Report(report)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, p.WaitReports(ctx, key, ready), context.Canceled)
+	require.ErrorIs(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)), context.Canceled)
 	p.SetMembers(topology, true)
-	require.NoError(t, p.WaitReports(t.Context(), key, ready))
+	require.NoError(t, p.WaitReports(t.Context(), key, ready, time.Now().Add(time.Second)))
 	second, snapshot, err := p.Subscribe(2)
 	require.NoError(t, err)
 	require.Len(t, snapshot.QueryViews, 1)
 	require.True(t, proto.Equal(view, snapshot.QueryViews[0]))
 	first.Report(report)
-	require.ErrorIs(t, p.WaitReports(ctx, key, ready), context.Canceled)
+	require.ErrorIs(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)), context.Canceled)
 	first.Close()
 	_, err = first.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
@@ -100,7 +101,7 @@ func TestSnapshotChangesAndReplacement(t *testing.T) {
 	p.Close()
 	_, err = fourth.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
-	require.ErrorIs(t, p.WaitReports(t.Context(), key, ready), io.EOF)
+	require.ErrorIs(t, p.WaitReports(t.Context(), key, ready, time.Now().Add(time.Second)), io.EOF)
 	p.PublishView(view, ready)
 	p.PublishCheckpoint(nil)
 }
@@ -217,37 +218,41 @@ func TestPublisherHandoffSuccessor(t *testing.T) {
 	revision, floor := p.CleanupFloor(8)
 	require.Zero(t, revision)
 	require.Zero(t, floor)
-	require.ErrorIs(t, p.WithReports(ctx, key, ready, func(*streamingpb.WALReplicaTopology) error {
+	require.ErrorIs(t, p.WithReports(ctx, key, ready, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
 		t.Fatal("unconfirmed membership committed")
 		return nil
 	}), context.DeadlineExceeded)
 }
 
-func TestPublisherConfirmedPersistedTimeTick(t *testing.T) {
+func TestPublisherReplicaTimeTick(t *testing.T) {
 	p := NewPublisher(nil)
 	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
 	check := func(want uint64) {
 		t.Helper()
-		tick, pending, ok := p.ConfirmedPersistedTimeTick()
-		require.False(t, pending)
+		tick, confirmed, ok := p.ReplicaTimeTick()
+		require.Equal(t, want, confirmed)
 		require.Equal(t, want, tick)
 		require.Equal(t, want > 0, ok)
 	}
 	p.SetMembers(topology, true)
 	check(0)
 	var persisted uint64
-	p.SetProbeHandler(func() (uint64, bool) {
+	var count uint64
+	p.SetReplicaHooks(func() (uint64, uint64) {
 		// A callback can acquire the publisher lock without nesting it.
 		p.CleanupFloor(0)
-		return persisted, false
-	}, nil)
+		return persisted, persisted
+	}, func(_ qviews.ShardID, n uint64) { p.CleanupFloor(0); count += n })
 	check(0)
 	persisted = 100
 	check(100)
 	sub, _, err := p.Subscribe(2)
 	require.NoError(t, err)
+	report := &streamingpb.WALReplicaShardAccessReport{ShardAccess: []*streamingpb.WALReplicaShardAccess{{RequestCount: 4}}}
+	sub.ReportShardAccess(report)
 	sub.Close()
-	require.Nil(t, sub.Probe(&streamingpb.WALReplicaPersistedTimeTickProbe{Seq: 1}))
+	sub.ReportShardAccess(report)
+	require.EqualValues(t, 4, count)
 	p.SetMembers(topology, false)
 	check(0)
 	p.SetMembers(topology, true)
@@ -264,7 +269,7 @@ func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- p.WithReports(t.Context(), qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, func(snapshot *streamingpb.WALReplicaTopology) error {
+		done <- p.WithReports(t.Context(), qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, time.Time{}, func(snapshot *streamingpb.WALReplicaTopology) error {
 			entered <- snapshot
 			<-release
 			return io.ErrUnexpectedEOF
@@ -274,7 +279,7 @@ func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
 	progress := make(chan struct{})
 	go func() {
 		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 2}, true)
-		p.ConfirmedPersistedTimeTick()
+		p.ReplicaTimeTick()
 		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Version: (&qviews.QueryViewVersion{}).IntoProto()}}, viewpb.QueryViewState_QueryViewStateUp)
 		close(progress)
 	}()
@@ -285,4 +290,52 @@ func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
 	}
 	close(release)
 	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
+}
+
+func TestPublisherReportDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		defer p.Close()
+		ctx := t.Context()
+		topology := &streamingpb.WALReplicaTopology{Revision: 7, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+		p.SetMembers(topology, false)
+		key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "p", ReplicaID: 1}}
+		const ready = viewpb.QueryViewState_QueryViewStateReady
+		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "p", ReplicaId: 1, Version: key.QueryViewVersion.IntoProto()}}, viewpb.QueryViewState_QueryViewStatePreparing)
+		start := time.Now()
+		deadline := start.Add(time.Second)
+		require.NoError(t, p.WaitReports(ctx, key, ready, deadline))
+		require.Equal(t, deadline, time.Now())
+		done := make(chan error, 1)
+		go func() {
+			done <- p.WithReports(ctx, key, ready, deadline, func(snapshot *streamingpb.WALReplicaTopology) error {
+				p.CleanupFloor(1)
+				if topology != snapshot {
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			})
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+		p.SetMembers(topology, true)
+		require.NoError(t, <-done)
+		require.NoError(t, p.WaitReports(ctx, key, ready, time.Time{}))
+		require.Equal(t, deadline, time.Now())
+		sub, _, err := p.Subscribe(2)
+		require.NoError(t, err)
+		defer sub.Close()
+		time.AfterFunc(time.Millisecond, func() {
+			sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: viewpb.QueryViewState_QueryViewStateUp})
+		})
+		require.NoError(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)))
+		require.Equal(t, time.Millisecond, time.Since(deadline))
+		revision, floor := p.CleanupFloor(50)
+		require.Zero(t, revision)
+		require.Zero(t, floor)
+		sub.ReportFloor(42)
+		revision, floor = p.CleanupFloor(50)
+		require.EqualValues(t, 7, revision)
+		require.EqualValues(t, 42, floor)
+	})
 }

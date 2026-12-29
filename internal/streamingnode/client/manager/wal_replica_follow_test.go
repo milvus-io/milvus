@@ -142,7 +142,7 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 						Snapshot: &streamingpb.WALReplicaState{},
 					},
 				}
-				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 30}}}
+				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 30, ConfirmedTimeTick: 31}}}
 				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
 					Response: &streamingpb.WatchWALReplicaStateResponse_Changes{
 						Changes: &streamingpb.WALReplicaState{},
@@ -186,8 +186,8 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 			types.PChannelInfo{Name: pchannel, WALReplicaID: 202},
 			ReplicaWatchHandler{
 				Disconnected: func(term int64) { disconnected = append(disconnected, term) },
-				PersistedTimeTick: func(term int64, tick *streamingpb.WALReplicaPersistedTimeTick) {
-					heartbeats = append(heartbeats, uint64(term), tick.TimeTick)
+				TimeTick: func(term int64, tick *streamingpb.WALReplicaTimeTick) {
+					heartbeats = append(heartbeats, uint64(term), tick.PersistedTimeTick)
 				},
 				Apply: func(_ context.Context, term int64, _ *streamingpb.WALReplicaState, snapshot bool) error {
 					mu.Lock()
@@ -234,7 +234,7 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 	writer := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", Term: 7}}
 	stream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2)}
 	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
-	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 123, ProbeSeq: 12, HasUnconfirmedWrites: true}}}
+	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 123, ConfirmedTimeTick: 130}}}
 	close(stream.recvQ)
 	patch := mockey.Mock((*WALReplicaClient).Watch).Return(stream, nil).Build()
 	var events []string
@@ -250,11 +250,11 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		},
-		PersistedTimeTick: func(term int64, tick *streamingpb.WALReplicaPersistedTimeTick) {
+		TimeTick: func(term int64, tick *streamingpb.WALReplicaTimeTick) {
 			require.EqualValues(t, 7, term)
-			require.EqualValues(t, 123, tick.TimeTick)
-			require.EqualValues(t, 12, tick.ProbeSeq)
-			require.True(t, tick.HasUnconfirmedWrites)
+			require.EqualValues(t, 123, tick.PersistedTimeTick)
+			require.EqualValues(t, 130, tick.ConfirmedTimeTick)
+
 			events = append(events, "heartbeat")
 		},
 		Disconnected: func(term int64) {
@@ -269,7 +269,7 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 	// Reject a malformed nil persisted_time_tick payload.
 	nilStream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2)}
 	nilStream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
-	nilStream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: nil}}
+	nilStream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: nil}}
 	defer mockey.Mock((*WALReplicaClient).Watch).Return(nilStream, nil).Build().UnPatch()
 	err = client.followWriter(t.Context(), writer, 2, ReplicaWatchHandler{
 		Apply: func(context.Context, int64, *streamingpb.WALReplicaState, bool) error { return nil },
@@ -277,8 +277,8 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		},
-		PersistedTimeTick: func(int64, *streamingpb.WALReplicaPersistedTimeTick) { t.Fatal("unexpected heartbeat callback") },
-		Disconnected:      func(int64) {},
+		TimeTick:     func(int64, *streamingpb.WALReplicaTimeTick) { t.Fatal("unexpected heartbeat callback") },
+		Disconnected: func(int64) {},
 	}, func() {})
 	require.Error(t, err)
 }
@@ -319,8 +319,8 @@ func TestWALReplicaClientCancelsOnWriterSessionLoss(t *testing.T) {
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
-			PersistedTimeTick: func(int64, *streamingpb.WALReplicaPersistedTimeTick) {},
-			Disconnected:      func(term int64) { disconnected = term },
+			TimeTick:     func(int64, *streamingpb.WALReplicaTimeTick) {},
+			Disconnected: func(term int64) { disconnected = term },
 		}, func() {})
 	}()
 
@@ -331,11 +331,11 @@ func TestWALReplicaClientCancelsOnWriterSessionLoss(t *testing.T) {
 	require.EqualValues(t, 1, disconnected)
 }
 
-func TestWatchRejectsProbeRepliesOutsideSnapshotProtocol(t *testing.T) {
+func TestWatchRejectsTimeTicksOutsideSnapshotProtocol(t *testing.T) {
 	client := &WALReplicaClient{}
 	writer := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", Term: 7}}
 	snapshot := &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
-	reply := &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{ProbeSeq: 1}}}
+	reply := &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: &streamingpb.WALReplicaTimeTick{ConfirmedTimeTick: 1}}}
 	for _, frames := range [][]*streamingpb.WatchWALReplicaStateResponse{nil, {reply}, {snapshot, snapshot}} {
 		stream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, len(frames))}
 		for _, frame := range frames {

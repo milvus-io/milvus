@@ -42,7 +42,8 @@ type queryViewConfig struct {
 	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
-	ROWaitTimeTickMultiplier               ParamItem `refreshable:"true"`
+	ReplicaSyncTimeout                     ParamItem `refreshable:"true"`
+	ReadWaitTimeTickMultiplier             ParamItem `refreshable:"true"`
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
 	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
@@ -148,14 +149,24 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	}
 	p.LeaseDuration.Init(base.mgr)
 
-	p.ROWaitTimeTickMultiplier = ParamItem{
-		Key:          "queryView.roWaitTimeTickMultiplier",
+	p.ReplicaSyncTimeout = ParamItem{
+		Key:          "queryView.replicaSyncTimeout",
+		Formatter:    formatDurationWithMillisecondFallback,
 		Version:      "3.1.0",
-		DefaultValue: "4",
-		Doc:          "Multiplier of proxy.timeTickInterval (WAL TimeTickSync interval) for RO WAL Phase 1 and Phase 2 MVCC and view readiness waits. Each RPC waits up to multiplier * timeTickInterval, capped at half the remaining caller deadline when present. Non-positive values fail over immediately to another WAL replica if the RO is behind.",
+		DefaultValue: "10s",
+		Doc:          "Maximum time the RW waits for RO replicas to acknowledge QueryView state transitions (Ready, Up, Down) before proceeding with local/catalog state progression. Non-positive values proceed immediately without waiting for RO reports. Does not affect metadata GC buffer_floor synchronization.",
 		Export:       true,
 	}
-	p.ROWaitTimeTickMultiplier.Init(base.mgr)
+	p.ReplicaSyncTimeout.Init(base.mgr)
+
+	p.ReadWaitTimeTickMultiplier = ParamItem{
+		Key:          "queryView.readWaitTimeTickMultiplier",
+		Version:      "3.1.0",
+		DefaultValue: "4",
+		Doc:          "Multiplier of proxy.timeTickInterval for query-side graceful readiness waits (Ready-to-Up transitions on both RW and RO, plus RO UpRecovering, MVCC catch-up, and Phase 2 scope readiness). Each RPC waits up to multiplier * timeTickInterval, capped at half the remaining caller deadline when present. Non-positive values disable the wait.",
+		Export:       true,
+	}
+	p.ReadWaitTimeTickMultiplier.Init(base.mgr)
 
 	p.LogicalSizeSource = ParamItem{
 		Key:          "queryView.logicalSize.source",

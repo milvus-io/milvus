@@ -211,8 +211,9 @@ func TestQuotaParam(t *testing.T) {
 		assert.Equal(t, 65536, qc.MaxCollectionNum.GetAsInt())
 		assert.Equal(t, 65536, qc.MaxCollectionNumPerDB.GetAsInt())
 		assert.Equal(t, 1024, params.QuotaConfig.MaxResourceGroupNumOfQueryNode.GetAsInt())
-		params.Save(params.QuotaConfig.MaxResourceGroupNumOfQueryNode.Key, "512")
-		defer params.Reset(params.QuotaConfig.MaxResourceGroupNumOfQueryNode.Key)
+		key := params.QuotaConfig.MaxResourceGroupNumOfQueryNode.Key
+		require.NoError(t, params.Save(key, "512"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
 		assert.Equal(t, 512, params.QuotaConfig.MaxResourceGroupNumOfQueryNode.GetAsInt())
 
 		assert.Equal(t, 64*1024*1024, qc.MaxInsertSize.GetAsInt())

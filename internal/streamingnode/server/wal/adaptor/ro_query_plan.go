@@ -13,42 +13,18 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ provider.QueryPlanProvider = (*roWALAdaptorImpl)(nil)
-
-// Only RW uses the zero time. A zero budget gives RO an immediate deadline.
-func roWALWaitDeadline(ctx context.Context) time.Time {
-	budget := roWALWaitBudget(ctx)
-	return time.Now().Add(budget)
-}
-
-// Reserve at least half of the caller's remaining time for fallback and execution.
-func roWALWaitBudget(ctx context.Context) time.Duration {
-	cfg := paramtable.Get()
-	multiplier := cfg.QueryViewCfg.ROWaitTimeTickMultiplier.GetAsFloat()
-	tickInterval := cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond)
-	if multiplier <= 0 || tickInterval <= 0 {
-		return 0
-	}
-	configured := time.Duration(multiplier * float64(tickInterval))
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return 0
-		}
-		return min(configured, remaining/2)
-	}
-	return configured
-}
 
 func (w *roWALAdaptorImpl) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
 	return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
 }
 
 func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
-	waitDeadline := roWALWaitDeadline(ctx)
+	waitDeadline := readWALWaitDeadline(ctx)
 	totalTimer := planTotal.Begin()
 	defer totalTimer.EndError(&err)
 	if level, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel); ok && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong {
@@ -62,15 +38,18 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 		if w.readQueries == nil {
 			return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
 		}
-		if _, _, err := w.admitQueryPlanMVCC(req, req.GetShardId().GetVchannel()); err != nil {
+		target, barrier, err := w.parseQueryPlanMVCC(req)
+		if err != nil {
 			return nil, err
 		}
 		planner := queryPlanner{
-			views: w.readViews, resources: w.readQueries,
+			views:     w.readViews,
+			resources: w.readQueries,
 			resolve: func(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string) (*viewpb.QueryPlanMVCC, error) {
-				return w.resolveQueryPlanMVCC(ctx, req, vc, waitDeadline)
+				return w.resolveReplicaMVCC(ctx, req, vc, target, barrier, waitDeadline)
 			},
-			roWaitDeadline: waitDeadline,
+			readyWaitDeadline: waitDeadline,
+			roWaitDeadline:    waitDeadline,
 		}
 		return planner.plan(ctx, req)
 	})
@@ -78,79 +57,102 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 
 func (w *roWALAdaptorImpl) Through() uint64 { return w.replicaBuffer.Through() }
 
-func (w *roWALAdaptorImpl) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (floor, barrier uint64, bounded bool, err error) {
+func (w *roWALAdaptorImpl) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (target, barrier uint64, err error) {
 	switch source := req.GetMvcc().(type) {
 	case *viewpb.GetQueryPlanRequest_QueryPlanMvcc:
-		floor = max(source.QueryPlanMvcc.GetGrowingTimetick(), source.QueryPlanMvcc.GetTransformingTimetick())
+		target = max(source.QueryPlanMvcc.GetGrowingTimetick(), source.QueryPlanMvcc.GetTransformingTimetick())
 	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
 		barrier = source.BarrierMvcc
 		if barrier == 0 {
-			return 0, 0, false, viewerror.NewUnknownError("query barrier timestamp is zero")
+			return 0, 0, viewerror.NewUnknownError("query barrier timestamp is zero")
 		}
-		floor = barrier
+		target = barrier
 	case *viewpb.GetQueryPlanRequest_ConsistencyLevel:
 		switch source.ConsistencyLevel {
 		case commonpb.ConsistencyLevel_Strong:
-			return 0, 0, false, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
-		case commonpb.ConsistencyLevel_Bounded:
-			bounded = true
-		case commonpb.ConsistencyLevel_Session:
-			floor = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
+			return 0, 0, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
+		case commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Session:
+			target = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
+			if source.ConsistencyLevel == commonpb.ConsistencyLevel_Bounded && target == 0 {
+				grace := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+				if grace <= 0 {
+					return 0, 0, viewerror.NewNotPrimaryError("bounded reads require a guarantee timestamp or positive grace")
+				}
+				target = tsoutil.ComposeTSByTime(time.Now().Add(-grace))
+			}
 		case commonpb.ConsistencyLevel_Eventually, commonpb.ConsistencyLevel_Customized:
-			// A nonzero Customized timestamp arrives as BarrierMvcc.
+		// A nonzero Customized timestamp arrives as BarrierMvcc.
 		default:
-			return 0, 0, false, viewerror.NewUnknownError("unknown query consistency level %d", source.ConsistencyLevel)
+			return 0, 0, viewerror.NewUnknownError("unknown query consistency level %d", source.ConsistencyLevel)
 		}
 	default:
-		return 0, 0, false, viewerror.NewUnknownError("query plan request misses mvcc source")
+		return 0, 0, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}
-	return floor, barrier, bounded, nil
+	return target, barrier, nil
 }
 
-// Check before pinning a View and again at resolution because a probe sample can
-// expire during recovery. Only wait for a missing prefix the writer has persisted.
-func (w *roWALAdaptorImpl) admitQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, vc string) (floor, barrier uint64, err error) {
-	floor, barrier, bounded, err := w.parseQueryPlanMVCC(req)
-	if err != nil {
-		return 0, 0, err
+// Each source returns its notification under the same lock as its progress.
+// No locks overlap and a change between the two snapshots wakes the next select.
+func (w *roWALAdaptorImpl) waitLogicalCovered(ctx, waitCtx context.Context, target uint64) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		through, bufferChanged, closed := w.replicaBuffer.Progress()
+		if closed || w.availableCtx.Err() != nil {
+			return io.EOF
+		}
+		if through >= target {
+			return nil
+		}
+		w.writerTimeTickMu.Lock()
+		covered := w.writerConfirmed >= target && through >= w.writerPersisted
+		if w.writerTimeTickChanged == nil {
+			w.writerTimeTickChanged = make(chan struct{})
+		}
+		writerChanged := w.writerTimeTickChanged
+		w.writerTimeTickMu.Unlock()
+		if covered {
+			return nil
+		}
+		select {
+		case <-waitCtx.Done():
+			return waitCtx.Err()
+		case <-w.availableCtx.Done():
+			return io.EOF
+		case <-bufferChanged:
+		case <-writerChanged:
+		}
 	}
-	if bounded && !w.canServeBounded() {
-		return 0, 0, viewerror.NewNotPrimaryError("query replica cannot serve bounded reads for %s", vc)
-	}
-	if floor > 0 && w.replicaBuffer != nil && w.replicaBuffer.Through() < floor && w.writerPersistedTimeTick() < floor {
-		return 0, 0, viewerror.NewNotPrimaryError("query replica has not reached %d for %s", floor, vc)
-	}
-	return floor, barrier, nil
 }
 
-func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string, waitDeadline time.Time) (*viewpb.QueryPlanMVCC, error) {
-	floor, barrier, err := w.admitQueryPlanMVCC(req, vc)
+func (w *roWALAdaptorImpl) resolveReplicaMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string, target, barrier uint64, waitDeadline time.Time) (*viewpb.QueryPlanMVCC, error) {
+	waitCtx := ctx
+	if w.replicaBuffer.Through() < target {
+		var cancel context.CancelFunc
+		waitCtx, cancel = snview.WithROWaitDeadline(ctx, waitDeadline)
+		defer cancel()
+	}
+	source, physical := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc)
+	var err error
+	if physical {
+		err = w.replicaBuffer.WaitThrough(waitCtx, target)
+	} else {
+		err = w.waitLogicalCovered(ctx, waitCtx, target)
+	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
+		}
+		if snview.ROWaitExpired(waitCtx) {
+			return nil, viewerror.NewNotPrimaryError("query replica has not reached %d for %s", target, vc)
+		}
 		return nil, err
 	}
-	if floor > 0 {
-		waitCtx := ctx
-		if w.replicaBuffer.Through() < floor {
-			var cancel context.CancelFunc
-			waitCtx, cancel = snview.WithROWaitDeadline(ctx, waitDeadline)
-			defer cancel()
-		}
-		// WaitThrough checks EOF even on the already-covered fast path.
-		err := w.replicaBuffer.WaitThrough(waitCtx, floor)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(waitCtx) {
-				return nil, viewerror.NewNotPrimaryError("query replica has not reached %d for %s", floor, vc)
-			}
-			if errors.Is(err, io.EOF) {
-				return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
-			}
-			return nil, err
-		}
-	}
-	if source, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc); ok {
+	if physical {
 		return source.QueryPlanMvcc, nil
 	}
 	current, ok := w.queryMVCC.ReplicaSnapshot(vc, barrier)

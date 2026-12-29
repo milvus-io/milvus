@@ -335,16 +335,21 @@ func (c *RecoveryCursor) Close() {
 	b.notifyLocked()
 }
 
+// Progress snapshots the scanner prefix and its next notification under one lock.
+func (b *Buffer) Progress() (through uint64, changed <-chan struct{}, closed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.through, b.changed, b.closed
+}
+
 // WaitThrough requires physical scanner coverage for query floors and writer handoff.
 func (b *Buffer) WaitThrough(ctx context.Context, through uint64) error {
 	for {
-		b.mu.Lock()
-		closed, ready, changed := b.closed, b.through >= through, b.changed
-		b.mu.Unlock()
+		current, changed, closed := b.Progress()
 		if closed {
 			return io.EOF
 		}
-		if ready {
+		if current >= through {
 			return nil
 		}
 		select {

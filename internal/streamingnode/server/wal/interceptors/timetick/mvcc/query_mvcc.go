@@ -32,7 +32,6 @@ type QueryMVCCManager struct {
 	frontiers       map[string]QueryVChannelMVCC
 	pending         map[string]uint64
 	pendingAll      uint64
-	latestWrite     uint64 // high-water mark of completed writes, including published prefixes
 	through         uint64
 	throughNotifier syncutil.WatermarkNotifier
 }
@@ -65,7 +64,6 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	cm.latestWrite = max(cm.latestWrite, tick)
 	if tick <= cm.through {
 		return
 	}

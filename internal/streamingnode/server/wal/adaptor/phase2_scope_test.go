@@ -100,7 +100,7 @@ func TestROPhase2ScopeBudget(t *testing.T) {
 		opened, err := r.OpenScope(ctx, scope)
 		require.NoError(t, err)
 		require.Equal(t, 30*time.Millisecond, time.Since(start))
-		time.Sleep(2 * roWALWaitBudget(ctx))
+		time.Sleep(2 * readWALWaitBudget(ctx))
 		pinned, err := opened.Pin(ctx, nil)
 		require.NoError(t, err)
 		require.Empty(t, pinned.Segments)
@@ -113,11 +113,11 @@ func TestROPhase2ScopeBudget(t *testing.T) {
 		time.AfterFunc(40*time.Millisecond, func() { r.replicaBuffer.Observe(nil, 20) })
 		_, err = r.OpenScope(ctx, scope)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
-		require.Equal(t, roWALWaitBudget(ctx), time.Since(start))
+		require.Equal(t, readWALWaitBudget(ctx), time.Since(start))
 
 		// The RW shares this reader and can wait past the RO deadline.
 		writer := &walAdaptorImpl{readSide: r}
-		time.AfterFunc(2*roWALWaitBudget(ctx), func() { advance(20) })
+		time.AfterFunc(2*readWALWaitBudget(ctx), func() { advance(20) })
 		opened, err = writer.OpenScope(ctx, scope)
 		require.NoError(t, err)
 		opened.Release()
@@ -278,7 +278,7 @@ func TestStrongPhase2ReplicaData(t *testing.T) {
 }
 
 func TestROScopeZeroBudgetAndReady(t *testing.T) {
-	multiplier := &paramtable.Get().QueryViewCfg.ROWaitTimeTickMultiplier
+	multiplier := &paramtable.Get().QueryViewCfg.ReadWaitTimeTickMultiplier
 	defer multiplier.SwapTempValue(multiplier.SwapTempValue("0"))
 	synctest.Test(t, func(t *testing.T) {
 		r, _, ready := phase2Readers(t)(nil)

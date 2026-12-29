@@ -1,6 +1,6 @@
 # WAL replica workflows
 
-Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and replies to persisted TimeTick probes. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and the persisted and confirmed TimeTicks. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
 
 | Workflow | Inputs and completion conditions |
 | --- | --- |
@@ -46,25 +46,29 @@ and each replica delivers progress to its local query runtimes. A local Create
 or Restore can also establish a baseline for that channel. A dropped channel
 or missing baseline causes `NotPrimary` during snapshot selection.
 
-The initial [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
-snapshot advertises `supports_persisted_time_tick_probe`. An RO probes a capable
-writer immediately and every half of a positive `common.gracefulTime` (minimum
-1 ms). Otherwise it sends no unknown requests to legacy writers. A writer
-answers only probes, so a legacy RO receives only snapshots and changes.
-Probes carry best-effort per-shard access counts. With grace disabled the RO
-checks once per second and sends only when feedback is pending.
+After the [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
+snapshot, the RW pushes `WALReplicaTimeTick(persisted_time_tick, confirmed_time_tick)`
+whenever periodic sampling detects a change. Idle confirmations can advance
+the second value without a physical WAL append. The RO clears both values on
+disconnect or a fresh snapshot. The RO sends per-shard counts separately in
+nonempty `WALReplicaShardAccessReport` frames.
 
-With confirmed membership the RW echoes the sequence as `probe_seq` and returns
-the durable TimeTick and `has_unconfirmed_writes`. The RO measures freshness
-from its own monotonic send time. Each reconnect invalidates outstanding probes
-and the freshness sample. Bounded reads require a fresh sample and nonzero
-scanner progress. An idle scanner at or beyond the durable prefix may serve
-without checking its physical age only when the writer has no completed write
-beyond that prefix. Otherwise the scanner's physical lag must fit within grace.
-Eventually reads use the local snapshot
-independently of the watch. Session, fixed barriers and explicit execution pairs
-can wait for missing physical coverage only if the last observed persisted
-TimeTick covers their floor.
+For Bounded, Session and scalar barriers, `covered(target)` holds when the
+scanner has reached the target, or the writer has confirmed the target and
+the scanner has reached the writer's persisted prefix. The first condition
+also works during a watch outage. Bounded uses the request guarantee or,
+if absent, the current time minus a positive `common.gracefulTime`. Session
+uses the request guarantee. Only scalar barriers clip the local snapshot.
+Eventually needs no coverage wait. Explicit Growing and Transform pairs
+require physical scanner progress through both timestamps.
+
+On RW and RO, Phase 1 uses an eligible Up immediately. If only a matching
+Ready is available, the planner can wait for Up. The budget is
+`queryView.readWaitTimeTickMultiplier` (default 4) times `proxy.timeTickInterval`,
+capped at half the remaining caller deadline. Nonpositive values disable
+this wait. Expiry returns `ViewNotFound` on RW and `NotPrimary` on RO.
+RO shares one RPC deadline across readiness stages. RW recovery retains
+the caller's deadline.
 
 Phase 2 can execute an existing plan, including a Strong plan, on a physical
 replica with the exact Ready or Up view and sufficient local visibility.
@@ -77,11 +81,23 @@ On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Prep
 
 ## QueryView confirmation across replicas
 
-A logical view is identified by ShardID and QueryViewVersion. The RW obtains the reporting WALReplicaID from the current watch and matches the report to that view. Duplicate reports are idempotent. The RW coordinates Ready, Up and Down across the current participants. ROs use the same state machine to prepare and drain local resources and report their state. When Coord requests Up and all participants are Ready, the RW persists Up, publishes the target and applies it locally. It reports Up to Coord only after local Up and an Up report from every current RO. This second wait is in memory. A disconnect withdraws the vote until the replacement reports or membership removes the RO. A superseding command cancels the wait.
+The RW matches reports by active watch, ShardID and QueryViewVersion.
+`queryView.replicaSyncTimeout` (default `10s`) bounds each wait for RO
+acknowledgements. A nonpositive value skips these waits. After local
+preparation the RW waits for Ready before reporting Ready to Coord.
+When Coord requests Up, it waits for Ready before persisting Up, then
+publishes and applies Up. It waits for Up reports before reporting local
+Up to Coord. For Down the RW distributes the drain request, drains locally
+and waits for Down before deleting durable Up. A lagging or disconnected
+RO can delay each step only until its deadline. Local leases, call
+references and resource preparation still apply on every replica.
 
-`Publisher.WithReports` captures the immutable confirmed topology under its mutex and releases the mutex before invoking the conditional catalog commit. The etcd transaction compares both topology and writer term. Membership updates and status collection can proceed while persistence stalls.
-
-For Down, the RW first distributes the drain request. Each participant honors existing leases and operation references. After all have reported Down or safely exited, the RW deletes the durable Up and reports Down. Dropped follows the existing release path. After reconnect or writer change, the RW collects state on the new streams. Changes in membership use the new participant set, with each new member confirming independently. [QueryView state machine](../qviews/query_view_state_machine.md) · [Membership confirmation](wal-replica-protocol.md)
+`Publisher.WithReports` always captures a confirmed topology under its
+mutex for a catalog commit. It releases the mutex before the transaction,
+which checks both topology and writer term. Retries reuse the original
+deadline. Metadata GC still requires the inclusive `WALReplicaBufferFloor.time_tick`
+of every current subscriber, including recovery pins, and a confirmed revision.
+[Membership confirmation](wal-replica-protocol.md#4-confirming-up-and-down)
 
 ## Runtime costs
 

@@ -5,6 +5,7 @@ import (
 	"path"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
@@ -742,4 +744,57 @@ func TestWriterUpWaitTracksMembership(t *testing.T) {
 		Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}},
 	}, true)
 	f.expectReport(qviews.QueryViewStateUp)
+}
+
+func TestReplicaSyncTimeoutAdvancesWriter(t *testing.T) {
+	for _, timeout := range []string{"30ms", "0", "-1s"} {
+		t.Run(timeout, func(t *testing.T) {
+			cfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+			defer cfg.SwapTempValue(cfg.SwapTempValue(timeout))
+			f := newReplicaPreparationTest(t)
+			// One member never connects. The other's report disappears on disconnect.
+			sub, _, err := f.control.publisher.Subscribe(2)
+			require.NoError(t, err)
+			sub.ReportFloor(100)
+			sub.Close()
+			f.local.OnReady()
+			f.expectReport(qviews.QueryViewStateReady)
+			f.checkDurableViews(f.v1)
+			f.reports = f.push(qviews.QueryViewStateUp)
+			f.expectReport(qviews.QueryViewStateUp)
+			f.checkDurableViews(f.v1, f.key)
+			f.reports = f.push(qviews.QueryViewStateDown)
+			f.expectReport(qviews.QueryViewStateDown)
+			f.checkDurableViews(f.v1)
+			revision, floor := f.control.publisher.CleanupFloor(100)
+			require.Zero(t, revision)
+			require.Zero(t, floor)
+		})
+	}
+}
+
+func TestReplicaSyncDeadlineSurvivesCommitRetry(t *testing.T) {
+	timeout := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer timeout.SwapTempValue(timeout.SwapTempValue("1s"))
+	synctest.Test(t, func(t *testing.T) {
+		p := replica.NewPublisher(nil)
+		defer p.Close()
+		p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+		catalog := streamingnode.NewCataLog(nil)
+		h := newWriterViewControl(t.Context(), nil, p, nil, catalog)
+		defer h.Stop()
+		calls := 0
+		defer mockey.Mock(mockey.GetMethod(catalog, "CommitReplicaQueryView")).To(func(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error {
+			calls++
+			if calls == 1 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}).Build().UnPatch()
+		view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+		start := time.Now()
+		require.True(t, h.confirm(t.Context(), viewKey(view), viewpb.QueryViewState_QueryViewStateReady, view))
+		require.Equal(t, 2, calls)
+		require.Equal(t, time.Second+100*time.Millisecond, time.Since(start))
+	})
 }

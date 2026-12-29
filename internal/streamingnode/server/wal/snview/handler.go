@@ -270,19 +270,14 @@ func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID 
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
-	RecoveryWaitDeadline time.Time // Bounds recovery only, leaving ready views eligible.
+	ReadyWaitDeadline    time.Time // Zero skips Ready-to-Up waits.
+	RecoveryWaitDeadline time.Time // Zero keeps RW recovery on the caller context.
 	BypassHandoff        bool      // Use the newest eligible View.
 	PrimaryOnly          bool      // Keep the selected primary without advancing the mirror rotation.
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
 func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
-	waitCtx := ctx
-	if !opts.RecoveryWaitDeadline.IsZero() {
-		var cancel context.CancelFunc
-		waitCtx, cancel = WithROWaitDeadline(ctx, opts.RecoveryWaitDeadline)
-		defer cancel()
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -305,14 +300,16 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		h.mu.Unlock()
 		// Check every replica before waiting: a recovering replica must not
 		// hide an already servable one. Never nest shard locks under h.mu.
-		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(waitCtx.Done())}}
+		recovering := false
+		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
 		for _, candidate := range candidates {
-			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema, opts)
+			lease, wait, err := candidate.tryAcquireUpViewForSchema(ctx, schema, opts)
 			if lease != nil {
 				return lease, nil
 			}
-			if changed != nil {
-				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+			if wait != nil {
+				recovering = recovering || wait.recovering
+				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(wait.changed)})
 			} else if !viewerror.AsViewError(err).IsViewNotFound() {
 				return nil, err
 			}
@@ -320,12 +317,28 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		if len(waits) == 1 {
 			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
 		}
-		// Wake on any replica's progress, without polling or waiter goroutines.
-		if chosen, _, _ := reflect.Select(waits); chosen == 0 {
-			if ctx.Err() == nil && ROWaitExpired(waitCtx) {
+		// An eligible recovery takes precedence over Ready, including for
+		// requests that can use any logical replica of the VChannel.
+		deadline := opts.ReadyWaitDeadline
+		if recovering {
+			deadline = opts.RecoveryWaitDeadline
+		}
+		if deadline.IsZero() {
+			reflect.Select(waits)
+			continue
+		}
+		timer := time.NewTimer(time.Until(deadline))
+		waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+		chosen, _, _ := reflect.Select(waits)
+		timer.Stop()
+		if chosen == len(waits)-1 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !opts.RecoveryWaitDeadline.IsZero() {
 				return nil, viewerror.NewNotPrimaryError("query replica view is not ready for %s", shardID.String())
 			}
-			return nil, waitCtx.Err()
+			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
 		}
 	}
 }

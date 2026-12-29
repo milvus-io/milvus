@@ -63,7 +63,7 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 }
 
 func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
-	return w.openScope(ctx, scope, roWALWaitDeadline(ctx))
+	return w.openScope(ctx, scope, readWALWaitDeadline(ctx))
 }
 
 // The physical reader is shared across role changes. Only the RO entry bounds

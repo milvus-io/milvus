@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
@@ -249,11 +250,11 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		case target == qviews.QueryViewStateUp && appliedUp && state == qviews.QueryViewStateUp:
 			// Ready permits the durable commit. Only Up makes the new view
 			// selectable by immediate reads on every current replica.
-			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp) != nil {
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp, replicaSyncDeadline()) != nil {
 				return
 			}
 		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateReady:
-			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady) != nil {
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, replicaSyncDeadline()) != nil {
 				return
 			}
 		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
@@ -305,12 +306,17 @@ func (h *writerViewControl) publishDownLocked(op *viewOperation) {
 	h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDown)
 }
 
+func replicaSyncDeadline() time.Time {
+	return time.Now().Add(paramtable.Get().QueryViewCfg.ReplicaSyncTimeout.GetAsDurationByParse())
+}
+
 func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, v *viewpb.QueryViewOfShard) bool {
 	catalog := h.catalog.(interface {
 		CommitReplicaQueryView(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error
 	})
+	deadline := replicaSyncDeadline()
 	for ctx.Err() == nil {
-		err := h.publisher.WithReports(ctx, key, want, func(t *streamingpb.WALReplicaTopology) error {
+		err := h.publisher.WithReports(ctx, key, want, deadline, func(t *streamingpb.WALReplicaTopology) error {
 			ctx, done, admitted := h.persistence.Begin(ctx)
 			if !admitted {
 				return context.Canceled

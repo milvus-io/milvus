@@ -17,10 +17,10 @@ import (
 // ReplicaWatchHandler receives one ordered sequence per writer connection.
 // Disconnected runs before reconnecting, including on higher-term preemption.
 type ReplicaWatchHandler struct {
-	Apply             func(context.Context, int64, *streamingpb.WALReplicaState, bool) error
-	NextReport        func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)
-	PersistedTimeTick func(term int64, tick *streamingpb.WALReplicaPersistedTimeTick)
-	Disconnected      func(term int64)
+	Apply        func(context.Context, int64, *streamingpb.WALReplicaState, bool) error
+	NextReport   func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)
+	TimeTick     func(term int64, tick *streamingpb.WALReplicaTimeTick)
+	Disconnected func(term int64)
 }
 
 // Follow resolves the writer again after every lost stream. Each subscription
@@ -56,7 +56,7 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	term := writer.Channel.Term
-	// Stop the sender before clearing per-stream probes on disconnect.
+	// Stop the sender before clearing the writer sample on disconnect.
 	defer handler.Disconnected(term)
 	defer workers.Wait()
 	defer cancel()
@@ -109,13 +109,13 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 			if err := handler.Apply(ctx, term, frame.Changes, false); err != nil {
 				return err
 			}
-		case *streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick:
-			if frame.PersistedTimeTick == nil {
-				return status.NewInvalidArgument("expected WAL replica persisted TimeTick")
+		case *streamingpb.WatchWALReplicaStateResponse_TimeTick:
+			if frame.TimeTick == nil {
+				return status.NewInvalidArgument("expected WAL replica TimeTick")
 			}
-			handler.PersistedTimeTick(term, frame.PersistedTimeTick)
+			handler.TimeTick(term, frame.TimeTick)
 		default:
-			return status.NewInvalidArgument("expected WAL replica changes or persisted TimeTick")
+			return status.NewInvalidArgument("expected WAL replica changes or TimeTick")
 		}
 	}
 }
