@@ -51,10 +51,12 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		policy      string
+		outputIDs   []int64
 		weighted    bool
 		workerChain bool
 	}{
 		{name: "no output fields", policy: "OutputFields"},
+		{name: "scalar output field", policy: "OutputFields", outputIDs: []int64{103}},
 		{name: "weighted fusion", policy: "OutputFields", weighted: true},
 		{name: "L1 sub-search", policy: "OutputFields", workerChain: true},
 	} {
@@ -91,7 +93,12 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			require.NoError(t, err)
 			task := &SearchTask{
 				ctx: ctx, collectionName: schema.Name,
-				SearchRequest: &internalpb.SearchRequest{CollectionID: 1, IsAdvanced: true, Nq: 2},
+				SearchRequest: &internalpb.SearchRequest{
+					CollectionID:   1,
+					IsAdvanced:     true,
+					Nq:             2,
+					OutputFieldsId: tc.outputIDs,
+				},
 				request: &milvuspb.SearchRequest{
 					CollectionName: schema.Name,
 					SearchParams: []*commonpb.KeyValuePair{
@@ -134,9 +141,9 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				require.Equal(t, enabled, legacy.lastSearchRequest.AllowStreaming)
 			}
 
-			// QueryNode returns requested output columns, including the PK even
-			// when the client did not request any output fields. Put an empty
-			// shard first and vary per-query hit counts to exercise row offsets.
+			// QueryNode returns requested output columns (plus PK whenever at least
+			// one non-PK output column is planned). Put an empty shard first and vary
+			// per-query hit counts to exercise row offsets.
 			shards := []*schemapb.SearchResultData{
 				{NumQueries: 2, TopK: 3, Topks: []int64{0, 0}, Ids: testSearchResultIDs()},
 				{NumQueries: 2, TopK: 3, Topks: []int64{2, 1}, Ids: testSearchResultIDs(10, 20, 30), Scores: []float32{.9, .8, .7}},
@@ -156,7 +163,10 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			for reqIdx, subReq := range task.SubReqs {
 				plan := &planpb.PlanNode{}
 				require.NoError(t, proto.Unmarshal(subReq.GetSerializedExprPlan(), plan))
-				expectedFields := append([]int64{100}, task.OutputFieldsId...)
+				var expectedFields []int64
+				if len(task.OutputFieldsId) > 0 {
+					expectedFields = append([]int64{100}, task.OutputFieldsId...)
+				}
 				require.ElementsMatch(t, expectedFields, plan.GetOutputFieldIds())
 				require.Equal(t, int64(101), task.queryInfos[reqIdx].GetGroupByFieldId())
 				for shardIdx, shard := range shards {
@@ -298,7 +308,12 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			if !tc.weighted {
 				require.True(t, fromFirst && fromSecond, "assembly must read field rows from both ANN subrequests")
 			}
-			require.Equal(t, ids, reduce.FindFieldDataByID(result.FieldsData, 100).GetScalars().GetLongData().GetData())
+			if len(task.OutputFieldsId) == 0 {
+				require.Empty(t, result.FieldsData)
+			} else {
+				require.Equal(t, ids, reduce.FindFieldDataByID(result.FieldsData, 100).GetScalars().GetLongData().GetData())
+				require.NotNil(t, reduce.FindFieldDataByID(result.FieldsData, 103))
+			}
 		})
 	}
 }

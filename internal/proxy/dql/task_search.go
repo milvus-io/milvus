@@ -968,7 +968,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			}
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
-			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			if allFieldIDs.Len() > 0 {
+				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
@@ -1321,7 +1323,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
-		allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		if allFieldIDs.Len() > 0 {
+			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
 		// Merge highlight dynamic fields into plan.DynamicFields
@@ -2344,6 +2348,10 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			},
 		}
 		t.result.Results.FieldsData = append(t.result.Results.FieldsData, pkFieldData)
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if queryclient.SearchFieldsSize(t.result.Results.FieldsData) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
 	}
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {

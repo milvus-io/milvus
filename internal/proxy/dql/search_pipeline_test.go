@@ -1656,8 +1656,8 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForEle
 //
 // In current proxy flow this state is unreachable: task_search.go sets
 // identical plan.OutputFieldIds for every sub-request and the hybridSearchPipe
-// is only chosen when needRequery=false, where plan.OutputFieldIds always
-// contains at least the PK. Any deviation means an upstream invariant has
+// is only chosen when needRequery=false, where plan.OutputFieldIds is either
+// empty for every sub-request or contains the same planned fields plus PK. Any deviation means an upstream invariant has
 // been broken — silently corrupting the result (the previous code did
 // `continue`, leaving fewer FieldsData rows than reranked IDs and causing PK
 // ↔ field misalignment downstream) is strictly worse than returning an error.
