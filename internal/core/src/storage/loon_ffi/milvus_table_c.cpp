@@ -832,6 +832,9 @@ AppendImportedStats(LoonTransactionHandle transaction,
                 key.c_str(),
                 files.empty() ? nullptr : files.data(),
                 files.size(),
+                // Sizes of individual paths are unknown after deduplication.
+                0,
+                0,
                 metadata_keys.empty() ? nullptr : metadata_keys.data(),
                 metadata_values.empty() ? nullptr : metadata_values.data(),
                 metadata_keys.size()),
@@ -849,7 +852,9 @@ AppendSourceDeltalogs(LoonTransactionHandle transaction,
         return;
     }
     if (delta_logs.delta_log_paths == nullptr ||
-        delta_logs.delta_log_num_entries == nullptr) {
+        delta_logs.delta_log_num_entries == nullptr ||
+        delta_logs.file_sizes == nullptr ||
+        delta_logs.memory_sizes == nullptr) {
         ThrowInfo(milvus::ErrorCode::UnexpectedError,
                   "{}",
                   std::string("manifest has malformed delta logs"));
@@ -869,7 +874,10 @@ AppendSourceDeltalogs(LoonTransactionHandle transaction,
             loon_transaction_add_delta_log(
                 transaction,
                 normalized_path.c_str(),
-                static_cast<int64_t>(delta_logs.delta_log_num_entries[i])),
+                static_cast<int64_t>(delta_logs.delta_log_num_entries[i]),
+                delta_logs.file_sizes[i],
+                delta_logs.memory_sizes[i],
+                delta_logs.properties ? &delta_logs.properties[i] : nullptr),
             "add milvus-table source deltalog " + normalized_path);
     }
 }

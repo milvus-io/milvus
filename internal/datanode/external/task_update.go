@@ -371,7 +371,7 @@ func (t *RefreshExternalCollectionTask) GetKeptSegmentIDs() []int64 {
 // fragmentKey identifies the L1 data fragment. Delete overlays are handled as
 // manifest-only updates so L0 changes do not force a new target segment ID.
 // Existing file ranges are immutable by the external-table contract; overwrite
-// is unsupported. Paimon additionally keys on its snapshot/delete descriptor.
+// is unsupported. Lance, Delta and Paimon also track changes to row visibility.
 func fragmentKey(f packed.Fragment) string {
 	return packed.FragmentIdentity(f)
 }
