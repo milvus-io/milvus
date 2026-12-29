@@ -43,7 +43,7 @@ type functionConfig struct {
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	AnalyzerOnError               ParamItem  `refreshable:"true"`
-	DictionaryVersions            ParamGroup `refreshable:"true"`
+	DictionaryVersions            ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	SudachiDownloadURLs           ParamItem  `refreshable:"true"`
 	KiwiDownloadURLs              ParamItem  `refreshable:"true"`
@@ -370,12 +370,13 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	}
 	p.AnalyzerOnError.Init(base.mgr)
 
-	p.DictionaryVersions = ParamGroup{
-		KeyPrefix: "function.analyzer.dictionary_versions.",
-		Version:   "3.1.0",
-		Export:    true,
-		Sensitive: true,
-		Doc:       "Additional pinned archives keyed by sudachi.<version>, kiwi.<version> or lindera.<dict_kind>.<version>. Set filename, size in bytes, sha256 and optional url (HTTP or HTTPS list). Omit url to require a preinstalled archive.",
+	p.DictionaryVersions = ParamItem{
+		Key:          "function.analyzer.dictionary_versions",
+		Version:      "3.1.0",
+		DefaultValue: "[]",
+		Doc:          "List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.",
+		Export:       true,
+		Sensitivity:  Sensitive,
 	}
 	p.DictionaryVersions.Init(base.mgr)
 

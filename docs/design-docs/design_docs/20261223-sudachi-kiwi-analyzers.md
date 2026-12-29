@@ -427,13 +427,13 @@ The filename, size and SHA-256 refer to the original compressed wheel.
 function:
   analyzer:
     dictionary_versions:
-      sudachi:
-        "small-20261015":
-          filename: sudachidict_small-20261015-py3-none-any.whl
-          size: 42482871
-          sha256: 37e4b4c15e483d84dcdfe8fb05545c9dd8fcab806fd2146eaa8c2e804b31d403
-          url:
-            - https://files.pythonhosted.org/packages/a7/e3/b6e1c3869ed6278cdae6bb237b886bac92531a9081d0877e08ebaa2423d4/sudachidict_small-20261015-py3-none-any.whl
+      - kind: sudachi
+        version: "small-20261015"
+        filename: sudachidict_small-20261015-py3-none-any.whl
+        size: 42482871
+        sha256: 37e4b4c15e483d84dcdfe8fb05545c9dd8fcab806fd2146eaa8c2e804b31d403
+        urls:
+          - https://files.pythonhosted.org/packages/a7/e3/b6e1c3869ed6278cdae6bb237b886bac92531a9081d0877e08ebaa2423d4/sudachidict_small-20261015-py3-none-any.whl
 ```
 
 ```python
@@ -444,18 +444,27 @@ client.run_analyzer("東京大学", {"tokenizer": {
 }})
 ```
 
-Use the same properties under `kiwi.<version>` or
-`lindera.<dict_kind>.<version>`. Each version requires a unique filename.
-Treat its definition as immutable. Retain old definitions on every node
-while existing schemas depend on them. Register a different name for a new
-version. A change to the system dictionary can change tokenization and
-requires rebuilding affected text indexes and BM25 vectors.
+Add one list entry per release. Set `kind` to `sudachi`, `kiwi` or a Lindera
+dictionary such as `lindera:ipadic`. Quote the `version` value. Versions such as
+`0.2.10` and `0.21.0` stay distinct. Pass `<kind>:<version>` to
+`add_file_resource`.
 
-RootCoord tries the configured URLs in order. Use HTTPS when available.
-For an additional release, an operator can explicitly configure an HTTP
-mirror. The same size and SHA-256 checks apply. Without a URL, provision
-the archive in storage first. A caller can only select a predefined release
-or register a file in the permitted storage location.
+Updating the list replaces all custom entries. Keep existing definitions
+while schemas depend on them. Each release needs a unique filename. A change
+to the system dictionary can change tokenization and requires rebuilding
+affected text indexes and BM25 vectors.
+
+RootCoord tries the configured URLs in order. All mirrors share the
+`common.fileResource.downloadTimeout` budget for one preparation (default
+`5m`). A shorter client deadline ends that caller's wait. If no mirror
+succeeds and at least one failure was transient, such as HTTP 503, Milvus
+marks the error as retryable. A checksum mismatch alone is non-retryable.
+
+Use HTTPS when available. For an additional release, an operator can
+explicitly configure an HTTP mirror. The same size and SHA-256 checks apply.
+Without a URL, provision the archive in storage first. A caller can only
+select a predefined release or register a file in the permitted storage
+location.
 
 Check compatibility before adding a release. Sudachi.rs 0.7 requires the [V1 dictionary format](https://github.com/WorksApplications/sudachi.rs/blob/5de0410b6edfd428fc510cc9763440772e9619d5/docs/migration_guide.md).
 Use a Small, Core or Full wheel with a V1 system dictionary and the same

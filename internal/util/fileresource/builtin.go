@@ -22,11 +22,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sys/unix"
@@ -247,12 +247,46 @@ func builtinRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+func builtinHTTPError(status int) error {
+	cause := merr.ErrIoFailed
+	switch status {
+	case http.StatusTooManyRequests:
+		cause = merr.ErrIoTooManyRequests
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		cause = merr.ErrServiceUnavailable
+	}
+	return merr.Wrapf(cause, "unexpected HTTP status %d", status)
+}
+
+// A transport error can contain the full signed URL, including after a redirect.
+// Keep only the failure category and a fixed description of the operation.
+func builtinTransportError(err error, operation string) error {
+	var networkErr net.Error
+	switch {
+	case errors.IsAny(err, io.EOF, io.ErrUnexpectedEOF):
+		return merr.Wrap(merr.ErrIoUnexpectEOF, operation)
+	case errors.As(err, &networkErr) && networkErr.Timeout(),
+		errors.IsAny(err, io.ErrClosedPipe, unix.ECONNRESET, unix.ECONNREFUSED, unix.EPIPE, unix.ETIMEDOUT):
+		return merr.Wrap(merr.ErrServiceUnavailable, operation)
+	default:
+		return merr.Wrap(merr.ErrIoFailed, operation)
+	}
+}
+
 func (a builtinArchive) download(ctx context.Context, transport http.RoundTripper) ([]byte, error) {
-	client := &http.Client{Transport: transport, CheckRedirect: builtinRedirect, Timeout: 180 * time.Second}
+	// The shared preparation context bounds the entire mirror sequence.
+	client := &http.Client{Transport: transport, CheckRedirect: builtinRedirect}
 	// ChunkManager.Write takes a byte slice. Reuse a fixed-size buffer across
 	// mirrors, including a sentinel byte to detect overlong chunked responses.
 	var buf []byte
-	reason := "no valid HTTPS mirror"
+	var failure error
+	recordFailure := func(err error) {
+		// A transient failure on any mirror makes a later registration worth retrying.
+		if !merr.IsRetryableErr(failure) {
+			failure = err
+		}
+	}
 	for _, url := range a.urls {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -267,11 +301,16 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 		req.Header.Set("Accept-Encoding", "identity")
 		resp, err := client.Do(req)
 		if err != nil {
-			reason = "request failed"
+			recordFailure(builtinTransportError(err, "request failed"))
 			continue
 		}
-		if resp.StatusCode != http.StatusOK || (resp.ContentLength >= 0 && resp.ContentLength != a.size) {
-			reason = "unexpected HTTP status or content length"
+		if resp.StatusCode != http.StatusOK {
+			recordFailure(builtinHTTPError(resp.StatusCode))
+			resp.Body.Close()
+			continue
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength != a.size {
+			recordFailure(merr.WrapErrIoFailedMsg("unexpected content length"))
 			resp.Body.Close()
 			continue
 		}
@@ -284,25 +323,31 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			_, err = io.ReadFull(resp.Body, buf[a.size:])
 		} else {
 			resp.Body.Close()
-			reason = "incomplete response"
+			recordFailure(builtinTransportError(err, "incomplete response"))
 			continue
 		}
 		resp.Body.Close()
+		if err == nil {
+			recordFailure(merr.WrapErrIoFailedMsg("unexpected content length"))
+			continue
+		}
 		if !errors.Is(err, io.EOF) {
-			reason = "unexpected end of archive"
+			recordFailure(builtinTransportError(err, "unexpected end of archive"))
 			continue
 		}
 		sum := sha256.Sum256(buf[:a.size])
 		if hex.EncodeToString(sum[:]) == a.digest {
 			return buf[:a.size], ctx.Err()
 		}
-		reason = "checksum mismatch"
+		recordFailure(merr.WrapErrIoFailedMsg("checksum mismatch"))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// A configured mirror or its redirect can contain a signed query string.
-	return nil, merr.WrapErrIoFailedMsg("failed to download and verify built-in archive %s: %s", a.filename, reason)
+	if failure == nil {
+		failure = merr.WrapErrIoFailedMsg("no valid HTTPS mirror")
+	}
+	return nil, merr.Wrapf(failure, "failed to download and verify built-in archive %s", a.filename)
 }
 
 // Pin the destination directory across the HTTPS request. New local deployments

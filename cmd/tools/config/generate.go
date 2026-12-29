@@ -74,7 +74,11 @@ func collectRecursive(params *paramtable.ComponentParam, data *[]DocContent, val
 		case "paramtable.ParamItem":
 			item := subVal.Interface().(paramtable.ParamItem) //nolint:govet
 			refreshable := tag.Get("refreshable")
-			defaultValue := params.GetWithDefault(item.Key, item.DefaultValue)
+			// Analyzer mirrors may contain signed URLs. Only emit their release defaults.
+			defaultValue := item.DefaultValue
+			if item.Sensitivity != paramtable.Sensitive || !strings.HasPrefix(item.Key, "function.analyzer.") {
+				defaultValue = params.GetWithDefault(item.Key, defaultValue)
+			}
 			if strings.HasPrefix(item.DefaultValue, "\"") && strings.HasSuffix(item.DefaultValue, "\"") {
 				defaultValue = fmt.Sprintf("\"%s\"", defaultValue)
 			}
@@ -84,9 +88,7 @@ func collectRecursive(params *paramtable.ComponentParam, data *[]DocContent, val
 			item := subVal.Interface().(paramtable.ParamGroup)
 			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.KeyPrefix), mlog.String("variable", val.Type().Field(j).Name))
 			refreshable := tag.Get("refreshable")
-			// Document operator-defined sensitive groups without exporting their values.
-			if item.Export && item.Sensitive && item.Doc != "" {
-				*data = append(*data, DocContent{strings.TrimSuffix(item.KeyPrefix, "."), "{}", item.Version, refreshable, true, item.Doc})
+			if item.Sensitive && strings.HasPrefix(item.KeyPrefix, "function.analyzer.") {
 				continue
 			}
 

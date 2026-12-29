@@ -19,14 +19,14 @@
 package dictconfig
 
 import (
+	"encoding/json"
+	"io"
 	"math"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Metadata is the only part of a configured archive sent to native analyzers.
@@ -38,8 +38,8 @@ type Metadata struct {
 
 type Archive struct {
 	Metadata
-	Filename string
-	URLs     []string
+	Filename string   `json:"filename"`
+	URLs     []string `json:"urls"`
 }
 
 // Keep these pins in sync with the native analyzer's archive verification.
@@ -118,71 +118,57 @@ func extension(kind string) string {
 	return ""
 }
 
-// Parse reads the flattened ParamGroup. A version can itself contain dots,
-// so only the last separator delimits the file property.
-func Parse(values map[string]string) (map[string]Archive, error) {
-	versions := make(map[string]Archive)
-	for key, value := range values {
-		last := strings.LastIndexByte(key, '.')
-		if last <= 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("expected a dictionary_versions entry with a version and property")
-		}
-		family, version, _ := strings.Cut(key[:last], ".")
-		if family == "lindera" {
-			var kind string
-			kind, version, _ = strings.Cut(version, ".")
-			family += ":" + kind
-		}
-		if extension(family) == "" || !versionPattern.MatchString(version) {
-			return nil, merr.WrapErrParameterInvalidMsg("invalid dictionary_versions kind or version")
-		}
-		selector := family + ":" + version
-		if _, reserved := shipped[selector]; reserved {
-			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions cannot override %s", selector)
-		}
-		a := versions[selector]
-		a.Kind = family
-		switch key[last+1:] {
-		case "filename":
-			a.Filename = value
-		case "size":
-			size, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || size <= 0 || size >= math.MaxInt {
-				return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires a positive byte size", selector)
-			}
-			a.Size = size
-		case "sha256":
-			a.SHA256 = value
-		case "url":
-			a.URLs = paramtable.ParseAsStings(value)
-			for _, raw := range a.URLs {
-				u, err := url.Parse(raw)
-				if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-					return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires HTTP or HTTPS URLs", selector)
-				}
-			}
-		default:
-			return nil, merr.WrapErrParameterInvalidMsg("unknown dictionary_versions property for %s", selector)
-		}
-		versions[selector] = a
+// Parse reads a YAML list of archives, supplied as JSON by the config loader.
+// Keeping version strings in values preserves dots and underscores verbatim.
+func Parse(value string) (map[string]Archive, error) {
+	var entries []struct {
+		Archive
+		Version string `json:"version"`
 	}
-
-	filenames := make(map[string]bool, len(shipped)+len(versions))
+	if value != "" {
+		decoder := json.NewDecoder(strings.NewReader(value))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&entries); err != nil || entries == nil || decoder.Decode(new(any)) != io.EOF {
+			// Decoder errors may contain a mirror URL.
+			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions requires a list of archives")
+		}
+	}
+	versions := make(map[string]Archive, len(entries))
+	filenames := make(map[string]bool, len(shipped)+len(entries))
 	for _, a := range shipped {
 		filenames[strings.ToLower(a.Filename)] = true
 	}
-	for selector, a := range versions {
-		if !namePattern.MatchString(a.Filename) || len(a.Filename) > 255 || !strings.HasSuffix(a.Filename, extension(a.Kind)) || strings.Contains(a.Filename, "..") {
-			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires a valid %s filename", selector, extension(a.Kind))
+	for _, entry := range entries {
+		a := entry.Archive
+		ext := extension(a.Kind)
+		if ext == "" || !versionPattern.MatchString(entry.Version) {
+			return nil, merr.WrapErrParameterInvalidMsg("invalid dictionary_versions kind or version")
 		}
-		if a.Size == 0 || !digestPattern.MatchString(a.SHA256) {
+		selector := a.Kind + ":" + entry.Version
+		if _, reserved := shipped[selector]; reserved {
+			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions cannot override %s", selector)
+		}
+		if _, exists := versions[selector]; exists {
+			return nil, merr.WrapErrParameterInvalidMsg("duplicate dictionary_versions entry for %s", selector)
+		}
+		if !namePattern.MatchString(a.Filename) || len(a.Filename) > 255 || !strings.HasSuffix(a.Filename, ext) || strings.Contains(a.Filename, "..") {
+			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires a valid %s filename", selector, ext)
+		}
+		if a.Size <= 0 || a.Size >= math.MaxInt || !digestPattern.MatchString(a.SHA256) {
 			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires size and lowercase SHA-256", selector)
 		}
 		name := strings.ToLower(a.Filename)
 		if filenames[name] {
 			return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires a unique filename", selector)
 		}
+		for _, raw := range a.URLs {
+			u, err := url.Parse(raw)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+				return nil, merr.WrapErrParameterInvalidMsg("dictionary_versions %s requires HTTP or HTTPS URLs", selector)
+			}
+		}
 		filenames[name] = true
+		versions[selector] = a
 	}
 	return versions, nil
 }

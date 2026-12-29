@@ -19,6 +19,7 @@ package fileresource
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -83,18 +85,19 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 	setSourceRoot(t, root)
 	cm := storage.NewLocalChunkManager()
 	cfg := paramtable.Get()
-	const prefix = "function.analyzer.dictionary_versions.kiwi.0.27.1."
-	group := map[string]string{
-		prefix + "filename": "model-0.27.1.tgz",
-		prefix + "size":     "4",
-		prefix + "sha256":   testArchive().digest,
-	}
-	t.Cleanup(func() {
-		for key := range group {
-			cfg.Reset(key)
+	key := cfg.FunctionCfg.DictionaryVersions.Key
+	defer cfg.Reset(key)
+	setVersion := func(filename, digest string, urls ...string) {
+		t.Helper()
+		entry := map[string]any{"kind": "kiwi", "version": "0.27.1", "filename": filename, "size": 4, "sha256": digest}
+		if len(urls) > 0 {
+			entry["urls"] = urls
 		}
-	})
-	require.NoError(t, cfg.SaveGroup(group))
+		data, err := json.Marshal([]map[string]any{entry})
+		require.NoError(t, err)
+		require.NoError(t, cfg.Save(key, string(data)))
+	}
+	setVersion("model-0.27.1.tgz", testArchive().digest)
 	const selector = "kiwi:0.27.1"
 	pinned, err := NewBuiltinSource(cm, selector)
 	require.NoError(t, err)
@@ -110,10 +113,7 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 
 	// Configuration can change while the DDL lock is released. The original
 	// registration must still verify the file it resolved before unlocking.
-	require.NoError(t, cfg.SaveGroup(map[string]string{
-		prefix + "filename": "other.tgz",
-		prefix + "sha256":   strings.Repeat("ab", 32),
-	}))
+	setVersion("other.tgz", strings.Repeat("ab", 32))
 	current, err := NewBuiltinSource(cm, selector)
 	require.NoError(t, err)
 	require.NotEqual(t, path, current.Path())
@@ -122,8 +122,7 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 	require.NoFileExists(t, current.Path())
 
 	require.NoError(t, os.Remove(path))
-	group[prefix+"url"] = "http://mirror.test/model.tgz"
-	require.NoError(t, cfg.SaveGroup(group))
+	setVersion("model-0.27.1.tgz", testArchive().digest, "http://mirror.test/model.tgz")
 	a, err := lookupBuiltin(selector)
 	require.NoError(t, err)
 	_, err = a.download(t.Context(), builtinTransport(func(req *http.Request) (*http.Response, error) {
@@ -374,6 +373,45 @@ func TestBuiltinReleaseRedirect(t *testing.T) {
 	require.Equal(t, "data", string(data))
 }
 
+func TestBuiltinMirrorRetryability(t *testing.T) {
+	setSourceRoot(t, t.TempDir())
+	src := RestrictSource(storage.NewLocalChunkManager())
+	a := testArchive()
+	a.urls = []string{"https://first.invalid/file?token=secret", "https://second.invalid/file?token=secret"}
+	for _, tc := range []struct {
+		name      string
+		first     int
+		second    int
+		retriable bool
+	}{
+		{"unavailable", http.StatusServiceUnavailable, http.StatusServiceUnavailable, true},
+		{"unavailable then missing", http.StatusServiceUnavailable, http.StatusNotFound, true},
+		{"missing", http.StatusNotFound, http.StatusNotFound, false},
+		{"checksum mismatch", http.StatusOK, http.StatusOK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mirrors []string
+			err := a.prepare(t.Context(), src, a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
+				mirrors = append(mirrors, r.URL.Host)
+				resp := builtinResponse("oops") // Correct size, wrong digest.
+				resp.StatusCode = tc.first
+				if r.URL.Host == "second.invalid" {
+					resp.StatusCode = tc.second
+				}
+				return resp, nil
+			}))
+			require.Error(t, err)
+			require.Equal(t, []string{"first.invalid", "second.invalid"}, mirrors)
+			status := merr.Status(err)
+			require.NotContains(t, status.String(), "secret")
+			require.Equal(t, tc.retriable, status.GetRetriable())
+			forwarded := merr.Status(merr.Error(status))
+			require.Equal(t, status.GetCode(), forwarded.GetCode())
+			require.Equal(t, tc.retriable, forwarded.GetRetriable())
+		})
+	}
+}
+
 func TestBuiltinDownloadTimeout(t *testing.T) {
 	setSourceRoot(t, t.TempDir())
 	timeout := &paramtable.Get().CommonCfg.FileResourceDownloadTimeout
@@ -387,4 +425,14 @@ func TestBuiltinDownloadTimeout(t *testing.T) {
 	src := RestrictSource(storage.NewLocalChunkManager())
 	require.ErrorIs(t, a.prepare(t.Context(), src, 4, rt), context.DeadlineExceeded)
 	require.NoFileExists(t, filepath.Join(src.root, "builtin", a.filename))
+
+	// The HTTP client must not shorten a longer configured download budget.
+	timeout.SwapTempValue("5m")
+	var deadline time.Time
+	earliest := time.Now().Add(5 * time.Minute)
+	require.NoError(t, a.prepare(t.Context(), src, a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, _ = r.Context().Deadline()
+		return builtinResponse("data"), nil
+	})))
+	require.WithinRange(t, deadline, earliest, time.Now().Add(5*time.Minute))
 }

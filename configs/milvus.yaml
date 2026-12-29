@@ -2192,7 +2192,7 @@ function:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
     on_error: panic # Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.
-    dictionary_versions: {} # Additional pinned archives keyed by sudachi.<version>, kiwi.<version> or lindera.<dict_kind>.<version>. Set filename, size in bytes, sha256 and optional url (HTTP or HTTPS list). Omit url to require a preinstalled archive.
+    dictionary_versions: "[]" # List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.
     sudachi:
       download_urls:  # RootCoord tries these comma-separated HTTPS mirrors in order when registering the SudachiDict Core FileResource. Leave empty to use the official source.
     kiwi:

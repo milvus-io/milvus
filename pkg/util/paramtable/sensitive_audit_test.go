@@ -38,6 +38,7 @@ import (
 // them. Entries are compared after ToLower.
 var knownSensitive = []string{
 	"etcd.auth.username",
+	"function.analyzer.dictionary_versions",
 	"kafka.brokerlist",
 	"indexcoord.bindindexnodemode.address",
 	"minio.address",
@@ -204,7 +205,6 @@ func TestPulsarResourceConfigVisibility(t *testing.T) {
 // carry credentials or topology.
 var knownSensitiveParamGroupPrefixes = []string{
 	"credential.",
-	"function.analyzer.dictionary_versions.",
 	"function.analyzer.lindera.download_urls.",
 	"function.models.zilliz.",
 	"function.rerank.model.providers.",
@@ -561,10 +561,6 @@ var consumerLeaves = map[string]struct {
 	"function.textembedding.providers.": {
 		source: "internal/util/function/models/common.go ParseAKAndURL/IsEnable, openai_embedding_provider.go",
 		leaves: []string{"credential", "url", "enable", "resource_name"},
-	},
-	"function.analyzer.dictionary_versions.": {
-		source: "internal/util/analyzer/dictconfig/catalog.go (operator-defined dictionary versions)",
-		leaves: []string{"filename", "size", "sha256", "url"},
 	},
 	"function.analyzer.lindera.download_urls.": {
 		source: "internal/util/analyzer/canalyzer/c_analyzer_factory.go buildLinderaDownloadURLs (open-ended dictionary names)",

@@ -393,20 +393,12 @@ func TestBuildRuntimeOptions(t *testing.T) {
 
 func TestBuildRuntimeOptionsDictionaryVersions(t *testing.T) {
 	cfg := paramtable.Get()
-	const key = "function.analyzer.dictionary_versions.lindera.ko-dic.2.2.0."
+	key := cfg.FunctionCfg.DictionaryVersions.Key
+	defer cfg.Reset(key)
+	const versions = `[{"kind":"lindera:ko-dic","version":"2.2.0","filename":"mecab-2.2.0.tar.gz",
+		"size":%d,"sha256":%q,"urls":["https://example.test/archive?token=private"]}]`
 	digest := strings.Repeat("ab", 32)
-	group := map[string]string{
-		key + "filename": "mecab-2.2.0.tar.gz",
-		key + "size":     "1234",
-		key + "sha256":   digest,
-		key + "url":      "https://example.test/archive?token=private",
-	}
-	t.Cleanup(func() {
-		for k := range group {
-			cfg.Reset(k)
-		}
-	})
-	require.NoError(t, cfg.SaveGroup(group))
+	require.NoError(t, cfg.Save(key, fmt.Sprintf(versions, 1234, digest)))
 	opts, err := BuildRuntimeOptions()
 	require.NoError(t, err)
 	data, err := json.Marshal(opts["dictionary_versions"])
@@ -416,7 +408,7 @@ func TestBuildRuntimeOptionsDictionaryVersions(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(all), "token=private")
 
-	require.NoError(t, cfg.SaveGroup(map[string]string{key + "size": "-1"}))
+	require.NoError(t, cfg.Save(key, fmt.Sprintf(versions, -1, digest)))
 	opts, err = BuildRuntimeOptions()
 	require.Error(t, err)
 	require.Nil(t, opts)
