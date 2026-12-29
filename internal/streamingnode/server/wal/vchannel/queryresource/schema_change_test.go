@@ -2,6 +2,8 @@ package queryresource
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -18,10 +20,13 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -32,9 +37,17 @@ import (
 
 func TestQueryRuntimeSchemaChange(t *testing.T) {
 	paramtable.Init()
+	require.NoError(t, analyzer.InitOptions())
+	// InitOptions runs once per process. Refresh the native cache root on
+	// both sides of the temporary override, including repeated test runs.
+	refresh := func() {
+		paramtable.GetBaseTable().Manager().Dispatcher.Dispatch(&config.Event{Key: paramtable.Get().FunctionCfg.AnalyzerOnError.Key})
+	}
+	defer refresh()
 	root := t.TempDir()
 	local := &paramtable.Get().LocalStorageCfg.Path
 	defer local.SwapTempValue(local.SwapTempValue(root))
+	refresh()
 	ttl := &paramtable.Get().CommonCfg.FileResourceCacheTTL
 	defer ttl.SwapTempValue(ttl.SwapTempValue("0s"))
 	cm := storage.NewLocalChunkManager()
@@ -43,24 +56,67 @@ func TestQueryRuntimeSchemaChange(t *testing.T) {
 	cached := filepath.Join(pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()), "analyzer-demand", "88003", "stop.txt")
 	schema := mock_segcore.GenTestCollectionSchema("schema-change", schemapb.DataType_Int64, false)
 	view := walview.VChannelWALView{CollectionID: 1, VChannel: "p_1v0", Schema: schema}
-	updated := proto.CloneOf(schema)
-	updated.Version = 1
-	updated.FileResourceIds = []int64{88003}
-	updated.Fields = append(updated.Fields, &schemapb.FieldSchema{
-		FieldID: 200, Name: "body", DataType: schemapb.DataType_VarChar, Nullable: true,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.MaxLengthKey, Value: "256"},
-			{Key: common.EnableAnalyzerKey, Value: "true"},
-			{Key: common.EnableMatchKey, Value: "true"},
-			{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"terms","file_name":"stop.txt"}}]}`},
-		},
+	makeAlter := func(filename string) message.ImmutableMessage {
+		updated := proto.CloneOf(schema)
+		updated.Version = 1
+		updated.FileResourceIds = []int64{88003}
+		updated.Fields = append(updated.Fields, &schemapb.FieldSchema{
+			FieldID: 200, Name: "body", DataType: schemapb.DataType_VarChar, Nullable: true,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "256"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.AnalyzerParamKey, Value: fmt.Sprintf(`{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"terms","file_name":%q}}]}`, filename)},
+			},
+		})
+		return message.NewAlterCollectionMessageBuilderV2().WithVChannel(view.VChannel).
+			WithHeader(&messagespb.AlterCollectionMessageHeader{
+				CollectionId: view.CollectionID, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
+			}).
+			WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: updated}}).
+			MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(100))
+	}
+	alter := makeAlter("stop.txt")
+
+	t.Run("native", func(t *testing.T) {
+		require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+		require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+		var fetches atomic.Int32
+		fileresource.SetResourceFetcher(cm, func(context.Context, []int64, []string) ([]*internalpb.FileResourceInfo, error) {
+			fetches.Add(1)
+			return []*internalpb.FileResourceInfo{{Id: 88003, Name: "terms", Path: source}}, nil
+		})
+		defer fileresource.SetResourceFetcher(nil, nil)
+		growing, err := growingruntime.SnapshotBuilder{}.NewRuntime()
+		require.NoError(t, err)
+		defer growing.Close()
+		ctx := t.Context()
+		require.NoError(t, growing.Prepare(ctx, view))
+
+		// Fetch succeeds, but the native stop filter cannot open this filename.
+		require.Error(t, growing.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: makeAlter("other.txt")}))
+		require.EqualValues(t, 1, fetches.Load())
+		require.Zero(t, growing.WriteSchemaVersion())
+		require.Zero(t, growing.AppliedGrowingTimeTick())
+		require.Zero(t, growing.AppliedTransformTimeTick())
+		require.NoFileExists(t, cached)
+
+		require.NoError(t, growing.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: alter}))
+		require.EqualValues(t, 1, growing.WriteSchemaVersion())
+		require.EqualValues(t, 100, growing.AppliedGrowingTimeTick())
+		// A freshly initialized filter would need to open stop.txt again.
+		require.NoError(t, os.Remove(cached))
+		for id := int64(1); id <= 2; id++ {
+			create := message.NewCreateSegmentMessageBuilderV2().WithVChannel(view.VChannel).
+				WithHeader(&message.CreateSegmentMessageHeader{CollectionId: view.CollectionID, PartitionId: 20, SegmentId: id}).
+				WithBody(&message.CreateSegmentMessageBody{}).
+				MustBuildMutable().WithTimeTick(uint64(100 + id)).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(100 + id))
+			require.NoError(t, growing.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: create}))
+			_, created := growing.Segment(id)
+			require.True(t, created)
+		}
+		require.EqualValues(t, 2, fetches.Load())
 	})
-	alter := message.NewAlterCollectionMessageBuilderV2().WithVChannel(view.VChannel).
-		WithHeader(&messagespb.AlterCollectionMessageHeader{
-			CollectionId: view.CollectionID, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
-		}).
-		WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: updated}}).
-		MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(100))
 
 	for _, scenario := range []string{"resume", "restore", "close", "close_prepared", "catchup_failure"} {
 		t.Run(scenario, func(t *testing.T) {

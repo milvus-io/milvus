@@ -40,10 +40,10 @@ func (r *Runtime) pendingSchema(msg message.ImmutableMessage) (*schemapb.Collect
 	return altered.MustBody().GetUpdates().GetSchema(), true
 }
 
-// NeedsSchemaPreparation keeps local and already applied ALTERs on the normal path.
+// NeedsSchemaPreparation runs text analyzer initialization outside the event locks.
 func (r *Runtime) NeedsSchemaPreparation(event walview.VChannelResourceEvent) bool {
 	schema, change := r.pendingSchema(event.Message)
-	return change && fileresource.HasRemoteTextMatch(schema)
+	return change && fileresource.HasTextMatch(schema)
 }
 
 // PrepareSchemaChange may wait for remote files. Only the returned apply

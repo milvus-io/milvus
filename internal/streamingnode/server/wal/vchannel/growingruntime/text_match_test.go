@@ -64,9 +64,15 @@ func TestGrowingTextMatchResourceLifetime(t *testing.T) {
 	require.Empty(t, fetches, "a BM25-only field must not trigger index resource downloads")
 
 	// Keep the real FileResource manager and capture the binding at the native boundary.
+	owners := make(map[*segcore.CCollection]string)
+	defer mockey.Mock(segcore.PrepareTextSchema).To(func(_ *schemapb.CollectionSchema, extra string) (*segcore.CCollection, error) {
+		owner := &segcore.CCollection{}
+		owners[owner] = extra
+		return owner, nil
+	}).Build().UnPatch()
 	var binding string
 	defer mockey.Mock(segcore.CreateCCollection).To(func(req *segcore.CreateCCollectionRequest) (*segcore.CCollection, error) {
-		binding = req.AnalyzerExtraInfo
+		binding = owners[req.PreparedSchema]
 		return &segcore.CCollection{}, nil
 	}).Build().UnPatch()
 	defer mockey.Mock((*segcore.CCollection).UpdateSchema).Return(nil).Build().UnPatch()

@@ -151,13 +151,15 @@ The `walview.VChannelWALView` type remains an internal preparation DTO for
 runtime modules. It is not exposed by `RecoveryStorage`.
 
 Both initialization catchup and Ready live drain apply events in WAL order.
-If a module needs remote resources for an ALTER, the runtime applies the
-preceding events and barriers before releasing the application lock for
-preparation. During live drain, preparation runs outside the dispatcher
-pool. The runtime keeps one paused batch and its bounded queue. The dispatcher
-resumes the paused batch before taking new events. Repeated preparation
-failures delay this channel until the resource becomes available or the
-runtime closes. Close cancels preparation and releases any queued binding.
+If an ALTER requires text analyzers, the runtime applies the preceding
+events and barriers before releasing the application lock for preparation.
+The growing module loads the required files and constructs native analyzers
+for the new schema. A failure leaves the write schema and watermark unchanged.
+During live drain, preparation runs outside the dispatcher pool. The runtime
+keeps one paused batch and its bounded queue. The dispatcher resumes the paused
+batch before taking new events. Repeated preparation failures delay this
+channel until preparation succeeds or the runtime closes. Close cancels the
+wait and releases any queued binding.
 
 Once application starts, the first error stops the batch, including later
 modules, events and barrier callbacks. `Initialize` returns preparation and

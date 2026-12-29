@@ -37,9 +37,14 @@ func AcquireTextMatch(ctx context.Context, schema *schemapb.CollectionSchema) (*
 	return Acquire(ctx, schema.GetFileResourceIds(), params...)
 }
 
-// HasRemoteTextMatch reports whether acquiring a text binding may require I/O.
-func HasRemoteTextMatch(schema *schemapb.CollectionSchema) bool {
-	return IsPullEnabled() && len(AnalyzerResourceNames(textMatchParams(schema))) != 0
+// HasTextMatch includes local analyzers, which can also load dictionaries.
+func HasTextMatch(schema *schemapb.CollectionSchema) bool {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		if typeutil.IsTextMatchEnabled(field) {
+			return true
+		}
+	}
+	return false
 }
 
 func textMatchParams(schema *schemapb.CollectionSchema) []string {

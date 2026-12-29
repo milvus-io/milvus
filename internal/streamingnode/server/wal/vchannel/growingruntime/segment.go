@@ -169,16 +169,15 @@ func (s *growingSegment) ensureCSegment(ctx context.Context, timetick uint64, lo
 	if needed, err := s.needsCSegmentLocked(timetick); !needed {
 		return err
 	}
-	var extra string
-	if s.textResources != nil {
-		extra = s.textResources.Deref().ExtraInfo()
+	req := &segcore.CreateCCollectionRequest{
+		CollectionID: s.collection.ID(),
+		Schema:       s.encodingSchema,
+		IndexMeta:    s.encodingIndexMeta,
 	}
-	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
-		CollectionID:      s.collection.ID(),
-		Schema:            s.encodingSchema,
-		IndexMeta:         s.encodingIndexMeta,
-		AnalyzerExtraInfo: extra,
-	})
+	if s.textResources != nil {
+		req.PreparedSchema = s.textResources.Deref().owner
+	}
+	collection, err := segcore.CreateCCollection(req)
 	if err != nil {
 		return err
 	}

@@ -77,7 +77,8 @@ TantivyGrowingTextIndex::TantivyGrowingTextIndex(
     DataType value_type,
     int64_t commit_interval_in_ms,
     Domain domain,
-    const char* analyzer_extra_info)
+    const char* analyzer_extra_info,
+    const void* prepared_analyzer)
     : writer_(std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
           RequireCString(unique_id, "field name"),
           /*in_ram=*/true,
@@ -88,7 +89,8 @@ TantivyGrowingTextIndex::TantivyGrowingTextIndex(
           RequireCString(analyzer_extra_info, "analyzer extra info"),
           milvus::tantivy::DEFAULT_NUM_THREADS,
           WriterMemoryBudget(commit_interval_in_ms),
-          /*enable_background_merge=*/true)),
+          /*enable_background_merge=*/true,
+          prepared_analyzer)),
       commit_policy_(commit_interval_in_ms),
       value_type_(value_type),
       domain_(domain) {

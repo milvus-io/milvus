@@ -352,21 +352,24 @@ A cache miss on a replacement node requires access to Milvus storage only.
 Admission or loading fails if the resource cannot be resolved. No fallback
 to local preinstalled data occurs for an explicit reference.
 
-For growing text indexes, StreamingNode resolves and pins the write schema's
-FileResources at startup, even if the collection has no segments yet. Snapshot
-recovery and partition expansion also prepare each historical encoding schema
-needed by the selected segments. Each allocation takes a reference to its
-schema's binding. Neither `CreateSegment` nor the first insert needs a metadata
-lookup or file download. Old segments keep their original references across
-schema changes until their last query releases them.
+For growing text indexes, StreamingNode initializes each match-enabled field's
+analyzer when preparing the write schema, even if the collection has no
+segments. Snapshot recovery and partition expansion also prepare the historical
+schemas of the selected segments. Each schema owns its native analyzers and
+holds references to any FileResources they use.
 
-When a live ALTER needs remote files, the runtime applies earlier events and
-barriers, then prepares the new binding outside the dispatcher and event locks.
-The affected channel waits in WAL order and retries preparation until the files
-are available or the runtime closes. Other channels can use the worker in the
-meantime. The dispatcher installs the write schema and its binding together.
-Read schemas hold independent references for lazy schema changes. Only the
-native schema copy carries node-local bindings into Tantivy.
+Each growing segment keeps its allocation schema. At `CreateSegment` or the
+first insert, the writer clones its field's prepared analyzer and opens its
+own index. An ALTER cannot change the analyzer of an existing field in an
+older segment. Read schemas prepare their own analyzers so an older segment
+can add a text index for a new field on first access.
+
+For a live ALTER, the runtime applies earlier events and barriers, then
+initializes the new analyzers outside the dispatcher and application locks.
+A construction failure leaves the old write schema and watermark in place.
+The channel retries preparation in WAL order until it succeeds or the runtime
+closes. The dispatcher installs the schema and its analyzers together.
+The prototypes and local resource bindings stay on the node.
 
 ### Lindera system dictionaries
 

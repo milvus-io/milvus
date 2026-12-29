@@ -7,23 +7,38 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // A write schema and all segments allocated under it share one binding. Even
 // an empty segment can outlive the schema and open its writer after an ALTER.
-type textResources = typeutil.SharedReference[*fileresource.Resources]
+type textResources = typeutil.SharedReference[*textBinding]
+
+type textBinding struct {
+	*fileresource.Resources
+	owner *segcore.CCollection
+}
+
+func (b *textBinding) Close() {
+	b.owner.Release()
+	b.Resources.Close()
+}
 
 func prepareTextResources(ctx context.Context, schema *schemapb.CollectionSchema) (*textResources, error) {
+	if !fileresource.HasTextMatch(schema) {
+		return nil, nil
+	}
 	resources, err := fileresource.AcquireTextMatch(ctx, schema)
 	if err != nil {
 		return nil, err
 	}
-	if resources.ExtraInfo() == "" {
+	owner, err := segcore.PrepareTextSchema(schema, resources.ExtraInfo())
+	if err != nil {
 		resources.Close()
-		return nil, nil
+		return nil, err
 	}
-	return typeutil.NewSharedReference(resources), nil
+	return typeutil.NewSharedReference(&textBinding{Resources: resources, owner: owner}), nil
 }
 
 type preparedWriteSchema struct {

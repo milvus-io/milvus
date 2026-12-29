@@ -50,6 +50,11 @@ struct Tokenizer {
         return std::make_unique<TokenStream>(ptr_, std::move(text));
     }
 
+    const void*
+    NativeHandle() const {
+        return ptr_;
+    }
+
     std::unique_ptr<Tokenizer>
     Clone() {
         auto newptr = tantivy_clone_analyzer(ptr_);

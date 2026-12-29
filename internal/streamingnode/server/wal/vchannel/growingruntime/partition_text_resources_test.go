@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -27,9 +28,11 @@ func TestPreparePartitionsRetainsTextBindingsAcrossAlter(t *testing.T) {
 	initial := mock_segcore.GenTestCollectionSchema("partition-text", schemapb.DataType_Int64, false)
 	updated := proto.CloneOf(initial)
 	updated.Version = 1
-	versions := make(map[*fileresource.Resources]int32)
+	versions := make(map[*textBinding]int32)
 	defer mockey.Mock(prepareTextResources).To(func(_ context.Context, schema *schemapb.CollectionSchema) (*textResources, error) {
-		resource := &fileresource.Resources{}
+		owner, err := segcore.PrepareTextSchema(schema, "")
+		require.NoError(t, err)
+		resource := &textBinding{Resources: &fileresource.Resources{}, owner: owner}
 		versions[resource] = schema.GetVersion()
 		return typeutil.NewSharedReference(resource), nil
 	}).Build().UnPatch()

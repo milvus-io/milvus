@@ -34,6 +34,9 @@ type CreateCCollectionRequest struct {
 	ShareSchema bool
 	// Acquired by the caller for the lifetime of a growing segment or read binding.
 	AnalyzerExtraInfo string
+	// The allocation schema owns immutable analyzer prototypes. Each growing
+	// segment still needs its own index metadata and collection handle.
+	PreparedSchema *CCollection
 }
 
 // CreateCCollection creates a CCollection from a CreateCCollectionRequest.
@@ -54,6 +57,9 @@ func CreateCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	if req.ShareSchema {
 		return createSharedSchemaCollection(req)
+	}
+	if req.PreparedSchema != nil {
+		return bindPreparedSchema(req, req.PreparedSchema)
 	}
 	schemaBlob, err := schemautil.MarshalCollectionSchemaWithAnalyzers(req.Schema, req.AnalyzerExtraInfo)
 	if err != nil {
@@ -248,8 +254,10 @@ type sharedSchemaKey struct {
 	version      int32
 }
 type sharedCollectionSchema struct {
+	refs       int // guarded by readCollectionSchemas
+	once       sync.Once
 	collection *CCollection
-	refs       int
+	err        error
 }
 
 var readCollectionSchemas = struct {
@@ -257,52 +265,74 @@ var readCollectionSchemas = struct {
 	entries map[sharedSchemaKey]*sharedCollectionSchema
 }{entries: make(map[sharedSchemaKey]*sharedCollectionSchema)}
 
-func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, error) {
-	key := sharedSchemaKey{req.CollectionID, req.Schema.GetVersion()}
-	readCollectionSchemas.Lock()
-	entry := readCollectionSchemas.entries[key]
-	if entry == nil {
-		// Only bindings consume keys. The pool owner holds the parsed schema.
-		owner, err := createCCollection(&CreateCCollectionRequest{
-			CollectionID: req.CollectionID, Schema: req.Schema, AnalyzerExtraInfo: req.AnalyzerExtraInfo,
-		})
-		if err != nil {
-			readCollectionSchemas.Unlock()
-			return nil, err
-		}
-		entry = &sharedCollectionSchema{collection: owner}
-		readCollectionSchemas.entries[key] = entry
-	}
-	var ptr C.CCollection
-	status := C.NewCollectionWithSharedSchema(entry.collection.ptr, &ptr)
-	if err := ConsumeCStatusIntoError(&status); err != nil {
-		if entry.refs == 0 {
-			delete(readCollectionSchemas.entries, key)
-			entry.collection.Release()
-		}
-		readCollectionSchemas.Unlock()
+// PrepareTextSchema constructs analyzer prototypes before publishing a schema.
+// The caller keeps the file resources pinned until the owner is released.
+func PrepareTextSchema(schema *schemapb.CollectionSchema, extra string) (*CCollection, error) {
+	owner, err := createCCollection(&CreateCCollectionRequest{Schema: schema, AnalyzerExtraInfo: extra})
+	if err != nil {
 		return nil, err
 	}
-	entry.refs++
-	readCollectionSchemas.Unlock()
+	status := C.PrepareTextAnalyzers(owner.ptr)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		owner.Release()
+		return nil, err
+	}
+	return owner, nil
+}
+
+func bindPreparedSchema(req *CreateCCollectionRequest, owner *CCollection) (*CCollection, error) {
+	var ptr C.CCollection
+	status := C.NewCollectionWithSharedSchema(owner.ptr, &ptr)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
 	binding := &CCollection{
 		ptr: ptr, collectionID: req.CollectionID, schema: req.Schema,
-		schemaVersion: uint64(req.Schema.GetVersion()), releaseSchema: func() {
-			readCollectionSchemas.Lock()
-			entry.refs--
-			last := entry.refs == 0
-			if last {
-				delete(readCollectionSchemas.entries, key)
-			}
-			readCollectionSchemas.Unlock()
-			if last {
-				entry.collection.Release()
-			}
-		},
+		schemaVersion: uint64(req.Schema.GetVersion()),
 	}
 	if err := binding.UpdateIndexMeta(req.IndexMeta); err != nil {
 		binding.Release()
 		return nil, err
 	}
+	return binding, nil
+}
+
+func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, error) {
+	key := sharedSchemaKey{req.CollectionID, req.Schema.GetVersion()}
+	readCollectionSchemas.Lock()
+	entry := readCollectionSchemas.entries[key]
+	if entry == nil {
+		entry = &sharedCollectionSchema{}
+		readCollectionSchemas.entries[key] = entry
+	}
+	entry.refs++
+	readCollectionSchemas.Unlock()
+	release := func() {
+		readCollectionSchemas.Lock()
+		entry.refs--
+		last := entry.refs == 0
+		if last {
+			delete(readCollectionSchemas.entries, key)
+		}
+		readCollectionSchemas.Unlock()
+		if last && entry.collection != nil {
+			entry.collection.Release()
+		}
+	}
+	// Concurrent views share one initialization. A cold dictionary must not
+	// block unrelated collections behind the registry lock.
+	entry.once.Do(func() {
+		entry.collection, entry.err = PrepareTextSchema(req.Schema, req.AnalyzerExtraInfo)
+	})
+	if entry.err != nil {
+		release()
+		return nil, entry.err
+	}
+	binding, err := bindPreparedSchema(req, entry.collection)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	binding.releaseSchema = release
 	return binding, nil
 }
