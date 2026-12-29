@@ -355,11 +355,17 @@ func TestValidateFieldIndexParamsMinHashBand(t *testing.T) {
 		band    string
 		wantErr string
 	}{
-		{"1", ""}, {"6", ""}, {"16", ""},
-		{"0", "positive integer"}, {"-1", "positive integer"},
-		{"", "positive integer"}, {"1.5", "positive integer"},
-		{"bad", "positive integer"}, {"2147483648", "positive integer"},
-		{"17", "num_hashes (16)"}, {"26", "num_hashes (16)"},
+		{"1", ""},
+		{"6", ""},
+		{"16", ""},
+		{"0", "positive integer"},
+		{"-1", "positive integer"},
+		{"", "positive integer"},
+		{"1.5", "positive integer"},
+		{"bad", "positive integer"},
+		{"2147483648", "positive integer"},
+		{"17", "num_hashes (16)"},
+		{"26", "num_hashes (16)"},
 	} {
 		t.Run("band="+tc.band, func(t *testing.T) {
 			params := map[string]string{
