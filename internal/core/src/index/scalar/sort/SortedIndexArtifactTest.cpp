@@ -40,16 +40,15 @@
 #include "index/scalar/sort/SortedBlockTranslator.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
+#include "index/scalar/sort/SortedLayoutStream.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 #include <string>
 #include "index/scalar/sort/SortedIndexReader.h"
 #include <filesystem>
 #include <type_traits>
-#include <unistd.h>
 #include <variant>
 #include <limits>
-#include <sys/mman.h>
 #include "index/scalar/sort/SortedIndexLoader.h"
 #include "index/test_utils/LoaderTestAccess.h"
 #include "folly/coro/BlockingWait.h"
@@ -58,6 +57,34 @@
 
 namespace milvus::index::test {
 namespace {
+
+// Options of a key block layout: postings as lists, no row map.
+SortedLayout<std::string_view>::BuildOptions
+KeyBlockOptions() {
+    SortedLayout<std::string_view>::BuildOptions options;
+    options.max_bitset_values = 0;
+    options.one_value_per_coordinate = false;
+    options.track_validity = false;
+    return options;
+}
+
+// A key block layout of `values` and their postings over `rows` rows.
+std::shared_ptr<const SortedLayout<std::string_view>>
+KeyBlockLayout(const std::vector<std::string>& values,
+               const std::vector<SortedStringPostingList>& postings,
+               size_t rows) {
+    return SortedLayout<std::string_view>::Build(
+               values, postings, rows, KeyBlockOptions())
+        .layout;
+}
+
+// The layout a load builds from one packed string dictionary block.
+std::shared_ptr<const SortedLayout<std::string_view>>
+DecodeStringBlock(const std::vector<uint8_t>& payload, size_t rows) {
+    SortedStringStream stream(rows, KeyBlockOptions(), payload.size());
+    stream.Consume(payload.data(), payload.size());
+    return stream.Finish().layout;
+}
 
 template <typename T>
 storage::ArtifactPtr
@@ -424,14 +451,16 @@ TEST(SortedIndexArtifactTest, GlobalDictionaryAndForwardBlocksAreIndependent) {
     ASSERT_EQ(artifact.metadata.at("sort_forward_blocks").size(), 3);
     size_t ordinal = 0;
     for (size_t id = 0; id < keys.size(); ++id) {
-        auto layout = SortedStringLayout::FromPackedHeap(artifact.entries.at(
-            sort_format::BlockEntry(id, sort_format::kIndexData)));
+        auto layout =
+            DecodeStringBlock(artifact.entries.at(sort_format::BlockEntry(
+                                  id, sort_format::kIndexData)),
+                              n);
         for (size_t i = 0; i < layout->UniqueCount(); ++i) {
             if (ordinal == n - 1 - 13) {
                 ++ordinal;
             }
-            ASSERT_EQ(layout->Value(i), std::to_string(10000 + ordinal));
-            ASSERT_EQ(layout->Posting(i).At(0), n - 1 - ordinal);
+            ASSERT_EQ(layout->KeyAt(i), std::to_string(10000 + ordinal));
+            ASSERT_EQ(*layout->PostingBegin(i), n - 1 - ordinal);
             ++ordinal;
         }
     }
@@ -875,10 +904,8 @@ TEST(SortedIndexArtifactTest, StringPostingFillChecksInteriorRows) {
     auto repeated = rows;
     // Same endpoints and length as a consecutive posting, with a hole.
     repeated[64] = repeated[63];
-    auto layout =
-        SortedStringLayout::FromHeap({"a", "b"}, {rows, repeated}, 137);
-    sorted_reader_detail::SortedStorageView<std::string_view> values(
-        {.layout = layout});
+    sorted_reader_detail::SortedKeyBlock<std::string_view> values(
+        KeyBlockLayout({"a", "b"}, {rows, repeated}, 137));
     for (bool set : {false, true}) {
         for (size_t key : {0, 1}) {
             TargetBitmap bits(137, !set);
@@ -1200,22 +1227,20 @@ struct WindowedStringIndex {
             }
             auto result = std::make_unique<Translator::Batch>();
             for (auto id = begin; id < end; ++id) {
-                SortedIndexStorage<T>::OpenArgs args;
+                auto cell = std::make_unique<Directory::Cell>();
                 if (id < 4) {
-                    args.storage.layout = SortedStringLayout::FromHeap(
-                        {std::string(1, 'a' + id)}, {postings[id]}, kRows);
+                    cell->values.emplace(KeyBlockLayout(
+                        {std::string(1, 'a' + id)}, {postings[id]}, kRows));
                 } else {
                     const auto offset = (id - 4) * kBlock;
                     auto valid = std::make_shared<TargetBitmap>(kBlock, true);
                     if (positions[offset + kBlock - 1] < 0) {
                         valid->reset(kBlock - 1);
                     }
-                    args.state.valid_bitset = valid;
-                    args.state.idx_to_offsets = positions.data() + offset;
-                    args.state.idx_to_offsets_size = kBlock;
+                    cell->state.valid_bitset = valid;
+                    cell->state.idx_to_offsets = positions.data() + offset;
                 }
-                result->push_back(
-                    std::make_unique<Directory::Cell>(std::move(args)));
+                result->push_back(std::move(cell));
             }
             co_return result;
         };
@@ -1995,8 +2020,8 @@ MarkedExact(const TestArtifactData& persisted) {
 // holds at most one value: rows of a scalar field or of a JSON path, and
 // elements of a nested field. Each null coordinate of such a map holds -1 and
 // each valid one a position in [0, index_length). String maps, the blocked
-// layout and the V1/V2 layout, which persists no map, are not marked; for
-// ARRAY rows see SortedIndexLegacyOffsetsTest.ArrayMapIsNotChecked.
+// layout and the V1/V2 layout, which persists no map, are not marked, nor
+// are ARRAY rows, which hold any number of values.
 TEST(SortedIndexArtifactTest, ExactOffsetsMarkerCoversOneValueMaps) {
     const auto numbers = [] {
         ScalarTestData<int64_t> data({30, 10, 20, 10, 40});
@@ -2273,34 +2298,9 @@ TEST(SortedIndexArtifactTest, TruncatedStringPayloadIsRejected) {
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
 }
 
-TEST(SortedIndexArtifactTest, HeapMemoryCountsInlinePostingStorageOnce) {
-    std::vector<std::string> values{"a", "b"};
-    std::vector<SortedStringPostingList> postings{{0, 1, 2, 3}, {4}};
-    const auto expected = values.capacity() * sizeof(std::string) +
-                          postings.capacity() * sizeof(SortedStringPostingList);
-    auto layout =
-        SortedStringLayout::FromHeap(std::move(values), std::move(postings), 5);
-    EXPECT_EQ(layout->MemoryUsage(), expected);
-    EXPECT_EQ(layout->Posting(0).size, 4);
-    EXPECT_EQ(layout->Posting(0).At(3), 3);
-}
-
-TEST(SortedIndexArtifactTest, HeapMemoryIncludesSpilledPostingStorage) {
-    std::vector<std::string> values{"a"};
-    std::vector<SortedStringPostingList> postings{{0, 1, 2, 3, 4, 5, 6, 7}};
-    const auto expected =
-        values.capacity() * sizeof(std::string) +
-        postings.capacity() * sizeof(SortedStringPostingList) +
-        postings.front().capacity() * sizeof(uint32_t);
-    auto layout =
-        SortedStringLayout::FromHeap(std::move(values), std::move(postings), 8);
-    EXPECT_EQ(layout->MemoryUsage(), expected);
-    EXPECT_EQ(layout->Posting(0).At(7), 7);
-}
-
 template <typename T>
 void
-ExpectUntouchedMmapFiles(const char* backend_name) {
+ExpectStreamedMmapLoad(const char* backend_name) {
     const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
     ScalarTestData<T> data = [] {
         if constexpr (std::is_same_v<T, std::string_view>) {
@@ -2324,34 +2324,23 @@ ExpectUntouchedMmapFiles(const char* backend_name) {
     options.params = backend.LoadParams({.row_count = 3});
     auto plan = LoaderTestAccess::Plan<SortedIndexLoader>(
         source->Directory(), source->IndexMeta(), options);
-    const auto files = storage::CollectIndexFileTargets(plan.entries);
-    for (const auto& file : files) {
-        file->Prepare(storage::io::Priority::HIGH);
-    }
+    // index_data streams into the layout, which holds its own row ->
+    // ordinal map: nothing is staged and the stored reverse offsets are
+    // never read.
+    EXPECT_TRUE(storage::CollectIndexFileTargets(plan.entries).empty());
+    EXPECT_TRUE(std::holds_alternative<storage::StreamEntryTarget>(
+        plan.At(sort_format::kIndexData).target));
     for (const auto& entry : plan.entries) {
+        EXPECT_NE(entry.name, sort_format::kIdxToOffsets);
         const auto& bytes = artifact.entries.at(entry.name);
         if (const auto* memory =
                 std::get_if<storage::MemoryEntryTarget>(&entry.target)) {
             std::memcpy(memory->data, bytes.data(), bytes.size());
         } else {
-            const auto& file = std::get<storage::FileEntryTarget>(entry.target);
-            file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+            std::get<storage::StreamEntryTarget>(entry.target)
+                .consumer->Consume(bytes.data(), bytes.size());
         }
     }
-    for (const auto& file : files) {
-        file->Finish();
-    }
-    const auto& offsets = std::get<storage::FileEntryTarget>(
-        plan.At(sort_format::kIdxToOffsets).target);
-    ASSERT_EQ(::truncate(offsets.staging->path.c_str(), 0), 0);
-    if constexpr (!std::is_same_v<T, std::string_view>) {
-        const auto& data = std::get<storage::FileEntryTarget>(
-            plan.At(sort_format::kIndexData).target);
-        ASSERT_EQ(::truncate(data.staging->path.c_str(), 0), 0);
-    }
-    // Linux permits these file mappings, but any payload dereference raises
-    // SIGBUS. The child must finish and destroy the reader without touching
-    // numeric data/offsets or string offsets; string header pages remain valid.
     auto index = std::make_shared<SortedIndex<T>>(folly::coro::blockingWait(
         LoaderTestAccess::StorageFinisher<SortedIndexLoader, T>()(
             plan, options, false)));
@@ -2360,30 +2349,12 @@ ExpectUntouchedMmapFiles(const char* backend_name) {
     EXPECT_EQ(reader->Count(), 3);
 }
 
-TEST(SortedIndexArtifactDeathTest,
-     MmapNumericFinalizationDoesNotTouchPayloads) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(
-        {
-            ExpectUntouchedMmapFiles<int64_t>("SortedInt64Mmap");
-            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
+TEST(SortedIndexArtifactTest, MmapLoadsStreamAndSkipReverseOffsets) {
+    ExpectStreamedMmapLoad<int64_t>("SortedInt64Mmap");
+    ExpectStreamedMmapLoad<std::string_view>("SortedVarcharMmap");
 }
 
-TEST(SortedIndexArtifactDeathTest, MmapStringFinalizationDoesNotTouchOffsets) {
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(
-        {
-            ExpectUntouchedMmapFiles<std::string_view>("SortedVarcharMmap");
-            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
-}
-
-TEST(SortedIndexArtifactTest, StringValueBoundsAreCheckedWhenConsumed) {
+TEST(SortedIndexArtifactTest, StringOffsetsAreCheckedAtLoad) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
     ScalarTestData<std::string_view> data({"a", "b", "c"});
@@ -2393,14 +2364,16 @@ TEST(SortedIndexArtifactTest, StringValueBoundsAreCheckedWhenConsumed) {
     const uint32_t invalid = std::numeric_limits<uint32_t>::max();
     // Damage an interior section entry, leaving the terminal boundaries valid.
     std::memcpy(payload.data() + sizeof(uint32_t), &invalid, sizeof(invalid));
-    auto reader = OpenV3(backend, persisted, {.row_count = 3});
-    const auto* predicate =
-        dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
-            reader.get());
-    ASSERT_NE(predicate, nullptr);
-    const std::string_view key = "a";
-    ExpectSegcoreError(ErrorCode::DataFormatBroken,
-                       [&] { static_cast<void>(predicate->In(1, &key)); });
+    // The load may be deferred to the first query.
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        auto reader = OpenV3(backend, persisted, {.row_count = 3});
+        const auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                reader.get());
+        ASSERT_NE(predicate, nullptr);
+        const std::string_view key = "a";
+        static_cast<void>(predicate->In(1, &key));
+    });
 }
 
 // Offsets of the sections of a packed string payload whose offsets do not
@@ -2452,34 +2425,22 @@ LocatePackedStrings(const std::vector<uint8_t>& payload) {
 }
 
 // Rows of the damaged string payloads: "apple", "banana" and "cherry" hold
-// one row each, "zebra" holds the rest. A query that matches only one of the
-// first three values writes its posting rows instead of scanning the
-// row -> position map.
+// one row each, "zebra" holds the rest.
 constexpr uint32_t kDamagedPayloadRows = 512;
 
-// One damaged field of the first dictionary entry, "apple". Loading checks
-// only the last entry of each section, so the damage is found when a query
-// reads the entry.
+// One damaged field of the first dictionary entry, "apple".
 struct StringPayloadDamage {
     const char* name;
-    bool damages_value;
-    // The posting offset table also gives the row estimate that chooses
-    // between writing posting rows and scanning the row -> position map.
-    bool damages_posting_offset;
     void (*apply)(std::vector<uint8_t>&, const PackedStringSections&);
 };
 
 const StringPayloadDamage kStringPayloadDamages[] = {
     {"value offset past its section",
-     true,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload, at.string_offsets, std::numeric_limits<uint32_t>::max());
      }},
     {"value length past its section",
-     true,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload,
@@ -2487,22 +2448,16 @@ const StringPayloadDamage kStringPayloadDamages[] = {
              static_cast<uint32_t>(at.posting_offsets - at.string_data - 2));
      }},
     {"value bytes past their section",
-     true,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload, at.string_data, std::numeric_limits<uint32_t>::max());
      }},
     {"posting offset past the payload",
-     false,
-     true,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload, at.posting_offsets, std::numeric_limits<uint32_t>::max());
      }},
     {"posting length past the payload",
-     false,
-     true,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload,
@@ -2510,21 +2465,15 @@ const StringPayloadDamage kStringPayloadDamages[] = {
              static_cast<uint32_t>(at.payload_end - at.posting_data - 2));
      }},
     {"posting rows past the payload",
-     false,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(payload, at.posting_data, uint32_t{1} << 30);
      }},
     {"posting row equal to the row count",
-     false,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(
              payload, at.posting_data + sizeof(uint32_t), kDamagedPayloadRows);
      }},
     {"posting row at the uint32 maximum",
-     false,
-     false,
      [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
          WritePayloadU32(payload,
                          at.posting_data + sizeof(uint32_t),
@@ -2532,11 +2481,10 @@ const StringPayloadDamage kStringPayloadDamages[] = {
      }},
 };
 
-// The V3 artifact persists validity and reverse offsets, so loading it reads
-// only the payload header and the last entry of each section. Every query
-// that reads the damaged entry must fail with DataFormatBroken instead of
-// reading outside the payload or writing outside its result.
-TEST(SortedIndexArtifactTest, StringPayloadDamageIsRejectedWhenConsumed) {
+// Loading decodes every dictionary entry and posting row, so damage to any
+// of them fails the load with DataFormatBroken instead of reading outside
+// the payload or writing outside a query result.
+TEST(SortedIndexArtifactTest, StringPayloadDamageIsRejectedAtLoad) {
     for (const auto* name :
          {"SortedVarcharNonNull", "SortedVarcharNonNullMmap"}) {
         for (const auto& damage : kStringPayloadDamages) {
@@ -2554,98 +2502,15 @@ TEST(SortedIndexArtifactTest, StringPayloadDamageIsRejectedWhenConsumed) {
                 SerializeV3(*BuildSorted(backend, std::move(data)));
             auto& payload =
                 persisted.entries.at(std::string(sort_format::kIndexData));
-            const auto sections = LocatePackedStrings(payload);
-            damage.apply(payload, sections);
+            damage.apply(payload, LocatePackedStrings(payload));
             if (::testing::Test::HasFailure()) {
                 return;
             }
-            auto reader =
-                OpenV3(backend, persisted, {.row_count = kDamagedPayloadRows});
-            const auto* predicate =
-                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
-                    reader.get());
-            const auto* pattern =
-                dynamic_cast<const IPatternMatchReader*>(reader.get());
-            ASSERT_NE(predicate, nullptr);
-            ASSERT_NE(pattern, nullptr);
-
-            const std::string_view apple = "apple";
-            const std::string_view banana = "banana";
-            auto expect_broken = [&](auto&& query) {
-                ExpectSegcoreError(ErrorCode::DataFormatBroken,
-                                   [&] { static_cast<void>(query()); });
-            };
-            // These queries read the posting of every value they match.
-            expect_broken(
-                [&] { return predicate->Range(apple, CompareOp::Equal); });
-            expect_broken(
-                [&] { return predicate->Range(apple, CompareOp::NotEqual); });
-            expect_broken([&] {
-                return pattern->PatternMatch("ap", PatternOp::PrefixMatch);
+            ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+                static_cast<void>(OpenV3(
+                    backend, persisted, {.row_count = kDamagedPayloadRows}));
             });
-            expect_broken(
-                [&] { return pattern->PatternMatch("a%", PatternOp::Match); });
-            expect_broken([&] {
-                return pattern->PatternMatch("le", PatternOp::PostfixMatch);
-            });
-            expect_broken([&] {
-                return pattern->PatternMatch("ppl", PatternOp::InnerMatch);
-            });
-            expect_broken([&] {
-                return pattern->PatternMatch("pp", PatternOp::RegexMatch);
-            });
-            // These queries estimate the matched rows from the posting offset
-            // table before reading a posting. A damaged offset makes the
-            // estimate meaningless, and the query may scan the
-            // row -> position map without reading the posting.
-            if (!damage.damages_posting_offset) {
-                expect_broken([&] { return predicate->In(1, &apple); });
-                expect_broken([&] { return predicate->NotIn(1, &apple); });
-                expect_broken([&] {
-                    return predicate->Range(banana, CompareOp::LessThan);
-                });
-                expect_broken([&] {
-                    return predicate->Range(apple, true, banana, true);
-                });
-            }
-
-            if (!damage.damages_value) {
-                // Queries that do not read the damaged posting still answer,
-                // both by writing posting rows and by scanning.
-                EXPECT_EQ(predicate->In(1, &banana).count(), 1);
-                EXPECT_EQ(predicate->Range(banana, CompareOp::Equal).count(),
-                          1);
-                EXPECT_EQ(
-                    pattern->PatternMatch("ch", PatternOp::PrefixMatch).count(),
-                    1);
-                EXPECT_EQ(
-                    predicate->Range(banana, CompareOp::GreaterEqual).count(),
-                    kDamagedPayloadRows - 1);
-            }
         }
-    }
-}
-
-// A dictionary index at or past UniqueCount() is a caller error, not damaged
-// data, so both layouts report it as UnexpectedError.
-TEST(SortedIndexArtifactTest, StringLayoutRejectsIndexPastUniqueCount) {
-    const auto& backend =
-        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
-    ScalarTestData<std::string_view> data({"apple", "banana"});
-    data.validity_present = false;
-    auto persisted = SerializeV3(*BuildSorted(backend, std::move(data)));
-    const std::shared_ptr<const SortedStringLayout> layouts[] = {
-        SortedStringLayout::FromHeap({"apple", "banana"}, {{0}, {1}}, 2),
-        SortedStringLayout::FromPackedHeap(
-            persisted.entries.at(std::string(sort_format::kIndexData)))};
-    for (const auto& layout : layouts) {
-        ASSERT_EQ(layout->UniqueCount(), 2);
-        EXPECT_EQ(layout->Value(1), "banana");
-        EXPECT_EQ(layout->Posting(1).size, 1);
-        ExpectSegcoreError(ErrorCode::UnexpectedError,
-                           [&] { static_cast<void>(layout->Value(2)); });
-        ExpectSegcoreError(ErrorCode::UnexpectedError,
-                           [&] { static_cast<void>(layout->Posting(2)); });
     }
 }
 
@@ -2658,8 +2523,9 @@ BlockedKey(size_t ordinal) {
 // Partial loading answers string queries one dictionary block at a time.
 // Queries span several dictionary blocks, null rows sit on both sides of every
 // forward block edge, and every load configuration answers as the v6 reader
-// and a scan of the rows do. A damaged posting row in one dictionary block
-// fails every query that writes that posting, and only those.
+// and a scan of the rows do. A damaged posting row fails to load its
+// dictionary block, so every query that reads that block fails, and only
+// those.
 TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
     constexpr size_t kForwardRows = 1025;
     constexpr size_t rows = 4 * kForwardRows + 7;
@@ -2899,12 +2765,10 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
     }
 
     // Point the first posting row of the second dictionary block past the
-    // row count. Loading checks only the last entry of each section.
+    // row count. Loading that block converts every posting row, so it fails.
     auto& payload = artifact.entries.at(
         sort_format::BlockEntry(1, sort_format::kIndexData));
-    const auto block = SortedStringLayout::FromPackedHeap(payload);
-    const std::string damaged(block->Value(0));
-    const size_t lost_row = block->Posting(0).At(0);
+    const std::string damaged(DecodeStringBlock(payload, rows)->KeyAt(0));
     WritePayloadU32(
         payload,
         LocatePackedStrings(payload).posting_data + sizeof(uint32_t),
@@ -2953,19 +2817,21 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
             expect_broken([&] {
                 return patterns_reader.PatternMatch(key, PatternOp::InnerMatch);
             });
+            expect_broken([&] { return pk.Contain(key); });
+            expect_broken([&] {
+                TargetBitmap mask(rows, false);
+                return pk.FindFirstN(-1, mask.view());
+            });
             // The other dictionary blocks still answer.
             expect_rows(pred.Range(lowest, CompareOp::Equal),
                         [&](std::string_view v) { return v == lowest; });
             expect_rows(pred.Range(highest, CompareOp::Equal),
                         [&](std::string_view v) { return v == highest; });
-            EXPECT_TRUE(pk.Contain(key));
             // Recheck the covering range with the validity map resident.
             const auto& nulls = dynamic_cast<const INullReader&>(*reader);
             ASSERT_TRUE(nulls.IsNotNull() == data.validity);
             expect_rows(pred.Range(lowest, true, highest, true),
                         [](std::string_view) { return true; });
-            // A posting row past the mask is skipped.
-            check_first_n(pk, lost_row);
         }
     }
 }
@@ -3054,118 +2920,50 @@ TEST(SortedIndexArtifactTest, UnsupportedLegacyStringVersionIsRejected) {
     });
 }
 
-// A layout whose values and postings report large sizes without holding data.
-// The views point into a lazily mapped anonymous region that is never read.
-class SizedStringLayout final : public SortedStringLayout {
- public:
-    SizedStringLayout(const uint8_t* region,
-                      std::vector<size_t> value_sizes,
-                      std::vector<size_t> posting_sizes)
-        : region_(region),
-          value_sizes_(std::move(value_sizes)),
-          posting_sizes_(std::move(posting_sizes)) {
-    }
+SortedStringPackedPlan
+PlanStrings(std::vector<size_t> value_sizes,
+            std::vector<size_t> posting_sizes) {
+    return PlanSortedStringPayload(value_sizes, posting_sizes);
+}
 
-    size_t
-    UniqueCount() const override {
-        return value_sizes_.size();
-    }
-
-    std::string_view
-    Value(size_t index) const override {
-        return {reinterpret_cast<const char*>(region_), value_sizes_[index]};
-    }
-
-    SortedStringPostingView
-    Posting(size_t index) const override {
-        return {region_, posting_sizes_[index]};
-    }
-
-    int64_t
-    MemoryUsage() const override {
-        return 0;
-    }
-
-    int64_t
-    FileUsage() const override {
-        return 0;
-    }
-
- private:
-    const uint8_t* region_;
-    std::vector<size_t> value_sizes_;
-    std::vector<size_t> posting_sizes_;
-};
-
-class SortedStringPlanTest : public ::testing::Test {
- protected:
-    static constexpr size_t kRegionBytes = size_t{5} << 30;
-
-    void
-    SetUp() override {
-        region_ = ::mmap(nullptr,
-                         kRegionBytes,
-                         PROT_READ,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                         -1,
-                         0);
-        ASSERT_NE(region_, MAP_FAILED);
-    }
-
-    void
-    TearDown() override {
-        if (region_ != MAP_FAILED) {
-            ::munmap(region_, kRegionBytes);
-        }
-    }
-
-    SortedStringPackedPlan
-    Plan(std::vector<size_t> value_sizes, std::vector<size_t> posting_sizes) {
-        const SizedStringLayout layout(static_cast<const uint8_t*>(region_),
-                                       std::move(value_sizes),
-                                       std::move(posting_sizes));
-        return PlanSortedStringPayload(layout);
-    }
-
-    void* region_{MAP_FAILED};
-};
-
-TEST_F(SortedStringPlanTest, VersionOneWhenNoOffsetWraps) {
+TEST(SortedStringPlanTest, VersionOneWhenNoOffsetWraps) {
     constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
     // The second value starts at 2^32 - 1, the largest unwrapped offset.
-    const auto plan = Plan({kMaxValue, 1}, {1, 1});
+    const auto plan = PlanStrings({kMaxValue, 1}, {1, 1});
     EXPECT_EQ(plan.version, sort_format::kStringVersion);
     EXPECT_EQ(plan.bytes, 4 + 8 + (4 + kMaxValue) + (4 + 1) + 8 + 2 * 8 + 8);
 }
 
-TEST_F(SortedStringPlanTest, VersionTwoWhenStringOffsetWraps) {
+TEST(SortedStringPlanTest, VersionTwoWhenStringOffsetWraps) {
     constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
     // The third value starts at 2^32 + 3.
-    const auto plan = Plan({kMaxValue, 0, 1}, {1, 1, 1});
+    const auto plan = PlanStrings({kMaxValue, 0, 1}, {1, 1, 1});
     EXPECT_EQ(plan.version, sort_format::kStringWrappedVersion);
     EXPECT_EQ(plan.bytes,
               4 + 12 + (4 + kMaxValue) + 4 + (4 + 1) + 12 + 3 * 8 + 8);
 }
 
-TEST_F(SortedStringPlanTest, VersionTwoWhenPostingOffsetWraps) {
+TEST(SortedStringPlanTest, VersionTwoWhenPostingOffsetWraps) {
     constexpr size_t kMaxRows = (std::numeric_limits<uint32_t>::max() - 4) / 4;
-    const auto plan = Plan({1, 1}, {kMaxRows, 1});
+    const auto plan = PlanStrings({1, 1}, {kMaxRows, 1});
     // 4 + 4 * kMaxRows is 2^32 - 4, so the second posting starts below 2^32.
     EXPECT_EQ(plan.version, sort_format::kStringVersion);
-    const auto wrapped = Plan({1, 1, 1}, {kMaxRows, 1, 1});
+    const auto wrapped = PlanStrings({1, 1, 1}, {kMaxRows, 1, 1});
     EXPECT_EQ(wrapped.version, sort_format::kStringWrappedVersion);
 }
 
-TEST_F(SortedStringPlanTest, OversizedValueIsUnsupported) {
+TEST(SortedStringPlanTest, OversizedValueIsUnsupported) {
     constexpr size_t kTooLong = std::numeric_limits<uint32_t>::max() - 3;
-    ExpectSegcoreError(ErrorCode::Unsupported,
-                       [&] { static_cast<void>(Plan({kTooLong}, {1})); });
+    ExpectSegcoreError(ErrorCode::Unsupported, [&] {
+        static_cast<void>(PlanStrings({kTooLong}, {1}));
+    });
 }
 
-TEST_F(SortedStringPlanTest, OversizedPostingIsUnsupported) {
+TEST(SortedStringPlanTest, OversizedPostingIsUnsupported) {
     constexpr size_t kTooMany = (size_t{1} << 30) - 1;
-    ExpectSegcoreError(ErrorCode::Unsupported,
-                       [&] { static_cast<void>(Plan({1}, {kTooMany})); });
+    ExpectSegcoreError(ErrorCode::Unsupported, [&] {
+        static_cast<void>(PlanStrings({1}, {kTooMany}));
+    });
 }
 
 TEST(SortedIndexArtifactTest, NestedElementNullableNumericAndStringAllNull) {

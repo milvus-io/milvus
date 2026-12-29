@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <array>
 #include <numeric>
@@ -647,9 +648,9 @@ CheckControlledPackedLoad(bool cancel_first) {
                                      packed->data() + packed->size()),
                 &remote));
         size_t expected_reads = 0;
-        for (const auto name : {sort_format::kIndexData,
-                                sort_format::kValidBitset,
-                                sort_format::kIdxToOffsets}) {
+        // The stored reverse offsets are never read.
+        for (const auto name :
+             {sort_format::kIndexData, sort_format::kValidBitset}) {
             if (source->Directory().HasEntry(name)) {
                 const auto bytes = source->Directory().At(name).plaintext_size;
                 expected_reads += (bytes + slice_size - 1) / slice_size;
@@ -1332,15 +1333,21 @@ TEST(ScalarIndexV3ErrorCodeTest, UnrecognizedHybridMetadataIsDataFormatError) {
               families::kSort);
 }
 
-TEST(ScalarIndexV3ErrorCodeTest, MmapFailureKeepsItsCodeAndCleansTargets) {
+// Sorted loads stage nothing: index_data streams into the layout, and only
+// the finished layout gets a local file. A failure to create that file keeps
+// its code and leaves nothing behind.
+TEST(ScalarIndexV3ErrorCodeTest, LayoutFileFailureKeepsItsCode) {
     auto staging = storage::LocalDirectory::CreateOwned(
         std::filesystem::temp_directory_path().string(),
         "packed-error-XXXXXX",
-        "packed mmap failure test");
+        "packed layout failure test");
+    // A regular file where the layout directory should be.
+    const auto blocker =
+        (std::filesystem::path(staging->Path()) / "blocker").string();
+    std::ofstream(blocker).put('x');
     auto opts = ScalarOptions(DataType::INT64);
     opts.enable_mmap = true;
-    opts.mmap_dir_path = staging->Path();
-    std::vector<std::string> paths;
+    opts.mmap_dir_path = blocker;
     {
         auto plan = LoaderTestAccess::Plan<SortedIndexLoader>(
             ErrorTestDirectory(
@@ -1349,31 +1356,25 @@ TEST(ScalarIndexV3ErrorCodeTest, MmapFailureKeepsItsCodeAndCleansTargets) {
                  {"valid_bitset", TargetBitmap(1, false).size_in_bytes()}}),
             {{"index_length", 1}, {"num_rows", 1}, {"is_nested", false}},
             opts);
-        for (const auto& entry : plan.entries) {
-            if (const auto* file =
-                    std::get_if<storage::FileEntryTarget>(&entry.target)) {
-                paths.push_back(file->staging->path);
-                file->staging->Prepare(storage::io::Priority::HIGH);
-                file->staging->Finish();
-            }
-        }
-        ASSERT_EQ(paths.size(), 2);
-        // /dev/null opens successfully but cannot be mapped. This reaches the
-        // real mmap failure without relying on obsolete zero-row behavior.
-        const auto& data =
-            std::get<storage::FileEntryTarget>(plan.At("index_data").target);
-        ASSERT_TRUE(std::filesystem::remove(data.staging->path));
-        std::filesystem::create_symlink("/dev/null", data.staging->path);
-        ExpectPackedLoadError(MmapError, [&] {
+        EXPECT_TRUE(storage::CollectIndexFileTargets(plan.entries).empty());
+        const IndexStructure<int64_t> pair(7, 0);
+        std::get<storage::StreamEntryTarget>(plan.At("index_data").target)
+            .consumer->Consume(reinterpret_cast<const uint8_t*>(&pair),
+                               sizeof(pair));
+        std::get<storage::MemoryEntryTarget>(plan.At("valid_bitset").target)
+            .data[0] = 1;
+        ExpectPackedLoadError(FileCreateFailed, [&] {
             folly::coro::blockingWait(
                 LoaderTestAccess::StorageFinisher<SortedIndexLoader, int64_t>()(
                     plan, opts, false));
         });
     }
-    for (const auto& path : paths) {
-        EXPECT_FALSE(std::filesystem::exists(path));
+    std::vector<std::filesystem::path> left;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(staging->Path())) {
+        left.push_back(entry.path());
     }
-    EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+    EXPECT_EQ(left, std::vector<std::filesystem::path>{blocker});
 }
 
 TEST(IndexArrayCacheTest, ElementCountsIgnoreParentRowMetadata) {

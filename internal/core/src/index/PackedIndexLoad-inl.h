@@ -92,14 +92,18 @@ RunPackedIndexLoad(PackedIndexSource& source,
             AssertInfo(expected <= storage::EntryTargetSize(entry.target),
                        "packed entry exceeds planned destination: {}",
                        entry.name);
+            const auto* stream =
+                std::get_if<storage::StreamEntryTarget>(&entry.target);
             auto write = [&](size_t offset, const uint8_t* bytes, size_t size) {
                 storage::ThrowIfCancelled(token, "read packed index");
                 AssertInfo(offset <= expected && size <= expected - offset,
                            "packed entry exceeds declared size: {}",
                            entry.name);
-                if (const auto* memory =
-                        std::get_if<storage::MemoryEntryTarget>(
-                            &entry.target)) {
+                if (stream != nullptr) {
+                    stream->consumer->Consume(bytes, size);
+                } else if (const auto* memory =
+                               std::get_if<storage::MemoryEntryTarget>(
+                                   &entry.target)) {
                     if (size != 0) {
                         std::memcpy(memory->data + offset, bytes, size);
                     }
@@ -167,7 +171,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
                     }
                 }
             };
-            if (plan.worker_writes) {
+            // Stream consumers take the entry in order.
+            if (plan.worker_writes && stream == nullptr) {
                 co_await entry_reader.ReadEntryStreamAtAsync(entry.name, write);
             } else {
                 size_t offset = 0;

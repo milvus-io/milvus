@@ -15,8 +15,6 @@
 // limitations under the License.
 
 #include "folly/coro/WithCancellation.h"
-#include "storage/LoadScheduling.h"
-#include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/sort/SortedIndexLoader.h"
 #include "index/PackedIndexLoad.h"
@@ -27,7 +25,6 @@
 #include "cachinglayer/Manager.h"
 
 #include <algorithm>
-#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -37,7 +34,6 @@
 #include <optional>
 #include <string_view>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -46,12 +42,13 @@
 #include "index/ParamUtils.h"
 #include "index/IndexLoadUtils.h"
 #include "index/Meta.h"
-#include "index/LoadResource.h"
+#include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
+#include "index/LoadResource.h"
 #include "index/scalar/ScalarIndexUtils.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/ThreadPools.h"
+#include "storage/LocalFileIOPool.h"
 #include "storage/artifact/LocalFileUtils.h"
 #include "index/Families.h"
 #include "index/Utils.h"
@@ -61,7 +58,7 @@
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/scalar/sort/BlockedSortedIndex.h"
 #include "index/scalar/sort/SortedBlockTranslator.h"
-#include "log/Log.h"
+#include "index/scalar/sort/SortedLayoutStream.h"
 #include "nlohmann/json.hpp"
 
 namespace milvus::index {
@@ -240,65 +237,20 @@ ReadOptionalPod(bool use_async,
     co_return (co_await ReadRequiredPod<T>(use_async, source, name));
 }
 
-/** @brief Persisted coordinate count and optional legacy nesting metadata. */
-struct CommonMeta {
+/**
+ * @brief Persisted coordinate count, nesting and, for numeric payloads, the
+ * stored pair count.
+ */
+struct SortedMeta {
     size_t count{0};
     bool nested{false};
-    bool has_nested{false};
-};
-
-/** @brief Numeric posting count alongside the shared coordinate-domain metadata. */
-struct NumericMeta : CommonMeta {
     size_t index_length{0};
-    // The single-cell V3 metadata carries sort_format::kIdxToOffsetsExact.
-    bool exact_offsets{false};
 };
-
-// Read numeric metadata, falling back to entry count for legacy artifacts
-// without row count.
-folly::coro::Task<NumericMeta>
-ReadNumericMeta(bool use_async, storage::FileSource& source) {
-    NumericMeta result;
-    result.index_length = (co_await ReadRequiredPod<size_t>(
-        use_async, source, sort_format::kIndexLength));
-    result.count = (co_await ReadOptionalPod<size_t>(
-                        use_async, source, sort_format::kLegacyNumRows))
-                       .value_or(result.index_length);
-    if (auto nested = (co_await ReadOptionalPod<bool>(
-            use_async, source, sort_format::kLegacyNested))) {
-        result.nested = *nested;
-        result.has_nested = true;
-    }
-    co_return result;
-}
-
-// Read string metadata and reject unsupported persisted layout versions.
-folly::coro::Task<CommonMeta>
-ReadStringMeta(bool use_async, storage::FileSource& source) {
-    CommonMeta result;
-    auto version = (co_await ReadRequiredPod<uint32_t>(
-        use_async, source, sort_format::kVersion));
-    result.count = (co_await ReadRequiredPod<size_t>(
-        use_async, source, sort_format::kLegacyNumRows));
-    if (auto nested = (co_await ReadOptionalPod<bool>(
-            use_async, source, sort_format::kLegacyNested))) {
-        result.nested = *nested;
-        result.has_nested = true;
-    }
-    if (!sort_format::IsSupportedStringVersion(version)) {
-        ThrowInfo(Unsupported,
-                  "unsupported sorted string version {}, expected {} or {}",
-                  version,
-                  sort_format::kStringVersion,
-                  sort_format::kStringWrappedVersion);
-    }
-    co_return result;
-}
 
 // Reject conflicting persisted/runtime domains; legacy artifacts without
 // persisted nested metadata are always row-domain.
 void
-ResolveNested(CommonMeta& meta, bool runtime_nested) {
+ResolveNested(const SortedMeta& meta, bool runtime_nested) {
     if (meta.nested != runtime_nested) {
         ThrowInfo(DataFormatBroken,
                   "sorted persisted nested value {} disagrees with runtime "
@@ -367,480 +319,377 @@ CreateLocalFile(const std::string& configured_dir, std::string_view prefix) {
     return file;
 }
 
-// Stage and check the exact entry size before allocating its final typed
-// vector.
+// Clear the bits past `count` in the last word, which a persisted validity
+// payload may leave set.
+void
+MaskValidityTail(TargetBitmap& validity) {
+    const auto count = validity.size();
+    if (count % 64 != 0) {
+        validity.data()[count / 64] &= (uint64_t{1} << (count % 64)) - 1;
+    }
+}
+
+/**
+ * @brief How numeric and string sorted artifacts differ in what they persist.
+ *
+ * The loader reaches every such difference through this, never by testing
+ * the value type. Validity is a little-endian bit array in both; it is read
+ * straight into TargetBitmap words, so only its byte length differs.
+ */
 template <typename T>
-folly::coro::Task<std::shared_ptr<std::vector<T>>>
-ReadEntryVector(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                std::string_view name,
-                size_t expected_bytes,
-                const std::string& staging_dir) {
-    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    auto run_io = [&]() -> folly::coro::Task<std::shared_ptr<std::vector<T>>> {
-        if (!source.HasEntry(name)) {
-            ThrowInfo(
-                DataFormatBroken, "sorted artifact entry {} is missing", name);
-        }
-        if (expected_bytes % sizeof(T) != 0) {
+struct SortedFormat {
+    static_assert(std::is_arithmetic_v<T>);
+
+    using Stream = SortedPairStream<T>;
+
+    // Legacy numeric artifacts derive validity from the rows.
+    static constexpr bool kLegacyValidity = false;
+
+    // V3 metadata beyond the row count: the stored pair count.
+    static void
+    ReadPackedMeta(const nlohmann::json& metadata, SortedMeta& meta) {
+        meta.index_length = ReadRequiredIndexMeta<size_t>(
+            metadata, sort_format::kIndexLength.data());
+    }
+
+    // Legacy metadata, falling back to the pair count for artifacts without
+    // a row count.
+    static folly::coro::Task<SortedMeta>
+    ReadLegacyMeta(bool use_async, storage::FileSource& source) {
+        SortedMeta result;
+        result.index_length = (co_await ReadRequiredPod<size_t>(
+            use_async, source, sort_format::kIndexLength));
+        // Awaited into locals: GCC cannot resolve a member call on a
+        // co_await expression inside a class template.
+        const std::optional<size_t> count = co_await ReadOptionalPod<size_t>(
+            use_async, source, sort_format::kLegacyNumRows);
+        const std::optional<bool> nested = co_await ReadOptionalPod<bool>(
+            use_async, source, sort_format::kLegacyNested);
+        result.count = count.value_or(result.index_length);
+        result.nested = nested.value_or(false);
+        co_return result;
+    }
+
+    // V3 writes validity and reverse offsets together, or neither.
+    static void
+    CheckEntries(bool has_validity, bool has_offsets) {
+        if (has_validity != has_offsets) {
             ThrowInfo(DataFormatBroken,
-                      "sorted entry {} size is not element aligned",
-                      name);
+                      "sorted V3 auxiliary entries are incomplete");
         }
-        auto file = CreateLocalFile(staging_dir, "sorted_heap");
-        co_await source.ReadEntryToLocalFileAsync(name, file.Path(), use_async);
-        const auto actual = storage::LocalFileSize(
-            file.Path(), "failed to size sorted staging file");
-        if (actual != expected_bytes) {
+    }
+
+    // index_data holds exactly index_length pairs.
+    static void
+    CheckData(const SortedMeta& meta, size_t bytes) {
+        static_assert(std::is_trivially_copyable_v<IndexStructure<T>>);
+        if (bytes != CheckedMultiply(meta.index_length,
+                                     sizeof(IndexStructure<T>),
+                                     "numeric data")) {
             ThrowInfo(DataFormatBroken,
-                      "sorted entry {} has size {}, expected {}",
-                      name,
-                      actual,
-                      expected_bytes);
+                      "sorted numeric data size {} disagrees with {} pairs",
+                      bytes,
+                      meta.index_length);
         }
-        auto result =
-            std::make_shared<std::vector<T>>(expected_bytes / sizeof(T));
-        if (expected_bytes == 0) {
-            co_return result;
+    }
+
+    // Whole 64-bit words.
+    static size_t
+    ValidityBytes(size_t count) {
+        return (count + 63) / 64 * sizeof(uint64_t);
+    }
+};
+
+template <>
+struct SortedFormat<std::string_view> {
+    using Stream = SortedStringStream;
+
+    static constexpr bool kLegacyValidity = true;
+
+    // V3 metadata beyond the row count: a supported payload version.
+    static void
+    ReadPackedMeta(const nlohmann::json& metadata, SortedMeta&) {
+        // json::get<uint32_t> would wrap or truncate an out-of-range value.
+        const auto it = metadata.find(sort_format::kVersion);
+        if (it == metadata.end() || !it->is_number_integer() || *it < 0 ||
+            *it > std::numeric_limits<uint32_t>::max()) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted string version must be a uint32 integer");
         }
-        const auto fd = open(file.Path().c_str(), O_RDONLY);
-        if (fd == -1) {
+        CheckVersion(it->get<uint32_t>());
+    }
+
+    static folly::coro::Task<SortedMeta>
+    ReadLegacyMeta(bool use_async, storage::FileSource& source) {
+        SortedMeta result;
+        CheckVersion(co_await ReadRequiredPod<uint32_t>(
+            use_async, source, sort_format::kVersion));
+        result.count = (co_await ReadRequiredPod<size_t>(
+            use_async, source, sort_format::kLegacyNumRows));
+        result.nested = (co_await ReadOptionalPod<bool>(
+                             use_async, source, sort_format::kLegacyNested))
+                            .value_or(false);
+        co_return result;
+    }
+
+    // Strings always persist validity.
+    static void
+    CheckEntries(bool has_validity, bool) {
+        if (!has_validity) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted string artifact requires valid_bitset");
+        }
+    }
+
+    // The packed payload carries its own sizes; SortedStringStream checks
+    // them.
+    static void
+    CheckData(const SortedMeta&, size_t) {
+    }
+
+    // Whole bytes.
+    static size_t
+    ValidityBytes(size_t count) {
+        return (count + 7) / 8;
+    }
+
+ private:
+    static void
+    CheckVersion(uint32_t version) {
+        if (!sort_format::IsSupportedStringVersion(version)) {
+            ThrowInfo(Unsupported,
+                      "unsupported sorted string version {}, expected {} or "
+                      "{}",
+                      version,
+                      sort_format::kStringVersion,
+                      sort_format::kStringWrappedVersion);
+        }
+    }
+};
+
+// Read persisted validity of `count` coordinates after checking its length.
+template <typename T>
+std::shared_ptr<TargetBitmap>
+ValidityFromBytes(const std::vector<uint8_t>& bytes, size_t count) {
+    if (bytes.size() != SortedFormat<T>::ValidityBytes(count)) {
+        ThrowInfo(DataFormatBroken,
+                  "sorted validity has size {}, expected {}",
+                  bytes.size(),
+                  SortedFormat<T>::ValidityBytes(count));
+    }
+    auto validity = std::make_shared<TargetBitmap>(count, false);
+    if (!bytes.empty()) {
+        std::memcpy(validity->data(), bytes.data(), bytes.size());
+    }
+    MaskValidityTail(*validity);
+    return validity;
+}
+
+// A layout's local file and its mapping. Members are destroyed in reverse
+// order, so the mapping goes before the file is unlinked.
+struct MappedLayoutFile {
+    storage::LocalEntryGuard file;
+    storage::MappedRegionGuard mapping;
+};
+
+// Regions for layouts on mmap loads: a zero-filled local file mapped
+// writable while the layout is built, then unmapped and unlinked with the
+// reader. Heap loads return null, which allocates on the heap.
+SortedRegionAllocator
+RegionAllocator(const storage::LoadOptions& opts) {
+    if (!opts.enable_mmap) {
+        return nullptr;
+    }
+    return [dir = opts.mmap_dir_path](size_t bytes) {
+        auto file = CreateLocalFile(dir, "sorted_layout");
+        const auto fd = ::open(file.Path().c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
             ThrowInfo(FileOpenFailed,
-                      "failed to open sorted staging file {}: {}",
+                      "failed to open sorted layout file {}: {}",
                       file.Path(),
                       std::strerror(errno));
         }
         storage::FileDescriptorGuard descriptor(fd);
-        storage::ReadAll(descriptor.Get(),
-                         result->data(),
-                         expected_bytes,
-                         file.Path(),
-                         "sorted staging file");
-        co_return result;
+        if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+            ThrowInfo(FileWriteFailed,
+                      "failed to size sorted layout file {} to {}: {}",
+                      file.Path(),
+                      bytes,
+                      std::strerror(errno));
+        }
+        auto* data = static_cast<char*>(
+            ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        if (data == MAP_FAILED) {
+            ThrowInfo(MmapError,
+                      "failed to map sorted layout file {}: {}",
+                      file.Path(),
+                      std::strerror(errno));
+        }
+        auto owner = std::make_shared<MappedLayoutFile>(MappedLayoutFile{
+            std::move(file), storage::MappedRegionGuard(data, bytes)});
+        return SortedRegion{
+            reinterpret_cast<uint8_t*>(data), bytes, std::move(owner), true};
     };
-    if (!use_async)
-        co_return co_await run_io();
-    co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveLoadExecutor(
-            storage::LocalFileIOPool::GetInstance().GetExecutor(),
-            storage::ResolveLoadSchedulingPriority(
-                co_await folly::coro::co_current_executor, priority),
-            storage::GetLoadSequence(
-                co_await folly::coro::co_current_executor)),
-        run_io());
 }
 
-// Stage and map an entry with a retained file owner; an empty entry returns
-// null.
-folly::coro::Task<std::shared_ptr<SortedMmapOwner>>
-MapEntry(bool use_async,
-         const storage::LoadOptions& opts,
-         storage::FileSource& source,
-         std::string_view name,
-         const std::string& staging_dir,
-         std::optional<size_t> expected_bytes = std::nullopt) {
-    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    auto run_io = [&]() -> folly::coro::Task<std::shared_ptr<SortedMmapOwner>> {
-        if (!source.HasEntry(name)) {
-            ThrowInfo(
-                DataFormatBroken, "sorted artifact entry {} is missing", name);
-        }
-        auto file = CreateLocalFile(staging_dir, "sorted_mmap");
-        co_await source.ReadEntryToLocalFileAsync(name, file.Path(), use_async);
-        const auto size = storage::LocalFileSize(
-            file.Path(), "failed to size sorted staging file");
-        if (expected_bytes.has_value() && size != *expected_bytes) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted entry {} has size {}, expected {}",
-                      name,
-                      size,
-                      *expected_bytes);
-        }
-        if (size == 0) {
-            co_return nullptr;
-        }
-        storage::MappedRegionGuard mapping;
-        {
-            const auto fd = open(file.Path().c_str(), O_RDONLY);
-            if (fd == -1) {
-                ThrowInfo(FileOpenFailed,
-                          "failed to open sorted mmap file {}: {}",
-                          file.Path(),
-                          std::strerror(errno));
-            }
-            storage::FileDescriptorGuard descriptor(fd);
-            auto* mapped = static_cast<char*>(
-                mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
-            const auto saved_errno = errno;
-            if (mapped == MAP_FAILED) {
-                ThrowInfo(MmapError,
-                          "failed to mmap sorted file {}: {}",
-                          file.Path(),
-                          std::strerror(saved_errno));
-            }
-            mapping = storage::MappedRegionGuard(mapped, size);
-        }
-        auto owner = std::make_shared<SortedMmapOwner>(
-            mapping.Data(), size, size, file.Path());
-        mapping.Release();
-        static_cast<void>(file.Release());
-        co_return owner;
-    };
-    if (!use_async)
-        co_return co_await run_io();
-    co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveLoadExecutor(
-            storage::LocalFileIOPool::GetInstance().GetExecutor(),
-            storage::ResolveLoadSchedulingPriority(
-                co_await folly::coro::co_current_executor, priority),
-            storage::GetLoadSequence(
-                co_await folly::coro::co_current_executor)),
-        run_io());
-}
-
-// Decode byte-packed validity only after checking its length against the row
-// count.
-TargetBitmap
-DecodePackedValidity(const std::vector<uint8_t>& bytes, size_t count) {
-    const auto expected = (count + 7) / 8;
-    if (bytes.size() != expected) {
-        ThrowInfo(DataFormatBroken,
-                  "sorted packed validity has size {}, expected {}",
-                  bytes.size(),
-                  expected);
-    }
-    TargetBitmap result(count, false);
-    for (size_t i = 0; i < count; ++i) {
-        if ((bytes[i / 8] & static_cast<uint8_t>(1U << (i % 8))) != 0) {
-            result.set(i);
-        }
-    }
-    return result;
-}
-
-// Rows, or index entries, that a load-time pass over a reverse-offset map
-// handles between two cancellation checks; 256 KiB of the map. A pass does a
-// few loads and stores per row, so one atomic load per chunk costs nothing
-// measurable, and a cancelled load stops within one chunk.
-constexpr size_t kRowsPerCancellationCheck = size_t{1} << 16;
-
-// The token load-time passes check: the load's operation token, or none
-// without an op context, merged with `current`, the awaiting coroutine's.
-folly::CancellationToken
-LoadCancellationToken(const storage::LoadOptions& opts,
-                      const folly::CancellationToken& current) {
-    const auto operation = opts.op_ctx ? opts.op_ctx->cancellation_token
-                                       : folly::CancellationToken{};
-    return folly::cancellation_token_merge(operation, current);
-}
-
-// Rebuild validity and the `count` reverse offsets in `offsets`, -1 for rows
-// without a value; require unique coordinates where the domain demands it.
-// Every row holds -1 before any row receives its position, and each valid row
-// receives it from exactly one entry.
 template <typename T>
-TargetBitmap
-RebuildNumericAux(const IndexStructure<T>* data,
-                  size_t size,
-                  size_t count,
-                  const RuntimeParams& params,
-                  int32_t* offsets,
-                  const folly::CancellationToken& token) {
-    TargetBitmap validity(count, false);
-    for (size_t begin = 0; begin < count; begin += kRowsPerCancellationCheck) {
-        storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
-        std::fill_n(offsets + begin,
-                    std::min(kRowsPerCancellationCheck, count - begin),
-                    -1);
-    }
-    for (size_t begin = 0; begin < size; begin += kRowsPerCancellationCheck) {
-        storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
-        const auto end = std::min(size, begin + kRowsPerCancellationCheck);
-        for (size_t i = begin; i < end; ++i) {
-            if (data[i].idx_ < 0 ||
-                static_cast<size_t>(data[i].idx_) >= count) {
-                ThrowInfo(DataFormatBroken,
-                          "sorted numeric row {} exceeds count {}",
-                          data[i].idx_,
-                          count);
-            }
-            const auto row = static_cast<size_t>(data[i].idx_);
-            if (params.one_value_per_coordinate && validity[row]) {
-                ThrowInfo(DataFormatBroken,
-                          "sorted scalar row {} has multiple values",
-                          row);
-            }
-            validity.set(row);
-            offsets[row] = static_cast<int32_t>(i);
-        }
-    }
-    if (params.nested && !params.element_nullable && !validity.all()) {
-        ThrowInfo(DataFormatBroken,
-                  "sorted nested data does not cover every element "
-                  "coordinate");
-    }
-    return validity;
+typename SortedLayout<T>::BuildOptions
+LayoutOptions(const RuntimeParams& params, const storage::LoadOptions& opts) {
+    typename SortedLayout<T>::BuildOptions options;
+    options.allocate = RegionAllocator(opts);
+    options.one_value_per_coordinate = params.one_value_per_coordinate;
+    options.require_full_coverage = params.nested && !params.element_nullable;
+    return options;
 }
 
-/** @brief What one pass over a persisted reverse-offset map found. */
-struct PersistedOffsetsCheck {
-    // Valid rows whose position lies outside [0, index_length).
-    size_t misplaced_valid{0};
-    // Null rows whose position is not -1.
-    size_t positioned_nulls{0};
-};
-
-// Older numeric builders (ScalarIndexSort on 3.0, and on master before the
-// scalar/sort builder) persisted maps that differ from the current builder in
-// two ways. They left null rows at position 0 instead of -1. And when
-// FieldData under-reported its null count, their offset loop ran past the
-// sorted entries and overwrote rows with positions >= index_length; a valid
-// row hit this way lost its correct position (issue #57291). Both need a null
-// row, so callers skip this pass when every row is valid. They also skip it
-// when the file carries sort_format::kIdxToOffsetsExact, which those builders
-// never wrote. One sequential pass reads the map and validity once and writes
-// nothing. A valid row at -1 counts as misplaced.
-PersistedOffsetsCheck
-CheckPersistedOffsets(const int32_t* offsets,
-                      const TargetBitmap& validity,
-                      size_t index_length,
-                      const folly::CancellationToken& token) {
-    using Word = TargetBitmap::data_type;
-    constexpr size_t kWordBits = sizeof(Word) * 8;
-    static_assert(kRowsPerCancellationCheck % kWordBits == 0);
-    const auto count = validity.size();
-    const auto* words = validity.data();
-    // A negative position converts to a value above any index_length.
-    const auto limit = static_cast<uint32_t>(index_length);
-    PersistedOffsetsCheck result;
-    for (size_t chunk = 0; chunk < count; chunk += kRowsPerCancellationCheck) {
-        storage::ThrowIfCancelled(token, "check sorted reverse offsets");
-        const auto chunk_end =
-            std::min(count, chunk + kRowsPerCancellationCheck);
-        for (size_t begin = chunk; begin < chunk_end; begin += kWordBits) {
-            const auto word = words[begin / kWordBits];
-            const auto rows = std::min(kWordBits, chunk_end - begin);
-            size_t misplaced = 0;
-            size_t positioned = 0;
-            for (size_t bit = 0; bit < rows; ++bit) {
-                const size_t valid = (word >> bit) & 1;
-                const auto offset = offsets[begin + bit];
-                const size_t outside = static_cast<uint32_t>(offset) >= limit;
-                const size_t not_sentinel = offset != -1;
-                misplaced += valid & outside;
-                positioned += (valid ^ 1) & not_sentinel;
-            }
-            result.misplaced_valid += misplaced;
-            result.positioned_nulls += positioned;
-        }
-    }
-    return result;
-}
-
-// Log the rebuild of a persisted value-lookup map in which
-// CheckPersistedOffsets found `misplaced` valid rows outside the index
-// entries, and check for cancellation before the map, or its file, is opened
-// for writing.
-void
-StartOffsetsRebuild(const NumericMeta& meta,
-                    size_t misplaced,
-                    const folly::CancellationToken& token) {
-    LOG_WARN(
-        "sorted index reverse offsets place {} of {} rows outside the {} "
-        "index entries, as written by an older builder (issue #57291); "
-        "rebuilding offsets and validity from the index entries",
-        misplaced,
-        meta.count,
-        meta.index_length);
-    storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
-}
-
-// Rebuild such a map in `offsets`, and validity with it, from the index data.
+// A key block of a blocked artifact holds a slice of the postings, so its
+// layout keeps them as lists in stored order and maps no rows; forward
+// blocks map rows and carry validity.
 template <typename T>
-void
-RebuildPersistedOffsets(const IndexStructure<T>* data,
-                        int32_t* offsets,
-                        TargetBitmap& validity,
-                        const NumericMeta& meta,
-                        const RuntimeParams& params,
-                        const folly::CancellationToken& token) {
-    validity = RebuildNumericAux(
-        data, meta.index_length, meta.count, params, offsets, token);
-}
-
-// Write -1 into the null rows of a map; valid rows are not written.
-void
-ResetNullOffsets(int32_t* offsets,
-                 const TargetBitmap& validity,
-                 const folly::CancellationToken& token) {
-    using Word = TargetBitmap::data_type;
-    constexpr size_t kWordBits = sizeof(Word) * 8;
-    static_assert(kRowsPerCancellationCheck % kWordBits == 0);
-    const auto count = validity.size();
-    const auto* words = validity.data();
-    for (size_t chunk = 0; chunk < count; chunk += kRowsPerCancellationCheck) {
-        storage::ThrowIfCancelled(token, "reset sorted null offsets");
-        const auto chunk_end =
-            std::min(count, chunk + kRowsPerCancellationCheck);
-        for (size_t begin = chunk; begin < chunk_end; begin += kWordBits) {
-            const auto rows = chunk_end - begin;
-            auto nulls = ~words[begin / kWordBits];
-            if (rows < kWordBits) {
-                nulls &= (Word{1} << rows) - 1;
-            }
-            for (; nulls != 0; nulls &= nulls - 1) {
-                offsets[begin + std::countr_zero(nulls)] = -1;
-            }
-        }
-    }
-}
-
-// Load heap or mmap numeric data and rebuild the auxiliary state omitted by
-// legacy artifacts.
-template <typename T>
-folly::coro::Task<typename SortedIndexStorage<T>::OpenArgs>
-LoadNumericState(bool use_async,
-                 storage::FileSource& source,
-                 const storage::LoadOptions& opts,
-                 NumericMeta meta,
-                 const RuntimeParams& params) {
-    static_assert(std::is_trivially_copyable_v<IndexStructure<T>>);
-    ResolveNested(meta, params.nested);
-    CheckCount(meta.count);
-    if (meta.index_length >
-        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        ThrowInfo(DataFormatBroken,
-                  "sorted numeric entry count {} exceeds int32 domain",
-                  meta.index_length);
-    }
-    const auto data_bytes = CheckedMultiply(
-        meta.index_length, sizeof(IndexStructure<T>), "numeric data");
-
-    typename SortedIndexStorage<T>::OpenArgs args;
-    args.storage.size = meta.index_length;
-    if (opts.enable_mmap && data_bytes != 0) {
-        auto owner = (co_await MapEntry(use_async,
-                                        opts,
-                                        source,
-                                        sort_format::kIndexData,
-                                        opts.mmap_dir_path,
-                                        data_bytes));
-        args.storage.data =
-            reinterpret_cast<const IndexStructure<T>*>(owner->Data());
-        args.storage.data_owner = owner;
-        args.storage.data_file_bytes = owner->MappedSize();
-    } else {
-        auto owner = (co_await ReadEntryVector<IndexStructure<T>>(
-            use_async,
-            opts,
-            source,
-            sort_format::kIndexData,
-            data_bytes,
-            opts.mmap_dir_path));
-        args.storage.data = owner->data();
-        args.storage.data_owner = owner;
-        args.storage.data_heap_bytes =
-            owner->capacity() * sizeof(IndexStructure<T>);
-    }
-    const auto token = LoadCancellationToken(
-        opts, co_await folly::coro::co_current_cancellation_token);
-    auto offsets = std::make_shared<std::vector<int32_t>>(meta.count);
-    args.state.valid_bitset = std::make_shared<const TargetBitmap>(
-        RebuildNumericAux(args.storage.data,
-                          args.storage.size,
-                          meta.count,
-                          params,
-                          offsets->data(),
-                          token));
-    args.state.idx_to_offsets = offsets->data();
-    args.state.idx_to_offsets_size = offsets->size();
-    args.state.idx_to_offsets_heap_bytes =
-        offsets->capacity() * sizeof(int32_t);
-    args.state.idx_to_offsets_owner = std::move(offsets);
-
-    args.state.total_num_rows = meta.count;
-    args.state.value_type = params.value_type;
-    args.state.nested = meta.nested;
-    args.state.value_lookup = params.value_lookup;
-    co_return args;
-}
-
-// Load the legacy string layout and validity, then rebuild reverse offsets.
-folly::coro::Task<SortedIndexReader<std::string_view>::OpenArgs>
-LoadStringState(bool use_async,
-                storage::FileSource& source,
-                const storage::LoadOptions& opts,
-                CommonMeta meta,
-                const RuntimeParams& params) {
-    ResolveNested(meta, params.nested);
-    CheckCount(meta.count);
-    if (!source.HasEntry(sort_format::kIndexData) ||
-        !source.HasEntry(sort_format::kValidBitset)) {
-        ThrowInfo(DataFormatBroken,
-                  "sorted string artifact requires index_data and "
-                  "valid_bitset");
-    }
-
-    SortedIndexReader<std::string_view>::OpenArgs args;
-    if (opts.enable_mmap) {
-        auto owner = (co_await MapEntry(use_async,
-                                        opts,
-                                        source,
-                                        sort_format::kIndexData,
-                                        opts.mmap_dir_path));
-        if (owner == nullptr) {
-            ThrowInfo(DataFormatBroken, "sorted string index_data is empty");
-        }
-        args.storage.layout =
-            SortedStringLayout::FromPackedMmap(std::move(owner));
-    } else {
-        auto packed =
-            co_await source.ReadEntryAsync(sort_format::kIndexData, use_async);
-        args.storage.layout =
-            SortedStringLayout::FromPackedHeap(std::move(packed));
-    }
-    const auto validity =
-        co_await source.ReadEntryAsync(sort_format::kValidBitset, use_async);
-    args.state.valid_bitset = std::make_shared<const TargetBitmap>(
-        DecodePackedValidity(validity, meta.count));
-
-    auto offsets = std::make_shared<std::vector<int32_t>>(
-        args.storage.layout->BuildOffsets(meta.count));
-    args.state.idx_to_offsets = offsets->data();
-    args.state.idx_to_offsets_size = offsets->size();
-    args.state.idx_to_offsets_heap_bytes =
-        offsets->capacity() * sizeof(int32_t);
-    args.state.idx_to_offsets_owner = std::move(offsets);
-
-    args.state.total_num_rows = meta.count;
-    args.state.value_type = params.value_type;
-    args.state.nested = meta.nested;
-    args.state.value_lookup = params.value_lookup;
-    co_return args;
+typename SortedLayout<T>::BuildOptions
+KeyBlockOptions(const storage::LoadOptions& opts) {
+    typename SortedLayout<T>::BuildOptions options;
+    options.allocate = RegionAllocator(opts);
+    options.max_bitset_values = 0;
+    options.one_value_per_coordinate = false;
+    options.keep_order = true;
+    options.track_validity = false;
+    return options;
 }
 
 /**
- * @brief Per-load payload owners and decoding state, retained by IndexLoadPlan.
+ * @brief Converts index_data into a SortedLayout as its bytes arrive.
+ *
+ * Packed loads hand it to the entry reader as a stream target; legacy loads
+ * feed it the whole entry. Only the finished layout is ever written to a
+ * local file.
  */
+template <typename T>
+class LayoutStream final : public storage::EntryStreamConsumer {
+ public:
+    LayoutStream(size_t count,
+                 size_t payload_bytes,
+                 typename SortedLayout<T>::BuildOptions options)
+        : decoder_(count, std::move(options), payload_bytes) {
+    }
+
+    void
+    Consume(const uint8_t* data, size_t bytes) override {
+        decoder_.Consume(data, bytes);
+    }
+
+    typename SortedLayout<T>::BuildResult
+    Finish() {
+        return decoder_.Finish();
+    }
+
+ private:
+    typename SortedFormat<T>::Stream decoder_;
+};
+
+// True when every bit set in `subset` is set in `superset`.
+bool
+IsSubset(const TargetBitmap& subset, const TargetBitmap& superset) {
+    const auto* sub = subset.data();
+    const auto* super = superset.data();
+    const size_t words = subset.size_in_bytes() / sizeof(uint64_t);
+    for (size_t i = 0; i < words; ++i) {
+        if ((sub[i] & ~super[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Open arguments for a converted layout and the validity of its rows, both
+// load paths. Validity comes from `stored_validity` when the artifact
+// persists it, since a valid array row may hold no element and so no value;
+// otherwise it is derived from the layout, as for legacy numeric artifacts.
+template <typename T>
+typename SortedIndexStorage<T>::OpenArgs
+MakeOpenArgs(typename SortedLayout<T>::BuildResult built,
+             const RuntimeParams& params,
+             const SortedMeta& meta,
+             std::shared_ptr<TargetBitmap> stored_validity) {
+    typename SortedIndexStorage<T>::OpenArgs args;
+    args.storage.layout = std::move(built.layout);
+    if (stored_validity != nullptr) {
+        // Rows with a value must be valid. With one value per row the two
+        // must agree exactly, or a valid row would read ordinal 0.
+        if (params.one_value_per_coordinate
+                ? built.validity != *stored_validity
+                : !IsSubset(built.validity, *stored_validity)) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted validity disagrees with the indexed rows");
+        }
+        args.state.valid_bitset = std::move(stored_validity);
+    } else {
+        args.state.valid_bitset =
+            std::make_shared<const TargetBitmap>(std::move(built.validity));
+    }
+    args.state.total_num_rows = meta.count;
+    args.state.nested = meta.nested;
+    args.state.value_type = params.value_type;
+    args.state.value_lookup = params.value_lookup;
+    return args;
+}
+
+// Load a legacy (V1/V2) artifact: read index_data, convert it to the layout
+// and attach its validity. Create() has checked the metadata.
+template <typename T>
+folly::coro::Task<typename SortedIndexStorage<T>::OpenArgs>
+LoadLegacyState(bool use_async,
+                storage::FileSource& source,
+                const storage::LoadOptions& opts,
+                const SortedMeta& meta,
+                const RuntimeParams& params) {
+    using Format = SortedFormat<T>;
+    if (!source.HasEntry(sort_format::kIndexData) ||
+        (Format::kLegacyValidity &&
+         !source.HasEntry(sort_format::kValidBitset))) {
+        ThrowInfo(DataFormatBroken,
+                  "sorted artifact lacks index_data or valid_bitset");
+    }
+    auto data =
+        co_await source.ReadEntryAsync(sort_format::kIndexData, use_async);
+    Format::CheckData(meta, data.size());
+    LayoutStream<T> stream(
+        meta.count, data.size(), LayoutOptions<T>(params, opts));
+    stream.Consume(data.data(), data.size());
+    std::vector<uint8_t>().swap(data);
+
+    std::shared_ptr<TargetBitmap> stored_validity;
+    if (Format::kLegacyValidity) {
+        stored_validity =
+            ValidityFromBytes<T>(co_await source.ReadEntryAsync(
+                                     sort_format::kValidBitset, use_async),
+                                 meta.count);
+    }
+    co_return MakeOpenArgs<T>(
+        stream.Finish(), params, meta, std::move(stored_validity));
+}
+
+// What one cache cell holds: a whole single-cell artifact (engine versions
+// up to 6), or one key or forward block of a blocked artifact (engine 7).
 enum class SortedPart { Whole, Keys, Forward };
 
+/**
+ * @brief Per-load decoding state, retained by IndexLoadPlan.
+ */
 struct PackedSortedState {
     SortedPart part{SortedPart::Whole};
     RuntimeParams params;
-    NumericMeta meta;
+    SortedMeta meta;
     JsonProjectedOpenPlan projection;
+    // Rows of the JSON existence bitmap: the artifact's coordinates.
     size_t projection_rows{0};
+    // Persisted validity, when the artifact stores it.
     std::shared_ptr<TargetBitmap> validity;
-    std::shared_ptr<void> data_owner;
-    void* data{nullptr};
-    size_t data_bytes{0};
-    size_t data_heap_bytes{0};
-    std::shared_ptr<std::vector<uint8_t>> string_data;
+    // LayoutStream<T> for the value type; index_data streams into it.
+    std::shared_ptr<storage::EntryStreamConsumer> stream;
+    // A forward block's row -> entry map, on the heap or in a local file.
     std::shared_ptr<std::vector<int32_t>> offsets;
-    std::shared_ptr<storage::IndexFileTarget> data_file;
     std::shared_ptr<storage::IndexFileTarget> offsets_file;
-    bool has_offsets{false};
 };
 
 // Register a prepared mmap destination, transferring temporary-path cleanup
@@ -861,10 +710,10 @@ PlanSortedFile(IndexLoadPlan& plan,
     return file;
 }
 
-// Open a completed nonempty target and map it read-only. The guard unmaps it
-// unless AdoptSortedMapping hands it to an owner.
-storage::MappedRegionGuard
-MapSortedRegion(const storage::IndexFileTarget& file) {
+// Map a completed nonempty target read-only. The owner unmaps it and removes
+// the file with the reader.
+std::shared_ptr<MappedLayoutFile>
+MapSortedTarget(const storage::IndexFileTarget& file) {
     AssertInfo(file.Prepared() && file.file_size != 0,
                "sorted mmap target is not prepared");
     const auto fd = ::open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -883,245 +732,41 @@ MapSortedRegion(const storage::IndexFileTarget& file) {
                   file.path,
                   std::strerror(errno));
     }
-    return storage::MappedRegionGuard(data, file.file_size);
+    return std::make_shared<MappedLayoutFile>(
+        MappedLayoutFile{storage::LocalEntryGuard(file.path),
+                         storage::MappedRegionGuard(data, file.file_size)});
 }
 
-// Hand a mapping of `file` to an owner that retains the view and path for the
-// reader.
-std::shared_ptr<SortedMmapOwner>
-AdoptSortedMapping(storage::MappedRegionGuard region,
-                   const storage::IndexFileTarget& file) {
-    auto owner = std::make_shared<SortedMmapOwner>(
-        region.Data(), file.file_size, file.file_size, file.path);
-    region.Release();
-    return owner;
-}
-
-std::shared_ptr<SortedMmapOwner>
-MapSortedTarget(const storage::IndexFileTarget& file) {
-    return AdoptSortedMapping(MapSortedRegion(file), file);
-}
-
-// A persisted numeric map is checked only in the single-cell layout of engine
-// versions 0-6, which older builders wrote; blocked forward cells (engine 7)
-// are written only by the current builder, with -1 for null rows. Nor is a
-// single-cell map checked when its file carries kIdxToOffsetsExact, which the
-// current builder writes on every map that readers consult. It is checked
-// only where readers consult it (one value per coordinate) and only when a
-// null row exists; see CheckPersistedOffsets.
-bool
-NeedsOffsetsCheck(const PackedSortedState& state) {
-    return state.part == SortedPart::Whole && state.has_offsets &&
-           !state.meta.exact_offsets && state.params.value_lookup &&
-           !state.validity->all();
-}
-
-template <typename T>
-const IndexStructure<T>*
-PackedNumericData(const PackedSortedState& state,
-                  const SortedMmapOwner* data_mapping) {
-    return data_mapping != nullptr
-               ? reinterpret_cast<const IndexStructure<T>*>(
-                     data_mapping->Data())
-               : static_cast<const IndexStructure<T>*>(state.data);
-}
-
-// Check a persisted numeric map loaded on the heap and fix it in place: a map
-// with a misplaced valid row is rebuilt, and in a map whose null rows hold
-// positions only those rows are reset to -1. Every null row of the published
-// map then holds -1, so a heap map is never flagged nulls_hold_positions.
-template <typename T>
-void
-CheckHeapOffsets(PackedSortedState& state,
-                 const SortedMmapOwner* data_mapping,
-                 const folly::CancellationToken& token) {
-    auto* offsets = state.offsets->data();
-    const auto check = CheckPersistedOffsets(
-        offsets, *state.validity, state.meta.index_length, token);
-    if (check.misplaced_valid != 0) {
-        StartOffsetsRebuild(state.meta, check.misplaced_valid, token);
-        RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
-                                   offsets,
-                                   *state.validity,
-                                   state.meta,
-                                   state.params,
-                                   token);
-    } else if (check.positioned_nulls != 0) {
-        ResetNullOffsets(offsets, *state.validity, token);
-    }
-}
-
-// Rebuild a mapped map in its local file through a shared writable mapping,
-// removed before returning.
-template <typename T>
-void
-RebuildOffsetsFile(PackedSortedState& state,
-                   const SortedMmapOwner* data_mapping,
-                   size_t misplaced,
-                   const folly::CancellationToken& token) {
-    const auto& file = *state.offsets_file;
-    StartOffsetsRebuild(state.meta, misplaced, token);
-    const auto fd = ::open(file.path.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        ThrowInfo(FileOpenFailed,
-                  "failed to open sorted reverse offsets {}: {}",
-                  file.path,
-                  std::strerror(errno));
-    }
-    storage::FileDescriptorGuard descriptor(fd);
-    auto* mapped = static_cast<char*>(::mmap(
-        nullptr, file.file_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-    if (mapped == MAP_FAILED) {
-        ThrowInfo(MmapError,
-                  "failed to map sorted reverse offsets {}: {}",
-                  file.path,
-                  std::strerror(errno));
-    }
-    storage::MappedRegionGuard guard(mapped, file.file_size);
-    // A rewrite that stops early, cancelled or failed, leaves a map that no
-    // load reads: the failed load's plan removes this file, and every load
-    // stages its own copy of the persisted entry. Nor would the map pass a
-    // check: until the last entry is written, some valid row holds -1 or the
-    // misplaced position it held before, and CheckPersistedOffsets counts
-    // either as misplaced.
-    RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
-                               reinterpret_cast<int32_t*>(mapped),
-                               *state.validity,
-                               state.meta,
-                               state.params,
-                               token);
-}
-
-// Map a persisted numeric map read-only for publication and, if `check`,
-// check it through that mapping. Only a map with a misplaced valid row is
-// opened for writing: the checked mapping is removed, the map is rebuilt in
-// its file, and the published mapping is created after the rewrite, because
-// whether a private mapping sees later writes to its file is unspecified. The
-// map stays file-backed either way. A map whose null rows hold positions
-// other than -1 is published as it is, read-only, with `nulls_hold_positions`
-// set; unlike a heap map, it is not written to reset those rows.
-template <typename T>
-std::shared_ptr<SortedMmapOwner>
-MapPackedOffsets(PackedSortedState& state,
-                 const SortedMmapOwner* data_mapping,
-                 bool check,
-                 const folly::CancellationToken& token,
-                 bool& nulls_hold_positions) {
-    const auto& file = *state.offsets_file;
-    auto region = MapSortedRegion(file);
-    if constexpr (!std::is_same_v<T, std::string_view>) {
-        if (check) {
-            const auto result = CheckPersistedOffsets(
-                reinterpret_cast<const int32_t*>(region.Data()),
-                *state.validity,
-                state.meta.index_length,
-                token);
-            if (result.misplaced_valid != 0) {
-                region = storage::MappedRegionGuard();
-                RebuildOffsetsFile<T>(
-                    state, data_mapping, result.misplaced_valid, token);
-                region = MapSortedRegion(file);
-            }
-            nulls_hold_positions =
-                result.misplaced_valid == 0 && result.positioned_nulls != 0;
-        }
-    }
-    return AdoptSortedMapping(std::move(region), file);
-}
-
-// Attach persisted auxiliary arrays directly; only missing arrays need a
-// payload scan to rebuild them before publication. A persisted numeric map
-// that needs it has already been checked (MapPackedOffsets,
-// CheckHeapOffsets).
-template <typename T, typename Cell>
-std::unique_ptr<Cell>
-FinishPackedSortedState(PackedSortedState& state,
-                        std::shared_ptr<SortedMmapOwner> data_mapping,
-                        std::shared_ptr<SortedMmapOwner> offsets_mapping,
-                        bool nulls_hold_positions,
-                        const folly::CancellationToken& token) {
-    constexpr bool string = std::is_same_v<T, std::string_view>;
-    typename SortedIndexStorage<T>::OpenArgs args;
-    if (state.part != SortedPart::Forward) {
-        if constexpr (string) {
-            if (state.data_file) {
-                args.storage.layout =
-                    SortedStringLayout::FromPackedMmap(std::move(data_mapping));
-            } else {
-                args.storage.layout = SortedStringLayout::FromPackedHeap(
-                    std::move(*state.string_data));
-            }
-        } else {
-            args.storage.size = state.meta.index_length;
-            if (state.data_file) {
-                auto owner = std::move(data_mapping);
-                args.storage.data =
-                    reinterpret_cast<const IndexStructure<T>*>(owner->Data());
-                args.storage.data_owner = owner;
-                args.storage.data_file_bytes = owner->MappedSize();
-            } else {
-                args.storage.data =
-                    static_cast<const IndexStructure<T>*>(state.data);
-                args.storage.data_owner = state.data_owner;
-                args.storage.data_heap_bytes = state.data_heap_bytes;
-            }
-        }
-    }
-    if (state.has_offsets) {
-        if (state.offsets_file) {
-            auto owner = std::move(offsets_mapping);
-            args.state.idx_to_offsets =
-                reinterpret_cast<const int32_t*>(owner->Data());
-            args.state.idx_to_offsets_owner = owner;
-            args.state.idx_to_offsets_file_bytes = owner->MappedSize();
-        } else {
-            args.state.idx_to_offsets = state.offsets->data();
-            args.state.idx_to_offsets_owner = state.offsets;
-            args.state.idx_to_offsets_heap_bytes =
-                state.offsets->capacity() * sizeof(int32_t);
-        }
-        args.state.idx_to_offsets_size = state.meta.count;
-        args.state.valid_bitset = state.validity;
-        args.state.nulls_hold_positions = nulls_hold_positions;
-    } else if (state.part == SortedPart::Keys) {
-        // The reverse map has its own cache cells. Never rebuild it from a
-        // partial posting stream.
-        if constexpr (string) {
-            if (args.storage.layout->UniqueCount() != state.meta.index_length) {
-                ThrowInfo(
-                    DataFormatBroken,
-                    "sorted dictionary length disagrees with block directory");
-            }
-        }
-    } else if constexpr (string) {
-        auto owner = std::make_shared<std::vector<int32_t>>(
-            args.storage.layout->BuildOffsets(state.meta.count));
-        args.state.idx_to_offsets = owner->data();
-        args.state.idx_to_offsets_size = owner->size();
-        args.state.idx_to_offsets_heap_bytes =
-            owner->capacity() * sizeof(int32_t);
-        args.state.idx_to_offsets_owner = owner;
-        args.state.valid_bitset = state.validity;
+// A forward block: its persisted map and validity, attached as they are.
+// Only the current builder writes blocked artifacts, with -1 for null rows.
+SortedForwardState
+FinishForwardState(PackedSortedState& state,
+                   std::shared_ptr<MappedLayoutFile> mapping) {
+    SortedForwardState forward;
+    if (mapping != nullptr) {
+        forward.idx_to_offsets =
+            reinterpret_cast<const int32_t*>(mapping->mapping.Data());
+        forward.idx_to_offsets_file_bytes = state.offsets_file->file_size;
+        forward.idx_to_offsets_owner = std::move(mapping);
     } else {
-        auto offsets = std::make_shared<std::vector<int32_t>>(state.meta.count);
-        args.state.valid_bitset =
-            std::make_shared<TargetBitmap>(RebuildNumericAux(args.storage.data,
-                                                             args.storage.size,
-                                                             state.meta.count,
-                                                             state.params,
-                                                             offsets->data(),
-                                                             token));
-        args.state.idx_to_offsets = offsets->data();
-        args.state.idx_to_offsets_size = offsets->size();
-        args.state.idx_to_offsets_heap_bytes =
-            offsets->capacity() * sizeof(int32_t);
-        args.state.idx_to_offsets_owner = std::move(offsets);
+        forward.idx_to_offsets = state.offsets->data();
+        forward.idx_to_offsets_heap_bytes =
+            state.offsets->capacity() * sizeof(int32_t);
+        forward.idx_to_offsets_owner = std::move(state.offsets);
     }
-    args.state.total_num_rows = state.meta.count;
-    args.state.value_type = state.params.value_type;
-    args.state.nested = state.meta.nested;
-    args.state.value_lookup = state.params.value_lookup;
-    return std::make_unique<Cell>(std::move(args));
+    MaskValidityTail(*state.validity);
+    forward.valid_bitset = std::move(state.validity);
+    return forward;
+}
+
+// Select the typed decoder for numeric and string value types.
+template <typename F>
+decltype(auto)
+DispatchSorted(DataType type, F&& function) {
+    if (IsStringDataType(type)) {
+        return function.template operator()<std::string_view>();
+    }
+    return sort_format::DispatchPackedNumeric(type, std::forward<F>(function));
 }
 
 }  // namespace
@@ -1130,10 +775,12 @@ FinishPackedSortedState(PackedSortedState& state,
 struct SortedIndexLoader::PreparedState {
     bool blocked{false};
     SortedPart part{SortedPart::Whole};
+    // The block of a blocked artifact this state loads.
     std::optional<size_t> block;
+    // Coordinates of the whole artifact, for a block.
     size_t projection_rows{0};
     RuntimeParams params;
-    NumericMeta meta;
+    SortedMeta meta;
 };
 
 SortedIndexLoader::SortedIndexLoader(OpenedIndexSource source,
@@ -1152,29 +799,12 @@ SortedIndexLoader::PreparePackedState(const storage::IndexEntryDirectory&,
     state.meta.count =
         ReadRequiredIndexMeta<size_t>(metadata, sort_format::kNumRows.data());
     CheckCount(state.meta.count);
-    state.meta.has_nested = metadata.contains(sort_format::kNested);
     state.meta.nested = ReadPackedFlag(metadata, sort_format::kNested);
     ResolveNested(state.meta, state.params.nested);
-    const bool string = IsStringDataType(state.params.value_type);
-    if (string) {
-        const auto it = metadata.find(sort_format::kVersion);
-        if (it == metadata.end() || !it->is_number_integer() || *it < 0 ||
-            *it > std::numeric_limits<uint32_t>::max()) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted string version must be a uint32 integer");
-        }
-        const auto version = it->get<uint32_t>();
-        if (!sort_format::IsSupportedStringVersion(version)) {
-            ThrowInfo(
-                Unsupported, "unsupported sorted string version {}", version);
-        }
-    } else {
-        state.meta.index_length = ReadRequiredIndexMeta<size_t>(
-            metadata, sort_format::kIndexLength.data());
-        CheckCount(state.meta.index_length);
-        state.meta.exact_offsets =
-            ReadPackedFlag(metadata, sort_format::kIdxToOffsetsExact);
-    }
+    DispatchSorted(state.params.value_type, [&]<typename T>() {
+        SortedFormat<T>::ReadPackedMeta(metadata, state.meta);
+    });
+    CheckCount(state.meta.index_length);
     return state;
 }
 
@@ -1199,7 +829,6 @@ SortedIndexLoader::Create(OpenedIndexSource source,
                     "sorted block value type disagrees with field metadata");
             }
             state->meta.count = ReadBlockCount(metadata, sort_format::kNumRows);
-            state->meta.has_nested = true;
             state->meta.nested = ReadRequiredIndexMeta<bool>(
                 metadata, sort_format::kNested.data());
             ResolveNested(state->meta, state->params.nested);
@@ -1220,13 +849,11 @@ SortedIndexLoader::Create(OpenedIndexSource source,
         UsesBlockedFormat(nullptr, loader->options_.params);
         const auto& legacy = std::get<LegacyIndexSource>(*loader->source_);
         state->params = ParseRuntimeParams(loader->options_.params);
-        if (IsStringDataType(state->params.value_type)) {
-            static_cast<CommonMeta&>(state->meta) =
-                co_await ReadStringMeta(legacy.use_async, *legacy.source);
-        } else {
-            state->meta =
-                co_await ReadNumericMeta(legacy.use_async, *legacy.source);
-        }
+        state->meta = co_await DispatchSorted(
+            state->params.value_type, [&]<typename T>() {
+                return SortedFormat<T>::ReadLegacyMeta(legacy.use_async,
+                                                       *legacy.source);
+            });
         ResolveNested(state->meta, state->params.nested);
         CheckCount(state->meta.count);
         CheckCount(state->meta.index_length);
@@ -1459,13 +1086,21 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
             size.encrypted |=
                 std::holds_alternative<storage::EncryptedEntrySource>(
                     entry.source);
+            // index_data streams into the layout: async reads hold each
+            // slice until its turn to be consumed.
             reads.AddEntry(
-                entry, use_async, !use_async || options_.enable_mmap);
+                entry, use_async, key || !use_async || options_.enable_mmap);
         }
+        // A key block becomes a layout: in a local file on mmap loads, on
+        // the heap otherwise. Until the layout is finished, its keys and
+        // rows sit in heap vectors of about the same size.
+        const auto layout = static_cast<int64_t>(
+            key ? SortedKeyBlockBytesBound<T>(count, data) : 0);
         if (options_.enable_mmap) {
-            size.largest_file = std::max(data, offsets);
+            size.largest_file = static_cast<int64_t>(offsets);
         }
-        const auto payload = static_cast<int64_t>(data + offsets);
+        size.staging = layout;
+        const auto payload = static_cast<int64_t>(offsets) + layout;
         size.resident =
             options_.enable_mmap
                 ? cachinglayer::ResourceUsage{static_cast<int64_t>(
@@ -1480,7 +1115,7 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
             if (directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)) {
                 const auto& entry =
                     directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME);
-                size.staging = entry.plaintext_size;
+                size.staging += entry.plaintext_size;
                 size.encrypted |=
                     std::holds_alternative<storage::EncryptedEntrySource>(
                         entry.source);
@@ -1598,22 +1233,9 @@ SortedIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<SortedIndexStorage<T>>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kSort, files, opts);
-            std::unique_ptr<SortedIndexStorage<T>> storage;
-            if constexpr (std::is_same_v<T, std::string_view>) {
-                storage = std::make_unique<SortedIndexStorage<T>>(
-                    co_await LoadStringState(use_async,
-                                             files,
-                                             opts,
-                                             prepared.meta,
-                                             prepared.params));
-            } else {
-                storage = std::make_unique<SortedIndexStorage<T>>(
-                    co_await LoadNumericState<T>(use_async,
-                                                 files,
-                                                 opts,
-                                                 prepared.meta,
-                                                 prepared.params));
-            }
+            auto storage = std::make_unique<SortedIndexStorage<T>>(
+                co_await LoadLegacyState<T>(
+                    use_async, files, opts, prepared.meta, prepared.params));
             storage->json_exists =
                 co_await LoadJsonExists(use_async,
                                         std::move(projection),
@@ -1629,12 +1251,9 @@ SortedIndexLoader::Load(milvus::OpContext* context,
                         const IndexCacheConfig& cache) {
     AssertInfo(source_.has_value(),
                "cached sorted construction consumed this loader");
-    if (IsStringDataType(state_->params.value_type)) {
-        return LoadTyped<std::string_view>(context, cache);
-    }
-    return sort_format::DispatchPackedNumeric(
-        state_->params.value_type,
-        [&]<typename T>() { return LoadTyped<T>(context, cache); });
+    return DispatchSorted(state_->params.value_type, [&]<typename T>() {
+        return LoadTyped<T>(context, cache);
+    });
 }
 
 ReaderCaps
@@ -1669,7 +1288,7 @@ SortedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     auto state = std::make_shared<PackedSortedState>();
     state->params = cached->params;
     state->meta = cached->meta;
-    const bool string = IsStringDataType(state->params.value_type);
+    state->part = cached->part;
     auto entry_name = [&](std::string_view base) {
         return cached->block ? sort_format::BlockEntry(*cached->block, base)
                              : std::string(base);
@@ -1677,31 +1296,14 @@ SortedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     const auto data_name = entry_name(sort_format::kIndexData);
     const auto validity_name = entry_name(sort_format::kValidBitset);
     const auto offsets_name = entry_name(sort_format::kIdxToOffsets);
-    state->part = cached->part;
     const bool keys = state->part == SortedPart::Keys;
     const bool forward = state->part == SortedPart::Forward;
-    state->has_offsets = directory.HasEntry(offsets_name);
+    const bool has_offsets = directory.HasEntry(offsets_name);
     const bool has_validity = directory.HasEntry(validity_name);
-    const bool whole = state->part == SortedPart::Whole;
-    if ((keys && (state->has_offsets || has_validity)) ||
-        (forward && (!state->has_offsets || !has_validity)) ||
-        (whole &&
-         (string ? !has_validity : has_validity != state->has_offsets))) {
+    if ((keys && (has_offsets || has_validity)) ||
+        (forward && (!has_offsets || !has_validity))) {
         ThrowInfo(DataFormatBroken,
                   "sorted V3 auxiliary entries are inconsistent");
-    }
-    state->data_bytes = forward ? 0 : directory.At(data_name).plaintext_size;
-    if (!string) {
-        const auto expected = sort_format::DispatchPackedNumeric(
-            state->params.value_type, [&]<typename T>() {
-                return CheckedMultiply(state->meta.index_length,
-                                       sizeof(IndexStructure<T>),
-                                       "numeric data");
-            });
-        if (state->data_bytes != expected) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted numeric data size disagrees with metadata");
-        }
     }
     IndexLoadPlan plan;
     plan.load_context = state;
@@ -1717,73 +1319,65 @@ SortedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                                            plan,
                                            state->projection_rows);
     }
+    // Forward blocks persist validity in whole words for every value type.
+    size_t validity_bytes = (state->meta.count + 63) / 64 * sizeof(uint64_t);
     if (!forward) {
-        if (opts.enable_mmap && state->data_bytes != 0) {
-            state->data_file =
-                PlanSortedFile(plan, data_name, state->data_bytes, opts);
-        } else {
-            if (string) {
-                state->string_data =
-                    std::make_shared<std::vector<uint8_t>>(state->data_bytes);
-                state->data = state->string_data->data();
-                state->data_owner = state->string_data;
-                state->data_heap_bytes = state->string_data->capacity();
-            } else {
-                sort_format::DispatchPackedNumeric(
-                    state->params.value_type, [&]<typename T>() {
-                        auto owner =
-                            std::make_shared<std::vector<IndexStructure<T>>>(
-                                state->meta.index_length);
-                        state->data = owner->data();
-                        state->data_heap_bytes =
-                            owner->capacity() * sizeof(IndexStructure<T>);
-                        state->data_owner = std::move(owner);
-                    });
+        const auto data_bytes = directory.At(data_name).plaintext_size;
+        DispatchSorted(state->params.value_type, [&]<typename T>() {
+            using Format = SortedFormat<T>;
+            if (!keys) {
+                Format::CheckEntries(has_validity, has_offsets);
+                validity_bytes = Format::ValidityBytes(state->meta.count);
             }
-            plan.entries.push_back(
-                {std::string(data_name),
-                 storage::MemoryEntryTarget{state->data_owner,
-                                            static_cast<uint8_t*>(state->data),
-                                            state->data_bytes}});
-        }
-    }
-    if (has_validity) {
-        state->validity =
-            std::make_shared<TargetBitmap>(state->meta.count, false);
-        const auto bytes = string && !forward
-                               ? (state->meta.count + 7) / 8
-                               : state->validity->size_in_bytes();
-        if (directory.At(validity_name).plaintext_size != bytes) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted validity size disagrees with row count");
-        }
+            Format::CheckData(state->meta, data_bytes);
+            // A key block holds postings of the artifact's rows.
+            state->stream = std::make_shared<LayoutStream<T>>(
+                state->projection_rows,
+                data_bytes,
+                keys ? KeyBlockOptions<T>(opts)
+                     : LayoutOptions<T>(state->params, opts));
+        });
         plan.entries.push_back(
-            {std::string(validity_name),
-             storage::MemoryEntryTarget{
-                 state->validity,
-                 reinterpret_cast<uint8_t*>(state->validity->data()),
-                 bytes}});
+            {data_name, storage::StreamEntryTarget{state->stream, data_bytes}});
     }
-    if (state->has_offsets) {
+    if (has_offsets) {
         const auto bytes = CheckedMultiply(
             state->meta.count, sizeof(int32_t), "reverse offsets");
         if (directory.At(offsets_name).plaintext_size != bytes) {
             ThrowInfo(DataFormatBroken,
                       "sorted reverse-offset size disagrees with row count");
         }
-        if (opts.enable_mmap && bytes != 0) {
-            state->offsets_file =
-                PlanSortedFile(plan, offsets_name, bytes, opts);
-        } else {
-            state->offsets =
-                std::make_shared<std::vector<int32_t>>(state->meta.count);
-            plan.entries.push_back(
-                {std::string(offsets_name),
-                 storage::MemoryEntryTarget{
-                     state->offsets,
-                     reinterpret_cast<uint8_t*>(state->offsets->data()),
-                     bytes}});
+        // A whole artifact's layout maps rows itself, so its stored map is
+        // checked but not read. A forward block is that map.
+        if (forward) {
+            if (opts.enable_mmap && bytes != 0) {
+                state->offsets_file =
+                    PlanSortedFile(plan, offsets_name, bytes, opts);
+            } else {
+                state->offsets =
+                    std::make_shared<std::vector<int32_t>>(state->meta.count);
+                plan.entries.push_back(
+                    {offsets_name,
+                     storage::MemoryEntryTarget{
+                         state->offsets,
+                         reinterpret_cast<uint8_t*>(state->offsets->data()),
+                         bytes}});
+            }
         }
+    }
+    if (has_validity) {
+        state->validity =
+            std::make_shared<TargetBitmap>(state->meta.count, false);
+        if (directory.At(validity_name).plaintext_size != validity_bytes) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted validity size disagrees with row count");
+        }
+        plan.entries.push_back(
+            {validity_name,
+             storage::MemoryEntryTarget{
+                 state->validity,
+                 reinterpret_cast<uint8_t*>(state->validity->data()),
+                 validity_bytes}});
     }
     return plan;
 }
@@ -1795,50 +1389,54 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                        bool use_async) {
     const auto state =
         std::any_cast<std::shared_ptr<PackedSortedState>>(plan.load_context);
-    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto token = LoadCancellationToken(
-        opts, co_await folly::coro::co_current_cancellation_token);
-    constexpr bool string = std::is_same_v<T, std::string_view>;
-    const bool check_offsets = !string && NeedsOffsetsCheck(*state);
-    bool nulls_hold_positions = false;
-    std::shared_ptr<SortedMmapOwner> data_mapping;
-    std::shared_ptr<SortedMmapOwner> offsets_mapping;
-    if (state->data_file || state->offsets_file) {
-        auto local_io = [&] {
-            if (state->data_file)
-                data_mapping = MapSortedTarget(*state->data_file);
-            // Checking a mapped map reads its local file, so it runs with the
-            // other local file work.
-            if (state->offsets_file)
-                offsets_mapping = MapPackedOffsets<T>(*state,
-                                                      data_mapping.get(),
-                                                      check_offsets,
-                                                      token,
-                                                      nulls_hold_positions);
-        };
-        if (use_async) {
-            co_await storage::RunLocalFileIOAsync(local_io, priority);
+    std::unique_ptr<Cell> cell;
+    if constexpr (std::is_same_v<Cell, SortedIndexStorage<T>>) {
+        AssertInfo(state->part == SortedPart::Whole,
+                   "sorted block loaded as a whole index");
+        if (state->validity != nullptr) {
+            MaskValidityTail(*state->validity);
+        }
+        auto stream = std::move(state->stream);
+        cell = std::make_unique<SortedIndexStorage<T>>(
+            MakeOpenArgs<T>(static_cast<LayoutStream<T>&>(*stream).Finish(),
+                            state->params,
+                            state->meta,
+                            state->validity));
+    } else {
+        cell = std::make_unique<Cell>();
+        if (state->part == SortedPart::Keys) {
+            auto stream = std::move(state->stream);
+            auto built = static_cast<LayoutStream<T>&>(*stream).Finish();
+            stream.reset();
+            if constexpr (std::is_same_v<T, std::string_view>) {
+                if (built.layout->UniqueCount() != state->meta.index_length) {
+                    ThrowInfo(DataFormatBroken,
+                              "sorted dictionary length disagrees with block "
+                              "directory");
+                }
+            }
+            cell->values.emplace(std::move(built.layout));
         } else {
-            local_io();
+            AssertInfo(state->part == SortedPart::Forward,
+                       "whole sorted index loaded as a block");
+            std::shared_ptr<MappedLayoutFile> mapping;
+            if (state->offsets_file) {
+                auto map = [&] {
+                    mapping = MapSortedTarget(*state->offsets_file);
+                };
+                if (use_async) {
+                    co_await storage::RunLocalFileIOAsync(
+                        map, milvus::ResolveLoadPriority(opts.op_ctx));
+                } else {
+                    map();
+                }
+            }
+            cell->state = FinishForwardState(*state, std::move(mapping));
         }
     }
-    if constexpr (string) {
-        if (state->part == SortedPart::Whole && state->meta.count % 8 != 0) {
-            auto* bytes = reinterpret_cast<uint8_t*>(state->validity->data());
-            bytes[state->meta.count / 8] &=
-                static_cast<uint8_t>((1u << (state->meta.count % 8)) - 1u);
-        }
-    } else if (check_offsets && !state->offsets_file) {
-        CheckHeapOffsets<T>(*state, data_mapping.get(), token);
-    }
-    auto storage = FinishPackedSortedState<T, Cell>(*state,
-                                                    std::move(data_mapping),
-                                                    std::move(offsets_mapping),
-                                                    nulls_hold_positions,
-                                                    token);
-    storage->json_exists = FinishPackedJsonExists(std::move(state->projection),
-                                                  state->projection_rows);
-    co_return storage;
+    cell->json_exists = FinishPackedJsonExists(std::move(state->projection),
+                                               state->projection_rows);
+    co_return cell;
 }
 
 namespace {

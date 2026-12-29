@@ -971,7 +971,7 @@ class BlockedSortedReader final
     // Charge only the unmarked portion of a run. Extending an already
     // deferred interval does not require another pass over the rows.
     bool
-    ScanPays(const sorted_reader_detail::SortedStorageView<T>& values,
+    ScanPays(const sorted_reader_detail::SortedKeyBlock<T>& values,
              size_t first,
              size_t end,
              size_t scans) const {
