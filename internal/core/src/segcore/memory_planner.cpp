@@ -121,7 +121,8 @@ ReadFileRowGroupBlock(
     const std::shared_ptr<milvus_storage::PreparedParquetFile>& file,
     int64_t rg_offset,
     int64_t rg_count,
-    int64_t reader_memory_limit) {
+    int64_t reader_memory_limit,
+    OpContext* ctx = nullptr) {
     ARROW_ASSIGN_OR_RAISE(
         auto reader,
         file->MakeReader(nullptr,
@@ -133,6 +134,9 @@ ReadFileRowGroupBlock(
     tables.reserve(rg_count);
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
+        if (ctx) {
+            CheckCancellation(ctx, -1, "ReadFileRowGroupBlock");
+        }
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));
     }
@@ -348,6 +352,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
 
 bool
 TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,
@@ -356,6 +361,8 @@ TryReadGrowingRowGroups(
         return false;
     }
     constexpr size_t kMaxConcurrentFiles = 4;
+    AssertInfo(paths.size() == files.size(),
+               "[StorageV2] Prepared files must match binlog paths");
     // Keep the existing block splitter for large, unknown or multi-group files.
     for (const auto& file : files) {
         const auto& groups = file->row_group_metadata();
@@ -395,12 +402,12 @@ TryReadGrowingRowGroups(
                     auto worker_release = std::move(release);
                     check_cancel();
                     auto tables =
-                        ReadFileRowGroupBlock(files[index], 0, 1, bytes);
+                        ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
                     if (!tables.ok()) {
                         ThrowInfo(
                             storage::ArrowStatusToErrorCode(tables.status()),
                             "[StorageV2] Failed to read growing file {}: {}",
-                            index,
+                            paths[index],
                             tables.status().ToString());
                     }
                     check_cancel();

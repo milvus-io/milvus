@@ -72,6 +72,7 @@ struct RowGroupBlock {
 // only for the call. False selects the existing reader without issuing any I/O.
 bool
 TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,

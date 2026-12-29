@@ -1559,8 +1559,11 @@ SegmentGrowingImpl::load_column_group_data_internal(
         auto append = [&](FieldId id, FieldDataPtr data) {
             field_data_map[id].push_back(std::move(data));
         };
-        if (TryReadGrowingRowGroups(
-                prepared_files, infos.load_priority, op_ctx, consume)) {
+        if (TryReadGrowingRowGroups(insert_files,
+                                    prepared_files,
+                                    infos.load_priority,
+                                    op_ctx,
+                                    consume)) {
             for (auto& values : by_file) {
                 for (auto& [id, data] : values) {
                     append(id, std::move(data));
