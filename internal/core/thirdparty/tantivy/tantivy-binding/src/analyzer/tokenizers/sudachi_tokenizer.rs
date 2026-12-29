@@ -18,6 +18,7 @@ use sudachi::error::SudachiError;
 use tantivy::tokenizer::Token;
 use unicode_normalization::UnicodeNormalization;
 
+use super::chunks::{packed_len, Limit};
 use super::morphology::{resource_dir, Morphology};
 use super::sudachi_plugins::{ConfiguredDictionary, InputNormalization};
 use super::sudachi_user_dictionary;
@@ -251,25 +252,6 @@ impl SudachiTokenizer {
     }
 }
 
-// Sudachi.rs 0.7.0 limits the original input to u16::MAX / 4 * 3 bytes.
-// The separate character cap bounds the lattice even for all-ASCII input.
-const MAX_INPUT_BYTES: usize = 49_149;
-const MAX_CHUNK_CHARS: usize = 32_768;
-
-fn chunk_len(text: &str) -> usize {
-    if text.len() <= MAX_CHUNK_CHARS {
-        return text.len();
-    }
-    let mut end = text.len().min(MAX_INPUT_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end]
-        .char_indices()
-        .nth(MAX_CHUNK_CHARS)
-        .map_or(end, |(offset, _)| offset)
-}
-
 // Keep diagnostics independent of the input and the backend's error payload.
 #[derive(Debug)]
 pub(super) enum ChunkError {
@@ -295,7 +277,7 @@ pub(super) fn analyze_chunks(
     let mut position = 0;
     while base < text.len() {
         let remaining = &text[base..];
-        let mut len = chunk_len(remaining);
+        let mut len = Limit::SUDACHI.chunk_len(remaining);
         let checkpoint = tokens.len();
         loop {
             let chunk = &remaining[..len];
@@ -308,11 +290,12 @@ pub(super) fn analyze_chunks(
             };
             tokens.truncate(checkpoint);
             // Normalization can expand a bounded input beyond u16::MAX.
-            // Retry half the characters and leave the suffix for the next pass.
+            // Repack with half the character budget. Advance only by the
+            // successful prefix so the next pass includes the whole suffix.
             if matches!(error, ChunkError::InputTooLong) {
                 let half = chunk.chars().count() / 2;
                 if half > 0 {
-                    len = chunk.char_indices().nth(half).unwrap().0;
+                    len = packed_len(chunk, chunk.char_indices().nth(half).unwrap().0);
                     continue;
                 }
             }
@@ -563,46 +546,28 @@ mod tests {
     }
 
     #[test]
-    fn chunking_preserves_words_until_a_limit_is_reached() {
-        for text in [
-            "東京 ".repeat(3333) + "大阪",
-            "hello ".repeat(1666) + "Milvus",
-            "a".repeat(32_768),
-            "字".repeat(16_383),
-            "あ".repeat(10_000) + &"x".repeat(19_149),
-        ] {
-            assert_eq!(chunk_len(&text), text.len());
-        }
-        assert_eq!(chunk_len(&"a".repeat(32_769)), 32_768);
-        assert_eq!(chunk_len(&("a".repeat(32_767) + "中Z")), 32_770);
-        assert_eq!(chunk_len(&"é".repeat(24_575)), 49_148);
-        assert_eq!(chunk_len(&"字".repeat(16_384)), 49_149);
-        assert_eq!(chunk_len(&"𠮷".repeat(12_288)), 49_148);
-        assert_eq!(chunk_len(&("字".repeat(16_382) + "𠮷")), 49_146);
-    }
-
-    #[test]
-    fn chunking_ignores_sentence_boundaries_and_whitespace() {
-        let text = "a".repeat(20_000) + "。next " + &"b".repeat(20_000);
-        assert_eq!(text[..chunk_len(&text)].chars().count(), 32_768);
-        let text = "a".repeat(32_764) + " Milvus";
-        assert_eq!(chunk_len(&text), 32_768);
-        assert_eq!(&text[chunk_len(&text)..], "vus");
-        let text = "猫".repeat(16_381) + "　大阪";
-        assert_eq!(chunk_len(&text), 49_149);
-        assert_eq!(&text[chunk_len(&text)..], "阪");
-    }
-
-    #[test]
-    fn chunking_always_makes_progress_on_utf8() {
-        let input = format!("{}。{}", "𠮷".repeat(9000), "字".repeat(22000));
-        let mut text = input.as_str();
-        assert_eq!(chunk_len(text), 49_149);
-        while !text.is_empty() {
-            let n = chunk_len(text);
-            assert!(n > 0 && n <= 49_149);
-            assert!(text[..n].chars().count() <= 32_768);
-            text = &text[n..];
+    fn chunk_retry_rolls_back_and_repacks_the_unconsumed_suffix() {
+        let text = "猫。𠮷大阪京都";
+        let tokens = analyze_chunks(text, |part, base, tokens, position| {
+            tokens.push(Token {
+                text: part.to_owned(),
+                offset_from: base,
+                offset_to: base + part.len(),
+                position,
+                position_length: 1,
+            });
+            if part == text {
+                return Err(ChunkError::InputTooLong);
+            }
+            Ok(position + 1)
+        })
+        .unwrap();
+        assert_eq!(tokens.len(), 2);
+        for (i, expected) in ["猫。", "𠮷大阪京都"].iter().enumerate() {
+            let token = &tokens[i];
+            assert_eq!(token.position, i);
+            assert_eq!(token.text, *expected);
+            assert_eq!(&text[token.offset_from..token.offset_to], *expected);
         }
     }
 

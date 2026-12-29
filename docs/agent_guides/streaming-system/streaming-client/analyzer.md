@@ -32,9 +32,13 @@ terms. The position calculation matches the legacy Tantivy implementation,
 including repeated terms and stop-word position gaps. A missing term yields
 `is_match=false, slop=-1`; empty query or empty batch yields an empty result.
 Analyzer construction and resource loading failures return a business
-Status. Sudachi splits long inputs at 32,768 Unicode scalar values or
-49,149 UTF-8 bytes, whichever comes first. It retries an oversized chunk
-with a shorter prefix before applying the tokenizer's error policy.
+Status. Sudachi limits each chunk to 32,768 Unicode scalar values and
+49,149 UTF-8 bytes. Kiwi and Lindera use 65,530 UTF-8 bytes. Only over-limit
+inputs need packing. Keep separators (`。`, `、`, `！`, `？` and Unicode whitespace)
+and group consecutive units up to the limit. Hard-cut only an oversized
+unit at a UTF-8 boundary. Lindera runs its configured sentence split before
+packing. Sudachi retries length errors with a smaller budget. The caller
+sees one token stream with original offsets and no artificial position gaps.
 
 `function.analyzer.on_error` in `milvus.yaml` controls Lindera, Sudachi and
 Kiwi across the process. The default `panic` can abort the process if an

@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tantivy::tokenizer::Token;
 
+use super::chunks::{chunks, Limit};
 use super::morphology::{resource_dir, Morphology};
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError::InternalError};
@@ -426,23 +427,9 @@ impl Morphology for KiwiTokenizer {
         let mut out = Vec::new();
         let mut position = 0;
         let mut base = 0;
-        while base < text.len() {
-            let rest = &text[base..];
-            // A single numeric term may span the whole chunk. Bound both
-            // Kiwi's u16 length and the (slightly smaller) postings limit.
-            let mut end = rest.len().min(tantivy::tokenizer::MAX_TOKEN_LEN);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end < rest.len() {
-                if let Some(split) = rest[..end].rfind(char::is_whitespace) {
-                    if split >= end / 2 {
-                        end = split;
-                    }
-                }
-            }
-            self.chunk(&rest[..end], base, &mut position, &mut out)?;
-            base += end;
+        for chunk in chunks(text, Limit::INDEX) {
+            self.chunk(chunk, base, &mut position, &mut out)?;
+            base += chunk.len();
         }
         Ok(out)
     }

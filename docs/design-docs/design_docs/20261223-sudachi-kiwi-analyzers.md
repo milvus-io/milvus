@@ -281,18 +281,27 @@ analyzer construction, including cache hits.
    not. Input normalization expansions may share a source span. An outer
    mapping char filter remaps offsets to the original string once.
 
-   Sudachi takes the longest prefix that fits both 32,768 Unicode scalar
-   values and the library's 49,149-byte UTF-8 input limit. It cuts at that
-   character boundary regardless of punctuation or whitespace and continues
-   with the suffix. If input rewriting exceeds the library's internal limit,
-   the tokenizer halves the character count and retries the prefix until
-   it succeeds or only one character remains. A word spanning a cut can be
-   indexed as separate terms. Kiwi's separate byte budget accounts for the
-   postings limit.
-4. V5 and V7 use the same per-value token stream. Both tokenizers finish
-   analysis before exposing tokens. Sudachi retries recoverable input length
-   errors before applying the [runtime error policy](#runtime-error-policy).
-   A successful hard cut preserves byte offsets and adds no position gap.
+   Sudachi, Kiwi and Lindera share the same packing rule for long input.
+   Sudachi accepts up to 32,768 Unicode scalar values and 49,149 UTF-8 bytes
+   per chunk. Kiwi and Lindera use 65,530 UTF-8 bytes. Values within budget
+   pass through unchanged. For longer input, split after `。`, `、`, `！`, `？`
+   or Unicode whitespace and pack as many consecutive units as fit. Keep
+   every delimiter. Only a unit that exceeds the limit on its own needs a
+   hard cut at a UTF-8 character boundary. Its remainder can share the next
+   chunk with following units. This uses borrowed slices of the input.
+
+   Lindera applies its existing `sentence_split_chars` first, then packs
+   each overlong sentence. With an empty list, packing applies to the whole
+   value. When Sudachi reports that input rewriting exceeded its internal
+   limit, halve the character budget and retry the prefix using the same
+   packing rule. A failed attempt contributes no tokens. Continue at the
+   first unconsumed byte after a successful retry.
+4. V5 and V7 use the same per-value token stream. All three tokenizers finish
+   analysis before exposing tokens. They append tokens in order with byte
+   offsets relative to the original value. Chunk boundaries add no position
+   gap. Hard cuts can still split a word into separate terms. A failure in
+   any chunk follows the [runtime error policy](#runtime-error-policy) for
+   the entire value.
    The writer stores no tokenizer error state across threads. Storage and
    index commit errors still propagate.
 5. The gRPC tokenizer retains its existing fallback. An RPC failure emits
@@ -524,9 +533,12 @@ The analyzer JSON follows normal collection DDL and WAL replication.
 Provisioning assets is cluster-local. CDC does not transfer the models.
 Upgrade and provision all participants before using either name. Older
 binaries cannot serve a schema using an unknown tokenizer. Before rollback,
-move traffic back to a compatible schema. Rebuild text and BM25 data when
-changing tokenization. Existing analyzers and their stored data do not need
-migration.
+move traffic back to a compatible schema.
+
+The packing rule also applies to existing fields after upgrade. Long
+values can produce different terms near a changed cut. Compare affected
+values before mixing writes and queries across versions. Regenerate BM25
+vectors and rebuild text indexes if their tokenization changes.
 
 ## Test plan
 
@@ -540,8 +552,8 @@ export MILVUS_KIWI_TEST_MODEL="$DICT_ROOT/kiwi/0.26.0"
 # This directory must contain the prebuilt lindera/lindera-ipadic dictionary.
 export MILVUS_TEST_LINDERA_ROOT="$DICT_ROOT"
 cd internal/core/thirdparty/tantivy/tantivy-binding
-cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
-cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
+cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 --skip configured_sudachi_versions_coexist chunks::tests lindera_chunks_preserve_offsets sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 --skip configured_sudachi_versions_coexist chunks::tests lindera_chunks_preserve_offsets sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
 ```
 
 Set `MILVUS_TEST_ASSET_ARCHIVES` to a directory containing the original
@@ -564,7 +576,8 @@ hits, resource replacement, and index reopens for V5 and V7. Ordinary
 
 Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
 affix grouping, missing and corrupt assets, raw and normalized
-text, emoji, input expansion, long tokens, Sudachi length retries,
+text, emoji, input expansion, chunk packing, cross-chunk phrase matches,
+long tokens, Sudachi length retries,
 default panics in Rust, whole-value fallback on chunk failures, continued
 writes with `function.analyzer.on_error` set to `empty`, policy refresh on
 existing analyzers and clones, the native token view, nested

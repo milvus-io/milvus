@@ -17,6 +17,7 @@ use lindera::token_filter::BoxTokenFilter as LTokenFilter;
 use lindera::dictionary::{load_user_dictionary_from_csv, Dictionary, UserDictionary};
 use lindera_dictionary::viterbi::Lattice;
 
+use super::chunks::{chunks, Limit};
 use crate::analyzer::dict::lindera::load_dictionary_from_kind;
 use crate::analyzer::options::{
     get_lindera_download_url, get_options, FileResourcePathHelper, DEFAULT_DICT_PATH_KEY,
@@ -69,8 +70,12 @@ impl LinderaSegmenter {
         let mut position = 0_usize;
         let mut byte_position = 0_usize;
 
-        for sentence in text.split_inclusive(|ch| self.sentence_split_chars.as_ref().contains(&ch))
-        {
+        // Each configured sentence starts with a fresh budget. With no
+        // delimiters, the same bound applies to the entire input.
+        let sentences = text
+            .split_inclusive(|ch| self.sentence_split_chars.contains(&ch))
+            .flat_map(|sentence| chunks(sentence, Limit::INDEX));
+        for sentence in sentences {
             if sentence.is_empty() {
                 continue;
             }
@@ -641,6 +646,60 @@ mod tests {
                 assert!(!clean.advance());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires MILVUS_TEST_LINDERA_ROOT with an installed IPADIC dictionary"]
+    fn lindera_chunks_preserve_offsets_and_sentence_rules() {
+        use super::{chunks, Limit, LinderaSegmenter};
+        use lindera::dictionary::load_dictionary_from_path;
+
+        let root = std::path::PathBuf::from(std::env::var_os("MILVUS_TEST_LINDERA_ROOT").unwrap());
+        let dictionary = load_dictionary_from_path(&root.join("lindera/lindera-ipadic")).unwrap();
+        let mut tokenizer = LinderaTokenizer::from_segmenter(LinderaSegmenter::new(
+            lindera::mode::Mode::Normal,
+            Arc::new(dictionary),
+            None,
+            vec![],
+        ));
+        assert_eq!(tokenizer.token_stream("東京").tokens[0].text, "東京");
+
+        // IPADIC groups an uninterrupted ASCII run into one unknown word.
+        // A hard cut must bound that word even with sentence_split_chars=[].
+        let run = "q".repeat(tantivy::tokenizer::MAX_TOKEN_LEN + 1);
+        let text = format!("東京。{run} 東京");
+        let tokens = tokenizer.token_stream(&text).tokens;
+        let mut offset = 0;
+        for (position, token) in tokens.iter().enumerate() {
+            assert_eq!(token.position, position);
+            assert_eq!(token.byte_start, offset);
+            assert_eq!(token.text, &text[offset..token.byte_end]);
+            offset = token.byte_end;
+        }
+        assert_eq!(offset, text.len());
+        let mut boundary = 0;
+        for chunk in chunks(&text, Limit::INDEX) {
+            boundary += chunk.len();
+            assert!(tokens.iter().any(|t| t.byte_end == boundary));
+        }
+
+        // A custom sentence boundary takes precedence at any input length.
+        tokenizer.segmenter.sentence_split_chars = Arc::from(['東']);
+        for input in ["東京", text.as_str()] {
+            let tokens = tokenizer.token_stream(input).tokens;
+            assert_eq!(tokens[0].text, "東");
+            assert_eq!(tokens[1].text, "京");
+            assert_eq!(tokens.last().unwrap().text, "京");
+        }
+
+        // A whole-input hard cut would split 東京 between its two characters.
+        tokenizer.segmenter.sentence_split_chars = Arc::from(['|']);
+        let text = "q".repeat(tantivy::tokenizer::MAX_TOKEN_LEN - 4) + "|東京";
+        let tokens = tokenizer.token_stream(&text).tokens;
+        let last = tokens.last().unwrap();
+        assert_eq!(last.text, "東京");
+        assert_eq!(last.byte_start, text.len() - "東京".len());
+        assert_eq!(last.byte_end, text.len());
     }
 
     #[test]
