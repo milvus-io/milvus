@@ -32,12 +32,12 @@ func TestQueryViewConfiguration(t *testing.T) {
 	p := &params.QueryViewCfg
 	yaml := NewBaseTableFromYamlOnly("milvus.yaml")
 	t.Cleanup(yaml.mgr.Close)
-	require.Equal(t, "500ms", yaml.Get(p.CohortPromoteTimeout.Key))
-	require.Equal(t, "500ms", p.CohortPromoteTimeout.DefaultValue)
+	require.Equal(t, "10s", yaml.Get(p.CohortPromoteTimeout.Key))
+	require.Equal(t, "10s", p.CohortPromoteTimeout.DefaultValue)
 	require.NoError(t, params.Save(p.CohortPromoteTimeout.Key, "0"))
 	require.Zero(t, p.CohortPromoteTimeout.GetAsDurationByParse())
-	require.Equal(t, "2s", yaml.Get(p.NonEquivalentCohortPromoteTimeout.Key))
-	require.Equal(t, "2s", p.NonEquivalentCohortPromoteTimeout.DefaultValue)
+	require.Equal(t, "30s", yaml.Get(p.NonEquivalentCohortPromoteTimeout.Key))
+	require.Equal(t, "30s", p.NonEquivalentCohortPromoteTimeout.DefaultValue)
 	require.NoError(t, params.Save(p.NonEquivalentCohortPromoteTimeout.Key, "0"))
 	require.Zero(t, p.NonEquivalentCohortPromoteTimeout.GetAsDurationByParse())
 	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
@@ -59,8 +59,8 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, int64(64*1024), p.LogicalSizeBytesPerUnit.GetAsSize())
 	require.Equal(t, int64(100000), p.BalancerTargetLogicalSizePerNode.GetAsInt64())
 	defaults := map[string]string{
-		"nonEquivalentCohortPromoteTimeout":                "2s",
-		"cohortPromoteTimeout":                             "500ms",
+		"nonEquivalentCohortPromoteTimeout":                "30s",
+		"cohortPromoteTimeout":                             "10s",
 		"handoffPolicy.mirroringLinear.mirrorDuration":     "30s",
 		"handoffPolicy.mirroringLinear.mirrorRatio":        "0.01",
 		"handoffPolicy.mirroringLinear.linearDuration":     "30s",

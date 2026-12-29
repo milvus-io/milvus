@@ -293,8 +293,8 @@ generation, excluding suspended replicas. At first Ready, peers are overlapping
 preparations for the same VChannel, SchemaVersion, LoadInfoVersion and
 DataVersion. Manual moves, missing peers, missing layouts and shards without
 provably healthy old Up coverage bypass the wait. Timeouts are sampled at
-preparation. `queryView.cohortPromoteTimeout` defaults to 500ms.
-`queryView.nonEquivalentCohortPromoteTimeout` defaults to 2s for schema
+preparation. `queryView.cohortPromoteTimeout` defaults to 10s.
+`queryView.nonEquivalentCohortPromoteTimeout` defaults to 30s for schema
 or load changes and old data below the effective handoff minimum. Zero
 disables the corresponding wait. The shortest participating budget bounds
 the group from first Ready. Each VChannel has at most one waiting group.

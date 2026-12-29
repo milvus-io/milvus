@@ -116,7 +116,7 @@ var (
 	QVCohortBarrierWait = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: milvusNamespace, Subsystem: qvSubsystem, Name: "cohort_barrier_wait_ms",
 		Help:    "Coord Ready promotion wait in milliseconds, by release or cancellation reason.",
-		Buckets: []float64{0, 1, 5, 10, 50, 100, 250, 500, 1000, 2000, 5000},
+		Buckets: []float64{0, 1, 5, 10, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000},
 	}, []string{"reason"})
 	QVHandoffPlans = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: milvusNamespace, Subsystem: qvSubsystem, Name: "handoff_plans_total",

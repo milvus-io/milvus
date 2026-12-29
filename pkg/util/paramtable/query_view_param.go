@@ -64,12 +64,12 @@ type queryViewConfig struct {
 
 func (p *queryViewConfig) init(base *BaseTable) {
 	p.CohortPromoteTimeout = ParamItem{
-		Key: "queryView.cohortPromoteTimeout", Version: "3.1.0", DefaultValue: "500ms", Export: true,
+		Key: "queryView.cohortPromoteTimeout", Version: "3.1.0", DefaultValue: "10s", Export: true,
 		Doc: "Maximum Coord wait for equivalent replica promotions. Zero disables this wait.",
 	}
 	p.CohortPromoteTimeout.Init(base.mgr)
 	p.NonEquivalentCohortPromoteTimeout = ParamItem{
-		Key: "queryView.nonEquivalentCohortPromoteTimeout", Version: "3.1.0", DefaultValue: "2s", Export: true,
+		Key: "queryView.nonEquivalentCohortPromoteTimeout", Version: "3.1.0", DefaultValue: "30s", Export: true,
 		Doc: "Maximum Coord wait across schema, load or minimum data version changes. Zero disables this wait.",
 	}
 	p.NonEquivalentCohortPromoteTimeout.Init(base.mgr)
