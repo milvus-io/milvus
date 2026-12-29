@@ -187,10 +187,10 @@ func TestProxyUpsertCancelWhileExecuteBlockedNoDataRace(t *testing.T) {
 	}).Build()
 	t.Cleanup(func() { upsertMsg.UnPatch() })
 
-	execPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).To(func() bool {
+	execPatch := mockey.Mock(merr.WrapErrServiceInternalMsg).To(func(format string, args ...any) error {
 		close(workerStarted)
 		<-releaseWorker
-		return false
+		return merr.Wrap(merr.ErrServiceInternal, format)
 	}).Build()
 	t.Cleanup(func() { execPatch.UnPatch() })
 
