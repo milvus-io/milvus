@@ -1945,6 +1945,61 @@ TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
     }
 }
 
+TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!policy) {
+        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    }
+    milvus::InitCpuNum(2);
+    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    auto cache = TestIndexCacheConfig();
+    cache.meta.cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    std::string name;
+    auto load = [&](storage::FileSource&,
+                    const storage::LoadOptions&,
+                    bool,
+                    folly::Executor* executor)
+        -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+        co_await RunVectorEngineTask(executor, [&] {
+            name = folly::getCurrentThreadName().value_or("");
+            throw std::runtime_error("stop after recording worker");
+        });
+        co_return nullptr;
+    };
+    TestArtifactData data;
+    auto slot =
+        CreateVectorSlot({std::make_shared<TestArtifactSource>(data), true},
+                         {},
+                         cache,
+                         nullptr,
+                         load);
+    auto& middle = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    const auto previous = middle.numThreads();
+    middle.setNumThreads(1);
+    auto restore = folly::makeGuard([&] { middle.setNumThreads(previous); });
+    std::promise<void> started, release;
+    auto released = release.get_future().share();
+    auto blocked = folly::via(&middle, [&] {
+        started.set_value();
+        released.wait();
+    });
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    std::future<void> pin;
+    auto cleanup = folly::makeGuard([&] {
+        release.set_value();
+        blocked.wait();
+    });
+    ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    pin = std::async(std::launch::async,
+                     [&] { slot->PinAllCells(&query).get(); });
+    ASSERT_EQ(pin.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_THROW(pin.get(), std::runtime_error);
+    EXPECT_TRUE(name.starts_with("SEGC_QALOAD_")) << name;
+}
+
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
     for (bool all_null : {false, true}) {
         for (bool mmap : {false, true}) {
