@@ -31,8 +31,10 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
@@ -146,6 +148,26 @@ func (s *SortCompactionTaskSuite) TestPreCompactValidation() {
 	s.Equal(int64(1001), s.task.collectionID)
 	s.Equal(int64(1002), s.task.partitionID)
 	s.Equal(int64(100), s.task.segmentID)
+}
+
+func (s *SortCompactionTaskSuite) TestPreCompactDoesNotLogCredentials() {
+	s.task.compactionParams.StorageConfig = &indexpb.StorageConfig{
+		BucketName:        "a-bucket",
+		AccessKeyID:       "ak-secret",
+		SecretAccessKey:   "sk-secret",
+		SslCACert:         "ca-secret",
+		GcpCredentialJSON: "gcp-secret",
+	}
+
+	sink := log.CaptureGlobalLogs(s.T(), &log.Config{Level: "info", DisableTimestamp: true})
+	s.Require().NoError(s.task.preCompact())
+	logged := sink.String()
+
+	s.Contains(logged, "preCompaction analyze")
+	s.Contains(logged, "storageBucket=a-bucket")
+	for _, secret := range []string{"ak-secret", "sk-secret", "ca-secret", "gcp-secret"} {
+		s.NotContains(logged, secret)
+	}
 }
 
 func (s *SortCompactionTaskSuite) prepareSortCompactionTask() {

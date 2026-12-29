@@ -17,11 +17,34 @@
 package compaction
 
 import (
+	"go.uber.org/zap/zapcore"
+
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
+
+var _ zapcore.ObjectMarshaler = Params{}
+
+// MarshalLogObject logs every tunable under the lowerCamel form of its json
+// tag, plus the non-secret locator fields of StorageConfig. The credentials in
+// StorageConfig are never logged.
+func (p Params) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	enc.AddInt64("storageVersion", p.StorageVersion)
+	enc.AddUint64("binlogMaxSize", p.BinLogMaxSize)
+	enc.AddBool("useMergeSort", p.UseMergeSort)
+	enc.AddInt("maxSegmentMergeSort", p.MaxSegmentMergeSort)
+	enc.AddFloat64("preferSegmentSizeRatio", p.PreferSegmentSizeRatio)
+	enc.AddInt("bloomFilterApplyBatchSize", p.BloomFilterApplyBatchSize)
+	if cfg := p.StorageConfig; cfg != nil {
+		enc.AddString("storageType", cfg.GetStorageType())
+		enc.AddString("storageAddress", cfg.GetAddress())
+		enc.AddString("storageBucket", cfg.GetBucketName())
+		enc.AddString("storageRootPath", cfg.GetRootPath())
+	}
+	return nil
+}
 
 type Params struct {
 	StorageVersion            int64                  `json:"storage_version,omitempty"`
