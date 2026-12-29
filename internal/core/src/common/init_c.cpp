@@ -81,12 +81,6 @@ SetLowPriorityThreadCoreCoefficient(const float value) {
 }
 
 void
-SetStoragePoolNice(int high, int middle, int low, int async_load) {
-    milvus::ThreadPools::SetWorkerNice(high, middle, low);
-    milvus::storage::SetAsyncLoadWorkerNice(async_load);
-}
-
-void
 SetThreadPoolMaxThreadsSize(const int value) {
     milvus::SetThreadPoolMaxThreadsSize(value);
 }

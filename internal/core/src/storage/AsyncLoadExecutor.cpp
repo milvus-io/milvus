@@ -17,7 +17,6 @@
 #include "storage/AsyncLoadExecutor.h"
 
 #include <algorithm>
-#include <atomic>
 #include <exception>
 #include <mutex>
 #include "common/EasyAssert.h"
@@ -27,10 +26,6 @@
 
 namespace milvus::storage {
 namespace {
-
-// Set before InitCpuNum. Do not construct DefaultExecutorState here since
-// its initial thread count depends on the configured CPU count.
-std::atomic<int> async_load_nice{10};
 
 // Keeps configuration lazy and serializes resizes separately from executor
 // acquisition, so a finishing worker can acquire a keep-alive during shrink.
@@ -49,11 +44,6 @@ GetDefaultExecutorState() {
 
 }  // namespace
 
-void
-SetAsyncLoadWorkerNice(int nice) {
-    async_load_nice.store(nice);
-}
-
 // Returns the process-wide executor shared by async-load operations.
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor() {
@@ -68,7 +58,7 @@ GetDefaultAsyncLoadExecutor() {
              FLAGS_dynamic_cputhreadpoolexecutor
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
-            MakeStorageThreadFactory("SEGC_ALOAD_", async_load_nice.load()));
+            MakeStorageThreadFactory("SEGC_ALOAD_"));
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);
