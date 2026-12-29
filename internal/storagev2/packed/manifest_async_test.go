@@ -848,3 +848,53 @@ func TestSubmitManifestSnapshotMeta(t *testing.T) {
 	require.Equal(t, result.TextIndexStats, files.TextIndexStats)
 	require.Equal(t, result.JSONKeyStats, files.JSONKeyStats)
 }
+
+func TestManifestDeltaReplayUsesPinnedRevision(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(2)
+	defer io.Close()
+	base := path.Join(cfg.RootPath, "delta-replay")
+	one := DeltaLogEntry{Path: path.Join(base, "_delta/1"), NumEntries: 2}
+	two := DeltaLogEntry{Path: path.Join(base, "_delta/2"), NumEntries: 3}
+	initial, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{DeltaLogs: []DeltaLogEntry{one}})
+	require.NoError(t, err)
+	// An unpublished revision in storage cannot certify a catalog retry.
+	orphan, err := CommitManifestUpdates(initial, cfg, &ManifestUpdates{DeltaLogs: []DeltaLogEntry{two}})
+	require.NoError(t, err)
+
+	request := &ManifestUpdates{DeltaLogs: []DeltaLogEntry{one, two, two}, DeduplicateDeltaLogs: true}
+	result, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, initial, cfg, request)
+	require.NoError(t, err)
+	require.NotEqual(t, initial, result.ManifestPath)
+	require.NotEqual(t, orphan, result.ManifestPath)
+	require.Equal(t, &DeltaLogReplay{BaseFiles: 1, BaseRows: 2, Skipped: []bool{true, false, true}}, result.DeltaReplay)
+	require.Equal(t, []DeltaLogEntry{one, two, two}, request.DeltaLogs)
+	paths, err := GetDeltaLogPathsFromManifest(result.ManifestPath, cfg)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{one.Path, two.Path}, paths)
+
+	replay, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, result.ManifestPath, cfg, request)
+	require.NoError(t, err)
+	require.Equal(t, result.ManifestPath, replay.ManifestPath)
+	require.Equal(t, &DeltaLogReplay{BaseFiles: 2, BaseRows: 5, Skipped: []bool{true, true, true}}, replay.DeltaReplay)
+	replayed, err := CommitManifestUpdates(result.ManifestPath, cfg, request)
+	require.NoError(t, err)
+	require.Equal(t, result.ManifestPath, replayed)
+
+	// A shared basename does not identify a physical delta object.
+	other := DeltaLogEntry{Path: path.Join(cfg.RootPath, "other/_delta/1"), NumEntries: 4}
+	withOther, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, result.ManifestPath, cfg,
+		&ManifestUpdates{DeltaLogs: []DeltaLogEntry{other, one}, DeduplicateDeltaLogs: true})
+	require.NoError(t, err)
+	require.Equal(t, []bool{false, true}, withOther.DeltaReplay.Skipped)
+	paths, err = GetDeltaLogPathsFromManifest(withOther.ManifestPath, cfg)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{one.Path, two.Path, other.Path}, paths)
+
+	conflict := DeltaLogEntry{Path: one.Path, NumEntries: 8}
+	for _, logs := range [][]DeltaLogEntry{{conflict}, {one, conflict}} {
+		_, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, result.ManifestPath, cfg,
+			&ManifestUpdates{DeltaLogs: logs, DeduplicateDeltaLogs: true})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+}

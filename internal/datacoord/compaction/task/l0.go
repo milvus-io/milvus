@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -394,17 +393,27 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			return nil, nil, merr.WrapErrServiceInternalMsg("L0 compaction selected invalid sealed segment %d", info.GetID())
 		}
 
-		sealedSegBinlogs = append(sealedSegBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           info.GetID(),
-			Field2StatslogPaths: info.GetStatslogs(),
-			InsertChannel:       info.GetInsertChannel(),
-			Level:               info.GetLevel(),
-			CollectionID:        info.GetCollectionID(),
-			PartitionID:         info.GetPartitionID(),
-			IsSorted:            info.GetIsSorted(),
-			Manifest:            info.GetManifestPath(),
-			CommitTimestamp:     info.GetCommitTimestamp(),
-		})
+		committed, err := meta.HasCommittedManifest(info)
+		if err != nil {
+			return nil, nil, err
+		}
+		target := &datapb.CompactionSegmentBinlogs{
+			SegmentID:       info.GetID(),
+			InsertChannel:   info.GetInsertChannel(),
+			Level:           info.GetLevel(),
+			CollectionID:    info.GetCollectionID(),
+			PartitionID:     info.GetPartitionID(),
+			StorageVersion:  info.GetStorageVersion(),
+			IsSorted:        info.GetIsSorted(),
+			Manifest:        info.GetManifestPath(),
+			CommitTimestamp: info.GetCommitTimestamp(),
+		}
+		// Manifest-aware workers resolve the PK bloom filter from the target
+		// revision. Only legacy segments need explicit stats files.
+		if !committed {
+			target.Field2StatslogPaths = info.GetStatslogs()
+		}
+		sealedSegBinlogs = append(sealedSegBinlogs, target)
 	}
 
 	return flushedSegments, sealedSegBinlogs, nil
@@ -424,24 +433,38 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 	}
 
 	log := mlog.With(mlog.FieldTaskID(taskProto.GetTriggerID()), mlog.Int64("planID", plan.GetPlanID()))
-	segments := make([]*meta.SegmentInfo, 0)
+	var deltaSize int64
 	for _, segID := range taskProto.GetInputSegments() {
 		segInfo := t.meta.GetHealthySegment(context.TODO(), segID)
 		if segInfo == nil {
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
-		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
+		input := &datapb.CompactionSegmentBinlogs{
 			SegmentID:       segID,
 			CollectionID:    segInfo.GetCollectionID(),
 			PartitionID:     segInfo.GetPartitionID(),
 			Level:           segInfo.GetLevel(),
 			InsertChannel:   segInfo.GetInsertChannel(),
-			Deltalogs:       segInfo.GetDeltalogs(),
+			StorageVersion:  segInfo.GetStorageVersion(),
 			IsSorted:        segInfo.GetIsSorted(),
 			Manifest:        segInfo.GetManifestPath(),
 			CommitTimestamp: segInfo.GetCommitTimestamp(),
-		})
-		segments = append(segments, segInfo)
+		}
+		committed, err := meta.HasCommittedManifest(segInfo)
+		if err != nil {
+			return nil, err
+		}
+		size := segInfo.EnsureStats().GetDeltaBinlogSize()
+		deltaSize = meta.SaturatingAdd(deltaSize, size)
+		if !committed {
+			input.Deltalogs = segInfo.GetDeltalogs()
+		} else if size > 0 {
+			// Older workers ignore ReadBasisBytes and sum Deltalogs for their
+			// memory limit. They read the files from the manifest, so one size
+			// hint preserves that check without sending the file inventory.
+			input.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
+		}
+		plan.SegmentBinlogs = append(plan.SegmentBinlogs, input)
 	}
 
 	flushedSegments, flushedSegBinlogs, err := t.SelectFlushedSegment()
@@ -450,10 +473,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		return nil, err
 	}
 	params := compaction.GenParams()
-	var deltaSize, statsSize int64
-	for _, segment := range segments {
-		deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
-	}
+	var statsSize int64
 	for _, segment := range flushedSegments {
 		statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
 	}
@@ -473,20 +493,21 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		return nil, err
 	}
 
-	segments = append(segments, flushedSegments...)
-	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, nil)
+	// L0 opens at most one output writer per target, independent of how many
+	// insert, stats or delta files the source and target segments contain.
+	begin, end, err := t.Allocator.AllocN(int64(len(flushedSegments)))
 	if err != nil {
 		return nil, err
 	}
-	plan.PreAllocatedLogIDs = logIDRange
+	plan.PreAllocatedLogIDs = &datapb.IDRange{Begin: begin, End: end}
 	// BeginLogID is deprecated, but still assign it for compatibility.
-	plan.BeginLogID = logIDRange.Begin
+	plan.BeginLogID = begin
 
 	plan.SegmentBinlogs = append(plan.SegmentBinlogs, flushedSegBinlogs...)
 	log.Info(context.TODO(), "l0CompactionTask refreshed level zero compaction plan",
 		mlog.Any("target position", taskProto.GetPos()),
 		mlog.Any("target segments count", len(flushedSegBinlogs)),
-		mlog.Any("PreAllocatedLogIDs", logIDRange))
+		mlog.Any("PreAllocatedLogIDs", plan.PreAllocatedLogIDs))
 
 	return plan, nil
 }
@@ -681,52 +702,10 @@ func (t *L0CompactionTask) buildL0V3ManifestCommit(ctx context.Context, segmentI
 		return nil, merr.WrapErrServiceInternalMsg("L0 StorageV3 manifest commit requires a published manifest, segmentID=%d", segmentID)
 	}
 
-	// Drop deltalogs already registered on the in-memory segment before building
-	// the manifest transaction. Unlike the catalog half, packed manifest commits
-	// append delta-log entries without any deduplication, so a blind re-commit
-	// would leave duplicate entries in the manifest and bump a fresh revision on
-	// every retry. Filtering by (fieldID, logID) makes the re-commit idempotent
-	// for a saveSegmentMeta retry after a failed meta_saved task-state write: the
-	// catalog write already succeeded, so the in-memory Deltalogs reflect the
-	// committed manifest and a full duplicate short-circuits before any
-	// object-storage I/O (mirroring the catalog dedup in addDeltalogsToSegment).
-	// It does NOT cover a retry after the batch catalog write itself fails:
-	// CommitSegmentManifests installs the in-memory Deltalogs only after its catalog
-	// write succeeds, so on that path they are stale and the new entries survive this
-	// filter. Closing that window needs durable dedup (persisted deltalog identity /
-	// a key-based manifest add); tracked as a follow-up.
-	deltalogs = meta.FilterDuplicateFieldBinlogs(current.GetDeltalogs(), deltalogs)
-	if len(deltalogs) == 0 {
-		return nil, nil
-	}
-
-	entries, err := meta.BuildL0V3DeltaLogEntries(segmentID, deltalogs)
-	if err != nil {
-		return nil, err
-	}
-	if len(entries) == 0 {
-		return nil, nil
-	}
-
-	// No ExpectedManifest: the batch generates each revision from the pointer
-	// current under the atomically held manifest locks, and publication aborts on
-	// mid-I/O pointer movement. Pinning this pre-lock read would abort the whole
-	// batch whenever a benign commit (e.g. a stats publication) advanced any
-	// target's pointer between here and lock acquisition.
-	return &meta.SegmentManifestCommit{
-		SegmentID:     segmentID,
-		StorageConfig: compaction.CreateStorageConfig(),
-		Mutation: meta.ManifestMutation{
-			Type:    meta.ManifestMutationCommitUpdates,
-			Updates: &packed.ManifestUpdates{DeltaLogs: entries},
-		},
-		CatalogMutation: meta.SegmentCatalogMutation{
-			// Keep the catalog half of L0 exactly on the established mutation
-			// path so merging, stats accumulation, and retry deduplication are
-			// shared with the legacy implementation.
-			Operators: []meta.UpdateOperator{meta.AddL0DeltalogsOperator(segmentID, deltalogs)},
-		},
-	}, nil
+	// A pre-lock lookup cannot certify replay: DataCoord may have restarted,
+	// or another writer may advance the pointer before the lock is acquired.
+	// The batched transaction deduplicates against its actual base revision.
+	return meta.NewL0V3ManifestCommit(segmentID, compaction.CreateStorageConfig(), deltalogs)
 }
 
 func (t *L0CompactionTask) context() context.Context {

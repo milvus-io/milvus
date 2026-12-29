@@ -168,7 +168,11 @@ func TestL0CompactionCursorCommitsWithV3Manifest(t *testing.T) {
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 10, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, DmlPosition: &msgpb.MsgPosition{Timestamp: 200}})))
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 20, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 50, StorageVersion: storage.StorageV3, ManifestPath: oldManifest})))
 	manifest := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(func(_ context.Context, _ *packed.ManifestIOContext, actual string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+		if actual == newManifest {
+			return packed.ManifestUpdateResult{ManifestPath: actual, DeltaReplay: &packed.DeltaLogReplay{BaseFiles: 1, BaseRows: 3, Skipped: []bool{true}}}, nil
+		}
 		require.Equal(t, oldManifest, actual)
+		require.True(t, updates.DeduplicateDeltaLogs)
 		return meta.MockManifestUpdateResult(newManifest, updates), nil
 	}).Build()
 	defer manifest.UnPatch()
@@ -189,7 +193,9 @@ func TestL0CompactionCursorCommitsWithV3Manifest(t *testing.T) {
 		published := metadata.GetSegment(ctx, 20)
 		require.Equal(t, newManifest, published.GetManifestPath())
 		require.EqualValues(t, 200, published.GetTransformStartAfterTimetick())
-		require.Len(t, published.GetDeltalogs(), 1)
+		require.Empty(t, published.GetDeltalogs())
+		require.EqualValues(t, 3, published.GetStats().GetDeleteNumRows())
+		require.EqualValues(t, 1, published.GetStats().GetDeltaBinlogCount())
 		require.Equal(t, commonpb.SegmentState_Dropped, metadata.GetSegment(ctx, 10).GetState())
 	}
 }

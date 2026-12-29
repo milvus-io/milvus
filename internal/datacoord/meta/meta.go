@@ -1144,45 +1144,20 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 		return false
 	}
 
-	// Drop deltalogs already present on the segment before merging or
-	// accumulating. The same L0 compaction output can reach here twice — a retry
-	// after the meta_saved task-state write failed and saveSegmentMeta re-ran, or
-	// a restart between the etcd write and the task-state transition. The
-	// committedV3Manifests cache only makes the manifest re-commit idempotent; the
-	// delta Stats accumulation below is now durable for V3 (its per-field deltalog
-	// KVs are skipped), so a blind re-add would permanently over-count deletes and
-	// inflate hasTooManyDeletions / GetResidualSegmentSize. Dedup by (fieldID,
-	// logID) keeps both the Deltalogs array and the delta Stats idempotent.
+	// Legacy segments persist their deltalog records and deduplicate by ID.
+	// V3 manifest commits account only for paths added to the pinned revision.
 	deltalogs = FilterDuplicateFieldBinlogs(segment.GetDeltalogs(), deltalogs)
 	if len(deltalogs) == 0 {
 		return false
 	}
 
 	segment.Deltalogs = MergeFieldBinlogs(segment.GetDeltalogs(), deltalogs)
-	// Accumulate the incoming deltalogs onto the existing delta Stats instead
-	// of recomputing from segment.GetDeltalogs(). For V3 segments AlterSegments
-	// skips persisting per-FieldBinlog KVs, so after a DataCoord restart the
-	// in-memory Deltalogs array is empty and the cumulative deltas live only in
-	// the persisted Stats. A full recompute over the (post-restart empty array
-	// + new batch) would overwrite e.g. DeleteNumRows=1000 with just the new
-	// batch and permanently undercount deletes — feeding hasTooManyDeletions,
-	// GetResidualSegmentSize, view counts and getSegmentSize. Incremental
-	// addition is correct both within a process lifetime and across restart;
-	// the L0 compaction commit applies each batch exactly once.
 	if segment.Stats == nil {
 		segment.Stats = &datapb.Statistics{}
 	}
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			segment.Stats.DeltaBinlogSize += l.GetMemorySize()
-			segment.Stats.DeleteNumRows += l.GetEntriesNum()
-			segment.Stats.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && (segment.Stats.DeltaTimestampFrom == 0 || from < segment.Stats.DeltaTimestampFrom) {
-				segment.Stats.DeltaTimestampFrom = from
-			}
-			if to := l.GetTimestampTo(); to > segment.Stats.DeltaTimestampTo {
-				segment.Stats.DeltaTimestampTo = to
-			}
+	for _, field := range deltalogs {
+		for _, log := range field.GetBinlogs() {
+			addDeltaFileStats(segment.Stats, log.GetEntriesNum(), log.GetMemorySize(), log.GetTimestampFrom(), log.GetTimestampTo())
 		}
 	}
 	modPack.Increments[segmentID] = metastore.BinlogsIncrement{
@@ -1195,6 +1170,42 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 		},
 	}
 	return true
+}
+
+// accumulateDeltaStats preserves totals from earlier revisions, including
+// recovered segments with no in-memory deltalog array. The manifest records
+// paths and row counts only. Fill missing historical counters, preserving the
+// catalog's size and time measurements and any nonzero counters it already has.
+func accumulateDeltaStats(segment *SegmentInfo, deltalogs []*datapb.Binlog, replay *packed.DeltaLogReplay) {
+	if segment.Stats == nil {
+		segment.Stats = &datapb.Statistics{}
+	}
+	var skipped []bool
+	if replay != nil {
+		if segment.Stats.DeltaBinlogCount == 0 {
+			segment.Stats.DeltaBinlogCount = replay.BaseFiles
+		}
+		if segment.Stats.DeleteNumRows == 0 {
+			segment.Stats.DeleteNumRows = replay.BaseRows
+		}
+		skipped = replay.Skipped
+	}
+	for i, log := range deltalogs {
+		if skipped != nil && skipped[i] {
+			continue
+		}
+		addDeltaFileStats(segment.Stats, log.GetEntriesNum(), log.GetMemorySize(), log.GetTimestampFrom(), log.GetTimestampTo())
+	}
+}
+
+func addDeltaFileStats(stats *datapb.Statistics, rows, size int64, from, to uint64) {
+	stats.DeltaBinlogSize += size
+	stats.DeleteNumRows += rows
+	stats.DeltaBinlogCount++
+	if from > 0 && (stats.DeltaTimestampFrom == 0 || from < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = from
+	}
+	stats.DeltaTimestampTo = max(stats.DeltaTimestampTo, to)
 }
 
 func clearBinlogPaths(fieldBinlogs []*datapb.FieldBinlog) {
@@ -1357,32 +1368,44 @@ func (u *L0ManifestUpdate) apply(modPack *UpdateSegmentPack) bool {
 		if err := updateManifestPathIfNewer(u.Segment, u.ManifestPath); err != nil {
 			return modPack.Fail(err)
 		}
+		clearBinlogPaths(u.deltalogs)
 	}
-	return applyL0Deltalogs(modPack, u.SegmentID, u.Segment, u.deltalogs)
+	// A duplicate legacy file is a no-op for this target only. Returning
+	// false here would discard other V3 publications and cursors in the pack.
+	addDeltalogsToSegment(modPack, u.SegmentID, u.Segment, u.deltalogs)
+	return true
 }
 
-// applyL0Deltalogs is the catalog half of an L0 result. Both the legacy L0
-// manifest writer and the segment-manifest commit adapter use it, so merging,
-// statistics accumulation, retry deduplication, and path elision are shared.
-func applyL0Deltalogs(modPack *UpdateSegmentPack, segmentID int64, segment *SegmentInfo, deltalogs []*datapb.FieldBinlog) bool {
-	if segment.GetManifestPath() != "" {
-		clearBinlogPaths(deltalogs)
+// NewL0V3ManifestCommit pairs the ordered update entries with their source
+// measurements. The transaction determines which entries are new. The catalog
+// applies only those measurements and never retains the worker's file list.
+func NewL0V3ManifestCommit(segmentID int64, storageConfig *indexpb.StorageConfig, fields []*datapb.FieldBinlog) (*SegmentManifestCommit, error) {
+	entries, err := BuildL0V3DeltaLogEntries(segmentID, fields)
+	if err != nil {
+		return nil, err
 	}
-	return addDeltalogsToSegment(modPack, segmentID, segment, deltalogs)
-}
-
-// AddL0DeltalogsOperator applies an L0 result after its manifest pointer has
-// been published separately. It deliberately does not perform manifest I/O.
-func AddL0DeltalogsOperator(segmentID int64, deltalogs []*datapb.FieldBinlog) UpdateOperator {
-	return func(modPack *UpdateSegmentPack) bool {
-		segment := modPack.Get(segmentID)
-		if segment == nil {
-			mlog.Warn(modPack.Meta.Ctx, "meta update: add L0 deltalog failed - segment not found",
-				mlog.Int64("segmentID", segmentID))
-			return false
+	if len(entries) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("L0 manifest update has no delta logs for segment %d", segmentID)
+	}
+	deltalogs := make([]*datapb.Binlog, 0, len(entries))
+	for _, field := range fields {
+		for _, log := range field.GetBinlogs() {
+			if log.GetEntriesNum() <= 0 || log.GetMemorySize() < 0 || log.GetLogSize() < 0 ||
+				(log.GetTimestampTo() != 0 && log.GetTimestampFrom() > log.GetTimestampTo()) {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid L0 delta log %d for segment %d", log.GetLogID(), segmentID)
+			}
+			deltalogs = append(deltalogs, log)
 		}
-		return applyL0Deltalogs(modPack, segmentID, segment, deltalogs)
 	}
+	return &SegmentManifestCommit{
+		SegmentID:     segmentID,
+		StorageConfig: storageConfig,
+		Mutation: ManifestMutation{
+			Type:    ManifestMutationCommitUpdates,
+			Updates: &packed.ManifestUpdates{DeltaLogs: entries, DeduplicateDeltaLogs: true},
+		},
+		CatalogMutation: SegmentCatalogMutation{l0Deltalogs: deltalogs},
+	}, nil
 }
 
 func AddL0DeltalogsAndUpdateManifestOperator(
