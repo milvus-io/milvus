@@ -2851,6 +2851,47 @@ func (t *Task) prewarmJobSnapshot() {
 	concreteJob.SnapshotCache.prewarm(t.Ctx, newCopySnapshotLoader(job, t.SnapshotMeta, readIndexes, readMeta))
 }
 
+// ShouldDeferDispatch reports whether this pending copy task is waiting on a
+// cold background snapshot load and should defer worker placement without
+// reserving worker capacity or consuming retry backoff.
+func (t *Task) ShouldDeferDispatch() bool {
+	if t == nil || t.CopyMeta == nil || t.SnapshotMeta == nil ||
+		t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskPending || t.GetCleanupRequired() {
+		return false
+	}
+	if t.Meta != nil && t.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "") != nil {
+		return false
+	}
+	job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId())
+	if job == nil ||
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed ||
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+		return false
+	}
+	concreteJob, ok := job.(*Job)
+	if !ok || concreteJob.SnapshotCache == nil {
+		return false
+	}
+	var readIndexes snapshotstorage.ManifestIndexReader
+	var readMeta snapshotstorage.ManifestSnapshotMetaReader
+	if t.Meta != nil {
+		readIndexes = t.Meta.ReadManifestIndexesWithIO
+		readMeta = t.Meta.ReadManifestSnapshotMetaWithIO
+	}
+	loading, _, transientErr := concreteJob.SnapshotCache.prewarm(
+		t.Ctx,
+		newCopySnapshotLoader(job, t.SnapshotMeta, readIndexes, readMeta),
+	)
+	if transientErr != nil {
+		if job.GetExternal() {
+			transientErr = snapshotstorage.RedactExternalError(transientErr, job.GetExternalSpec())
+		}
+		mlog.Warn(t.Ctx, "retrying copy segment snapshot preload",
+			WrapCopySegmentTaskLog(t, mlog.Err(transientErr))...)
+	}
+	return loading
+}
+
 func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {

@@ -31,6 +31,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -42,12 +43,14 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1044,4 +1047,316 @@ func TestSyncCopySegmentTask_TargetCompletenessValidation(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestResolveSnapshotIndexFiles_TimeoutStartsAfterManifestPermitAcquired(t *testing.T) {
+	paramtable.Init()
+	origMaxConn := Params.MinioCfg.MaxConnections.SwapTempValue("1")
+	t.Cleanup(func() { Params.MinioCfg.MaxConnections.SwapTempValue(origMaxConn) })
+	origConc := Params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.SwapTempValue("4")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.SwapTempValue(origConc) })
+
+	for _, withStats := range []bool{false, true} {
+		name := "index_only"
+		if withStats {
+			name = "index_and_stats"
+		}
+		t.Run(name, func(t *testing.T) {
+			mt := &meta.Meta{}
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: "files"}
+
+			var segments []*datapb.SegmentDescription
+			var buildIDs []int64
+			var storageManifests []*datapb.StorageV2SegmentManifest
+			expectedByPath := make(map[string]packed.ManifestIndexInfo)
+			for i := int64(1); i <= 4; i++ {
+				buildID := 100 + i
+				buildIDs = append(buildIDs, buildID)
+				manifestPath := fmt.Sprintf(`{"base_path":"insert_log/1/2/%d","ver":1}`, i)
+				segments = append(segments, &datapb.SegmentDescription{
+					SegmentId:        i,
+					PartitionId:      2,
+					ManifestPath:     manifestPath,
+					StorageVersion:   storage.StorageV3,
+					ManifestHasIndex: proto.Bool(true),
+				})
+				if withStats {
+					storageManifests = append(storageManifests, &datapb.StorageV2SegmentManifest{
+						SegmentId: i,
+						SegmentMeta: &datapb.SnapshotSegmentMeta{
+							TextIndexBuildIds: map[int64]int64{100: buildID},
+						},
+					})
+				}
+				committed := packed.CommittedManifestPath(fmt.Sprintf("insert_log/1/2/%d", i), 1, 0, cfg.GetStorageType())
+				prefix := metautil.NewIndexPathBuilder(
+					cfg.GetRootPath(), indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+					1, 2, i, buildID, 1,
+				).WithManifestPath(committed).BuildPrefix()
+				expectedByPath[committed] = packed.ManifestIndexInfo{
+					BuildID:               buildID,
+					IndexID:               10,
+					FieldID:               100,
+					IndexName:             "idx",
+					IndexType:             "HNSW",
+					IndexVersion:          1,
+					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+					Path:                  prefix,
+					IndexFileKeys:         []string{"index_0"},
+				}
+			}
+			newSnap := func() *snapshotstorage.SnapshotData {
+				clonedSegs := make([]*datapb.SegmentDescription, len(segments))
+				for i, s := range segments {
+					clonedSegs[i] = proto.Clone(s).(*datapb.SegmentDescription)
+				}
+				return &snapshotstorage.SnapshotData{
+					SnapshotInfo:           &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
+					IndexFilesFromManifest: true,
+					BuildIDs:               buildIDs,
+					Indexes:                []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100}},
+					Segments:               clonedSegs,
+					StorageManifests:       storageManifests,
+				}
+			}
+
+			var calls atomic.Int32
+			var missingDeadline atomic.Bool
+			var stallRead atomic.Bool
+			handleRead := func(ctx context.Context, manifestPath string) ([]packed.ManifestIndexInfo, error) {
+				calls.Add(1)
+				if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+					missingDeadline.Store(true)
+				}
+				if stallRead.Load() {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				// 4 serial reads * 60ms = 240ms > 150ms per-object timeout.
+				// All 4 must succeed because the 150ms timer starts after acquiring
+				// the single shared manifestReadSlots permit.
+				select {
+				case <-time.After(60 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return []packed.ManifestIndexInfo{expectedByPath[manifestPath]}, nil
+			}
+
+			var idxCalls atomic.Int32
+			var metaCalls atomic.Int32
+			mockIdx := mockey.Mock(packed.GetManifestIndexInfosAsync).To(
+				func(ctx context.Context, _ *packed.ManifestIOContext, manifestPath string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+					idxCalls.Add(1)
+					return handleRead(ctx, manifestPath)
+				}).Build()
+			t.Cleanup(func() { mockIdx.UnPatch() })
+			mockMeta := mockey.Mock(packed.GetManifestSnapshotMetaAsync).To(
+				func(ctx context.Context, _ *packed.ManifestIOContext, manifestPath string, _ *indexpb.StorageConfig) (packed.ManifestSnapshotMeta, error) {
+					metaCalls.Add(1)
+					entries, err := handleRead(ctx, manifestPath)
+					return packed.ManifestSnapshotMeta{Indexes: entries}, err
+				}).Build()
+			t.Cleanup(func() { mockMeta.UnPatch() })
+
+			ctx := snapshotstorage.WithSnapshotReadTimeout(context.Background(), 150*time.Millisecond)
+			err := snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO)
+			require.NoError(t, err)
+			require.EqualValues(t, 4, calls.Load())
+			if withStats {
+				require.EqualValues(t, 4, metaCalls.Load())
+				require.Zero(t, idxCalls.Load())
+			} else {
+				require.EqualValues(t, 4, idxCalls.Load())
+				require.Zero(t, metaCalls.Load())
+			}
+			require.False(t, missingDeadline.Load())
+
+			// A stalled actual read after acquiring the permit must still time out promptly.
+			stallRead.Store(true)
+			start := time.Now()
+			err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Less(t, time.Since(start), 2*time.Second)
+
+			// Parent cancellation while queued behind the shared permit cancels immediately.
+			parentCtx, cancelParent := context.WithCancel(context.Background())
+			cancelParent()
+			err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(
+				snapshotstorage.WithSnapshotReadTimeout(parentCtx, 30*time.Second),
+				newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO,
+			)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+type singleSlotRecoveryClusterStub struct {
+	session.Cluster
+	mu          sync.Mutex
+	slots       map[int64]*session.WorkerSlots
+	dispatched  []int64
+	dispatchedB chan struct{}
+	onceB       sync.Once
+	taskAID     int64
+	taskBID     int64
+}
+
+func (c *singleSlotRecoveryClusterStub) QuerySlot() map[int64]*session.WorkerSlots {
+	return c.slots
+}
+
+func (c *singleSlotRecoveryClusterStub) QueryCopySegment(_ int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+	if req.GetTaskID() == c.taskAID {
+		return nil, merr.ErrImportSysFailed
+	}
+	return &datapb.QueryCopySegmentResponse{
+		TaskID:      req.GetTaskID(),
+		TaskVersion: req.GetTaskVersion(),
+		State:       datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+	}, nil
+}
+
+func (c *singleSlotRecoveryClusterStub) DropCopySegmentAttempt(_ int64, _ *datapb.DropCopySegmentRequest) error {
+	return nil
+}
+
+func (c *singleSlotRecoveryClusterStub) CreateCopySegment(_ int64, req *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
+	c.mu.Lock()
+	c.dispatched = append(c.dispatched, req.GetTaskID())
+	c.mu.Unlock()
+	if req.GetTaskID() == c.taskBID {
+		c.onceB.Do(func() { close(c.dispatchedB) })
+	}
+	return nil
+}
+
+func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(t *testing.T) {
+	paramtable.Init()
+	origScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
+	t.Cleanup(func() { Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(origScheduleInterval) })
+	origBackoff := Params.DataCoordCfg.TaskRetryBackoffInterval.SwapTempValue("0")
+	t.Cleanup(func() { Params.DataCoordCfg.TaskRetryBackoffInterval.SwapTempValue(origBackoff) })
+	origTimeout := Params.DataCoordCfg.SnapshotRefIndexLoadTimeout.SwapTempValue("100ms")
+	t.Cleanup(func() { Params.DataCoordCfg.SnapshotRefIndexLoadTimeout.SwapTempValue(origTimeout) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	store := metacache.NewMetaStore(nil)
+	mt := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
+	require.NoError(t, mt.AddSegment(ctx, NewTestCopySegment(3001)))
+	require.NoError(t, mt.AddSegment(ctx, NewTestCopySegment(3002)))
+
+	var slowMetaReads atomic.Int32
+	slowCM := &multiFileChunkManager{
+		readFn: func(readCtx context.Context, _ string) ([]byte, error) {
+			slowMetaReads.Add(1)
+			// Always takes 250ms > 100ms per-object timeout so task A keeps timing out.
+			select {
+			case <-time.After(250 * time.Millisecond):
+				return nil, merr.ErrServiceUnavailable
+			case <-readCtx.Done():
+				return nil, readCtx.Err()
+			}
+		},
+	}
+	reader := snapshotstorage.NewSnapshotReader(slowCM)
+	source := &restoreSnapshotSource{}
+	mockExt := mockey.Mock((*restoreSnapshotSource).ReadExternalSnapshotDataWithChunkManager).To(
+		func(_ *restoreSnapshotSource, loadCtx context.Context, _ storage.ChunkManager, loc string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+			return reader.ReadSnapshot(loadCtx, loc, includeSegments)
+		}).Build()
+	t.Cleanup(func() { mockExt.UnPatch() })
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).To(
+		func(context.Context, *objectstorage.Config, snapshotstorage.Direction, string, string) (*snapshotstorage.ResolvedForeignStorage, error) {
+			return &snapshotstorage.ResolvedForeignStorage{
+				ForeignCM:            slowCM,
+				ForeignStorageConfig: &indexpb.StorageConfig{StorageType: "remote", BucketName: "ext-bucket"},
+			}, nil
+		}).Build()
+	t.Cleanup(func() { mockResolve.UnPatch() })
+	mockStorageCfg := mockey.Mock(meta.CreateStorageConfig).Return(&indexpb.StorageConfig{RootPath: "files"}).Build()
+	t.Cleanup(func() { mockStorageCfg.UnPatch() })
+	var nextID atomic.Int64
+	mockAlloc := mockey.Mock((*EmbeddedAllocator).AllocID).To(func(context.Context) (int64, error) {
+		return nextID.Add(1), nil
+	}).Build()
+	t.Cleanup(func() { mockAlloc.UnPatch() })
+
+	// Persist recovered InProgress external CreatesCollection job A (smaller task ID 1001).
+	jobA := NewTestCopyJob(5001, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	jobA.CreatesCollection = true
+	jobA.External = true
+	jobA.SnapshotS3Location = "s3://ext-bucket/snapshots/1/metadata/slow.json"
+	jobA.IdMappings = []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 3001, PartitionId: 10}}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(jobA.CopySegmentJob)))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
+		TaskId: 1001, JobId: 5001, CollectionId: 100, NodeId: 1, TaskVersion: 1,
+		State:      datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings: jobA.IdMappings,
+	})))
+
+	// Simulate DataCoord restart: empty SnapshotCache for job A.
+	copyMeta, err := NewCopySegmentMeta(ctx, catalog, mt, nil, source, &EmbeddedAllocator{})
+	require.NoError(t, err)
+	t.Cleanup(func() { copyMeta.(*Meta).CloseSnapshotCaches() })
+
+	// Add warm, ready job B with larger task ID 2002.
+	jobB := NewTestCopyJob(5002, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	jobB.IdMappings = []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 3002, PartitionId: 10}}
+	jobB.SnapshotCache = NewCopySegmentSnapshotCache(&snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 1},
+		Segments:     []*datapb.SegmentDescription{{SegmentId: 2, PartitionId: 10, ChannelName: "ch1"}},
+	})
+	require.NoError(t, copyMeta.AddJob(ctx, jobB))
+	taskB := newSchedulerPendingTask(t, ctx, copyMeta, mt, source, 5002, 2002, 2, 3002)
+	taskA := copyMeta.GetTask(ctx, 1001).(*Task)
+
+	// Single worker with exact capacity for ONLY ONE CopySegment task.
+	taskSlot := taskB.GetTaskSlot()
+	taskRes := taskB.GetTaskResource()
+	cluster := &singleSlotRecoveryClusterStub{
+		slots: map[int64]*session.WorkerSlots{
+			1: {
+				NodeID:          1,
+				AvailableSlots:  taskSlot,
+				TotalCPU:        max(int64(1), taskRes.CPU),
+				AvailableCPU:    max(int64(1), taskRes.CPU),
+				TotalMemory:     max(int64(1), taskRes.Memory),
+				AvailableMemory: max(int64(1), taskRes.Memory),
+			},
+		},
+		dispatchedB: make(chan struct{}),
+		taskAID:     taskA.GetTaskId(),
+		taskBID:     taskB.GetTaskId(),
+	}
+
+	scheduler := task.NewGlobalTaskScheduler(ctx, cluster)
+	scheduler.Start()
+	t.Cleanup(scheduler.Stop)
+
+	// Enqueue recovered InProgress task A: worker reports ErrImportSysFailed,
+	// finishCheck resets A to Pending and re-enqueues A directly into pendingTasks.
+	scheduler.Enqueue(taskA)
+	require.Eventually(t, func() bool {
+		return taskA.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending && slowMetaReads.Load() >= 1
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// Now enqueue ready task B (larger ID): even with backoff=0 and single-task
+	// worker capacity, task A must defer before reserving worker capacity so B dispatches.
+	scheduler.Enqueue(taskB)
+	select {
+	case <-cluster.dispatchedB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ready task B was starved by smaller-ID cold task A with zero backoff")
+	}
+
+	cluster.mu.Lock()
+	dispatched := append([]int64(nil), cluster.dispatched...)
+	cluster.mu.Unlock()
+	require.Equal(t, []int64{taskB.GetTaskId()}, dispatched, "cold task A must never reserve/dispatch while ready task B dispatches")
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, taskA.GetState())
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, taskB.GetState())
 }

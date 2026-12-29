@@ -71,6 +71,14 @@ type CoordinatorTask interface {
 	CompleteOnCoordinator(context.Context, session.Cluster) CoordinatorResult
 }
 
+// DeferrableTask allows a pending task whose coordinator-side inputs are not
+// yet ready (such as a cold background snapshot load) to defer placement in
+// the current scheduling round without reserving worker capacity or consuming
+// retry backoff.
+type DeferrableTask interface {
+	ShouldDeferDispatch() bool
+}
+
 func WrapTaskLog(task Task, fields ...mlog.Field) []mlog.Field {
 	res := []mlog.Field{
 		mlog.Int64("ID", task.GetTaskID()),

@@ -162,7 +162,7 @@ func TestWithSnapshotReadTimeout_PreservesDefaultBehaviorAndParentCancel(t *test
 		require.ErrorIs(t, readErr, context.Canceled)
 	})
 
-	t.Run("deferred manifest index resolution respects per-read timeout and default behavior", func(t *testing.T) {
+	t.Run("deferred manifest index resolution propagates timeout key without starting timer before permit", func(t *testing.T) {
 		paramtable.Init()
 		manifestPath := `{"base_path":"insert_log/1/2/1","ver":1}`
 		newSnap := func() *SnapshotData {
@@ -189,7 +189,9 @@ func TestWithSnapshotReadTimeout_PreservesDefaultBehaviorAndParentCancel(t *test
 		err := ResolveSnapshotIndexFilesWithStats(context.Background(), newSnap(), cfg,
 			func(ctx context.Context, _ *packed.ManifestIOContext, resolvedManifestPath string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
 				calls.Add(1)
-				_, hasDeadline := ctx.Deadline()
+				opCtx, cancel := ApplySnapshotReadTimeout(ctx)
+				defer cancel()
+				_, hasDeadline := opCtx.Deadline()
 				sawDeadline.Store(hasDeadline)
 				prefix := metautil.NewIndexPathBuilder(
 					cfg.GetRootPath(), indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
@@ -212,17 +214,23 @@ func TestWithSnapshotReadTimeout_PreservesDefaultBehaviorAndParentCancel(t *test
 		require.False(t, sawDeadline.Load(), "default caller without WithSnapshotReadTimeout must not get a deadline")
 
 		calls.Store(0)
-		var sawTimeoutDeadline atomic.Bool
+		var sawPrePermitDeadline atomic.Bool
+		var sawPostPermitDeadline atomic.Bool
 		err = ResolveSnapshotIndexFilesWithStats(WithSnapshotReadTimeout(context.Background(), 50*time.Millisecond), newSnap(), cfg,
 			func(ctx context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
 				calls.Add(1)
-				_, hasDeadline := ctx.Deadline()
-				sawTimeoutDeadline.Store(hasDeadline)
-				<-ctx.Done()
-				return nil, ctx.Err()
+				_, preHasDeadline := ctx.Deadline()
+				sawPrePermitDeadline.Store(preHasDeadline)
+				opCtx, cancel := ApplySnapshotReadTimeout(ctx)
+				defer cancel()
+				_, postHasDeadline := opCtx.Deadline()
+				sawPostPermitDeadline.Store(postHasDeadline)
+				<-opCtx.Done()
+				return nil, opCtx.Err()
 			}, nil)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.EqualValues(t, 1, calls.Load())
-		require.True(t, sawTimeoutDeadline.Load())
+		require.False(t, sawPrePermitDeadline.Load(), "deadline must not start before reader acquires shared manifest permit")
+		require.True(t, sawPostPermitDeadline.Load(), "ApplySnapshotReadTimeout must attach deadline after permit acquisition")
 	})
 }
