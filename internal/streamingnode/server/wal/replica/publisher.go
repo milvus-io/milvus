@@ -17,6 +17,7 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
+	selfReplicaID  int64
 	topology       *streamingpb.WALReplicaTopology
 	members        map[int64]bool
 	confirmed      bool
@@ -31,7 +32,15 @@ type Publisher struct {
 	closed        bool
 }
 
-func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
+type PublisherOption func(*Publisher)
+
+// WithSelfReplicaID identifies the serving writer even when the topology
+// already names its successor.
+func WithSelfReplicaID(id int64) PublisherOption {
+	return func(p *Publisher) { p.selfReplicaID = id }
+}
+
+func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
 		members:        make(map[int64]bool),
 		subscriptions:  make(map[int64]*Subscription),
@@ -39,6 +48,9 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
 		changed:        make(chan struct{}),
 		reportChanged:  make(chan struct{}),
 		cleanupChanged: make(chan struct{}, 1),
+	}
+	for _, opt := range opts {
+		opt(p)
 	}
 	p.PublishCheckpoint(checkpoint)
 	return p
@@ -264,8 +276,12 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	clear(p.members)
+	self := p.selfReplicaID
+	if self == 0 {
+		self = topology.GetWriterReplicaId()
+	}
 	for _, member := range topology.GetMembers() {
-		if member.WalReplicaId != topology.WriterReplicaId {
+		if member.WalReplicaId != self {
 			p.members[member.WalReplicaId] = true
 		}
 	}

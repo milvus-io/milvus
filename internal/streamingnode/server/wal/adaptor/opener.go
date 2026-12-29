@@ -282,7 +282,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			// The inclusive legacy seek is private to this writer until replay commits.
 			published = nil
 		}
-		roWAL.replicaPublisher = replica.NewPublisher(published)
+		roWAL.replicaPublisher = replica.NewPublisher(published, replica.WithSelfReplicaID(opt.Channel.WALReplicaID))
 	}
 
 	var firstPosition message.MessageID
