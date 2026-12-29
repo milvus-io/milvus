@@ -245,19 +245,20 @@ impl Tokenizer for LinderaTokenizer {
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> LinderaTokenStream<'a> {
         self.token.reset();
-        // Segment a text.
-        let mut tokens = self
-            .segmenter
-            .segment(Cow::<'a, str>::Borrowed(text))
-            .unwrap();
-
-        // Apply token filters to the tokens if they are not empty.
-        for token_filter in &self.lindera_filters {
-            token_filter.apply(&mut tokens).unwrap();
-        }
+        // A filter may change the vector before failing. Expose tokens only
+        // after segmentation and every filter have succeeded for this value.
+        let tokens = super::morphology::analyze_value("Lindera", || {
+            let mut tokens = self.segmenter.segment(Cow::Borrowed(text))?;
+            for filter in &self.lindera_filters {
+                filter.apply(&mut tokens).map_err(|_| {
+                    TantivyBindingError::InternalError("Lindera token filter failed".into())
+                })?;
+            }
+            Ok(tokens)
+        });
 
         LinderaTokenStream {
-            tokens: tokens,
+            tokens,
             token: &mut self.token,
         }
     }
@@ -575,6 +576,69 @@ mod tests {
         let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
         helper.test_root = Some(std::env::temp_dir());
         helper
+    }
+
+    #[test]
+    #[ignore = "requires MILVUS_TEST_LINDERA_ROOT with an installed IPADIC dictionary"]
+    fn lindera_on_error_applies_to_live_analyzers_and_clones() {
+        use super::super::morphology_tests::error_policy;
+        use super::LToken;
+        use crate::analyzer::set_options;
+        use lindera::{error::LinderaErrorKind, token_filter::TokenFilter};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use tantivy::tokenizer::TextAnalyzer;
+
+        #[derive(Clone)]
+        struct RejectSuffix;
+        impl TokenFilter for RejectSuffix {
+            fn name(&self) -> &'static str {
+                "reject_suffix"
+            }
+
+            fn apply(&self, tokens: &mut Vec<LToken<'_>>) -> lindera::LinderaResult<()> {
+                // Leave a valid prefix in the buffer on both failure paths.
+                if let Some(last) = tokens.pop() {
+                    match last.text.as_ref() {
+                        "大阪" => {
+                            return Err(LinderaErrorKind::Token
+                                .with_error(std::io::Error::other("private filter diagnostic")));
+                        }
+                        "京都" => panic!("injected Lindera filter panic"),
+                        _ => tokens.push(last),
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let _guard = error_policy("panic");
+        let root = std::path::PathBuf::from(std::env::var_os("MILVUS_TEST_LINDERA_ROOT").unwrap());
+        set_options(&json::json!({"default_dict_path": root}).to_string()).unwrap();
+        let params = json::json!({"type": "lindera", "dict_kind": "ipadic"});
+        let mut tokenizer =
+            LinderaTokenizer::from_json(params.as_object().unwrap(), &mut default_helper())
+                .unwrap();
+        tokenizer.lindera_filters.push(RejectSuffix.into());
+        let mut analyzer = TextAnalyzer::builder(tokenizer).build();
+        let mut cloned = analyzer.clone();
+        let inputs = ["東京。大阪", "東京。京都"];
+        for text in inputs {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| analyzer.token_stream(text).advance())).is_err()
+            );
+        }
+
+        set_options(&json::json!({"on_error": "empty"}).to_string()).unwrap();
+        for live in [&mut analyzer, &mut cloned] {
+            for text in inputs {
+                assert!(!live.token_stream(text).advance());
+                let mut clean = live.token_stream("東京");
+                assert!(clean.advance());
+                assert_eq!(clean.token().text, "東京");
+                assert_eq!(clean.token().position, 0);
+                assert!(!clean.advance());
+            }
+        }
     }
 
     #[test]

@@ -689,7 +689,6 @@ struct ColumnGroupMaterializationParams {
     bool use_mmap;
     bool enable_async_load;
     bool mmap_populate;
-    MmapChunkWritebackMode writeback_mode;
     std::string mmap_dir_path;
     milvus::proto::common::LoadPriority load_priority;
     std::string cache_key_suffix;
@@ -757,7 +756,6 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.fallback_bytes_per_row,
             context.insert_channel,
             std::move(column_size_estimate),
-            context.writeback_mode,
             context.enable_async_load,
             context.struct_projections);
     translator_timer.End();
@@ -3171,9 +3169,6 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .use_mmap = use_mmap,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
-        .writeback_mode =
-            (policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                   : MmapChunkWritebackMode::Disabled),
         .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
         .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
@@ -3752,9 +3747,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0,
                    "[StorageV2] The row count of field data is 0");
 
@@ -3829,7 +3821,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 milvus_field_ids.size(),
                 load_info.load_priority,
                 warmup_policy,
-                writeback_mode,
                 packing.force_one_row_group_per_cell,
                 std::move(packing.skip_metrics_by_field));
         auto chunked_column_group =
@@ -3869,9 +3860,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0, "The row count of field data is 0");
 
         auto field_id = FieldId(id);
@@ -3988,8 +3976,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                         policy.enable_mmap,
                         policy.mmap_populate,
                         load_info.load_priority,
-                        policy.warmup_policy,
-                        writeback_mode);
+                        policy.warmup_policy);
 
             auto data_type = field_meta.get_data_type();
             auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -9471,7 +9458,6 @@ static void
 SetLoadStorageSettings(FieldLoadPolicy& policy,
                        const storage::MmapConfig& config) {
     policy.mmap_populate = config.GetMmapPopulate();
-    policy.mmap_writeback = config.GetMmapWriteback();
     policy.mmap_dir_path = storage::LocalChunkManagerSingleton::GetInstance()
                                .GetChunkManager()
                                ->GetRootPath();
@@ -11089,9 +11075,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         id_);
     const bool use_mmap = policy.enable_mmap;
     const auto& mmap_dir_path = policy.mmap_dir_path;
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     int64_t size = runtime.row_count;
     AssertInfo(size > 0, "Chunked Sealed segment must have more than 0 row");
     auto field_data_info = FieldDataInfo(field_id.get(),
@@ -11130,7 +11113,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             use_mmap,
             policy.mmap_populate,
             warmup_policy,
-            writeback_mode,
             struct_offsets);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
         std::move(translator), nullptr);
@@ -11305,9 +11287,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
         const auto& policy = policies.at(field_id);
         const bool use_mmap = policy.enable_mmap;
         const auto& mmap_dir_path = policy.mmap_dir_path;
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         int64_t size = committer.runtime()->row_count;
         AssertInfo(size > 0,
                    "Chunked Sealed segment must have more than 0 row");
@@ -11349,7 +11328,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 use_mmap,
                 policy.mmap_populate,
                 warmup_policy,
-                writeback_mode,
                 struct_offsets);
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translator), nullptr);
@@ -11819,9 +11797,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
         return;
     }
 
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     if (task.action.policy.lazy_materialization) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);
@@ -11890,7 +11865,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),
             /*column_size_estimate=*/std::move(column_size_estimate),
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load,
             std::move(struct_projections));
     const auto chunked_column_group =

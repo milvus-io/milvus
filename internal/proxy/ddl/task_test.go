@@ -3225,6 +3225,24 @@ func Test_dropCollectionTask_PreExecute(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestDropCollectionForwardsCacheMiss(t *testing.T) {
+	mockey.PatchConvey("unavailable restore targets are still droppable", t, func() {
+		get := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(0), merr.ErrCollectionNotFound).Build()
+		type mixCoordTarget struct{ types.MixCoordClient }
+		forward := mockey.Mock((*mixCoordTarget).DropCollection).Return(merr.Success(), nil).Build()
+		task := &DropCollectionTask{mixCoord: &mixCoordTarget{}, DropCollectionRequest: &milvuspb.DropCollectionRequest{CollectionName: "hidden"}}
+		task.MetaCache = &MetaCache{}
+		for _, err := range []error{merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound, nil} {
+			get.Return(int64(0), err)
+			require.NoError(t, task.PreExecute(t.Context()))
+			require.NoError(t, task.Execute(t.Context()))
+		}
+		get.Return(int64(0), merr.ErrServiceUnavailable)
+		require.ErrorIs(t, task.PreExecute(t.Context()), merr.ErrServiceUnavailable)
+		require.Equal(t, 3, forward.Times())
+	})
+}
+
 func Test_dropCollectionTask_Execute(t *testing.T) {
 	mockRC := mocks.NewMockMixCoordClient(t)
 	mockRC.On("DropCollection",
@@ -3371,6 +3389,43 @@ func Test_truncateCollectionTask_Execute(t *testing.T) {
 func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 	tct := &TruncateCollectionTask{}
 	assert.NoError(t, tct.PostExecute(context.Background()))
+}
+
+func TestLoadCollectionDefaultPriority(t *testing.T) {
+	params := paramtable.Get()
+	key := params.ProxyCfg.DefaultLoadPriority.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	require.Equal(t, "proxy.defaultLoadPriority", key)
+	require.NoError(t, params.Save(key, " low "))
+	require.Equal(t, "LOW", params.ProxyCfg.DefaultLoadPriority.GetValue())
+	require.NoError(t, params.Save(key, "LWO"))
+	require.Equal(t, "HIGH", params.ProxyCfg.DefaultLoadPriority.GetValue())
+
+	check := func(value string, want commonpb.LoadPriority) {
+		t.Helper()
+		got, err := resolveLoadPriority(value)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	check("", commonpb.LoadPriority_HIGH)
+	check("low", commonpb.LoadPriority_LOW)
+	check("LOW", commonpb.LoadPriority_LOW)
+	check(" Low ", commonpb.LoadPriority_LOW)
+
+	require.NoError(t, params.Save(key, "LOW"))
+	check("", commonpb.LoadPriority_LOW)
+	check("  ", commonpb.LoadPriority_LOW)
+	check("high", commonpb.LoadPriority_HIGH)
+	check(" HiGh ", commonpb.LoadPriority_HIGH)
+
+	invalid := strings.Repeat("x", 4096)
+	loadParams := map[string]string{LoadPriorityName: invalid}
+	collection := &LoadCollectionTask{LoadCollectionRequest: &milvuspb.LoadCollectionRequest{LoadParams: loadParams}}
+	err := collection.Execute(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.NotContains(t, err.Error(), invalid)
+	partition := &LoadPartitionsTask{LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{LoadParams: loadParams}}
+	require.ErrorIs(t, partition.Execute(context.Background()), merr.ErrParameterInvalid)
 }
 
 func Test_loadCollectionTask_Execute(t *testing.T) {
@@ -4812,6 +4867,75 @@ func TestLoadCollectionTaskPostExecuteSkipsFailedStatus(t *testing.T) {
 	}
 
 	assert.NoError(t, task.PostExecute(context.Background()))
+}
+
+func TestLoadPartitionsDefaultPriority(t *testing.T) {
+	metacache.MockPublishedSchemaForTest(t)
+	ctx := context.Background()
+	params := paramtable.Get()
+	key := params.ProxyCfg.DefaultLoadPriority.Key
+	require.NoError(t, params.Save(key, "LOW"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(ctx, "db", "items").Return(1, nil)
+	cache.EXPECT().GetPartitionID(ctx, "db", "items", "p").Return(2, nil)
+	cache.EXPECT().GetCollectionSchema(ctx, "db", "items").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector},
+		},
+	}), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+		Status:     merr.Success(),
+		IndexInfos: []*indexpb.IndexInfo{{FieldID: 101, IndexID: 1}},
+	}, nil)
+	coord.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *querypb.LoadCollectionRequest) bool {
+		return req.GetRefresh() && req.GetPriority() == commonpb.LoadPriority_LOW
+	})).Return(merr.Success(), nil).Once()
+	refresh := &LoadCollectionTask{
+		LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base:           &commonpb.MsgBase{},
+			DbName:         "db",
+			CollectionName: "items",
+			Refresh:        true,
+			ReplicaNumber:  1,
+		},
+		ctx:      ctx,
+		mixCoord: coord,
+		baseTask: baseTask{MetaCache: cache},
+	}
+	require.NoError(t, refresh.Execute(ctx))
+
+	check := func(raw string, want commonpb.LoadPriority) {
+		t.Helper()
+		task := &LoadPartitionsTask{
+			LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+				Base:           &commonpb.MsgBase{},
+				DbName:         "db",
+				CollectionName: "items",
+				PartitionNames: []string{"p"},
+				ReplicaNumber:  1,
+			},
+			ctx:      ctx,
+			mixCoord: coord,
+			baseTask: baseTask{MetaCache: cache},
+		}
+		if raw != "" {
+			task.LoadParams = map[string]string{LoadPriorityName: raw}
+		}
+		coord.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.LoadPartitionsRequest) bool {
+			return req.GetPriority() == want
+		})).Return(merr.Success(), nil).Once()
+		require.NoError(t, task.Execute(ctx))
+	}
+	check("", commonpb.LoadPriority_LOW)
+	check(" HIGH ", commonpb.LoadPriority_HIGH)
+
+	require.NoError(t, params.Save(key, "HIGH"))
+	check("", commonpb.LoadPriority_HIGH)
+	check(" LoW ", commonpb.LoadPriority_LOW)
 }
 
 func Test_loadPartitionTask_Execute(t *testing.T) {

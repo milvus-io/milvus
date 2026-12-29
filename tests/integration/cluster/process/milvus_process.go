@@ -72,6 +72,8 @@ type nodeClient interface {
 type MilvusProcess struct {
 	mlog.Binder
 
+	queryAndStreamingOnProxy bool
+
 	notifier *syncutil.AsyncTaskNotifier[error]
 	graceful lifetime.SafeChan
 	client   *syncutil.Future[io.Closer]
@@ -108,6 +110,12 @@ func WithRole(role string) Option {
 		}
 		panic(fmt.Errorf("invalid role: %s", role))
 	}
+}
+
+// WithQueryAndStreamingOnProxy starts all three roles in a single mixture
+// process. Keep the Proxy session as its client and readiness endpoint.
+func WithQueryAndStreamingOnProxy() Option {
+	return func(mp *MilvusProcess) { mp.queryAndStreamingOnProxy = true }
 }
 
 // WithServerID sets the server ID for the process
@@ -174,7 +182,10 @@ func (mp *MilvusProcess) initCmd() {
 	}
 
 	// Prepare command arguments
-	cmdArgs := append([]string{"run"}, mp.role)
+	cmdArgs := []string{"run", mp.role}
+	if mp.queryAndStreamingOnProxy {
+		cmdArgs = []string{"run", "mixture", "-proxy", "-querynode", "-streamingnode", "-alias", mp.rootPath}
+	}
 
 	mp.cmd = exec.Command(milvusBin, cmdArgs...) // #nosec G204
 	mp.cmd.Dir = mp.workDir

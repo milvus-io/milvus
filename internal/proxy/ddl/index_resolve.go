@@ -36,14 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func isSubscriptFieldExpr(fieldName string) bool {
-	if len(fieldName) < 3 || !strings.HasSuffix(fieldName, "]") || !strings.Contains(fieldName, "[") {
-		return false
-	}
-	c := fieldName[0]
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
-}
-
 func resolveTargetField(helper *typeutil.SchemaHelper, collectionName, fieldName string) (*schemapb.FieldSchema, string, error) {
 	if field, err := helper.GetUserFieldFromName(fieldName); err == nil {
 		return field, "", nil
@@ -53,7 +45,7 @@ func resolveTargetField(helper *typeutil.SchemaHelper, collectionName, fieldName
 	// Passing arbitrary strings directly to ParseIdentifier allows expression
 	// syntax like "(price)" or "+meta[\"price\"]" to unwrap onto a declared
 	// field instead of resolving as a literal dynamic key.
-	if isSubscriptFieldExpr(fieldName) {
+	if typeutil2.IsSubscriptFieldExpr(fieldName) {
 		var identifierExpr *planpb.Expr
 		if err := planparserv2.ParseIdentifier(helper, fieldName, func(expr *planpb.Expr) error {
 			identifierExpr = expr

@@ -122,7 +122,7 @@ func (l *engineLifecycle) beginStop() bool {
 //
 // The engine runs on a goroutine of its own, never on the activation callback
 // chain: those callbacks run to completion before the coordinator's recovery
-// barrier opens, and gRPC Serve waits on that barrier, so an engine started on
+// barrier opens, and ordinary RPCs wait on that barrier, so an engine started on
 // that chain would block the very service its first call needs. waitServing is
 // what it waits on instead. A start failure is fatal, through onFatal: a
 // coordinator serving without its engine would accept work nothing accounts

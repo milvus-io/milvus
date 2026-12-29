@@ -31,8 +31,21 @@ computes the smallest range covering aligned occurrences of all query
 terms. The position calculation matches the legacy Tantivy implementation,
 including repeated terms and stop-word position gaps. A missing term yields
 `is_match=false, slop=-1`; empty query or empty batch yields an empty result.
-Analyzer construction, resource loading and execution failures return business
-Status rather than being treated as non-matches. No new native ABI is needed.
+Analyzer construction and resource loading failures return a business
+Status. Sudachi splits long inputs at 32,768 Unicode scalar values or
+49,149 UTF-8 bytes, whichever comes first. It retries an oversized chunk
+with a shorter prefix before applying the tokenizer's error policy.
+
+`function.analyzer.on_error` in `milvus.yaml` controls Lindera, Sudachi and
+Kiwi across the process. The default `panic` can abort the process if an
+error reaches the native C boundary. With `empty`, runtime tokenization
+errors and unwinding Rust panics are logged and discard all tokens from
+the current value, including earlier chunks. Other array elements remain
+independent. Existing analyzers pick up a valid refresh on the next input.
+Invalid refreshes leave the active policy unchanged. Client tokenizer
+parameters cannot override it. The gRPC tokenizer keeps its own
+`default_tokens` RPC fallback.
+No new native ABI is needed.
 
 All operations share native tokenization and the same analyzer resource leases.
 Inline resources live until the tokenizer and token streams are destroyed;
@@ -99,8 +112,9 @@ progress.
   the ready-connection picker. Unsupported RPCs return Unimplemented immediately. Transport message-size
   failures also return immediately with their original ResourceExhausted status;
   transient resource pressure and streaming rate-limit errors retain retries.
-- Analyzer failures (file-resource preparation, parameters, schema admission,
-  runner availability and execution) use Milvus Status in the response.
+- Errors returned by the analyzer (file-resource preparation, parameters,
+  schema admission, runner availability and execution) use Milvus Status in
+  the response. A tokenizer that returns an empty stream reports success.
   HandlerClient forwards these responses without retrying or converting them to
   streaming errors. Proxy preserves the Status, including its original code and
   retriability.
@@ -329,6 +343,18 @@ For nodes using prebuilt Lindera system dictionaries, the `lindera/` directory
 is also below `function.analyzer.local_resource_path`. Before upgrading a node
 that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
+
+Sudachi and Kiwi use versioned, operator-provisioned system assets under
+the same root. Install identical assets on every cluster before creating
+a field that uses them. The Kiwi shared library is a deployment setting.
+Neither backend accepts paths from the analyzer JSON. Sudachi accepts a
+registered CSV user dictionary. Kiwi accepts inline terms or a registered
+UTF-8 TXT/TSV dictionary. Both use the existing remote resource reference
+with resource_name and file_name. Validation records the resolved ID even
+when reusing compiled vocabulary. WAL replication carries the schema and
+each deployment supplies its own system assets.
+See [the tokenizer design](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md)
+for pinned versions, install commands, and upgrade behavior.
 
 Create/Alter resolves new relative dictionary and TLS paths to absolute paths in
 the schema before validation and WAL publication. Old definitions remain unchanged,

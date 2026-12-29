@@ -332,6 +332,13 @@ func TestComputeIndexEntries(t *testing.T) {
 			CollectionID: 3, IndexID: 4, IsDeleted: true,
 			IndexParams: []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "DISKANN"), kv(common.MetricTypeKey, "IP")},
 		},
+		{
+			// A scalar index: the create-index path stores whatever
+			// metric_type the request carried, without checking it.
+			CollectionID: 2, IndexID: 6, IndexName: sentinel, FieldID: 102,
+			IndexParams:     []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "INVERTED"), kv(common.MetricTypeKey, sentinel)},
+			UserIndexParams: []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "INVERTED"), kv(common.MetricTypeKey, sentinel)},
+		},
 		nil,
 	}
 	entries := ComputeIndexEntries(indexes)
@@ -347,6 +354,8 @@ func TestComputeIndexEntries(t *testing.T) {
 	assert.EqualValues(t, 1, mt["BM25"].Value)
 	assert.EqualValues(t, 1, mt["L2"].Value)
 	assert.NotContains(t, mt, "IP")
+	assert.EqualValues(t, 1, mt[OtherValue].Value, "an unrecognized metric_type is counted, not named")
+	assert.NotContains(t, mt, sentinel)
 
 	ip := indexGroup(entries, GroupIndexParams)
 	assert.EqualValues(t, 1, ip["M"].Value, "params JSON is opened one level")
@@ -366,7 +375,8 @@ func TestComputeIndexEntries(t *testing.T) {
 }
 
 // No user-controlled string may reach the report. Every name, description,
-// model name, key value, custom key and provider in the input is the sentinel;
+// model name, key value, custom key, provider and scalar-index metric_type in
+// the input is the sentinel;
 // the serialized output must not contain it.
 func TestSanitization(t *testing.T) {
 	col := sampleCollection()
@@ -384,6 +394,10 @@ func TestSanitization(t *testing.T) {
 		CollectionID: 1, IndexName: sentinel,
 		IndexParams:     []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "HNSW"), kv(common.MetricTypeKey, "L2")},
 		UserIndexParams: []*commonpb.KeyValuePair{kv(common.ParamsKey, `{"`+sentinel+`":"`+sentinel+`"}`), kv(sentinel, sentinel), kv(common.MmapEnabledKey, sentinel)},
+	}, {
+		CollectionID: 1, IndexName: sentinel,
+		IndexParams:     []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "INVERTED"), kv(common.MetricTypeKey, sentinel)},
+		UserIndexParams: []*commonpb.KeyValuePair{kv(common.IndexTypeKey, "INVERTED"), kv(common.MetricTypeKey, sentinel)},
 	}}
 
 	var sb strings.Builder

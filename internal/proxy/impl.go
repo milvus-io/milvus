@@ -2711,7 +2711,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isTopkReduce := false
 	isRecallEvaluation := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isSearchIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -2990,7 +2990,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	resultSizeInsufficient := false
 	isTopkReduce := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), false, func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -3748,7 +3748,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isQueryIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
 		return false, merr.CheckRPCCall(result, err)
@@ -6472,20 +6472,21 @@ func DeregisterSubLabel(subLabel string) {
 func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
 	// Routes that read coordinator metrics report cluster-wide data and can
 	// select other metrics actions through their query parameters, so all of
-	// them need the grant GetMetrics needs.
+	// them need the grant GetMetrics needs. The connected clients and slow
+	// query routes report every user's entries, so they need it as well.
 	diagnosticsAuth := ConsoleDiagnosticsAuthMiddleware()
 
 	// Cluster request that executed by proxy
 	router.GET(http.ClusterInfoPath, diagnosticsAuth, getClusterInfo(node))
 	router.GET(http.ClusterConfigsPath, getProjectedConfigs(paramtable.Get().GetConfigsView))
-	router.GET(http.ClusterClientsPath, getConnectedClients)
+	router.GET(http.ClusterClientsPath, diagnosticsAuth, getConnectedClients)
 	router.GET(http.ClusterDependenciesPath, getDependencies)
 
 	// Hook request that executed by proxy
 	router.GET(http.HookConfigsPath, getProjectedConfigs(paramtable.GetHookParams().GetAll))
 
 	// Slow query request that executed by proxy
-	router.GET(http.SlowQueryPath, getSlowQuery(node))
+	router.GET(http.SlowQueryPath, diagnosticsAuth, getSlowQuery(node))
 
 	// QueryCoord requests that are forwarded from proxy
 	router.GET(http.QCTargetPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.TargetKey))
@@ -7503,6 +7504,9 @@ func (node *Proxy) PushClientCommand(ctx context.Context, req *milvuspb.PushClie
 // ListClientCommands lists the commands rootcoord is currently holding for clients.
 func (node *Proxy) ListClientCommands(ctx context.Context, req *rootcoordpb.ListClientCommandsRequest) (*rootcoordpb.ListClientCommandsResponse, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
+	}
+	if err := checkTelemetryAdmin(ctx, "ListClientCommands"); err != nil {
 		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
 	}
 

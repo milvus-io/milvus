@@ -84,7 +84,7 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 						{PartitionId: 2, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL},
 					}},
 				},
-				Segments: metas, SegmentLifecycle: lifecycle,
+				Segments: metas, SegmentLifecycle: lifecycle, SummaryManager: summary,
 				Runtime: moduleapi.Runtime{Scheduler: scheduler},
 			})
 			require.NoError(t, err)
@@ -128,7 +128,7 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 			require.Equal(t, expectedState, module.vchannelView.meta.CollectionInfo.Partitions[0].State)
 			require.Equal(t, streamingpb.PartitionState_PARTITION_STATE_NORMAL, module.vchannelView.meta.CollectionInfo.Partitions[1].State)
 			require.Zero(t, tracker.CompletedPoint().TimeTick)
-			require.Len(t, scheduler.tasks, len(expectedCommits)+1, "L1 and L0 schedule independently")
+			require.Len(t, scheduler.tasks, len(expectedCommits), "L0 admission waits for all earlier final commits")
 			for i := range expectedCommits {
 				require.NoError(t, scheduler.tasks[i].Execute(ctx))
 				require.Zero(t, tracker.CompletedPoint().TimeTick, "L0 still holds the request")

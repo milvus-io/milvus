@@ -34,7 +34,7 @@ Only V2-capable StreamingNodes may take ownership after migration. Deployment
 must enforce this during assignment and rollback (#40451).
 
 1. RW WAL opening constructs autowalimpls around the checkpoint physical writer and appends a RecoveryBarrier. RecoveryStorage observes AlterWAL, asks auto to select the linked writer, writes its next barrier and continues replay. Auto owns and reuses all physical handles; recovery completion initializes WAB and keeps that same auto. See [AlterWAL](../../../design-docs/design_docs/wal/alter-wal.md).
-2. **Metadata recovery** (`recoverRecoveryInfoFromMeta`): Claim the PChannel catalog writer term, then read the published checkpoint, load component metadata and restore WALSummary. Each catalog transaction checks that term. WALMaterializer restores its cursor and rebuilds unmaterialized Delete handles through WAL replay.
+2. **Metadata recovery** (`recoverRecoveryInfoFromMeta`): Claim the PChannel catalog writer term, then read the published checkpoint, load component metadata and restore WALSummary. Each catalog transaction checks that term. L0Materializer restores its safe starting cursor and reads outstanding Deletes lazily from Summary.
 3. **Startup recovery** (`runBoundedRecovery`): Use the ordinary scanner to observe the WAL from the checkpoint through this open's exact barrier. Capture the write-path snapshot and an independent copy of unfinished transaction builders, and restore idempotency snapshots from retained Summary history plus replayed records (retrying transient object reads until recovery or cancellation, and failing WAL open on permanent errors or cancellation); pause further raw input until write-path initialization finishes. Asynchronous persistence need not have finished.
 4. Resume the same scanner exclusively after the barrier through the opener-provided WAB, retaining its ordering and transaction state. An empty WAB needs no additional persisted TimeTick to switch. WAB retains the live suffix until RecoveryStorage reports complete consumption; capacity/keepalive cannot evict that suffix. After observing each confirmation, including Summary and ordered VChannel query-barrier dispatch, mark its complete prefix eligible for WAB eviction. Capacity/TTL still determines actual eviction, and the latest durable confirmation is retained separately for catchup handoff without pinning consumed volatile barriers in the queue. This consumption boundary is separate from persistence completion. WAB occupancy directly controls producer backpressure; scanner catchup/tailing transitions do not. Run AckTracker stall checks, independent Summary backlog checks, and catalog publication. Component snapshots precede checkpoint publication and WAL truncation. Poisoned messages remain incomplete and block the checkpoint.
 
@@ -68,8 +68,11 @@ Explicitly ignored topology records have no abort effect. The old session is not
 for another Commit attempt on the cancelled writer. See
 [Append retry and writer lifetime](../walbackend/walbackend.md#append-retry-and-writer-lifetime).
 
-The temporary WAL L0 materializer retains Delete, delete-bearing Upsert/Txn, and explicit Flush handles.
-Size, buffer age, explicit Flush and recovery-tail requests trigger output.
+The [Summary L0 materializer](../../../design-docs/design_docs/wal/summary_l0_materializer.md)
+retains only explicit Flush and lifecycle requests. Delete effects, including
+those from Upsert and Txn, live in Summary. Capacity, explicit requests and
+Summary backlog trigger output. RecoveryBarrier exposes pre-checkpoint backlog.
+Each read respects active FlushBarrier cuts and the L1 safety bound.
 Materialization through T waits for final DataCoord publication of every L1
 created before T, across all partitions of the VChannel. Growing registration or
 object output alone is insufficient; an in-flight final Flush remains a blocker.
@@ -77,19 +80,16 @@ Final L1 publication does not wait for L0 completion. An explicit Flush joins
 both sides through message handles and consuming-side acknowledgements, avoiding
 a circular wait; it does not wait for global checkpoint publication. The global
 checkpoint is persisted by RecoveryStorage, without periodic reporting to
-DataCoord. The Summary reader materializer is retained for
-future Summary-based materialization and is not active simultaneously. QueryView
-query serving itself is already wired; it does not imply that this alternative
-materializer is active. Durable materialized
-metadata still governs Summary GC and tombstone retirement.
+DataCoord. Durable materialization progress and DataView retention must
+both cover a Transform section before Summary GC can retire it.
 
 ## Unified Upsert recovery
 
 Upsert uses shared partition selections and `InsertRowsReader` for L1 row
 persistence. Explicit delete effects use the existing L0 path. Recovery restores
 L1 and L0 independently: completion on one side cannot suppress missing work on
-the other. Message completion joins all required effects before checkpoint
-publication. Transactions recover successful body counts and lightweight effects
+the other. Growing pack publication releases Insert handles. Summary confirmation
+protects Delete effects that still await L0 output. Transactions recover successful body counts and lightweight effects
 classification, without retaining complete members for Commit revalidation.
 Insert batch dispatch errors poison the outer message and return through startup recovery or the live fatal handler, before query/L0 observation. Native apply errors stop progress; no whole-unit predecode or rollback is added.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).

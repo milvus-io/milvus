@@ -38,6 +38,7 @@ type Scheduler interface {
 }
 
 type taskExecution struct {
+	attempt    *copyAttempt
 	slots      int64
 	resource   taskcommon.Resource
 	submitting bool
@@ -126,6 +127,9 @@ func (s *scheduler) scheduleTasks() {
 				continue
 			}
 			run := &taskExecution{slots: task.GetSlots(), resource: task.GetResource(), submitting: true}
+			if copyTask, ok := task.(*CopySegmentTask); ok {
+				run.attempt = copyTask.attempt
+			}
 			s.executions[id] = run
 			s.mu.Unlock()
 
@@ -158,7 +162,13 @@ func (s *scheduler) collectCompletedTasks() {
 			mlog.Warn(context.TODO(), "preimport/import failed", WrapLogFields(task, mlog.Err(err))...)
 			continue
 		}
-		s.manager.Update(taskID, UpdateState(datapb.ImportTaskStateV2_Completed))
+		s.manager.Update(taskID, func(current Task) {
+			// A dropped attempt may still have a completed scheduler booking.
+			if copyTask, ok := current.(*CopySegmentTask); ok && (copyTask.attempt != run.attempt || copyTask.ctx.Err() != nil) {
+				return
+			}
+			UpdateState(datapb.ImportTaskStateV2_Completed)(current)
+		})
 		mlog.Info(context.TODO(), "preimport/import done", mlog.FieldTaskID(taskID))
 	}
 }
