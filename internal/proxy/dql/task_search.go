@@ -93,6 +93,7 @@ type SearchTask struct {
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
+	omittedPkFromPlan      bool
 	highlighter            Highlighter
 	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
 
@@ -759,6 +760,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 		}
 		if t.needRequery {
+			t.omittedPkFromPlan = false
 			plan.OutputFieldIds = rerankInputFieldIDs
 		} else {
 			primaryFieldSchema, err := t.schema.GetPkField()
@@ -768,7 +770,10 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
 			if allFieldIDs.Len() > 0 {
+				t.omittedPkFromPlan = false
 				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			} else {
+				t.omittedPkFromPlan = true
 			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
@@ -1100,6 +1105,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 	}
 	if t.needRequery {
+		t.omittedPkFromPlan = false
 		plan.OutputFieldIds = rerankInputFieldIDs
 	} else {
 		primaryFieldSchema, err := t.schema.GetPkField()
@@ -1109,7 +1115,10 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
 		if allFieldIDs.Len() > 0 {
+			t.omittedPkFromPlan = false
 			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		} else {
+			t.omittedPkFromPlan = true
 		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
@@ -1568,35 +1577,21 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 
 	primaryFieldSchema, _ := t.schema.GetPkField()
 	if t.userRequestedPkFieldExplicitly {
-		hadOtherFields := len(t.result.Results.FieldsData) > 0
+		t.result.Results.OutputFields = append(t.result.Results.OutputFields, primaryFieldSchema.GetName())
 		var scalars *schemapb.ScalarField
-		var pkPayloadSize int64
 		if primaryFieldSchema.GetDataType() == schemapb.DataType_Int64 {
-			longData := t.result.Results.Ids.GetIntId()
-			pkPayloadSize = int64(len(longData.GetData())) * 8
 			scalars = &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_LongData{
-					LongData: longData,
+					LongData: t.result.Results.Ids.GetIntId(),
 				},
 			}
 		} else {
-			strData := t.result.Results.Ids.GetStrId()
-			for _, s := range strData.GetData() {
-				pkPayloadSize += int64(len(s))
-			}
 			scalars = &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_StringData{
-					StringData: strData,
+					StringData: t.result.Results.Ids.GetStrId(),
 				},
 			}
 		}
-		if !hadOtherFields {
-			maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
-			if pkPayloadSize > maxOutputSize {
-				return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-			}
-		}
-		t.result.Results.OutputFields = append(t.result.Results.OutputFields, primaryFieldSchema.GetName())
 		pkFieldData := &schemapb.FieldData{
 			FieldName: primaryFieldSchema.GetName(),
 			FieldId:   primaryFieldSchema.GetFieldID(),
@@ -1607,6 +1602,15 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			},
 		}
 		t.result.Results.FieldsData = append(t.result.Results.FieldsData, pkFieldData)
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if searchFieldsPayloadSize(t.result.Results.FieldsData)+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	} else if t.omittedPkFromPlan {
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if searchIDsByteSize(t.result.Results.GetIds())+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
 	}
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {

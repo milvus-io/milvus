@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -7953,12 +7954,13 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_varchar_pk_enforces_max_output_size", func(t *testing.T) {
+	t.Run("omitted_varchar_pk_enforces_incremental_and_groupby_max_output_size", func(t *testing.T) {
 		varcharPKSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
 			Name: "varchar_pk_collection",
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
 				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+				{FieldID: 102, Name: "grp", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
 			},
 		})
 		widePK1 := strings.Repeat("a", 600)
@@ -7969,7 +7971,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			paramtable.Get().Save(quota.Key, oldQuota)
 		})
 
-		runOnce := func(outFields []string, maxBytes int64) error {
+		runBatch := func(outFields []string, groupByField string, maxBytes int64, shards []*internalpb.SearchResults) error {
 			paramtable.Get().Save(quota.Key, strconv.FormatInt(maxBytes, 10))
 			translated, userOut, userDyn, _, requestedPK, err := translateOutputFields(outFields, varcharPKSchema, true)
 			require.NoError(t, err)
@@ -7981,6 +7983,11 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			task.Base = &commonpb.MsgBase{Timestamp: 1}
 			task.Nq, task.request.Nq = 1, 1
 			task.request.OutputFields = outFields
+			if groupByField != "" {
+				task.request.SearchParams = append(append([]*commonpb.KeyValuePair(nil), task.request.SearchParams...),
+					&commonpb.KeyValuePair{Key: GroupByFieldKey, Value: groupByField},
+				)
+			}
 			task.OutputFieldsId = outIDs
 			task.userOutputFields = userOut
 			task.userDynamicFields = userDyn
@@ -7988,34 +7995,104 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
 			require.NoError(t, task.initSearchRequest(ctx))
 			require.False(t, task.needRequery)
+			require.True(t, task.omittedPkFromPlan)
 
-			task.resultBuf.Insert(&internalpb.SearchResults{
+			for _, shard := range shards {
+				task.resultBuf.Insert(shard)
+			}
+			return task.PostExecute(ctx)
+		}
+
+		makeShard := func(pks []string, scores []float32, grpVals []string) *internalpb.SearchResults {
+			rd := &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       10,
+				Topks:      []int64{int64(len(pks))},
+				Ids: &schemapb.IDs{
+					IdField: &schemapb.IDs_StrId{
+						StrId: &schemapb.StringArray{Data: pks},
+					},
+				},
+				Scores: scores,
+			}
+			if len(grpVals) > 0 {
+				gbCol := &schemapb.FieldData{
+					FieldId:   102,
+					FieldName: "grp",
+					Type:      schemapb.DataType_VarChar,
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_StringData{
+								StringData: &schemapb.StringArray{Data: grpVals},
+							},
+						},
+					},
+				}
+				rd.GroupByFieldValue = gbCol
+				rd.GroupByFieldValues = []*schemapb.FieldData{gbCol}
+			}
+			return &internalpb.SearchResults{
 				Status:     merr.Success(),
 				MetricType: metric.L2,
 				NumQueries: 1,
 				TopK:       10,
-				ResultData: &schemapb.SearchResultData{
-					NumQueries: 1,
-					TopK:       10,
-					Topks:      []int64{2},
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_StrId{
-							StrId: &schemapb.StringArray{Data: []string{widePK1, widePK2}},
-						},
-					},
-					Scores: []float32{0.1, 0.2},
-				},
-			})
-			return task.PostExecute(ctx)
+				ResultData: rd,
+			}
 		}
 
-		err := runOnce([]string{"pk"}, 1024)
+		for _, outFields := range [][]string{{"pk"}, nil} {
+			// Single-shard & multi-shard batch enforce maxOutputSize even when FieldsData is empty.
+			err := runBatch(outFields, "", 1024, []*internalpb.SearchResults{
+				makeShard([]string{widePK1, widePK2}, []float32{0.1, 0.2}, nil),
+			})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "maxOutputSize")
+
+			err = runBatch(outFields, "", 1024, []*internalpb.SearchResults{
+				makeShard([]string{widePK1}, []float32{0.1}, nil),
+				makeShard([]string{widePK2}, []float32{0.2}, nil),
+			})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "maxOutputSize")
+
+			require.NoError(t, runBatch(outFields, "", 2048, []*internalpb.SearchResults{
+				makeShard([]string{widePK1, widePK2}, []float32{0.1, 0.2}, nil),
+			}))
+		}
+
+		// Streaming OrderedReduceStream with WithChargePrimaryKey(true) enforces maxOutputSize incrementally.
+		leader := &grpcSearchStream{
+			rpc:    &testLeaderSearchStream{ctx: ctx},
+			first:  makeShard([]string{widePK1, widePK2}, []float32{-0.1, -0.2}, nil),
+			cancel: func() {},
+		}
+		stream := searchreducestream.NewReduceStream(
+			&internalpb.SearchRequest{Nq: 1, Topk: 10, MetricType: metric.L2},
+			[]searchreducestream.ReduceStream{leader},
+			schemapb.DataType_VarChar,
+			1024,
+			256,
+		).WithChargePrimaryKey(true)
+		_, err := consumeSearchResultStream(ctx, stream)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorContains(t, err, "maxOutputSize")
 
-		require.NoError(t, runOnce([]string{"pk"}, 2048))
-		require.NoError(t, runOnce(nil, 1024))
+		// Combined PK (700B) + GroupBy (700B) exceeds 1024B limit.
+		pk700 := strings.Repeat("p", 700)
+		grp700 := strings.Repeat("g", 700)
+		err = runBatch([]string{"pk"}, "grp", 1024, []*internalpb.SearchResults{
+			makeShard([]string{pk700}, []float32{0.1}, []string{grp700}),
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "maxOutputSize")
+
+		require.NoError(t, runBatch([]string{"pk"}, "grp", 2048, []*internalpb.SearchResults{
+			makeShard([]string{pk700}, []float32{0.1}, []string{grp700}),
+		}))
 	})
 
 	t.Run("non_pk_scalar_output_includes_pk_in_plan_output_field_ids", func(t *testing.T) {

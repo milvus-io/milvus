@@ -156,6 +156,23 @@ func newSearchData(nq, topK int64) *schemapb.SearchResultData {
 	return &schemapb.SearchResultData{NumQueries: nq, TopK: topK, Topks: make([]int64, nq), Ids: &schemapb.IDs{}}
 }
 
+func reduceStreamPKRowBytes(ids *schemapb.IDs, row int64) int64 {
+	if ids == nil || row < 0 {
+		return 0
+	}
+	switch idField := ids.GetIdField().(type) {
+	case *schemapb.IDs_IntId:
+		if data := idField.IntId.GetData(); int(row) < len(data) {
+			return 8
+		}
+	case *schemapb.IDs_StrId:
+		if data := idField.StrId.GetData(); int(row) < len(data) {
+			return int64(len(data[row]))
+		}
+	}
+	return 0
+}
+
 func appendSearchHit(dst, src *schemapb.SearchResultData, query int, row int64, fieldIndexes []int64) int64 {
 	if len(dst.FieldsData) == 0 && len(src.FieldsData) != 0 {
 		dst.FieldsData = typeutil.PrepareResultFieldData(src.FieldsData, 0)
@@ -332,6 +349,7 @@ type OrderedReduceStream struct {
 	metricType            string                                          // Request metric type fallback when no child Chunk carries one.
 	pkType                schemapb.DataType                               // Preserves typed IDs for empty Batch results.
 	maxOutputBytes        int64                                           // Limit on cumulative output field bytes, independent of Chunk size.
+	chargePrimaryKey      bool                                            // Charge accepted IDs when the plan omitted the redundant PK column.
 	dedupByPK             bool                                            // Vchannel merge only: deduplicate PKs or (PK, element index).
 	preserveCandidates    bool                                            // Grouped Hybrid at Proxy: forward vchannel candidates in Batch order until EOF.
 	chunkBytes            int                                             // Output Chunk payload threshold.
@@ -409,6 +427,11 @@ func NewHybridGroupReduceStream(request *internalpb.SearchRequest, streams []Red
 	s.preserveCandidates = true
 	s.offset = 0   // Fusion receives every candidate, including the prefix before the offset.
 	s.groups = nil // The vchannels have already applied their group limits.
+	return s
+}
+
+func (s *OrderedReduceStream) WithChargePrimaryKey(v bool) *OrderedReduceStream {
+	s.chargePrimaryKey = v
 	return s
 }
 
@@ -584,6 +607,9 @@ merge:
 					s.seen[key] = struct{}{}
 				}
 				size := appendSearchHit(data, b.data, q, b.row, indexes)
+				if s.chargePrimaryKey && len(b.data.FieldsData) == 0 {
+					size += reduceStreamPKRowBytes(b.data.GetIds(), b.row)
+				}
 				chunkSize += bytes
 				s.emitted++
 				// Keep the candidate window intact for the existing Proxy

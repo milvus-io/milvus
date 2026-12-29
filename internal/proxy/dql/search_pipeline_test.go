@@ -285,17 +285,17 @@ func (s *SearchPipelineSuite) TestSearchReduceOp() {
 	}
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "intField", 102, false)
 	op := searchReduceOperator{
-		false,
-		context.Background(),
-		pk,
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  pk,
+		nq:                  nq,
+		topK:                topk,
+		offset:              0,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data})
 	s.NoError(err)
@@ -330,14 +330,14 @@ func (s *SearchPipelineSuite) TestHybridSearchReduceOp() {
 	}
 
 	op := hybridSearchReduceOperator{
-		nil,
-		context.Background(),
-		subReqs,
-		pk,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}, {}},
-		nil,
+		scoresRewritten:    nil,
+		traceCtx:           context.Background(),
+		subReqs:            subReqs,
+		primaryFieldSchema: pk,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}, {}},
+		collSchema:         nil,
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data1, data2})
 	s.NoError(err)
@@ -377,17 +377,17 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 	offset := int64(0)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		offset,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  schema.Fields[0],
+		nq:                  nq,
+		topK:                topk,
+		offset:              offset,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 103, false)
@@ -517,17 +517,17 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	limit := int64(3)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  schema.Fields[0],
+		nq:                  nq,
+		topK:                topk,
+		offset:              0,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 101, false)
