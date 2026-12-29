@@ -276,6 +276,75 @@ func TestManifestV3RejectsLOBObjects(t *testing.T) {
 	require.Nil(t, objects, "LOB data must not be silently omitted from the inventory")
 }
 
+func TestManifestV3VortexAndTextObjects(t *testing.T) {
+	const base = "root/partition/segment"
+	record := manifestV3Fixture()
+	groups := record["column_groups"].([]any)
+	for _, group := range groups {
+		group.(map[string]any)["format"] = "vortex"
+	}
+	raw := encodeManifestV3(t, manifestV3TestSchema, record)
+	objects, err := ParseRawDataObjectsV3(raw, base, "vortex", 0)
+	require.NoError(t, err)
+	require.Len(t, objects.Columns, 4)
+	require.Empty(t, objects.LOBs)
+
+	groups[1].(map[string]any)["format"] = "parquet"
+	objects, err = ParseRawDataObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), base, "vortex", 0)
+	require.ErrorContains(t, err, "expected vortex column group")
+	require.Nil(t, objects)
+
+	schema := strings.Replace(manifestV3TestSchema, `{"name":"file_size_bytes","type":"long"}`,
+		`{"name":"file_size_bytes","type":"long"},{"name":"total_bytes","type":"long"},
+		{"name":"properties","type":{"type":"map","values":"string"}}`, 1)
+	lob := func(name string) map[string]any {
+		return map[string]any{
+			"path": name, "field_id": int64(101), "total_rows": int64(1), "valid_rows": int64(1),
+			"file_size_bytes": int64(1024), "total_bytes": int64(8192), "properties": map[string]string{},
+		}
+	}
+	const first, second = "101/_data/a.vx", "root/partition/lobs/101/_data/b.vx"
+	record["lob_files"] = []any{lob(first), lob(second)}
+	for _, format := range []string{"parquet", "vortex"} {
+		for _, group := range groups {
+			group.(map[string]any)["format"] = format
+		}
+		raw = encodeManifestV3(t, schema, record)
+		objects, err = ParseRawDataObjectsV3(raw, base, format, 101)
+		require.NoError(t, err)
+		require.Len(t, objects.Columns, 4)
+		require.Len(t, objects.LOBs, 2)
+		require.Equal(t, "root/partition/lobs/"+first, objects.LOBs[0].Path)
+		require.Equal(t, second, objects.LOBs[1].Path)
+		require.EqualValues(t, 1024, objects.LOBs[0].FileSize)
+		_, err = ParseRawDataObjectsV3(raw, base, format, 0)
+		require.ErrorContains(t, err, "unexpected LOB")
+		_, err = ParseRawDataObjectsV3(raw, base, format, 102)
+		require.ErrorContains(t, err, "missing TEXT column")
+	}
+	for _, tc := range []struct {
+		key   string
+		value any
+	}{
+		{"path", "root/partition/lobs/" + first},
+		{"path", "102/_data/b.vx"},
+		{"path", "101/_data/../b.vx"},
+		{"field_id", int64(100)},
+		{"total_rows", int64(0)},
+		{"valid_rows", int64(0)},
+		{"file_size_bytes", int64(0)},
+		{"total_bytes", int64(0)},
+		{"properties", map[string]string{"other_path": "other.vx"}},
+	} {
+		bad := lob(second)
+		bad[tc.key] = tc.value
+		record["lob_files"] = []any{lob(first), bad}
+		objects, err = ParseRawDataObjectsV3(encodeManifestV3(t, schema, record), base, "vortex", 101)
+		require.Error(t, err, "%s=%v", tc.key, tc.value)
+		require.Nil(t, objects)
+	}
+}
+
 func TestManifestV3AcceptsSummaryAndEmptyVOEGroup(t *testing.T) {
 	const v10Extra = `{"name":"voe_group","type":{"type":"array","items":{"type":"record","name":"VoeGroup","fields":[{"name":"group_id","type":"long"}]}}},` +
 		`{"name":"summary","type":{"type":"record","name":"ManifestSummary","fields":[` +

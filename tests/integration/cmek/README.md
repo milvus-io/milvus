@@ -32,7 +32,8 @@ go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
 | --- | --- | --- |
 | `wal_test.go` | `TestWoodpeckerAtRest` | Read raw Woodpecker disk records for Insert, Delete and Upsert. Compare an encrypted database with a plaintext control in the same cluster and reject fallback when the writer key is unavailable. |
 | `raw_data_v2_test.go` | `TestRawDataV2Suite` | Scalar, vector and StructArray raw data in Storage V2: inspect every binlog-referenced Parquet object, then release/reload and check actual values. |
-| `raw_data_v3_test.go` | `TestRawDataV3Suite` | Non-TEXT scalar, vector and StructArray raw data in Storage V3: inspect every manifest-referenced Parquet object, verify loaded manifest identities, then check actual values after release/reload. The scalar case also verifies correct, missing and wrong keys on one real object. |
+| `raw_data_v3_test.go`, `raw_data_v3_vortex_test.go` | `TestRawDataV3Suite` | Inspect every Parquet column object, verify manifest identities and check scalar, vector, StructArray and TEXT values after reload. The scalar case tests three key modes on one object. `TestParquetTextLOB` also checks the external Vortex files. |
+| `raw_data_v3_vortex_test.go` | `TestRawDataV3VortexSuite` | Verify Vortex column groups and external TEXT LOBs with correct, missing and wrong keys. Repeat the scalar, vector, StructArray, NULL/default/empty and TEXT queries after reload, including exact vector search. |
 | `raw_data_v3_consumer_test.go` | `TestRawDataV3ConsumerSuite` | Uses encrypted V3 manifests as real HNSW build inputs, physical index files, loaded build identity, and query/search results. |
 | `scalar_index_v2_test.go` | `TestScalarIndexV2Campaign` | STL_SORT, Trie, BITMAP, HYBRID, INVERTED, NGRAM, RTREE and TextMatch artifacts under scalar engine version 2 and legacy IndexData format V2. |
 | `scalar_index_v3_test.go` | `TestScalarIndexV3Campaign` | The same scalar families under scalar engine version 3 and packed index artifact format V3, including object checks and query results after reload. |
@@ -83,7 +84,7 @@ Import protocol version is independent of Segment Storage Version: both protocol
 | [`propagation_index`](propagation_index/key_propagation_index_test.go) | Ordinary index builds and independent JSON Stats. |
 | [`propagation_harness.go`](propagation_harness.go) | Fault controls, registration observations, cold-node replacement, storage snapshots and shared task checks. |
 
-The fixture protocol and physical-format inspectors are shared with the other CMEK suites, as described below. External KMS availability and key revocation are outside this suite. Analyze intermediates and JSON shredding BSON values remain outside the supported CMEK object formats; Vortex and TEXT/LOB encryption are also outside current coverage.
+The fixture protocol and physical-format inspectors are shared with the other CMEK suites, as described below. External KMS availability and key revocation are outside this suite. Analyze intermediates and JSON shredding BSON values remain outside the supported CMEK object formats.
 
 ## Shared scenario code
 
@@ -95,13 +96,15 @@ The fixture protocol and physical-format inspectors are shared with the other CM
 | `scalar_index_oracle_test.go` | Scalar-index test inputs, index parameters, query predicates and expected IDs/counts for each family. `assertOracle` compares Milvus query results with those expectations. |
 | `fixture_main.go` | Resolves the checkout and fixture paths and prepares a temporary cipher configuration for each test package. |
 | `consumer_fixture.go` | Consumer collection schema, data, flush, query and HNSW checks used by propagation cases and the V3 consumer suite. |
-| `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive DEKs for Parquet and Woodpecker payloads. |
+| `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive DEKs for Parquet, Vortex, TEXT LOB and Woodpecker payloads. |
 
 Raw-data format campaigns disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.
 
 The raw-data campaigns set `common.storage.enableGrowingSourceFlush=false`. `raw_data_values_test.go` checks NULL, empty strings and arrays, explicit zero, defaults and ordinary values after reload in both storage versions. Both scalar-index campaigns also check ARRAY membership with BITMAP and Timestamptz ranges with STL_SORT.
 
 The V3 scalar scenario uses one nonempty Parquet object for the format's key baseline. An independent Arrow Go reader fully reads its known payload with the correct fixture-derived key, rejects missing decryption configuration and rejects a legal-length wrong key. All three modes use the same bytes and a fresh reader.
+
+The Vortex scalar case sets `local_format=vortex` on one non-primary scalar. Both TEXT cases write empty and short strings plus values one byte below, at and one byte above the default 64 KiB inline threshold. The last two must be external. The tests match LOB file sizes and authenticated row counts to the manifest, then compare every TEXT value by primary key after reload.
 
 QueryView checks use the shared IT-only `MiniClusterSuite.GetQueryViewDistribution`
 helper. It reads the collection's persisted Coordinator Views from etcd in one
@@ -144,15 +147,16 @@ context.
 | File | Responsibility |
 | --- | --- |
 | `inspector/storage_v2_binlogs.go` | `LocateRawDataV2` finds every raw-data object through `FieldBinlog/Binlog`. |
-| `inspector/storage_v3_manifest.go` | `LocateManifestsV3` selects each segment's exact manifest revision; `ParseParquetObjectsV3` requires Parquet groups and no LOB objects for the non-TEXT campaigns, then enumerates every referenced data object. Field names in the manifest, column groups, files and file properties must match exactly. Unclassified fields, including case-only aliases such as `Path`, fail inspection. Parquet file properties accept only the writer’s file size, footer size and per-column byte counts. OCF metadata and separate stats, delta and index artifacts remain outside the raw object inventory. |
+| `inspector/storage_v3_manifest.go` | `LocateManifestsV3` selects each segment's exact manifest revision. `ParseRawDataObjectsV3` requires the selected column format and resolves LOBs under the partition's `lobs/<field_id>/_data/` directory. `ParseParquetObjectsV3` retains the Parquet-only, no-LOB checks. Unknown fields and case-only aliases such as `Path` fail inspection. Column file properties accept only file size, footer size and per-column byte counts. OCF metadata and separate stats, delta and index artifacts remain outside the raw object inventory. |
 | `inspector/parquet_encryption.go` | `InspectEncryptedParquet` checks encrypted footer metadata, algorithm, EZ and collection identity. `ReadEncryptedParquet` independently reads all row groups. These are physical-format tools shared by V2/V3 where applicable. |
+| `inspector/vortex_encryption.go` | `InspectEncryptedVortex` checks the postscript, AES-GCM encryption and key identity. `ReadEncryptedVortex` authenticates metadata and data segments and reads the row count from the root layout. Milvus decodes the values during the cold read. |
 | `inspector/locator.go` | `LocateScalarIndex` resolves scalar-index paths from segment/index metadata; `LocateTextLog` resolves TextMatch objects from `TextStatsLogs`. |
 | `inspector/scalar_v2.go` | `InspectV2` checks the legacy scalar IndexData envelope's EDEK and EZ identity. |
 | `inspector/scalar_v3.go` | `InspectV3` independently validates the packed scalar-index header, footer, directory, entry/slice ranges and encryption metadata. |
 | `inspector/vector_index.go` | `LocateVectorIndex` resolves all vector-index objects and build identities; `InspectIndexDataV2` checks descriptor identity/encryption metadata and rejects a complete plaintext index event. |
 | `inspector/object_reader.go` | `ObjectReader.Read` fetches object bytes through the cluster's ChunkManager and rejects empty objects. |
 
-The current V2 and testable V3 raw-data scenarios both store Parquet files. Their object discovery differs: V2 follows binlogs; V3 follows manifests. Scalar packed index format V3 is a different format from these Parquet objects.
+V2 follows binlogs to Parquet files. V3 follows manifests to Parquet or Vortex column groups. External TEXT LOBs use Vortex with either column format. The scalar packed index format has its own versioning.
 
 ## Cipher fixtures and tool checks
 
@@ -173,4 +177,4 @@ The Go DataNode fixture starts with an empty EZ-key cache and only uses keys rec
 
 `MILVUS_CMEK_FIXTURE_CONTROL` points to a test-owned directory containing optional `fault.json` and per-process observation files. Faults affect the selected key operation and collection. WAL faults use `*` to match any role, while propagation faults select a single role. Source decryption and unrelated adapters remain available. Observation files contain role, process/node identity, EZ, collection and operation, never key bytes. The control and observations live entirely in the fixture plugins.
 
-V3 raw-data Vortex and TEXT/LOB remain outside current coverage. Start raw-data verification with the V3 scalar scenario, then run the V2/V3 matrix; investigate an unexpected failure before expanding the run.
+To run both V3 raw-data suites, use `-run '^TestRawDataV3(Vortex)?Suite$'`. To run just the two TEXT cases, use `-run '^TestRawDataV3(Vortex)?Suite$/TextLOB$'`.
