@@ -94,7 +94,8 @@ func TestGeometryDefaultsForNative(t *testing.T) {
 }
 
 func TestNativeAnalyzerBindingIsLocalToTheNativeSchema(t *testing.T) {
-	field := &schemapb.FieldSchema{Name: "txt", DataType: schemapb.DataType_VarChar,
+	field := &schemapb.FieldSchema{
+		Name: "txt", DataType: schemapb.DataType_VarChar,
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: analyzerExtraInfoKey, Value: "untrusted"},
 			{Key: common.EnableMatchKey, Value: "true"},

@@ -261,7 +261,7 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 		if err != nil || req.URL.Host == "" || req.URL.User != nil {
 			continue
 		}
-		if req.URL.Scheme != "https" && !(a.allowHTTP && req.URL.Scheme == "http") {
+		if req.URL.Scheme != "https" && (!a.allowHTTP || req.URL.Scheme != "http") {
 			continue
 		}
 		req.Header.Set("Accept-Encoding", "identity")

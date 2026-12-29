@@ -188,7 +188,7 @@ func TestCollectionCipherContextWaitsForNativeInitialization(t *testing.T) {
 				require.Zero(t, lookup.Times())
 				request.IndexMeta.IndexMetas = nil
 				unavailable := merr.WrapErrServiceUnavailableMsg("native schema initialization failed")
-				mockey.Mock((*CCollection).UpdateSchema).Return(unavailable).Build()
+				mockey.Mock((*CCollection).updateSchema).Return(unavailable).Build()
 				collection, err = CreateCCollection(request)
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 				require.Nil(t, collection)
