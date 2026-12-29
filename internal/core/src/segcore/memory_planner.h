@@ -66,6 +66,7 @@ const std::size_t MAX_ROW_GROUP_BLOCK_MEMORY = 16 << 20;
 // only for the call. False selects the existing reader without issuing any I/O.
 bool
 TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,

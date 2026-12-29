@@ -267,9 +267,7 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
     auto ready = second.get_future();
     std::atomic<int> started{0};
     std::vector<int> seen(files.size());
-    auto consume = [&](size_t index, const arrow::Table& table) {
-        EXPECT_EQ(table.num_rows(), 6);
-        ++seen[index];
+    fs->counts->on_data_read = [&] {
         const int n = ++started;
         if (n == 1) {
             EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
@@ -277,20 +275,41 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
             second.set_value();
         }
     };
-    ASSERT_TRUE(TryReadGrowingRowGroups(files, priority, nullptr, consume));
+    auto consume = [&](size_t index, const arrow::Table& table) {
+        EXPECT_EQ(table.num_rows(), 6);
+        ++seen[index];
+    };
+    ASSERT_TRUE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, consume));
+    fs->counts->on_data_read = {};
     EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
     EXPECT_EQ(fs->counts->footer_reads, footer_reads);
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    folly::CancellationSource reopen;
+    OpContext opening(reopen.getToken());
+    const auto before = fs->counts->data_reads.load();
+    fs->counts->on_open = [&](auto&&...) { reopen.requestCancellation(); };
+    try {
+        TryReadGrowingRowGroups(keys, files, priority, &opening, consume);
+        FAIL() << "expected cancellation during reader creation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    fs->counts->on_open = {};
+    EXPECT_EQ(fs->counts->data_reads, before);
     EXPECT_EQ(fs->counts->handles, 0);
 
     auto unexpected = [](size_t, const arrow::Table&) {
         FAIL() << "unexpected row group";
     };
     EXPECT_FALSE(TryReadGrowingRowGroups(
-        {prepared_, prepared_}, priority, nullptr, unexpected));
+        {kKey, kKey}, {prepared_, prepared_}, priority, nullptr, unexpected));
     EXPECT_EQ(fs_->counts->data_reads, 0);
     fs->counts->fail_reads = true;
-    EXPECT_THROW(TryReadGrowingRowGroups(files, priority, nullptr, unexpected),
-                 SegcoreError);
+    EXPECT_THROW(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected),
+        SegcoreError);
     EXPECT_EQ(fs->counts->handles, 0);
     fs->counts->fail_reads = false;
 
@@ -300,7 +319,7 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
         cancel.requestCancellation();
     };
     try {
-        TryReadGrowingRowGroups(files, priority, &ctx, stop);
+        TryReadGrowingRowGroups(keys, files, priority, &ctx, stop);
         FAIL() << "expected cancellation";
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
