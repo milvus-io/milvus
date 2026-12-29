@@ -280,8 +280,8 @@ func (r *l0DeltalogReader) validate(rec Record) error {
 	pk := a.r.Column(0)
 	_, ints := pk.(*array.Int64)
 	_, strs := pk.(*array.String)
-	if !((r.pkType == schemapb.DataType_Int64 && ints) || (r.pkType == schemapb.DataType_VarChar && strs)) ||
-		pk.Len() != rec.Len() || pk.NullN() != 0 {
+	matchesType := (r.pkType == schemapb.DataType_Int64 && ints) || (r.pkType == schemapb.DataType_VarChar && strs)
+	if !matchesType || pk.Len() != rec.Len() || pk.NullN() != 0 {
 		return merr.WrapErrDataIntegrityMsg("invalid L0 primary key column, expected %s", r.pkType)
 	}
 	if ts, ok := a.r.Column(1).(*array.Int64); !ok || ts.Len() != rec.Len() || ts.NullN() != 0 {
