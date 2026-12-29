@@ -140,9 +140,13 @@ impl SudachiTokenizer {
         helper: &mut FileResourcePathHelper,
     ) -> Result<Self> {
         let opts = Options::parse(params)?;
-        let dir = super::morphology_assets::SUDACHI.resolve(params, helper, dir, |staged| {
-            verified_bytes(staged).map(drop)
-        })?;
+        let dir = super::morphology_assets::SUDACHI.resolve(
+            params,
+            helper,
+            dir,
+            super::morphology_assets::extract_sudachi,
+            |staged| verified_bytes(staged).map(drop),
+        )?;
         let inner = match opts.user_dictionary {
             Some(value) => sudachi_user_dictionary::load(&dir, value, helper)?,
             None => dictionary(&dir)?,

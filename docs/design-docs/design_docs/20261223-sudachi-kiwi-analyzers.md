@@ -12,6 +12,11 @@ Japanese segmentation and normalization. Kiwi provides Korean morphological
 analysis. Both work behind the existing analyzer ABI. There is no new RPC,
 schema field, index format, service, or automatic language selector.
 
+The same FileResource workflow also supports the five existing
+[Lindera system dictionaries](#lindera-system-dictionaries). A field can
+bind to a registered archive so a new node can recover its system data
+from Milvus storage.
+
 ## Motivation
 
 A dictionary's best segmentation for indexing an entity can differ from the
@@ -309,11 +314,11 @@ Registration stores the archive in the `builtin/` subdirectory of the
 configured FileResource source root. With object storage this is a shared
 object key. With local storage, keep the source directory on persistent
 storage accessible to all participating processes. The configured
-`common.fileResource.maxFileSize` must accommodate the selected archive
-(76,937,301 or 98,444,456 bytes). Registration checks length and SHA-256
-outside the cluster DDL lock and persists the actual storage path. A
-failed download can be retried by repeating the same registration. Repeating
-it can also restore a missing source without changing the registered ID.
+`common.fileResource.maxFileSize` must accommodate the selected archive.
+The largest of the seven archives is UniDic at 140,515,741 bytes.
+Registration checks length and SHA-256 outside the cluster DDL lock and
+persists the actual storage path. Repeat the same registration to retry
+a failed download or restore a missing source while keeping the same ID.
 An existing invalid source must be repaired or moved aside by the operator.
 Removing a registration leaves the source archive available for reuse.
 
@@ -330,6 +335,51 @@ schemas hold their own references to handle lazy schema changes. The native
 schema copy carries these node-local bindings to Tantivy. They do not enter
 the persisted schema or the user's analyzer configuration.
 
+### Lindera system dictionaries
+
+Lindera accepts the same `system_resource` reference. Pick the registration
+path that matches `dict_kind`. The original archives are available from
+[lindera.dev](https://lindera.dev/).
+
+| `dict_kind` | Registration path | Filename in storage |
+| --- | --- | --- |
+| `ipadic` | `builtin://lindera/ipadic/2.7.0-20070801` | `mecab-ipadic-2.7.0-20070801.tar.gz` |
+| `ipadic-neologd` | `builtin://lindera/ipadic-neologd/0.0.7-20200820` | `mecab-ipadic-neologd-0.0.7-20200820.tar.gz` |
+| `unidic` | `builtin://lindera/unidic/2.1.2` | `unidic-mecab-2.1.2.tar.gz` |
+| `ko-dic` | `builtin://lindera/ko-dic/2.1.1-20180720` | `mecab-ko-dic-2.1.1-20180720.tar.gz` |
+| `cc-cedict` | `builtin://lindera/cc-cedict/0.1.0-20200409` | `CC-CEDICT-MeCab-0.1.0-20200409.tar.gz` |
+
+```python
+client.add_file_resource(
+    name="ja_ipadic", path="builtin://lindera/ipadic/2.7.0-20070801", timeout=360
+)
+ja = {"tokenizer": {
+    "type": "lindera",
+    "dict_kind": "ipadic",
+    "system_resource": {"type": "remote", "resource_name": "ja_ipadic"},
+}}
+client.run_analyzer("東京大学", ja, timeout=360)
+```
+
+Use the same `ja` object as the field's `analyzer_params`. An optional
+`user_dict` can reference a separate registered CSV. Validation records
+both resource IDs. A missing or mismatched system archive fails validation
+even if the binary embeds a dictionary of the selected kind.
+
+Each archive contains dictionary sources. On a cold cache, the consuming
+node verifies the archive, builds the dictionary locally and loads it before
+publishing the cache directory. Allow temporary disk space for the expanded
+sources and built dictionary, and extra time for this first load. Subsequent
+loads reuse the result until the resource cache is evicted. When reloading
+from disk, the node checks the compiled files against the digest saved at
+build time. If verification fails, clear the damaged local cache before
+retrying. A replacement node can rebuild from Milvus storage with public
+network access disabled.
+
+Omitting `system_resource` keeps Lindera's existing dictionary selection,
+including embedded dictionaries, local installations and downloads where
+enabled. Registering an archive alone does not change existing collections.
+
 ### Packaging and mirrors
 
 On Linux, `make install` builds libkiwi from pinned sources and stages
@@ -339,7 +389,7 @@ network access, set `MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
 the five source archives named in `scripts/prepare_kiwi.sh`. The model
 archive is unnecessary for this packaging step.
 
-To use internal mirrors, set one or both lists in `milvus.yaml`. Use the exact
+To use internal mirrors, configure the relevant lists in `milvus.yaml`. Use the exact
 published archives, including their original compression. Each setting
 accepts a YAML list or comma-separated URLs. An empty list uses the official
 source. A nonempty list replaces it, in the order given.
@@ -353,7 +403,14 @@ function:
     kiwi:
       download_urls:
         - https://mirror.example/kiwi_model_v0.26.0_base.tgz
+    lindera:
+      download_urls:
+        ipadic:
+          - https://mirror.example/mecab-ipadic-2.7.0-20070801.tar.gz
 ```
+
+Lindera shares its existing `function.analyzer.lindera.download_urls.<dict_kind>`
+settings with the registration service. Set each dictionary's list separately.
 
 ### Offline and custom installations
 
@@ -422,16 +479,19 @@ cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi ki
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
 ```
 
-Run the archive test separately with `MILVUS_TEST_ASSET_ARCHIVES` pointing
-to the directory containing both original archives with the filenames above.
-Run the same test in the offline build with network access disabled.
+Set `MILVUS_TEST_ASSET_ARCHIVES` to a directory containing the original
+archives with the filenames listed above. The first two commands use the
+Sudachi and Kiwi archives. The last two use the five Lindera archives.
+Run the tests serially with network access disabled.
 
 ```sh
 cargo +1.89 test --locked --lib system_resource_native_pipeline -- --ignored --test-threads=1
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline system_resource_native_pipeline -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
 ```
 
-The test exercises missing and invalid archives, first extraction, cache
+The tests exercise missing and invalid archives, first extraction, cache
 hits, resource replacement, and index reopens for V5 and V7. Ordinary
 `morphology_assets` unit tests need no external data or network.
 

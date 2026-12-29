@@ -1,5 +1,5 @@
 mod cc_cedict;
-mod common;
+pub(in crate::analyzer) mod common;
 mod fetch;
 mod ipadic;
 mod ipadic_neologd;
@@ -313,33 +313,15 @@ pub fn load_dictionary_from_kind(
             .to_string(),
         None => build_dir,
     };
-    let cell = DICTIONARIES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key)
-        .or_default()
-        .clone();
-    // Never hold the global map lock during I/O. Recheck under the per-key
-    // lock because another caller may have loaded the dictionary while we waited.
-    let dictionary = {
-        let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(dictionary) = cached.upgrade() {
-            dictionary
-        } else {
-            let dictionary = match kind {
-                DictionaryKind::IPADIC => ipadic::load_ipadic(build_dir, download_url),
-                DictionaryKind::CcCedict => cc_cedict::load_cc_cedict(build_dir, download_url),
-                DictionaryKind::KoDic => ko_dic::load_ko_dic(build_dir, download_url),
-                DictionaryKind::IPADICNEologd => {
-                    ipadic_neologd::load_ipadic_neologd(build_dir, download_url)
-                }
-                DictionaryKind::UniDic => unidic::load_unidic(build_dir, download_url),
-            }?;
-            let dictionary = Arc::new(dictionary);
-            *cached = Arc::downgrade(&dictionary);
-            dictionary
+    let dictionary = cached_dictionary(key, || match kind {
+        DictionaryKind::IPADIC => ipadic::load_ipadic(build_dir, download_url),
+        DictionaryKind::CcCedict => cc_cedict::load_cc_cedict(build_dir, download_url),
+        DictionaryKind::KoDic => ko_dic::load_ko_dic(build_dir, download_url),
+        DictionaryKind::IPADICNEologd => {
+            ipadic_neologd::load_ipadic_neologd(build_dir, download_url)
         }
-    };
+        DictionaryKind::UniDic => unidic::load_unidic(build_dir, download_url),
+    })?;
     if requested_key.1.is_some() {
         let mut paths = LOADED_PATHS
             .lock()
@@ -350,5 +332,35 @@ pub fn load_dictionary_from_kind(
         }
         paths.insert(requested_key, Arc::downgrade(&dictionary));
     }
+    Ok(dictionary)
+}
+
+// Explicit FileResources always use their ID-scoped directory, even when
+// the binary also embeds a dictionary of the same kind.
+pub(crate) fn cached_dictionary(
+    key: DictionaryKey,
+    load: impl FnOnce() -> Result<Dictionary>,
+) -> Result<Arc<Dictionary>> {
+    let cell = {
+        let mut entries = DICTIONARIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Registered resources can introduce a new path with every ID.
+        // A loader or waiter keeps an extra Arc until it releases the cell.
+        if !entries.contains_key(&key) {
+            entries.retain(|_, cell| {
+                Arc::strong_count(cell) > 1
+                    || cell.try_lock().map_or(true, |d| d.strong_count() > 0)
+            });
+        }
+        entries.entry(key).or_default().clone()
+    };
+    // Never hold the global map lock during I/O.
+    let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(dictionary) = cached.upgrade() {
+        return Ok(dictionary);
+    }
+    let dictionary = Arc::new(load()?);
+    *cached = Arc::downgrade(&dictionary);
     Ok(dictionary)
 }

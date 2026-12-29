@@ -8,6 +8,9 @@ use fs2::FileExt;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+mod lindera;
+pub(super) use self::lindera::load_lindera;
+
 use super::kiwi_tokenizer::MODEL_FILES;
 use crate::analyzer::options::{get_options, FileResourcePathHelper, RESOURCE_PATH_KEY};
 use crate::error::{
@@ -23,7 +26,6 @@ pub(super) const SUDACHI: Asset = Asset {
     cache_name: ".sudachi-20261015",
     bytes: 76_937_301,
     sha256: "6d7774b518e64c88a0578975d569590b3dae3b3c834f166486aa611879ee9d98",
-    extract: extract_sudachi,
 };
 
 pub(super) const KIWI: Asset = Asset {
@@ -31,7 +33,6 @@ pub(super) const KIWI: Asset = Asset {
     cache_name: ".kiwi-0.26.0",
     bytes: 98_444_456,
     sha256: "544210d3570ab29d7de1bc9b0f386a7bc1858c795a7ae0db7b0000671aabe198",
-    extract: extract_kiwi,
 };
 
 pub(super) struct Asset {
@@ -39,7 +40,6 @@ pub(super) struct Asset {
     cache_name: &'static str,
     bytes: u64,
     sha256: &'static str,
-    extract: fn(File, &Path) -> io::Result<()>,
 }
 
 impl Asset {
@@ -48,11 +48,27 @@ impl Asset {
         params: Option<&Map<String, Value>>,
         helper: &mut FileResourcePathHelper,
         local: impl FnOnce() -> Result<PathBuf>,
+        extract: fn(File, &Path) -> io::Result<()>,
         verify: fn(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let Some(resource) = params.and_then(|p| p.get("system_resource")) else {
             return local();
         };
+        let (path, dir) = self.bind(resource, helper)?;
+        if !has_installation(&dir)? {
+            load_or_install(&dir, verify, |stage| {
+                extract(self.snapshot(&path, stage)?, stage)
+                    .map_err(|_| InternalError("cannot extract system_resource".into()))
+            })?;
+        }
+        Ok(dir)
+    }
+
+    fn bind(
+        &self,
+        resource: &Value,
+        helper: &mut FileResourcePathHelper,
+    ) -> Result<(PathBuf, PathBuf)> {
         let resource = resource
             .as_object()
             .ok_or_else(|| InvalidArgument("system_resource must be an object".into()))?;
@@ -79,19 +95,19 @@ impl Asset {
         // so the existing resource lease and cleanup cover both.
         let path = helper.get_resource_file_path(name, self.file_name)?;
         let dir = path.with_file_name(self.cache_name);
-        if !has_installation(&dir)? {
-            load_or_install(&dir, verify, |stage| {
-                let mut snapshot = tempfile::tempfile_in(stage)?;
-                self.check_archive(&path, &mut snapshot)?;
-                snapshot.rewind()?;
-                (self.extract)(snapshot, stage)
-                    .map_err(|_| InternalError("cannot extract system_resource".into()))
-            })?;
-        } else if helper.enforce_file_access {
-            // A warm model must not mask a bad archive on schema admission.
+        if helper.enforce_file_access {
+            // A live dictionary can outlast the files on disk. Even a memory
+            // hit must validate the registered archive on schema admission.
             self.check_archive(&path, &mut io::sink())?;
         }
-        Ok(dir)
+        Ok((path, dir))
+    }
+
+    fn snapshot(&self, path: &Path, stage: &Path) -> Result<File> {
+        let mut snapshot = tempfile::tempfile_in(stage)?;
+        self.check_archive(path, &mut snapshot)?;
+        snapshot.rewind()?;
+        Ok(snapshot)
     }
 
     fn check_archive(&self, path: &Path, dest: &mut dyn Write) -> Result<()> {
@@ -170,7 +186,7 @@ fn load_or_install<T>(
     Ok(verified)
 }
 
-fn extract_sudachi(file: File, dir: &Path) -> io::Result<()> {
+pub(super) fn extract_sudachi(file: File, dir: &Path) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
     for (member, name) in [
         ("sudachidict_core/resources/system.dic", "system.dic"),
@@ -187,7 +203,7 @@ fn extract_sudachi(file: File, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn extract_kiwi(file: File, dir: &Path) -> io::Result<()> {
+pub(super) fn extract_kiwi(file: File, dir: &Path) -> io::Result<()> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(BufReader::new(file)));
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -239,12 +255,7 @@ mod tests {
             let mut helper =
                 FileResourcePathHelper::from_json(r#"{"resource_map":{}}"#, false).unwrap();
             let params = json!({"system_resource":resource});
-            let result = SUDACHI.resolve(
-                params.as_object(),
-                &mut helper,
-                || panic!("unexpected local fallback"),
-                |_| panic!("unexpected model access"),
-            );
+            let result = SUDACHI.bind(&params["system_resource"], &mut helper);
             assert!(matches!(result, Err(InvalidArgument(_))));
             assert!(helper.get_resource_ids().is_empty());
         }

@@ -287,6 +287,7 @@ impl KiwiTokenizer {
             params,
             helper,
             || resource_dir("kiwi", VERSION),
+            super::morphology_assets::extract_kiwi,
             verify_model,
         )?;
         let model = match params.and_then(|p| p.get("user_dictionary")) {

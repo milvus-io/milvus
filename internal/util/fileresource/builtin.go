@@ -66,6 +66,21 @@ func lookupBuiltin(uri string) (builtinArchive, error) {
 			urls:     cfg.KiwiDownloadURLs.GetAsStrings(),
 		}
 		official = "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/" + a.filename
+	case "builtin://lindera/ipadic/2.7.0-20070801":
+		return linderaArchive("ipadic", "mecab-ipadic-2.7.0-20070801.tar.gz", 12_240_922,
+			"099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550"), nil
+	case "builtin://lindera/ipadic-neologd/0.0.7-20200820":
+		return linderaArchive("ipadic-neologd", "mecab-ipadic-neologd-0.0.7-20200820.tar.gz", 83_748_006,
+			"d55c02c204932858b179050554276a33364a9deffe15380ce7ac53edeb6a8ea2"), nil
+	case "builtin://lindera/unidic/2.1.2":
+		return linderaArchive("unidic", "unidic-mecab-2.1.2.tar.gz", 140_515_741,
+			"24ac75fe4e44d973b55e65847c35fa4aec2db7a41a07b49ca125146db9fc1189"), nil
+	case "builtin://lindera/ko-dic/2.1.1-20180720":
+		return linderaArchive("ko-dic", "mecab-ko-dic-2.1.1-20180720.tar.gz", 49_767_335,
+			"702ced21c6167e9d9aebc674ab5ee54af58d4443975f2940d37d0567c020591a"), nil
+	case "builtin://lindera/cc-cedict/0.1.0-20200409":
+		return linderaArchive("cc-cedict", "CC-CEDICT-MeCab-0.1.0-20200409.tar.gz", 8_229_477,
+			"ed3cf9e3ec8a80647f0ec783dc09dad43b8ccad2e994f5eab6ff13a41d0916c8"), nil
 	default:
 		return builtinArchive{}, merr.WrapErrParameterInvalidMsg("unknown built-in file resource")
 	}
@@ -73,6 +88,20 @@ func lookupBuiltin(uri string) (builtinArchive, error) {
 		a.urls = []string{official}
 	}
 	return a, nil
+}
+
+func linderaArchive(kind, filename string, size int64, digest string) builtinArchive {
+	mirrors := paramtable.Get().FunctionCfg.LinderaDownloadUrls.GetValue()
+	raw, ok := mirrors[kind]
+	if !ok {
+		// Match the optional leading dot accepted by the tokenizer configuration.
+		raw = mirrors["."+kind]
+	}
+	urls := paramtable.ParseAsStings(raw)
+	if len(urls) == 0 {
+		urls = []string{"https://lindera.dev/" + filename}
+	}
+	return builtinArchive{filename: filename, size: size, digest: digest, urls: urls}
 }
 
 // ResolveBuiltinSource computes the stable registration path without doing I/O.

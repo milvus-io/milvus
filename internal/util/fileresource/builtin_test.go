@@ -44,15 +44,24 @@ func TestBuiltinSourceURIs(t *testing.T) {
 	cm := mocks.NewChunkManager(t)
 	cm.EXPECT().RootPath().Return("objects")
 	for uri, file := range map[string]string{
-		"builtin://sudachi/20261015": "sudachidict_core-20261015-py3-none-any.whl",
-		"builtin://kiwi/0.26.0":      "kiwi_model_v0.26.0_base.tgz",
+		"builtin://sudachi/20261015":                      "sudachidict_core-20261015-py3-none-any.whl",
+		"builtin://kiwi/0.26.0":                           "kiwi_model_v0.26.0_base.tgz",
+		"builtin://lindera/ipadic/2.7.0-20070801":         "mecab-ipadic-2.7.0-20070801.tar.gz",
+		"builtin://lindera/ipadic-neologd/0.0.7-20200820": "mecab-ipadic-neologd-0.0.7-20200820.tar.gz",
+		"builtin://lindera/unidic/2.1.2":                  "unidic-mecab-2.1.2.tar.gz",
+		"builtin://lindera/ko-dic/2.1.1-20180720":         "mecab-ko-dic-2.1.1-20180720.tar.gz",
+		"builtin://lindera/cc-cedict/0.1.0-20200409":      "CC-CEDICT-MeCab-0.1.0-20200409.tar.gz",
 	} {
 		dst, err := ResolveBuiltinSource(cm, uri)
 		require.NoError(t, err)
 		require.Equal(t, "objects/file_resource/builtin/"+file, dst)
 		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 1), merr.ErrParameterTooLarge)
 	}
-	for _, uri := range []string{"https://example.com/file", "builtin://kiwi/latest", "builtin://kiwi/0.26.0?url=x", "builtin://sudachi/20261015/.."} {
+	for _, uri := range []string{
+		"https://example.com/file", "builtin://kiwi/latest", "builtin://kiwi/0.26.0?url=x", "builtin://sudachi/20261015/..",
+		"builtin://lindera/ipadic/latest", "builtin://lindera/ko_dic/2.1.1-20180720",
+		"builtin://lindera/cc-cedict/0.1.0-20200409?url=x", "builtin://lindera/unidic/2.1.2/..",
+	} {
 		_, err := ResolveBuiltinSource(cm, uri)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 0), merr.ErrParameterInvalid)
@@ -63,6 +72,33 @@ func TestBuiltinSourceURIs(t *testing.T) {
 	a, err := lookupBuiltin("builtin://kiwi/0.26.0")
 	require.NoError(t, err)
 	require.Equal(t, []string{"https://first.invalid/a", "https://second.invalid/b"}, a.urls)
+}
+
+func TestBuiltinLinderaMirrors(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	const uri = "builtin://lindera/ipadic-neologd/0.0.7-20200820"
+	const key = "function.analyzer.lindera.download_urls.ipadic-neologd"
+	t.Cleanup(func() { cfg.Reset(key) })
+	require.NoError(t, cfg.SaveGroup(map[string]string{key: "https://first.invalid/a, https://second.invalid/b"}))
+	a, err := lookupBuiltin(uri)
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://first.invalid/a", "https://second.invalid/b"}, a.urls)
+
+	// A non-empty list replaces the official source even if all URLs are rejected.
+	require.NoError(t, cfg.SaveGroup(map[string]string{key: "http://rejected.invalid/dict"}))
+	a, err = lookupBuiltin(uri)
+	require.NoError(t, err)
+	_, err = a.download(t.Context(), builtinTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("insecure mirrors must not trigger a request or a public fallback")
+		return nil, nil
+	}))
+	require.ErrorContains(t, err, "no valid HTTPS mirror")
+
+	require.NoError(t, cfg.SaveGroup(map[string]string{key: ""}))
+	a, err = lookupBuiltin(uri)
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://lindera.dev/" + a.filename}, a.urls)
 }
 
 type builtinTransport func(*http.Request) (*http.Response, error)

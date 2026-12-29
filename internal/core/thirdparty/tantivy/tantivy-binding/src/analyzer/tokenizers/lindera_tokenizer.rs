@@ -189,13 +189,15 @@ impl LinderaTokenizer {
         let kind: DictionaryKind = fetch_lindera_kind(params)?;
         let sentence_split_chars = get_sentence_split_chars(params)?;
 
-        // for download dict online
-        let build_dir = fetch_dict_build_dir()?;
-        let download_urls = get_lindera_download_url(kind.as_str()).unwrap_or(vec![]);
-
-        let dictionary = load_dictionary_from_kind(&kind, build_dir, download_urls)?;
-
         let mode = get_lindera_mode(params)?;
+        let dictionary = match params.get("system_resource") {
+            Some(reference) => super::morphology_assets::load_lindera(&kind, reference, helper)?,
+            None => {
+                let build_dir = fetch_dict_build_dir()?;
+                let urls = get_lindera_download_url(kind.as_str()).unwrap_or_default();
+                load_dictionary_from_kind(&kind, build_dir, urls)?
+            }
+        };
         let user_dictionary = fetch_lindera_user_dict(&kind, params, helper)?;
         let segmenter =
             LinderaSegmenter::new(mode, dictionary, user_dictionary, sentence_split_chars);
