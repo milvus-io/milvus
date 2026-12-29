@@ -4152,7 +4152,8 @@ SegmentGrowingImpl::get_active_count(Timestamp ts) const {
 void
 SegmentGrowingImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
                                          Timestamp timestamp,
-                                         Timestamp collection_ttl) const {
+                                         Timestamp collection_ttl,
+                                         const SegmentReadSnapshot*) const {
     if (collection_ttl > 0) {
         auto& timestamps = get_timestamps();
         auto size = bitset_chunk.size();

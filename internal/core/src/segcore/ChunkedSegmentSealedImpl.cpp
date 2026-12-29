@@ -4105,9 +4105,11 @@ ChunkedSegmentSealedImpl::is_mmap_field(FieldId field_id) const {
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::prefetch_chunks_locked(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     if (auto field = get_column(snapshot->runtime, field_id)) {
         const auto* column = dynamic_cast<const ChunkStorage*>(field.get());
         if (!column) {
@@ -4133,9 +4135,10 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
 }
 
 void
-ChunkedSegmentSealedImpl::PrefetchTimestamps(milvus::OpContext* op_ctx) const {
+ChunkedSegmentSealedImpl::PrefetchTimestamps(
+    milvus::OpContext* op_ctx, const SegmentReadSnapshot* read_snapshot) const {
     std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, TimestampFieldID);
+    prefetch_chunks_locked(op_ctx, TimestampFieldID, read_snapshot);
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -8550,10 +8553,12 @@ ChunkedSegmentSealedImpl::get_active_count(Timestamp ts) const {
 }
 
 void
-ChunkedSegmentSealedImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                                               Timestamp timestamp,
-                                               Timestamp collection_ttl) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::mask_with_timestamps(
+    BitsetTypeView& bitset_chunk,
+    Timestamp timestamp,
+    Timestamp collection_ttl,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     auto schema_snapshot = snapshot->fields;
     // External collections have no timestamps; all data is always visible
     if (schema_snapshot->is_external_collection()) {
