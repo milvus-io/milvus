@@ -1256,7 +1256,9 @@ TEST(ScalarIndexV3ResourceTest,
 
 TEST(ScalarIndexV3ResourceTest,
      BitmapExactJsonReservesBothPathBitmapsAndOffsets) {
-    ResourceFixture fixture;
+    ResourceFixture legacy_fixture;
+    ResourceFixture exact_empty_fixture;
+    ResourceFixture exact_with_offsets_fixture;
     constexpr size_t rows = 10000;
     constexpr size_t cardinality = DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1;
     const auto indices = [](std::initializer_list<size_t> offsets) {
@@ -1264,13 +1266,13 @@ TEST(ScalarIndexV3ResourceTest,
         std::memcpy(data.data(), offsets.begin(), data.size());
         return data;
     };
-    const auto legacy = fixture.WritePacked(
+    const auto legacy = legacy_fixture.WritePacked(
         {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)},
          {INDEX_NON_EXIST_OFFSET_FILE_NAME, indices({0, 1})}},
         {{BITMAP_INDEX_LENGTH, cardinality},
          {BITMAP_INDEX_NUM_ROWS, rows},
          {"has_non_exist", true}});
-    const auto exact_empty = fixture.WritePacked(
+    const auto exact_empty = exact_empty_fixture.WritePacked(
         {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)},
          {INDEX_NON_EXIST_OFFSET_FILE_NAME, indices({0, 1})}},
         {{BITMAP_INDEX_LENGTH, cardinality},
@@ -1278,7 +1280,7 @@ TEST(ScalarIndexV3ResourceTest,
          {"has_non_exist", true},
          {JSON_INDEX_HAS_NULL_VALUES, false},
          {JSON_INDEX_HAS_EMPTY_CONTAINERS, false}});
-    const auto exact_with_offsets = fixture.WritePacked(
+    const auto exact_with_offsets = exact_with_offsets_fixture.WritePacked(
         {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)},
          {INDEX_NON_EXIST_OFFSET_FILE_NAME, indices({0, 1})},
          {INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME, indices({0})},
@@ -1288,7 +1290,7 @@ TEST(ScalarIndexV3ResourceTest,
          {"has_non_exist", true},
          {JSON_INDEX_HAS_NULL_VALUES, true},
          {JSON_INDEX_HAS_EMPTY_CONTAINERS, true}});
-    const auto index_size = fixture.Size(exact_with_offsets);
+    const auto index_size = exact_with_offsets_fixture.Size(exact_with_offsets);
     auto params = V3Params(BITMAP_INDEX_TYPE);
     params[JSON_PATH] = "/a";
     params[JSON_CAST_TYPE] = "VARCHAR";
@@ -1298,21 +1300,25 @@ TEST(ScalarIndexV3ResourceTest,
         for (const bool async : {false, true}) {
             SCOPED_TRACE(mmap);
             SCOPED_TRACE(async);
-            fixture.context.use_async_load = async;
-            const auto base = ScalarIndexFileLoadResource(DataType::JSON,
-                                                          index_size,
-                                                          params,
-                                                          mmap,
-                                                          0,
-                                                          {legacy},
-                                                          fixture.context);
-            const auto empty = ScalarIndexFileLoadResource(DataType::JSON,
-                                                           index_size,
-                                                           params,
-                                                           mmap,
-                                                           0,
-                                                           {exact_empty},
-                                                           fixture.context);
+            legacy_fixture.context.use_async_load = async;
+            exact_empty_fixture.context.use_async_load = async;
+            exact_with_offsets_fixture.context.use_async_load = async;
+            const auto base =
+                ScalarIndexFileLoadResource(DataType::JSON,
+                                            index_size,
+                                            params,
+                                            mmap,
+                                            0,
+                                            {legacy},
+                                            legacy_fixture.context);
+            const auto empty =
+                ScalarIndexFileLoadResource(DataType::JSON,
+                                            index_size,
+                                            params,
+                                            mmap,
+                                            0,
+                                            {exact_empty},
+                                            exact_empty_fixture.context);
             const auto with_offsets =
                 ScalarIndexFileLoadResource(DataType::JSON,
                                             index_size,
@@ -1320,7 +1326,7 @@ TEST(ScalarIndexV3ResourceTest,
                                             mmap,
                                             0,
                                             {exact_with_offsets},
-                                            fixture.context);
+                                            exact_with_offsets_fixture.context);
             EXPECT_EQ(empty.request.final_memory_cost,
                       base.request.final_memory_cost + bitmap_bytes);
             EXPECT_EQ(with_offsets.request.final_memory_cost,
