@@ -139,9 +139,9 @@ func compactMixedDeltalogs(t *testing.T, pk storage.PrimaryKey, order string) {
 		require.Error(t, err)
 		require.Nil(t, result)
 		for id := int64(200); id < 203; id++ {
-			require.NoFile(t, metautil.BuildDeltaLogPathV3(base, id))
+			require.NoFileExists(t, metautil.BuildDeltaLogPathV3(base, id))
 			for _, segment := range []int64{28, 29} {
-				require.NoFile(t, metautil.BuildDeltaLogPath(root, 1, 2, segment, id))
+				require.NoFileExists(t, metautil.BuildDeltaLogPath(root, 1, 2, segment, id))
 			}
 		}
 		return
