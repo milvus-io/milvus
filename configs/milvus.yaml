@@ -2193,9 +2193,9 @@ function:
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
     on_error: panic # Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.
     sudachi:
-      download_urls:  # Comma-separated HTTPS mirror URLs for the pinned SudachiDict Core archive, tried in order. Leave empty to use the official source.
+      download_urls:  # RootCoord tries these comma-separated HTTPS mirrors in order when registering the SudachiDict Core FileResource. Leave empty to use the official source.
     kiwi:
-      download_urls:  # Comma-separated HTTPS mirror URLs for the pinned Kiwi CoNGram model archive, tried in order. Leave empty to use the official source.
+      download_urls:  # RootCoord tries these comma-separated HTTPS mirrors in order when registering the Kiwi CoNGram FileResource. Leave empty to use the official source.
     concurrency_per_cpu_core: 8 # The concurrency per cpu core for analyzer, pipeline not included
     runner_concurrency: 8 # The concurrency for each function runner to tokenize text
   pyUDF:

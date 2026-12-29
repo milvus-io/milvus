@@ -22,18 +22,35 @@ produce the tokens on which their indexes depend.
 
 ## Public interfaces
 
-### Try both tokenizers
+### Step 1. Register the system data once
 
-In an online Milvus image, use PyMilvus to preview the tokens before
-creating a collection. The first call on each node can take longer while
-the selected dictionary or model downloads.
+Use PyMilvus to register only the languages the cluster needs. RootCoord
+downloads a pinned archive to Milvus storage and verifies it before
+registering its name and ID.
 
 ```python
 from pymilvus import DataType, MilvusClient
 
 client = MilvusClient(uri="http://localhost:19530")
-ja = {"tokenizer": "sudachi"}
-ko = {"tokenizer": "kiwi"}
+client.add_file_resource(name="ja_core", path="builtin://sudachi/20261015", timeout=360)
+client.add_file_resource(name="ko_base", path="builtin://kiwi/0.26.0", timeout=360)
+```
+
+### Step 2. Load the registered resources by name
+
+Pass the registered name in `system_resource`. The tokenizer supplies the
+pinned archive filename. An explicit `file_name` must match that filename.
+Preview the tokens and reuse the same configuration in the schema.
+
+```python
+ja = {"tokenizer": {
+    "type": "sudachi",
+    "system_resource": {"type": "remote", "resource_name": "ja_core"},
+}}
+ko = {"tokenizer": {
+    "type": "kiwi",
+    "system_resource": {"type": "remote", "resource_name": "ko_base"},
+}}
 print(client.run_analyzer("関西国際空港を歩いた。", ja, timeout=240))
 # 関西 / 国際 / 空港 / 歩く
 print(client.run_analyzer("서울에서 사과를 먹었다.", ko, timeout=240))
@@ -51,6 +68,12 @@ schema.add_field("title_ko", DataType.VARCHAR, max_length=4096,
 Use `enable_match=True` for text and phrase matching. For BM25, use the
 analyzed field as the input to a BM25 function with a sparse vector output.
 Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
+
+A field binds to the FileResource ID during schema validation. Its
+`system_resource` can coexist with an independent `user_dictionary`.
+Omitting `system_resource` retains the local preinstallation behavior of
+`{"tokenizer":"sudachi"}` and `{"tokenizer":"kiwi"}`. Neither form downloads
+from the public Internet during analyzer construction or recovery.
 
 ### Runtime error policy
 
@@ -272,17 +295,42 @@ analyzer construction, including cache hits.
 
 The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi.rs/tree/v0.7.0).
 
-### Online installations
+### Resource registration and recovery
 
-On first use, Milvus looks for the version directory under
-`function.analyzer.local_resource_path` (default `localStorage.path/analyzer`).
-An existing installation works read-only. If absent, an online build needs a
-writable cache and HTTPS access to the selected archive. Sudachi uses the
-[Core wheel from PyPI](https://pypi.org/project/SudachiDict-core/20261015/#files)
-and Kiwi uses the
-[CoNGram base model from GitHub](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0).
-Only the requested tokenizer triggers a download. Linux images include the
-Kiwi native library. The tokenizer only extracts data files at runtime.
+Only `AddFileResource` interprets these versioned identifiers. They select
+fixed data archives. An analyzer definition cannot supply a download URL.
+
+| Registration path | Source | Filename in storage |
+| --- | --- | --- |
+| `builtin://sudachi/20261015` | [SudachiDict Core](https://pypi.org/project/SudachiDict-core/20261015/#files) | `sudachidict_core-20261015-py3-none-any.whl` |
+| `builtin://kiwi/0.26.0` | [Kiwi CoNGram base](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0) | `kiwi_model_v0.26.0_base.tgz` |
+
+Registration stores the archive in the `builtin/` subdirectory of the
+configured FileResource source root. With object storage this is a shared
+object key. With local storage, keep the source directory on persistent
+storage accessible to all participating processes. The configured
+`common.fileResource.maxFileSize` must accommodate the selected archive
+(76,937,301 or 98,444,456 bytes). Registration checks length and SHA-256
+outside the cluster DDL lock and persists the actual storage path. A
+failed download can be retried by repeating the same registration. Repeating
+it can also restore a missing source without changing the registered ID.
+An existing invalid source must be repaired or moved aside by the operator.
+Removing a registration leaves the source archive available for reuse.
+
+The normal FileResource distribution path copies the archive to each
+consumer's ID-scoped cache. Nodes verify the archive before extracting
+the pinned data files and publish the verified directory by atomic rename.
+A cache miss on a replacement node requires access to Milvus storage only.
+Admission or loading fails if the resource cannot be resolved. No fallback
+to local preinstalled data occurs for an explicit reference.
+
+For growing text indexes, StreamingNode acquires resources before opening
+the segment writer and holds them until the segment is released. Read
+schemas hold their own references to handle lazy schema changes. The native
+schema copy carries these node-local bindings to Tantivy. They do not enter
+the persisted schema or the user's analyzer configuration.
+
+### Packaging and mirrors
 
 On Linux, `make install` builds libkiwi from pinned sources and stages
 it with its license notices in `lib/kiwi/`. The images and packaged services
@@ -307,20 +355,19 @@ function:
         - https://mirror.example/kiwi_model_v0.26.0_base.tgz
 ```
 
-A per-tokenizer file lock serializes installation across processes sharing
-a cache. Milvus checks the size and SHA-256 of the archive, extracts only
-the expected files, validates their contents and publishes the version
-directory by atomic rename. A failed download can be retried on the next
-request. An invalid existing installation fails validation. Repair it or
-move it aside while the node is stopped. Persist the cache across restarts
-and preinstall the files to avoid waiting for a first request.
-
 ### Offline and custom installations
 
-Builds with `analyzer-offline` require preinstalled data and never contact
-mirrors. Provision each participating node, including recovery, indexing
-and standby clusters. For a custom Linux installation with an explicit root,
-run the relevant commands below before startup.
+For an air-gapped cluster, put the exact archive under the permitted
+FileResource source directory and register that path using the normal
+`add_file_resource` API. Keep the filename shown above. Alternatively,
+pre-stage it at the exact `builtin/` location before registering the
+versioned identifier. The native `analyzer-offline` build can unpack the
+registered archives. It does not control outbound HTTP from RootCoord.
+
+For deployments that use the shorthand tokenizers, preinstall data under
+`function.analyzer.local_resource_path` (default `localStorage.path/analyzer`)
+on every participating node. For a custom Linux installation with an explicit
+root, run the relevant commands below before startup.
 The script arguments are operator paths, never schema parameters.
 
 ```sh
@@ -347,8 +394,8 @@ install check for a partially published pair and provision into clean paths.
 | [SudachiDict Core](https://github.com/WorksApplications/SudachiDict#licenses) | `sudachi/20261015/system.dic` under the root, about 193 MiB | Apache-2.0, retain attribution and dictionary notices |
 | [Kiwi v0.26.0](https://github.com/bab2min/Kiwi/tree/v0.26.0) | Shared library and `kiwi/0.26.0/` CoNGram model, about 121 MiB model files | Apache-2.0, preserve [third-party notices](https://github.com/bab2min/Kiwi/blob/v0.26.0/NOTICE), including Eigen MPL-2.0 and its source availability requirements |
 
-These are pinned system assets like the Lindera installation, independent of
-request-supplied resource files and their upload limits.
+The pinned system archives have their own byte limits and digests.
+The `function.analyzer.max_dict_size` limit still applies to user dictionaries.
 The current logical names must retain their dictionary and ABI semantics.
 An incompatible upgrade requires new versioned semantics and reindexing.
 The analyzer JSON follows normal collection DDL and WAL replication.
@@ -375,12 +422,18 @@ cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi ki
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
 ```
 
-To test cold installation, run `morphology_native_pipeline` in isolation with
-an empty `MILVUS_TEST_MORPHOLOGY_ROOT` in the default build. Repeat with the
-offline binary and the same directory. Both runs must produce identical
-tokens, positions and offsets. The `morphology_assets` unit tests exercise
-concurrent first use, cache reuse, failed installation and retry without
-accessing external services.
+Run the archive test separately with `MILVUS_TEST_ASSET_ARCHIVES` pointing
+to the directory containing both original archives with the filenames above.
+Run the same test in the offline build with network access disabled.
+
+```sh
+cargo +1.89 test --locked --lib system_resource_native_pipeline -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline system_resource_native_pipeline -- --ignored --test-threads=1
+```
+
+The test exercises missing and invalid archives, first extraction, cache
+hits, resource replacement, and index reopens for V5 and V7. Ordinary
+`morphology_assets` unit tests need no external data or network.
 
 Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
 affix grouping, missing and corrupt assets, raw and normalized

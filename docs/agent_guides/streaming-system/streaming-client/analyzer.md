@@ -344,12 +344,21 @@ is also below `function.analyzer.local_resource_path`. Before upgrading a node
 that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
 
-Sudachi and Kiwi use versioned system assets under the same root. Online
-builds fetch missing data on first use, verify the archive and model hashes
-and publish the version directory atomically. The optional operator settings
+Sudachi and Kiwi use preinstalled system data under the same root unless
+`system_resource` references a registered archive. For managed data, an
+administrator calls `AddFileResource` with `builtin://sudachi/20261015` or
+`builtin://kiwi/0.26.0`. RootCoord fetches and verifies the pinned archive,
+then registers its Milvus storage path. The operator settings
 `function.analyzer.sudachi.download_urls` and `function.analyzer.kiwi.download_urls`
-select HTTPS mirrors. Offline builds require preinstalled data. The Kiwi
-shared library is supplied by the deployment and is never fetched at runtime.
+select HTTPS mirrors for that step only. Analyzer construction and recovery
+use FileResource distribution and unpack the data under the resource ID.
+Growing segments pin resources for their encoding schema. Query read schemas
+pin resources separately because a lazy schema change can add a text writer
+to an older segment. The native schema copy carries the local bindings into
+Tantivy. Client and persisted field parameters cannot set these bindings.
+Releasing the last native owner releases its resource references.
+
+The Kiwi shared library is supplied by the deployment.
 Neither backend accepts paths from the analyzer JSON. Sudachi accepts a
 registered CSV user dictionary. Kiwi accepts inline terms or a registered
 UTF-8 TXT/TSV dictionary. Both use the existing remote resource reference

@@ -199,6 +199,8 @@ impl Options {
                     }
                 }
                 "open_ending" => opts.open_ending = boolean()?,
+                // Resolved through FileResourcePathHelper before opening the model.
+                "system_resource" => {}
                 "user_dictionary" => user_dictionary::validate(val)?,
                 _ => {
                     let bit = match key.as_str() {

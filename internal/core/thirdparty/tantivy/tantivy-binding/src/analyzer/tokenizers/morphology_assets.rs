@@ -1,128 +1,131 @@
-//! First-use installation of pinned data files. The native Kiwi library
-//! always comes from the installation, never from a remote archive.
+//! Open a pinned archive prepared by Milvus FileResource. Native analyzers
+//! never fetch system data from the Internet or load code from the archive.
 use std::fs::{self, File};
-use std::io::{self, BufReader, Seek, Write};
-use std::path::Path;
-use std::time::Duration;
+use std::io::{self, BufReader, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
-use reqwest::Client;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::kiwi_tokenizer::MODEL_FILES;
-use crate::analyzer::options::{get_options, KIWI_DOWNLOAD_KEY, SUDACHI_DOWNLOAD_KEY};
-use crate::error::{Result, TantivyBindingError::InternalError};
+use crate::analyzer::options::{get_options, FileResourcePathHelper, RESOURCE_PATH_KEY};
+use crate::error::{
+    Result,
+    TantivyBindingError::{InternalError, InvalidArgument},
+};
+use crate::util::with_file_in_root;
 
-// Keep the archive pins in sync with scripts/prepare_{sudachi,kiwi}.sh.
+// Both the registration service and the native consumer verify the exact
+// upstream bytes. An ordinary, pre-staged FileResource is also supported.
 pub(super) const SUDACHI: Asset = Asset {
-    name: "SudachiDict Core",
-    key: SUDACHI_DOWNLOAD_KEY,
-    url: concat!(
-        "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/",
-        "sudachidict_core-20261015-py3-none-any.whl"
-    ),
+    file_name: "sudachidict_core-20261015-py3-none-any.whl",
+    cache_name: ".sudachi-20261015",
     bytes: 76_937_301,
     sha256: "6d7774b518e64c88a0578975d569590b3dae3b3c834f166486aa611879ee9d98",
     extract: extract_sudachi,
 };
 
 pub(super) const KIWI: Asset = Asset {
-    name: "Kiwi CoNGram",
-    key: KIWI_DOWNLOAD_KEY,
-    url: "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/kiwi_model_v0.26.0_base.tgz",
+    file_name: "kiwi_model_v0.26.0_base.tgz",
+    cache_name: ".kiwi-0.26.0",
     bytes: 98_444_456,
     sha256: "544210d3570ab29d7de1bc9b0f386a7bc1858c795a7ae0db7b0000671aabe198",
     extract: extract_kiwi,
 };
 
 pub(super) struct Asset {
-    name: &'static str,
-    key: &'static str,
-    url: &'static str,
+    file_name: &'static str,
+    cache_name: &'static str,
     bytes: u64,
     sha256: &'static str,
     extract: fn(File, &Path) -> io::Result<()>,
 }
 
 impl Asset {
-    pub(super) fn load<T>(&'static self, dir: &Path, verify: fn(&Path) -> Result<T>) -> Result<T> {
-        load_or_install(dir, verify, |stage| {
-            let mut urls: Vec<String> = get_options(self.key)
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            if urls.is_empty() {
-                urls.push(self.url.to_owned());
-            }
-            let file = tempfile::tempfile_in(stage)?;
-            // Analyzer construction is synchronous and may already run inside
-            // Tokio. Only the cold path needs a separate runtime.
-            let archive = std::thread::Builder::new()
-                .spawn(move || self.download(&urls, file))?
-                .join()
-                .map_err(|_| InternalError(format!("{} download interrupted", self.name)))??;
-            (self.extract)(archive, stage)
-                .map_err(|_| InternalError(format!("cannot extract {} archive", self.name)))
+    pub(super) fn resolve(
+        &self,
+        params: Option<&Map<String, Value>>,
+        helper: &mut FileResourcePathHelper,
+        local: impl FnOnce() -> Result<PathBuf>,
+        verify: fn(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let Some(resource) = params.and_then(|p| p.get("system_resource")) else {
+            return local();
+        };
+        let resource = resource
+            .as_object()
+            .ok_or_else(|| InvalidArgument("system_resource must be an object".into()))?;
+        let name = resource
+            .get("resource_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InvalidArgument("system_resource requires a resource_name".into()))?;
+        if resource.get("type").and_then(Value::as_str) != Some("remote")
+            || resource
+                .get("file_name")
+                .is_some_and(|v| v.as_str() != Some(self.file_name))
+            || resource
+                .keys()
+                .any(|k| !matches!(k.as_str(), "type" | "resource_name" | "file_name"))
+        {
+            return Err(InvalidArgument(format!(
+                "system_resource must reference a remote FileResource containing {}",
+                self.file_name
+            )));
+        }
+        // Register the dependency even for a warm model or a custom vocabulary.
+        // Keep extracted data in the same ID-scoped directory as its archive,
+        // so the existing resource lease and cleanup cover both.
+        let path = helper.get_resource_file_path(name, self.file_name)?;
+        let dir = path.with_file_name(self.cache_name);
+        if !has_installation(&dir)? {
+            load_or_install(&dir, verify, |stage| {
+                let mut snapshot = tempfile::tempfile_in(stage)?;
+                self.check_archive(&path, &mut snapshot)?;
+                snapshot.rewind()?;
+                (self.extract)(snapshot, stage)
+                    .map_err(|_| InternalError("cannot extract system_resource".into()))
+            })?;
+        } else if helper.enforce_file_access {
+            // A warm model must not mask a bad archive on schema admission.
+            self.check_archive(&path, &mut io::sink())?;
+        }
+        Ok(dir)
+    }
+
+    fn check_archive(&self, path: &Path, dest: &mut dyn Write) -> Result<()> {
+        let root = get_options(RESOURCE_PATH_KEY)
+            .and_then(|v| v.as_str().map(PathBuf::from))
+            .ok_or_else(|| InternalError("file resource directory is not configured".into()))?;
+        let root = std::env::current_dir()?.join(root);
+        // System archives have their own fixed length, independent of the
+        // smaller limit for user-supplied vocabularies.
+        with_file_in_root(&root, path, self.bytes, |reader| {
+            self.copy_verified(reader, dest)
         })
     }
 
-    fn download(&self, urls: &[String], mut file: File) -> Result<File> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let client = Client::builder()
-            .https_only(true)
-            .referer(false)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(180))
-            .build()
-            .map_err(|_| InternalError("cannot initialize analyzer download client".into()))?;
-        let mut failure = "download failed";
-        for url in urls {
-            file.rewind()?;
-            file.set_len(0)?;
-            // Never expose a mirror URL (it may include a signed query).
-            match rt.block_on(self.fetch(&client, url, &mut file)) {
-                Ok(()) => {
-                    file.rewind()?;
-                    return Ok(file);
-                }
-                Err(reason) => failure = reason,
-            }
-        }
-        Err(InternalError(format!("{} archive {failure}", self.name)))
-    }
-
-    async fn fetch(
-        &self,
-        client: &Client,
-        url: &str,
-        file: &mut File,
-    ) -> std::result::Result<(), &'static str> {
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|_| "download failed")?;
-        self.write_archive(response, file).await
-    }
-
-    async fn write_archive(
-        &self,
-        mut response: reqwest::Response,
-        file: &mut File,
-    ) -> std::result::Result<(), &'static str> {
-        let mut remaining = self.bytes;
+    fn copy_verified(&self, mut reader: impl Read, dest: &mut dyn Write) -> Result<()> {
         let mut digest = Sha256::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "download interrupted")? {
-            remaining = remaining
-                .checked_sub(chunk.len() as u64)
-                .ok_or("size mismatch")?;
-            file.write_all(&chunk).map_err(|_| "write failed")?;
-            digest.update(&chunk);
+        let mut buffer = [0; 32 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > self.bytes {
+                return Err(InvalidArgument("system_resource size mismatch".into()));
+            }
+            dest.write_all(&buffer[..n])?;
+            digest.update(&buffer[..n]);
         }
-        if remaining != 0 || format!("{:x}", digest.finalize()) != self.sha256 {
-            return Err("checksum mismatch");
+        if total != self.bytes || format!("{:x}", digest.finalize()) != self.sha256 {
+            return Err(InvalidArgument(
+                "system_resource size or SHA-256 mismatch".into(),
+            ));
         }
         Ok(())
     }
@@ -207,10 +210,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
 
-    #[tokio::test]
-    async fn checks_archive_length_and_digest_before_extraction() {
-        use tonic::codegen::http::Response;
-
+    #[test]
+    fn checks_archive_length_and_digest_before_extraction() {
         let asset = Asset {
             bytes: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
@@ -218,10 +219,105 @@ mod tests {
         };
         for body in ["ab", "abcd", "bad", "abc"] {
             let mut file = tempfile::tempfile().unwrap();
-            let response = Response::new(body).into();
-            let result = asset.write_archive(response, &mut file).await;
+            let result = asset.copy_verified(body.as_bytes(), &mut file);
             assert_eq!(result.is_ok(), body == "abc");
             assert!(file.metadata().unwrap().len() <= asset.bytes);
+        }
+    }
+
+    #[test]
+    fn system_resource_only_accepts_a_pinned_remote_reference() {
+        use serde_json::json;
+        for resource in [
+            json!(null),
+            json!("https://example.org/untrusted"),
+            json!({"type":"local","path":"model"}),
+            json!({"type":"remote","resource_name":"core","file_name":"../system.dic"}),
+            json!({"type":"remote","resource_name":"core","url":"https://example.org"}),
+            json!({"type":"remote","resource_name":""}),
+        ] {
+            let mut helper =
+                FileResourcePathHelper::from_json(r#"{"resource_map":{}}"#, false).unwrap();
+            let params = json!({"system_resource":resource});
+            let result = SUDACHI.resolve(
+                params.as_object(),
+                &mut helper,
+                || panic!("unexpected local fallback"),
+                |_| panic!("unexpected model access"),
+            );
+            assert!(matches!(result, Err(InvalidArgument(_))));
+            assert!(helper.get_resource_ids().is_empty());
+        }
+    }
+
+    // Run separately, since the file resource cache root is process-wide.
+    #[test]
+    #[ignore = "requires MILVUS_TEST_ASSET_ARCHIVES and MILVUS_KIWI_LIBRARY"]
+    fn system_resource_native_pipeline() {
+        use super::super::morphology_tests::check_index_with_resources;
+        use crate::analyzer::{create_analyzer, set_options, validate_analyzer};
+        use serde_json::json;
+
+        let archives = PathBuf::from(std::env::var_os("MILVUS_TEST_ASSET_ARCHIVES").unwrap());
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().canonicalize().unwrap();
+        set_options(
+            &json!({"resource_path":root,"default_dict_path":root.join("unused")}).to_string(),
+        )
+        .unwrap();
+        for (id, kind, asset, text, expected) in [
+            (
+                73,
+                "sudachi",
+                SUDACHI,
+                "関西国際空港を歩いた。",
+                vec!["関西", "国際", "空港", "歩く"],
+            ),
+            (
+                74,
+                "kiwi",
+                KIWI,
+                "서울에서 사과를 먹었다.",
+                vec!["서울", "사과", "먹"],
+            ),
+        ] {
+            let dir = root.join("analyzer-demand").join(id.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let archive = dir.join(asset.file_name);
+            let params = json!({"tokenizer":{"type":kind, "system_resource":{
+                "type":"remote","resource_name":"base"
+            }}})
+            .to_string();
+            let binding = |id: i64| {
+                json!({"storage_name":"analyzer-demand",
+                "resource_map":{"base":id},"resource_file_names":{"base":asset.file_name},
+                "validate_resource_names":true})
+                .to_string()
+            };
+            let info = binding(id);
+            assert!(validate_analyzer(&params, &info).is_err());
+            fs::write(&archive, b"bad archive").unwrap();
+            assert!(validate_analyzer(&params, &info).is_err());
+            assert!(!dir.join(asset.cache_name).exists());
+            fs::remove_file(&archive).unwrap();
+            fs::hard_link(archives.join(asset.file_name), &archive)
+                .or_else(|_| fs::copy(archives.join(asset.file_name), &archive).map(drop))
+                .unwrap();
+            assert_eq!(validate_analyzer(&params, &info).unwrap(), vec![id]);
+            let mut analyzer = create_analyzer(&params, &info).unwrap();
+            let mut terms = vec![];
+            analyzer
+                .token_stream(text)
+                .process(&mut |t| terms.push(t.text.clone()));
+            assert_eq!(terms, expected);
+            assert_eq!(validate_analyzer(&params, &info).unwrap(), vec![id]);
+            check_index_with_resources(&params, &info, text, text);
+            // Neither a warm model nor a re-created name may satisfy another ID.
+            assert!(validate_analyzer(&params, &binding(99)).is_err());
+            assert!(validate_analyzer(&params, r#"{"resource_map":{}}"#).is_err());
+            assert!(!root.join("unused").exists());
+            drop(analyzer);
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 

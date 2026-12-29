@@ -380,7 +380,7 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Key:          "function.analyzer.sudachi.download_urls",
 		Version:      "3.1.0",
 		DefaultValue: "",
-		Doc:          "Comma-separated HTTPS mirror URLs for the pinned SudachiDict Core archive, tried in order. Leave empty to use the official source.",
+		Doc:          "RootCoord tries these comma-separated HTTPS mirrors in order when registering the SudachiDict Core FileResource. Leave empty to use the official source.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}
@@ -390,7 +390,7 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Key:          "function.analyzer.kiwi.download_urls",
 		Version:      "3.1.0",
 		DefaultValue: "",
-		Doc:          "Comma-separated HTTPS mirror URLs for the pinned Kiwi CoNGram model archive, tried in order. Leave empty to use the official source.",
+		Doc:          "RootCoord tries these comma-separated HTTPS mirrors in order when registering the Kiwi CoNGram FileResource. Leave empty to use the official source.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}

@@ -1,4 +1,4 @@
-//! In-process Kiwi 0.26.0. Only the operator chooses the library and model.
+//! In-process Kiwi 0.26.0. The native library always comes from the deployment.
 //! The C interface is pinned to bab2min/Kiwi v0.26.0, include/kiwi/capi.h.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::OpenOptions;
@@ -78,13 +78,6 @@ pub(super) const MODEL_FILES: &[(&str, u64, &str)] = &[
 ];
 
 fn verify_model(dir: &Path) -> Result<()> {
-    #[cfg(feature = "analyzer-remote-tls")]
-    return super::morphology_assets::KIWI.load(dir, verify_model_files);
-    #[cfg(not(feature = "analyzer-remote-tls"))]
-    verify_model_files(dir)
-}
-
-fn verify_model_files(dir: &Path) -> Result<()> {
     for &(name, size, expected) in MODEL_FILES {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -290,7 +283,12 @@ impl KiwiTokenizer {
                     "{LIB_ENV} must point to the Kiwi {VERSION} library"
                 ))
             })?;
-        let dir = resource_dir("kiwi", VERSION)?;
+        let dir = super::morphology_assets::KIWI.resolve(
+            params,
+            helper,
+            || resource_dir("kiwi", VERSION),
+            verify_model,
+        )?;
         let model = match params.and_then(|p| p.get("user_dictionary")) {
             Some(value) => user_dictionary::load(&library, &dir, value, helper)?,
             None => Self::shared_model(&library, &dir)?,
@@ -528,7 +526,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(verify_model_files(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
+            matches!(verify_model(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
         );
     }
 

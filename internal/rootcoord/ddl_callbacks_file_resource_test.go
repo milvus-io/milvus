@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -338,6 +339,89 @@ func TestFileResourceAdmissionChecksActualBytes(t *testing.T) {
 		_, err := core.fileResourceAdmissionSize(t.Context(), "dict/slow.txt", 4)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
+}
+
+func TestFileResourceBuiltinRegistration(t *testing.T) {
+	root := &Params.CommonCfg.FileResourceAllowedPath
+	maxSize := &Params.CommonCfg.FileResourceMaxFileSize
+	defer root.SwapTempValue(root.SwapTempValue("dict"))
+	defer maxSize.SwapTempValue(maxSize.SwapTempValue("128m"))
+	ctx := context.Background()
+	meta, catalog := fileResourceTestMeta(t)
+	catalog.EXPECT().SaveFileResource(mock.Anything, mock.Anything, uint64(1)).Return(nil).Once()
+	cm := mock_storage.NewMockChunkManager(t)
+	tso := newMockTsoAllocator()
+	tso.GenerateTSOF = func(uint32) (uint64, error) {
+		require.Empty(t, meta.fileResourceID2Meta, "refresh should retain the existing ID")
+		return 123, nil
+	}
+	core := newTestCore(withHealthyCode(), withMeta(meta), withStorage(cm), withTsoAllocator(tso))
+	api := mockFileResourceBroadcast(t, core)
+	const uri = "builtin://sudachi/20261015"
+	req := &milvuspb.AddFileResourceRequest{Name: "dictionary", Path: uri}
+	preparations := 0
+	patch := mockey.Mock(fileresource.PrepareBuiltinSource).
+		To(func(_ context.Context, manager storage.ChunkManager, source string, limit int64) error {
+			// Each completed request releases two guards. This one must
+			// release its first guard before preparing the source.
+			api.AssertNumberOfCalls(t, "Close", 2*preparations+1)
+			preparations++
+			require.Same(t, cm, manager)
+			require.Equal(t, uri, source)
+			require.Equal(t, int64(128<<20), limit)
+			return nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for range 2 {
+		require.NoError(t, merr.CheckRPCCall(core.AddFileResource(ctx, req)))
+		require.Equal(t, uri, req.GetPath())
+		resource := meta.FindFileResource(ctx, req.GetName())
+		require.Equal(t, int64(123), resource.GetId())
+		require.Equal(t, "dict/builtin/sudachidict_core-20261015-py3-none-any.whl", resource.GetPath())
+	}
+	err := core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: req.GetName(), Path: "builtin://kiwi/0.26.0"})
+	require.ErrorContains(t, err, "already exists")
+	err = core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: "other", Path: "builtin://sudachi/latest"})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Equal(t, 2, preparations)
+
+	// Exercise the real size check, which rejects this refresh before I/O.
+	patch.UnPatch()
+	maxSize.SwapTempValue("1")
+	require.ErrorIs(t, core.broadcastAddFileResource(ctx, req), merr.ErrParameterTooLarge)
+	require.Equal(t, int64(123), meta.FindFileResource(ctx, req.GetName()).GetId())
+	api.AssertNumberOfCalls(t, "Broadcast", 2)
+	require.Empty(t, cm.Calls)
+}
+
+func TestFileResourceBuiltinPreparationRechecksName(t *testing.T) {
+	root := &Params.CommonCfg.FileResourceAllowedPath
+	defer root.SwapTempValue(root.SwapTempValue("dict"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	meta, catalog := fileResourceTestMeta(t)
+	other := &internalpb.FileResourceInfo{Id: 789, Name: "model", Path: "dict/other.txt"}
+	catalog.EXPECT().SaveFileResource(mock.Anything, other, uint64(1)).Return(nil).Once()
+	core := newTestCore(withMeta(meta), withStorage(mock_storage.NewMockChunkManager(t)))
+	api := mockFileResourceBroadcast(t, core)
+	req := &milvuspb.AddFileResourceRequest{Name: other.Name, Path: "builtin://kiwi/0.26.0"}
+	patch := mockey.Mock(fileresource.PrepareBuiltinSource).
+		To(func(downloadCtx context.Context, _ storage.ChunkManager, source string, _ int64) error {
+			require.Equal(t, req.GetPath(), source)
+			if ctx.Err() == nil {
+				cancel()
+				return downloadCtx.Err()
+			}
+			// A different registration wins the name while the lock is released.
+			return meta.AddFileResource(downloadCtx, other)
+		}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, core.broadcastAddFileResource(ctx, req), context.Canceled)
+	require.Empty(t, meta.fileResourceID2Meta)
+	require.ErrorContains(t, core.broadcastAddFileResource(context.Background(), req), "already exists")
+	require.True(t, proto.Equal(other, meta.FindFileResource(context.Background(), other.Name)))
+	api.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 }
 
 func TestFileResourceExistingRegistrationSurvivesPolicyChange(t *testing.T) {

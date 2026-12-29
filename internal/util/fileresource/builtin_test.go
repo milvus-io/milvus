@@ -1,0 +1,282 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileresource
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func TestBuiltinSourceURIs(t *testing.T) {
+	setSourceRoot(t, "")
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().RootPath().Return("objects")
+	for uri, file := range map[string]string{
+		"builtin://sudachi/20261015": "sudachidict_core-20261015-py3-none-any.whl",
+		"builtin://kiwi/0.26.0":      "kiwi_model_v0.26.0_base.tgz",
+	} {
+		dst, err := ResolveBuiltinSource(cm, uri)
+		require.NoError(t, err)
+		require.Equal(t, "objects/file_resource/builtin/"+file, dst)
+		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 1), merr.ErrParameterTooLarge)
+	}
+	for _, uri := range []string{"https://example.com/file", "builtin://kiwi/latest", "builtin://kiwi/0.26.0?url=x", "builtin://sudachi/20261015/.."} {
+		_, err := ResolveBuiltinSource(cm, uri)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 0), merr.ErrParameterInvalid)
+	}
+	setting := &paramtable.Get().FunctionCfg.KiwiDownloadURLs
+	old := setting.SwapTempValue("https://first.invalid/a, https://second.invalid/b")
+	t.Cleanup(func() { setting.SwapTempValue(old) })
+	a, err := lookupBuiltin("builtin://kiwi/0.26.0")
+	require.NoError(t, err)
+	require.Equal(t, []string{"https://first.invalid/a", "https://second.invalid/b"}, a.urls)
+}
+
+type builtinTransport func(*http.Request) (*http.Response, error)
+
+func (f builtinTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func builtinResponse(data string) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(strings.NewReader(data))}
+}
+
+func testArchive() builtinArchive {
+	return builtinArchive{filename: "model.tgz", size: 4, digest: fmt.Sprintf("%x", sha256.Sum256([]byte("data"))), urls: []string{"https://mirror.invalid/file"}}
+}
+
+func TestBuiltinSourceLocal(t *testing.T) {
+	setSourceRoot(t, "")
+	root := t.TempDir()
+	setting := &paramtable.Get().LocalStorageCfg.Path
+	old := setting.SwapTempValue(root)
+	t.Cleanup(func() { setting.SwapTempValue(old) })
+	cm := storage.NewLocalChunkManager()
+	src := RestrictSource(cm)
+	a := testArchive()
+	dst := filepath.Join(root, "file_resource", "builtin", a.filename)
+	var calls atomic.Int32
+	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return builtinResponse("data"), nil
+	})
+	var group errgroup.Group
+	for range 12 {
+		group.Go(func() error { return a.prepare(t.Context(), src, 4, rt) })
+	}
+	require.NoError(t, group.Wait())
+	content, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(content))
+	require.NoError(t, a.prepare(t.Context(), RestrictSource(storage.NewLocalChunkManager()), 0, rt))
+	require.EqualValues(t, 1, calls.Load())
+
+	// A wrong digest in an existing file must never trigger automatic repair.
+	require.NoError(t, os.WriteFile(dst, []byte("oops"), 0o600))
+	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+	content, err = os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "oops", string(content))
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestBuiltinSourceAcquireAfterRestart(t *testing.T) {
+	setSourceRoot(t, t.TempDir())
+	cm := storage.NewLocalChunkManager()
+	dst, err := ResolveBuiltinSource(cm, "builtin://sudachi/20261015")
+	require.NoError(t, err)
+	a := testArchive()
+	a.filename = filepath.Base(dst)
+	var requests atomic.Int32
+	require.NoError(t, a.prepare(t.Context(), RestrictSource(cm), a.size, builtinTransport(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return builtinResponse("data"), nil
+	})))
+
+	const params = `{"tokenizer":{"type":"sudachi","system_resource":{"type":"remote","resource_name":"ja_core"}}}`
+	// Validation discovers the name. A fresh worker uses the stored ID and its own empty cache.
+	for _, ids := range [][]int64{nil, {7}} {
+		manager := NewAnalyzerResourceManager(storage.NewLocalChunkManager(), func(_ context.Context, gotIDs []int64, names []string) ([]*internalpb.FileResourceInfo, error) {
+			require.Equal(t, ids, gotIDs)
+			if ids == nil {
+				require.Equal(t, []string{"ja_core"}, names)
+			} else {
+				require.Empty(t, names)
+			}
+			return []*internalpb.FileResourceInfo{{Id: 7, Name: "ja_core", Path: dst}}, nil
+		})
+		manager.localPath = t.TempDir()
+		resources, err := manager.Acquire(t.Context(), ids, params)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"ja_core":7}}`, resources.ExtraInfo())
+		require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"ja_core":7},"resource_file_names":{"ja_core":"sudachidict_core-20261015-py3-none-any.whl"},"validate_resource_names":true}`, resources.validationExtra)
+		local := filepath.Join(manager.resourcePath(7), a.filename)
+		content, err := os.ReadFile(local)
+		require.NoError(t, err)
+		require.Equal(t, "data", string(content))
+		resources.Close()
+		manager.Close()
+		require.NoFileExists(t, local)
+	}
+	require.EqualValues(t, 1, requests.Load())
+}
+
+func TestBuiltinSourceLocalNoReplace(t *testing.T) {
+	root := t.TempDir()
+	setSourceRoot(t, root)
+	src := RestrictSource(storage.NewLocalChunkManager())
+	a := testArchive()
+	dir := filepath.Join(root, "builtin")
+	dst := filepath.Join(dir, a.filename)
+	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
+		if err := os.WriteFile(dst, []byte("kept"), 0o600); err != nil {
+			return nil, err
+		}
+		return builtinResponse("data"), nil
+	})
+	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+	content, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "kept", string(content))
+
+	// Neither the destination nor its parent can redirect a download.
+	target := t.TempDir()
+	require.NoError(t, os.Remove(dst))
+	require.NoError(t, os.Symlink(filepath.Join(target, a.filename), dst))
+	require.Error(t, a.prepare(t.Context(), src, 4, rt))
+	require.NoError(t, os.Remove(dst))
+	require.NoError(t, os.Remove(dir))
+	require.NoError(t, os.Symlink(target, dir))
+	require.Error(t, a.prepare(t.Context(), src, 4, rt))
+	require.NoFileExists(t, filepath.Join(target, a.filename))
+}
+
+func TestBuiltinSourceRemote(t *testing.T) {
+	setSourceRoot(t, "resources")
+	cm := mocks.NewChunkManager(t)
+	src := RestrictSource(cm)
+	a := testArchive()
+	dst := "resources/builtin/model.tgz"
+	cm.EXPECT().Size(mock.Anything, dst).Return(0, merr.WrapErrIoKeyNotFound(dst)).Twice()
+	cm.EXPECT().Write(mock.Anything, dst, []byte("data")).Return(nil).Once()
+	cm.EXPECT().Size(mock.Anything, dst).Return(4, nil).Twice()
+	cm.EXPECT().Reader(mock.Anything, dst).Return(newMockReader("data"), nil).Once()
+	cm.EXPECT().Reader(mock.Anything, dst).Return(newMockReader("oops"), nil).Once()
+	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
+		return builtinResponse("data"), nil
+	})
+	require.NoError(t, a.prepare(t.Context(), src, 4, rt))
+	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+}
+
+func TestBuiltinMirrorVerification(t *testing.T) {
+	a := testArchive()
+	a.urls = []string{
+		"http://rejected.invalid",
+		"https://mirror.invalid/redir?signature=secret",
+		"https://mirror.invalid/unavailable",
+		"https://mirror.invalid/broken?token=secret",
+		"https://mirror.invalid/short",
+		"https://mirror.invalid/long",
+		"https://mirror.invalid/corrupt",
+	}
+	rt := builtinTransport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/redir":
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://other.invalid/danger"}}, Body: http.NoBody}, nil
+		case "/unavailable":
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		case "/broken":
+			return nil, io.ErrClosedPipe
+		case "/short":
+			return builtinResponse("dat"), nil
+		case "/long":
+			return builtinResponse("datax"), nil
+		case "/corrupt":
+			return builtinResponse("oops"), nil
+		case "/valid":
+			return builtinResponse("data"), nil
+		default:
+			t.Errorf("unexpected destination: %s", r.URL.Host)
+			return nil, io.EOF
+		}
+	})
+	_, err := a.download(t.Context(), rt)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret")
+	a.urls = append(a.urls, "https://mirror.invalid/valid")
+	data, err := a.download(t.Context(), rt)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(data))
+
+	// A canceled request must not proceed to the next mirror.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = a.download(ctx, rt)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestBuiltinReleaseRedirect(t *testing.T) {
+	a := testArchive()
+	a.urls = []string{"https://github.com/owner/project/releases/download/version/file"}
+	rt := builtinTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "github.com" {
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://release-assets.githubusercontent.com/archive"}}, Body: http.NoBody}, nil
+		}
+		require.Equal(t, "release-assets.githubusercontent.com", r.URL.Host)
+		require.Empty(t, r.Referer())
+		return builtinResponse("data"), nil
+	})
+	data, err := a.download(t.Context(), rt)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(data))
+}
+
+func TestBuiltinDownloadTimeout(t *testing.T) {
+	setSourceRoot(t, t.TempDir())
+	timeout := &paramtable.Get().CommonCfg.FileResourceDownloadTimeout
+	old := timeout.SwapTempValue("20ms")
+	t.Cleanup(func() { timeout.SwapTempValue(old) })
+	a := testArchive()
+	rt := builtinTransport(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	src := RestrictSource(storage.NewLocalChunkManager())
+	require.ErrorIs(t, a.prepare(t.Context(), src, 4, rt), context.DeadlineExceeded)
+	require.NoFileExists(t, filepath.Join(src.root, "builtin", a.filename))
+}

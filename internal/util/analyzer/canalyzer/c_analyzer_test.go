@@ -389,28 +389,6 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	)
 }
 
-func TestBuildRuntimeOptionsDownloadURLs(t *testing.T) {
-	params := paramtable.Get()
-	sudachi := &params.FunctionCfg.SudachiDownloadURLs
-	kiwi := &params.FunctionCfg.KiwiDownloadURLs
-	defer sudachi.SwapTempValue(sudachi.SwapTempValue("https://a.test/core.zip, https://b.test/core.zip"))
-	defer kiwi.SwapTempValue(kiwi.SwapTempValue("https://a.test/kiwi%2Cmodel?version=1&format=tar"))
-
-	check := func(wantSudachi, wantKiwi string) {
-		t.Helper()
-		data, err := json.Marshal(BuildRuntimeOptions())
-		require.NoError(t, err)
-		var options map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(data, &options))
-		require.JSONEq(t, wantSudachi, string(options["sudachi_download_urls"]))
-		require.JSONEq(t, wantKiwi, string(options["kiwi_download_urls"]))
-	}
-	check(`["https://a.test/core.zip","https://b.test/core.zip"]`, `["https://a.test/kiwi%2Cmodel?version=1&format=tar"]`)
-	sudachi.SwapTempValue("")
-	kiwi.SwapTempValue("")
-	check(`[]`, `[]`)
-}
-
 func testAnalyzerDictionaryFiles(t *testing.T) {
 	paramtable.Init()
 	root := t.TempDir()

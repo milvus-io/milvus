@@ -79,14 +79,12 @@ func InitOptions() error {
 func BuildRuntimeOptions() map[string]any {
 	cfg := paramtable.Get()
 	return map[string]any{
-		LinderaDictURLKey:       buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
-		"sudachi_download_urls": cfg.FunctionCfg.SudachiDownloadURLs.GetAsStrings(),
-		"kiwi_download_urls":    cfg.FunctionCfg.KiwiDownloadURLs.GetAsStrings(),
-		DefaultDictPathKey:      cfg.FunctionCfg.LocalResourcePath.GetValue(),
-		"tls_allowed_path":      cfg.TLSAllowedPath.GetValue(),
-		"max_dict_size":         cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
-		"on_error":              cfg.FunctionCfg.AnalyzerOnError.GetValue(),
-		ResourcePathKey:         pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
+		LinderaDictURLKey:  buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
+		DefaultDictPathKey: cfg.FunctionCfg.LocalResourcePath.GetValue(),
+		"tls_allowed_path": cfg.TLSAllowedPath.GetValue(),
+		"max_dict_size":    cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
+		"on_error":         cfg.FunctionCfg.AnalyzerOnError.GetValue(),
+		ResourcePathKey:    pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
 	}
 }
 

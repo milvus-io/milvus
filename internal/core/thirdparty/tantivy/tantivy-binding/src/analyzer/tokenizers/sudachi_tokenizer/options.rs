@@ -121,6 +121,8 @@ impl<'a> Options<'a> {
                 "join_numeric" => options.join_numeric = boolean()?,
                 "normalize_numeric" => options.normalize_numeric = boolean()?,
                 "join_katakana" => options.join_katakana = boolean()?,
+                // Resolved through FileResourcePathHelper before opening the model.
+                "system_resource" => {}
                 "user_dictionary" => {
                     sudachi_user_dictionary::validate(value)?;
                     options.user_dictionary = Some(value);
