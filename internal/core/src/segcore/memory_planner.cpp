@@ -15,6 +15,7 @@
 // limitations under the License.
 #include <cxxabi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <exception>
@@ -43,6 +44,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadSequence.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/EntryStreamUtils.h"
@@ -342,6 +344,75 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         // code and every failure here would collapse to UnexpectedError.
         throw;
     }
+}
+
+bool
+TryReadGrowingRowGroups(
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume) {
+    if (files.size() < 2) {
+        return false;
+    }
+    constexpr size_t kMaxConcurrentFiles = 4;
+    // Keep the existing block splitter for large, unknown or multi-group files.
+    for (const auto& file : files) {
+        const auto& groups = file->row_group_metadata();
+        if (groups.size() != 1 || groups.Get(0).memory_size() == 0 ||
+            groups.Get(0).memory_size() >
+                kDefaultFieldDataLoadBatchTargetBytes) {
+            return false;
+        }
+    }
+
+    static const std::string operation = "TryReadGrowingRowGroups";
+    auto check_cancel = [&] { CheckCancellation(ctx, -1, operation); };
+    storage::LoadContext load(ctx, priority);
+    auto& pool = ThreadPools::GetThreadPool(
+        PriorityForLoad(ResolveLoadPriority(&load.ctx)));
+    storage::ScopedLoadSequence sequence(&load.ctx, &pool);
+    auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
+    std::array<std::future<void>, kMaxConcurrentFiles> pending;
+    // Workers borrow the prepared files and conversion callback.
+    auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+    for (size_t first = 0; first < files.size(); first += pending.size()) {
+        const auto count = std::min(pending.size(), files.size() - first);
+        for (size_t i = 0; i < count; ++i) {
+            check_cancel();
+            const auto index = first + i;
+            const auto bytes =
+                files[index]->row_group_metadata().Get(0).memory_size();
+            if (!budget.AcquireUntil(bytes, load.ctx.cancellation_token)) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "Growing row group admission cancelled");
+            }
+            auto release =
+                folly::makeGuard([&budget, bytes] { budget.Release(bytes); });
+            pending[i] = pool.Submit(
+                [&, index, bytes, release = std::move(release)]() mutable {
+                    // Return the reservation before the producer waits on another file.
+                    auto worker_release = std::move(release);
+                    check_cancel();
+                    auto tables =
+                        ReadFileRowGroupBlock(files[index], 0, 1, bytes);
+                    if (!tables.ok()) {
+                        ThrowInfo(
+                            storage::ArrowStatusToErrorCode(tables.status()),
+                            "[StorageV2] Failed to read growing file {}: {}",
+                            index,
+                            tables.status().ToString());
+                    }
+                    check_cancel();
+                    consume(index, *tables.ValueOrDie().front());
+                });
+        }
+        for (size_t i = 0; i < count; ++i) {
+            pending[i].get();
+        }
+    }
+    check_cancel();
+    return true;
 }
 
 std::vector<CellLoadFuture>
