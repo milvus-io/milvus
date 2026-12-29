@@ -17,8 +17,10 @@
 package objectstorage
 
 import (
+	"context"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"strings"
 	"syscall"
@@ -77,10 +79,19 @@ func ToMilvusIoError(fileName string, err error) error {
 		return err
 	}
 
-	// Preserve context termination so callers can stop retries and classify
-	// canceled operations correctly.
 	if merr.IsCanceledOrTimeout(err) {
-		return err
+		// Preserve context termination so callers can stop retries and
+		// classify canceled operations correctly.
+		if !IsTransportTimeout(err) {
+			return err
+		}
+		// A transport timeout is not a context termination even though
+		// net/http reports it as context.DeadlineExceeded through errors.Is.
+		// The cause is rendered into the message and not kept in the chain:
+		// with the cause attached, the result would still match
+		// context.DeadlineExceeded, and callers that test
+		// merr.IsCanceledOrTimeout before retriability would stop retrying.
+		return merr.WrapErrServiceUnavailableMsg("object storage %s: %s", fileName, err.Error())
 	}
 
 	var azErr *azcore.ResponseError
@@ -193,7 +204,67 @@ func classifyHTTPStatusError(fileName string, statusCode int, err error) error {
 }
 
 func isTransientNetworkError(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT)
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) ||
+		IsTransportTimeout(err)
+}
+
+// IsTransportTimeout reports whether err is a timeout raised by the network
+// transport itself (dial, TLS handshake, response header or read timeout),
+// as opposed to the caller's context being canceled or reaching its deadline.
+//
+// Both satisfy net.Error with Timeout() == true, and net/http makes its
+// transport timeouts match context.DeadlineExceeded through errors.Is, so
+// errors.Is cannot tell the two apart. err is a transport timeout when it
+// contains a timeout net.Error and nothing in it is a context termination
+// (see isContextTermination).
+// The request never got an answer, so it is safe to send again.
+//
+// Callers that hold a raw object storage error and test it for context
+// termination must exclude this case; an error returned by ToMilvusIoError
+// needs no such check.
+func IsTransportTimeout(err error) bool {
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		return false
+	}
+	return !isContextTermination(err)
+}
+
+// isContextTermination reports whether err, or any error it wraps, is a
+// termination of the caller's context. An error in the tree counts when it is:
+//   - the context.DeadlineExceeded or context.Canceled sentinel itself, or
+//   - a wrapper that is not a timeout itself but reports a context sentinel
+//     through its Is method. The GCS client returns such an error when the
+//     caller's context ends while the client waits between its own retries:
+//     Unwrap leads to the last attempt's error, which can be a transport
+//     timeout, and the context error is reachable only through Is.
+//
+// Errors that wrap several causes (Unwrap() []error) are searched in full.
+func isContextTermination(err error) bool {
+	if err == nil {
+		return false
+	}
+	//nolint:errorlint // identity is the point: errors.Is cannot tell these apart.
+	if err == context.DeadlineExceeded || err == context.Canceled {
+		return true
+	}
+	// Type assertions, not errors.As: only this node is inspected here, the
+	// rest of the tree is visited below.
+	if _, isTimeout := err.(interface{ Timeout() bool }); !isTimeout {
+		if m, ok := err.(interface{ Is(error) bool }); ok &&
+			(m.Is(context.DeadlineExceeded) || m.Is(context.Canceled)) {
+			return true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range multi.Unwrap() {
+			if isContextTermination(cause) {
+				return true
+			}
+		}
+		return false
+	}
+	return isContextTermination(errors.UnwrapOnce(err))
 }
 
 // isSTSThrottlingError matches raw STS rate-limit errors returned by third-party
