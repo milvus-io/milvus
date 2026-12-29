@@ -242,6 +242,76 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID in
 	return AssembleEncryptedWALMessage(msg, pre)
 }
 
+// DecryptImmutableMessage decrypts an encrypted immutable WAL message into a fresh
+// owned plaintext immutable message with _ch removed. The original msg remains
+// unmodified. Messages that are nil or do not carry _ch are returned unchanged with
+// zero allocations and zero cipher lookups.
+func DecryptImmutableMessage(ctx context.Context, msg ImmutableMessage) (ImmutableMessage, error) {
+	if msg == nil || !HasCipherHeader(msg) {
+		return msg, nil
+	}
+	if err := ValidateMessageFrame(msg); err != nil {
+		return nil, err
+	}
+	if IsChunkedPayload(msg) {
+		return nil, merr.WrapErrServiceInternalMsg("cannot decrypt chunked WAL message before reassembly")
+	}
+
+	m := messageParts(msg)
+	ch, err := m.decodeCipherHeader()
+	if err != nil {
+		return nil, err
+	}
+	if ch == nil {
+		return msg, nil
+	}
+
+	plaintext, err := decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	props := m.properties.Clone()
+	props.Delete(messageCipherHeader)
+
+	plain := messageImpl{
+		properties: props,
+		sharedWire: true,
+	}
+	if m.framed {
+		bodyLen := len(plaintext)
+		headerLen := len(m.headerBytes)
+		if uint64(headerLen) > math.MaxUint32 {
+			return nil, merr.WrapErrServiceInternalMsg("WAL header length %d exceeds uint32", headerLen)
+		}
+		headerEnd := bodyLen + headerLen
+		raw := make([]byte, headerEnd+frameTrailerSize)
+		copy(raw, plaintext)
+		copy(raw[bodyLen:headerEnd], m.headerBytes)
+		binary.BigEndian.PutUint32(raw[headerEnd:], uint32(headerLen))
+
+		plain.wirePayload = raw
+		plain.bodyBytes = raw[:bodyLen:bodyLen]
+		plain.headerBytes = raw[bodyLen:headerEnd:headerEnd]
+		plain.framed = true
+	} else {
+		raw := plaintext
+		if slicesOverlap(raw, m.bodyBytes) || slicesOverlap(raw, m.wirePayload) {
+			raw = append([]byte(nil), raw...)
+		}
+		raw = raw[:len(raw):len(raw)]
+		plain.wirePayload = raw
+		plain.bodyBytes = raw
+		plain.headerBytes = nil
+	}
+
+	return &immutableMessageImpl{
+		id:          msg.MessageID(),
+		bodyCache:   newBodyCacheSlot(),
+		messageImpl: plain,
+	}, nil
+}
+
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.
 // This error is also defined in the milvus-cloud-plugin. It is checked using `errors.Is`
 // to allow for proper error wrapping and reliable error handling.

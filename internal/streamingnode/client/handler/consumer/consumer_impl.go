@@ -39,9 +39,9 @@ type ConsumerOptions struct {
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
 
-	// BypassWriteAheadBuffer skips write-ahead buffer tailing and reads durable
-	// WAL records directly.
-	BypassWriteAheadBuffer bool
+	// AllowPlaintext opts into plaintext WAB tailing and WAL-egress decryption
+	// on CMEK-enabled clusters.
+	AllowPlaintext bool
 }
 
 // CreateConsumer creates a new consumer client.
@@ -225,7 +225,7 @@ func (c *consumerImpl) createVChannelConsumer() error {
 				DeliverPolicy:          c.opts.DeliverPolicy,
 				DeliverFilters:         c.opts.DeliverFilters,
 				IgnorePauseConsumption: c.opts.IgnorePauseConsumption,
-				BypassWriteAheadBuffer: c.opts.BypassWriteAheadBuffer,
+				AllowPlaintext:         c.opts.AllowPlaintext,
 			},
 		},
 	}); err != nil {

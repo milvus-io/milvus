@@ -110,13 +110,13 @@ func TestCreateConsumeServer(t *testing.T) {
 			CreateVchannelConsumer: &streamingpb.CreateVChannelConsumerRequest{
 				Vchannel:               "test",
 				IgnorePauseConsumption: true,
-				BypassWriteAheadBuffer: true,
+				AllowPlaintext:         true,
 			},
 		},
 	}, nil)
 	l.EXPECT().Read(mock.Anything, mock.Anything).Unset()
 	l.EXPECT().Read(mock.Anything, mock.MatchedBy(func(opt wal.ReadOption) bool {
-		return opt.VChannel == "test" && opt.IgnorePauseConsumption && opt.BypassWriteAheadBuffer
+		return opt.VChannel == "test" && opt.IgnorePauseConsumption && opt.AllowPlaintext
 	})).Return(s, nil)
 
 	l.EXPECT().Channel().Return(types.PChannelInfo{

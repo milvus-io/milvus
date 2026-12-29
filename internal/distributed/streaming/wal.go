@@ -133,7 +133,7 @@ func (w *walAccesserImpl) Read(ctx context.Context, opts ReadOption) Scanner {
 		DeliverFilters:         opts.DeliverFilters,
 		MessageHandler:         opts.MessageHandler,
 		IgnorePauseConsumption: opts.IgnorePauseConsumption,
-		BypassWriteAheadBuffer: opts.BypassWriteAheadBuffer,
+		AllowPlaintext:         opts.AllowPlaintext,
 	})
 	return rc
 }

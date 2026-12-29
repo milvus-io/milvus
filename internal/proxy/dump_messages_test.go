@@ -984,7 +984,7 @@ func TestDumpMessages_ChannelClosed(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestDumpMessages_BypassWriteAheadBufferAndPreservesEncryptedWire(t *testing.T) {
+func TestDumpMessages_DefaultAllowPlaintextFalseAndPreservesEncryptedWire(t *testing.T) {
 	chEncoded, err := message.EncodeProto(&messagespb.CipherHeader{
 		EzId:         42,
 		CollectionId: 1001,
@@ -1064,7 +1064,7 @@ func TestDumpMessages_BypassWriteAheadBufferAndPreservesEncryptedWire(t *testing
 	mockWAL := mock_streaming.NewMockWALAccesser(t)
 	mockWAL.EXPECT().Read(mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, opts streaming.ReadOption) streaming.Scanner {
-			assert.True(t, opts.BypassWriteAheadBuffer, "DumpMessages must bypass WAB to read durable encrypted WAL bytes")
+			assert.False(t, opts.AllowPlaintext, "DumpMessages must leave AllowPlaintext false to read durable encrypted WAL bytes")
 			ch, ok := opts.MessageHandler.(adaptor.ChanMessageHandler)
 			require.True(t, ok)
 			ch <- standaloneMsg

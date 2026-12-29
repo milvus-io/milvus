@@ -222,8 +222,18 @@ const bypassWABPersistedSyncInterval = time.Second
 func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMessage) error {
 	var wb wab.ROWriteAheadBuffer
 	var err error
-	if s.readOption.BypassWriteAheadBuffer {
-		if s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
+	clusterEncrypted := message.HasCipher()
+	allowPlaintext := s.writeAheadBuffer != nil || s.readOption.AllowPlaintext || !clusterEncrypted
+	decryptOnRead := clusterEncrypted && allowPlaintext
+	if allowPlaintext {
+		wb = s.writeAheadBuffer
+		if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
+			if wb, err = s.waitWriteAheadBuffer(); err != nil {
+				return err
+			}
+		}
+	} else {
+		if !s.readOption.IgnorePauseConsumption && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
 			syncCtx, cancelSync := context.WithCancel(s.Context())
 			syncDone := s.startBypassPersistedTimeTickLoop(syncCtx)
 			defer func() {
@@ -231,16 +241,9 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 				<-syncDone
 			}()
 		}
-	} else {
-		wb = s.writeAheadBuffer
-		if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
-			if wb, err = s.waitWriteAheadBuffer(); err != nil {
-				return err
-			}
-		}
 	}
 
-	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier)
+	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier, decryptOnRead)
 	scanner.(*catchupScanner).verifyStartPosition = s.verifyStartPosition
 	s.logger.Info(context.TODO(), "start produce loop of scanner at model", mlog.String("model", getScannerModel(scanner)))
 	for {

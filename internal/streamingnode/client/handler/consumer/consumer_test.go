@@ -491,7 +491,7 @@ func (h *captureTraceHandler) Handle(param message.HandleParam) message.HandleRe
 func (h *captureTraceHandler) Close() {
 }
 
-func TestCreateConsumerPropagatesBypassWriteAheadBuffer(t *testing.T) {
+func TestCreateConsumerPropagatesAllowPlaintext(t *testing.T) {
 	receivedReq := make(chan *streamingpb.CreateVChannelConsumerRequest, 1)
 	client := handshakeClient(t, func(stream streamingpb.StreamingNodeHandlerService_ConsumeServer) error {
 		if err := stream.Send(firstHandshakeResponse()); err != nil {
@@ -515,7 +515,7 @@ func TestCreateConsumerPropagatesBypassWriteAheadBuffer(t *testing.T) {
 	h := &handshakeHandler{}
 	opts := handshakeOptions(h)
 	opts.IgnorePauseConsumption = true
-	opts.BypassWriteAheadBuffer = true
+	opts.AllowPlaintext = true
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -526,5 +526,5 @@ func TestCreateConsumerPropagatesBypassWriteAheadBuffer(t *testing.T) {
 	got := <-receivedReq
 	require.NotNil(t, got)
 	assert.True(t, got.GetIgnorePauseConsumption())
-	assert.True(t, got.GetBypassWriteAheadBuffer())
+	assert.True(t, got.GetAllowPlaintext())
 }

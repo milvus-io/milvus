@@ -1096,6 +1096,567 @@ func TestFallbackCipherTransientLifecycle(t *testing.T) {
 	})
 }
 
+type wrappedImmutableMessage struct {
+	ImmutableMessage
+}
+
+func TestDecryptImmutableMessageRoundTrip(t *testing.T) {
+	type roundTripCase struct {
+		name          string
+		ezID          int64
+		collectionID  int64
+		expectFramed  bool
+		useSameLastID bool
+		build         func(t *testing.T) MutableMessage
+		assertTyped   func(t *testing.T, orig, plain ImmutableMessage)
+	}
+
+	insertV2Body := &InsertMessageBody{Rows: sampleUpsertBody(8, 4).Rows}
+	upsertV2Body := sampleUpsertBody(12, 8)
+	updateV2Body := &UpdateMessageBody{
+		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"k1", "k2"}}}},
+		Assignments: []*messagespb.UpdateAssignment{
+			{FieldId: 101, Literal: &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_SetNull{SetNull: true}}},
+			{FieldId: 102, Literal: &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: "val"}}}}},
+		},
+	}
+	deleteV1Body := &msgpb.DeleteRequest{CollectionID: 704, NumRows: 2, Timestamps: []uint64{10, 20}}
+	insertV1Body := &msgpb.InsertRequest{CollectionID: 705, CollectionName: "coll_v1", NumRows: 2, Timestamps: []uint64{11, 12}}
+	unframedDeleteBody := &msgpb.DeleteRequest{CollectionID: 706, NumRows: 3, Timestamps: []uint64{1, 2, 3}}
+
+	cases := []roundTripCase{
+		{
+			name:         "framed_insert_v2",
+			ezID:         11,
+			collectionID: 701,
+			expectFramed: true,
+			build: func(t *testing.T) MutableMessage {
+				msg, err := NewInsertMessageBuilderV2().
+					WithVChannel("p1_701v0").
+					WithHeader(&InsertMessageHeaderV2{
+						CollectionId: 701,
+						Partitions:   []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 8, SegmentAssignment: &SegmentAssignment{SegmentId: 501}}},
+					}).
+					WithBody(insertV2Body).
+					BuildMutable()
+				require.NoError(t, err)
+				return msg
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableInsertMessageV2(orig).Header(), MustAsImmutableInsertMessageV2(plain).Header()))
+				gotBody, err := MustAsImmutableInsertMessageV2(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(insertV2Body, gotBody))
+			},
+		},
+		{
+			name:          "framed_upsert_v2",
+			ezID:          12,
+			collectionID:  702,
+			expectFramed:  true,
+			useSameLastID: true,
+			build: func(t *testing.T) MutableMessage {
+				msg, err := NewUpsertMessageBuilderV2().
+					WithVChannel("p1_702v0").
+					WithHeader(&UpsertMessageHeader{
+						CollectionId: 702,
+						Partitions:   []*PartitionSegmentAssignment{{PartitionId: 2, Rows: 12, SegmentAssignment: &SegmentAssignment{SegmentId: 502}}},
+					}).
+					WithBody(upsertV2Body).
+					BuildMutable()
+				require.NoError(t, err)
+				return msg
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableUpsertMessageV2(orig).Header(), MustAsImmutableUpsertMessageV2(plain).Header()))
+				gotBody, err := MustAsImmutableUpsertMessageV2(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(upsertV2Body, gotBody))
+			},
+		},
+		{
+			name:         "framed_update_v2",
+			ezID:         13,
+			collectionID: 703,
+			expectFramed: true,
+			build: func(t *testing.T) MutableMessage {
+				msg, err := NewUpdateMessageBuilderV2().
+					WithVChannel("p1_703v0").
+					WithHeader(&UpdateMessageHeader{
+						CollectionId:  703,
+						SchemaVersion: proto.Int32(7),
+						PartitionId:   3,
+					}).
+					WithBody(updateV2Body).
+					BuildMutable()
+				require.NoError(t, err)
+				return msg
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableUpdateMessageV2(orig).Header(), MustAsImmutableUpdateMessageV2(plain).Header()))
+				gotBody, err := MustAsImmutableUpdateMessageV2(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(updateV2Body, gotBody))
+			},
+		},
+		{
+			name:         "framed_delete_v1",
+			ezID:         14,
+			collectionID: 704,
+			expectFramed: true,
+			build: func(t *testing.T) MutableMessage {
+				msg, err := NewDeleteMessageBuilderV1().
+					WithVChannel("p1_704v0").
+					WithHeader(&DeleteMessageHeader{CollectionId: 704, Rows: 2}).
+					WithBody(deleteV1Body).
+					BuildMutable()
+				require.NoError(t, err)
+				return msg
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableDeleteMessageV1(orig).Header(), MustAsImmutableDeleteMessageV1(plain).Header()))
+				gotBody, err := MustAsImmutableDeleteMessageV1(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(deleteV1Body, gotBody))
+			},
+		},
+		{
+			name:         "framed_insert_v1",
+			ezID:         15,
+			collectionID: 705,
+			expectFramed: true,
+			build: func(t *testing.T) MutableMessage {
+				msg, err := NewInsertMessageBuilderV1().
+					WithVChannel("p1_705v0").
+					WithHeader(&InsertMessageHeader{
+						CollectionId: 705,
+						Partitions:   []*PartitionSegmentAssignment{{PartitionId: 5, Rows: 2, SegmentAssignment: &SegmentAssignment{SegmentId: 505}}},
+					}).
+					WithBody(insertV1Body).
+					BuildMutable()
+				require.NoError(t, err)
+				return msg
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableInsertMessageV1(orig).Header(), MustAsImmutableInsertMessageV1(plain).Header()))
+				gotBody, err := MustAsImmutableInsertMessageV1(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(insertV1Body, gotBody))
+			},
+		},
+		{
+			name:         "unframed_delete_v1",
+			ezID:         16,
+			collectionID: 706,
+			expectFramed: false,
+			build: func(t *testing.T) MutableMessage {
+				rawBody, err := proto.Marshal(unframedDeleteBody)
+				require.NoError(t, err)
+				encodedHeader, err := EncodeProto(&DeleteMessageHeader{CollectionId: 706, Rows: 3})
+				require.NoError(t, err)
+				return NewMutableMessageBeforeAppend(rawBody, propertiesImpl{
+					messageTypeKey:  MessageTypeDelete.marshal(),
+					messageVersion:  VersionV1.String(),
+					messageVChannel: "p1_706v0",
+					messageHeader:   encodedHeader,
+				})
+			},
+			assertTyped: func(t *testing.T, orig, plain ImmutableMessage) {
+				require.True(t, proto.Equal(MustAsImmutableDeleteMessageV1(orig).Header(), MustAsImmutableDeleteMessageV1(plain).Header()))
+				gotBody, err := MustAsImmutableDeleteMessageV1(plain).Body(t.Context())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(unframedDeleteBody, gotBody))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetCipher(t)
+			c := newTestAESGCMCipher()
+			var getDecryptorCalls atomic.Int64
+			var gotDecEzID, gotDecCollID atomic.Int64
+			c.getDecryptorFn = func(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
+				getDecryptorCalls.Add(1)
+				gotDecEzID.Store(ezID)
+				gotDecCollID.Store(collectionID)
+				require.Equal(t, []byte("safe-key"), safeKey)
+				return &aesGCMBox{key: c.key, counter: &c.decryptCalls}, nil
+			}
+			RegisterCipher(c)
+
+			msgID := testMessageID("101")
+			lastConfirmedID := testMessageID("100")
+			txnCtx := TxnContext{TxnID: 42, Keepalive: 5 * time.Second}
+			repHeader := &ReplicateHeader{
+				ClusterID:              "primary-cluster",
+				MessageID:              testMessageID("201"),
+				LastConfirmedMessageID: testMessageID("200"),
+				TimeTick:               999,
+				VChannel:               "p1_repv0",
+			}
+
+			origMut := tc.build(t).
+				WithTimeTick(1234).
+				WithTxnContext(txnCtx).
+				WithReplicateHeader(repHeader)
+			if tc.useSameLastID {
+				origMut = origMut.WithLastConfirmedUseMessageID()
+			} else {
+				origMut = origMut.WithLastConfirmed(lastConfirmedID)
+			}
+
+			encMut, err := EncryptMutableMessageForWAL(origMut, tc.ezID, tc.collectionID)
+			require.NoError(t, err)
+
+			origImm := origMut.IntoImmutableMessage(msgID)
+			encImm := encMut.IntoImmutableMessage(msgID)
+			require.True(t, HasCipherHeader(encImm))
+			encProtoBefore := encImm.IntoImmutableMessageProto()
+			encPayloadSnapshot := append([]byte(nil), encProtoBefore.Payload...)
+			encCHBefore := encProtoBefore.Properties[messageCipherHeader]
+			require.NotEmpty(t, encCHBefore)
+
+			plain, err := DecryptImmutableMessage(t.Context(), encImm)
+			require.NoError(t, err)
+			require.NotNil(t, plain)
+			require.EqualValues(t, 1, getDecryptorCalls.Load())
+			require.EqualValues(t, 1, c.decryptCalls.Load())
+			require.EqualValues(t, tc.ezID, gotDecEzID.Load())
+			require.EqualValues(t, tc.collectionID, gotDecCollID.Load())
+
+			// Decrypted message has no _ch and carries owned wire layout.
+			require.False(t, HasCipherHeader(plain))
+			plainParts := messageParts(plain)
+			encParts := messageParts(encImm)
+			require.Equal(t, tc.expectFramed, plainParts.framed)
+			require.True(t, plainParts.sharedWire)
+			require.Equal(t, len(plainParts.wirePayload), cap(plainParts.wirePayload))
+			require.Equal(t, len(plainParts.bodyBytes), cap(plainParts.bodyBytes))
+
+			wirePtr := uintptr(unsafe.Pointer(unsafe.SliceData(plainParts.wirePayload)))
+			bodyPtr := uintptr(unsafe.Pointer(unsafe.SliceData(plainParts.bodyBytes)))
+			require.Equal(t, wirePtr, bodyPtr)
+			if tc.expectFramed {
+				require.Equal(t, len(plainParts.headerBytes), cap(plainParts.headerBytes))
+				require.Equal(t, len(plainParts.bodyBytes)+len(plainParts.headerBytes)+frameTrailerSize, len(plainParts.wirePayload))
+				headerPtr := uintptr(unsafe.Pointer(unsafe.SliceData(plainParts.headerBytes)))
+				require.Equal(t, wirePtr+uintptr(len(plainParts.bodyBytes)), headerPtr)
+			} else {
+				require.Nil(t, plainParts.headerBytes)
+			}
+			// Backing storage is disjoint from encImm.
+			encWirePtr := uintptr(unsafe.Pointer(unsafe.SliceData(encParts.wirePayload)))
+			require.False(t, rangesOverlap(wirePtr, uintptr(cap(plainParts.wirePayload)), encWirePtr, uintptr(cap(encParts.wirePayload))))
+
+			// IntoImmutableMessageProto has plaintext payload, no _ch, and zero extra copy.
+			origProto := origImm.IntoImmutableMessageProto()
+			plainProto := plain.IntoImmutableMessageProto()
+			require.NotContains(t, plainProto.Properties, messageCipherHeader)
+			require.Equal(t, origProto.Properties, plainProto.Properties)
+			require.Equal(t, origProto.Payload, plainProto.Payload)
+			require.Equal(t, wirePtr, uintptr(unsafe.Pointer(unsafe.SliceData(plainProto.Payload))))
+
+			// Metadata and typed Header/Body/Payload all match with 0 additional GetDecryptor calls.
+			require.True(t, origImm.MessageID().EQ(plain.MessageID()))
+			require.Equal(t, origImm.TimeTick(), plain.TimeTick())
+			require.True(t, origImm.LastConfirmedMessageID().EQ(plain.LastConfirmedMessageID()))
+			require.Equal(t, origImm.TxnContext(), plain.TxnContext())
+			require.Equal(t, origImm.ReplicateHeader(), plain.ReplicateHeader())
+			require.Equal(t, origImm.Payload(), plain.Payload())
+			tc.assertTyped(t, origImm, plain)
+			require.EqualValues(t, 1, getDecryptorCalls.Load(), "Body/Payload on decrypted message must not call GetDecryptor")
+			require.EqualValues(t, 1, c.decryptCalls.Load(), "Body/Payload on decrypted message must not decrypt again")
+
+			// Reloading exported proto produces an identical plaintext message with 0 decrypt calls.
+			reloaded := NewImmutableMesasge(msgID, append([]byte(nil), plainProto.Payload...), plainProto.Properties)
+			require.False(t, HasCipherHeader(reloaded))
+			tc.assertTyped(t, origImm, reloaded)
+			require.EqualValues(t, 1, getDecryptorCalls.Load())
+
+			// Original encrypted message remains completely unmodified.
+			require.True(t, HasCipherHeader(encImm))
+			encProtoAfter := encImm.IntoImmutableMessageProto()
+			require.Equal(t, encCHBefore, encProtoAfter.Properties[messageCipherHeader])
+			require.Equal(t, encPayloadSnapshot, encProtoAfter.Payload)
+		})
+	}
+}
+
+func TestDecryptImmutableMessageEdgeCases(t *testing.T) {
+	t.Run("nil and plaintext messages bypass cipher with zero lookups", func(t *testing.T) {
+		resetCipher(t)
+		var providerCalls atomic.Int32
+		RegisterCipherProvider(func() hook.Cipher {
+			providerCalls.Add(1)
+			return newTestAESGCMCipher()
+		})
+
+		gotNil, err := DecryptImmutableMessage(t.Context(), nil)
+		require.NoError(t, err)
+		require.Nil(t, gotNil)
+		require.Zero(t, providerCalls.Load())
+
+		plainMut, err := NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 801, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 801, NumRows: 1}).
+			BuildMutable()
+		require.NoError(t, err)
+		plainImm := plainMut.WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(testMessageID("10"))
+
+		gotPlain, err := DecryptImmutableMessage(t.Context(), plainImm)
+		require.NoError(t, err)
+		require.Same(t, plainImm, gotPlain)
+		require.Zero(t, providerCalls.Load())
+	})
+
+	t.Run("chunked encrypted message is rejected before reassembly and succeeds after reassembly", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		RegisterCipher(c)
+
+		body := sampleUpsertBody(32, 16)
+		orig, err := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(&UpsertMessageHeader{CollectionId: 802, Partitions: []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 32}}}).
+			WithBody(body).
+			BuildMutable()
+		require.NoError(t, err)
+		orig = orig.WithTimeTick(55).WithLastConfirmedUseMessageID()
+
+		enc, err := EncryptMutableMessageForWAL(orig, 7, 802)
+		require.NoError(t, err)
+
+		chunks := SplitIntoChunks(enc, 256)
+		require.Greater(t, len(chunks), 1)
+		firstChunk := chunks[0].IntoImmutableMessage(testMessageID("1"))
+		require.True(t, HasCipherHeader(firstChunk))
+		require.True(t, IsChunkedPayload(firstChunk))
+
+		_, err = DecryptImmutableMessage(t.Context(), firstChunk)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "cannot decrypt chunked WAL message before reassembly")
+		require.Zero(t, c.decryptCalls.Load())
+
+		var asm ChunkAssembler
+		var reassembled ImmutableMessage
+		for i, ch := range chunks {
+			wire := ch.IntoMessageProto()
+			immChunk := NewImmutableMesasge(testMessageID(strconv.Itoa(i+1)), wire.Payload, wire.Properties)
+			msg, consumed, pushErr := asm.Push(immChunk)
+			require.NoError(t, pushErr)
+			require.True(t, consumed)
+			if msg != nil {
+				reassembled = msg
+			}
+		}
+		require.NotNil(t, reassembled)
+		plain, err := DecryptImmutableMessage(t.Context(), reassembled)
+		require.NoError(t, err)
+		require.False(t, HasCipherHeader(plain))
+		gotBody, err := MustAsImmutableUpsertMessageV2(plain).Body(t.Context())
+		require.NoError(t, err)
+		require.True(t, proto.Equal(body, gotBody))
+		require.EqualValues(t, 1, c.decryptCalls.Load())
+	})
+
+	t.Run("corrupted frame and malformed cipher header fail without decrypting", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		RegisterCipher(c)
+
+		encodedCH, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10, SafeKey: []byte("k")})
+		require.NoError(t, err)
+		badFrame := NewImmutableMesasge(testMessageID("1"), []byte{0x01, 0x02}, propertiesImpl{
+			messageTypeKey:      MessageTypeDelete.marshal(),
+			messageVersion:      VersionV1.String(),
+			messageBodyFormat:   bodyFormatV1,
+			messageCipherHeader: encodedCH,
+		})
+		_, err = DecryptImmutableMessage(t.Context(), badFrame)
+		require.ErrorIs(t, err, ErrCorruptedFrame)
+		require.Zero(t, c.decryptCalls.Load())
+
+		badCH := NewImmutableMesasge(testMessageID("2"), []byte("ciphertext"), propertiesImpl{
+			messageTypeKey:      MessageTypeDelete.marshal(),
+			messageVersion:      VersionV1.String(),
+			messageCipherHeader: "!!!not-base64!!!",
+		})
+		_, err = DecryptImmutableMessage(t.Context(), badCH)
+		require.Error(t, err)
+		require.Zero(t, c.decryptCalls.Load())
+	})
+
+	t.Run("unframed aliasing decryptor copies to owned buffer and wrapped ImmutableMessage works", func(t *testing.T) {
+		resetCipher(t)
+		RegisterCipher(&mockCipher{
+			getEncryptorFunc: func(int64, int64) (hook.Encryptor, []byte, error) {
+				return &passthroughEncryptor{}, []byte("safe-key"), nil
+			},
+			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+				return &mockDecryptor{decryptFunc: func(data []byte) ([]byte, error) {
+					return data, nil
+				}}, nil
+			},
+		})
+
+		req := &msgpb.DeleteRequest{CollectionID: 803, NumRows: 1, Timestamps: []uint64{9}}
+		rawBody, err := proto.Marshal(req)
+		require.NoError(t, err)
+		encodedHeader, err := EncodeProto(&DeleteMessageHeader{CollectionId: 803, Rows: 1})
+		require.NoError(t, err)
+		orig := NewMutableMessageBeforeAppend(rawBody, propertiesImpl{
+			messageTypeKey:  MessageTypeDelete.marshal(),
+			messageVersion:  VersionV1.String(),
+			messageVChannel: "v1",
+			messageHeader:   encodedHeader,
+		}).WithTimeTick(20).WithLastConfirmedUseMessageID()
+
+		encMut, err := EncryptMutableMessageForWAL(orig, 9, 803)
+		require.NoError(t, err)
+		encImm := encMut.IntoImmutableMessage(testMessageID("30"))
+
+		plain, err := DecryptImmutableMessage(t.Context(), wrappedImmutableMessage{ImmutableMessage: encImm})
+		require.NoError(t, err)
+		require.False(t, HasCipherHeader(plain))
+		require.True(t, testMessageID("30").EQ(plain.MessageID()))
+
+		plainParts := messageParts(plain)
+		encParts := messageParts(encImm)
+		require.False(t, plainParts.framed)
+		require.True(t, plainParts.sharedWire)
+		require.Equal(t, len(plainParts.wirePayload), cap(plainParts.wirePayload))
+		require.False(t, rangesOverlap(
+			uintptr(unsafe.Pointer(unsafe.SliceData(plainParts.wirePayload))),
+			uintptr(cap(plainParts.wirePayload)),
+			uintptr(unsafe.Pointer(unsafe.SliceData(encParts.wirePayload))),
+			uintptr(cap(encParts.wirePayload)),
+		))
+
+		gotReq, err := MustAsImmutableDeleteMessageV1(plain).Body(t.Context())
+		require.NoError(t, err)
+		require.True(t, proto.Equal(req, gotReq))
+		require.True(t, HasCipherHeader(encImm))
+	})
+}
+
+func TestDecryptImmutableMessageRetryAndCancel(t *testing.T) {
+	t.Run("retries ErrKmsKeyInvalid with fresh decryptor per attempt and recovers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetCipher(t)
+			c := newTestAESGCMCipher()
+			var getDecryptorAttempts atomic.Int32
+			c.getDecryptorFn = func(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
+				attempt := getDecryptorAttempts.Add(1)
+				if attempt == 1 {
+					return nil, ErrKmsKeyInvalid
+				}
+				if attempt == 2 {
+					return &mockDecryptor{decryptFunc: func([]byte) ([]byte, error) {
+						return nil, ErrKmsKeyInvalid
+					}}, nil
+				}
+				return &aesGCMBox{key: c.key, counter: &c.decryptCalls}, nil
+			}
+			RegisterCipher(c)
+
+			body := sampleUpsertBody(4, 4)
+			orig, err := NewUpsertMessageBuilderV2().
+				WithVChannel("v1").
+				WithHeader(&UpsertMessageHeader{CollectionId: 804, Partitions: []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 4}}}).
+				WithBody(body).
+				BuildMutable()
+			require.NoError(t, err)
+			encMut, err := EncryptMutableMessageForWAL(orig.WithTimeTick(1).WithLastConfirmedUseMessageID(), 17, 804)
+			require.NoError(t, err)
+			encImm := encMut.IntoImmutableMessage(testMessageID("40"))
+
+			plain, err := DecryptImmutableMessage(context.Background(), encImm)
+			require.NoError(t, err)
+			require.EqualValues(t, 3, getDecryptorAttempts.Load())
+			require.EqualValues(t, 1, c.decryptCalls.Load())
+			require.False(t, HasCipherHeader(plain))
+
+			gotBody, err := MustAsImmutableUpsertMessageV2(plain).Body(context.Background())
+			require.NoError(t, err)
+			require.True(t, proto.Equal(body, gotBody))
+			require.EqualValues(t, 3, getDecryptorAttempts.Load())
+		})
+	})
+
+	t.Run("exits promptly on canceled context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			resetCipher(t)
+			c := newTestAESGCMCipher()
+			var attempts atomic.Int32
+			c.getDecryptorFn = func(int64, int64, []byte) (hook.Decryptor, error) {
+				attempts.Add(1)
+				return nil, ErrKmsKeyInvalid
+			}
+			RegisterCipher(c)
+
+			orig, err := NewDeleteMessageBuilderV1().
+				WithVChannel("v1").
+				WithHeader(&DeleteMessageHeader{CollectionId: 805, Rows: 1}).
+				WithBody(&msgpb.DeleteRequest{CollectionID: 805, NumRows: 1}).
+				BuildMutable()
+			require.NoError(t, err)
+			encMut, err := EncryptMutableMessageForWAL(orig.WithTimeTick(2).WithLastConfirmedUseMessageID(), 18, 805)
+			require.NoError(t, err)
+			encImm := encMut.IntoImmutableMessage(testMessageID("41"))
+
+			// Pre-canceled context returns immediately with zero GetDecryptor calls.
+			preCanceled, cancelPre := context.WithCancel(context.Background())
+			cancelPre()
+			_, err = DecryptImmutableMessage(preCanceled, encImm)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, attempts.Load())
+
+			// Canceling while waiting in retry backoff exits immediately.
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				_, decErr := DecryptImmutableMessage(ctx, encImm)
+				errCh <- decErr
+			}()
+			synctest.Wait()
+			require.EqualValues(t, 1, attempts.Load())
+			cancel()
+			require.ErrorIs(t, <-errCh, context.Canceled)
+			require.EqualValues(t, 1, attempts.Load())
+		})
+	})
+
+	t.Run("non-retryable decrypt error returns without retrying", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		var attempts atomic.Int32
+		terminalErr := errors.New("corrupt ciphertext tag")
+		c.getDecryptorFn = func(int64, int64, []byte) (hook.Decryptor, error) {
+			attempts.Add(1)
+			return &mockDecryptor{decryptFunc: func([]byte) ([]byte, error) {
+				return nil, terminalErr
+			}}, nil
+		}
+		RegisterCipher(c)
+
+		orig, err := NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 806, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 806, NumRows: 1}).
+			BuildMutable()
+		require.NoError(t, err)
+		encMut, err := EncryptMutableMessageForWAL(orig.WithTimeTick(3).WithLastConfirmedUseMessageID(), 19, 806)
+		require.NoError(t, err)
+		encImm := encMut.IntoImmutableMessage(testMessageID("42"))
+
+		_, err = DecryptImmutableMessage(t.Context(), encImm)
+		require.ErrorIs(t, err, terminalErr)
+		require.EqualValues(t, 1, attempts.Load())
+	})
+}
+
 func BenchmarkCipherWritePathProxyVsWALBoundary(b *testing.B) {
 	previous := cipherProvider.Swap(nil)
 	b.Cleanup(func() { cipherProvider.Store(previous) })

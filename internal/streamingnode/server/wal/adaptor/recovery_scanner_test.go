@@ -286,7 +286,7 @@ func TestOrdinaryCatchupReturnsToIdleWABAfterRecoveryConsumption(t *testing.T) {
 	buffer.ReleaseThrough(120)
 	messages := make(chan message.ImmutableMessage, 8)
 	scanner := newSwithableScanner("idle-catchup", mlog.With(), l, buffer,
-		options.DeliverPolicyStartFrom(durable.MessageID()), messages, nil)
+		options.DeliverPolicyStartFrom(durable.MessageID()), messages, nil, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	next, err := scanner.Do(ctx)

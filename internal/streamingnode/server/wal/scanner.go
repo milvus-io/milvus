@@ -28,9 +28,10 @@ type ReadOption struct {
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the scanner.
 	IgnorePauseConsumption bool
 
-	// BypassWriteAheadBuffer skips write-ahead buffer tailing and reads durable
-	// WAL records directly.
-	BypassWriteAheadBuffer bool
+	// AllowPlaintext opts into plaintext WAB tailing and WAL-egress decryption
+	// on CMEK-enabled clusters. Default false fails closed to raw durable WAL
+	// ciphertext.
+	AllowPlaintext bool
 }
 
 // Scanner is the interface for reading records from the wal.
