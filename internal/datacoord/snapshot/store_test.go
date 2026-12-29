@@ -3227,11 +3227,14 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 			}
 
 			// While CAS is blocked, loader uses the pre-deletion metadata to register
-			// progress into refScans, fails reading the already-deleted Avro, and
-			// executes its callback while the original RefIndex is still installed.
+			// progress into refScans, hits a transient I/O error before manifest scan
+			// finishes (leaving progress cached), and executes its callback while the
+			// original RefIndex is still installed.
 			func() {
 				patchMeta := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(capturedMeta, nil).Build()
 				defer patchMeta.UnPatch()
+				patchManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).Return(nil, merr.WrapErrIoFailed("simulated transient read failure", errors.New("temporary network error"))).Build()
+				defer patchManifests.UnPatch()
 				require.True(t, sm2.loadUnloadedRefIndexes())
 			}()
 
@@ -3435,6 +3438,86 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		require.True(t, sm2.IsSegmentGCBlocked(318, 8901))
 		require.True(t, sm2.IsSegmentGCBlocked(318, 8911))
 		require.False(t, sm2.IsSegmentGCBlocked(318, 8999))
+	})
+
+	t.Run("in-place metadata manifest_list repair clears stale scan cache on ErrIoKeyNotFound and recovers", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(319, 90, "repair_manifest_list")
+		data.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      8901,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/delta_log/319/1/8911/1"}},
+			}},
+		}}
+		data.GCSegmentIDs = []int64{8901, 8911}
+		require.NoError(t, sm.SaveSnapshot(ctx, data))
+
+		info, ok := sm.SnapshotID2Info.Get(90)
+		require.True(t, ok)
+		metaPath := info.GetS3Location()
+		origBytes, err := cm.Read(ctx, metaPath)
+		require.NoError(t, err)
+		metaPB, err := snapshotio.ParseSnapshotMetadata(origBytes)
+		require.NoError(t, err)
+		require.Len(t, metaPB.GetManifestList(), 1)
+		origManifest := metaPB.ManifestList[0]
+		require.Contains(t, origManifest, "8901.avro")
+		metaPB.ManifestList[0] = strings.Replace(origManifest, "8901.avro", "9999.avro", 1)
+		badBytes, err := snapshotio.MarshalSnapshotMetadata(metaPB)
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, metaPath, badBytes))
+
+		sm2 := CreateTestSnapshotMeta(t)
+		sm2.catalog = cat
+		sm2.chunkManager = cm
+		sm2.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm2.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
+		sm2.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm2.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm2.Close()
+		require.NoError(t, sm2.reload(ctx))
+		sm2.RebuildAllSegmentProtection()
+
+		// Attempt 1: metadata.json points to missing 9999.avro -> ErrIoKeyNotFound.
+		// Collection GC must remain blocked and cached scan metadata must be cleared.
+		require.True(t, sm2.loadUnloadedRefIndexes())
+		sm2.RebuildAllSegmentProtection()
+		ref, ok := sm2.SnapshotID2RefIndex.Get(90)
+		require.True(t, ok)
+		require.False(t, ref.IsLoaded())
+		require.True(t, ref.IsFailed())
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8901))
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8911))
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8999))
+		sm2.getStore().refScanMu.Lock()
+		_, cached := sm2.getStore().refScans[90]
+		sm2.getStore().refScanMu.Unlock()
+		require.False(t, cached, "ErrIoKeyNotFound from manifest read must clear cached metadata")
+
+		// Attempt 2: repair only metadata.json in place at the same path and retry on the same instance.
+		require.NoError(t, cm.Write(ctx, metaPath, origBytes))
+		require.True(t, sm2.loadUnloadedRefIndexes())
+		sm2.RebuildAllSegmentProtection()
+		require.True(t, ref.IsLoaded())
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8901))
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8911))
+		require.False(t, sm2.IsSegmentGCBlocked(319, 8999))
 	})
 
 	t.Run("ambiguous save and retry adoption preserve committed deltalog owners", func(t *testing.T) {

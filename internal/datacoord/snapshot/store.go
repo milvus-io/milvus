@@ -819,7 +819,7 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 		end := min(progress.nextIdx+batchSize, len(manifestPaths))
 		segments, err := s.reader.ReadSegmentManifests(ctx, manifestPaths[progress.nextIdx:end], formatVersion)
 		if err != nil {
-			if errors.Is(err, merr.ErrDataIntegrity) {
+			if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrIoKeyNotFound) {
 				return failIntegrity(err)
 			}
 			if !madeProgress && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && batchSize > 1 {
