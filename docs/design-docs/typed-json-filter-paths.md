@@ -70,7 +70,10 @@ behavior, not a new typed-path guarantee. A future key-normalization fix must
 address writers, readers and historical indexes together in a separate change.
 
 A typed path can reuse legacy JSON indexes only when every step is an object key
-and no key has the shape `0|[1-9][0-9]*`. This guard proves the container traversal
+and every key is nonempty and has none of the shapes `0|[1-9][0-9]*`.
+Empty keys are excluded because legacy pointer tokenization drops trailing empty
+components. Noncanonical numeric keys such as `"01"` and `"+1"` rely on the
+index projection also using strict JSON Pointer lookup, not just `path_exists`. This guard proves the container traversal
 constraint; existing index casting, numeric precision, null and operator-specific
 eligibility checks remain in force. An array step or a numeric-shaped key falls
 back to raw evaluation. The result is isolated from legacy result-cache entries.

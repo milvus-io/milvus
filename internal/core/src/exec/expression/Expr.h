@@ -3487,6 +3487,11 @@ class SegmentExpr : public Expr {
     // resolving lazy metadata. JSON indexes must cover this expression's path.
     bool
     HasIndexForThisPath() const {
+        // An incompatible legacy index is not an eligible index declined by
+        // the selector; do not report it as FilterIndexDeclined.
+        if (field_type_ == DataType::JSON && !json_path_.CanUseLegacyIndex()) {
+            return false;
+        }
         const auto registrations =
             snapshot_ ? snapshot_->IndexRegistrations(field_id_)
                       : segment_->IndexRegistrations(field_id_);

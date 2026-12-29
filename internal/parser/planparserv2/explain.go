@@ -157,11 +157,11 @@ type PlanExplanation struct {
 	ScoreOption    *ScoreOptionExplanation    `json:"score_option,omitempty"`
 	FunctionChains []FunctionChainExplanation `json:"function_chains,omitempty"`
 	Options        *PlanOptionsExplanation    `json:"options,omitempty"`
-	// UnknownNodeCount counts expression nodes, value kinds, and plan node
-	// kinds this version does not recognize, whether they decode as a Go type
+	// UnknownNodeCount counts expression nodes, value kinds, path selectors, and
+	// plan node kinds this version does not recognize, whether they decode as a Go type
 	// this version has no case for or, when the plan comes from a newer
-	// planpb, as unknown fields on an otherwise empty union. Only those three
-	// unions (Expr, GenericValue, PlanNode) are checked: a field a newer
+	// planpb, as unknown fields on an otherwise empty union. Only these four
+	// unions (Expr, GenericValue, PathStep, PlanNode) are checked: a field a newer
 	// planpb adds to any other plan message, QueryInfo or ColumnInfo for
 	// example, is left out of the explanation without being counted. Zero
 	// means every node of the plan was recognized; it says nothing about such
@@ -184,6 +184,7 @@ type PlanExplanation struct {
 type AccessStepRef struct {
 	ObjectKey  *string `json:"object_key,omitempty"`
 	ArrayIndex *int64  `json:"array_index,omitempty"`
+	Unknown    string  `json:"unknown,omitempty"`
 }
 
 type FieldRef struct {
@@ -1049,6 +1050,10 @@ func (e *explainer) column(info *planpb.ColumnInfo) *FieldRef {
 		case *planpb.PathStep_ArrayIndex:
 			index := s.ArrayIndex
 			ref.AccessPath = append(ref.AccessPath, AccessStepRef{ArrayIndex: &index})
+		default:
+			e.unknown++
+			detail := emptyOneofDetail(step.ProtoReflect(), "unset path selector")
+			ref.AccessPath = append(ref.AccessPath, AccessStepRef{Unknown: detail})
 		}
 	}
 	if path, safe := planutil.LegacyIndexPath(info); safe {
@@ -1258,6 +1263,9 @@ func fieldLabel(f FieldRef) string {
 	// both the same way, so JSON components are always quoted.
 	if len(f.AccessPath) > 0 {
 		for _, step := range f.AccessPath {
+			if step.Unknown != "" {
+				label += "[<unknown: " + step.Unknown + ">]"
+			}
 			if step.ObjectKey != nil {
 				label += "[" + strconv.Quote(*step.ObjectKey) + "]"
 			}

@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
@@ -141,5 +142,51 @@ func TestTypedJSONPathKeepsLegacyKeyDecoding(t *testing.T) {
 		current, err := typed.getColumnInfoFromJSONIdentifier(text)
 		require.NoError(t, err)
 		require.Equal(t, old.GetNestedPath()[0], current.GetAccessPath().GetSteps()[0].GetObjectKey())
+	}
+}
+
+func TestTypedJSONPathRejectsInvalidSuffix(t *testing.T) {
+	for _, suffix := range []string{"", "[01]", "[+1]", "[ 1]", "[1 ]", "[-1]", "[]", "[9223372036854775808]"} {
+		t.Run(suffix, func(t *testing.T) {
+			path, err := parseTypedJSONPath(suffix)
+			require.Nil(t, path)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		})
+	}
+	for _, suffix := range []string{"[0]", "[1]", "[9223372036854775807]"} {
+		path, err := parseTypedJSONPath(suffix)
+		require.NoError(t, err)
+		require.Len(t, path.Steps, 1)
+	}
+}
+
+func TestTypedJSONPathDynamicMembershipName(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	visitor := NewParserVisitor(schema, &ParserVisitorArgs{typedJSONPaths: true})
+	context := &fillExpressionContext{schema: schema}
+	for _, text := range []string{`foo[0]`, `foo["bar"][0]`, `JSONField["foo"][0]`} {
+		col, err := visitor.getColumnInfoFromJSONIdentifier(text)
+		require.NoError(t, err)
+		original := proto.Clone(col)
+		require.Equal(t, text, context.membershipFieldName(col))
+		require.True(t, proto.Equal(original, col))
+	}
+}
+
+func TestTypedJSONPathExplainUnknownSelector(t *testing.T) {
+	unknown := &planpb.PathStep{}
+	unknown.ProtoReflect().SetUnknown([]byte{0x18, 0x01})
+	for _, step := range []*planpb.PathStep{nil, {}, unknown} {
+		col := &planpb.ColumnInfo{FieldId: 101, AccessPath: &planpb.AccessPath{Steps: []*planpb.PathStep{
+			objectKeyStep("a"), step, objectKeyStep("b"),
+		}}}
+		e := &explainer{}
+		ref := e.column(col)
+		require.Equal(t, 1, e.unknown)
+		require.Len(t, ref.AccessPath, 3)
+		require.NotEmpty(t, ref.AccessPath[1].Unknown)
+		require.Contains(t, fieldLabel(*ref), `["a"][<unknown: `)
+		require.Contains(t, fieldLabel(*ref), `>]["b"]`)
+		require.Empty(t, ref.CandidateIndexes)
 	}
 }

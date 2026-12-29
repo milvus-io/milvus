@@ -23,6 +23,8 @@
 #include <variant>
 #include <vector>
 
+#include "common/EasyAssert.h"
+
 namespace milvus {
 
 // A logical JSON access path. StoragePointer is deliberately explicit: converting
@@ -40,12 +42,25 @@ class JsonPath {
     }
 
     explicit JsonPath(Steps steps) : steps_(std::move(steps)) {
+        if (steps_->empty()) {
+            ThrowInfo(ErrorCode::ExprInvalid,
+                      "typed access_path must not be empty");
+        }
         for (const auto& step : *steps_) {
             if (const auto* key = std::get_if<std::string>(&step)) {
                 tokens_.push_back(*key);
-                legacy_index_safe_ &= !IsArrayToken(*key);
+                // The legacy pointer tokenizer drops trailing empty keys.
+                // Noncanonical numeric keys ("01", "+1") are safe because
+                // JsonValueProjection/JsonBuildMaterializer also use at_pointer,
+                // which enforces RFC 6901 array syntax; path_exists alone does not.
+                legacy_index_safe_ &= !key->empty() && !IsArrayToken(*key);
             } else {
-                tokens_.push_back(std::to_string(std::get<int64_t>(step)));
+                const auto index = std::get<int64_t>(step);
+                if (index < 0) {
+                    ThrowInfo(ErrorCode::ExprInvalid,
+                              "typed array index must be nonnegative");
+                }
+                tokens_.push_back(std::to_string(index));
                 legacy_index_safe_ = false;
             }
         }

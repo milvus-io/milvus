@@ -143,12 +143,19 @@ struct ColumnInfo {
           nullable_(column_info.nullable()),
           element_level_(column_info.is_element_level()) {
         if (column_info.has_access_path()) {
-            AssertInfo(data_type_ == DataType::JSON && !element_level_,
-                       "typed access_path requires a JSON column");
-            AssertInfo(nested_path_.empty(),
-                       "access_path and nested_path cannot both be set");
-            AssertInfo(column_info.access_path().steps_size() > 0,
-                       "typed access_path must not be empty");
+            if (data_type_ != DataType::JSON || element_level_) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "typed access_path requires a JSON column outside "
+                          "element scope");
+            }
+            if (!nested_path_.empty()) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "access_path and nested_path cannot both be set");
+            }
+            if (column_info.access_path().steps_size() == 0) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "typed access_path must not be empty");
+            }
             access_path_.emplace();
             for (const auto& step : column_info.access_path().steps()) {
                 switch (step.selector_case()) {
@@ -156,8 +163,10 @@ struct ColumnInfo {
                         access_path_->emplace_back(step.object_key());
                         break;
                     case proto::plan::PathStep::kArrayIndex:
-                        AssertInfo(step.array_index() >= 0,
-                                   "typed array index must be nonnegative");
+                        if (step.array_index() < 0) {
+                            ThrowInfo(ErrorCode::ExprInvalid,
+                                      "typed array index must be nonnegative");
+                        }
                         access_path_->emplace_back(step.array_index());
                         break;
                     default:

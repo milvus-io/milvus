@@ -84,10 +84,13 @@ TEST(TypedJsonPathTest, CanonicalIdentityAndLegacyIndexWhitelist) {
     EXPECT_NE(index.Identity(), legacy.Identity());
     EXPECT_FALSE(key.CanUseLegacyIndex());
     EXPECT_FALSE(index.CanUseLegacyIndex());
-    for (const auto& key : {"a", "01", "-1", "+1", "", "a/b", "~"}) {
+    for (const auto& key : {"a", "01", "-1", "+1", "a/b", "~"}) {
         EXPECT_TRUE(KeyPath(key).CanUseLegacyIndex()) << key;
     }
     EXPECT_FALSE(KeyPath("999999999999999999999999999").CanUseLegacyIndex());
+    EXPECT_FALSE(KeyPath("").CanUseLegacyIndex());
+    EXPECT_FALSE(JsonPath(JsonPath::Steps{std::string("a"), std::string("")})
+                     .CanUseLegacyIndex());
     expr::ColumnInfo a(FieldId(101), DataType::JSON, {"a"});
     expr::ColumnInfo b(FieldId(101), DataType::JSON, {"a", "b"});
     EXPECT_FALSE(a == b);
@@ -96,20 +99,60 @@ TEST(TypedJsonPathTest, CanonicalIdentityAndLegacyIndexWhitelist) {
 
 TEST(TypedJsonPathTest, RejectMalformedProtocol) {
     proto::plan::ColumnInfo col;
+    auto expect_error = [&](ErrorCode expected) {
+        try {
+            (void)expr::ColumnInfo{col};
+            FAIL() << "malformed typed column accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), expected);
+        }
+    };
     col.set_data_type(proto::schema::DataType::JSON);
     col.mutable_access_path();
-    EXPECT_THROW(expr::ColumnInfo{col}, SegcoreError);
+    expect_error(ErrorCode::ExprInvalid);
     auto* step = col.mutable_access_path()->add_steps();
-    EXPECT_THROW(expr::ColumnInfo{col}, SegcoreError);
+    expect_error(ErrorCode::NotImplemented);
+    step->GetReflection()->MutableUnknownFields(step)->AddVarint(3, 1);
+    expect_error(ErrorCode::NotImplemented);
+    step->Clear();
     step->set_array_index(-1);
-    EXPECT_THROW(expr::ColumnInfo{col}, SegcoreError);
+    expect_error(ErrorCode::ExprInvalid);
     step->set_array_index(0);
     EXPECT_NO_THROW(expr::ColumnInfo{col});
     col.add_nested_path("0");
-    EXPECT_THROW(expr::ColumnInfo{col}, SegcoreError);
+    expect_error(ErrorCode::ExprInvalid);
     col.clear_nested_path();
+    col.set_is_element_level(true);
+    expect_error(ErrorCode::ExprInvalid);
+    col.set_is_element_level(false);
     col.set_data_type(proto::schema::DataType::Array);
-    EXPECT_THROW(expr::ColumnInfo{col}, SegcoreError);
+    expect_error(ErrorCode::ExprInvalid);
+}
+
+TEST(TypedJsonPathTest, RejectInvalidDirectConstruction) {
+    for (const auto& steps : {JsonPath::Steps{},
+                              JsonPath::Steps{int64_t{-1}},
+                              JsonPath::Steps{std::string("a"), int64_t{-1}}}) {
+        try {
+            (void)JsonPath(steps);
+            FAIL() << "invalid typed path accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::ExprInvalid);
+        }
+    }
+    EXPECT_NO_THROW(JsonPath(JsonPath::Steps{int64_t{0}}));
+    EXPECT_NO_THROW(
+        JsonPath(JsonPath::Steps{std::numeric_limits<int64_t>::max()}));
+}
+
+TEST(TypedJsonPathTest, RootArrayUsesTypedContainerConstraints) {
+    Json numbers(simdjson::padded_string(std::string("[10,20]")));
+    JsonPath index(JsonPath::Steps{int64_t{1}});
+    EXPECT_EQ(numbers.at<int64_t>(index).value(), 20);
+    EXPECT_TRUE(numbers.at<int64_t>(KeyPath("1")).error());
+    Json arrays(simdjson::padded_string(std::string("[[10],[20]]")));
+    EXPECT_EQ(arrays.array_at(index).value().at(0).get_int64().value(), 20);
+    EXPECT_TRUE(arrays.array_at(KeyPath("1")).error());
 }
 
 }  // namespace milvus

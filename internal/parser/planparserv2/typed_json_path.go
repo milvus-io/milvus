@@ -43,7 +43,11 @@ func parseTypedJSONPath(s string) (*planpb.AccessPath, error) {
 			return nil, merr.WrapErrParameterInvalidMsg("unterminated JSON path")
 		}
 		if quoteAt < 0 || quoteAt > closeAt {
-			index, err := strconv.ParseInt(s[:closeAt], 10, 64)
+			token := s[:closeAt]
+			if !isCanonicalJSONIndex(token) {
+				return nil, merr.WrapErrParameterInvalidMsg("JSON array index must be a canonical nonnegative integer")
+			}
+			index, err := strconv.ParseInt(token, 10, 64)
 			if err != nil || index < 0 {
 				return nil, merr.WrapErrParameterInvalidMsg("JSON array index is out of range")
 			}
@@ -83,5 +87,23 @@ func parseTypedJSONPath(s string) (*planpb.AccessPath, error) {
 		path.Steps = append(path.Steps, objectKeyStep(key))
 		s = s[end+2:]
 	}
+	if len(path.Steps) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("typed JSON path must not be empty")
+	}
 	return path, nil
+}
+
+func isCanonicalJSONIndex(s string) bool {
+	if s == "0" {
+		return true
+	}
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

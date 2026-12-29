@@ -68,6 +68,9 @@ func ColumnPathKey(c *planpb.ColumnInfo) string {
 
 // LegacyIndexPath proves only location equivalence. Callers must still check
 // index type, casts, precision, null handling and index format capabilities.
+// Empty keys are unsafe because the legacy pointer tokenizer drops trailing
+// empty tokens. "01" and "+1" rely on JsonValueProjection/JsonBuildMaterializer
+// also using simdjson::at_pointer (RFC 6901), not just path_exists/strtol.
 func LegacyIndexPath(c *planpb.ColumnInfo) ([]string, bool) {
 	if c.GetAccessPath() == nil {
 		return c.GetNestedPath(), true
@@ -75,7 +78,7 @@ func LegacyIndexPath(c *planpb.ColumnInfo) ([]string, bool) {
 	path := make([]string, 0, len(c.GetAccessPath().GetSteps()))
 	for _, step := range c.GetAccessPath().GetSteps() {
 		key, ok := step.GetSelector().(*planpb.PathStep_ObjectKey)
-		if !ok || isArrayToken(key.ObjectKey) {
+		if !ok || key.ObjectKey == "" || isArrayToken(key.ObjectKey) {
 			return nil, false
 		}
 		path = append(path, key.ObjectKey)

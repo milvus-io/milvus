@@ -53,11 +53,11 @@ func TestColumnPathIdentity(t *testing.T) {
 			require.Equal(t, k, ColumnPathKey(c))
 		}
 	}
-	for _, c := range []*planpb.ColumnInfo{typed(key("a"), key("b")), typed(key("01")), typed(key("-1")), typed(key(""))} {
+	for _, c := range []*planpb.ColumnInfo{typed(key("a"), key("b")), typed(key("01")), typed(key("-1")), typed(key("+1"))} {
 		_, ok := LegacyIndexPath(c)
 		require.True(t, ok)
 	}
-	for _, c := range []*planpb.ColumnInfo{typed(key("0")), typed(key("999999999999999999999999")), typed(idx(0))} {
+	for _, c := range []*planpb.ColumnInfo{typed(key("0")), typed(key("999999999999999999999999")), typed(idx(0)), typed(key("")), typed(key("a"), key(""))} {
 		_, ok := LegacyIndexPath(c)
 		require.False(t, ok)
 	}

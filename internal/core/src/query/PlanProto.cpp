@@ -1843,8 +1843,22 @@ SupportsTypedJSONPath(const proto::plan::Expr& expression) {
         case E::kUnaryRangeExpr: {
             using O = proto::plan::OpType;
             const auto op = expression.unary_range_expr().op();
-            return (op >= O::GreaterThan && op <= O::Match) ||
-                   op == O::InnerMatch || op == O::RegexMatch;
+            switch (op) {
+                case O::GreaterThan:
+                case O::GreaterEqual:
+                case O::LessThan:
+                case O::LessEqual:
+                case O::Equal:
+                case O::NotEqual:
+                case O::PrefixMatch:
+                case O::PostfixMatch:
+                case O::Match:
+                case O::InnerMatch:
+                case O::RegexMatch:
+                    return true;
+                default:
+                    return false;
+            }
         }
         case E::kTermExpr:
         case E::kBinaryRangeExpr:

@@ -1742,6 +1742,7 @@ func TestExplainPlan_ContractKeys(t *testing.T) {
 	want := strings.Fields(`
 AccessStepRef.array_index,omitempty
 AccessStepRef.object_key,omitempty
+AccessStepRef.unknown,omitempty
 AggregateExplanation.field
 AggregateExplanation.op
 ArrayValue.element_type,omitempty

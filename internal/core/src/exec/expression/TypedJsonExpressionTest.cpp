@@ -18,6 +18,7 @@
 #include <google/protobuf/text_format.h>
 
 #include "exec/expression/ExprBatchTestUtils.h"
+#include "exec/expression/UnaryExpr.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentGrowing.h"
@@ -74,18 +75,22 @@ class TypedJsonExpressionTest : public ::testing::Test {
     Check(const expr::TypedExprPtr& expression,
           const std::vector<int>& matches,
           const std::vector<int>& valid,
-          const segcore::SegmentInternalInterface* segment = nullptr) {
+          const segcore::SegmentInternalInterface* segment = nullptr,
+          int64_t row_count = -1) {
+        if (row_count < 0) {
+            row_count = rows_.size();
+        }
         if (!segment) {
             segment = segment_.get();
         }
         for (int batch : {1, 3, 64}) {
             test::ExprBatchSizeGuard guard(batch);
             auto output =
-                test::EvalExprInBatches(expression, segment, rows_.size());
-            TargetBitmapView bits(output.result->GetRawData(), rows_.size());
+                test::EvalExprInBatches(expression, segment, row_count);
+            TargetBitmapView bits(output.result->GetRawData(), row_count);
             TargetBitmapView validity(output.result->GetValidRawData(),
-                                      rows_.size());
-            for (size_t i = 0; i < rows_.size(); ++i) {
+                                      row_count);
+            for (size_t i = 0; i < row_count; ++i) {
                 EXPECT_EQ(
                     validity[i],
                     std::find(valid.begin(), valid.end(), i) != valid.end())
@@ -96,9 +101,14 @@ class TypedJsonExpressionTest : public ::testing::Test {
                     << "row " << i;
             }
         }
-        exec::OffsetVector offsets{8, 2, 0, 1, 3, 4, 5, 6, 7, 0};
+        exec::OffsetVector offsets;
+        for (int64_t i = row_count; i > 0; --i) {
+            offsets.push_back(i - 1);
+        }
+        offsets.push_back(0);
+        offsets.push_back(row_count - 1);
         auto context = std::make_shared<exec::QueryContext>(
-            DEAFULT_QUERY_ID, segment, rows_.size(), MAX_TIMESTAMP);
+            DEAFULT_QUERY_ID, segment, row_count, MAX_TIMESTAMP);
         context->set_read_snapshot(segment->CaptureReadSnapshot());
         exec::ExecContext exec_context(context.get());
         auto physical =
@@ -119,6 +129,32 @@ class TypedJsonExpressionTest : public ::testing::Test {
                       std::find(matches.begin(), matches.end(), offsets[i]) !=
                           matches.end());
         }
+    }
+
+    std::pair<ColumnVectorPtr, uint64_t>
+    EvaluateWithFeatures(const expr::TypedExprPtr& expression,
+                         const segcore::SegmentInternalInterface* segment,
+                         int64_t row_count) {
+        test::ExprBatchSizeGuard batch(row_count);
+        query::PlanOptions options;
+        options.feature_recorder = std::make_shared<FeatureRecorder>();
+        auto context = std::make_shared<exec::QueryContext>(
+            DEAFULT_QUERY_ID, segment, row_count, MAX_TIMESTAMP, 0, 0, options);
+        context->set_read_schema(schema_);
+        context->set_read_snapshot(segment->CaptureReadSnapshot());
+        exec::ExecContext exec_context(context.get());
+        auto physical =
+            exec::CompileExpressions({expression}, &exec_context, {}, false);
+        exec::EvalCtx eval(&exec_context);
+        VectorPtr output;
+        physical[0]->Eval(eval, output);
+        return {std::dynamic_pointer_cast<ColumnVector>(output),
+                options.feature_recorder->Bits()};
+    }
+
+    bool
+    HasFeature(uint64_t bits, FeatureBit feature) {
+        return (bits & (uint64_t{1} << static_cast<uint32_t>(feature))) != 0;
     }
 
     const std::vector<std::string> rows_{
@@ -381,11 +417,196 @@ TEST_F(TypedJsonExpressionTest, NonNumericKeysRetainLegacyIndex) {
     }
 }
 
+TEST_F(TypedJsonExpressionTest, LiteralMembershipInTypedArray) {
+    for (bool index : {false, true}) {
+        const auto text = "term_expr { column_info { " + Column("v", index) +
+                          " } is_in_field: true values { int64_val: 1 } }";
+        Check(Parse(text),
+              index ? std::vector<int>{0} : std::vector<int>{1},
+              index ? std::vector<int>{0, 2, 8} : std::vector<int>{1});
+    }
+}
+
+TEST_F(TypedJsonExpressionTest, RootArrayAndNumericObjectKey) {
+    const std::vector<std::string> rows{
+        "[10,20]", R"({"1":20})", "[10,30]", "[]", "[10,null]"};
+    auto segment = segcore::CreateSealedSegment(schema_);
+    segment->LoadFieldData(
+        files_.Prepare(field_id_, {test::expr_index::JsonField(rows)}));
+    for (bool index : {false, true}) {
+        const auto column = "field_id: " + std::to_string(field_id_.get()) +
+                            " data_type: JSON access_path { steps { " +
+                            (index ? "array_index: 1" : "object_key: \"1\"") +
+                            " } }";
+        const auto text = "unary_range_expr { column_info { " + column +
+                          " } op: Equal value { int64_val: 20 } }";
+        Check(Parse(text),
+              index ? std::vector<int>{0} : std::vector<int>{1},
+              index ? std::vector<int>{0, 2} : std::vector<int>{1},
+              segment.get(),
+              rows.size());
+    }
+}
+
+TEST_F(TypedJsonExpressionTest, PreciseIntegersAndBigintFallback) {
+    const std::vector<std::string> rows{R"({"a":[0,9007199254740992]})",
+                                        R"({"a":[0,9007199254740993]})",
+                                        R"({"a":[0,9007199254740994]})",
+                                        R"({"a":[0,18446744073709551616]})",
+                                        R"({"a":[0,null]})",
+                                        R"({"a":{"1":9007199254740993}})"};
+    auto segment = segcore::CreateSealedSegment(schema_);
+    segment->LoadFieldData(
+        files_.Prepare(field_id_, {test::expr_index::JsonField(rows)}));
+    Json big{simdjson::padded_string(rows[3])};
+    JsonPath path(JsonPath::Steps{std::string("a"), int64_t{1}});
+    EXPECT_EQ(big.at_numeric(path).error(), simdjson::BIGINT_ERROR);
+    for (const auto& [op, matches] :
+         std::vector<std::pair<std::string, std::vector<int>>>{
+             {"Equal", {1}},
+             {"NotEqual", {0, 2, 3}},
+             {"GreaterThan", {2, 3}}}) {
+        const auto text = "unary_range_expr { column_info { " + Column("a") +
+                          " } op: " + op +
+                          " value { int64_val: 9007199254740993 } }";
+        Check(Parse(text), matches, {0, 1, 2, 3}, segment.get(), rows.size());
+    }
+    const auto range = "binary_range_expr { column_info { " + Column("a") +
+                       " } lower_value { int64_val: 9007199254740993 } "
+                       "upper_value { int64_val: 9007199254740994 } "
+                       "lower_inclusive: true upper_inclusive: false }";
+    Check(Parse(range), {1}, {0, 1, 2, 3}, segment.get(), rows.size());
+    Check(Parse("unary_expr { op: Not child { " + range + " } }"),
+          {0, 2, 3},
+          {0, 1, 2, 3},
+          segment.get(),
+          rows.size());
+}
+
+TEST_F(TypedJsonExpressionTest, SealedNullableAndEmptyJsonRows) {
+    auto schema = std::make_shared<Schema>();
+    const auto field_id = schema->AddDebugField("json", DataType::JSON, true);
+    ASSERT_EQ(field_id, field_id_);
+    const std::vector<std::string> rows{R"({"a":[0,7]})",
+                                        "",
+                                        R"("")",
+                                        R"({"a":[0,7]})",
+                                        R"({"a":[0,8]})",
+                                        R"({"a":[0,null]})",
+                                        "{}"};
+    const uint8_t validity =
+        0x7e;  // SQL NULL in row 0; both empty encodings remain valid rows.
+    auto field = test::expr_index::JsonField(rows, true, &validity);
+    auto segment = segcore::CreateSealedSegment(schema);
+    segment->LoadFieldData(files_.Prepare(field_id, {field}));
+    auto parse = [&](const std::string& text) {
+        return query::ProtoParser(schema).ParseExprs(ParseProto(text));
+    };
+    for (const auto& op : {"Equal", "NotEqual"}) {
+        const auto text = "unary_range_expr { column_info { " + Column("a") +
+                          " nullable: true } op: " + op +
+                          " value { int64_val: 7 } }";
+        Check(parse(text),
+              std::string(op) == "Equal" ? std::vector<int>{3}
+                                         : std::vector<int>{4},
+              {3, 4},
+              segment.get(),
+              rows.size());
+        Check(parse("unary_expr { op: Not child { " + text + " } }"),
+              std::string(op) == "Equal" ? std::vector<int>{4}
+                                         : std::vector<int>{3},
+              {3, 4},
+              segment.get(),
+              rows.size());
+    }
+    auto exists = "exists_expr { info { " + Column("a") + " nullable: true } }";
+    Check(parse(exists),
+          {3, 4},
+          {0, 1, 2, 3, 4, 5, 6},
+          segment.get(),
+          rows.size());
+    Check(parse("unary_expr { op: Not child { " + exists + " } }"),
+          {0, 1, 2, 5, 6},
+          {0, 1, 2, 3, 4, 5, 6},
+          segment.get(),
+          rows.size());
+}
+
+TEST_F(TypedJsonExpressionTest, NgramRefinesCandidatesAndRejectsNumericPaths) {
+    const std::vector<std::string> rows{
+        R"({"safe":{"str":"ab--bc"},"a":["ab--bc"]})",
+        R"({"safe":{"str":"bc--ab"},"a":{"0":"ab--bc"}})",
+        R"({"safe":{"str":"ab-only"},"a":["bc--ab"]})",
+        R"({"safe":{"str":"abbc"},"a":{"0":"bc--ab"}})"};
+    auto field = test::expr_index::JsonField(rows);
+    const auto prefix =
+        "field_id: " + std::to_string(field_id_.get()) + " data_type: JSON ";
+    const auto safe = prefix +
+                      "access_path { steps { object_key: \"safe\" } steps { "
+                      "object_key: \"str\" } }";
+    const auto array =
+        prefix +
+        "access_path { steps { object_key: \"a\" } steps { array_index: 0 } }";
+    const auto numeric_key = prefix +
+                             "access_path { steps { object_key: \"a\" } steps "
+                             "{ object_key: \"0\" } }";
+    for (const auto& [column, pointer, matches, valid, ngram] :
+         std::vector<std::tuple<std::string,
+                                std::string,
+                                std::vector<int>,
+                                std::vector<int>,
+                                bool>>{
+             {safe, "/safe/str", {0, 3}, {0, 1, 2, 3}, true},
+             {array, "/a/0", {0}, {0, 2}, false},
+             {numeric_key, "/a/0", {1}, {1, 3}, false}}) {
+        SCOPED_TRACE(column);
+        auto segment = segcore::CreateSealedSegment(schema_);
+        segment->LoadFieldData(files_.Prepare(field_id_, {field}));
+        test::expr_index::InstallIndex(
+            *segment,
+            field_id_,
+            DataType::JSON,
+            test::expr_index::BuildIndex(field_id_,
+                                         DataType::JSON,
+                                         index::NGRAM_INDEX_TYPE,
+                                         {field},
+                                         {{JSON_PATH, pointer},
+                                          {JSON_CAST_TYPE, "VARCHAR"},
+                                          {index::MIN_GRAM, 2},
+                                          {index::MAX_GRAM, 2}},
+                                         DataType::NONE,
+                                         false,
+                                         true));
+        const auto expression =
+            Parse("unary_range_expr { column_info { " + column +
+                  " } op: Match value { string_val: \"%ab%bc%\" } }");
+        auto [result, bits] =
+            EvaluateWithFeatures(expression, segment.get(), rows.size());
+        EXPECT_EQ(HasFeature(bits, FeatureBit::FilterPathNgramIndex), ngram);
+        EXPECT_EQ(HasFeature(bits, FeatureBit::ScalarIndexNgram), ngram);
+        EXPECT_FALSE(HasFeature(bits, FeatureBit::FilterIndexDeclined));
+        Check(expression, matches, valid, segment.get(), rows.size());
+        // Both "ab" and "bc" occur in the reversed row. Exact LIKE ordering
+        // must reject it after candidate generation, not accept the gram intersection.
+        ASSERT_NE(result, nullptr);
+        TargetBitmapView values(result->GetRawData(), rows.size());
+        EXPECT_FALSE(values[ngram ? 1 : 3]);
+    }
+}
+
 TEST_F(TypedJsonExpressionTest, RejectUnsupportedTypedOperators) {
     for (auto text : {
              "null_expr { column_info { " + Column("a") + " } op: IsNull }",
              "column_expr { info { " + Column("a") + " } }",
              "bloom_filter_expr { column_info { " + Column("a") + " } }",
+             "unary_range_expr { column_info { " + Column("s") +
+                 " } op: TextMatch value { string_val: \"abc\" } }",
+             "compare_expr { left_column_info { " + Column("a") +
+                 " } right_column_info { " + Column("a", false) +
+                 " } op: Equal }",
+             "call_expr { function_name: \"unknown\" function_parameters { "
+             "column_expr { info { " +
+                 Column("a") + " } } } }",
          }) {
         try {
             query::ProtoParser(schema_).ParseExprs(

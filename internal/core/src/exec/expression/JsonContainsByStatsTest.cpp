@@ -4086,3 +4086,145 @@ TEST(JsonStatsNumericPrecisionTest, SealedJsonStatsPreciseNumericUnaryAndTerm) {
         EXPECT_FALSE(not_int_term_res[7]);
     }
 }
+
+TEST(TypedJsonPathStatsTest, AttachedStatsNeverOverrideTypedRawSemantics) {
+    auto schema = std::make_shared<Schema>();
+    const auto field_id = schema->AddDebugField("json", DataType::JSON);
+    const std::vector<std::string> rows{
+        R"({"safe":{"value":7},"a":[0,7]})",
+        R"({"safe":{"value":8},"a":{"1":7}})",
+        R"({"safe":{"value":null},"a":[0,8]})",
+        "{}",
+        R"({"safe":{"value":"7"},"a":[]})",
+        R"({"safe":{"value":7},"a":{"1":null}})"};
+    auto stats = BuildAndLoadJsonKeyStats(rows,
+                                          field_id,
+                                          TestLocalPath,
+                                          1431,
+                                          2431,
+                                          3431,
+                                          field_id.get(),
+                                          5431,
+                                          1);
+    milvus::test::expr_index::RawFieldFiles files;
+    auto segment = segcore::CreateSealedSegment(schema);
+    segment->LoadFieldData(
+        files.Prepare(field_id, {milvus::test::expr_index::JsonField(rows)}));
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field_id,
+                                   MakeTestJsonStatsSlot(std::move(stats)));
+    ASSERT_TRUE(sealed->HasJsonStats(field_id));
+
+    for (int kind = 0; kind < 3; ++kind) {
+        SCOPED_TRACE(kind);
+        proto::plan::ColumnInfo column;
+        column.set_field_id(field_id.get());
+        column.set_data_type(proto::schema::DataType::JSON);
+        auto* path = column.mutable_access_path();
+        path->add_steps()->set_object_key(kind == 0 ? "safe" : "a");
+        if (kind == 1) {
+            path->add_steps()->set_array_index(1);
+        } else {
+            path->add_steps()->set_object_key(kind == 0 ? "value" : "1");
+        }
+        proto::plan::GenericValue seven;
+        seven.set_int64_val(7);
+        auto expression = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(column),
+            proto::plan::OpType::Equal,
+            seven,
+            std::vector<proto::plan::GenericValue>{});
+        query::PlanOptions options;
+        options.expr_use_json_stats = true;
+        exec::PhyUnaryRangeFilterExpr physical({},
+                                               expression,
+                                               "typed-stats-guard",
+                                               nullptr,
+                                               segment.get(),
+                                               rows.size(),
+                                               rows.size(),
+                                               0,
+                                               options);
+        physical.EnsureExecPathDetermined();
+        EXPECT_EQ(physical.GetExecPath(), exec::ExprExecPath::RawData);
+
+        // Positive control: the identical nonnumeric legacy path uses the
+        // attached stats, so the typed assertion cannot pass due to missing stats.
+        if (kind == 0) {
+            auto legacy = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(field_id, DataType::JSON, {"safe", "value"}),
+                proto::plan::OpType::Equal,
+                seven,
+                std::vector<proto::plan::GenericValue>{});
+            exec::PhyUnaryRangeFilterExpr legacy_physical(
+                {},
+                legacy,
+                "legacy-stats-control",
+                nullptr,
+                segment.get(),
+                rows.size(),
+                rows.size(),
+                0,
+                options);
+            legacy_physical.EnsureExecPathDetermined();
+            EXPECT_EQ(legacy_physical.GetExecPath(),
+                      exec::ExprExecPath::JsonStats);
+        }
+        const std::vector<std::vector<int>> matched{{0, 5}, {0}, {1}};
+        const std::vector<std::vector<int>> valid{{0, 1, 5}, {0, 2}, {1}};
+        for (bool negate : {false, true}) {
+            expr::TypedExprPtr predicate = expression;
+            if (negate) {
+                predicate = std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, expression);
+            }
+            auto check = [&](const ColumnVectorPtr& output,
+                             const exec::OffsetVector& offsets) {
+                ASSERT_NE(output, nullptr);
+                ASSERT_EQ(output->size(), offsets.size());
+                TargetBitmapView bits(output->GetRawData(), output->size());
+                TargetBitmapView validity(output->GetValidRawData(),
+                                          output->size());
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    const bool is_valid =
+                        std::find(valid[kind].begin(),
+                                  valid[kind].end(),
+                                  offsets[i]) != valid[kind].end();
+                    const bool hit =
+                        std::find(matched[kind].begin(),
+                                  matched[kind].end(),
+                                  offsets[i]) != matched[kind].end();
+                    EXPECT_EQ(validity[i], is_valid) << "row " << offsets[i];
+                    EXPECT_EQ(bits[i], is_valid && (negate ? !hit : hit))
+                        << "row " << offsets[i];
+                }
+            };
+            for (int batch : {1, 3, 64}) {
+                milvus::test::ExprBatchSizeGuard guard(batch);
+                check(milvus::test::EvalExprInBatches(
+                          predicate, segment.get(), rows.size())
+                          .result,
+                      {0, 1, 2, 3, 4, 5});
+            }
+            exec::OffsetVector offsets{5, 2, 0, 1, 4, 3, 0};
+            auto context =
+                std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                     segment.get(),
+                                                     rows.size(),
+                                                     MAX_TIMESTAMP,
+                                                     0,
+                                                     0,
+                                                     options);
+            context->set_read_snapshot(segment->CaptureReadSnapshot());
+            exec::ExecContext exec_context(context.get());
+            auto compiled =
+                exec::CompileExpressions({predicate}, &exec_context, {}, false);
+            exec::EvalCtx eval(&exec_context, &offsets);
+            VectorPtr output;
+            compiled[0]->Eval(eval, output);
+            check(std::dynamic_pointer_cast<ColumnVector>(output), offsets);
+        }
+    }
+}

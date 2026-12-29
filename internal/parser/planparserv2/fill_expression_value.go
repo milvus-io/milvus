@@ -141,7 +141,13 @@ func (c *fillExpressionContext) membershipFieldName(columnInfo *planpb.ColumnInf
 	if c != nil && c.schema != nil {
 		if field, err := c.schema.GetFieldFromID(columnInfo.GetFieldId()); err == nil {
 			name := field.GetName()
-			if columnInfo.GetAccessPath() != nil {
+			if path := columnInfo.GetAccessPath(); path != nil {
+				if field.GetIsDynamic() && len(path.GetSteps()) != 0 {
+					if key, ok := path.Steps[0].GetSelector().(*planpb.PathStep_ObjectKey); ok {
+						suffix := &planpb.ColumnInfo{AccessPath: &planpb.AccessPath{Steps: path.Steps[1:]}}
+						return key.ObjectKey + planutil.PathSuffix(suffix)
+					}
+				}
 				return name + planutil.PathSuffix(columnInfo)
 			}
 			nestedPath := columnInfo.GetNestedPath()
