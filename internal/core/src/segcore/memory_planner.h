@@ -40,6 +40,15 @@ namespace milvus::segcore {
 using PreparedParquetFiles =
     std::vector<std::shared_ptr<milvus_storage::PreparedParquetFile>>;
 
+// Prepare footers in bounded batches, preserving the input binlog order.
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority priority,
+                           OpContext* op_ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id);
+
 struct RowGroupBlock {
     int64_t offset;  // Start offset of the row group block
     int64_t count;   // Number of row groups in this block

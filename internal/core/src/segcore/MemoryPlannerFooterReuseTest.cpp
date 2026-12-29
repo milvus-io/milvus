@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -46,6 +47,7 @@ struct ReadCounts {
     std::atomic<int> data_reads{0};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_opens{false};
+    std::function<void(const std::string&)> on_open;
     std::function<void()> on_data_read;
 };
 
@@ -159,6 +161,9 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
             return arrow::Status::IOError("missing file: ", path);
         }
         ++counts->opens;
+        if (counts->on_open) {
+            counts->on_open(path);
+        }
         return std::make_shared<CountedInput>(data_, counts);
     }
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
@@ -318,6 +323,104 @@ TEST_F(MemoryPlannerFooterReuseTest, FactoryFailuresKeepContextReusable) {
     ExpectTables(recovered.ValueOrDie(), 2);
     EXPECT_EQ(fs_->counts->footer_reads, footer_reads_);
     EXPECT_EQ(fs_->counts->handles, 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingPreparesInParallelInFileOrder) {
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    auto fs = std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                                  keys);
+    std::promise<void> first_open, second_open;
+    auto first = first_open.get_future();
+    auto second = second_open.get_future();
+    fs->counts->on_open = [&](const std::string& path) {
+        if (path == "a") {
+            first_open.set_value();
+            EXPECT_EQ(second.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        } else if (path == "b") {
+            EXPECT_EQ(first.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            second_open.set_value();
+        }
+    };
+
+    auto files = PrepareGrowingParquetFiles(
+        keys, fs, proto::common::LoadPriority::HIGH, nullptr, 1, 100);
+    ASSERT_EQ(files.size(), keys.size());
+    EXPECT_EQ(fs->counts->opens, keys.size());
+    EXPECT_EQ(fs->counts->footer_reads, keys.size() * footer_reads_);
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    std::vector<std::string> opened;
+    fs->counts->on_open = [&](const std::string& path) {
+        opened.push_back(path);
+    };
+    for (const auto& file : files) {
+        ASSERT_TRUE(file->MakeReader().ok());
+    }
+    EXPECT_EQ(opened, keys);
+    EXPECT_EQ(fs->counts->footer_reads, keys.size() * footer_reads_);
+    EXPECT_EQ(fs->counts->handles, 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingEmptyAndSingleFile) {
+    const auto priority = proto::common::LoadPriority::LOW;
+    const auto opens = fs_->counts->opens.load();
+    EXPECT_TRUE(
+        PrepareGrowingParquetFiles({}, fs_, priority, nullptr, 1, 100).empty());
+    EXPECT_EQ(fs_->counts->opens, opens);
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    fs_->counts->on_open = [&](const std::string&) {
+        cancel.requestCancellation();
+    };
+    EXPECT_THROW(
+        PrepareGrowingParquetFiles({kKey}, fs_, priority, &ctx, 1, 100),
+        SegcoreError);
+    EXPECT_EQ(fs_->counts->opens, opens + 1);
+    EXPECT_EQ(fs_->counts->handles, 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingCancelStopsBeforeNextBatch) {
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    auto fs = std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                                  keys);
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    fs->counts->on_open = [&](const std::string&) {
+        cancel.requestCancellation();
+    };
+    try {
+        PrepareGrowingParquetFiles(
+            keys, fs, proto::common::LoadPriority::HIGH, &ctx, 1, 100);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_GE(fs->counts->opens, 1);
+    EXPECT_LE(fs->counts->opens, 4);
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingOpenFailureStopsBeforeNextBatch) {
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    auto fs = std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                                  keys);
+    auto paths = keys;
+    paths.front() = "missing.parquet";
+    try {
+        PrepareGrowingParquetFiles(
+            paths, fs, proto::common::LoadPriority::HIGH, nullptr, 1, 100);
+        FAIL() << "expected open failure";
+    } catch (const SegcoreError& e) {
+        EXPECT_NE(std::string(e.what()).find(paths.front()), std::string::npos);
+    }
+    // The other three opens from this batch must finish before we return.
+    EXPECT_EQ(fs->counts->opens, 3);
+    EXPECT_EQ(fs->counts->footer_reads, 3 * footer_reads_);
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
 }
 
 TEST_F(MemoryPlannerFooterReuseTest, LoadWithStrategyPreCancelled) {
