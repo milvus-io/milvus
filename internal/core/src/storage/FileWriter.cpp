@@ -59,31 +59,6 @@ RunOnWorker(io::Priority priority, folly::coro::Task<T> operation) {
                                                     std::move(operation));
 }
 
-bool
-PWriteAll(int fd, const void* data, size_t nbyte, size_t file_offset) {
-    const char* src = static_cast<const char*>(data);
-    size_t left = nbyte;
-
-    while (left != 0) {
-        ssize_t done = pwrite(fd, src, left, file_offset);
-        if (done < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (done == 0) {
-            errno = EIO;
-            return false;
-        }
-        left -= done;
-        file_offset += done;
-        src += done;
-    }
-
-    return true;
-}
-
 std::unique_ptr<void, decltype(&std::free)>
 AllocateBuffer(size_t size) {
     AssertInfo(size != 0 && (size & FileWriter::ALIGNMENT_MASK) == 0,
@@ -189,6 +164,28 @@ detail::FileHandle::Truncate(size_t size) {
     }
 }
 
+void
+detail::FileHandle::WriteAll(size_t file_offset,
+                             const void* data,
+                             size_t size) const {
+    auto* src = static_cast<const char*>(data);
+    while (size) {
+        const auto done = ::pwrite(fd_, src, size, file_offset);
+        if (done < 0 && errno == EINTR)
+            continue;
+        if (done <= 0) {
+            const int error = done == 0 ? EIO : errno;
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Failed to write to file: {}, error: {}",
+                      filename_,
+                      strerror(error));
+        }
+        size -= done;
+        file_offset += done;
+        src += done;
+    }
+}
+
 folly::coro::Task<void>
 detail::FileHandle::WriteAt(size_t file_offset,
                             const void* data,
@@ -229,12 +226,7 @@ detail::FileHandle::WriteAt(size_t file_offset,
                 continue;
             }
         }
-        if (!PWriteAll(fd_, data, allowed_bytes, file_offset)) {
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Failed to write to file: {}, error: {}",
-                      filename_,
-                      strerror(errno));
-        }
+        WriteAll(file_offset, data, allowed_bytes);
         CheckCancelled(token);
         file_offset += allowed_bytes;
         bytes_to_write -= allowed_bytes;
@@ -288,23 +280,32 @@ SequentialFileWriter::SetFdatasyncOnFinish() {
     fdatasync_on_finish_ = true;
 }
 
+void
+SequentialFileWriter::FailAppend() {
+    // A partial append leaves no safe offset for resuming the stream.
+    write_failed_ = true;
+    file_.Cleanup();
+    buffer_.reset();
+}
+
+void
+SequentialFileWriter::CheckAppendSize(size_t bytes) const {
+    AssertInfo(bytes <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
+                            file_size_,
+               "Append exceeds off_t range: {}",
+               file_.filename_);
+}
+
 folly::coro::Task<void>
 SequentialFileWriter::AppendBlock(const void* data, size_t size) {
     const auto bytes = file_.direct_ ? RoundUpToAlignment(size) : size;
     if (bytes > size)
         std::memset(static_cast<char*>(buffer_.get()) + size, 0, bytes - size);
     try {
-        AssertInfo(
-            bytes <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
-                         file_size_,
-            "Append exceeds off_t range: {}",
-            file_.filename_);
+        CheckAppendSize(bytes);
         co_await file_.WriteAt(file_size_, data, bytes);
     } catch (...) {
-        // A partial append leaves no safe offset for resuming the stream.
-        write_failed_ = true;
-        file_.Cleanup();
-        buffer_.reset();
+        FailAppend();
         throw;
     }
     file_size_ += size;
@@ -328,41 +329,66 @@ SequentialFileWriter::TryBuffer(const void* data, size_t size) {
 
 void
 SequentialFileWriter::Write(const void* data, size_t size) {
-    if (!TryBuffer(data, size))
-        folly::coro::blockingWait(WriteBlocks(data, size));
+    if (TryBuffer(data, size))
+        return;
+    std::span input(static_cast<const char*>(data), size);
+    while (!input.empty()) {
+        if (io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_))
+            return folly::coro::blockingWait(WriteBlocks(input));
+        auto block = NextBlock(input);
+        if (block.empty())
+            return;
+        try {
+            CheckAppendSize(block.size());
+            file_.WriteAll(file_size_, block.data(), block.size());
+        } catch (...) {
+            FailAppend();
+            throw;
+        }
+        file_size_ += block.size();
+        buffered_ = 0;
+    }
 }
 
 folly::coro::Task<void>
 SequentialFileWriter::WriteAsync(const void* data, size_t size) {
     CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     if (!TryBuffer(data, size))
-        co_await RunOnWorker(file_.priority_, WriteBlocks(data, size));
+        co_await RunOnWorker(
+            file_.priority_,
+            WriteBlocks({static_cast<const char*>(data), size}));
 }
 
 folly::coro::Task<void>
-SequentialFileWriter::WriteBlocks(const void* data, size_t size) {
-    auto* src = static_cast<const char*>(data);
-    while (size != 0) {
-        // Borrow aligned blocks directly. Only copy the unaligned remainder.
-        if (!buffered_ && size >= ALIGNMENT_BYTES &&
-            (reinterpret_cast<uintptr_t>(src) & ALIGNMENT_MASK) == 0) {
-            const auto bytes = std::min(capacity_, size & ~ALIGNMENT_MASK);
-            co_await AppendBlock(src, bytes);
-            src += bytes;
-            size -= bytes;
-            continue;
-        }
-        const auto bytes = std::min(size, capacity_ - buffered_);
-        if (bytes) {
-            milvus::fastmem::FastMemcpy(
-                static_cast<char*>(buffer_.get()) + buffered_, src, bytes);
-            buffered_ += bytes;
-            src += bytes;
-            size -= bytes;
-        }
-        if (buffered_ == capacity_)
-            co_await AppendBlock(buffer_.get(), buffered_);
+SequentialFileWriter::WriteBlocks(std::span<const char> input) {
+    while (!input.empty()) {
+        auto block = NextBlock(input);
+        if (block.empty())
+            co_return;
+        co_await AppendBlock(block.data(), block.size());
     }
+}
+
+std::span<const char>
+SequentialFileWriter::NextBlock(std::span<const char>& input) {
+    // Borrow aligned blocks directly. Only copy the unaligned remainder.
+    if (!buffered_ && input.size() >= ALIGNMENT_BYTES &&
+        (reinterpret_cast<uintptr_t>(input.data()) & ALIGNMENT_MASK) == 0) {
+        const auto bytes = std::min(capacity_, input.size() & ~ALIGNMENT_MASK);
+        auto block = input.first(bytes);
+        input = input.subspan(bytes);
+        return block;
+    }
+    const auto bytes = std::min(input.size(), capacity_ - buffered_);
+    auto* buffer = static_cast<char*>(buffer_.get());
+    if (bytes) {
+        milvus::fastmem::FastMemcpy(buffer + buffered_, input.data(), bytes);
+        buffered_ += bytes;
+        input = input.subspan(bytes);
+    }
+    if (buffered_ < capacity_)
+        return {};
+    return {buffer, buffered_};
 }
 
 void
@@ -465,28 +491,13 @@ PositionedFileWriter::OpenAsync(std::string filename,
     co_return writer;
 }
 
-void
-PositionedFileWriter::WriteAt(size_t file_offset,
-                              const void* data,
-                              size_t size) {
-    folly::coro::blockingWait(WriteAtInline(file_offset, data, size));
-}
-
-folly::coro::Task<void>
-PositionedFileWriter::WriteAtAsync(size_t file_offset,
-                                   const void* data,
-                                   size_t size) {
-    return RunOnWorker(file_.priority_, WriteAtInline(file_offset, data, size));
-}
-
-folly::coro::Task<void>
-PositionedFileWriter::WriteAtInline(size_t file_offset,
-                                    const void* data,
-                                    size_t size) {
-    CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+bool
+PositionedFileWriter::NeedsAlignedCopy(size_t file_offset,
+                                       const void* data,
+                                       size_t size) const {
     AssertInfo(file_.fd_ != -1, "File is not open: {}", file_.filename_);
     if (!size)
-        co_return;
+        return false;
     AssertInfo(
         data != nullptr, "Cannot write null data to file: {}", file_.filename_);
     AssertInfo(
@@ -495,10 +506,8 @@ PositionedFileWriter::WriteAtInline(size_t file_offset,
         file_offset,
         size,
         file_size_);
-    if (!file_.direct_) {
-        co_await file_.WriteAt(file_offset, data, size);
-        co_return;
-    }
+    if (!file_.direct_)
+        return false;
     AssertInfo((file_offset & FileWriter::ALIGNMENT_MASK) == 0,
                "Direct positioned write offset must be {}-byte aligned, got {}",
                FileWriter::ALIGNMENT_BYTES,
@@ -515,11 +524,38 @@ PositionedFileWriter::WriteAtInline(size_t file_offset,
                             file_offset,
                "Padded write exceeds off_t range: {}",
                file_.filename_);
-    if (bytes == size &&
-        !(reinterpret_cast<uintptr_t>(data) & FileWriter::ALIGNMENT_MASK)) {
+    return bytes != size ||
+           (reinterpret_cast<uintptr_t>(data) & FileWriter::ALIGNMENT_MASK);
+}
+
+void
+PositionedFileWriter::WriteAt(size_t file_offset,
+                              const void* data,
+                              size_t size) {
+    if (io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_) ||
+        NeedsAlignedCopy(file_offset, data, size))
+        return folly::coro::blockingWait(
+            WriteAtInline(file_offset, data, size));
+    file_.WriteAll(file_offset, data, size);
+}
+
+folly::coro::Task<void>
+PositionedFileWriter::WriteAtAsync(size_t file_offset,
+                                   const void* data,
+                                   size_t size) {
+    return RunOnWorker(file_.priority_, WriteAtInline(file_offset, data, size));
+}
+
+folly::coro::Task<void>
+PositionedFileWriter::WriteAtInline(size_t file_offset,
+                                    const void* data,
+                                    size_t size) {
+    CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+    if (!NeedsAlignedCopy(file_offset, data, size)) {
         co_await file_.WriteAt(file_offset, data, size);
         co_return;
     }
+    const auto bytes = RoundUpToAlignment(size);
     auto aligned = AllocateBuffer(bytes);
     std::memcpy(aligned.get(), data, size);
     if (bytes > size)

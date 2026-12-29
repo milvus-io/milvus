@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -136,21 +137,26 @@ class WriteRateLimiter {
             low_priority_ratio);
     }
 
+    bool
+    IsLimited(Priority priority) const {
+        return priority_ratio_[static_cast<size_t>(priority)].load(
+                   std::memory_order_relaxed) > 0;
+    }
+
     size_t
     Acquire(size_t bytes,
             size_t alignment_bytes = 1,
             Priority priority = Priority::MIDDLE) {
         // Disabled priorities read no bucket state. Recheck under the lock
         // before consuming credit from a possibly reconfigured bucket.
-        const auto& configured_ratio =
-            priority_ratio_[static_cast<size_t>(priority)];
-        if (configured_ratio.load(std::memory_order_relaxed) <= 0) {
+        if (!IsLimited(priority)) {
             return bytes;
         }
 
         std::lock_guard lock(mutex_);
         const auto amplification_ratio =
-            configured_ratio.load(std::memory_order_relaxed);
+            priority_ratio_[static_cast<size_t>(priority)].load(
+                std::memory_order_relaxed);
         if (amplification_ratio <= 0) {
             return bytes;
         }
@@ -244,6 +250,8 @@ class FileHandle {
     folly::coro::Task<void>
     WriteAt(size_t offset, const void* data, size_t size) const;
     void
+    WriteAll(size_t offset, const void* data, size_t size) const;
+    void
     Truncate(size_t size);
     void
     Close();
@@ -329,7 +337,13 @@ class SequentialFileWriter {
     folly::coro::Task<size_t>
     FinishInline();
     folly::coro::Task<void>
-    WriteBlocks(const void* data, size_t size);
+    WriteBlocks(std::span<const char> input);
+    std::span<const char>
+    NextBlock(std::span<const char>& input);
+    void
+    CheckAppendSize(size_t bytes) const;
+    void
+    FailAppend();
     folly::coro::Task<void>
     AppendBlock(const void* data, size_t size);
     void
@@ -383,6 +397,9 @@ class PositionedFileWriter {
     FinishAsync();
 
  private:
+    // Validates the range and reports whether direct I/O needs a scratch buffer.
+    bool
+    NeedsAlignedCopy(size_t file_offset, const void* data, size_t size) const;
     folly::coro::Task<void>
     WriteAtInline(size_t file_offset, const void* data, size_t size);
 
