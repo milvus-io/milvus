@@ -1995,6 +1995,28 @@ PhyUnaryRangeFilterExpr::GetIndexRequirement() const {
     return req;
 }
 
+bool
+PhyUnaryRangeFilterExpr::ConsumesBitmapInput() const {
+    EnsureExecPathDetermined();
+    if (exec_path_ == ExprExecPath::RawData) {
+        return true;
+    }
+    const auto op = expr_->op_type_;
+    if (IsTextIndexOpType(op)) {
+        // ExecTextMatch() answers from the text index.
+        return false;
+    }
+    // The ngram route and the candidates-only pattern route recheck only the
+    // rows the mask keeps. An exact pattern reader does not read the mask;
+    // counting every pattern op as consuming is the safe answer.
+    if (IsPatternMatchOpType(op) || ngram_reader_ != nullptr) {
+        return true;
+    }
+    return ScalarDispatchConsumesBitmapInput(expr_->column_.element_level_
+                                                 ? expr_->column_.element_type_
+                                                 : expr_->column_.data_type_);
+}
+
 void
 PhyUnaryRangeFilterExpr::DetermineExecPath() {
     // PkIndex: use primary key index for compare operations on PK fields.

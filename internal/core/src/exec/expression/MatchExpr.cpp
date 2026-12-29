@@ -29,9 +29,6 @@
 #include "common/TypesPlanPb.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
-#include "exec/expression/GISFunctionFilterExpr.h"
-#include "exec/expression/RawExprCacheAdapter.h"
-#include "exec/expression/UnaryExpr.h"
 #include "exec/expression/Utils.h"
 #include "folly/FBVector.h"
 
@@ -432,60 +429,18 @@ MaskUndeterminedGrowingRows(MatchType match_type,
     }
 }
 
-namespace {
-
-// True when evaluating `expr` can observe `EvalCtx::get_bitmap_input()` (or
-// is a non-all-at-once leaf such as RawData / custom test leaf that benefits
-// from empty-candidate batch skipping). Exact ScalarIndex / PkIndex /
-// TextIndex / JsonStats / AlwaysTrue subtrees ignore `bitmap_input`, so
-// per-batch `CopyRowElementStarts` + `RowBitsetToElementBitset` is wasted work
-// for them.
 bool
-SubtreeConsumesBitmapInput(const ExprPtr& expr) {
-    if (!expr) {
-        return false;
-    }
-    if (auto adapter = std::dynamic_pointer_cast<RawExprCacheAdapter>(expr)) {
-        return SubtreeConsumesBitmapInput(adapter->wrapped_expr());
-    }
-    if (!expr->IsSource()) {
-        const auto& inputs = expr->GetInputsRef();
-        if (inputs.empty()) {
-            return !expr->CanExecuteAllAtOnce();
-        }
-        for (const auto& child : inputs) {
-            if (SubtreeConsumesBitmapInput(child)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (!expr->CanExecuteAllAtOnce()) {
-        return true;
-    }
-    if (auto unary = std::dynamic_pointer_cast<PhyUnaryRangeFilterExpr>(expr)) {
-        if (IsPatternMatchOpType(unary->GetLogicalExpr()->op_type_)) {
-            return true;
-        }
-    }
-    if (std::dynamic_pointer_cast<PhyGISFunctionFilterExpr>(expr) != nullptr) {
-        return true;
-    }
-    for (const auto& child : expr->GetInputsRef()) {
-        if (SubtreeConsumesBitmapInput(child)) {
-            return true;
-        }
-    }
-    return false;
+PhyMatchFilterExpr::PredicateConsumesBitmapInput() const {
+    std::call_once(predicate_consumes_bitmap_once_, [this] {
+        predicate_consumes_bitmap_ = inputs_[0]->ConsumesBitmapInput();
+    });
+    return predicate_consumes_bitmap_;
 }
-
-}  // namespace
 
 bool
 PhyMatchFilterExpr::CanExecuteAllAtOnce() const {
     return !inputs_.empty() && inputs_[0] != nullptr &&
-           inputs_[0]->CanExecuteAllAtOnce() &&
-           !SubtreeConsumesBitmapInput(inputs_[0]);
+           inputs_[0]->CanExecuteAllAtOnce() && !PredicateConsumesBitmapInput();
 }
 
 void
@@ -584,7 +539,7 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                                  inputs_[0]->CanUseOffsetsForSequentialBatch();
     const bool consumes_bitmap =
         has_candidates && !has_offset_input_ &&
-        (can_use_offsets || SubtreeConsumesBitmapInput(inputs_[0]));
+        (can_use_offsets || PredicateConsumesBitmapInput());
     bool sparse_batch = false;
     MatchBatchOffsets batch_offsets;
     auto& starts = batch_offsets.starts;

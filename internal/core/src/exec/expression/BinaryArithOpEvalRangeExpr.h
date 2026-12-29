@@ -824,6 +824,12 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                SegmentExpr::CanExecuteAllAtOnce();
     }
 
+    // No path of this expression reads the mask.
+    bool
+    ConsumesBitmapInput() const override {
+        return false;
+    }
+
  private:
     std::shared_ptr<const milvus::expr::BinaryArithOpEvalRangeExpr> expr_;
     SingleElement right_operand_arg_;

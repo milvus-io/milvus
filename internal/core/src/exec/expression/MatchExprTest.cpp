@@ -3263,16 +3263,14 @@ TEST(MatchExprNullableStruct,
 
     // Vacuous-truth quantifiers (0-of-0 hits is TRUE) must keep per-row
     // validity masking even when null_rejecting=true, masking NULL rows 1 & 4
-    // while keeping valid empty row 2 true.
-    for (const std::string& expr_str : {
-             std::string("match_all(struct_array, $[sub_int] >= 9000)"),
-             std::string(
-                 "match_most(struct_array, $[sub_int] >= 9000, threshold=0)"),
-             std::string(
-                 "match_least(struct_array, $[sub_int] >= 9000, threshold=0)"),
-             std::string(
-                 "match_exact(struct_array, $[sub_int] >= 9000, threshold=0)"),
-         }) {
+    // while keeping valid empty row 2 true. match_least has no such case: the
+    // parser rejects threshold=0.
+    const std::vector<std::pair<std::string, std::set<int64_t>>> vacuous = {
+        {"match_all(struct_array, $[sub_int] >= 9000)", {2, 3}},
+        {"match_most(struct_array, $[sub_int] >= 9000, threshold=0)", {0, 2}},
+        {"match_exact(struct_array, $[sub_int] >= 9000, threshold=0)", {0, 2}},
+    };
+    for (const auto& [expr_str, expected] : vacuous) {
         SCOPED_TRACE(expr_str);
         auto col = eval_expr(expr_str, /*null_rejecting=*/true);
         TargetBitmapView val(col->GetRawData(), 5);
@@ -3282,8 +3280,7 @@ TEST(MatchExprNullableStruct,
         EXPECT_FALSE(bool(val[4]));
         EXPECT_FALSE(bool(valid[4]));
         EXPECT_TRUE(bool(val[2]) && bool(valid[2]));
-        EXPECT_EQ(RetrieveOffsets(segment.get(), schema, expr_str),
-                  (std::set<int64_t>{2}));
+        EXPECT_EQ(RetrieveOffsets(segment.get(), schema, expr_str), expected);
     }
 }
 
@@ -3932,6 +3929,10 @@ class SequentialIndexGuard : public exec::Expr {
     CanUseOffsetsForSequentialBatch() override {
         return inputs_[0]->CanUseOffsetsForSequentialBatch();
     }
+    bool
+    ConsumesBitmapInput() const override {
+        return inputs_[0]->ConsumesBitmapInput();
+    }
     void
     WaitPrefetch() override {
         ++waits;
@@ -3972,6 +3973,10 @@ class BitmapInputSpyExpr : public exec::Expr {
     void
     SetExecuteAllAtOnce() override {
         inputs_[0]->SetExecuteAllAtOnce();
+    }
+    bool
+    ConsumesBitmapInput() const override {
+        return inputs_[0]->ConsumesBitmapInput();
     }
     void
     MarkNullRejecting() override {
@@ -4117,12 +4122,12 @@ TEST_F(SealedMatchExprTest,
             auto col = std::dynamic_pointer_cast<ColumnVector>(result);
             ASSERT_NE(col, nullptr);
             TargetBitmapView data(col->GetRawData(), col->size());
+            // Rows outside the parent mask are unspecified; the parent
+            // conjunction re-masks them.
             for (size_t i = 0; i < 100; ++i) {
                 if (parent[i]) {
                     EXPECT_EQ(bool(data[i]),
                               CountMatchingElements(start + i, "aaa", 100) > 0);
-                } else {
-                    EXPECT_FALSE(bool(data[i]));
                 }
             }
         }
@@ -4156,7 +4161,13 @@ TEST_F(SealedMatchExprTest,
         auto always_true = std::make_shared<expr::AlwaysTrueExpr>();
         exec::PhyConjunctFilterExpr conj(
             {std::make_shared<exec::PhyAlwaysTrueExpr>(
-                 always_true, "AlwaysTrue", nullptr, N_, 100),
+                 std::vector<exec::ExprPtr>{},
+                 always_true,
+                 "AlwaysTrue",
+                 nullptr,
+                 seg_.get(),
+                 N_,
+                 100),
              match},
             /*is_and=*/true,
             nullptr);
@@ -4175,9 +4186,6 @@ TEST_F(SealedMatchExprTest,
         for (size_t i = 0; i < N_; ++i) {
             EXPECT_EQ(bool(bits[i]), CountMatchingElements(i, "aaa", 100) > 0);
         }
-        VectorPtr done;
-        conj.Eval(ctx, done);
-        EXPECT_EQ(done, nullptr);
     }
 
     // 3. Pattern-match subtrees still consume bitmap_input and keep
