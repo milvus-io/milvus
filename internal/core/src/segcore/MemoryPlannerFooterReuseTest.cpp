@@ -25,6 +25,7 @@
 #include <folly/CancellationToken.h>
 #include <gtest/gtest.h>
 #include <arrow/api.h>
+#include <arrow/util/future.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
 #include <parquet/arrow/writer.h>
@@ -61,6 +62,15 @@ struct ReadCounts {
 
 class CountedInput : public arrow::io::RandomAccessFile {
  public:
+    // Exercise the loader's workers independently of Arrow's I/O pool size.
+    arrow::Future<std::shared_ptr<arrow::Buffer>>
+    ReadAsync(const arrow::io::IOContext&,
+              int64_t position,
+              int64_t nbytes) override {
+        return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(
+            ReadAt(position, nbytes));
+    }
+
     CountedInput(std::shared_ptr<arrow::Buffer> data,
                  std::shared_ptr<ReadCounts> counts)
         : input_(std::move(data)), counts_(std::move(counts)) {
