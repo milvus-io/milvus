@@ -4609,6 +4609,15 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
     param->set_value(index_type);
 }
 
+SealedFieldLayoutPtr
+ScalarBackfillFields(FieldId added) {
+    auto schema = MakeSchemaWithFieldIds({100});
+    DefaultValueType value;
+    value.set_long_data(7);
+    schema->AddField(FieldName("added"), added, DataType::INT64, true, value);
+    return LoadFieldsFor(schema);
+}
+
 }  // namespace
 
 TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
@@ -4641,12 +4650,201 @@ TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
         before.SetColumnGroupsForTesting(groups);
         after.SetColumnGroupsForTesting(groups);
         ASSERT_TRUE(after.FieldIndexHasRawData(FieldId(105)));
-        const auto diff = before.ComputeDiff(after, fields);
+        LoadDiffInputState existing;
+        existing.stored_fields = {FieldId(105), FieldId(106)};
+        existing.raw_ready_fields = existing.stored_fields;
+        const auto diff = before.ComputeDiffFromState(after, fields, existing);
         EXPECT_TRUE(diff.column_groups_to_load.empty());
         EXPECT_EQ(ColumnGroupFieldPresent(diff.column_groups_to_lazyload, 105),
                   !eager_sibling);
+        EXPECT_TRUE(diff.column_groups_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyreplace.empty());
         EXPECT_TRUE(diff.field_data_to_drop.empty());
     }
+}
+
+TEST_F(SegmentLoadInfoTest, ManifestDefaultSurvivesScalarIndexUntilBackfill) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    const FieldId added(103);
+    const auto fields = ScalarBackfillFields(added);
+    auto proto = MakeManifestProto("/manifest/v1");
+    proto.set_storageversion(STORAGE_V3);
+    auto groups = MakeColumnGroups({{{100}, {"/pk"}}});
+    SegmentLoadInfo current(proto, fields);
+    current.SetColumnGroupsForTesting(groups);
+    ASSERT_EQ(current.GetLoadDiff(fields).fields_to_fill_default,
+              std::vector<FieldId>{added});
+    current.SetFieldFilledWithDefault(added);
+
+    AddScalarIndex(proto, added.get(), 6001, milvus::index::ASCENDING_SORT);
+    SegmentLoadInfo indexed(proto, fields);
+    indexed.SetColumnGroupsForTesting(groups);
+    ASSERT_TRUE(indexed.FieldIndexHasRawData(added));
+    const auto add = current.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(add.indexes_to_load.contains(added));
+    EXPECT_TRUE(add.field_data_to_drop.empty());
+    EXPECT_TRUE(add.fields_to_fill_default.empty());
+    indexed.SetFieldsFilledWithDefault(
+        current.GetDefaultFilledFieldsForNewInfo(indexed));
+    ASSERT_TRUE(indexed.IsFieldFilledWithDefault(added));
+
+    proto.set_manifest_path("/manifest/v2");
+    SegmentLoadInfo backfilled(proto, fields);
+    backfilled.SetColumnGroupsForTesting(
+        MakeColumnGroups({{{100}, {"/pk"}}, {{103}, {"/backfill"}}}));
+    for (bool eager : {false, true}) {
+        SCOPED_TRACE(eager);
+        config.set_prefer_field_data_when_index_has_raw_data(eager);
+        const auto diff = indexed.ComputeDiff(backfilled, fields);
+        EXPECT_TRUE(diff.column_groups_to_load.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyload.empty());
+        EXPECT_TRUE(eager ? diff.column_groups_to_lazyreplace.empty()
+                          : diff.column_groups_to_replace.empty());
+        const auto& actions = eager ? diff.column_groups_to_replace
+                                    : diff.column_groups_to_lazyreplace;
+        ASSERT_EQ(actions.size(), 1u);
+        EXPECT_EQ(actions.front().group_id, 1);
+        EXPECT_EQ(actions.front().field_ids, std::vector<FieldId>{added});
+    }
+    EXPECT_TRUE(indexed.GetDefaultFilledFieldsForNewInfo(backfilled).empty());
+}
+
+TEST_F(SegmentLoadInfoTest, DroppingScalarIndexKeepsManifestDefault) {
+    const FieldId added(103);
+    const auto fields = ScalarBackfillFields(added);
+    auto proto = MakeManifestProto("/manifest/v1");
+    proto.set_storageversion(STORAGE_V3);
+    auto groups = MakeColumnGroups({{{100}, {"/pk"}}});
+    SegmentLoadInfo current(proto, fields);
+    current.SetColumnGroupsForTesting(groups);
+    current.SetFieldFilledWithDefault(added);
+    SegmentLoadInfo dropped(proto, fields);
+    dropped.SetColumnGroupsForTesting(groups);
+
+    AddScalarIndex(proto, added.get(), 6001, milvus::index::ASCENDING_SORT);
+    SegmentLoadInfo indexed(proto, fields);
+    indexed.SetColumnGroupsForTesting(groups);
+    ASSERT_TRUE(indexed.FieldIndexHasRawData(added));
+    const auto add = current.ComputeDiff(indexed, fields);
+    ASSERT_TRUE(add.indexes_to_load.contains(added));
+    indexed.SetFieldsFilledWithDefault(
+        current.GetDefaultFilledFieldsForNewInfo(indexed));
+    const auto diff = indexed.ComputeDiff(dropped, fields);
+    EXPECT_TRUE(diff.indexes_to_drop.contains(added));
+    EXPECT_TRUE(diff.fields_to_fill_default.empty());
+    EXPECT_TRUE(diff.field_data_to_drop.empty());
+    EXPECT_EQ(indexed.GetDefaultFilledFieldsForNewInfo(dropped),
+              std::set<FieldId>{added});
+}
+
+TEST_F(SegmentLoadInfoTest, BinlogBackfillReplacesIndexedDefault) {
+    const FieldId added(103);
+    const auto fields = ScalarBackfillFields(added);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(STORAGE_V2);
+    info.set_num_of_rows(1000);
+    auto* pk = info.add_binlog_paths();
+    pk->set_fieldid(0);
+    pk->add_child_fields(100);
+    pk->add_binlogs()->set_log_path("/pk");
+    SegmentLoadInfo current(info, fields);
+    current.SetFieldFilledWithDefault(added);
+    AddScalarIndex(info, added.get(), 6001, milvus::index::ASCENDING_SORT);
+    SegmentLoadInfo indexed(info, fields);
+    ASSERT_TRUE(indexed.FieldIndexHasRawData(added));
+    const auto add = current.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(add.indexes_to_load.contains(added));
+    indexed.SetFieldsFilledWithDefault(
+        current.GetDefaultFilledFieldsForNewInfo(indexed));
+    ASSERT_TRUE(indexed.IsFieldFilledWithDefault(added));
+
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(1);
+    group->add_child_fields(added.get());
+    group->add_binlogs()->set_log_path("/backfill");
+    SegmentLoadInfo backfilled(info, fields);
+    const auto diff = indexed.ComputeDiff(backfilled, fields);
+    EXPECT_TRUE(diff.binlogs_to_load.empty());
+    ASSERT_EQ(diff.binlogs_to_replace.size(), 1u);
+    EXPECT_EQ(diff.binlogs_to_replace.front().first,
+              std::vector<FieldId>{added});
+    EXPECT_TRUE(indexed.GetDefaultFilledFieldsForNewInfo(backfilled).empty());
+}
+
+TEST_F(SegmentLoadInfoTest, ResidentColumnsWithoutDefaultMarkersAreReplaced) {
+    const auto fields = LoadFieldsFor(MakeSchemaWithFieldIds({100, 103, 104}));
+    LoadDiffInputState existing;
+    existing.stored_fields.insert(FieldId(103));
+    existing.raw_ready_fields.insert(FieldId(104));
+    const std::vector<FieldId> expected{FieldId(103), FieldId(104)};
+
+    SegmentLoadInfo before(MakeManifestProto("/manifest/v1"), fields);
+    before.SetColumnGroupsForTesting(MakeColumnGroups({{{100}, {"/pk"}}}));
+    SegmentLoadInfo after(MakeManifestProto("/manifest/v2"), fields);
+    after.SetColumnGroupsForTesting(
+        MakeColumnGroups({{{100}, {"/pk"}}, {{103, 104}, {"/backfill"}}}));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(STORAGE_V2);
+    SegmentLoadInfo empty(info, fields);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(1);
+    group->add_child_fields(103);
+    group->add_child_fields(104);
+    group->add_binlogs()->set_log_path("/backfill");
+    SegmentLoadInfo backfilled(info, fields);
+    for (bool initial : {false, true}) {
+        SCOPED_TRACE(initial);
+        const auto manifest =
+            initial ? after.GetLoadDiffFromState(fields, existing)
+                    : before.ComputeDiffFromState(after, fields, existing);
+        // Only the PK needs a fresh load when planning from empty metadata.
+        EXPECT_EQ(manifest.column_groups_to_load.size(), initial ? 1u : 0u);
+        EXPECT_TRUE(manifest.column_groups_to_lazyload.empty());
+        ASSERT_EQ(manifest.column_groups_to_replace.size(), 1u);
+        EXPECT_EQ(manifest.column_groups_to_replace.front().field_ids,
+                  expected);
+
+        const auto binlogs =
+            initial ? backfilled.GetLoadDiffFromState(fields, existing)
+                    : empty.ComputeDiffFromState(backfilled, fields, existing);
+        EXPECT_TRUE(binlogs.binlogs_to_load.empty());
+        ASSERT_EQ(binlogs.binlogs_to_replace.size(), 1u);
+        EXPECT_EQ(binlogs.binlogs_to_replace.front().first, expected);
+    }
+}
+
+TEST_F(SegmentLoadInfoTest, RawVectorIndexDropsDefaultOnManifestBackfill) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 128, knowhere::metric::L2, true);
+    const auto fields = LoadFieldsFor(schema);
+    SegmentLoadInfo current(MakeManifestProto("/manifest/v1"), fields);
+    current.SetColumnGroupsForTesting(MakeColumnGroups({{{100}, {"/pk"}}}));
+    current.SetFieldFilledWithDefault(vec);
+    auto proto = MakeManifestProto("/manifest/v2");
+    auto* idx = proto.add_index_infos();
+    idx->set_fieldid(vec.get());
+    idx->set_indexid(6001);
+    idx->add_index_file_paths("/idx/vec");
+    auto* type = idx->add_index_params();
+    type->set_key("index_type");
+    type->set_value(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    SegmentLoadInfo target(proto, fields);
+    target.SetColumnGroupsForTesting(
+        MakeColumnGroups({{{100}, {"/pk"}}, {{vec.get()}, {"/backfill"}}}));
+    ASSERT_TRUE(target.FieldIndexHasRawData(vec));
+    const auto diff = current.ComputeDiff(target, fields);
+    EXPECT_TRUE(diff.field_data_to_drop.contains(vec));
+    EXPECT_FALSE(diff.HasColumnGroupActions());
 }
 
 TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {

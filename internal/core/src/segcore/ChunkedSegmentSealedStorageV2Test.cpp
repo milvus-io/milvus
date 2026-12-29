@@ -48,6 +48,7 @@
 #include <mutex>
 #include <numeric>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -90,7 +91,11 @@
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
+#include "index/Families.h"
+#include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
+#include "index/contracts/Registry.h"
+#include "index/contracts/build/ScalarBuildInput.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
@@ -119,9 +124,12 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
 #include "storage/KeyRetriever.h"
+#include "storage/MemFileManagerImpl.h"
 #include "storage/PluginLoader.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/artifact/Artifact.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
@@ -1846,6 +1854,164 @@ TEST_P(TestLazyManifest, PreparedPlanKeepsDisabledWarmupBeforeExecution) {
     ASSERT_NE(replaced, nullptr);
     EXPECT_TRUE(replaced->IsLazy());
     EXPECT_FALSE(replaced->IsMaterialized());
+}
+
+namespace {
+
+// Serialize the index so the prepared plan loads it through the sealed loader.
+void
+AddBackfillSortIndex(proto::segcore::SegmentLoadInfo& info,
+                     FieldId field,
+                     const std::vector<int64_t>& values) {
+    const index::ScalarBuildBatch<int64_t> batch{values, {}};
+    const Config params{{"field_type", DataType::INT64},
+                        {"value_type", DataType::INT64},
+                        {"nested", false},
+                        {"nullable", true},
+                        {index::SCALAR_INDEX_ENGINE_VERSION, 3}};
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(index::families::kSort, params);
+    auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+    constexpr int64_t kIndexID = 6001;
+    constexpr int64_t kBuildID = 7001;
+    constexpr int64_t kIndexVersion = 1;
+    storage::FieldDataMeta field_meta{
+        info.collectionid(), info.partitionid(), info.segmentid(), field.get()};
+    storage::IndexMeta index_meta{
+        info.segmentid(), field.get(), kBuildID, kIndexVersion};
+    storage::FileManagerContext file_ctx(
+        field_meta,
+        index_meta,
+        storage::RemoteChunkManagerSingleton::GetInstance()
+            .GetRemoteChunkManager(),
+        GetDefaultArrowFileSystem());
+    storage::MemFileManagerImpl manager(file_ctx);
+    const auto name =
+        index::PackedScalarIndexFileName(index::ScalarIndexType::STLSORT);
+    auto writer = manager.CreateIndexEntryWriterUnified(name);
+    artifact->Serialize(*writer);
+    writer->Finish();
+    const auto file = manager.GetRemoteIndexObjectPrefix() + "/" + name;
+
+    auto* idx = info.add_index_infos();
+    idx->set_fieldid(field.get());
+    idx->set_indexid(kIndexID);
+    idx->set_buildid(kBuildID);
+    idx->set_index_version(kIndexVersion);
+    idx->set_current_scalar_index_version(3);
+    idx->set_num_rows(values.size());
+    idx->set_index_size(writer->GetTotalBytesWritten());
+    idx->add_index_file_paths(file);
+    for (const auto& [key, value] : std::map<std::string, std::string>{
+             {index::INDEX_TYPE, index::ASCENDING_SORT},
+             {milvus::LOAD_PRIORITY, "HIGH"},
+             {"warmup", "sync"}}) {
+        auto* param = idx->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+}
+
+}  // namespace
+
+TEST_P(TestLazyManifest, PreparedBackfillReplacesDefaultAfterScalarIndex) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    const auto path = UniqueManifestTestPath("prepared_scalar_backfill");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    schema_->set_schema_version(0);
+    const std::vector<int64_t> values{31, 12, 23, 44};
+    milvus::test::V3SegmentTestData data(
+        schema_, 1, values.size(), 128, TestLocalPath, path);
+    auto info = MakeV3ManifestLoadInfo(data, 3291 + (GetParam() ? 100 : 0));
+    auto segment =
+        CreateSealedSegment(schema_, nullptr, info.segmentid(), config, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed->PrepareLoadPlan(&ctx);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+
+    auto evolved = std::make_shared<Schema>(*schema_);
+    evolved->set_schema_version(1);
+    DefaultValueType default_value;
+    default_value.set_long_data(7);
+    const auto added = evolved->AddDebugFieldWithDefaultValue(
+        "added", DataType::INT64, default_value);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        evolved, LoadScope::FromLegacySchema(*evolved));
+    // Read the physical column directly so the index cannot mask a stale default.
+    auto check_column = [&](const std::vector<int64_t>& expected, bool filled) {
+        auto state = sealed->TestGetPublishedStateSnapshot();
+        EXPECT_EQ(state->load_info->IsFieldFilledWithDefault(added), filled);
+        ASSERT_TRUE(state->runtime->fields.contains(added));
+        std::vector<int64_t> offsets(expected.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto take = state->runtime->fields.at(added)->Take(
+            &ctx,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         ColumnInterface::TargetType::Int64});
+        ASSERT_NE(take, nullptr);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto item = take->Get<int64_t>(i);
+            ASSERT_TRUE(item.is_valid);
+            EXPECT_EQ(item.value, expected[i]);
+        }
+    };
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    const std::vector<int64_t> defaults(values.size(), 7);
+    check_column(defaults, true);
+
+    AddBackfillSortIndex(info, added, values);
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_TRUE(plan->diff.indexes_to_load.contains(added));
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed->IndexHasRawData(added));
+    check_column(defaults, true);
+
+    // Commit just the new group, retaining every file from the first revision.
+    auto extra = std::make_shared<Schema>();
+    extra->AddField(
+        FieldName("added"), added, DataType::INT64, true, default_value);
+    arrow::Int64Builder builder;
+    ASSERT_TRUE(builder.AppendValues(values).ok());
+    auto batch = arrow::RecordBatch::Make(extra->ConvertToLoonArrowSchema(),
+                                          values.size(),
+                                          {builder.Finish().ValueOrDie()});
+    const auto source_path = path + "/backfill";
+    const auto source_version = milvus::test::WriteRecordBatchesToV3(
+        extra, source_path, {batch}, std::to_string(added.get()));
+    auto source = milvus_storage::api::transaction::Transaction::Open(
+                      fs, source_path, source_version)
+                      .ValueOrDie();
+    auto manifest = source->GetManifest().ValueOrDie();
+    ASSERT_EQ(manifest->columnGroups().size(), 1u);
+    auto txn = milvus_storage::api::transaction::Transaction::Open(
+                   fs, data.BasePath(), data.Version())
+                   .ValueOrDie();
+    txn->AddColumnGroup(manifest->columnGroups().front());
+    const auto version = txn->Commit().ValueOrDie();
+    ASSERT_EQ(version, data.Version() + 1);
+    info.set_manifest_path(
+        nlohmann::json({{"base_path", data.BasePath()}, {"ver", version}})
+            .dump());
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    EXPECT_TRUE(plan->diff.indexes_to_load.empty());
+    EXPECT_TRUE(plan->diff.column_groups_to_lazyload.empty());
+    EXPECT_TRUE(plan->diff.column_groups_to_load.empty());
+    EXPECT_EQ(plan->diff.column_groups_to_lazyreplace.size(), 1u);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    EXPECT_TRUE(sealed->IndexHasRawData(added));
+    check_column(values, false);
 }
 
 TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
