@@ -158,6 +158,7 @@ type installGuard struct {
 	resetTT              *atomic.Uint64
 	keepDownloadsOnError bool
 	downloadTimeout      time.Duration
+	abortOnCancel        bool
 }
 
 // installIfNewer installs the tables of m into eng when m is newer than the
@@ -250,6 +251,12 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 		s.mu.Unlock()
 		s.removeObsolete(ctx, obsolete)
 		return err
+	}
+	if guard.abortOnCancel && ctx.Err() != nil {
+		orphans := s.clearDownloadsLocked(downloaded)
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
+		return ctx.Err()
 	}
 	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
 		orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)

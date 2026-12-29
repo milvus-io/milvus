@@ -1090,6 +1090,7 @@ type hookDownloadStore struct {
 	pkroot.Store
 	onDownload    func(key string) error
 	onDownloadCtx func(ctx context.Context, key string) error
+	afterDownload func(ctx context.Context, key string) error
 }
 
 func (s *hookDownloadStore) DownloadFile(ctx context.Context, key, dst string) error {
@@ -1103,7 +1104,13 @@ func (s *hookDownloadStore) DownloadFile(ctx context.Context, key, dst string) e
 			return err
 		}
 	}
-	return s.Store.DownloadFile(ctx, key, dst)
+	if err := s.Store.DownloadFile(ctx, key, dst); err != nil {
+		return err
+	}
+	if s.afterDownload != nil {
+		return s.afterDownload(ctx, key)
+	}
+	return nil
 }
 
 func TestManifestRefreshCanceledByResetUnblocksResetHandover(t *testing.T) {
@@ -2237,5 +2244,192 @@ func TestManifestRefreshYieldsBetweenCandidatesForUrgentHandover(t *testing.T) {
 			queue:  []refreshWork{{idx: idx}},
 		}).Execute(ctx))
 		assert.False(t, ch.refreshRunning.Load(), "requeued task must release refreshRunning even when lifetime.Add fails on Close")
+	})
+}
+
+func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
+	t.Run("cancelRefresh fires as last SST download completes", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		// Commit initial v1 manifest.
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+		v1Files := listSSTFiles(t, idx.sstStore.dir)
+
+		// Publish compacted v2 with two new remote SSTs.
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 1050, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 1051, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		m2 := &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sst1, sst2},
+			},
+			LastFlushTerm: ch.info.Term,
+		}
+		env.client.SetManifest("v0", m2)
+
+		var canceledOnLast atomic.Bool
+		lastKey := pkroot.SSTKey(basePath, int64(sst2.ID))
+		idx.sstStore.remote = &hookDownloadStore{
+			Store: env.store,
+			afterDownload: func(_ context.Context, key string) error {
+				if key == lastKey {
+					// Both SSTs are already written to disk when preemption arrives.
+					canceledOnLast.Store(true)
+					idx.cancelRefresh()
+				}
+				return nil
+			},
+		}
+
+		nodeID := paramtable.GetStringNodeID()
+		beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+		beforeUpdated := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated))
+
+		stopPass := ch.refreshIndex(ctx, idx, FakeRecoveryManifest("v0", m2), nodeID)
+
+		assert.True(t, canceledOnLast.Load())
+		assert.True(t, stopPass, "preempted refresh right before InstallCommitted must stop the pass")
+		assert.EqualValues(t, 1, idx.sstStore.version(), "InstallCommitted must not run after cancelRefresh")
+		assert.Equal(t, v1Files, listSSTFiles(t, idx.sstStore.dir), "newly downloaded orphan SSTs must be removed while v1 SSTs remain intact")
+		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.Equal(t, beforeErr, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError)),
+			"cancelRefresh preemption must not increment error metric")
+		assert.Equal(t, beforeUpdated, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated)))
+		assert.Empty(t, env.fatalList())
+	})
+
+	t.Run("cancelRefresh fires when ReadManifest returns and all v2 SSTs exist locally", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+		v1Files := listSSTFiles(t, idx.sstStore.dir)
+
+		// Pre-populate v2's SST locally so installIfNewer would reuse it without DownloadFile.
+		sstLocal := buildAndUploadCompactedSST(t, env.store, basePath, 1052, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		require.NoError(t, env.store.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(sstLocal.ID)), sstPath(idx.sstStore.dir, sstLocal.ID)))
+
+		m2 := &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sstLocal},
+			},
+			LastFlushTerm: ch.info.Term,
+		}
+		env.client.SetManifest("v0", m2)
+
+		var downloadCalls atomic.Int32
+		idx.sstStore.remote = &hookDownloadStore{
+			Store: env.store,
+			onDownload: func(string) error {
+				downloadCalls.Add(1)
+				return nil
+			},
+		}
+
+		ans := FakeRecoveryManifest("v0", m2)
+		env.mgr.cfg.Committer = &readCommitter{
+			Committer: env.client,
+			reads: map[string]func(context.Context) (ManifestView, error){
+				ans.BodyKey: func(context.Context) (ManifestView, error) {
+					idx.cancelRefresh()
+					return m2.View, nil
+				},
+			},
+		}
+
+		nodeID := paramtable.GetStringNodeID()
+		beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+		beforeUpdated := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated))
+
+		stopPass := ch.refreshIndex(ctx, idx, ans, nodeID)
+
+		assert.True(t, stopPass, "cancelRefresh firing at ReadManifest return must stop the pass")
+		assert.EqualValues(t, 1, idx.sstStore.version(), "InstallCommitted must not run after cancelRefresh at ReadManifest return")
+		assert.Zero(t, downloadCalls.Load(), "remote DownloadFile must not be called")
+		expectedFiles := append(slices.Clone(v1Files), "1052.sst")
+		assert.ElementsMatch(t, expectedFiles, listSSTFiles(t, idx.sstStore.dir), "existing local SSTs must remain untouched")
+		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.Equal(t, beforeErr, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError)))
+		assert.Equal(t, beforeUpdated, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated)))
+		assert.Empty(t, env.fatalList())
+	})
+
+	t.Run("direct installIfNewer with abortOnCancel skips InstallCommitted on canceled ctx when all SSTs exist locally", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+		v1Files := listSSTFiles(t, idx.sstStore.dir)
+
+		// Pre-populate v2's SST locally so resolveLocal reuses it without calling remote DownloadFile.
+		sstLocal := buildAndUploadCompactedSST(t, env.store, basePath, 1053, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		require.NoError(t, env.store.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(sstLocal.ID)), sstPath(idx.sstStore.dir, sstLocal.ID)))
+
+		var downloadCalls atomic.Int32
+		idx.sstStore.remote = &hookDownloadStore{
+			Store: env.store,
+			onDownload: func(string) error {
+				downloadCalls.Add(1)
+				return nil
+			},
+		}
+
+		v2 := ManifestView{
+			Version:            2,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sstLocal},
+		}
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		err := idx.sstStore.installIfNewer(canceledCtx, idx.eng, v2, nil, installGuard{
+			checkEpoch:    true,
+			epoch:         idx.resetEpoch(),
+			resetTT:       &idx.resetTT,
+			abortOnCancel: true,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, downloadCalls.Load(), "local SST must be reused without calling remote DownloadFile")
+		assert.EqualValues(t, 1, idx.sstStore.version(), "InstallCommitted must not run when ctx is already canceled")
+		expectedFiles := append(slices.Clone(v1Files), "1053.sst")
+		assert.ElementsMatch(t, expectedFiles, listSSTFiles(t, idx.sstStore.dir), "existing local SSTs and installedPaths must remain untouched")
+		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
 	})
 }

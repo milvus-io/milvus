@@ -412,11 +412,16 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		return false
 	}
 
+	if idxCtx.Err() != nil {
+		return idx.ctx.Err() == nil
+	}
+
 	if err := idx.sstStore.installIfNewer(idxCtx, idx.eng, m, nil, installGuard{
 		checkEpoch:      true,
 		epoch:           epoch,
 		resetTT:         &idx.resetTT,
 		downloadTimeout: manifestRefreshDownloadTimeout,
+		abortOnCancel:   true,
 	}); err != nil {
 		if idxCtx.Err() != nil {
 			return idx.ctx.Err() == nil

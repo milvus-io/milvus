@@ -22,6 +22,7 @@ package manifest
 import (
 	"bytes"
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -100,6 +101,24 @@ var (
 
 var marshal = proto.MarshalOptions{Deterministic: true}
 
+// pointerCacheTTL is the base TTL for entries in Manager.pointers.
+// Each entry gets ±20% jitter via pointerExpiry so cached pointers revalidate
+// against etcd without synchronized expiry spikes and converge after DataCoord
+// failover overlap even for quiet vchannels.
+const pointerCacheTTL = 5 * time.Minute
+
+type cachedPointer struct {
+	ptr       *pkindexpb.ManifestPointer
+	expiresAt time.Time
+}
+
+// pointerExpiry returns a jittered expiry time in [now+0.8*TTL, now+1.2*TTL).
+func pointerExpiry(now time.Time) time.Time {
+	base := pointerCacheTTL * 4 / 5
+	span := pointerCacheTTL * 2 / 5
+	return now.Add(base + time.Duration(rand.Int64N(int64(span))))
+}
+
 // vchannelManifest is the current version of the manifest of one vchannel.
 // pointer is the pointer to it as it is stored in the meta store, and
 // maxReclaimed is the reclaimed SST ID of that pointer.
@@ -128,11 +147,12 @@ type Manager struct {
 	rootPath string
 	locks    *lock.KeyLock[string]
 	observer Observer
+	now      func() time.Time
 
 	mu        sync.Mutex
-	manifests map[string]*vchannelManifest          // by pointer key
-	pointers  map[string]*pkindexpb.ManifestPointer // lightweight pointer cache by pointer key
-	dropEpoch uint64                                // bumped on forget/invalidate to prevent stale MultiLoad cache fills
+	manifests map[string]*vchannelManifest // by pointer key
+	pointers  map[string]cachedPointer     // lightweight pointer cache by pointer key, with bounded TTL
+	dropEpoch uint64                       // bumped on forget/invalidate to prevent stale MultiLoad cache fills
 }
 
 // New returns a Manager that keeps the pointers in meta and the manifest bodies
@@ -144,8 +164,9 @@ func New(meta MetaStore, store ObjectStore, rootPath string) *Manager {
 		store:     store,
 		rootPath:  rootPath,
 		locks:     lock.NewKeyLock[string](),
+		now:       time.Now,
 		manifests: map[string]*vchannelManifest{},
-		pointers:  map[string]*pkindexpb.ManifestPointer{},
+		pointers:  map[string]cachedPointer{},
 	}
 }
 
@@ -220,6 +241,7 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, in
 		m.forget(key)
 		return pkindex.MarkRemote(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
 	}
+	expiresAt := pointerExpiry(m.now())
 	m.mu.Lock()
 	if cur := m.manifests[key]; cur != nil {
 		if cur.pointer == pointer {
@@ -229,7 +251,7 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, in
 			m.dropEpoch++
 		}
 	}
-	m.pointers[key] = nextPtr
+	m.pointers[key] = cachedPointer{ptr: nextPtr, expiresAt: expiresAt}
 	m.mu.Unlock()
 	return nil
 }
@@ -274,20 +296,23 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 }
 
 // LoadPointersCached returns the manifest pointer of each target, serving
-// hits from the in-memory pointer cache and falling back to a single batched
-// MetaStore.MultiLoad only for cache misses. Periodic streaming node manifest
-// refresh uses it to avoid steady-state etcd read load.
+// fresh hits from the in-memory pointer cache and falling back to a single
+// batched MetaStore.MultiLoad for cache misses or entries past their jittered
+// TTL (pointerCacheTTL ±20%). Periodic streaming node manifest refresh uses it
+// to avoid steady-state etcd read load while still converging after DataCoord
+// failover overlap.
 func (m *Manager) LoadPointersCached(ctx context.Context, targets []Target) []PointerResult {
 	results := make([]PointerResult, len(targets))
 	var missedIdx []int
 	var missedKeys []string
 
+	lookupNow := m.now()
 	m.mu.Lock()
 	epoch := m.dropEpoch
 	for i, t := range targets {
 		key := PointerKey(t.CollectionID, t.IndexID, t.VChannel)
-		if ptr, ok := m.pointers[key]; ok {
-			results[i].Pointer = proto.CloneOf(ptr)
+		if entry, ok := m.pointers[key]; ok && lookupNow.Before(entry.expiresAt) {
+			results[i].Pointer = proto.CloneOf(entry.ptr)
 			continue
 		}
 		missedIdx = append(missedIdx, i)
@@ -325,17 +350,24 @@ func (m *Manager) LoadPointersCached(ctx context.Context, targets []Target) []Po
 	}
 
 	if err == nil {
+		refillNow := m.now()
 		m.mu.Lock()
 		if m.dropEpoch == epoch {
 			for j, key := range missedKeys {
+				cur, hasCur := m.pointers[key]
 				ptr := decoded[j]
 				if ptr == nil {
+					if hasCur && !found[j] && !lookupNow.Before(cur.expiresAt) {
+						delete(m.pointers, key)
+						m.dropEpoch++
+					}
 					continue
 				}
-				cur := m.pointers[key]
-				if cur == nil || ptr.GetVersion() > cur.GetVersion() ||
-					(ptr.GetVersion() == cur.GetVersion() && ptr.GetMaxReclaimedSstId() > cur.GetMaxReclaimedSstId()) {
-					m.pointers[key] = ptr
+				if !hasCur ||
+					ptr.GetVersion() > cur.ptr.GetVersion() ||
+					(ptr.GetVersion() == cur.ptr.GetVersion() && ptr.GetMaxReclaimedSstId() > cur.ptr.GetMaxReclaimedSstId()) ||
+					(ptr.GetVersion() == cur.ptr.GetVersion() && ptr.GetMaxReclaimedSstId() == cur.ptr.GetMaxReclaimedSstId() && !lookupNow.Before(cur.expiresAt)) {
+					m.pointers[key] = cachedPointer{ptr: ptr, expiresAt: pointerExpiry(refillNow)}
 				}
 			}
 		}
@@ -492,9 +524,9 @@ func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) 
 	defer m.locks.Unlock(key)
 	m.mu.Lock()
 	cur := m.manifests[key]
-	ptr := m.pointers[key]
+	cachedPtr, hasPtr := m.pointers[key]
 	if (cur != nil && cur.pb.GetVersion() < observedVersion) ||
-		(ptr != nil && ptr.GetVersion() < observedVersion) {
+		(hasPtr && cachedPtr.ptr.GetVersion() < observedVersion) {
 		delete(m.manifests, key)
 		delete(m.pointers, key)
 		m.dropEpoch++
@@ -564,10 +596,14 @@ func decodePointer(key, value string) (*pkindexpb.ManifestPointer, error) {
 }
 
 func (m *Manager) remember(key string, v *vchannelManifest) {
+	var expiresAt time.Time
+	if v != nil && v.ptr != nil {
+		expiresAt = pointerExpiry(m.now())
+	}
 	m.mu.Lock()
 	m.manifests[key] = v
 	if v != nil && v.ptr != nil {
-		m.pointers[key] = v.ptr
+		m.pointers[key] = cachedPointer{ptr: v.ptr, expiresAt: expiresAt}
 	}
 	m.mu.Unlock()
 }
