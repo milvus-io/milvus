@@ -52,11 +52,9 @@ struct DefaultExecutorState {
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
-    const size_t query_threads =
-        static_cast<size_t>(std::max(1, milvus::CPU_NUM));
-    // Blocking leaf reads must make progress even if every coroutine
-    // worker is waiting synchronously for I/O.
-    const size_t read_threads = std::min<size_t>(query_threads, 4);
+    // Published together with the pools by LoadCPUQoSEnabled's release/acquire.
+    size_t query_threads = 0;
+    size_t read_threads = 0;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_read;
     // Match the bounded foreground I/O width, independently of the
     // callback and slice counts used for stream scratch estimates.
@@ -123,15 +121,19 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     // Create fixed workers here on the startup thread. A lazy worker
     // spawned by a background submitter would inherit its Linux nice.
     auto& state = GetDefaultExecutorState();
+    // A colocated component can touch the background state before InitCpuNum.
+    const auto query_threads =
+        static_cast<size_t>(std::max(1, milvus::CPU_NUM));
+    const auto read_threads = std::min<size_t>(query_threads, 4);
     auto query = MakeLoadPriorityExecutor(
-        {state.query_threads, state.query_threads},
+        {query_threads, query_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
     auto reads = std::make_unique<folly::CPUThreadPoolExecutor>(
-        std::pair{state.read_threads, state.read_threads},
+        std::pair{read_threads, read_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QREAD_"));
     // Preserve MIDDLE's sequence ordering, and FIFO when disabled.
     auto engines = MakeLoadPriorityExecutor(
-        {state.read_threads, state.read_threads},
+        {read_threads, read_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QENGINE_"),
         1);
     // Construction and destruction can block. Synchronize only the
@@ -143,6 +145,8 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     if (!commit()) {
         return false;
     }
+    state.query_threads = query_threads;
+    state.read_threads = read_threads;
     state.query_engine = std::move(engines);
     state.query_read = std::move(reads);
     state.query_load = std::move(query);

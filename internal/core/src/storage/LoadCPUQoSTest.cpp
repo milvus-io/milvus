@@ -193,6 +193,9 @@ TEST(LoadCPUQoSTest, Placement) {
     const std::string requested(mode);
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
+    // Touch background state while the process still has its initial CPU count.
+    milvus::InitCpuNum(1);
+    EXPECT_GT(GetAsyncLoadThreadPoolSize(), 0);
     milvus::InitCpuNum(2);
     HIGH_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
     LOW_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
