@@ -35,6 +35,7 @@
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include "storage/LoadScheduling.h"
 #include "storage/ForegroundReadWindow.h"
+#include "storage/EntryStreamUtils.h"
 #include <future>
 #include <folly/coro/BlockingWait.h>
 #include "storage/AsyncLoadExecutor.h"
@@ -192,6 +193,8 @@ TEST(LoadCPUQoSTest, Placement) {
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
     milvus::InitCpuNum(2);
+    HIGH_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
+    LOW_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
     for (auto priority : {HIGH, MIDDLE, LOW}) {
         auto& pool = ThreadPools::GetExecutor(priority);
         EXPECT_EQ(folly::via(&pool, &Membership).get(), parent);
@@ -318,6 +321,11 @@ TEST(LoadCPUQoSTest, Placement) {
     EXPECT_EQ(extra, cpus);
     const auto readers = std::min<size_t>(cpus, 4);
     EXPECT_EQ(GetQueryReadWorkerLimit(), readers);
+    // The scalar fallback has no live executor count. Two foreground readers
+    // can retain more slices than either one-worker background pool.
+    ASSERT_EQ(ThreadPools::GetExecutor(HIGH).numThreads(), 1);
+    ASSERT_EQ(ThreadPools::GetExecutor(LOW).numThreads(), 1);
+    EXPECT_EQ(EntryStreamMaxTransientBytes(4096, 1024), 2048);
     auto check_workers = [readers] {
         EXPECT_EQ(ThreadPools::GetLoadExecutorWorkers(),
                   ThreadPools::GetExecutor(HIGH).numThreads() +

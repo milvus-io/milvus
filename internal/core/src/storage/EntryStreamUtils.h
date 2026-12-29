@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/Common.h"
@@ -32,6 +33,7 @@
 #include "pb/common.pb.h"
 #include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
+#include "storage/AsyncLoadExecutor.h"
 
 namespace milvus::storage {
 
@@ -64,7 +66,7 @@ DefaultStreamSliceSize() {
 // Throws FollyCancel when the token requests cancellation.
 inline void
 ThrowIfCancelled(const folly::CancellationToken& cancellation_token,
-                 const std::string& operation) {
+                 std::string_view operation) {
     if (cancellation_token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel, "{} cancelled", operation);
     }
@@ -137,6 +139,7 @@ EntryStreamMaxTransientBytes(size_t total_transient_bytes,
     const auto max_tasks = std::max(
         {static_cast<size_t>(configured_threads),
          std::max(high_pool.numActiveThreads(), low_pool.numActiveThreads()),
+         GetQueryReadWorkerLimit(),
          live_worker_count});
     const auto pool_bound =
         SaturatingMultiply(max_task_transient_bytes, max_tasks);
