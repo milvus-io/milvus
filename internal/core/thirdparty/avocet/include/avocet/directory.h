@@ -31,8 +31,9 @@ class ReadDirectory {
               milvus::OpContext* context) const noexcept = 0;
 };
 
-/** @brief The host owns the stream through WriteTo. Supply a fresh key for
- * each encrypted file. Fail creation if a required key cannot be resolved.
+/** @brief Borrow a host stream until FinishOutput begins, or until WriteTo
+ * returns if the attempt fails first. Supply a fresh key for each encrypted
+ * file. Fail creation if a required key cannot be resolved.
  */
 struct OutputFile {
     milvus::OutputStream& output;
@@ -47,8 +48,18 @@ class WriteDirectory {
  public:
     virtual ~WriteDirectory() = default;
 
+    /** @brief Create a fresh output at offset zero. Reject duplicate names. */
     [[nodiscard]] virtual Result<OutputFile>
     CreateOutput(std::string_view name,
+                 milvus::OpContext* context) noexcept = 0;
+
+    /** @brief End the borrow once the last byte of this logical file is written.
+     * The host may close and release the stream immediately, even on failure.
+     * Return any close error to fail the attempt. A successful WriteTo requires
+     * one successful FinishOutput per file. Publication stays with the host.
+     */
+    [[nodiscard]] virtual Result<void>
+    FinishOutput(std::string_view name,
                  milvus::OpContext* context) noexcept = 0;
 };
 

@@ -42,6 +42,7 @@ static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
 static_assert(std::same_as<Family::Source, IndexFile>);
 static_assert(requires(Family::DirectorySource dir,
                        WriteDirectory& output,
+                       std::string_view name,
                        const IndexWriter& writer) {
     {
         Family::Open(dir, {}, nullptr)
@@ -52,6 +53,12 @@ static_assert(requires(Family::DirectorySource dir,
     {
         writer.WriteTo(output, nullptr)
     } noexcept -> std::same_as<Result<WrittenDirectory>>;
+    {
+        output.CreateOutput(name, nullptr)
+    } noexcept -> std::same_as<Result<OutputFile>>;
+    {
+        output.FinishOutput(name, nullptr)
+    } noexcept -> std::same_as<Result<void>>;
 });
 static_assert(std::same_as<Family::Writer, InvertedIndexWriter<int64_t>>);
 template <class I>

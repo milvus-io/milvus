@@ -189,6 +189,12 @@ TEST(InvertedBackend, DirectoryCodecIsPendingInTheApplicationArchive) {
             return folly::makeUnexpected(
                 Status(ErrorCode::Unexpected, "write"));
         }
+        Result<void>
+        FinishOutput(std::string_view, milvus::OpContext*) noexcept override {
+            ADD_FAILURE() << "Storage stub must not finish an output";
+            return folly::makeUnexpected(
+                Status(ErrorCode::Unexpected, "finish"));
+        }
     };
     StartRecording<int64_t>();
     auto dir = std::make_shared<Directory>();

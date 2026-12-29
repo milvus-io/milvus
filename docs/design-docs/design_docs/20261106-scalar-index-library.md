@@ -326,9 +326,11 @@ with its publication and passes them to its loader. Avocet properties
 describe the index and its file envelope. Both layouts use the same
 `ComponentSink` on write and `Components` on read.
 
-The directory writer borrows outputs from the host and returns one
-`WrittenDirectory` with per-file facts and shared load metadata. The host
-closes and commits all outputs before publishing them together. If any
+The directory writer borrows streams from the host. After writing the last
+byte of a logical file it calls `FinishOutput`, allowing the host to close
+that stream and release its buffers. Success returns one `WrittenDirectory`
+with per-file facts and shared load metadata. The host closes any remaining
+streams and commits all outputs before publishing them together. If any
 step fails, discard the entire attempt. A fresh directory can reuse the
 finished writer.
 

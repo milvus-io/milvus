@@ -5,11 +5,14 @@
 // their bytes independently of the pending WriteTo implementations.
 #include <array>
 #include <functional>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <folly/coro/BlockingWait.h>
 
+#include "capture.h"
 #include "common/OpContext.h"
 #include "common/EasyAssert.h"
 #include "filemanager/impl/MemoryInputStream.h"
@@ -122,6 +125,12 @@ struct UnusedDirectory final : WriteDirectory {
             << "WriteTo must not create any output before a codec exists";
         return folly::makeUnexpected(Status(ErrorCode::Unexpected, "write"));
     }
+    Result<void>
+    FinishOutput(std::string_view, milvus::OpContext*) noexcept override {
+        ADD_FAILURE()
+            << "WriteTo must not finish an output before a codec exists";
+        return folly::makeUnexpected(Status(ErrorCode::Unexpected, "finish"));
+    }
 };
 
 struct Inputs final : ReadDirectory {
@@ -159,6 +168,88 @@ EmitPayload(const inverted::ComponentSink& sink) {
             },
             nullptr);
     }
+}
+
+TEST(Directory, SinkReleasesOneOutputBeforeCreatingTheNext) {
+    // A host with room for only one open stream. The test sink assigns
+    // one component to each file and ends the borrow after the producer.
+    struct Outputs final : WriteDirectory {
+        std::unique_ptr<milvus::MemoryOutputStream> stream;
+        size_t created = 0;
+        size_t finished = 0;
+        bool fail_second = false;
+
+        Result<OutputFile>
+        CreateOutput(std::string_view name,
+                     milvus::OpContext*) noexcept override {
+            return internal::Capture([&] {
+                ++created;
+                if (stream || name != names.at(finished))
+                    internal::InvalidState("Unexpected file creation");
+                stream = std::make_unique<milvus::MemoryOutputStream>();
+                return OutputFile{*stream, nullptr};
+            });
+        }
+
+        Result<void>
+        FinishOutput(std::string_view name,
+                     milvus::OpContext*) noexcept override {
+            return internal::Capture([&] {
+                if (!stream || name != names.at(finished) ||
+                    stream->Tell() != sizes.at(finished))
+                    internal::InvalidState("Incomplete file");
+                auto closing = std::move(stream);
+                if (fail_second && finished == 1)
+                    throw milvus::SegcoreError(milvus::StorageTransientError,
+                                               "injected close failure");
+                closing->Close();
+                ++finished;
+            });
+        }
+    };
+
+    auto state = StartRecording<int64_t>();
+    auto writer =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
+    ASSERT_TRUE(writer->Finish(nullptr));
+    state->emit = EmitPayload;
+    const auto emit = [&](WriteDirectory& directory) {
+        // This fixture uses Capture for both callbacks, so its native codes
+        // are Milvus errors. Stop the synchronous sink on the first failure.
+        const auto check = [](const auto& result) {
+            if (!result)
+                throw milvus::SegcoreError(
+                    static_cast<milvus::ErrorCode>(result.error().NativeCode()),
+                    std::string(result.error().Message()));
+        };
+        const auto sink = [&](inverted::ComponentKind kind,
+                              const internal::ComponentProducer& produce) {
+            auto name = names.at(static_cast<size_t>(kind));
+            auto file = directory.CreateOutput(name, nullptr);
+            check(file);
+            produce(file->output);
+            check(directory.FinishOutput(name, nullptr));
+        };
+        return EmitComponents(*writer, sink, nullptr);
+    };
+
+    Outputs partial;
+    partial.fail_second = true;
+    auto failure = emit(partial);
+    ASSERT_FALSE(failure);
+    EXPECT_EQ(failure.error().Code(), ErrorCode::TransientStorage);
+    EXPECT_EQ(failure.error().NativeCode(), milvus::StorageTransientError);
+    EXPECT_EQ(partial.created, 2);
+    EXPECT_EQ(partial.finished, 1);
+    EXPECT_FALSE(partial.stream);
+    EXPECT_TRUE(writer->IsUsable());
+
+    Outputs retry;
+    ASSERT_TRUE(emit(retry));
+    EXPECT_EQ(retry.created, names.size());
+    EXPECT_EQ(retry.finished, names.size());
+    EXPECT_FALSE(retry.stream);
+    EXPECT_TRUE(std::move(*writer).IntoIndex(nullptr));
 }
 
 TEST(Directory, SameBuildAndBackendAcrossLayouts) {

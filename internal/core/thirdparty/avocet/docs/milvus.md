@@ -36,7 +36,8 @@ QueryNode                   ▼
 
 The example uses one immutable file per index. For a
 [directory](api.md#directories), the publisher provides a fresh output per
-logical name and commits all objects before publishing the set. If loading
+logical name. It can close a stream in `FinishOutput` and release that
+file's buffers. It commits all objects before publishing the set. If loading
 requires a storage layout selector, persist it with the file mapping in
 the host publication record (for example, a manifest) and carry it in the
 load request. The loader constructs an `IndexFile` or a `ReadDirectory`

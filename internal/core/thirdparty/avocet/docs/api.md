@@ -599,9 +599,15 @@ stream. Keep physical paths and the choice of layout in the host.
   positional reads and, for asynchronous open, asynchronous positional
   reads. It must retain its storage even after the directory is released.
 - `WriteDirectory::CreateOutput(name, context)` returns `Result<OutputFile>`.
-  Provide a fresh stream starting at offset zero, valid until `WriteTo`
-  returns. Reject duplicate names. Use one envelope mode for the set
-  and a separate [file key](#filekey) for each encrypted file.
+  Provide a fresh stream starting at offset zero. Reject duplicate names.
+  Use one envelope mode for the set and a separate [file key](#filekey)
+  for each encrypted file.
+- `WriteDirectory::FinishOutput(name, context)` returns `Result<void>`.
+  Avocet calls this once per completed file after recording its byte count.
+  The borrow ends when the callback starts. The host may close the
+  stream and free its buffers immediately or defer closing until commit.
+  A failed callback fails the attempt. If writing stops before the callback,
+  keep the stream alive until `WriteTo` returns and then discard it.
 - `WrittenDirectory::files` lists the logical name, stored byte count and
   encryption flag of each file. `metadata` applies to the index as a whole.
   Close and commit all streams before publishing the complete set and
@@ -610,7 +616,8 @@ stream. Keep physical paths and the choice of layout in the host.
 Both public write overloads return `NotImplemented` after preflight,
 before touching host outputs. The [directory tests](../tests/inverted/directory_test.cpp)
 pass recording sinks directly to the writer implementation and use a test
-reader for the resulting buffers. The filenames and byte ranges are fixtures.
+reader for the resulting buffers. One test sink exercises the directory
+callbacks with a single open stream at a time. Filenames and ranges are fixtures.
 A public `WriteTo` to `Open` round trip requires the production codec.
 
 ### FileKey
