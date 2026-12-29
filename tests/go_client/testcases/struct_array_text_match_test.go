@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 	client "github.com/milvus-io/milvus/client/v3/milvusclient"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/go_client/common"
 	hp "github.com/milvus-io/milvus/tests/go_client/testcases/helper"
 )
@@ -246,13 +247,75 @@ func stmCompactAndWait(t *testing.T, ctx CtxT, mc MC, collName string) {
 	t.Helper()
 	compID, err := mc.Compact(ctx, client.NewCompactOption(collName))
 	common.CheckErr(t, err, true)
-	require.Eventually(t, func() bool {
-		state, err := mc.GetCompactionState(ctx, client.NewGetCompactionStateOption(compID))
-		return err == nil && state == entity.CompactionStateCompleted
-	}, 2*time.Minute, time.Second, "compaction %d did not complete", compID)
-	plans, perr := mc.GetService().GetCompactionStateWithPlans(ctx, &milvuspb.GetCompactionPlansRequest{CompactionID: compID})
-	if perr == nil && plans != nil && plans.GetStatus().GetCode() == 0 {
-		t.Logf("compaction %d completed on %s with %d merge plans: %v", compID, collName, len(plans.GetMergeInfos()), plans.GetMergeInfos())
+	if compID == -1 {
+		t.Skipf("no eligible segments for manual compaction on %s", collName)
+	}
+	stmWaitForCompaction(t, ctx, mc, collName, compID)
+}
+
+func stmWaitForCompaction(t *testing.T, ctx CtxT, mc MC, collName string, compID int64) {
+	t.Helper()
+	require.Positive(t, compID)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	// Completed also covers failed and timed-out plans. The SDK state alone loses these counts.
+	req := &milvuspb.GetCompactionStateRequest{CompactionID: compID}
+	var state *milvuspb.GetCompactionStateResponse
+	for {
+		var err error
+		state, err = mc.GetService().GetCompactionState(ctx, req)
+		common.CheckErr(t, merr.CheckRPCCall(state, err), true)
+		if state.GetState() == commonpb.CompactionState_Completed {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("compaction %d did not complete: %v, last state: %v", compID, ctx.Err(), state)
+		case <-time.After(time.Second):
+		}
+	}
+	require.Zero(t, state.GetFailedPlanNo(), "compaction %d: %v", compID, state)
+	require.Zero(t, state.GetTimeoutPlanNo(), "compaction %d: %v", compID, state)
+	require.Positive(t, state.GetCompletedPlanNo(), "compaction %d: %v", compID, state)
+
+	plans, err := mc.GetCompactionPlans(ctx, client.NewGetCompactionPlansOption(compID))
+	common.CheckErr(t, err, true)
+	require.Equal(t, entity.CompactionStateCompleted, plans.State)
+	require.Len(t, plans.Plans, int(state.GetCompletedPlanNo()))
+	var sources, targets []int64
+	for _, plan := range plans.Plans {
+		require.NotEmpty(t, plan.Targets, "compaction %d produced no segment: %+v", compID, plan)
+		sources = append(sources, plan.Sources...)
+		for _, id := range plan.Targets {
+			require.Positive(t, id, "compaction %d: invalid output segment", compID)
+			targets = append(targets, id)
+		}
+	}
+
+	// QueryCoord exposes loaded segments in the current serving target.
+	for {
+		segments, err := mc.ListQuerySegments(ctx, client.NewListQuerySegmentsOption(collName))
+		common.CheckErr(t, err, true)
+		loaded := make(map[int64]bool, len(segments))
+		for _, segment := range segments {
+			loaded[segment.SegmentID] = segment.State == commonpb.SegmentState_Sealed
+		}
+		ready := true
+		for _, id := range targets {
+			ready = ready && loaded[id]
+		}
+		for _, id := range sources {
+			ready = ready && !loaded[id]
+		}
+		if ready {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("compaction %d: sources=%v targets=%v loaded=%v: %v", compID, sources, targets, loaded, ctx.Err())
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -433,8 +496,10 @@ func TestStructArrayTextMatchCoreLifecycle(t *testing.T) {
 	stmFlushAndWait(t, ctx, mc, collName)
 	t.Run("all_sealed", func(t *testing.T) { verifyStage(t, "all_sealed", 7) })
 
-	stmCompactAndWait(t, ctx, mc, collName)
-	t.Run("compacted", func(t *testing.T) { verifyStage(t, "compacted", 7) })
+	t.Run("compacted", func(t *testing.T) {
+		stmCompactAndWait(t, ctx, mc, collName)
+		verifyStage(t, "compacted", 7)
+	})
 
 	common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
 	loadTask2, err := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
@@ -940,7 +1005,7 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 			}))
 		common.CheckErr(t, err, true)
 
-		checkEvo := func(stage string) {
+		checkEvo := func(t *testing.T, stage string) {
 			time.Sleep(500 * time.Millisecond)
 			pks, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))`)
 			require.ElementsMatch(t, []int64{4}, pks, stage)
@@ -949,14 +1014,16 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 			pks, _ = stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, $[body] IS NULL)`)
 			require.ElementsMatch(t, []int64{1, 3, 5}, pks, stage)
 		}
-		checkEvo("growing_post_add")
+		checkEvo(t, "growing_post_add")
 		stmFlushAndWait(t, ctx, mc, collName)
-		checkEvo("sealed_post_add")
-		stmCompactAndWait(t, ctx, mc, collName)
-		checkEvo("compacted_post_add")
+		checkEvo(t, "sealed_post_add")
+		t.Run("compacted_post_add", func(t *testing.T) {
+			stmCompactAndWait(t, ctx, mc, collName)
+			checkEvo(t, "compacted_post_add")
+		})
 		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
 		stmLoadAndWait(t, ctx, mc, collName)
-		checkEvo("reloaded_post_add")
+		checkEvo(t, "reloaded_post_add")
 	})
 
 	t.Run("whole_struct_absent_via_add_struct_field", func(t *testing.T) {
@@ -996,7 +1063,9 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 			}))
 		common.CheckErr(t, err, true)
 		stmFlushAndWait(t, ctx, mc, collName)
-		stmCompactAndWait(t, ctx, mc, collName)
+		t.Run("compacted", func(t *testing.T) {
+			stmCompactAndWait(t, ctx, mc, collName)
+		})
 		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
 		stmLoadAndWait(t, ctx, mc, collName)
 
@@ -3313,22 +3382,22 @@ func TestStructArrayTextMatchProbe_SingleSegment32kCrossBatch(t *testing.T) {
 				return ierr == nil && descIdx.TotalRows > 0 && descIdx.PendingIndexRows == 0 && descIdx.IndexedRows >= descIdx.TotalRows
 			}, 2*time.Minute, time.Second, "index on %s did not finish before compaction", idxField)
 		}
-		require.Eventually(t, func() bool {
+		deadline := time.Now().Add(3 * time.Minute)
+		for maxSegRows < totalRows {
+			require.True(t, time.Now().Before(deadline), "manual compaction did not merge %d rows: %s", totalRows, segDesc)
 			compID, cerr := mc.Compact(ctx, client.NewCompactOption(collName))
 			if cerr != nil {
 				t.Logf("manual compact retryable error: %v", cerr)
-				return false
+			} else if compID != -1 {
+				stmWaitForCompaction(t, ctx, mc, collName, compID)
 			}
-			if compID > 0 {
-				require.Eventually(t, func() bool {
-					state, serr := mc.GetCompactionState(ctx, client.NewGetCompactionStateOption(compID))
-					return serr == nil && state == entity.CompactionStateCompleted
-				}, 2*time.Minute, time.Second, "compaction %d did not complete", compID)
-			}
+			// A background merge may have already taken the eligible inputs.
 			totalSegRows, maxSegRows, segDesc = stmDeepSegmentSummary(t, ctx, mc, collName)
 			t.Logf("32k compaction attempt (compID=%d): totalRows=%d maxSegRows=%d [%s]", compID, totalSegRows, maxSegRows, segDesc)
-			return maxSegRows >= totalRows
-		}, 3*time.Minute, 2*time.Second, "manual compaction did not merge flushed segments into a single %d-row segment", totalRows)
+			if maxSegRows < totalRows {
+				time.Sleep(2 * time.Second)
+			}
+		}
 		t.Logf("32k compacted segments: totalRows=%d maxSegRows=%d totalElems=%d [%s]", totalSegRows, maxSegRows, cumElem, segDesc)
 		// Reload so QueryNode serves queries from the newly compacted single segment.
 		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
