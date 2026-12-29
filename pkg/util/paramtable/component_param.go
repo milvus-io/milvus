@@ -1198,7 +1198,7 @@ Not settable through /management/config/alter. Watch milvus_admin_auth_total.`,
 	p.FeatureUsageEnabled = ParamItem{
 		Key:          "common.security.featureUsageEnabled",
 		Version:      "3.0.1",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc: `Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
 management port. The endpoint requires HTTP Basic Auth as root. See
 docs/design-docs/design_docs/20260902-feature-usage-reporting.md.`,
@@ -4947,7 +4947,7 @@ type queryNodeConfig struct {
 	MmapScalarField                     ParamItem `refreshable:"false"`
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
-	MmapWriteback                       ParamItem `refreshable:"false"`
+	MmapWriteback                       ParamItem `refreshable:"true"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -6020,7 +6020,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Key:          "queryNode.mmap.writeback",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Enable fdatasync after writing each mmap field data file with buffered I/O.",
+		Doc:          "Call fdatasync when finishing each buffered mmap field data file. Each mmap writer reads this setting once when created.",
 		Export:       false,
 	}
 	p.MmapWriteback.Init(base.mgr)
@@ -10367,13 +10367,14 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
-	PKIndexMemTableSize        ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+	PKIndexEnabled                 ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
+	PKIndexMemTableSize            ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10551,7 +10552,7 @@ If the operation exceeds this timeout, it will be canceled.`,
 	p.WALBalancerNodeLostGracePeriod = ParamItem{
 		Key:          "streaming.walBalancer.nodeLostGracePeriod",
 		Version:      "3.0.2",
-		Doc:          "Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.",
+		Doc:          "Minimum wait after losing the previous writer's session without a confirmed seal. Recovery overlaps this wait. Promotion skips it only for Pulsar exclusive or exclusiveWithFencing. Shared Pulsar, other backends and unknown targets retain the wait. Set to 0 to disable.",
 		DefaultValue: "5s",
 		Export:       true,
 	}
@@ -10871,6 +10872,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Export:       true,
 	}
 	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
+	p.PKIndexManifestRefreshInterval = ParamItem{
+		Key:          "streaming.pkindex.manifestRefreshInterval",
+		Version:      "3.0.0",
+		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
+		DefaultValue: "60s",
+		Export:       false,
+	}
+	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

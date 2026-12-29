@@ -54,11 +54,27 @@ type fieldResource struct {
 	oracle   *oracleRuntime
 	coverage schemaRefresh
 }
+
+// Only live views retain a resolution. The fields themselves can outlive
+// this identity when another schema or load scope shares their statistics.
+type bindingKey struct {
+	schemaVersion   int32
+	loadInfoVersion uint64
+}
+
+type resolvedBinding struct {
+	fields []*fieldResource
+	refs   int
+}
+
 type viewBinding struct {
-	runtime  *Runtime
-	meta     *viewpb.QueryViewMeta
-	fields   []*fieldResource
-	resolved bool
+	boundKey       bindingKey
+	hasBoundKey    bool
+	pendingBarrier bool
+	runtime        *Runtime
+	meta           *viewpb.QueryViewMeta
+	fields         []*fieldResource
+	resolved       bool
 }
 
 func (r *Runtime) BindView(meta *viewpb.QueryViewMeta) queryresource.QueryViewResource {
@@ -88,6 +104,9 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	if closed {
 		return context.Canceled
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	targetVersion := qviews.FromProtoDataVersion(b.meta.GetVersion().GetDataVersion())
 	targetRequired := b.meta.GetRequiredStreamingVersion()
 	if floor.GTE(targetVersion) {
@@ -101,6 +120,51 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	if sealCoverageKnown && appliedSealedVersion < targetRequired {
 		return nodescheduler.ErrDelay
 	}
+	key := bindingKey{schemaVersion: b.meta.GetSchemaVersion(), loadInfoVersion: b.meta.GetLoadInfoVersion()}
+	if b.fields == nil && key.loadInfoVersion > 0 {
+		b.acquireActive(key)
+	}
+	// A non-nil empty slice is a resolved collection without BM25 fields.
+	// Retain acquired references across advance retries, including ErrDelay.
+	if b.fields == nil || !fieldsReady(b.fields) {
+		return b.prepareSnapshot(ctx, base, targetVersion, targetRequired, key, loadInfo)
+	}
+	return b.finish(ctx, base.ResourceEventBarrier, targetVersion, targetRequired, key)
+}
+
+func fieldsReady(fields []*fieldResource) bool {
+	for _, field := range fields {
+		if field.oracle == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *viewBinding) acquireActive(key bindingKey) {
+	r := b.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	spec := r.bindings[key]
+	if spec == nil || !fieldsReady(spec.fields) {
+		return
+	}
+	for _, field := range spec.fields {
+		if r.fields[field.key] != field {
+			return
+		}
+	}
+	b.fields = make([]*fieldResource, 0, len(spec.fields))
+	for _, field := range spec.fields {
+		field.refs++
+		b.fields = append(b.fields, field)
+	}
+	spec.refs++
+	b.boundKey, b.hasBoundKey = key, true
+}
+
+func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannelWALView, targetVersion qviews.DataVersion, targetRequired int64, key bindingKey, loadInfo queryresource.LoadInfoProvider) error {
+	r := b.runtime
 	if base.CaptureQueryView == nil && base.CaptureQueryViewWithContext == nil {
 		return merr.WrapErrServiceInternalMsg("BM25 preparation has no WAL snapshot provider")
 	}
@@ -182,6 +246,8 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 			r.mu.Unlock()
 			return context.Canceled
 		}
+		b.fields = make([]*fieldResource, 0, len(keys))
+		b.pendingBarrier = base.ResourceEventBarrier != nil
 		for _, key := range keys {
 			field := r.fields[key]
 			if field == nil {
@@ -249,15 +315,35 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 			}
 		}
 	}
+	return b.finish(ctx, base.ResourceEventBarrier, stage.version, targetRequired, key)
+}
+
+func (b *viewBinding) finish(ctx context.Context, barrier func(context.Context) error, target qviews.DataVersion, targetRequired int64, key bindingKey) error {
 	// Shared fields may still be receiving events already covered by the new
 	// field's snapshot. Drain that prefix before publishing this binding as ready.
-	if base.ResourceEventBarrier != nil {
-		if err := base.ResourceEventBarrier(ctx); err != nil {
+	if b.pendingBarrier {
+		if err := barrier(ctx); err != nil {
 			return err
 		}
+		b.pendingBarrier = false
 	}
-	if err := b.advance(ctx, stage.version, targetRequired); err != nil {
+	if err := b.advance(ctx, target, targetRequired); err != nil {
 		return err
+	}
+	r := b.runtime
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return context.Canceled
+	}
+	if key.loadInfoVersion > 0 && !b.hasBoundKey {
+		spec := r.bindings[key]
+		if spec == nil {
+			spec = &resolvedBinding{fields: slices.Clone(b.fields)}
+			r.bindings[key] = spec
+		}
+		spec.refs++
+		b.boundKey, b.hasBoundKey = key, true
 	}
 	b.resolved = true
 	return nil
@@ -290,6 +376,15 @@ func (b *viewBinding) Release() {
 	r.prepareMu.Lock()
 	defer r.prepareMu.Unlock()
 	r.mu.Lock()
+	if b.hasBoundKey {
+		if spec := r.bindings[b.boundKey]; spec != nil {
+			spec.refs--
+			if spec.refs == 0 {
+				delete(r.bindings, b.boundKey)
+			}
+		}
+		b.hasBoundKey = false
+	}
 	var retired []*oracleRuntime
 	for _, field := range b.fields {
 		field.refs--
@@ -300,6 +395,7 @@ func (b *viewBinding) Release() {
 			}
 		}
 	}
+	b.fields = nil
 	r.mu.Unlock()
 	for _, oracle := range retired {
 		oracle.Close()

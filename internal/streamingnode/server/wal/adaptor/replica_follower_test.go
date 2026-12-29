@@ -689,7 +689,7 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 					defer func() { require.True(t, lost.Load()) }()
 				}
 				var listSegments *mockey.Mocker
-				writer, err = ro.Promote(ctx, channel, func(ctx context.Context) error {
+				writer, err = ro.Promote(ctx, channel, func(ctx context.Context, _ message.WALName) error {
 					// This PChannel has no segments. Count catalog reads after staging
 					// to distinguish adoption from recovery at the claimed checkpoint.
 					listSegments = mockey.Mock(mockey.GetMethod(resource.Resource().StreamingNodeCatalog(), "ListSegmentAssignment")).Return(nil, nil).Build()

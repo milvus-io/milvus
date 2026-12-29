@@ -62,13 +62,10 @@ pub extern "C" fn tantivy_set_analyzer_options(params: *const c_char) -> RustRes
     init_log();
     let json_str = unsafe { c_str_to_str(params).to_string() };
 
+    // Runtime updates include operator paths and dictionary download URLs.
+    // Report the validation error without echoing the entire settings object.
     set_options(&json_str).map_or_else(
-        |e| {
-            RustResult::from_binding_error_msg(
-                &e,
-                format!("set analyzer option failed: {}, params: {}", e, json_str),
-            )
-        },
+        |e| RustResult::from_binding_error_msg(&e, format!("set analyzer option failed: {e}")),
         |_| RustResult::from_success(),
     )
 }

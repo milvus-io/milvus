@@ -130,6 +130,9 @@ MakeStorageProperties(const LoonProperties* c_properties) {
                 *properties, prop.key, prop.value, true);
         }
     }
+    // Manifest readers honor the snapshot embedded in each ColumnGroupFile;
+    // do not inherit a collection-level snapshot_id override.
+    properties->erase(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
     return properties;
 }
 

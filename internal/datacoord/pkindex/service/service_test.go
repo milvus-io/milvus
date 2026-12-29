@@ -376,3 +376,27 @@ func TestValidFlush(t *testing.T) {
 	require.NoError(t, merr.CheckRPCCall(resp, err))
 	assert.Equal(t, "by-dev-dml_0_449v0", resp.GetManifest().GetVchannel())
 }
+
+func TestGetRecoveryManifestsAllowCache(t *testing.T) {
+	s, p, _ := newService()
+	ctx := context.Background()
+	p.AssignPChannel(pch, 1)
+
+	_, err := s.CommitFlush(ctx, flushReq(vch, 1, 7, 10))
+	require.NoError(t, err)
+	assert.Equal(t, 0, p.MultiLoadCalls)
+
+	cachedReq := getReq(vch)
+	cachedReq.AllowCache = true
+	resp, err := s.GetRecoveryManifests(ctx, cachedReq)
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Len(t, resp.GetEntries(), 1)
+	assert.True(t, resp.GetEntries()[0].GetFound())
+	assert.EqualValues(t, 1, resp.GetEntries()[0].GetPointer().GetVersion())
+	assert.Equal(t, 0, p.MultiLoadCalls, "AllowCache=true must serve committed pointer from cache without etcd MultiLoad")
+
+	strongReq := getReq(vch)
+	resp, err = s.GetRecoveryManifests(ctx, strongReq)
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	assert.Equal(t, 1, p.MultiLoadCalls, "AllowCache=false must read strongly from MetaStore")
+}

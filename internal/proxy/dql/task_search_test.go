@@ -116,7 +116,7 @@ func TestAppendFinalSearchChunkPreservesOrderAndAppliesOffset(t *testing.T) {
 	}
 
 	for _, chunk := range chunks {
-		_, err := appendFinalSearchChunk(output, chunk, seenPerQuery, 1, 2, 2, newSearchScoreInfo(metric.L2, false), false)
+		_, err := appendFinalSearchChunk(output, chunk, seenPerQuery, 1, 2, 2, newSearchScoreInfo(metric.L2, false), false, 0, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 		require.NoError(t, err)
 	}
 
@@ -149,7 +149,7 @@ func TestAppendFinalSearchChunkRejectsMalformedShape(t *testing.T) {
 			case "hit_count":
 				chunk.Topks[0] = 2
 			}
-			_, err := appendFinalSearchChunk(output, chunk, seen, 0, 1, 1, newSearchScoreInfo(metric.IP, false), false)
+			_, err := appendFinalSearchChunk(output, chunk, seen, 0, 1, 1, newSearchScoreInfo(metric.IP, false), false, 0, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 			require.ErrorIs(t, err, merr.ErrServiceInternal)
 			require.Empty(t, output.GetScores())
 		})

@@ -59,6 +59,10 @@ class SealedIndexLoader {
         return caps_;
     }
     bool
+    HasIncompatibleJsonProjectionValidity() const noexcept {
+        return incompatible_json_projection_validity_;
+    }
+    bool
     IsSkipped() const noexcept {
         return skipped_incompatible_nested_;
     }
@@ -85,6 +89,7 @@ class SealedIndexLoader {
     index::IndexFamily family_;
     DataType value_type_{DataType::NONE};
     index::ReaderCaps caps_;
+    bool incompatible_json_projection_validity_{false};
 
     struct IndexLoadInfo {
         bool enable_mmap;
