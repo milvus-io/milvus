@@ -4642,9 +4642,7 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 						if nativeJSON {
 							row[fieldDataList[j].GetFieldName()] = json.RawMessage(raw)
 							jsonFieldNames[fieldDataList[j].GetFieldName()] = struct{}{}
-							// json.Valid accepts invalid UTF-8, which the encoder
-							// would replace with U+FFFD without saying so
-							if !json.Valid(raw) || !utf8.Valid(raw) {
+							if !validJSONDocument(raw) {
 								jsonAllValid = false
 							}
 						} else {
@@ -4805,6 +4803,11 @@ func setQueryElementOffsets(rows []map[string]interface{}, elementIndices []*mil
 	return nil
 }
 
+// json.Valid accepts invalid UTF-8, which the encoder would replace with U+FFFD.
+func validJSONDocument(raw []byte) bool {
+	return json.Valid(raw) && utf8.Valid(raw)
+}
+
 // jsonFieldsToStrings turns the named fields back into their textual form.
 func jsonFieldsToStrings(rows []map[string]interface{}, fields map[string]struct{}) {
 	for _, row := range rows {
@@ -4862,12 +4865,32 @@ func buildSearchAggregationRespData(results *schemapb.SearchResultData, enableIn
 		return nil, merr.WrapErrServiceInternalMsg("search_aggregation agg_topks sum %d does not match bucket count %d", total, len(pbBuckets))
 	}
 
+	renderer := aggResponseRenderer{
+		enableInt64: enableInt64,
+		pkFieldName: DefaultPrimaryFieldName,
+		jsonFields:  typeutil.NewSet[int64](),
+	}
+	for _, field := range collectionSchema.GetFields() {
+		if field.GetIsPrimaryKey() {
+			renderer.pkFieldName = field.GetName()
+		}
+		if field.GetDataType() == schemapb.DataType_JSON {
+			renderer.jsonFields.Insert(field.GetFieldID())
+		}
+	}
+	if len(renderer.jsonFields) > 0 && paramtable.Get().HTTPCfg.NativeJSONResponse.GetAsBool() {
+		renderer.nativeJSON = renderer.validJSONHits(pbBuckets)
+		if !renderer.nativeJSON {
+			mlog.RatedWarn(context.TODO(), 1, "invalid JSON in aggregation hit, returning JSON fields as strings for this response")
+		}
+	}
+
 	output := make([]gin.H, 0, len(aggTopks))
 	offset := 0
 	for _, topk := range aggTopks {
 		buckets := make([]gin.H, 0, int(topk))
 		for i := int64(0); i < topk; i++ {
-			bucket, err := buildAggBucketResp(pbBuckets[offset], enableInt64, collectionSchema)
+			bucket, err := renderer.buildAggBucketResp(pbBuckets[offset])
 			if err != nil {
 				return nil, err
 			}
@@ -4879,20 +4902,46 @@ func buildSearchAggregationRespData(results *schemapb.SearchResultData, enableIn
 	return output, nil
 }
 
-func buildAggBucketResp(pb *schemapb.AggBucket, enableInt64 bool, collectionSchema *schemapb.CollectionSchema) (gin.H, error) {
+type aggResponseRenderer struct {
+	enableInt64 bool
+	pkFieldName string
+	jsonFields  typeutil.Set[int64]
+	nativeJSON  bool
+}
+
+// Choose one representation for the entire response, including hits in other
+// queries and nested groups. A legacy row can contain malformed JSON bytes.
+func (r *aggResponseRenderer) validJSONHits(buckets []*schemapb.AggBucket) bool {
+	for _, bucket := range buckets {
+		for _, hit := range bucket.GetHits() {
+			for _, field := range hit.GetFields() {
+				if v, ok := field.GetValue().(*schemapb.AggHitField_BytesVal); ok &&
+					r.jsonFields.Contain(field.GetFieldId()) && !validJSONDocument(v.BytesVal) {
+					return false
+				}
+			}
+		}
+		if !r.validJSONHits(bucket.GetSubGroups()) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *aggResponseRenderer) buildAggBucketResp(pb *schemapb.AggBucket) (gin.H, error) {
 	if pb == nil {
 		return nil, merr.WrapErrServiceInternalMsg("search_aggregation bucket is nil")
 	}
 	bucket := gin.H{
-		"key":       buildAggBucketKeyResp(pb.GetKey(), enableInt64),
-		"count":     formatRESTInt64(pb.GetCount(), enableInt64),
-		"metrics":   buildAggMetricsResp(pb.GetMetrics(), enableInt64),
-		"hits":      buildAggHitsResp(pb.GetHits(), enableInt64, collectionSchema),
+		"key":       buildAggBucketKeyResp(pb.GetKey(), r.enableInt64),
+		"count":     formatRESTInt64(pb.GetCount(), r.enableInt64),
+		"metrics":   buildAggMetricsResp(pb.GetMetrics(), r.enableInt64),
+		"hits":      r.buildAggHitsResp(pb.GetHits()),
 		"subGroups": []gin.H{},
 	}
 	subGroups := make([]gin.H, 0, len(pb.GetSubGroups()))
 	for _, sub := range pb.GetSubGroups() {
-		subGroup, err := buildAggBucketResp(sub, enableInt64, collectionSchema)
+		subGroup, err := r.buildAggBucketResp(sub)
 		if err != nil {
 			return nil, err
 		}
@@ -4930,16 +4979,15 @@ func buildAggMetricsResp(metrics map[string]*schemapb.MetricValue, enableInt64 b
 	return resp
 }
 
-func buildAggHitsResp(hits []*schemapb.AggHit, enableInt64 bool, collectionSchema *schemapb.CollectionSchema) []gin.H {
+func (r *aggResponseRenderer) buildAggHitsResp(hits []*schemapb.AggHit) []gin.H {
 	resp := make([]gin.H, 0, len(hits))
-	pkFieldName := getRESTPrimaryFieldName(collectionSchema)
 	for _, hit := range hits {
 		if hit == nil {
 			resp = append(resp, gin.H{})
 			continue
 		}
 		row := gin.H{
-			pkFieldName:        aggHitPKToRESTAny(hit, enableInt64),
+			r.pkFieldName:      aggHitPKToRESTAny(hit, r.enableInt64),
 			HTTPReturnDistance: hit.GetScore(),
 		}
 		for _, field := range hit.GetFields() {
@@ -4950,23 +4998,11 @@ func buildAggHitsResp(hits []*schemapb.AggHit, enableInt64 bool, collectionSchem
 			if fieldName == "" {
 				fieldName = strconv.FormatInt(field.GetFieldId(), 10)
 			}
-			row[fieldName] = aggHitFieldValueToRESTAny(field, enableInt64)
+			row[fieldName] = r.aggHitFieldValueToRESTAny(field)
 		}
 		resp = append(resp, row)
 	}
 	return resp
-}
-
-func getRESTPrimaryFieldName(collectionSchema *schemapb.CollectionSchema) string {
-	if collectionSchema == nil {
-		return DefaultPrimaryFieldName
-	}
-	for _, field := range collectionSchema.GetFields() {
-		if field.GetIsPrimaryKey() {
-			return field.GetName()
-		}
-	}
-	return DefaultPrimaryFieldName
 }
 
 func formatRESTInt64(v int64, enableInt64 bool) interface{} {
@@ -5024,13 +5060,13 @@ func aggHitPKToRESTAny(pb *schemapb.AggHit, enableInt64 bool) interface{} {
 	}
 }
 
-func aggHitFieldValueToRESTAny(pb *schemapb.AggHitField, enableInt64 bool) interface{} {
+func (r *aggResponseRenderer) aggHitFieldValueToRESTAny(pb *schemapb.AggHitField) interface{} {
 	if pb == nil {
 		return nil
 	}
 	switch v := pb.GetValue().(type) {
 	case *schemapb.AggHitField_IntVal:
-		return formatRESTInt64(v.IntVal, enableInt64)
+		return formatRESTInt64(v.IntVal, r.enableInt64)
 	case *schemapb.AggHitField_BoolVal:
 		return v.BoolVal
 	case *schemapb.AggHitField_FloatVal:
@@ -5040,6 +5076,12 @@ func aggHitFieldValueToRESTAny(pb *schemapb.AggHitField, enableInt64 bool) inter
 	case *schemapb.AggHitField_StringVal:
 		return v.StringVal
 	case *schemapb.AggHitField_BytesVal:
+		if r.jsonFields.Contain(pb.GetFieldId()) {
+			if r.nativeJSON {
+				return json.RawMessage(v.BytesVal)
+			}
+			return string(v.BytesVal)
+		}
 		return v.BytesVal
 	default:
 		return nil
