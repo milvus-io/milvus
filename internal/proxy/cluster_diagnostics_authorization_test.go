@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	mhttp "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/proxy/connection"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -171,18 +173,65 @@ var consoleMetricsPaths = []string{
 	mhttp.DNSyncTasksPath, mhttp.DNSegmentsPath, mhttp.DNChannelsPath,
 }
 
-// The console reaches the same cluster-wide data as GetMetrics, and any of
-// these routes can pick another metrics action through its query string. With
-// the management gate off, the console admits every authenticated user, so
-// each route needs the cluster admin grant itself.
+// consoleListingEntries maps the console routes that report the entries of
+// every user (connected clients, slow queries) to markers of entries recorded
+// for two different users. An allowed caller sees both; a refused one sees
+// neither, not even its own.
+var consoleListingEntries = map[string][]string{
+	mhttp.ClusterClientsPath: {"listing-reader-host", "listing-tenant-b-host"},
+	mhttp.SlowQueryPath:      {"listing_reader_records", "listing_tenant_b_records", "owner == 'tenant_b'"},
+}
+
+// consoleAdminPaths are the console routes that need a cluster admin grant.
+func consoleAdminPaths() []string {
+	return append(append([]string{}, consoleMetricsPaths...), mhttp.ClusterClientsPath, mhttp.SlowQueryPath)
+}
+
+// The console routes that read coordinator metrics reach the same cluster-wide
+// data as GetMetrics, and all but /_cluster/info forward their query string,
+// which can pick another metrics action; the connected clients and slow query
+// routes report every user's entries. With the management gate off, the
+// console admits every authenticated user, so each route needs the cluster
+// admin grant itself.
 func TestConsoleMetricsRequireClusterAdmin(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	base, _ := setupMetadataPrivileges(t)
 	coord := &diagnosticsCoordinator{metadataPrivilegeCoordinator: base}
-	node := &Proxy{mixCoord: coord, metricsCacheManager: metricsinfo.NewMetricsCacheManager()}
+	node := &Proxy{
+		mixCoord:            coord,
+		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+		// No TTL: an expiring LRU starts a cleanup goroutine that outlives the test.
+		slowQueries: expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, 0),
+	}
 	// Serve /_cluster/info from the cache for the whole test.
 	node.metricsCacheManager.SetRetention(time.Hour)
 	node.metricsCacheManager.UpdateSystemInfoMetrics(&milvuspb.GetMetricsResponse{Status: merr.Success(), Response: `{"nodes_info":[]}`})
+	node.slowQueries.Add(1, &metricsinfo.SlowQuery{User: "reader", Database: "tenant_a", Collection: "listing_reader_records"})
+	node.slowQueries.Add(2, &metricsinfo.SlowQuery{
+		User: "tenant_b_user", Database: "tenant_b", Collection: "listing_tenant_b_records",
+		QueryParams: &metricsinfo.QueryParams{Expr: "owner == 'tenant_b'"},
+	})
+	// The manager is process-wide and has no removal API; a distinct SDK type
+	// keeps these entries from satisfying other tests' assertions.
+	connection.GetManager().Register(context.Background(), 990101,
+		&commonpb.ClientInfo{SdkType: "console-listing-test", User: "reader", Host: "listing-reader-host"})
+	connection.GetManager().Register(context.Background(), 990102,
+		&commonpb.ClientInfo{SdkType: "console-listing-test", User: "tenant_b_user", Host: "listing-tenant-b-host"})
+	requireEntries := func(t *testing.T, path string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", path, w.Body.String())
+		for _, entry := range consoleListingEntries[path] {
+			assert.Contains(t, w.Body.String(), entry, path)
+		}
+	}
+	requireNoData := func(t *testing.T, path string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		assert.NotContains(t, w.Body.String(), "segments", path)
+		assert.NotContains(t, w.Body.String(), "nodes_info", path)
+		for _, entry := range consoleListingEntries[path] {
+			assert.NotContains(t, w.Body.String(), entry, path)
+		}
+	}
 
 	// verified stands in for the metrics port authentication, which stores
 	// the caller it verified under the "username" key.
@@ -220,15 +269,16 @@ func TestConsoleMetricsRequireClusterAdmin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			coord.grantDiagnostics(t, tc.global, tc.coll)
-			for _, path := range consoleMetricsPaths {
+			for _, path := range consoleAdminPaths() {
 				calls := coord.metricsCalls
 				w := serve(tc.verified, path, nil)
-				require.Equal(t, tc.status, w.Code, "%s: %s", path, w.Body.String())
-				if tc.status != http.StatusOK {
-					assert.Equal(t, calls, coord.metricsCalls, "%s: a refused caller must not reach the coordinator", path)
-					assert.NotContains(t, w.Body.String(), "segments")
-					assert.NotContains(t, w.Body.String(), "nodes_info")
+				if tc.status == http.StatusOK {
+					requireEntries(t, path, w)
+					continue
 				}
+				require.Equal(t, tc.status, w.Code, "%s: %s", path, w.Body.String())
+				assert.Equal(t, calls, coord.metricsCalls, "%s: a refused caller must not reach the coordinator", path)
+				requireNoData(t, path, w)
 			}
 		})
 	}
@@ -236,13 +286,27 @@ func TestConsoleMetricsRequireClusterAdmin(t *testing.T) {
 	t.Run("request_cannot_name_the_caller", func(t *testing.T) {
 		coord.grantDiagnostics(t, nil, nil)
 		rootToken := base64.StdEncoding.EncodeToString([]byte(util.UserRoot + util.CredentialSeparator + "Milvus"))
-		for _, path := range consoleMetricsPaths {
+		for _, path := range consoleAdminPaths() {
 			w := serve("no_roles", path, func(req *http.Request) *http.Request {
 				req.Header.Set("Authorization", "Basic "+rootToken)
 				req.Header.Set(util.HeaderAuthorize, rootToken)
 				return req
 			})
 			assert.Equal(t, http.StatusForbidden, w.Code, path)
+			requireNoData(t, path, w)
+		}
+	})
+
+	t.Run("root_bound_to_role", func(t *testing.T) {
+		// With rootShouldBindRole, root needs an admin grant like any other
+		// user, as for GetMetrics.
+		require.NoError(t, Params.Save(Params.CommonCfg.RootShouldBindRole.Key, "true"))
+		t.Cleanup(func() { Params.Save(Params.CommonCfg.RootShouldBindRole.Key, "false") })
+		coord.grantDiagnostics(t, nil, nil)
+		for _, path := range consoleAdminPaths() {
+			w := serve(util.UserRoot, path, nil)
+			assert.Equal(t, http.StatusForbidden, w.Code, path)
+			requireNoData(t, path, w)
 		}
 	})
 
@@ -254,26 +318,27 @@ func TestConsoleMetricsRequireClusterAdmin(t *testing.T) {
 			mhttp.RegisterManagementVerifier(mhttp.VerifierSlotProxy, nil)
 		})
 		coord.grantDiagnostics(t, nil, nil)
-		for _, path := range consoleMetricsPaths {
+		for _, path := range consoleAdminPaths() {
 			// Mounted without the gate's middleware, a route refuses.
-			assert.Equal(t, http.StatusUnauthorized, serve("", path, nil).Code, path)
+			w := serve("", path, nil)
+			assert.Equal(t, http.StatusUnauthorized, w.Code, path)
+			requireNoData(t, path, w)
 			// A request the gate verified as root passes.
-			w := serve("", path, func(req *http.Request) *http.Request {
+			requireEntries(t, path, serve("", path, func(req *http.Request) *http.Request {
 				req.SetBasicAuth(util.UserRoot, "test-only-password")
 				req.Header.Set(mhttp.AdminRequestHeader, "true")
 				decision := mhttp.CheckAdminRequest(req, path, false)
 				require.True(t, decision.Allowed())
 				return decision.AuthenticatedRequest(req)
-			})
-			assert.Equal(t, http.StatusOK, w.Code, path)
+			}))
 		}
 	})
 
 	t.Run("authorization_disabled", func(t *testing.T) {
 		require.NoError(t, Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "false"))
 		t.Cleanup(func() { Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "true") })
-		for _, path := range consoleMetricsPaths {
-			assert.Equal(t, http.StatusOK, serve("", path, nil).Code, path)
+		for _, path := range consoleAdminPaths() {
+			requireEntries(t, path, serve("", path, nil))
 		}
 	})
 }
