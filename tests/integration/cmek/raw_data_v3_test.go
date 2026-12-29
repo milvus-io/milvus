@@ -98,7 +98,7 @@ func (s *RawDataV3Suite) runRawDataCampaign(c rawDataCampaign, baselineField str
 }
 
 type parquetKeySample struct {
-	object inspector.ParquetObjectV3
+	object inspector.ColumnGroupObjectV3
 	raw    []byte
 	edek   string
 	column string

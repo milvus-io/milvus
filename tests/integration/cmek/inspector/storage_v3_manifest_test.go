@@ -113,7 +113,7 @@ func encodeManifestV3(t *testing.T, schema string, records ...map[string]any) []
 func TestManifestV3PreservesEveryColumnGroupAndFile(t *testing.T) {
 	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, manifestV3Fixture()), "root/11")
 	require.NoError(t, err)
-	require.Equal(t, []ParquetObjectV3{
+	require.Equal(t, []ColumnGroupObjectV3{
 		{Path: "root/11/_data/a.parquet", Columns: []string{"0", "1", "100"}, Start: 0, End: 2, Rows: 2},
 		{Path: "root/11/_data/b.parquet", Columns: []string{"0", "1", "100"}, Start: 2, End: 4, Rows: 2},
 		{Path: "root/11/_data/c.parquet", Columns: []string{"101"}, Start: 0, End: 2, Rows: 2},
@@ -353,4 +353,56 @@ func TestManifestV3RejectsInvalidContainer(t *testing.T) {
 		_, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema), "root/11")
 		require.ErrorContains(t, err, "no record")
 	})
+}
+
+func TestManifestV3VortexAndLOBInventory(t *testing.T) {
+	record := manifestV3Fixture()
+	for _, group := range record["column_groups"].([]any) {
+		group.(map[string]any)["format"] = "vortex"
+	}
+	lob := func(name string) map[string]any {
+		return map[string]any{
+			"path": name, "field_id": int64(101), "total_rows": int64(1),
+			"valid_rows": int64(1), "file_size_bytes": int64(1024),
+		}
+	}
+	read := func(names ...string) (*RawObjectsV3, error) {
+		files := []any{}
+		for _, name := range names {
+			files = append(files, lob(name))
+		}
+		record["lob_files"] = files
+		return ParseRawObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/partition/11", "vortex", 101)
+	}
+	objects, err := read()
+	require.NoError(t, err)
+	require.Empty(t, objects.LOBs, "inline-only TEXT")
+	objects, err = read("101/_data/a.vx", "101/_data/b.vx")
+	require.NoError(t, err)
+	require.Len(t, objects.Groups, 4)
+	require.Len(t, objects.LOBs, 2)
+	require.Equal(t, "root/partition/lobs/101/_data/a.vx", objects.LOBs[0].Path)
+	require.Equal(t, "root/partition/lobs/101/_data/b.vx", objects.LOBs[1].Path)
+	for _, bad := range []string{"101/_data/a.vx", "102/_data/b.vx", "../11/_data/c.vx", "101/_data/../_data/b.vx", ""} {
+		objects, err := read("101/_data/a.vx", bad)
+		require.Error(t, err)
+		require.Nil(t, objects)
+	}
+	for _, tc := range []struct {
+		key   string
+		value int64
+	}{
+		{"field_id", 102}, {"total_rows", 0}, {"valid_rows", 2}, {"file_size_bytes", 0},
+	} {
+		bad := lob("101/_data/a.vx")
+		bad[tc.key] = tc.value
+		record["lob_files"] = []any{bad}
+		objects, err = ParseRawObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/partition/11", "vortex", 101)
+		require.ErrorContains(t, err, "invalid LOB", tc.key)
+		require.Nil(t, objects)
+	}
+	record["column_groups"].([]any)[1].(map[string]any)["format"] = "parquet"
+	objects, err = read()
+	require.ErrorContains(t, err, "expected vortex column group")
+	require.Nil(t, objects)
 }
