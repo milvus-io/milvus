@@ -58,6 +58,9 @@ struct DefaultExecutorState {
     // worker is waiting synchronously for I/O.
     const size_t read_threads = std::min<size_t>(query_threads, 4);
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_read;
+    // Match the bounded foreground I/O width, independently of the
+    // callback and slice counts used for stream scratch estimates.
+    std::unique_ptr<folly::CPUThreadPoolExecutor> query_engine;
     // Pools are never replaced. Rebinding does not need the resize lock.
     std::atomic<folly::Executor*> background_id{nullptr};
     std::optional<std::array<size_t, 3>> latest_weights;
@@ -126,6 +129,9 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     auto reads = std::make_unique<folly::CPUThreadPoolExecutor>(
         std::pair{state.read_threads, state.read_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QREAD_"));
+    auto engines = std::make_unique<folly::CPUThreadPoolExecutor>(
+        std::pair{state.read_threads, state.read_threads},
+        std::make_shared<folly::NamedThreadFactory>("SEGC_QENGINE_"));
     // Construction and destruction can block. Synchronize only the
     // final weight update and publication with background pool changes.
     std::lock_guard lock(state.executor_mutex);
@@ -135,6 +141,7 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     if (!commit()) {
         return false;
     }
+    state.query_engine = std::move(engines);
     state.query_read = std::move(reads);
     state.query_load = std::move(query);
     return true;
@@ -143,6 +150,12 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
 folly::Executor::KeepAlive<>
 GetQueryReadExecutor() {
     return folly::getKeepAliveToken(GetDefaultExecutorState().query_read.get());
+}
+
+folly::Executor::KeepAlive<>
+GetQueryEngineExecutor() {
+    return folly::getKeepAliveToken(
+        GetDefaultExecutorState().query_engine.get());
 }
 
 size_t

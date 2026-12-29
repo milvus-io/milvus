@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 #include <atomic>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
@@ -354,6 +355,39 @@ TEST(LoadCPUQoSTest, Placement) {
         std::getline(comm, name);
         return name;
     };
+    // Saturating every native engine worker must leave both the field
+    // continuation and its leaf read runnable in the parent.
+    {
+        auto engine = ResolveLoadExecutor(GetQueryEngineExecutor(),
+                                          LoadSchedulingPriority::Urgent);
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::array<std::promise<void>, 2> started;
+        std::vector<folly::Future<folly::Unit>> blocked;
+        blocked.reserve(started.size());
+        auto unblock = folly::makeGuard([&] {
+            release.set_value();
+            for (auto& task : blocked) task.wait();
+        });
+        for (auto& ready : started) {
+            blocked.push_back(folly::via(engine.get(), [&, signal = &ready] {
+                EXPECT_EQ(Membership(), parent);
+                EXPECT_TRUE(worker_name().starts_with("SEGC_QENGINE_"));
+                signal->set_value();
+                released.wait();
+            }));
+        }
+        for (auto& ready : started) {
+            ASSERT_EQ(ready.get_future().wait_for(std::chrono::seconds(3)),
+                      std::future_status::ready);
+        }
+        auto field = folly::via(urgent.get(), [] {
+            auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
+            return folly::via(reader.get(), &Membership);
+        });
+        ASSERT_TRUE(field.wait(std::chrono::seconds(3)).isReady());
+        EXPECT_EQ(std::move(field).get(), parent);
+    }
     EXPECT_TRUE(folly::via(urgent.get(), worker_name)
                     .get()
                     .starts_with("SEGC_QALOAD_"));

@@ -39,6 +39,10 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
 folly::Executor::KeepAlive<>
 GetQueryReadExecutor();
 
+// Blocking Knowhere work must not occupy query continuations or leaf I/O.
+folly::Executor::KeepAlive<>
+GetQueryEngineExecutor();
+
 // Count query reads with synchronous workers, even in async V2 loads.
 size_t
 GetQueryReadWorkerLimit();

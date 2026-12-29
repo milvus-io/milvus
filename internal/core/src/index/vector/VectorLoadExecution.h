@@ -29,6 +29,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadScheduling.h"
+#include "storage/AsyncLoadExecutor.h"
 
 namespace milvus::index {
 
@@ -77,7 +78,8 @@ CreateVectorSlot(LegacyIndexSource source,
                            LoadSchedulingPriority::Urgent) {
                 // A priority queue cannot preempt a running background
                 // deserialization. Keep query reloads off a saturated MIDDLE.
-                executor = storage::ResolveLoadExecutor({}, ctx);
+                executor = storage::ResolveLoadExecutor(
+                    storage::GetQueryEngineExecutor(), ctx);
             } else {
                 executor = ThreadPools::GetMiddleLoadExecutor(ctx);
             }

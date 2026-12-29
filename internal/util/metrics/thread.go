@@ -87,6 +87,7 @@ var threadNameGroupRules = []struct {
 	{prefix: "SEGC_IO_", legacyPrefix: "MILVUS_LF_IO", group: "local_file_io"},
 	{prefix: "SEGC_QALOAD_", group: "query_async_load"},
 	{prefix: "SEGC_QREAD_", group: "query_load_read"},
+	{prefix: "SEGC_QENGINE_", group: "query_load_engine"},
 	{prefix: "SEGC_ALOAD_", legacyPrefix: "MILVUS_ASYNC_LO", group: "async_load"},
 	{prefix: "SEGC_LOAD_", legacyPrefix: "MILVUS_LOAD", group: "milvus_load"},
 	{prefix: "SEGC_PFETCH_", legacyPrefix: "MILVUS_PREFETCH", group: "prefetch"},

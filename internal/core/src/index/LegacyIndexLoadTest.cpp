@@ -1997,7 +1997,7 @@ TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
                      [&] { slot->PinAllCells(&query).get(); });
     ASSERT_EQ(pin.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_THROW(pin.get(), std::runtime_error);
-    EXPECT_TRUE(name.starts_with("SEGC_QALOAD_")) << name;
+    EXPECT_TRUE(name.starts_with("SEGC_QENGINE_")) << name;
 }
 
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
