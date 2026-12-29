@@ -741,10 +741,12 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 }
 
 // ReleaseCopyTask drains any in-flight GlobalScheduler callback for t before
-// dropping its worker assignment. If draining reveals that t still needs
-// scheduler polling (for example, CleanupRequired persistence failed on a
-// completed worker reply and kept GetTaskState()==InProgress), it re-enqueues
-// t and skips DropTaskOnWorker so cleanup intent is not lost.
+// dropping its worker assignment. If draining reveals that a completed or
+// lost-worker callback failed to persist CleanupRequired and still needs retry,
+// it re-enqueues t and skips DropTaskOnWorker so cleanup intent is not lost.
+// Restarted Failed tasks whose worker is still running proceed directly to
+// versioned DropTaskOnWorker so DataNode cancels, joins, and cleans up the
+// attempt before clearing NodeId (which atomically sets CleanupRequired).
 func ReleaseCopyTask(scheduler task.GlobalScheduler, cluster session.Cluster, t CopySegmentTask) {
 	if t == nil {
 		return
@@ -752,9 +754,9 @@ func ReleaseCopyTask(scheduler task.GlobalScheduler, cluster session.Cluster, t 
 	if scheduler != nil {
 		scheduler.RemoveTask(t.GetTaskId())
 		// Recheck after draining any in-flight QueryTaskOnWorker callback:
-		// a completed reply whose CleanupRequired persistence failed keeps
-		// GetTaskState() InProgress and must keep polling before worker drop.
-		if t.GetTaskState() == taskcommon.InProgress {
+		// only defer worker drop when a cleanup-admission save actually failed
+		// and needs scheduler retry.
+		if ct, ok := t.(*Task); ok && ct.cleanupSaveRetrying.Load() && t.GetTaskState() == taskcommon.InProgress {
 			scheduler.Enqueue(t)
 			return
 		}

@@ -30,6 +30,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -217,6 +218,9 @@ type Task struct {
 	Task atomic.Pointer[datapb.CopySegmentTask] // Atomic pointer for concurrent access
 	// Keep a failed task in the scheduler until completed-output cleanup is durable.
 	cleanupAdmissionPending atomic.Bool
+	// True only when a completed/lost-worker cleanup-admission save failed and
+	// needs scheduler retry before ReleaseCopyTask may drop the worker.
+	cleanupSaveRetrying atomic.Bool
 	// Serialize scheduler dispatch, polling and teardown of this assignment.
 	attemptMu sync.Mutex
 	// Guarded by attemptMu. On recovery the current build IDs are unknown,
@@ -659,6 +663,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				}
 				t.markTaskAndJobFailed(reason)
 				if t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+					t.cleanupSaveRetrying.Store(true)
 					return // The failed-state save must succeed before releasing the worker.
 				}
 			}
@@ -668,9 +673,11 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			}
 			if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), actions...); err != nil {
 				t.cleanupAdmissionPending.Store(true)
+				t.cleanupSaveRetrying.Store(true)
 				mlog.Warn(t.Ctx, "retry failed copy cleanup after worker loss", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 				return
 			}
+			t.cleanupSaveRetrying.Store(false)
 			t.cleanupAdmissionPending.Store(false)
 			return
 		}
@@ -686,6 +693,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 
 	// Handle task execution failure (resp is guaranteed non-nil here)
 	if resp.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+		t.cleanupSaveRetrying.Store(false)
 		t.cleanupAdmissionPending.Store(false)
 		job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId())
 		reason := resp.GetReason()
@@ -715,6 +723,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 		if !t.GetCleanupRequired() {
 			// Admission failed before cleanup intent was durable. Retry the
 			// completed result; marking Failed here would lose its cleanup plan.
+			t.cleanupSaveRetrying.Store(true)
 			mlog.Warn(t.Ctx, "retry completed copy after cleanup intent persistence failure", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 			return
 		}
@@ -726,10 +735,12 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(t.Ctx, "retrying completed copy metadata installation", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 			return
 		}
+		t.cleanupSaveRetrying.Store(false)
 		t.cleanupAdmissionPending.Store(false)
 		t.markTaskAndJobFailed(fmt.Sprintf("failed to sync segment metadata: %v", err))
 		return
 	}
+	t.cleanupSaveRetrying.Store(false)
 	t.cleanupAdmissionPending.Store(false)
 
 	mlog.Info(t.Ctx, "query copy segment task",
@@ -754,11 +765,13 @@ func (t *Task) resumeCopyPublication() bool {
 		if t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 			if !t.GetCleanupRequired() && len(t.GetCleanupPrefixes()) > 0 {
 				if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskCleanup(true)); err != nil {
-					mlog.Warn(t.Ctx, "failed to persist copy cleanup intent for terminal group",
+					t.cleanupSaveRetrying.Store(true)
+					mlog.RatedWarn(t.Ctx, rate.Every(10*time.Second), "failed to persist copy cleanup intent for terminal group",
 						mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 					return true
 				}
 			}
+			t.cleanupSaveRetrying.Store(false)
 			t.cleanupAdmissionPending.Store(false)
 		}
 		return true
@@ -768,6 +781,7 @@ func (t *Task) resumeCopyPublication() bool {
 		mlog.Warn(t.Ctx, "cannot resume copy publication", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return true
 	}
+	t.cleanupSaveRetrying.Store(false)
 	t.cleanupAdmissionPending.Store(false)
 	return true
 }
@@ -807,6 +821,7 @@ func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
 		mlog.Warn(t.Ctx, "failed to clear copy worker assignment", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return
 	}
+	t.cleanupSaveRetrying.Store(false)
 	t.cleanupAdmissionPending.Store(false)
 	mlog.Info(t.Ctx, "drop copy segment task on datanode done",
 		WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID))...)

@@ -190,13 +190,7 @@ const legacyUpgradeCopyJobFailReason = "pre-master copy segment job cannot conti
 // isLegacyUpgradeCopyJob reports whether job originated from a pre-master release
 // (CreatesCollection=false), which lacks atomic collection restoration on master.
 func isLegacyUpgradeCopyJob(job CopySegmentJob) bool {
-	if job == nil {
-		return false
-	}
-	if j, ok := job.(*Job); ok {
-		return !j.GetCreatesCollection()
-	}
-	return false
+	return job != nil && !job.GetCreatesCollection()
 }
 
 // allRestoreSegmentsCopied proves coverage from durable task records, including

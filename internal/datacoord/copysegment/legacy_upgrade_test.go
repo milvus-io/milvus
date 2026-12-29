@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1193,4 +1194,155 @@ func TestReleaseCopyTask_TerminalGroupWithCleanupRequiredReleasesWorkerWhileTarg
 	require.Equal(t, int32(2), cluster.dropCalls.Load())
 	require.EqualValues(t, meta.NullNodeID, reloadedMeta.GetTask(ctx, 83001).GetNodeId())
 	require.NotNil(t, m.GetSegment(ctx, 8301))
+
+	// Case 3: Terminal Aborted group with CleanupRequired=false where the first
+	// CleanupRequired persistence fails transiently: QueryTaskOnWorker must keep
+	// InProgress and defer Drop until the retry persists CleanupRequired=true.
+	require.NoError(t, reloadedMeta.UpdateTask(ctx, 83001, UpdateCopyTaskNodeID(42), UpdateCopyTaskCleanup(false)))
+	reloaded = reloadedMeta.GetTask(ctx, 83001).(*Task)
+	reloaded.cleanupAdmissionPending.Store(true)
+	var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	failCleanupSave := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+		func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+			if metastore.Writes(actions, metastore.CopySegmentTaskType) {
+				return merr.ErrServiceUnavailable
+			}
+			return origUpdate(c, callCtx, actions...)
+		},
+	).Build()
+	reloaded.QueryTaskOnWorker(cluster)
+	failCleanupSave.UnPatch()
+	require.Equal(t, taskcommon.InProgress, reloaded.GetTaskState())
+	require.False(t, reloadedMeta.GetTask(ctx, 83001).GetCleanupRequired())
+	ReleaseCopyTask(sched, cluster, reloaded)
+	require.Equal(t, int32(2), cluster.dropCalls.Load(), "must not drop worker while CleanupRequired save is retrying")
+	require.Equal(t, []int64{83001}, sched.enqueuedTaskIDs)
+
+	// Retry succeeds, clears pending, and ReleaseCopyTask immediately drops worker.
+	reloaded.QueryTaskOnWorker(cluster)
+	require.True(t, reloadedMeta.GetTask(ctx, 83001).GetCleanupRequired())
+	require.Equal(t, taskcommon.Failed, reloaded.GetTaskState())
+	ReleaseCopyTask(sched, cluster, reloaded)
+	require.Equal(t, int32(3), cluster.dropCalls.Load())
+	require.EqualValues(t, meta.NullNodeID, reloadedMeta.GetTask(ctx, 83001).GetNodeId())
+}
+
+func TestReleaseCopyTask_RestartedFailedTaskWithRunningWorkerCancelsAndCleansUp(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	root := t.TempDir()
+	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+
+	seg := NewTestCopySegment(8401)
+	seg.CollectionID = 100
+	seg.PartitionID = 10
+	require.NoError(t, m.AddSegment(ctx, seg))
+
+	mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 8401, PartitionId: 10}}
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             8400,
+			CollectionId:      100,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: true,
+			IdMappings:        mappings,
+		},
+		Tr: timerecord.NewTimeRecorder("restarted-failed-running-worker"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+
+	prefix := root + "/index_v1/100/10/8401/1/1/"
+	require.NoError(t, m.ChunkManager.Write(ctx, prefix+"artifact", []byte("partial copy")))
+
+	// Simulate crash after Checker marked task Failed (due to sibling failure)
+	// while the worker is still running (NodeId=42, CleanupPrefixes present,
+	// CleanupRequired=false, TaskVersion=3).
+	seedTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t"), Times: taskcommon.NewTimes()}
+	seedTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:          84001,
+		JobId:           8400,
+		CollectionId:    100,
+		NodeId:          42,
+		TaskVersion:     3,
+		State:           datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+		IdMappings:      mappings,
+		CleanupPrefixes: []string{prefix},
+		CleanupRequired: false,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, seedTask))
+
+	// Restart DataCoord: reload CopyMeta, wire real GlobalTaskScheduler + Checker + Inspector.
+	reloadedMeta, err := NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+	reloadedTask := reloadedMeta.GetTask(ctx, 84001).(*Task)
+	require.Equal(t, taskcommon.InProgress, reloadedTask.GetTaskState())
+
+	var droppedVersions []int64
+	var dropMu sync.Mutex
+	var queryCount atomic.Int32
+	cluster := &stubCopyCluster{
+		queryFn: func(nodeID int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+			require.EqualValues(t, 42, nodeID)
+			queryCount.Add(1)
+			return &datapb.QueryCopySegmentResponse{
+				TaskID:      req.GetTaskID(),
+				TaskVersion: req.GetTaskVersion(),
+				State:       datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+			}, nil
+		},
+	}
+	var dropAttemptCalls atomic.Int32
+	dropPatch := mockey.Mock((*stubCopyCluster).DropCopySegmentAttempt).To(
+		func(_ *stubCopyCluster, nodeID int64, req *datapb.DropCopySegmentRequest) error {
+			require.EqualValues(t, 42, nodeID)
+			require.EqualValues(t, 84001, req.GetTaskID())
+			dropMu.Lock()
+			droppedVersions = append(droppedVersions, req.GetTaskVersion())
+			dropMu.Unlock()
+			dropAttemptCalls.Add(1)
+			return nil
+		},
+	).Build()
+	defer dropPatch.UnPatch()
+
+	sched := task2.NewGlobalTaskScheduler(ctx, cluster)
+	inspector := NewCopySegmentInspector(ctx, m, reloadedMeta, sched).(*Inspector)
+	inspector.ReloadFromMeta()
+	sched.Start()
+	defer sched.Stop()
+
+	// Wait until GlobalTaskScheduler has polled QueryCopySegment at least once
+	// and observed the running worker (InProgress).
+	require.Eventually(t, func() bool { return queryCount.Load() >= 1 }, 5*time.Second, 10*time.Millisecond)
+
+	// Real Checker.CheckFailedJob wired with ReleaseCopyTask must cancel the
+	// running worker with the exact TaskVersion instead of re-enqueueing forever.
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, reloadedMeta).(*Checker)
+	defer checker.Close()
+	checker.CollectionRestorer = noopCollectionRestorer{}
+	checker.ReleaseCopyTask = func(tk CopySegmentTask) {
+		ReleaseCopyTask(sched, cluster, tk)
+	}
+
+	require.False(t, checker.CheckFailedJob(reloadedMeta.GetJob(ctx, 8400)),
+		"first pass releases worker and sets CleanupRequired=true, so cleanup still needs to run")
+	require.Equal(t, int32(1), dropAttemptCalls.Load())
+	dropMu.Lock()
+	require.Equal(t, []int64{3}, droppedVersions)
+	dropMu.Unlock()
+
+	updated := reloadedMeta.GetTask(ctx, 84001)
+	require.EqualValues(t, meta.NullNodeID, updated.GetNodeId())
+	require.True(t, updated.GetCleanupRequired())
+	require.Equal(t, taskcommon.Failed, updated.GetTaskState())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 8401).GetState())
+
+	// Once segment metadata is retired by GC, CleanupRejectedCopy deletes the
+	// prefix and clears CleanupRequired, allowing CheckFailedJob + checkGC to finish.
+	require.NoError(t, m.DropSegment(ctx, 8401))
+	require.NoError(t, CleanupRejectedCopy(ctx, updated, m, reloadedMeta))
+	exists, err := m.ChunkManager.Exist(ctx, prefix+"artifact")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.False(t, reloadedMeta.GetTask(ctx, 84001).GetCleanupRequired())
+	require.True(t, checker.CheckFailedJob(reloadedMeta.GetJob(ctx, 8400)))
 }

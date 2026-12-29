@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1138,21 +1139,28 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 	t.Run("committed_l1_preserves_sibling_l0_only_task_and_all_partitions_l0", func(t *testing.T) {
 		setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
-		// Committed L1 (1040) on partition 100.
+		deltaLogs := []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: []*datapb.Binlog{{LogID: 5001, EntriesNum: 5, TimestampFrom: 7041, TimestampTo: 7045}},
+		}}
+		// Committed L1 (1040) on partition 100 with a valid Transform replay cursor.
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 1040, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-			IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7040,
+			IsImporting: true, IsSorted: true, NumOfRows: 84,
+			CommitTimestamp: 7040, TransformStartAfterTimetick: 7040,
 		})))
 		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
 			meta.UpdateBinlogsOperator(1040, insertLogs, nil, nil, nil),
 		))
 		// Sibling L0-only task owns: matching partition L0 (1041), all-partitions L0 (1042),
-		// and unrelated partition 200 L0 (1043), all Flushed with IsImporting=true (no group).
+		// and unrelated partition 200 L0 (1043), all Flushed with real Deltalogs, positions, and IsImporting=true.
+		l0StartPos := &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 7041}
+		l0DmlPos := &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 7045}
 		for _, seg := range []*datapb.SegmentInfo{
-			{ID: 1041, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, Binlogs: insertLogs},
-			{ID: 1042, CollectionID: 10, PartitionID: common.AllPartitionsID, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, Binlogs: insertLogs},
-			{ID: 1043, CollectionID: 10, PartitionID: 200, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, Binlogs: insertLogs},
+			{ID: 1041, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, StartPosition: l0StartPos, DmlPosition: l0DmlPos, Deltalogs: deltaLogs},
+			{ID: 1042, CollectionID: 10, PartitionID: common.AllPartitionsID, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, StartPosition: l0StartPos, DmlPosition: l0DmlPos, Deltalogs: deltaLogs},
+			{ID: 1043, CollectionID: 10, PartitionID: 200, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, IsImporting: true, NumOfRows: 10, StartPosition: l0StartPos, DmlPosition: l0DmlPos, Deltalogs: deltaLogs},
 		} {
 			require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(seg)))
 		}
@@ -1209,23 +1217,63 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1043).GetState())
 		require.False(t, reloadedMeta.GetSegment(t.Context(), 1043).GetIsImporting())
 
-		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
-		defer unindexedPatch.UnPatch()
-		handler := &ServerHandler{s: &Server{
+		// QueryView must refuse to load L1 1040 while either the matching-partition
+		// L0 (1041) or all-partitions L0 (1042) still holds unmaterialized deletes.
+		idxMeta := index.CreateTestIndexMeta(t, 10, nil)
+		reloadedMeta.IndexCatalog = idxMeta
+		qvServer := &Server{
 			ctx:  t.Context(),
 			meta: reloadedMeta,
 			domainMetas: domainMetas{
-				indexMeta:          &index.IndexMeta{},
+				indexMeta:          idxMeta,
 				partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
 			},
-		}}
+		}
+		qvServer.UpdateStateCode(commonpb.StateCode_Healthy)
+		for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexMetadataOnly, types.QueryViewIndexFull} {
+			loadResults, _, loadErr := qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, mode)
+			require.NoError(t, loadErr)
+			require.Len(t, loadResults, 1)
+			require.ErrorIs(t, merr.Error(loadResults[0].GetStatus()), merr.ErrServiceNotReady,
+				"QueryView must refuse loading L1 before standalone L0 deletes are materialized")
+			require.Nil(t, loadResults[0].GetLoadInfo())
+		}
+
+		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
+		defer unindexedPatch.UnPatch()
+		handler := &ServerHandler{s: qvServer}
 		vchan := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
 		require.Equal(t, []int64{1040}, vchan.GetFlushedSegmentIds())
 		require.ElementsMatch(t, []int64{1041, 1042}, vchan.GetLevelZeroSegmentIds(),
 			"committed L1 must keep both its partition L0 and all-partitions L0 active")
 
-		// Once committed L1 (1040) is dropped, its dependent L0s can be cleanly retired.
+		// Even after partition L0 (1041) is materialized/dropped, the remaining
+		// all-partitions L0 (1042) must still fence QueryView loading of L1 1040.
 		require.NoError(t, reloadedMeta.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateStatusOperator(1041, commonpb.SegmentState_Dropped)))
+		loadResults, _, loadErr := qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, types.QueryViewIndexFull)
+		require.NoError(t, loadErr)
+		require.Len(t, loadResults, 1)
+		require.ErrorIs(t, merr.Error(loadResults[0].GetStatus()), merr.ErrServiceNotReady,
+			"QueryView must still refuse loading L1 while an all-partitions L0 remains unmaterialized")
+
+		// Once all standalone L0 deletes are materialized onto L1 1040 and L0 1042
+		// is retired, QueryView loads L1 1040 with the materialized Deltalogs.
+		require.NoError(t, reloadedMeta.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1040, insertLogs, nil, deltaLogs, nil),
+			meta.UpdateStatusOperator(1042, commonpb.SegmentState_Dropped)))
+		loadResults, _, loadErr = qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, types.QueryViewIndexFull)
+		require.NoError(t, loadErr)
+		require.Len(t, loadResults, 1)
+		require.NoError(t, merr.Error(loadResults[0].GetStatus()))
+		require.NotNil(t, loadResults[0].GetLoadInfo())
+		require.Len(t, loadResults[0].GetLoadInfo().GetDeltalogs(), 1)
+		require.EqualValues(t, 5001, loadResults[0].GetLoadInfo().GetDeltalogs()[0].GetBinlogs()[0].GetLogID())
+
+		// Restore L0s for the final L1-dropped retirement check.
+		require.NoError(t, reloadedMeta.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateStatusOperator(1041, commonpb.SegmentState_Flushed),
+			meta.UpdateStatusOperator(1042, commonpb.SegmentState_Flushed),
 			meta.UpdateStatusOperator(1040, commonpb.SegmentState_Dropped)))
 		require.NoError(t, copysegment.FenceLegacyUpgradeTargets(t.Context(), reloadedMeta, reloadedCopyMeta))
 		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1041).GetState())

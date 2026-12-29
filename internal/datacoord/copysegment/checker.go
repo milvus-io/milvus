@@ -166,9 +166,8 @@ func NewCopySegmentChecker(
 //  2. For each job, run state-specific checks:
 //     - Pending: Create tasks by grouping segments
 //     - Executing: Monitor task completion and update progress
-//  3. Check for job timeout (applies to all states)
-//  4. Handle failed jobs and check for garbage collection (Completed/Failed jobs)
-//  5. Log job and task statistics with metrics
+//  3. Handle failed jobs and check for garbage collection (Completed/Failed jobs)
+//  4. Log job and task statistics with metrics
 //
 // Tick interval: Configured by CopySegmentCheckInterval parameter (default: 2 seconds)
 func (c *Checker) Start() {

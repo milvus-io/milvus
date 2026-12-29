@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -96,6 +97,11 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	if segment.GetTransformStartAfterTimetick() == 0 {
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", segmentID)
 	}
+	if unmaterialized, err := s.hasUnmaterializedStandaloneL0(ctx, segment); err != nil {
+		return nil, nil, err
+	} else if unmaterialized {
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has unmaterialized standalone L0 deletes", segmentID)
+	}
 	var manifestIndexes *querypb.QueryViewManifestIndexes
 	includeIndexFiles := indexMode != types.QueryViewIndexMetadataOnly
 	var err error
@@ -123,6 +129,41 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	}
 	info, err := s.packQueryViewSegmentLoadInfo(cloned.SegmentInfo, indexInfos, segmentIndexes, includeIndexFiles)
 	return info, manifestIndexes, err
+}
+
+// hasUnmaterializedStandaloneL0 reports whether any live visible standalone L0
+// segment on the same collection and channel (matching partition or
+// AllPartitionsID) still carries unmaterialized deletes for segment.
+// QueryView intentionally excludes standalone L0 segments, so loading must
+// wait until L0 deletes are materialized into the target data segment.
+func (s *Server) hasUnmaterializedStandaloneL0(ctx context.Context, segment *meta.SegmentInfo) (bool, error) {
+	if s.meta == nil || s.meta.Segments == nil || segment == nil || segment.GetLevel() == datapb.SegmentLevel_L0 {
+		return false, nil
+	}
+	for _, candidate := range s.meta.SelectSegments(ctx,
+		meta.WithCollection(segment.GetCollectionID()),
+		meta.WithChannel(segment.GetInsertChannel())) {
+		if candidate == nil || candidate.GetLevel() != datapb.SegmentLevel_L0 ||
+			!meta.IsFlushState(candidate.GetState()) || candidate.GetIsImporting() || candidate.GetIsInvisible() {
+			continue
+		}
+		if candidate.GetPartitionID() != common.AllPartitionsID && candidate.GetPartitionID() != segment.GetPartitionID() {
+			continue
+		}
+		if len(candidate.GetDeltalogs()) > 0 {
+			return true, nil
+		}
+		if candidate.GetManifestPath() != "" {
+			committed, err := meta.HasCommittedManifest(candidate)
+			if err != nil {
+				return false, err
+			}
+			if committed {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // packQueryViewManifestIndexes sends the catalog side of local resolution.
