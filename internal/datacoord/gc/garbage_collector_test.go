@@ -5826,6 +5826,14 @@ func TestGarbageCollector_SnapshotImportGCProtection(t *testing.T) {
 	})
 }
 
+type noopLoadedSegmentsHandler struct {
+	meta.Handler
+}
+
+func (*noopLoadedSegmentsHandler) ListLoadedSegments(context.Context) ([]int64, error) {
+	return nil, nil
+}
+
 func TestGarbageCollector_PendingSnapshotProtectsDroppedL0Segment(t *testing.T) {
 	ctx := t.Context()
 	for _, useSummaries := range []bool{false, true} {
@@ -5884,7 +5892,7 @@ func TestGarbageCollector_PendingSnapshotProtectsDroppedL0Segment(t *testing.T) 
 					}},
 				})))
 
-				gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcOption{
+				gc := NewGarbageCollector(mt, &noopLoadedSegmentsHandler{}, GcOption{
 					StreamingNodeCatalog: checkpointCatalog,
 					Cli:                  cm,
 					IndexMeta:            im,
@@ -5937,6 +5945,99 @@ func TestGarbageCollector_PendingSnapshotProtectsDroppedL0Segment(t *testing.T) 
 			})
 		}
 	}
+}
+
+func TestGarbageCollector_DroppedL0AbortsWhenPendingArrivesAfterAdmission(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	t.Cleanup(dm.SnapshotMeta.Close)
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	rootPatch := mockey.Mock(binlog.GetRootPath).Return(root).Build()
+	defer rootPatch.UnPatch()
+
+	const collID, partID, segID, logID = int64(100), int64(10), int64(2002), int64(7002)
+	deltaPath := metautil.BuildDeltaLogPath(cm.RootPath(), collID, partID, segID, logID)
+	require.NoError(t, cm.Write(ctx, deltaPath, []byte("l0-delta-post-admission")))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            segID,
+		CollectionID:  collID,
+		PartitionID:   partID,
+		InsertChannel: "by-dev-rootcoord-dml_0_100v0",
+		State:         commonpb.SegmentState_Dropped,
+		Level:         datapb.SegmentLevel_L0,
+		Compacted:     true,
+		DroppedAt:     uint64(time.Now().Add(-time.Second).UnixNano()),
+		DmlPosition:   &msgpb.MsgPosition{Timestamp: 500},
+		Deltalogs: []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: []*datapb.Binlog{{LogID: logID}},
+		}},
+	})))
+
+	gc := NewGarbageCollector(mt, nil, GcOption{
+		StreamingNodeCatalog: MockCheckpointCatalog(t, 1000),
+		Cli:                  cm,
+		IndexMeta:            dm.IndexMeta,
+		SnapshotMeta:         dm.SnapshotMeta,
+		DropTolerance:        0,
+		MissingTolerance:     0,
+	})
+	defer gc.Close()
+
+	var guardHits atomic.Int32
+	var admitted bool
+	var collectionGC <-chan struct{}
+	var closedWhileAdmitted bool
+	var guardOrigin func(*snapshot.SnapshotMeta, int64) (func(), bool)
+	guardPatch := mockey.Mock((*snapshot.SnapshotMeta).TryGuardIndexGC).Origin(&guardOrigin).To(
+		func(sm *snapshot.SnapshotMeta, cid int64) (func(), bool) {
+			release, ok := guardOrigin(sm, cid)
+			if guardHits.Inc() == 1 {
+				admitted = ok
+				// Trigger pending strictly AFTER admission succeeds and BEFORE
+				// recycleDroppedSegment runs its canRemove() recheck.
+				var orphanGC <-chan struct{}
+				collectionGC, orphanGC = sm.SetSnapshotPending(cid)
+				assert.Nil(t, orphanGC)
+				if collectionGC != nil {
+					select {
+					case <-collectionGC:
+						closedWhileAdmitted = true
+					default:
+					}
+				}
+			}
+			return release, ok
+		}).Build()
+	unpatchGuard := sync.OnceFunc(func() { guardPatch.UnPatch() })
+	defer unpatchGuard()
+
+	io := packed.NewManifestIOContext(1)
+	gc.RecycleDroppedSegment(ctx, io, segID)
+	io.Close()
+	unpatchGuard()
+
+	require.Equal(t, int32(1), guardHits.Load(), "RecycleDroppedSegment must invoke TryGuardIndexGC")
+	require.True(t, admitted, "TryGuardIndexGC must succeed before pending is injected")
+	require.NotNil(t, collectionGC, "SetSnapshotPending must observe the admitted dropped-segment GC guard")
+	assert.False(t, closedWhileAdmitted, "guard must remain held until RecycleDroppedSegment returns")
+	select {
+	case <-collectionGC:
+	default:
+		t.Fatal("RecycleDroppedSegment must release its guard upon aborting for pending snapshot")
+	}
+	assert.FileExists(t, deltaPath, "post-admission pending snapshot must abort L0 deltalog deletion")
+	assert.NotNil(t, mt.GetSegment(ctx, segID), "post-admission pending snapshot must preserve L0 segment metadata")
+
+	// Once pending clears, RecycleDroppedSegment reclaims both file and metadata.
+	dm.SnapshotMeta.ClearSnapshotPending(collID)
+	io = packed.NewManifestIOContext(1)
+	gc.RecycleDroppedSegment(ctx, io, segID)
+	io.Close()
+	assert.NoFileExists(t, deltaPath, "L0 deltalog must be reclaimed once pending snapshot clears")
+	assert.Nil(t, mt.GetSegment(ctx, segID), "L0 segment metadata must be reclaimed once pending snapshot clears")
 }
 
 func TestGarbageCollector_SnapshotWaitsForBinlogDeletion(t *testing.T) {
