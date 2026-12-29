@@ -18,8 +18,8 @@ import (
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
 	selfReplicaID     int64
-	persistedTimeTick func() uint64
-	confirmedChanged  chan struct{}
+	persistedTimeTick func() (uint64, bool)
+	mergeAccess       func(qviews.ShardID, uint64)
 	topology          *streamingpb.WALReplicaTopology
 	members           map[int64]bool
 	confirmed         bool
@@ -45,13 +45,12 @@ func WithSelfReplicaID(id int64) PublisherOption {
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
-		confirmedChanged: make(chan struct{}),
-		members:          make(map[int64]bool),
-		subscriptions:    make(map[int64]*Subscription),
-		views:            make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
-		changed:          make(chan struct{}),
-		reportChanged:    make(chan struct{}),
-		cleanupChanged:   make(chan struct{}, 1),
+		members:        make(map[int64]bool),
+		subscriptions:  make(map[int64]*Subscription),
+		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
+		changed:        make(chan struct{}),
+		reportChanged:  make(chan struct{}),
+		cleanupChanged: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -60,31 +59,46 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption
 	return p
 }
 
-// SetPersistedTimeTick binds the recovered writer before watch admission.
-func (p *Publisher) SetPersistedTimeTick(fn func() uint64) {
+// SetProbeHandler binds the recovered writer before watch admission.
+func (p *Publisher) SetProbeHandler(sample func() (uint64, bool), merge func(qviews.ShardID, uint64)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.persistedTimeTick = fn
+	p.persistedTimeTick, p.mergeAccess = sample, merge
 }
 
-// ConfirmedPersistedTimeTick samples the writer outside the publisher lock.
-func (p *Publisher) ConfirmedPersistedTimeTick() (uint64, bool) {
+// ConfirmedPersistedTimeTick samples MVCC outside the publisher lock.
+func (p *Publisher) ConfirmedPersistedTimeTick() (uint64, bool, bool) {
 	p.mu.Lock()
 	if p.closed || !p.confirmed || p.persistedTimeTick == nil {
 		p.mu.Unlock()
-		return 0, false
+		return 0, false, false
 	}
 	fn := p.persistedTimeTick
 	p.mu.Unlock()
-	tt := fn()
-	return tt, tt > 0
+	tt, pending := fn()
+	return tt, pending, tt > 0
 }
 
-// ConfirmedChanged wakes watches on the next membership confirmation.
-func (p *Publisher) ConfirmedChanged() <-chan struct{} {
+// Probe accepts feedback only from the current subscription. Counts are
+// best effort and independent of the availability of a confirmed sample.
+func (s *Subscription) Probe(probe *streamingpb.WALReplicaPersistedTimeTickProbe) *streamingpb.WALReplicaPersistedTimeTick {
+	p := s.publisher
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.confirmedChanged
+	active, merge := p.subscriptions[s.id] == s, p.mergeAccess
+	p.mu.Unlock()
+	if !active {
+		return nil
+	}
+	if merge != nil {
+		for _, access := range probe.ShardAccess {
+			merge(qviews.ShardID{ReplicaID: access.ReplicaId, VChannel: access.Vchannel}, access.RequestCount)
+		}
+	}
+	tt, pending, ok := p.ConfirmedPersistedTimeTick()
+	if !ok {
+		return nil
+	}
+	return &streamingpb.WALReplicaPersistedTimeTick{TimeTick: tt, ProbeSeq: probe.Seq, HasUnconfirmedWrites: pending}
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
@@ -333,10 +347,6 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
 		p.notifyCleanupLocked()
 	}
-	if confirmed && !p.confirmed {
-		close(p.confirmedChanged)
-		p.confirmedChanged = make(chan struct{})
-	}
 	p.topology = topology
 	p.confirmed = confirmed
 	p.notifyReportsLocked()
@@ -362,8 +372,9 @@ func (p *Publisher) WaitReports(ctx context.Context, key qviews.QueryViewKey, wa
 	return p.WithReports(ctx, key, want, nil)
 }
 
-// WithReports serializes the conditional catalog transaction with changes in
-// membership and reports on the currently connected streams.
+// WithReports snapshots the immutable topology when all current streams agree.
+// The catalog compares this topology and the writer term in the transaction.
+// Never hold the publisher lock across catalog I/O: control probes need it too.
 func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, commit func(*streamingpb.WALReplicaTopology) error) error {
 	for {
 		p.mu.Lock()
@@ -387,12 +398,12 @@ func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, wa
 		}
 		changed := p.reportChanged
 		if ready {
-			err := ctx.Err()
-			if err == nil && commit != nil {
-				err = commit(p.topology)
-			}
+			topology := p.topology
 			p.mu.Unlock()
-			return err
+			if err := ctx.Err(); err != nil || commit == nil {
+				return err
+			}
+			return commit(topology)
 		}
 		p.mu.Unlock()
 		select {

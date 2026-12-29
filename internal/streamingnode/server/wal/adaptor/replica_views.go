@@ -246,6 +246,12 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			h.mu.Unlock()
 			appliedUp = true
 			continue
+		case target == qviews.QueryViewStateUp && appliedUp && state == qviews.QueryViewStateUp:
+			// Ready permits the durable commit. Only Up makes the new view
+			// selectable by immediate reads on every current replica.
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp) != nil {
+				return
+			}
 		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateReady:
 			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady) != nil {
 				return

@@ -71,7 +71,6 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 				return w.resolveQueryPlanMVCC(ctx, req, vc, waitDeadline)
 			},
 			roWaitDeadline: waitDeadline,
-			skipFeedback:   true,
 		}
 		return planner.plan(ctx, req)
 	})
@@ -108,7 +107,7 @@ func (w *roWALAdaptorImpl) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (
 	return floor, barrier, bounded, nil
 }
 
-// Check before pinning a View and again at resolution because a heartbeat can
+// Check before pinning a View and again at resolution because a probe sample can
 // expire during recovery. Only wait for a missing prefix the writer has persisted.
 func (w *roWALAdaptorImpl) admitQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, vc string) (floor, barrier uint64, err error) {
 	floor, barrier, bounded, err := w.parseQueryPlanMVCC(req)

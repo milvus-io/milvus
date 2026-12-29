@@ -19,7 +19,7 @@ import (
 type ReplicaWatchHandler struct {
 	Apply             func(context.Context, int64, *streamingpb.WALReplicaState, bool) error
 	NextReport        func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)
-	PersistedTimeTick func(term int64, tick uint64)
+	PersistedTimeTick func(term int64, tick *streamingpb.WALReplicaPersistedTimeTick)
 	Disconnected      func(term int64)
 }
 
@@ -55,10 +55,11 @@ func (c *WALReplicaClient) Follow(ctx context.Context, channel types.PChannelInf
 func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChannelInfoAssigned, id int64, handler ReplicaWatchHandler, connected func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	term := writer.Channel.Term
+	// Stop the sender before clearing per-stream probes on disconnect.
+	defer handler.Disconnected(term)
 	defer workers.Wait()
 	defer cancel()
-	term := writer.Channel.Term
-	defer handler.Disconnected(term)
 	if c.resolver != nil {
 		workers.Go(func() {
 			// Cancel when the writer's session disappears, changes identity, or advances term.
@@ -112,7 +113,7 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 			if frame.PersistedTimeTick == nil {
 				return status.NewInvalidArgument("expected WAL replica persisted TimeTick")
 			}
-			handler.PersistedTimeTick(term, frame.PersistedTimeTick.GetTimeTick())
+			handler.PersistedTimeTick(term, frame.PersistedTimeTick)
 		default:
 			return status.NewInvalidArgument("expected WAL replica changes or persisted TimeTick")
 		}

@@ -53,7 +53,8 @@ func TestWriterViewReplicaPreparation(t *testing.T) {
 		})
 
 		f.local.OnReady()
-		f.subscribe(3)(viewpb.QueryViewState_QueryViewStateReady)
+		third := f.subscribe(3)
+		third(viewpb.QueryViewState_QueryViewStateReady)
 		select {
 		case <-retrying:
 		case <-f.ctx.Done():
@@ -74,16 +75,18 @@ func TestWriterViewReplicaPreparation(t *testing.T) {
 		f.expectReport(qviews.QueryViewStateReady)
 		f.checkDurableViews(f.v1)
 		f.reports = f.push(qviews.QueryViewStateUp)
-		f.expectReport(qviews.QueryViewStateUp)
-		f.checkDurableViews(f.v1, f.key)
 
-		delta, err := sub.Next(f.ctx)
-		require.NoError(t, err)
+		delta := f.waitPublishedUp(sub)
+		f.checkDurableViews(f.v1, f.key)
+		third(viewpb.QueryViewState_QueryViewStateUp)
+		f.expectPending()
 		require.NoError(t, reader.apply(f.ctx, delta, false))
 		for {
 			report, err := reader.next(f.ctx)
 			require.NoError(t, err)
 			if report.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+				sub.Report(report)
+				f.expectReport(qviews.QueryViewStateUp)
 				break
 			}
 			require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
@@ -97,10 +100,13 @@ func TestWriterViewReplicaPreparation(t *testing.T) {
 	t.Run("rejoining reader prepares a committed Up once", func(t *testing.T) {
 		f := newReplicaPreparationTest(t)
 		f.local.OnReady()
-		f.subscribe(2)(viewpb.QueryViewState_QueryViewStateReady)
-		f.subscribe(3)(viewpb.QueryViewState_QueryViewStateReady)
+		second, third := f.subscribe(2), f.subscribe(3)
+		second(viewpb.QueryViewState_QueryViewStateReady)
+		third(viewpb.QueryViewState_QueryViewStateReady)
 		f.expectReport(qviews.QueryViewStateReady)
 		f.reports = f.push(qviews.QueryViewStateUp)
+		second(viewpb.QueryViewState_QueryViewStateUp)
+		third(viewpb.QueryViewState_QueryViewStateUp)
 		f.expectReport(qviews.QueryViewStateUp)
 
 		resume := make(chan struct{})
@@ -489,10 +495,12 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	}
 	f.expectReport(qviews.QueryViewStateReady)
 	f.reports = f.push(qviews.QueryViewStateUp)
-	f.expectReport(qviews.QueryViewStateUp)
-	// End the old subscription before it delivers the committed Up to the reader.
+	f.waitPublishedUp(sub)
+	// Cancellation during the visibility barrier must suppress the Coord report.
 	sub.Close()
+	f.expectPending()
 	f.control.Stop()
+	require.Empty(t, f.reports)
 	_, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 	require.Error(t, err)
 
@@ -504,7 +512,7 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	defer promoted.Stop()
 	promoted.seed("p", persisted)
 
-	// The old writer already acknowledged Coord. No command or vote is replayed.
+	// The durable Up survives cancellation even before Coord replays its command.
 	require.Eventually(t, func() bool {
 		lease, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 		if err != nil {
@@ -697,4 +705,41 @@ func TestRetiredViewCancelsStalePreparingBeforeReaderVotes(t *testing.T) {
 		}
 	}
 	t.Fatal("retired view missing from replica snapshot")
+}
+
+func (f *replicaPreparationTest) waitPublishedUp(sub *replica.Subscription) *streamingpb.WALReplicaState {
+	f.t.Helper()
+	for {
+		delta, err := sub.Next(f.ctx)
+		require.NoError(f.t, err)
+		for _, v := range delta.QueryViews {
+			if viewKey(v) == f.key && v.Meta.State == viewpb.QueryViewState_QueryViewStateUp {
+				return delta
+			}
+		}
+	}
+}
+
+func TestWriterUpWaitTracksMembership(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	f.local.OnReady()
+	second := f.subscribe(2)
+	third, _, err := f.control.publisher.Subscribe(3)
+	require.NoError(t, err)
+	defer third.Close()
+	second(viewpb.QueryViewState_QueryViewStateReady)
+	third.Report(&streamingpb.WALQueryViewReport{
+		View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
+		LocalState: viewpb.QueryViewState_QueryViewStateReady,
+	})
+	f.expectReport(qviews.QueryViewStateReady)
+	f.reports = f.push(qviews.QueryViewStateUp)
+	f.waitPublishedUp(third)
+	second(viewpb.QueryViewState_QueryViewStateUp)
+	f.expectPending()
+	f.control.publisher.SetMembers(&streamingpb.WALReplicaTopology{
+		Pchannel: "p", Revision: 3, WriterTerm: 8, WriterReplicaId: 1,
+		Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}},
+	}, true)
+	f.expectReport(qviews.QueryViewStateUp)
 }

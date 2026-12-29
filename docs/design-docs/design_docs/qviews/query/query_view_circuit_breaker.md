@@ -32,9 +32,9 @@ retriable ServiceUnavailable. No schema/data/load/MVCC or serving-lease rule is 
 
 | Tier | Class | Evidence | Removal |
 | --- | --- | --- | --- |
-| **Tier 1 (shared)** | QN session gone | Previously observed node disappears from session discovery and the RPC picker cannot find it (`NodeSessionUnavailable{Gone: true}`) | Five-minute TTL (cap 1024); cleared immediately when `sessionChanges` observes node reappearance (ignoring stale late callbacks); no probe |
+| **Tier 1 (shared)** | QN session gone | A picker miss, replacement, remote shutdown or unavailable transport matches a confirmed session removal (`NodeSessionUnavailable{Gone: true}`) | Five-minute TTL (cap 1024); cleared immediately when `sessionChanges` observes node reappearance (ignoring stale late callbacks); no probe |
 | **Tier 1 (shared)** | View unavailable | A selected QueryNode returns `ViewNotFound` or `ViewInvalidated` | One-minute TTL (cap 16384); no probe; a new version is independent |
-| **Tier 2 (request-scoped)** | QN unready / remote shutdown / in-flight disconnect | Known QN has no ready SubConn (`ErrSubConnNotReady`), `NodeSessionUnavailable{Gone: false}`, remote `VIEW_CODE_ON_SHUTDOWN` (distinct from local client close), or in-flight `codes.Unavailable` (excluding clean `io.EOF`) | Cleared when the request finishes; cleared earlier when the captured QN picker revision changes |
+| **Tier 2 (request-scoped)** | QN unready / remote shutdown / in-flight disconnect | Without a confirmed removal, a known QN has no ready SubConn (`ErrSubConnNotReady`), `NodeSessionUnavailable{Gone: false}`, remote `VIEW_CODE_ON_SHUTDOWN` (distinct from local client close), or in-flight `codes.Unavailable` (excluding clean `io.EOF`) | Cleared when the request finishes; cleared earlier when the captured QN picker revision changes |
 | **One-shot soft avoidance** | Q4 single-QN transient system error | Worker-attributed retryable system error (`merr.GetErrorType == SystemError && merr.IsRetryableErr`, excluding rate limits / bare `UNKNOWN`) | Excluded only for the immediate next hop when a distinct replica survives; **never** hard-excluded when no alternative replica exists (prevents single-replica self-exclusion into a 5s `ALL_CANDIDATES_EXCLUDED` wait) |
 
 Picker absence alone is a discovery/connection observation, not authoritative
@@ -73,12 +73,17 @@ must not create a View tombstone.
 The QN balancer publishes an immutable list of known unavailable node IDs with
 a revision channel after installing its picker. Membership or readiness changes
 wake waiters, including reconnects at an unchanged address. Each Proxy uses the
-snapshot for its own gRPC connection. In-flight `codes.Unavailable` / EOF and
-`VIEW_CODE_ON_SHUTDOWN` do not create shared Tier 1 tombstones; instead they
-enter Tier 2 `failedNodes` for the current request (until the request completes
-or the QN picker revision advances), preventing retries from immediately
-re-hitting a dead or draining node while still leaving cross-request
-connectivity decisions to the picker and session discovery.
+snapshot for its own gRPC connection. For a picker miss or
+`NotPrimary`, the wrapper keeps the dispatch revision. For remote
+`VIEW_CODE_ON_SHUTDOWN` or `codes.Unavailable` during an RPC or stream
+`Recv`, it captures a fresh `Changed` channel at failure time. An unrelated
+picker update during the call may already have closed the dispatch channel.
+All these failures consult `sessionChanges.removal(nodeID)`. A live removal
+context sets `Removal` and `Gone` for Tier 1. Without one, avoidance stays
+request-scoped. Clean EOF ends the stream normally.
+
+A QN `OpenScope` schema-version mismatch returns `NewSchemaMismatch` for
+schema rebinding and creates no Tier 1 View exclusion.
 
 A missing target in the picker (`ErrSubConnNotReady` / `NodeSessionUnavailable{Gone: false}`)
 is avoided by the affected request until the captured picker revision changes.

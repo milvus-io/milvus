@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type WALReplicaService struct {
@@ -108,10 +106,12 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	if r := resource.Resource(); r != nil && r.TimeTickInspector() != nil {
 		r.TimeTickInspector().TriggerRecoveryBarrier(route)
 	}
+	snapshot.SupportsPersistedTimeTickProbe = true
 	if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: snapshot}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(stream.Context())
+	probes := make(chan *streamingpb.WALReplicaPersistedTimeTick)
 	go func() {
 		for {
 			request, err := stream.Recv()
@@ -121,6 +121,16 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			}
 			if floor, ok := request.Request.(*streamingpb.WatchWALReplicaStateRequest_BufferFloor); ok {
 				sub.ReportFloor(floor.BufferFloor)
+				continue
+			}
+			if probe := request.GetPersistedTimeTickProbe(); probe != nil {
+				if reply := sub.Probe(probe); reply != nil {
+					select {
+					case probes <- reply:
+					case <-ctx.Done():
+						return
+					}
+				}
 				continue
 			}
 			report := request.GetViewReport()
@@ -152,54 +162,22 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			}
 		}
 	})
-	return sendReplicaUpdates(ctx, stream, pub, updates)
-}
-
-func persistedTimeTickInterval() time.Duration {
-	graceful := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-	if graceful <= 0 {
-		return 0
-	}
-	return max(time.Millisecond, graceful/2)
-}
-
-// Only the RPC goroutine sends frames. Changes never postpone the next heartbeat.
-func sendReplicaUpdates(ctx context.Context, stream streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateServer, pub *replica.Publisher, updates <-chan *streamingpb.WALReplicaState) error {
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-heartbeat:
+	// Only the RPC goroutine sends, including replies to reader probes.
 	for {
-		// Arm the membership notification before sampling, including on open.
-		confirmed := pub.ConfirmedChanged()
-		interval := persistedTimeTickInterval()
-		if interval == 0 {
-			interval = time.Second // Poll for re-enablement without sending.
-		} else if tt, ok := pub.ConfirmedPersistedTimeTick(); ok {
-			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{
-				Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{
-					PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: tt},
-				},
-			}); err != nil {
-				return err
+		response := &streamingpb.WatchWALReplicaStateResponse{}
+		select {
+		case <-ctx.Done():
+			if errors.Is(context.Cause(ctx), io.EOF) {
+				return nil
 			}
+			return context.Cause(ctx)
+		case changes := <-updates:
+			response.Response = &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}
+		case reply := <-probes:
+			response.Response = &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: reply}
 		}
-		timer.Reset(interval)
-		for {
-			select {
-			case <-ctx.Done():
-				if errors.Is(context.Cause(ctx), io.EOF) {
-					return nil
-				}
-				return context.Cause(ctx)
-			case changes := <-updates:
-				if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
-					return err
-				}
-			case <-timer.C:
-				continue heartbeat
-			case <-confirmed:
-				continue heartbeat
-			}
+		if err := stream.Send(response); err != nil {
+			return err
 		}
 	}
 }

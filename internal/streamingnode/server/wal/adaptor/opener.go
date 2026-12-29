@@ -424,7 +424,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
-		roWAL.replicaPublisher.SetPersistedTimeTick(param.MVCCManager.GetConfirmedTimeTick)
+		roWAL.replicaPublisher.SetProbeHandler(param.MVCCManager.ProbePersistedTimeTick, readSide.readViews.MergeShardAccess)
 		readSide.stopFollowing()
 		if cp != nil {
 			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)

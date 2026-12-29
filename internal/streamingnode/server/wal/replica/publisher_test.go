@@ -228,29 +228,61 @@ func TestPublisherConfirmedPersistedTimeTick(t *testing.T) {
 	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
 	check := func(want uint64) {
 		t.Helper()
-		tick, ok := p.ConfirmedPersistedTimeTick()
+		tick, pending, ok := p.ConfirmedPersistedTimeTick()
+		require.False(t, pending)
 		require.Equal(t, want, tick)
 		require.Equal(t, want > 0, ok)
 	}
-	changed := p.ConfirmedChanged()
 	p.SetMembers(topology, true)
-	<-changed
 	check(0)
 	var persisted uint64
-	p.SetPersistedTimeTick(func() uint64 {
+	p.SetProbeHandler(func() (uint64, bool) {
 		// A callback can acquire the publisher lock without nesting it.
-		p.ConfirmedChanged()
-		return persisted
-	})
+		p.CleanupFloor(0)
+		return persisted, false
+	}, nil)
 	check(0)
 	persisted = 100
 	check(100)
+	sub, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	sub.Close()
+	require.Nil(t, sub.Probe(&streamingpb.WALReplicaPersistedTimeTickProbe{Seq: 1}))
 	p.SetMembers(topology, false)
 	check(0)
-	changed = p.ConfirmedChanged()
 	p.SetMembers(topology, true)
-	<-changed
 	check(100)
 	p.Close()
 	check(0)
+}
+
+func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
+	p := NewPublisher(nil)
+	initial := &streamingpb.WALReplicaTopology{Revision: 1}
+	p.SetMembers(initial, true)
+	entered := make(chan *streamingpb.WALReplicaTopology, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- p.WithReports(t.Context(), qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, func(snapshot *streamingpb.WALReplicaTopology) error {
+			entered <- snapshot
+			<-release
+			return io.ErrUnexpectedEOF
+		})
+	}()
+	require.Same(t, initial, <-entered)
+	progress := make(chan struct{})
+	go func() {
+		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 2}, true)
+		p.ConfirmedPersistedTimeTick()
+		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Version: (&qviews.QueryViewVersion{}).IntoProto()}}, viewpb.QueryViewState_QueryViewStateUp)
+		close(progress)
+	}()
+	select {
+	case <-progress:
+	case <-time.After(time.Second):
+		t.Error("publisher blocked on catalog I/O")
+	}
+	close(release)
+	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
 }

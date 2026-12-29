@@ -151,7 +151,6 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 
 type queryPlanner struct {
 	roWaitDeadline time.Time
-	skipFeedback   bool
 	views          *snview.SNQueryViewHandler
 	resolve        func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
 	resources      interface {
@@ -867,9 +866,7 @@ func (p queryPlanner) finalizeCandidates(ctx context.Context, req *viewpb.GetQue
 			set.pins[r].Renew()
 		}
 	}
-	if !p.skipFeedback {
-		p.views.RecordShardAccess(qviews.ShardID{VChannel: route.VChannel, ReplicaID: replicas[rand.IntN(len(replicas))]})
-	}
+	p.views.RecordShardAccess(qviews.ShardID{VChannel: route.VChannel, ReplicaID: replicas[rand.IntN(len(replicas))]})
 	return response, nil
 }
 

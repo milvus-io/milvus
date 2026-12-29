@@ -104,14 +104,27 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 	require.NoError(t, guard.WaitTransformVisible(ctx, pair.TransformingTimetick))
 }
 
+func probeWriter(w *roWALAdaptorImpl, term int64, tick uint64) {
+	if term > w.writerSyncTerm {
+		w.clearWriterPersistedTimeTick(term)
+	}
+	w.observeWriterPersistedTimeTick(term, &streamingpb.WALReplicaPersistedTimeTick{TimeTick: tick, ProbeSeq: w.beginProbe()})
+}
+
 func TestROQueryPlanIdleBounded(t *testing.T) {
 	ctx := t.Context()
 	reader := newQueryReader(t, 90)
 	reader.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 100, "", message.MessageTypeRecoveryBarrier, true)}, 100)
-	reader.observeWriterPersistedTimeTick(1, 100)
-	view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
-	lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}, Renew: func() {}}
-	defer stubPins(t, lease).UnPatch()
+	probeWriter(reader, 1, 100)
+	defer mockey.Mock(candidate.Scan).To(func(_ context.Context, _ candidate.CandidateStore, route candidate.RouteRequest, _ bool) (*candidate.Snapshot, error) {
+		return &candidate.Snapshot{Replicas: []candidate.Candidate{{
+			ShardID: qviews.ShardID{VChannel: route.VChannel, ReplicaID: 1}, Target: &qviews.QueryViewVersion{},
+		}}}, nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ bool) (*snview.QueryViewLease, error) {
+		view := newQueryShutdownTestView(id.VChannel, id.ReplicaID, viewpb.QueryViewState_QueryViewStateUp)
+		return &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}, Renew: func() {}}, nil
+	}).Build().UnPatch()
 	runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 	defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 	defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
@@ -137,8 +150,39 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 	check()
 	reader.clearWriterPersistedTimeTick(1)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
-	check()
-	require.Equal(t, 2, wait.Times())
+	writer := &snview.SNQueryViewHandler{}
+	pub := replica.NewPublisher(nil)
+	defer pub.Close()
+	pub.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+	pub.SetProbeHandler(func() (uint64, bool) { return 100, false }, writer.MergeShardAccess)
+	sub, _, err := pub.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	var previous int64
+	for round := range 2 {
+		for _, vc := range []string{"p_2v0", replicaVC, "p_2v0"} {
+			req.Vchannel = vc
+			check()
+		}
+		next := time.Now()
+		request, err := reader.nextReplicaRequest(ctx, &next)
+		require.NoError(t, err)
+		require.NotNil(t, sub.Probe(request.GetPersistedTimeTickProbe()))
+		window := writer.TakeViewFeedback()
+		require.Len(t, window.Shards, 2)
+		for id, access := range window.Shards {
+			require.EqualValues(t, 1, id.ReplicaID)
+			require.Greater(t, access.LastAccessUnixNanos, previous)
+		}
+		require.EqualValues(t, 2, window.Shards[qviews.ShardID{VChannel: "p_2v0", ReplicaID: 1}].RequestCount)
+		require.EqualValues(t, 2, window.Shards[qviews.ShardID{VChannel: replicaVC, ReplicaID: 1}].RequestCount)
+		previous = window.EndUnixNanos
+		if round == 0 {
+			req.Vchannel = replicaVC
+			check()
+		}
+	}
+	require.Equal(t, 8, wait.Times())
 	require.Empty(t, reader.readViews.TakeViewFeedback().Shards)
 	require.EqualValues(t, 100, reader.Through())
 }
@@ -169,7 +213,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 			}
 		}
 		check(false)
-		w.observeWriterPersistedTimeTick(1, through)
+		probeWriter(w, 1, through)
 		check(false)
 		w.replicaBuffer.Observe(nil, through-1)
 		check(false) // A heartbeat alone never establishes the execution baseline.
@@ -178,7 +222,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 
 		// Caught up (through >= persisted) stays serviceable on an idle channel across fresh heartbeats.
 		time.Sleep(5 * time.Minute)
-		w.observeWriterPersistedTimeTick(1, through)
+		probeWriter(w, 1, through)
 		check(true)
 		time.Sleep(time.Second + time.Nanosecond)
 		check(false) // Stale heartbeat expires after gracefulTime.
@@ -188,27 +232,27 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		through = tsoutil.ComposeTSByTime(time.Now())
 		w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, through, "", message.MessageTypeRecoveryBarrier, true)}, through)
 		persisted := tsoutil.ComposeTSByTime(time.Now().Add(100 * time.Millisecond))
-		w.observeWriterPersistedTimeTick(2, persisted)
+		probeWriter(w, 2, persisted)
 		time.Sleep(400 * time.Millisecond)
 		check(true)
 		time.Sleep(600*time.Millisecond + time.Nanosecond)
-		w.observeWriterPersistedTimeTick(2, persisted) // Fresh heartbeat, but through is > gracefulTime old.
+		probeWriter(w, 2, persisted) // Fresh heartbeat, but through is > gracefulTime old.
 		check(false)
 
-		w.observeWriterPersistedTimeTick(2, through)
+		probeWriter(w, 2, through)
 		w.clearWriterPersistedTimeTick(1)
 		check(true)
 		w.clearWriterPersistedTimeTick(2)
-		w.observeWriterPersistedTimeTick(1, through)
-		w.observeWriterPersistedTimeTick(2, 0)
+		probeWriter(w, 1, through)
+		probeWriter(w, 2, 0)
 		check(false)
-		w.observeWriterPersistedTimeTick(3, through)
+		probeWriter(w, 3, through)
 		check(true)
 		graceful.SwapTempValue("0")
 		check(false)
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
 		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: through + 1}}
-		w.observeWriterPersistedTimeTick(3, through+1)
+		probeWriter(w, 3, through+1)
 		start := time.Now()
 		_, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC, roWALWaitDeadline(t.Context()))
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
@@ -292,7 +336,7 @@ func TestROQueryPlanFastReject(t *testing.T) {
 				if tc.req.GetConsistencyLevel() == commonpb.ConsistencyLevel_Bounded {
 					cand = candidate.Candidate{Generation: &candidate.GenerationSnapshot{}, RecoveryVersion: &qviews.QueryViewVersion{}, ShardID: id, Recovering: true, Changed: make(chan struct{})}
 				} else {
-					w.observeWriterPersistedTimeTick(1, 100)
+					probeWriter(w, 1, 100)
 				}
 				selection := mockey.Mock(candidate.Scan).Build()
 				defer selection.UnPatch()
@@ -326,7 +370,7 @@ func TestROQueryPlanBoundedExpiresDuringSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newQueryReader(t, 90)
 		w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 100, "", message.MessageTypeRecoveryBarrier, true)}, 100)
-		w.observeWriterPersistedTimeTick(1, 100)
+		probeWriter(w, 1, 100)
 		view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
 		defer mockey.Mock(candidate.Scan).Return(&candidate.Snapshot{Replicas: []candidate.Candidate{{ShardID: qviews.NewShardIDFromQVMeta(view.Meta), Target: &qviews.QueryViewVersion{}}}}, nil).Build().UnPatch()
 		defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, qviews.QueryViewVersion, bool) (*candidate.QueryViewLease, error) {
@@ -345,7 +389,7 @@ func TestROQueryPlanWaitThrough(t *testing.T) {
 	for _, mode := range []string{"Session", "Barrier", "Caller", "Shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			w := newQueryReader(t, 90)
-			w.observeWriterPersistedTimeTick(1, 120)
+			probeWriter(w, 1, 120)
 			w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 98, "", message.MessageTypeRecoveryBarrier, true)}, 100)
 			req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{GuaranteeTimestamp: 120}}}
 			if mode == "Barrier" {
@@ -407,7 +451,7 @@ func TestROQueryPlanReadinessBudget(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newQueryReader(t, 100)
-				w.observeWriterPersistedTimeTick(1, 120)
+				probeWriter(w, 1, 120)
 				id := qviews.ShardID{VChannel: replicaVC, ReplicaID: 1}
 				cand := candidate.Candidate{Generation: &candidate.GenerationSnapshot{}, RecoveryVersion: &qviews.QueryViewVersion{}, ShardID: id, Recovering: true, Changed: make(chan struct{})}
 				if stage != "recovery" {
@@ -495,7 +539,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 		req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 91, TransformingTimetick: 88}}, Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}}
 		// The explicit pair must survive waiting for the higher growing frontier.
 		w.replicaBuffer.Observe(nil, 88)
-		w.observeWriterPersistedTimeTick(1, 91)
+		probeWriter(w, 1, 91)
 		w.clearWriterPersistedTimeTick(1) // A disconnect retains the last known persisted prefix.
 		start := time.Now()
 		advance := time.AfterFunc(time.Millisecond, func() { w.replicaBuffer.Observe(nil, 91) })
@@ -509,7 +553,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 		req.PrimaryOnly = true
 		req.RoutingConstraints = &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}}
 		// The scanner already covers the floor even if the latest sample trails it.
-		w.observeWriterPersistedTimeTick(2, 90)
+		probeWriter(w, 2, 90)
 		start = time.Now()
 		resp, err = w.GetQueryPlan(t.Context(), req)
 		require.NoError(t, err)
@@ -580,7 +624,7 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	defer reader.readQueries.Close()
 	reader.follower = newFollower("p", reader.readViews, nil)
 	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, handler clientmanager.ReplicaWatchHandler) {
-		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 100}}
+		state := &streamingpb.WALReplicaState{SupportsPersistedTimeTickProbe: true, Checkpoint: &streamingpb.WALCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 100}}
 		for _, term := range []int64{1, 1, 2} {
 			if err := handler.Apply(ctx, term, state, true); err != nil {
 				t.Error(err)
@@ -589,7 +633,12 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 			if reader.canServeBounded() {
 				t.Error("reconnected reader retained stale heartbeat")
 			}
-			handler.PersistedTimeTick(term, 100)
+			req, err := handler.NextReport(ctx)
+			if err != nil || req.GetPersistedTimeTickProbe() == nil {
+				t.Errorf("expected immediate probe: %v, %v", req, err)
+				return
+			}
+			handler.PersistedTimeTick(term, &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 100, ProbeSeq: req.GetPersistedTimeTickProbe().Seq})
 			if !reader.canServeBounded() {
 				t.Error("missing heartbeat")
 			}
@@ -655,7 +704,7 @@ func TestROWALWaitBudget(t *testing.T) {
 func TestROQueryPlanSharesDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, _, ready := phase2Readers(t)(nil)
-		w.observeWriterPersistedTimeTick(1, 20)
+		probeWriter(w, 1, 20)
 		runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 		var waited time.Duration
@@ -688,7 +737,7 @@ func TestROQueryPlanZeroBudget(t *testing.T) {
 	defer multiplier.SwapTempValue(multiplier.SwapTempValue("0"))
 	synctest.Test(t, func(t *testing.T) {
 		w, _, ready := phase2Readers(t)(nil)
-		w.observeWriterPersistedTimeTick(1, 2)
+		probeWriter(w, 1, 2)
 		local, ok := w.readQueries.QueryRuntime(qviews.QueryViewKey{})
 		require.True(t, ok)
 		runtime := &queryresource.ReadRuntime{QueryRuntime: local.(*queryresource.QueryRuntime)}
@@ -717,5 +766,62 @@ func TestROQueryPlanZeroBudget(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resp.Groups[0])
 		require.Equal(t, start, time.Now())
+	})
+}
+
+func TestBoundedProbeFreshness(t *testing.T) {
+	paramtable.Init()
+	graceful := &paramtable.Get().CommonCfg.GracefulTime
+	old := graceful.SwapTempValue("1000")
+	defer graceful.SwapTempValue(old)
+	synctest.Test(t, func(t *testing.T) {
+		w := newQueryReader(t, 100)
+		w.follower = newFollower("p", w.readViews, nil)
+		w.clearWriterPersistedTimeTick(2)
+		next := time.Now()
+		request := func() *streamingpb.WatchWALReplicaStateRequest {
+			req, err := w.nextReplicaRequest(t.Context(), &next)
+			require.NoError(t, err)
+			return req
+		}
+		first := request().GetPersistedTimeTickProbe()
+		require.NotNil(t, first)
+		require.EqualValues(t, 100, request().GetBufferFloor())
+		reply := func(seq uint64, pending bool) {
+			w.observeWriterPersistedTimeTick(2, &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 100, ProbeSeq: seq, HasUnconfirmedWrites: pending})
+		}
+		time.Sleep(2 * time.Second)
+		reply(first.Seq, false)
+		require.False(t, w.canServeBounded(), "delayed reply must expire from send time")
+		reply(request().GetPersistedTimeTickProbe().Seq, true)
+		require.False(t, w.canServeBounded(), "completed write above confirmed prefix")
+		start := time.Now()
+		reply(request().GetPersistedTimeTickProbe().Seq, false)
+		require.Equal(t, 500*time.Millisecond, time.Since(start))
+		require.True(t, w.canServeBounded())
+		for range maxPendingProbes + 1 {
+			request()
+		}
+		require.Len(t, w.pendingProbes, maxPendingProbes)
+		reply(w.probeSeq-1, true)
+		require.Len(t, w.pendingProbes, 1)
+		reply(w.probeSeq-2, false)
+		require.False(t, w.canServeBounded())
+		w.clearWriterPersistedTimeTick(2)
+		reply(w.probeSeq, false)
+		require.Empty(t, w.pendingProbes)
+		require.False(t, w.canServeBounded())
+		graceful.SwapTempValue("0")
+		w.readViews.RecordShardAccess(qviews.ShardID{VChannel: replicaVC, ReplicaID: 1})
+		require.Len(t, request().GetPersistedTimeTickProbe().ShardAccess, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		_, err := w.nextReplicaRequest(ctx, &next)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		_, err = w.nextReplicaRequest(ctx, &next)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		next = time.Time{}
+		_, err = w.nextReplicaRequest(ctx, &next)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 }

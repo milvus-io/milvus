@@ -113,31 +113,46 @@ physical progress to every active local read runtime.
 | Request | RO snapshot selection |
 | --- | --- |
 | Strong | Return `NotPrimary`. |
-| Bounded | Check the writer heartbeat and scanner lag, then take the latest local pair. Ignore the legacy guarantee timestamp. |
-| Eventually | Take the latest local pair immediately, independently of the writer heartbeat and legacy guarantee. |
+| Bounded | Check the writer probe sample and scanner lag, then take the latest local pair. Ignore the legacy guarantee timestamp. |
+| Eventually | Take the latest local pair immediately, independently of the writer probe sample and legacy guarantee. |
 | Session | Require physical coverage of the largest legacy Search or Retrieve guarantee, then take the latest pair. |
 | BarrierMVCC | Require physical coverage of B and clip both frontiers to B. Only RW can request scoped progress for a lagging barrier. |
 | Explicit QueryPlanMVCC | Require physical coverage of max(G,T) and return the original pair unchanged. A zero pair needs no progress. |
 
 The [watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
-reports the writer's confirmed persisted TimeTick W. A Bounded request requires
-a connected sample whose local receipt age fits within positive `common.gracefulTime`
-and positive P. When `P >= W`, no unseen persisted writes existed at receipt so
-idle channels remain serviceable across repeated heartbeats. When `P < W`, RO
-lags behind a committed write and additionally requires `time.Since(physical(P))`
-to fit within `common.gracefulTime`. A failed check immediately returns `NotPrimary`
-without waiting for the scanner. A heartbeat never advances P, G or T.
+returns the writer's confirmed persisted TimeTick W, the RO's `probe_seq`,
+and `has_unconfirmed_writes`. The writer compares its latest completed
+query-relevant append across the PChannel with W. Transaction bodies count
+only at commit. A query-prefix publication alone cannot clear this condition.
+
+The RO retains at most eight outstanding local send times and discards
+matched and earlier sequences on reply. It ignores unmatched replies and
+other terms. A Bounded read requires positive P, positive `common.gracefulTime`
+and a current watch sample whose age from **send** fits within that grace.
+This includes network delay without comparing writer and reader wall clocks.
+If `P >= W` and no completed write remains unconfirmed, the idle prefix
+suffices. Otherwise `time.Since(physical(P))` must also fit within grace.
+Failure immediately returns `NotPrimary`. A probe never advances P, G or T.
 
 Before candidate discovery, RO checks `canServeBounded` for Bounded reads
 and compares any physical floor above P (`through`) with the last observed W.
 If the Bounded check fails or `floor > P && floor > W`, RO immediately returns
 `NotPrimary` without waiting for View recovery, pinning a View or calling
-`WaitThrough`. MVCC resolution repeats these checks because the heartbeat
+`WaitThrough`. MVCC resolution repeats these checks because the sample
 can expire during selection. A floor at or below P needs no scanner wait.
 For `P < floor <= W`, `WaitThrough` uses the remaining Phase 1 readiness budget.
 
-RO skips `viewFeedback` recording. Promotion drains the retained handler's
-previous window so the new writer counts only accesses in its own term.
+Each successful plan records one shard access. RO drains its feedback into
+`shard_access` on the next probe, keyed by ReplicaID and VChannel. The RW
+adds counts to its own feedback window and stamps `LastAccessUnixNanos` on
+its local clock. A failed send may lose that batch. Promotion drains the
+retained handler's previous window before writer reporting begins.
+
+The RW waits for every current RO to report Up before reporting Up to Coord.
+Ready alone allows preparing resources but cannot make a new partition
+selectable by an immediate Phase 1 request. On QN, `OpenScope` returns
+`NewSchemaMismatch` if the request schema differs from the acquired View.
+It releases the lease before returning so Proxy can rebind the read schema.
 
 All plans still require the selected View's `ReadRuntime` to expose the pair
 via `WaitMVCCVisible`.
@@ -174,9 +189,9 @@ the RW under `Strong` consistency:
    publication is in flight. Its call reference protects resources through
    pinning without extending timed retention. Up retains normal lease renewal.
    Only Up participates in Phase 1 planning, routing and handoff.
-2. **No periodic heartbeat gate**: Phase 2 on RO does **not** compare
-   `max(G, T)` against the periodic `writerPersistedTimeTick` heartbeat (which
-   ticks every `gracefulTime / 2` and may trail a just-committed Strong write
+2. **No probe gate**: Phase 2 on RO does **not** compare
+   `max(G, T)` against the latest `writerPersistedTimeTick` sample (which
+   may trail a just-committed Strong write
    even when the RO scanner has already read or is milliseconds behind the WAL).
 3. **Data equivalence invariants**: RO Phase 2 requires exact match on
    `(VChannel, ReplicaID, QueryViewVersion, SchemaVersion)` plus that View's

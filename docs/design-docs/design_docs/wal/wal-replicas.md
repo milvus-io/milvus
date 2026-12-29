@@ -1,6 +1,6 @@
 # WAL replica workflows
 
-Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and persisted TimeTick heartbeats. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and replies to persisted TimeTick probes. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
 
 | Workflow | Inputs and completion conditions |
 | --- | --- |
@@ -41,14 +41,22 @@ and each replica delivers progress to its local query runtimes. A local Create
 or Restore can also establish a baseline for that channel. A dropped channel
 or missing baseline causes `NotPrimary` during snapshot selection.
 
-While Coord confirms membership, the RW periodically sends its latest confirmed
-persisted TimeTick over the [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
-Bounded reads require a fresh sample received within `common.gracefulTime`; once
-the scanner catches up (`through >= persisted`) an idle channel keeps serving on
-the same persisted position, while a lagging scanner (`through < persisted`) also
-requires `time.Since(physical(through)) <= common.gracefulTime`. A disconnected watch,
-disabled grace period or excessive lag causes immediate Bounded fallback before
-View selection or at the MVCC recheck. Eventually reads use the local snapshot
+The initial [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
+snapshot advertises `supports_persisted_time_tick_probe`. An RO probes a capable
+writer immediately and every half of a positive `common.gracefulTime` (minimum
+1 ms). Otherwise it sends no unknown requests to legacy writers. A writer
+answers only probes, so a legacy RO receives only snapshots and changes.
+Probes carry best-effort per-shard access counts. With grace disabled the RO
+checks once per second and sends only when feedback is pending.
+
+With confirmed membership the RW echoes the sequence as `probe_seq` and returns
+the durable TimeTick and `has_unconfirmed_writes`. The RO measures freshness
+from its own monotonic send time. Each reconnect invalidates outstanding probes
+and the freshness sample. Bounded reads require a fresh sample and nonzero
+scanner progress. An idle scanner at or beyond the durable prefix may serve
+without checking its physical age only when the writer has no completed write
+beyond that prefix. Otherwise the scanner's physical lag must fit within grace.
+Eventually reads use the local snapshot
 independently of the watch. Session, fixed barriers and explicit execution pairs
 can wait for missing physical coverage only if the last observed persisted
 TimeTick covers their floor. See the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
@@ -59,7 +67,11 @@ On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Prep
 
 ## QueryView confirmation across replicas
 
-A logical view is identified by ShardID and QueryViewVersion. The RW obtains the reporting WALReplicaID from the current watch and matches the report to that view. Duplicate reports are idempotent. The RW coordinates Ready and Down across the current participants. ROs use the same state machine to prepare and drain local resources and report their state. When Coord requests Up and all participants are Ready, the RW persists Up, synchronizes it to the replicas and reports it to Coord. For Down, the RW first distributes the drain request. Each participant honors existing leases and operation references. After all have reported Down or safely exited, the RW deletes the durable Up and reports Down. Dropped follows the existing release path. After reconnect or writer change, the RW collects state on the new streams. Changes in membership use the new participant set, with each new member confirming independently. [QueryView state machine](../qviews/query_view_state_machine.md) · [Membership confirmation](wal-replica-protocol.md)
+A logical view is identified by ShardID and QueryViewVersion. The RW obtains the reporting WALReplicaID from the current watch and matches the report to that view. Duplicate reports are idempotent. The RW coordinates Ready, Up and Down across the current participants. ROs use the same state machine to prepare and drain local resources and report their state. When Coord requests Up and all participants are Ready, the RW persists Up, publishes the target and applies it locally. It reports Up to Coord only after local Up and an Up report from every current RO. This second wait is in memory. A disconnect withdraws the vote until the replacement reports or membership removes the RO. A superseding command cancels the wait.
+
+`Publisher.WithReports` captures the immutable confirmed topology under its mutex and releases the mutex before invoking the conditional catalog commit. The etcd transaction compares both topology and writer term. Membership updates and status collection can proceed while persistence stalls.
+
+For Down, the RW first distributes the drain request. Each participant honors existing leases and operation references. After all have reported Down or safely exited, the RW deletes the durable Up and reports Down. Dropped follows the existing release path. After reconnect or writer change, the RW collects state on the new streams. Changes in membership use the new participant set, with each new member confirming independently. [QueryView state machine](../qviews/query_view_state_machine.md) · [Membership confirmation](wal-replica-protocol.md)
 
 ## Runtime costs
 
