@@ -208,14 +208,16 @@ func (i *IndexInspector) wakeInspector() {
 	}
 }
 
-// requeuePendingIndexSegments keeps segments for the ticker to retry.
+// Release the lock between startup batches so the forwarder can drain hints.
 func (i *IndexInspector) requeuePendingIndexSegments(segIDs ...UniqueID) {
-	i.pendingIndexMu.Lock()
-	defer i.pendingIndexMu.Unlock()
-	for _, id := range segIDs {
-		if _, ready := i.ready.next[id]; !ready {
-			i.pendingIndexSegs.Insert(id)
+	for batch := range slices.Chunk(segIDs, 1024) {
+		i.pendingIndexMu.Lock()
+		for _, id := range batch {
+			if _, ready := i.ready.next[id]; !ready {
+				i.pendingIndexSegs.Insert(id)
+			}
 		}
+		i.pendingIndexMu.Unlock()
 	}
 }
 
@@ -341,8 +343,10 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 	defer refill.Stop()
 	var withPending, paused bool
 	// A flood of stale IDs can drain an entire FIFO prefix very quickly.
-	// Permit one overflow scan per inspection interval, starting immediately.
-	allowOverflowScan := true
+	// Share one overflow scan per tick. A deferred collection notification
+	// may trigger one extra scan if the FIFO would otherwise sit idle.
+	allowOverflowScan, allowIdleScan := true, true
+	var scanWhenIdle bool
 	for {
 		collectionCh, readyCh := i.notifyIndexChan, i.notifiedIndexSegsCh
 		var retry <-chan time.Time
@@ -355,7 +359,19 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			for range cap(collectionCh) {
 				<-collectionCh
 			}
-			reconcileDue = true
+			i.pendingIndexMu.Lock()
+			i.ready.overflow = true
+			i.ready.beforeOverflow = 0
+			i.pendingIndexMu.Unlock()
+			scanWhenIdle = allowIdleScan
+		}
+		if canSubmit && scanWhenIdle && !allowOverflowScan && !reconcileDue {
+			i.pendingIndexMu.Lock()
+			if len(i.ready.next) == 0 {
+				allowOverflowScan = true
+				allowIdleScan = false
+			}
+			i.pendingIndexMu.Unlock()
 		}
 		paused = !canSubmit
 		if paused {
@@ -365,6 +381,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			i.enqueueIndexSegments(i.getUnIndexTaskSegments(ctx)...)
 			reconcileDue = false
 			allowOverflowScan = false
+			scanWhenIdle = false
 		}
 		select {
 		case <-ctx.Done():
@@ -373,7 +390,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 		case <-ticker.C:
 			// Coalesce retry ticks without walking the startup set while full.
 			withPending = true
-			allowOverflowScan = true
+			allowOverflowScan, allowIdleScan = true, true
 			i.wakeInspector()
 		case <-retry:
 			continue

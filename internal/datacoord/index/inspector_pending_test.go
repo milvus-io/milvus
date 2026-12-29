@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -499,6 +500,95 @@ func TestIndexPendingLimitCollectionOverflow(t *testing.T) {
 		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 8
 	}, 5*time.Second, 10*time.Millisecond, "recover the dropped collection without waiting for a tick")
 	require.EqualValues(t, 8, allocated.Load())
+}
+
+func TestIndexCollectionOverflowCooldown(t *testing.T) {
+	// Keep the scheduler's worker pools outside the bubble. Only the loop's
+	// channels and timers need to participate in virtual time.
+	i, allocated := newPendingInspector(t, "1")
+	synctest.Test(t, func(t *testing.T) {
+		i.notifyIndexChan = make(chan int64, 1)
+		i.notifiedIndexSegsCh = make(chan struct{}, 1)
+		interval := &Params.DataCoordCfg.TaskCheckInterval
+		defer interval.SwapTempValue(interval.SwapTempValue("60"))
+		var scans atomic.Int32
+		var original func(*IndexInspector, context.Context, ...meta.SegmentFilter) []UniqueID
+		patch := mockey.Mock((*IndexInspector).getUnIndexTaskSegments).Origin(&original).To(
+			func(inspector *IndexInspector, ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
+				if inspector == i && len(filters) == 0 {
+					scans.Add(1)
+				}
+				return original(inspector, ctx, filters...)
+			}).Build()
+		defer patch.UnPatch()
+		i.notifyIndexSegments(1, 2, 3, 4, 5, 6, 7, 8)
+		i.wg.Add(1)
+		go i.createIndexForSegmentLoop(i.ctx)
+		defer i.Stop()
+		synctest.Wait()
+		require.EqualValues(t, 1, scans.Load(), "startup")
+
+		limit := &Params.DataCoordCfg.IndexTaskPendingLimit
+		refill := func(capacity string) {
+			t.Helper()
+			meta.NotifyCollectionIndexBuild(i.notifyIndexChan, 1)
+			meta.NotifyCollectionIndexBuild(i.notifyIndexChan, 2)
+			limit.SwapTempValue(capacity)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.Empty(t, i.notifyIndexChan)
+		}
+		refill("2")
+		require.EqualValues(t, 2, scans.Load(), "first overflow scans immediately")
+		refill("3")
+		refill("4")
+		require.EqualValues(t, 4, allocated.Load())
+		require.EqualValues(t, 2, scans.Load(), "keep submitting from the FIFO during cooldown")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		limit.SwapTempValue("5")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 3, scans.Load(), "one deferred scan after the tick")
+
+		refill("6")
+		refill("7")
+		require.EqualValues(t, 3, scans.Load(), "still draining the FIFO")
+		refill("9")
+		require.EqualValues(t, 8, allocated.Load())
+		require.EqualValues(t, 4, scans.Load(), "scan once when the FIFO drains before the tick")
+		for range 3 {
+			limit.SwapTempValue("8")
+			i.wakeInspector()
+			synctest.Wait()
+			refill("9")
+			require.EqualValues(t, 4, scans.Load(), "an empty FIFO cannot bypass cooldown again")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.EqualValues(t, 5, scans.Load(), "the next tick covers all later overflows")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.EqualValues(t, 5, scans.Load(), "no new overflow")
+	})
+}
+
+func TestRequeuePendingIndexSegmentsAcrossChunks(t *testing.T) {
+	i := NewIndexInspector(context.Background(), nil, nil, nil, nil, nil, nil, nil, nil)
+	defer i.Stop()
+	ids := make([]UniqueID, 2049)
+	for n := range ids {
+		ids[n] = UniqueID(n)
+	}
+	i.notifyIndexSegments(1023, 1024, 2048)
+	i.requeuePendingIndexSegments(append(ids, 0, 1023, 1024)...)
+	want := typeutil.NewUniqueSet(ids...)
+	want.Remove(1023, 1024, 2048)
+	require.Equal(t, want, i.pendingIndexSegs)
+	i.notifyIndexSegments(0)
+	want.Remove(0)
+	require.Equal(t, want, i.pendingIndexSegs)
+	require.Equal(t, []UniqueID{1023, 1024, 2048, 0}, i.peekIndexSegments(5))
 }
 
 func TestIndexStartupClaimsOverflowBeforeSnapshot(t *testing.T) {
