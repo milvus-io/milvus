@@ -78,7 +78,8 @@ class PhyMvccNode : public Operator {
                 self->operator_context_->get_exec_context()
                     ->get_query_context()
                     ->get_op_context(),
-                TimestampFieldID);
+                TimestampFieldID,
+                self->snapshot_.get());
         }));
     }
 
@@ -93,6 +94,8 @@ class PhyMvccNode : public Operator {
 
  private:
     const segcore::SegmentInternalInterface* segment_;
+    // Keep insert timestamps pinned through async prefetch. Deletes stay live.
+    segcore::SegmentReadSnapshotPtr snapshot_;
     milvus::Timestamp query_timestamp_;
     int64_t active_count_;
     bool is_finished_{false};

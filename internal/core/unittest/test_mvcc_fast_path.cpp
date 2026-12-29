@@ -12,17 +12,23 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
+#include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
+#include "mmap/VirtualPKChunkedColumn.h"
 #include "pb/plan.pb.h"
 #include "plan/PlanNode.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/TimestampData.h"
+#include "segcore/TimestampIndex.h"
 #include "segcore/Types.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -71,8 +77,6 @@ class MvccFastPathTest : public ::testing::Test {
         return SegmentSealedSPtr(segment.release());
     }
 
-    // Helper: execute MvccNode-only plan and return results
-    // MvccNode as source (no upstream FilterBitsNode) = no scalar filter
     struct MvccResult {
         int64_t num_rows;
         bool all_rows_visible;
@@ -82,9 +86,16 @@ class MvccFastPathTest : public ::testing::Test {
     MvccResult
     RunMvccPlan(const SegmentInternalInterface* segment,
                 Timestamp collection_ttl = 0,
-                Timestamp query_timestamp = MAX_TIMESTAMP) {
-        // Build plan: just MvccNode as source (empty sources)
-        auto mvcc_node = std::make_shared<plan::MvccNode>("mvcc_1");
+                Timestamp query_timestamp = MAX_TIMESTAMP,
+                const SegmentReadSnapshotPtr& snapshot = nullptr,
+                const expr::TypedExprPtr& filter = nullptr) {
+        std::vector<plan::PlanNodePtr> sources;
+        if (filter) {
+            sources.push_back(
+                std::make_shared<plan::FilterBitsNode>("filter", filter));
+        }
+        auto mvcc_node =
+            std::make_shared<plan::MvccNode>("mvcc_1", std::move(sources));
         auto plan = plan::PlanFragment(mvcc_node);
 
         auto query_context = std::make_shared<QueryContext>(
@@ -98,6 +109,7 @@ class MvccFastPathTest : public ::testing::Test {
             std::make_shared<QueryConfig>(
                 std::unordered_map<std::string, std::string>{}));
 
+        query_context->set_read_snapshot(snapshot);
         auto task = Task::Create("task_mvcc", plan, 0, query_context);
         MvccResult result{0, false, nullptr};
         for (;;) {
@@ -117,6 +129,166 @@ class MvccFastPathTest : public ::testing::Test {
     FieldId int64_fid_;
     int64_t N_ = 1000;
 };
+
+TEST_F(MvccFastPathTest, PinnedTimestampsSurviveRuntimeReplacement) {
+    auto segment = CreateSealedSegment();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto original = sealed->CaptureReadSnapshot();
+    ASSERT_NE(original, nullptr);
+
+    // DataGen inserts row i at timestamp i. Publish distinguishable test
+    // timestamps without a read lease, keeping the same rows and PKs.
+    constexpr Timestamp replacement_ts = 2000;
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->timestamps = std::make_shared<TimestampData>();
+    runtime->timestamps->InitConstant(N_, replacement_ts);
+    std::vector<Timestamp> values(N_, replacement_ts);
+    runtime->timestamp_index = std::make_shared<const TimestampIndex>(
+        BuildTimestampIndex(values.data(), values.size()));
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    auto latest = sealed->CaptureReadSnapshot();
+    ASSERT_NE(latest, nullptr);
+
+    auto check = [&](const SegmentReadSnapshotPtr& snapshot,
+                     Timestamp ttl,
+                     Timestamp query,
+                     bool all_visible,
+                     auto masked,
+                     const expr::TypedExprPtr& filter = nullptr) {
+        auto result = RunMvccPlan(segment.get(), ttl, query, snapshot, filter);
+        ASSERT_EQ(result.num_rows, N_);
+        EXPECT_EQ(result.all_rows_visible, all_visible);
+        auto column =
+            std::static_pointer_cast<ColumnVector>(result.output->child(0));
+        TargetBitmapView view(column->GetRawData(), column->size());
+        for (int64_t i = 0; i < N_; ++i) {
+            ASSERT_EQ(bool(view[i]), masked(i)) << "row " << i;
+        }
+    };
+    const auto none = [](int64_t) { return false; };
+    const auto all = [](int64_t) { return true; };
+    // Only the original maximum allows the fast path at this query time.
+    check(original, 0, N_, true, none);
+    check(latest, 0, N_, false, all);
+    check(nullptr, 0, N_, false, all);
+
+    // Force a partial timestamp scan and verify both inclusive boundaries.
+    check(original, 100, 500, false, [](int64_t i) {
+        return i <= 100 || i > 500;
+    });
+    check(latest, 100, 500, false, all);
+
+    // The scalar filter excludes rows below 400. On the original snapshot
+    // MVCC also excludes rows after 500, leaving exactly 101 rows.
+    proto::plan::GenericValue lower;
+    lower.set_int64_val(400);
+    auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(int64_fid_, DataType::INT64),
+        proto::plan::OpType::GreaterEqual,
+        lower);
+    const auto outside_range = [](int64_t i) { return i < 400 || i > 500; };
+    check(original, 0, 500, false, outside_range, filter);
+    check(latest, 0, 500, false, all, filter);
+
+    // Isolate the commit override from the loaded timestamp column.
+    sealed->SetCommitTimestamp(3000);
+    check(latest, 100, 2500, false, none);
+    check(sealed->CaptureReadSnapshot(), 100, 2500, false, all);
+}
+
+TEST_F(MvccFastPathTest, PinnedCommitTimestampGuardsFastPath) {
+    constexpr Timestamp last_insert_ts = 2000;
+    constexpr Timestamp commit_ts = 3000;
+    auto segment = milvus::segcore::CreateSealedSegment(schema_);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    // Imports set the commit timestamp before loading the timestamp index.
+    sealed->SetCommitTimestamp(commit_ts);
+    auto data = DataGen(schema_, N_, /*seed=*/42, last_insert_ts - N_ + 1);
+    LoadGeneratedDataIntoSegment(data, sealed);
+    auto snapshot = sealed->CaptureReadSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+
+    // Rebuild only the current index from the original insert timestamps.
+    // Its lower maximum would skip the pinned query's mask before commit.
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->timestamp_index = std::make_shared<const TimestampIndex>(
+        BuildTimestampIndex(data.timestamps_.data(), data.timestamps_.size()));
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    ASSERT_EQ(sealed->get_max_timestamp(), last_insert_ts);
+    ASSERT_EQ(sealed->get_max_timestamp(snapshot.get()), commit_ts);
+
+    for (Timestamp query : {Timestamp{2500}, commit_ts}) {
+        auto result = RunMvccPlan(sealed, 0, query, snapshot);
+        ASSERT_EQ(result.num_rows, N_);
+        EXPECT_EQ(result.all_rows_visible, query == commit_ts);
+        auto column =
+            std::static_pointer_cast<ColumnVector>(result.output->child(0));
+        TargetBitmapView view(column->GetRawData(), column->size());
+        EXPECT_EQ(view.count(), query == commit_ts ? 0 : N_);
+    }
+}
+
+TEST_F(MvccFastPathTest, AsyncPrefetchUsesPinnedTimestampColumn) {
+    // Only the prefetch call matters here. The mask reads TimestampData.
+    class ProbeColumn : public VirtualPKChunkedColumn {
+     public:
+        using VirtualPKChunkedColumn::VirtualPKChunkedColumn;
+        void
+        PrefetchChunks(OpContext*, const std::vector<int64_t>&) const override {
+            ++calls;
+        }
+        mutable int calls = 0;
+    };
+
+    milvus::test::DriverPrefetchGuard prefetch(true);
+    auto segment = CreateSealedSegment();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto publish = [&](const std::shared_ptr<ProbeColumn>& column) {
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        runtime->fields[TimestampFieldID] = column;
+        sealed->TestPublishRuntimeResourceState(std::move(runtime));
+        return sealed->CaptureReadSnapshot();
+    };
+    auto first = std::make_shared<ProbeColumn>(1, N_);
+    auto second = std::make_shared<ProbeColumn>(1, N_);
+    auto original = publish(first);
+    auto latest = publish(second);
+    // GetOutput waits for prefetch completion before returning.
+    RunMvccPlan(segment.get(), 0, MAX_TIMESTAMP, original);
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 0);
+    RunMvccPlan(segment.get(), 0, MAX_TIMESTAMP, latest);
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 1);
+}
+
+TEST_F(MvccFastPathTest, PinnedInsertsStillObserveLiveDeletes) {
+    auto segment = CreateSealedSegment();
+    auto snapshot = segment->CaptureReadSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    IdArray ids;
+    ids.mutable_int_id()->add_data(7);
+    Timestamp delete_ts = 2000;
+    segment->Delete(1, &ids, &delete_ts);
+
+    auto before = RunMvccPlan(segment.get(), 0, delete_ts - 1, snapshot);
+    EXPECT_TRUE(before.all_rows_visible);
+    // With TTL enabled, the mask must include expired rows as well as PK 7.
+    for (Timestamp ttl : {0, 1}) {
+        auto after = RunMvccPlan(segment.get(), ttl, delete_ts, snapshot);
+        EXPECT_FALSE(after.all_rows_visible);
+        ASSERT_NE(after.output, nullptr);
+        auto column =
+            std::static_pointer_cast<ColumnVector>(after.output->child(0));
+        TargetBitmapView view(column->GetRawData(), column->size());
+        EXPECT_EQ(view.count(), ttl == 0 ? 1 : 3);
+        EXPECT_TRUE(view[7]);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Level 1: Sealed + no deletes + no TTL + source node

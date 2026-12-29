@@ -506,7 +506,9 @@ class SegmentInternalInterface : public SegmentInterface {
     // Convenience: prefetch all chunks of a field. Default impl enumerates
     // [0, num_chunk(field_id)) and forwards to the typed overload.
     virtual void
-    prefetch_chunks(milvus::OpContext* op_ctx, FieldId field_id) const {
+    prefetch_chunks(milvus::OpContext* op_ctx,
+                    FieldId field_id,
+                    const SegmentReadSnapshot* read_snapshot = nullptr) const {
     }
 
     virtual void
@@ -878,9 +880,11 @@ class SegmentInternalInterface : public SegmentInterface {
 
     // bitset 1 means not hit. 0 means hit.
     virtual void
-    mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                         Timestamp timestamp,
-                         Timestamp collection_ttl) const = 0;
+    mask_with_timestamps(
+        BitsetTypeView& bitset_chunk,
+        Timestamp timestamp,
+        Timestamp collection_ttl,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     // count of chunks
     virtual int64_t
@@ -912,7 +916,8 @@ class SegmentInternalInterface : public SegmentInterface {
     get_active_count(Timestamp ts) const = 0;
 
     virtual Timestamp
-    get_max_timestamp() const = 0;
+    get_max_timestamp(
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     /**
      * search offset by possible pk values and mvcc timestamp
