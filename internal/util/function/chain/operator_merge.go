@@ -46,6 +46,10 @@ const (
 	MergeStrategyMax      MergeStrategy = "max"
 	MergeStrategySum      MergeStrategy = "sum"
 	MergeStrategyAvg      MergeStrategy = "avg"
+
+	// Implicit fusion for MMR follows the metric's direction. An explicit
+	// "max" always takes the numeric maximum, even for distances.
+	mergeStrategyBest MergeStrategy = "best"
 )
 
 const (
@@ -396,6 +400,8 @@ func (op *MergeOp) ExecuteMulti(ctx *types.FuncContext, inputs []*DataFrame) (*D
 		return op.mergeRRF(ctx, inputs, layout)
 	case MergeStrategyWeighted:
 		return op.mergeWeighted(ctx, inputs, layout)
+	case mergeStrategyBest:
+		return op.mergeWithScoreCollector(ctx, inputs, layout, op.collectBestScores)
 	case MergeStrategyMax:
 		return op.mergeNumCombine(ctx, inputs, layout, maxMergeFunc)
 	case MergeStrategySum:
@@ -426,7 +432,7 @@ func (op *MergeOp) validateInputs(ctx *types.FuncContext, inputs []*DataFrame) (
 	if op.expectedInputs > 0 && len(inputs) != op.expectedInputs {
 		return nil, merr.WrapErrServiceInternalMsg("merge_op: input count %d != expected count %d", len(inputs), op.expectedInputs)
 	}
-	if op.strategy != MergeStrategyRRF && op.strategy != MergeStrategyWeighted &&
+	if op.strategy != MergeStrategyRRF && op.strategy != MergeStrategyWeighted && op.strategy != mergeStrategyBest &&
 		op.strategy != MergeStrategyMax && op.strategy != MergeStrategySum && op.strategy != MergeStrategyAvg {
 		return nil, merr.WrapErrServiceInternalMsg("merge_op: unsupported strategy %s", op.strategy)
 	}
@@ -783,6 +789,31 @@ func (op *MergeOp) collectWeightedScores(inputs []*DataFrame, chunkIdx int, layo
 	return candidateScores, candidateLocs, nil
 }
 
+// collectBestScores keeps the score and source row from the same hit.
+// Equal scores use the first route, as in RRF and weighted fusion.
+func (op *MergeOp) collectBestScores(inputs []*DataFrame, chunkIdx int, layout *mergeInputLayout) (map[candidateKey]float32, map[candidateKey]idLocation, error) {
+	rows := inputs[0].chunkSizes[chunkIdx]
+	scores := make(map[candidateKey]float32, rows)
+	locs := make(map[candidateKey]idLocation, rows)
+	for inputIdx, df := range inputs {
+		keys := layout.candidateColumns(df, chunkIdx)
+		values := df.Column(types.ScoreFieldName).Chunk(chunkIdx).(*array.Float32).Float32Values()
+		normalize := op.scoreNormFunc(inputIdx)
+		for rowIdx, score := range values {
+			if normalize != nil {
+				score = normalize(score)
+			}
+			key := keys.at(rowIdx)
+			current, seen := scores[key]
+			if !seen || (op.sortDescending && score > current) || (!op.sortDescending && score < current) {
+				scores[key] = score
+				locs[key] = idLocation{inputIdx: inputIdx, rowIdx: rowIdx}
+			}
+		}
+	}
+	return scores, locs, nil
+}
+
 // scoreMergeFunc defines how to merge scores for the same ID.
 type scoreMergeFunc func(existing float32, new float32, count int) (float32, int)
 
@@ -863,7 +894,7 @@ func (op *MergeOp) collectCombinedScores(inputs []*DataFrame, chunkIdx int, layo
 // MergeOp Helper Types and Functions
 // =============================================================================
 
-// idLocation tracks where an ID was first seen.
+// idLocation identifies the representative input row for a merged candidate.
 type idLocation struct {
 	inputIdx int
 	rowIdx   int
@@ -1315,6 +1346,10 @@ func buildEmptyArray(pool memory.Allocator, dt arrow.DataType) (arrow.Array, err
 		b := array.NewStringBuilder(pool)
 		defer b.Release()
 		return b.NewArray(), nil
+	case arrow.BINARY:
+		b := array.NewBinaryBuilder(pool, arrow.BinaryTypes.Binary)
+		defer b.Release()
+		return b.NewArray(), nil
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported type: %s", dt.Name())
 	}
@@ -1339,6 +1374,9 @@ func buildArrayFromLocations(pool memory.Allocator, colName string, locs []idLoc
 		return buildTypedArrayFromLocations[float64](colName, locs, inputs, array.NewFloat64Builder(pool), chunkIdx, dt.ID())
 	case arrow.STRING:
 		return buildTypedArrayFromLocations[string](colName, locs, inputs, array.NewStringBuilder(pool), chunkIdx, dt.ID())
+	case arrow.BINARY:
+		// JSON and opaque vector columns.
+		return buildTypedArrayFromLocations[[]byte](colName, locs, inputs, array.NewBinaryBuilder(pool, arrow.BinaryTypes.Binary), chunkIdx, dt.ID())
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported type: %s", dt.Name())
 	}
@@ -1426,6 +1464,10 @@ func getTypedValue[T any](arr arrow.Array, idx int) T {
 			return v
 		}
 	case *array.String:
+		if v, ok := any(a.Value(idx)).(T); ok {
+			return v
+		}
+	case *array.Binary:
 		if v, ok := any(a.Value(idx)).(T); ok {
 			return v
 		}

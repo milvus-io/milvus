@@ -19,6 +19,7 @@
 package chain
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
@@ -44,7 +45,8 @@ type OperatorRepr struct {
 	Function       *FunctionRepr // for map/filter operators that evaluate an expression
 	Inputs         []string      // input column names, preserving occurrence order
 	InputDataTypes []schemapb.DataType
-	Outputs        []string // output column names
+	Outputs        []string   // output column names
+	preparedMMR    *MMRConfig // validated before search, read-only at execution
 }
 
 // FunctionRepr is the internal representation of a FunctionExpr.
@@ -117,6 +119,14 @@ func ProtoChainToRepr(pb *schemapb.FunctionChain) (*ChainRepr, error) {
 		}
 		if stage == types.StagePostProcess && opRepr.Type != types.OpTypeMap && opRepr.Type != types.OpTypeSort {
 			return nil, merr.WrapErrParameterInvalidMsg("PostProcess supports only map and sort operators")
+		}
+		if opRepr.Type == types.OpTypeMMR {
+			if stage != types.StageL2Rerank {
+				return nil, merr.WrapErrParameterInvalidMsg("mmr supports only L2 rerank")
+			}
+			if opRepr.Function != nil || len(opRepr.Outputs) != 0 {
+				return nil, merr.WrapErrParameterInvalidMsg("mmr selects rows and does not accept expressions or output columns")
+			}
 		}
 		if opRepr.Type == types.OpTypeGrep && stage != types.StageQueryScan {
 			return nil, merr.WrapErrParameterInvalidMsg("grep supports only QueryScan")
@@ -426,6 +436,16 @@ func funcChainFromRepr(repr *ChainRepr, alloc memory.Allocator, buildCtx types.F
 			return nil, merr.Wrapf(err, "operator[%d]", i)
 		}
 		chain.Add(op)
+		if repr.Stage == types.StageL2Rerank {
+			if merge, ok := op.(*MergeOp); ok {
+				descending := merge.SortDescending()
+				buildCtx.ScoreDescending = &descending
+			} else if slices.Contains(op.Outputs(), types.ScoreFieldName) {
+				// Score-producing expressions default to larger-is-better.
+				descending := true
+				buildCtx.ScoreDescending = &descending
+			}
+		}
 	}
 
 	// Validate the chain (including stage compatibility)

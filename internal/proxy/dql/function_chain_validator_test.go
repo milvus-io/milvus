@@ -489,6 +489,77 @@ func TestNewFunctionChainRerankMeta(t *testing.T) {
 	})
 }
 
+func TestMMRFunctionChainInput(t *testing.T) {
+	schema := newFunctionChainTestSchema()
+	mmr := func(names ...string) *schemapb.FunctionChainOp {
+		return &schemapb.FunctionChainOp{Op: types.OpTypeMMR, Inputs: names}
+	}
+	wrongHint := mmr("vec")
+	wrongHint.Params = map[string]*schemapb.FunctionParamValue{types.InputDataTypesParam: chainDataTypesParam(schemapb.DataType_BinaryVector)}
+	for _, tc := range []struct {
+		name   string
+		ops    []*schemapb.FunctionChainOp
+		reason string
+	}{
+		{"missing", []*schemapb.FunctionChainOp{mmr()}, "at least 1 vector"},
+		{"duplicate", []*schemapb.FunctionChainOp{mmr("vec", "vec")}, "duplicate vector input field"},
+		{"scalar", []*schemapb.FunctionChainOp{mmr("price")}, "not a vector field"},
+		{"system", []*schemapb.FunctionChainOp{mmr(types.ScoreFieldName)}, "stored vector field"},
+		{"secondary scalar", []*schemapb.FunctionChainOp{mmr("vec", "price")}, "not a vector field"},
+		{"secondary system", []*schemapb.FunctionChainOp{mmr("vec", types.ScoreFieldName)}, "stored vector field"},
+		{"computed", []*schemapb.FunctionChainOp{mapOp("v", "expr", columnArg("price")), mmr("v")}, "stored vector field"},
+		{"mismatched vector hint", []*schemapb.FunctionChainOp{wrongHint}, "incompatible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newFunctionChainRerankMeta([]*schemapb.FunctionChain{l2FunctionChain(tc.ops...)}, schema)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.reason)
+		})
+	}
+}
+
+func TestRerankFunctionChainRejectsMultipleMMROps(t *testing.T) {
+	schema := newFunctionChainTestSchema()
+	mmr := &schemapb.FunctionChainOp{Op: types.OpTypeMMR, Inputs: []string{"vec"}}
+	_, err := newFunctionChainRerankMeta([]*schemapb.FunctionChain{l2FunctionChain(mmr, mmr)}, schema)
+	require.ErrorContains(t, err, "mmr may appear only once")
+
+	merge := &schemapb.FunctionChainOp{
+		Op:     types.OpTypeMerge,
+		Params: map[string]*schemapb.FunctionParamValue{"strategy": chainStringParam("rrf")},
+	}
+	_, err = newHybridFunctionChainRerankMeta(
+		[]*schemapb.FunctionChain{l2FunctionChain(merge, mmr, mmr)}, schema, 2)
+	require.ErrorContains(t, err, "mmr may appear only once")
+}
+
+func TestMMRFunctionChainRejectsGroupBy(t *testing.T) {
+	schema := newFunctionChainTestSchema()
+	merge := &schemapb.FunctionChainOp{
+		Op:     types.OpTypeMerge,
+		Params: map[string]*schemapb.FunctionParamValue{"strategy": chainStringParam("rrf")},
+	}
+	group := &schemapb.FunctionChainOp{
+		Op: types.OpTypeGroupBy, Inputs: []string{"tag"},
+		Params: map[string]*schemapb.FunctionParamValue{
+			"field":      chainStringParam("tag"),
+			"group_size": chainIntParam(1),
+			"limit":      chainIntParam(4),
+		},
+	}
+	mmr := &schemapb.FunctionChainOp{Op: types.OpTypeMMR, Inputs: []string{"vec"}}
+	for _, ops := range [][]*schemapb.FunctionChainOp{{group, mmr}, {mmr, group}} {
+		_, err := newFunctionChainRerankMeta([]*schemapb.FunctionChain{l2FunctionChain(ops...)}, schema)
+		require.ErrorContains(t, err, "mmr: cannot be combined with group_by")
+		_, err = newHybridFunctionChainRerankMeta([]*schemapb.FunctionChain{
+			l2FunctionChain(merge, ops[0], ops[1]),
+		}, schema, 2)
+		require.ErrorContains(t, err, "mmr: cannot be combined with group_by")
+	}
+	_, err := newHybridFunctionChainRerankMeta([]*schemapb.FunctionChain{l2FunctionChain(merge, group)}, schema, 2)
+	require.NoError(t, err)
+}
+
 func TestNewHybridFunctionChainRerankMeta(t *testing.T) {
 	schema := newFunctionChainTestSchema()
 	mergeOp := func(strategy string) *schemapb.FunctionChainOp {

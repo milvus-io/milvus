@@ -222,7 +222,7 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequestLimitFallback() {
 				},
 			})
 			var err error
-			task.rankParams, err = parseRankParams(task.request.GetSearchParams(), task.schema.CollectionSchema, false)
+			task.rankParams, err = parseRankParams(task.request.GetSearchParams(), task.schema.CollectionSchema, false, nil)
 			s.Require().NoError(err)
 			task.rerankMeta, err = selectHybridRerankMeta(task.request, task.schema)
 			s.Require().NoError(err)

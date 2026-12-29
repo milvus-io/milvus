@@ -455,6 +455,7 @@ func (s *MergeHelperTestSuite) TestBuildEmptyArrayAllTypes() {
 		arrow.PrimitiveTypes.Float32,
 		arrow.PrimitiveTypes.Float64,
 		arrow.BinaryTypes.String,
+		arrow.BinaryTypes.Binary,
 	}
 
 	for _, dt := range dtypes {
@@ -466,7 +467,7 @@ func (s *MergeHelperTestSuite) TestBuildEmptyArrayAllTypes() {
 }
 
 func (s *MergeHelperTestSuite) TestBuildEmptyArrayUnsupportedType() {
-	_, err := buildEmptyArray(s.pool, arrow.BinaryTypes.Binary)
+	_, err := buildEmptyArray(s.pool, arrow.FixedWidthTypes.Date32)
 	s.Error(err)
 	s.Contains(err.Error(), "unsupported type")
 }
@@ -2920,6 +2921,7 @@ func TestMergePhysicalRowsAcrossQueriesAndElements(t *testing.T) {
 		{MergeStrategyRRF, 2.0 / 61, 1.0 / 62, 1.0 / 62, 2.0 / 61},
 		{MergeStrategyWeighted, 4, 2, 5, 17},
 		{MergeStrategyMax, 3, 2, 5, 10},
+		{mergeStrategyBest, 3, 2, 5, 10},
 		{MergeStrategySum, 4, 2, 5, 17},
 		{MergeStrategyAvg, 2, 2, 5, 8.5},
 	} {

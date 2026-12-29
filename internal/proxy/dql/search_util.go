@@ -30,6 +30,7 @@ import (
 type rankParams struct {
 	limit             int64
 	offset            int64
+	mmrWindow         int64 // fixed fused window, also the default top-k of each ANN route
 	roundDecimal      int64
 	groupByFieldIds   []int64
 	groupByFieldNames []string
@@ -679,27 +680,32 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	return planIteratorV2Info, nil
 }
 
-// parseSearchInfo returns QueryInfo and offset
 func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled bool) (*SearchInfo, error) {
+	return parseSearchInfoWithPaging(searchParamsPair, schema, rankParams, largeTopKEnabled, false)
+}
+
+// With a fixed window, offset slices the reranked results without increasing the
+// QueryNode top-k. The caller validates and installs the candidate window later.
+func parseSearchInfoWithPaging(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled, fixedWindow bool) (*SearchInfo, error) {
 	var topK int64
 	isAdvanced := rankParams != nil
-	externalLimit := rankParams.GetLimit() + rankParams.GetOffset()
-	topKStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TopKKey, searchParamsPair)
-	if !ok {
-		if externalLimit <= 0 {
-			return nil, merr.WrapErrParameterMissingMsg("%s is required", TopKKey)
+	if isAdvanced {
+		// Fetch the same candidates for every MMR page. Other hybrid searches
+		// retain the historical fallback to the requested page depth.
+		topK = rankParams.mmrWindow
+		if topK == 0 {
+			topK = rankParams.limit + rankParams.offset
 		}
-		topK = externalLimit
-	} else {
-		topKInParam, err := strconv.ParseInt(topKStr, 0, 64)
-		if err != nil {
-			if externalLimit <= 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", TopKKey, topKStr)
-			}
-			topK = externalLimit
-		} else {
-			topK = topKInParam
+	}
+	if topKStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TopKKey, searchParamsPair); ok {
+		parsed, err := strconv.ParseInt(topKStr, 0, 64)
+		if err == nil {
+			topK = parsed
+		} else if !isAdvanced || rankParams.mmrWindow > 0 || topK <= 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", TopKKey, topKStr)
 		}
+	} else if topK <= 0 {
+		return nil, merr.WrapErrParameterMissingMsg("%s is required", TopKKey)
 	}
 
 	requestedLimit := topK
@@ -710,7 +716,13 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	collectionIDStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, searchParamsPair)
 	collectionId, _ := strconv.ParseInt(collectionIDStr, 0, 64)
 
-	if err := validateLimit(topK, largeTopKEnabled); err != nil {
+	if fixedWindow {
+		// An explicit L2 Limit can override this page size. initMMRPage
+		// checks the top-k quota against the actual ANN window.
+		if topK <= 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("%s [%d] must be positive", TopKKey, topK)
+		}
+	} else if err := validateLimit(topK, largeTopKEnabled); err != nil {
 		if isIterator {
 			// 1. if the request is from iterator, we set topK to QuotaLimit as the iterator can resolve too large topK problem
 			// 2. GetAsInt64 has cached inside, no need to worry about cpu cost for parsing here
@@ -735,7 +747,11 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
 			}
 
-			if offset != 0 {
+			if fixedWindow {
+				if offset < 0 {
+					return nil, merr.WrapErrParameterInvalidMsg("%s [%d] must be non-negative", OffsetKey, offset)
+				}
+			} else if offset != 0 {
 				if err := validateLimit(offset, largeTopKEnabled); err != nil {
 					return nil, merr.WrapErrParameterInvalidMsg("%s [%d] is invalid, %v", OffsetKey, offset, err)
 				}
@@ -743,9 +759,12 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 		}
 	}
 
-	queryTopK := topK + offset
-	if err := validateLimit(queryTopK, largeTopKEnabled); err != nil {
-		return nil, merr.WrapErrParameterInvalidMsg("%s+%s [%d] is invalid, %v", OffsetKey, TopKKey, queryTopK, err)
+	queryTopK := topK
+	if !fixedWindow {
+		queryTopK += offset
+		if err := validateLimit(queryTopK, largeTopKEnabled); err != nil {
+			return nil, merr.WrapErrParameterInvalidMsg("%s+%s [%d] is invalid, %v", OffsetKey, TopKKey, queryTopK, err)
+		}
 	}
 
 	// 2. parse metrics type
@@ -1314,8 +1333,8 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 	return ret, nil
 }
 
-// parseRankParams get limit and offset from rankParams, both are optional.
-func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, largeTopKEnabled bool) (*rankParams, error) {
+// parseRankParams validates the hybrid page and resolves the retrieval window.
+func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, largeTopKEnabled bool, meta rerankMeta) (*rankParams, error) {
 	var (
 		limit        int64
 		offset       int64
@@ -1339,8 +1358,21 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 		}
 	}
 
-	// validate max result window.
-	if err = validateMaxQueryResultWindow(offset, limit, largeTopKEnabled); err != nil {
+	window, err := prepareMMR(meta, limit)
+	if err != nil {
+		return nil, err
+	}
+	if window > 0 {
+		// Only the fused window consumes the result quota. The offset can
+		// point past its end and must never be added to the requested limit.
+		if limit <= 0 || offset < 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("mmr: limit must be positive and offset must be non-negative")
+		}
+		err = validateMaxQueryResultWindow(0, window, largeTopKEnabled)
+	} else {
+		err = validateMaxQueryResultWindow(offset, limit, largeTopKEnabled)
+	}
+	if err != nil {
 		return nil, merr.WrapErrParameterInvalidMsg("invalid max query result window, %v", err)
 	}
 
@@ -1376,6 +1408,7 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 	return &rankParams{
 		limit:             limit,
 		offset:            offset,
+		mmrWindow:         window,
 		roundDecimal:      roundDecimal,
 		groupByFieldIds:   groupByInfo.GetGroupByFieldIds(),
 		groupByFieldNames: groupByInfo.GetGroupByFieldNames(),
