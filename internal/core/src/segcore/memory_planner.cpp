@@ -387,10 +387,13 @@ TryReadGrowingRowGroups(
     std::array<std::future<void>, kGrowingReadWindow> pending;
     // Workers borrow the prepared files and conversion callback.
     auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+    SCOPE_FAIL {
+        failed.requestCancellation();
+    };
     size_t next = 0;
     auto collect = [&] {
         pending[next % pending.size()].get();
-        if (finish) {
+        if (finish && !failed.isCancellationRequested()) {
             finish(next);
         }
         ++next;
@@ -417,25 +420,36 @@ TryReadGrowingRowGroups(
         if (failed.isCancellationRequested()) {
             break;
         }
-        pending[index % pending.size()] = pool.Submit(
-            [&, index, bytes, release = std::move(release)]() mutable {
-                // Return the reservation before the producer waits on another file.
-                auto worker_release = std::move(release);
-                SCOPE_FAIL {
-                    failed.requestCancellation();
-                };
-                check_cancel();
-                auto tables =
-                    ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
-                if (!tables.ok()) {
-                    ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
-                              "[StorageV2] Failed to read growing file {}: {}",
-                              paths[index],
-                              tables.status().ToString());
-                }
-                check_cancel();
-                consume(index, *tables.ValueOrDie().front());
-            });
+        auto signal = folly::makeGuard(
+            [failed]() mutable { failed.requestCancellation(); });
+        auto& slot = pending[index % pending.size()];
+        slot = pool.Submit([&,
+                            index,
+                            bytes,
+                            release = std::move(release),
+                            signal = std::move(signal)]() mutable {
+            // A rejected submission destroys the guard without entering this
+            // body. On worker failure, signal before returning the reservation.
+            auto worker_release = std::move(release);
+            auto failure = std::move(signal);
+            if (failed.isCancellationRequested()) {
+                return;
+            }
+            check_cancel();
+            auto tables = ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
+            if (!tables.ok()) {
+                ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
+                          "[StorageV2] Failed to read growing file {}: {}",
+                          paths[index],
+                          tables.status().ToString());
+            }
+            if (failed.isCancellationRequested()) {
+                return;
+            }
+            check_cancel();
+            consume(index, *tables.ValueOrDie().front());
+            failure.dismiss();
+        });
     }
     while (next < index) {
         collect();

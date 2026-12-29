@@ -34,6 +34,7 @@
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
+#include "storage/ThreadPool.h"
 
 namespace milvus::segcore {
 namespace {
@@ -249,6 +250,62 @@ class MemoryPlannerFooterReuseTest : public ::testing::Test {
     std::shared_ptr<PreparedParquetFile> prepared_;
     int footer_reads_ = 0;
 };
+
+TEST_F(MemoryPlannerFooterReuseTest,
+       GrowingSubmissionFailureBeforeAndAfterEnqueue) {
+    using namespace std::chrono_literals;
+    const auto priority = proto::common::LoadPriority::HIGH;
+    const std::vector<std::string> keys = {"first", "second"};
+    auto fs = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    PreparedParquetFiles files;
+    for (const auto& key : keys) {
+        auto file =
+            PreparedParquetFile::Open(fs, key, storage::GetReaderProperties());
+        ASSERT_TRUE(file.ok()) << file.status();
+        files.push_back(std::move(file).ValueOrDie());
+    }
+
+    auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
+    const auto capacity = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
+    budget.SetCapacityBytes(48);
+    std::atomic<int> converted{0};
+    auto load = [&](ThreadPool::SubmitPhase reject) {
+        ThreadPool::SubmitHook hook = [&](ThreadPool::SubmitPhase phase) {
+            if (phase == reject) {
+                if (phase == ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    // A second admission cannot succeed until the competing load exits.
+                    budget.SetCapacityBytes(24);
+                }
+                throw std::bad_alloc();
+            }
+        };
+        ThreadPool::SetSubmitHookForTest(&hook);
+        auto clear =
+            folly::makeGuard([] { ThreadPool::SetSubmitHookForTest(nullptr); });
+        return TryReadGrowingRowGroups(
+            keys, files, priority, nullptr, [&](size_t, const arrow::Table&) {
+                ++converted;
+            });
+    };
+
+    budget.Acquire(24);
+    auto rejected = std::async(
+        std::launch::async, load, ThreadPool::SubmitPhase::kBeforeEnqueue);
+    const auto status = rejected.wait_for(5s);
+    budget.Release(24);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_THROW(rejected.get(), std::future_error);
+    EXPECT_EQ(converted, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
+
+    EXPECT_TRUE(load(ThreadPool::SubmitPhase::kAfterEnqueue));
+    EXPECT_EQ(converted, keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+    ASSERT_TRUE(budget.TryAcquire(24));
+    budget.Release(24);
+}
 
 TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
     using namespace std::chrono_literals;
