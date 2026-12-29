@@ -987,9 +987,11 @@ func (m *ShardViewManager) applyQueryNodeLostLocked(sm *CoordQueryViewStateMachi
 	revokeReady := m.revokePromotion(preparingOnLostNode)
 	if preparingOnLostNode {
 		m.prepareBackoff.notBefore = time.Time{}
-	}
-	if revokeReady && preparingOnLostNode && preparing != sm && preparing.State() == qviews.QueryViewStateReady {
-		m.recordNodeLossLocked(preparing, node, true)
+		// An older Dropping view may own the only remaining sync on this QN.
+		if preparing != sm && (preparing.State() == qviews.QueryViewStatePreparing ||
+			(revokeReady && preparing.State() == qviews.QueryViewStateReady)) {
+			m.recordNodeLossLocked(preparing, node, revokeReady)
+		}
 	}
 	m.recordNodeLossLocked(sm, node, revokeReady && preparingOnLostNode)
 	event := m.consumeDirtyEventLocked()

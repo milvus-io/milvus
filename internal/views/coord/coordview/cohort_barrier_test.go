@@ -1,10 +1,12 @@
 package coordview
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
@@ -374,6 +376,111 @@ func TestCohortStaleLossAndManagerGeneration(t *testing.T) {
 	require.Empty(t, f.ups())
 }
 
+func TestCohortDroppingLossFailsPreparingOnSameNode(t *testing.T) {
+	for _, order := range []string{"callback-first", "publish-first"} {
+		t.Run(order, func(t *testing.T) {
+			f := cohortSetup(t, 2, "")
+			m, node := f.ms[0], qviews.NewQueryNode(11)
+			old := *m.Stats().PreparingVersion
+			require.NoError(t, m.AddPreparing(t.Context(), cohortBuilder(1, "")))
+			f.flush()
+			lost := f.s.findOnQueryNodeLost(node, old)
+			require.NotNil(t, lost)
+			current := *m.Stats().PreparingVersion
+			require.True(t, simulateNodeResponse(t, f.s, node, current, qviews.QueryViewStateReady))
+			f.catalog.reset()
+
+			if order == "publish-first" {
+				// Hold asynchronous cleanup until both syncer callbacks have run.
+				resume := make(chan struct{})
+				var original func(*ShardViewManager, *promotionTarget, int64)
+				patch := mockey.Mock((*ShardViewManager).failLostTarget).Origin(&original).
+					To(func(m *ShardViewManager, target *promotionTarget, id int64) {
+						<-resume
+						original(m, target, id)
+					}).Build()
+				defer patch.UnPatch()
+				defer f.b.wg.Wait()
+				defer close(resume)
+				f.b.PublishNode(node.ID, false)
+			}
+			lost(node)
+			if order == "callback-first" {
+				f.b.PublishNode(node.ID, false)
+			}
+			simulateNodeResponse(t, f.s, testSN, current, qviews.QueryViewStateReady)
+			f.flush()
+			require.Empty(t, f.ups())
+			require.Nil(t, m.Stats().PreparingVersion)
+			require.Equal(t, []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStateUnrecoverable}, f.catalog.savedStates())
+		})
+	}
+}
+
+func TestCohortLostTargetDuringBackoff(t *testing.T) {
+	f := cohortSetup(t, 2, "")
+	m := f.ms[0]
+	f.report(0, qviews.QueryViewStateUnrecoverable)
+	f.flush()
+	f.catalog.reset()
+	m.mu.Lock()
+	m.prepareBackoff.notBefore = time.Now().Add(time.Hour)
+	m.mu.Unlock()
+	require.NoError(t, m.AddPreparing(t.Context(), cohortBuilder(1, "")))
+	require.Empty(t, f.catalog.savedStates())
+	require.Zero(t, f.s.syncViewCount())
+
+	f.b.PublishNode(11, false)
+	f.b.wg.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, f.reg.flushScheduler.Flush(ctx))
+	require.Equal(t, []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStateUnrecoverable}, f.catalog.savedStates())
+	require.Len(t, f.s.syncedViews, 2)
+	for _, sv := range f.s.syncedViews {
+		require.Equal(t, qviews.QueryViewStateDropped, sv.View.State(), "only the previous view needs cleanup")
+	}
+}
+
+func TestCohortNonMemberDoesNotReleasePeers(t *testing.T) {
+	for _, action := range []string{"release", "remove", "up"} {
+		t.Run(action, func(t *testing.T) {
+			f := cohortSetup(t, 3, "")
+			m := f.ms[2]
+			// R3 has a tracked target on this channel, but a different handoff.
+			require.NoError(t, m.AddPreparing(t.Context(), cohortBuilder(3, "different")))
+			f.flush()
+			if action == "remove" {
+				// Delay the empty manager's removal callback until the group opens.
+				m = f.reg.Ensure(qviews.ShardID{ReplicaID: 4, VChannel: testVChannel})
+				m.setOnReleasedEmpty(nil)
+				require.NoError(t, m.RequestRelease(t.Context()))
+			}
+			f.ready(0)
+			_, group := f.group()
+			require.NotContains(t, group.members, m.shardID.ReplicaID)
+			switch action {
+			case "release":
+				require.NoError(t, m.RequestRelease(t.Context()))
+			case "remove":
+				f.reg.removeReleasedManager(m.shardID, m)
+				require.Nil(t, f.reg.Get(m.shardID))
+			case "up":
+				f.ready(2)
+				require.Equal(t, []int64{3}, f.ups())
+				f.s.reset()
+				f.report(2, qviews.QueryViewStateUp)
+			}
+			f.flush()
+			require.Empty(t, f.ups())
+			_, same := f.group()
+			require.Same(t, group, same)
+			f.ready(1)
+			require.ElementsMatch(t, []int64{1, 2}, f.ups())
+		})
+	}
+}
+
 func TestCohortRejectedEnsureDoesNotResetGeneration(t *testing.T) {
 	f := cohortSetup(t, 2, "")
 	f.ready(0)
@@ -426,6 +533,29 @@ func TestCohortLossAfterEnqueueKeepsConfirmation(t *testing.T) {
 	f.report(0, qviews.QueryViewStateUp)
 	f.flush()
 	require.Nil(t, m.Stats().PreparingVersion)
+}
+
+func TestCohortCloseRejectsReadyWhileDrainingNodeLoss(t *testing.T) {
+	f := cohortSetup(t, 2, "")
+	m := f.ms[0]
+	// Block R1 cleanup so registry shutdown cannot close the scheduler.
+	// R2 has no terminal persist that could mask a wrongly submitted Up.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f.b.PublishNode(11, false)
+	closed := make(chan struct{})
+	go func() {
+		f.reg.Close()
+		close(closed)
+	}()
+	t.Cleanup(func() { <-closed })
+	require.Eventually(t, func() bool {
+		f.b.mu.Lock()
+		defer f.b.mu.Unlock()
+		return f.b.closed
+	}, time.Second, time.Millisecond)
+	f.ready(1)
+	require.Empty(t, f.ups())
 }
 
 func TestCohortCloseDrainsAsyncNodeLossAndIgnoresLatePublishes(t *testing.T) {

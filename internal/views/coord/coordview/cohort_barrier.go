@@ -224,7 +224,7 @@ func (m *ShardViewManager) revokePromotion(drop bool) bool {
 	if drop {
 		delete(b.targets, m.shardID)
 	}
-	if g := b.groups[m.shardID.VChannel]; g != nil {
+	if g := b.groups[m.shardID.VChannel]; g != nil && t != nil && g.members[m.shardID.ReplicaID] == t {
 		b.releaseLocked(m.shardID.VChannel, g, "disrupted")
 	}
 	if !drop && t != nil && !t.lost {
@@ -241,6 +241,9 @@ func (m *ShardViewManager) submitPromotionLocked(sv syncer.SyncView) {
 	b := m.barrier
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	id := m.shardID
 	t := b.targets[id]
 	if t != nil && t.manager == m && t.version == sv.View.Version() {
