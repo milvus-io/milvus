@@ -179,6 +179,12 @@ func (s *PackWriterV3Suite) TestPackWriterV3_Write() {
 	s.NoError(err)
 	s.Equal(gotInserts[0].Binlogs[0].GetEntriesNum(), int64(rows))
 	s.Equal("parquet", gotInserts[0].GetFormat())
+	for _, group := range gotInserts {
+		for _, log := range group.GetBinlogs() {
+			s.Empty(log.GetLogPath())
+			s.Zero(log.GetLogID())
+		}
+	}
 	assertVectorArrayValidElementCounts(s.T(), pack, gotInserts, 103)
 	writtenBasePath, revision, err := packed.UnmarshalManifestPath(writtenManifestPath)
 	s.NoError(err)

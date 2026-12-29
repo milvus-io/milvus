@@ -84,6 +84,12 @@ func TestSaveBinlogFieldLogicalSizes(t *testing.T) {
 			seal.CheckPoints = nil
 			seal.Flushed = true
 			require.NoError(t, save(seal))
+			legacySeal := proto.CloneOf(seal)
+			legacySeal.Stats = nil
+			beforeSeal := proto.CloneOf(current().Stats)
+			require.NoError(t, save(legacySeal))
+			require.True(t, proto.Equal(beforeSeal, current().Stats))
+			require.True(t, proto.Equal(initial, SegmentFieldLogicalSizes(current())))
 
 			for _, cp := range []*datapb.CheckPoint{
 				{SegmentID: segmentID + 1, NumOfRows: 10, Position: &msgpb.MsgPosition{Timestamp: 11}},

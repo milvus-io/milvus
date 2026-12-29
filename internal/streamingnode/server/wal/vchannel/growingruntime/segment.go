@@ -3,6 +3,7 @@ package growingruntime
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -441,7 +443,6 @@ func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.Segment
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:      segment.SegmentID,
 		PartitionID:    segment.PartitionID,
-		NumOfRows:      persistedRowCount(segment),
 		Level:          datapb.SegmentLevel_L1,
 		BinlogPaths:    make([]*datapb.FieldBinlog, 0),
 		Statslogs:      make([]*datapb.FieldBinlog, 0),
@@ -449,13 +450,28 @@ func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.Segment
 		ManifestPath:   persisted.GetManifestPath(),
 		StorageVersion: storage.StorageV2,
 	}
-	if persisted.GetManifestPath() != "" {
-		loadInfo.StorageVersion = storage.StorageV3
-	}
 	if segment.Assignment != nil {
 		loadInfo.CollectionID = segment.Assignment.GetCollectionId()
 		loadInfo.InsertChannel = segment.Assignment.GetVchannel()
 	}
+	if path := persisted.GetManifestPath(); path != "" {
+		loadInfo.StorageVersion = storage.StorageV3
+		// A committed checkpoint can carry the layout and a prefix row
+		// count for rollback. Only the manifest names the physical files.
+		base, revision, err := storagev2.UnmarshalManifestPath(path)
+		if err == nil && revision > storagev2.ManifestEarliest && strings.TrimSpace(base) != "" {
+			// VisibleSnapshot takes both fields from the same durable
+			// assignment. An older snapshot may only have batch counts.
+			rows := segment.Assignment.GetStat().GetModifiedRows()
+			if rows > 0 && segment.Assignment.GetPersistedStorage().GetManifestPath() == path {
+				loadInfo.NumOfRows = int64(rows)
+			} else {
+				loadInfo.NumOfRows = persistedRowCount(segment)
+			}
+			return loadInfo
+		}
+	}
+	loadInfo.NumOfRows = persistedRowCount(segment)
 	for _, binlogs := range persisted.GetBinlogs() {
 		loadInfo.BinlogPaths = append(loadInfo.BinlogPaths, binlogs.GetFieldBinlog()...)
 		loadInfo.Statslogs = append(loadInfo.Statslogs, binlogs.GetStatsBinlog()...)

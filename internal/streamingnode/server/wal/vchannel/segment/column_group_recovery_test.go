@@ -76,7 +76,6 @@ func testV3GrowingPackResumesFromStatsAndManifest(t *testing.T, aliases, snapsho
 	meta.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{
 		ManifestPath: result.PersistedStorage.GetManifestPath(), Statistics: baseline,
 	}
-	expectedID := int64(0)
 	if aliases {
 		meta.PersistedStorage.Statistics = proto.Clone(baseline).(*datapb.Statistics)
 		group := meta.PersistedStorage.Statistics.LoadResource.ColumnGroups[0]
@@ -89,8 +88,9 @@ func testV3GrowingPackResumesFromStatsAndManifest(t *testing.T, aliases, snapsho
 	}
 	if snapshot {
 		meta.PersistedStorage.Binlogs = proto.Clone(result.PersistedStorage).(*streamingpb.L1SegmentPersistedStorage).GetBinlogs()
+		// A rollback summary can refer to a historical alias. Recovery
+		// still uses the canonical group ID selected from Statistics.
 		meta.PersistedStorage.Binlogs[0].FieldBinlog[0].FieldID = 7
-		expectedID = 7
 	}
 	encoded, err := proto.Marshal(meta)
 	require.NoError(t, err)
@@ -118,11 +118,7 @@ func testV3GrowingPackResumesFromStatsAndManifest(t *testing.T, aliases, snapsho
 	newGroups := stats.GetLoadResource().GetColumnGroups()
 	require.Len(t, newGroups, len(oldGroups))
 	for i, group := range oldGroups {
-		groupID := group.GetGroupId()
-		if i == 0 {
-			groupID = expectedID
-		}
-		require.Equal(t, groupID, newGroups[i].GetGroupId())
+		require.Equal(t, group.GetGroupId(), newGroups[i].GetGroupId())
 		require.Equal(t, group.GetFieldIds(), newGroups[i].GetFieldIds())
 		require.Greater(t, newGroups[i].GetMemorySize(), group.GetMemorySize())
 	}

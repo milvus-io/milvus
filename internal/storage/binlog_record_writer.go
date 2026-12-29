@@ -577,7 +577,6 @@ func (pw *PackedManifestRecordWriter) finalizeBinlogs() {
 		pw.fieldBinlogs[columnGroupID].Binlogs = append(pw.fieldBinlogs[columnGroupID].Binlogs, &datapb.Binlog{
 			LogSize:                 int64(pw.writer.GetColumnGroupWrittenCompressed(columnGroupID)),
 			MemorySize:              int64(pw.writer.GetColumnGroupWrittenUncompressed(columnGroupID)),
-			LogPath:                 pw.writer.GetWrittenPaths(columnGroupID),
 			EntriesNum:              pw.writer.GetWrittenRowNum(),
 			TimestampFrom:           pw.tsFrom,
 			TimestampTo:             pw.tsTo,
@@ -823,7 +822,6 @@ func (pw *PackedTextManifestRecordWriter) finalizeBinlogs() {
 		pw.fieldBinlogs[columnGroupID].Binlogs = append(pw.fieldBinlogs[columnGroupID].Binlogs, &datapb.Binlog{
 			LogSize:                 int64(pw.writer.GetColumnGroupWrittenCompressed(columnGroupID)),
 			MemorySize:              int64(pw.writer.GetColumnGroupWrittenUncompressed(columnGroupID)),
-			LogPath:                 pw.writer.GetWrittenPaths(columnGroupID),
 			EntriesNum:              pw.writer.GetWrittenRowNum(),
 			TimestampFrom:           pw.tsFrom,
 			TimestampTo:             pw.tsTo,

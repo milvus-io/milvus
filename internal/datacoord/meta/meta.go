@@ -1722,25 +1722,16 @@ func UpdateCheckPointOperator(segmentID int64, checkpoints []*datapb.CheckPoint,
 			segment.DmlPosition = cp.GetPosition()
 		}
 
-		// update segments num rows
-		count := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo)
-		// V3 segments carry the authoritative cumulative row count on the
-		// checkpoint (FlushedRows + batchRows maintained on the writer). Their
-		// in-memory binlog arrays are a pass-through cache that may be empty
-		// (V3 recovery) or contain only an incremental update, so the
-		// array-derived count must never override the checkpoint.
+		// A V3 checkpoint covers the full persisted prefix. File descriptors
+		// may be absent or cover only the latest batch. A seal with no new
+		// checkpoint keeps the previously published row count.
 		if segment.GetStorageVersion() == storage.StorageV3 {
 			if cpNumRows > 0 {
-				if cpNumRows != count && count > 0 {
-					mlog.Info(modPack.Meta.Ctx, "check point reported row count inconsistent with binlog row count",
-						mlog.Int64("segmentID", segmentID),
-						mlog.Int64("binlog reported (wrong)", cpNumRows),
-						mlog.Int64("segment binlog row count (correct)", count))
-				}
 				segment.NumOfRows = cpNumRows
 			}
-			// no valid checkpoint: keep the current NumOfRows
-		} else if count > 0 {
+			return true
+		}
+		if count := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo); count > 0 {
 			if cpNumRows != count {
 				mlog.Info(modPack.Meta.Ctx, "check point reported row count inconsistent with binlog row count",
 					mlog.Int64("segmentID", segmentID),

@@ -585,3 +585,61 @@ func TestBuildGrowingInsertDataRejectsInvalidPack(t *testing.T) {
 		})
 	}
 }
+
+func TestManifestPublicationAndFallback(t *testing.T) {
+	manifest := packed.MarshalManifestPath("segment", 2)
+	stats := &datapb.Statistics{
+		InsertBinlogCount: 2, DeltaBinlogCount: 1,
+		LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 1, FieldIds: []int64{100}}}},
+	}
+	logs := []*datapb.FieldBinlog{{FieldID: 1, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{LogID: 10, EntriesNum: 3}}}}
+	for _, tc := range []struct {
+		name     string
+		version  int64
+		manifest string
+		stats    *datapb.Statistics
+		omit     bool
+	}{
+		{"committed", storage.StorageV3, manifest, stats, true},
+		{"V2", storage.StorageV2, manifest, stats, false},
+		{"no manifest", storage.StorageV3, "", stats, false},
+		{"opaque path", storage.StorageV3, "legacy", stats, false},
+		{"empty revision", storage.StorageV3, packed.MarshalManifestPath("segment", packed.ManifestEarliest), stats, false},
+		{"missing stats", storage.StorageV3, manifest, nil, false},
+		{"partial stats", storage.StorageV3, manifest, &datapb.Statistics{InsertBinlogCount: 2}, false},
+		{"missing delta count", storage.StorageV3, manifest, &datapb.Statistics{InsertBinlogCount: 2, LoadResource: stats.LoadResource}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &streamingpb.SegmentAssignmentMeta{
+				StorageVersion: tc.version, Stat: &streamingpb.SegmentAssignmentStat{Level: datapb.SegmentLevel_L1, ModifiedRows: 6},
+				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+					ManifestPath: tc.manifest, Statistics: tc.stats, MergedStatsBinlog: logs[0], DeltaBinlog: logs,
+					Binlogs: []*streamingpb.L1SegmentBinLogs{{FieldBinlog: logs, StatsBinlog: logs, Bm25Binlog: logs}},
+				},
+			}
+			original := proto.CloneOf(meta)
+			for _, req := range []*datapb.SaveBinlogPathsRequest{buildSaveBinlogPathsRequest(1, meta), buildCommitL1SegmentRequest(1, meta)} {
+				require.True(t, req.GetWithFullBinlogs())
+				require.Equal(t, tc.manifest, req.GetManifestPath())
+				require.True(t, proto.Equal(tc.stats, req.GetStats()))
+				require.Equal(t, tc.omit, len(req.GetField2BinlogPaths()) == 0)
+				require.Equal(t, tc.omit, len(req.GetField2StatslogPaths()) == 0)
+				require.Equal(t, tc.omit, len(req.GetField2Bm25LogPaths()) == 0)
+				require.Equal(t, tc.omit, len(req.GetDeltalogs()) == 0)
+			}
+			require.True(t, proto.Equal(original, meta))
+			installPersistedStorage(meta, original.PersistedStorage, meta)
+			if tc.omit {
+				require.Len(t, meta.PersistedStorage.Binlogs, 1)
+				require.Empty(t, meta.PersistedStorage.Binlogs[0].StatsBinlog)
+				require.Empty(t, meta.PersistedStorage.Binlogs[0].Bm25Binlog)
+				require.Empty(t, meta.PersistedStorage.DeltaBinlog)
+				require.Nil(t, meta.PersistedStorage.MergedStatsBinlog)
+			} else {
+				require.Len(t, meta.PersistedStorage.Binlogs, 2)
+				require.Len(t, meta.PersistedStorage.DeltaBinlog, 2)
+				require.NotNil(t, meta.PersistedStorage.MergedStatsBinlog)
+			}
+		})
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -117,4 +119,43 @@ func (s *MetaWriterSuite) TestReturnError() {
 
 func TestMetaWriter(t *testing.T) {
 	suite.Run(t, new(MetaWriterSuite))
+}
+
+func (s *MetaWriterSuite) TestV3PublishesCommittedManifestAndClearsCachedFiles() {
+	task := newV3RetryTask(s.T()).WithMetaWriter(s.writer)
+	deletes := &storage.DeleteData{}
+	deletes.Append(storage.NewInt64PrimaryKey(2), 4)
+	task.pack.WithDeleteData(deletes)
+	old := []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 10}}}}
+	task.metacache.UpdateSegments(metacache.MergeSegmentAction(
+		metacache.UpdateBinlogs(old), metacache.UpdateStatslogs(old),
+		metacache.UpdateBm25logs(old),
+	), metacache.WithSegmentIDs(task.segmentID))
+	s.broker.EXPECT().SaveBinlogPaths(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *datapb.SaveBinlogPathsRequest) error {
+			s.True(req.GetWithFullBinlogs())
+			s.Empty(req.GetField2BinlogPaths())
+			s.Empty(req.GetField2StatslogPaths())
+			s.Empty(req.GetField2Bm25LogPaths())
+			s.Empty(req.GetDeltalogs())
+			s.EqualValues(3, req.GetCheckPoints()[0].GetNumOfRows())
+			s.EqualValues(3, req.GetStats().GetFieldLogicalSizes().GetRowCount())
+			requireV3RetryRows(s.T(), task, req.GetManifestPath())
+			deltas, err := packed.GetDeltaLogPathsFromManifest(req.GetManifestPath(), task.storageConfig)
+			s.Require().NoError(err)
+			s.Len(deltas, 1)
+			s.EqualValues(1, req.GetStats().GetDeltaBinlogCount())
+			segment, ok := task.metacache.GetSegmentByID(task.segmentID)
+			s.Require().True(ok)
+			s.NotEmpty(segment.Binlogs(), "old metadata must remain until acknowledgement")
+			return nil
+		}).Once()
+	s.Require().NoError(task.Run(s.T().Context()))
+	segment, ok := task.metacache.GetSegmentByID(task.segmentID)
+	s.Require().True(ok)
+	s.Empty(segment.Binlogs())
+	s.Empty(segment.Statslogs())
+	s.Empty(segment.Bm25logs())
+	s.Empty(segment.Deltalogs())
+	s.NotEmpty(segment.GetCurrentSplit())
 }

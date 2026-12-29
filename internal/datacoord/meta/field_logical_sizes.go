@@ -307,8 +307,21 @@ func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 		if reported.GetVersion() == storage.FieldLogicalSizeVersion && (req.GetManifestPath() == "" || (!provedRows && !knownManifest)) {
 			return pack.Fail(merr.WrapErrDataIntegrityMsg("field logical sizes for segment %d have no matching checkpoint or manifest", id))
 		}
+		// A legacy seal can omit both statistics and file arrays. Only
+		// reuse the installed totals when the exact revision and rows agree.
+		// An empty cache cannot distinguish no files from a recovered V3.
+		if sameManifest && rows == current.GetNumOfRows() && req.GetStats() == nil && current.GetStats() != nil &&
+			len(req.GetField2BinlogPaths())+len(req.GetField2StatslogPaths())+len(req.GetField2Bm25LogPaths())+len(req.GetDeltalogs()) == 0 &&
+			committedFieldSizeManifest(req.GetManifestPath()) {
+			segment.Stats = copyStatistics(current.GetStats())
+			segment.FieldLogicalSizesManifest = current.GetFieldLogicalSizesManifest()
+			return true
+		}
 		if !UpdateSegmentStats(id, req.GetStats())(pack) {
 			return false
+		}
+		if req.GetWithFullBinlogs() && req.GetStats() != nil && len(segment.GetBinlogs()) != 0 {
+			fillMissingGroupStats(segment)
 		}
 		// A growing segment only appends inserts. Equal authoritative counts
 		// identify an unchanged insert prefix; an unanchored manifest advance
@@ -341,5 +354,31 @@ func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 			}
 		}
 		return true
+	}
+}
+
+// Older writers may send cumulative counters without layout/format data.
+// Fill only missing summaries from a full report covering the same rows.
+func fillMissingGroupStats(seg *SegmentInfo) {
+	stats := seg.GetStats()
+	if stats == nil || seg.GetNumOfRows() <= 0 ||
+		(len(stats.GetLoadResource().GetColumnGroups()) > 0 && len(stats.GetFormats()) > 0) {
+		return
+	}
+	for _, group := range seg.GetBinlogs() {
+		var rows int64
+		for _, log := range group.GetBinlogs() {
+			rows += log.GetEntriesNum()
+		}
+		if rows != seg.GetNumOfRows() {
+			return
+		}
+	}
+	rebuilt := storage.BuildStatsFromFieldBinlogs(seg.GetBinlogs(), nil, nil, nil)
+	if len(stats.GetLoadResource().GetColumnGroups()) == 0 {
+		stats.LoadResource = rebuilt.LoadResource
+	}
+	if len(stats.GetFormats()) == 0 {
+		stats.Formats = rebuilt.Formats
 	}
 }

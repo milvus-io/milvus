@@ -90,7 +90,12 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 		return nil, err
 	}
 
-	currentSplit, err := currentSplitForGrowingPack(ctx, schema, insertData, pack.Meta, w.storageConfig)
+	currentSplit := pack.layout
+	if len(currentSplit) > 0 && pack.Meta.GetStorageVersion() == storage.StorageV3 {
+		err = validateGrowingColumnGroups(schema, currentSplit)
+	} else {
+		currentSplit, err = currentSplitForGrowingPack(ctx, schema, insertData, pack.Meta, w.storageConfig)
+	}
 	if err != nil {
 		err = merr.Wrapf(err, "restore column groups for growing segment %d", pack.SegmentID)
 		if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, packed.ErrLoonPermanent) {
@@ -100,7 +105,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	}
 	metaCache := newGrowingSegmentMetaCache(pack.Meta, schema)
 	if pack.Meta.GetStorageVersion() == storage.StorageV3 {
-		// The selected layout can come from a complete snapshot or a manifest.
+		// A recovered layout can use different IDs from historical statistics.
 		// Seed its collector with the same IDs so a historical alias is not
 		// carried into the next publication. Leave the pack's proto untouched.
 		normalized, err := storagecommon.NormalizeColumnGroupStatistics(currentSplit, pack.Meta.GetPersistedStorage().GetStatistics())
@@ -144,7 +149,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 		return nil, err
 	}
 
-	return &flushResult{
+	result := &flushResult{
 		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
 			ManifestPath: writeResult.manifestPath,
 			Statistics:   writeResult.statistics,
@@ -158,7 +163,11 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 				},
 			},
 		},
-	}, nil
+	}
+	if syncmgr.CanPublishManifestOnly(request.storageVersion, pack.Meta.GetStat().GetLevel(), writeResult.manifestPath, writeResult.statistics, len(pack.Meta.GetPersistedStorage().GetDeltaBinlog()) > 0) {
+		result.layout = currentSplit
+	}
+	return result, nil
 }
 
 func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
@@ -305,7 +314,7 @@ func newGrowingSegmentMetaCache(meta *streamingpb.SegmentAssignmentMeta, schema 
 
 func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.SegmentInfo {
 	persistedStorage := meta.GetPersistedStorage()
-	return &datapb.SegmentInfo{
+	info := &datapb.SegmentInfo{
 		ID:             meta.GetSegmentId(),
 		CollectionID:   meta.GetCollectionId(),
 		PartitionID:    meta.GetPartitionId(),
@@ -314,15 +323,20 @@ func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.Segm
 		State:          commonpb.SegmentState_Growing,
 		Level:          meta.GetStat().GetLevel(),
 		StorageVersion: meta.GetStorageVersion(),
-		Binlogs:        persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetFieldBinlog() }),
-		Statslogs:      persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetStatsBinlog() }),
-		Bm25Statslogs:  persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetBm25Binlog() }),
-		Deltalogs:      persistedStorage.GetDeltaBinlog(),
 		Stats:          persistedStorage.GetStatistics(),
 		ManifestPath:   manifestPathForGrowingPack(meta),
 		StartPosition:  &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetStat().GetCreateSegmentTimeTick()},
 		DmlPosition:    &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetCheckpointTimeTick()},
 	}
+	// Layout was resolved by currentSplitForGrowingPack. Never treat the
+	// compatibility row count as a real file or fold it into Statistics.
+	if !syncmgr.CanPublishManifestOnly(info.StorageVersion, info.Level, info.ManifestPath, info.Stats, len(persistedStorage.GetDeltaBinlog()) > 0) {
+		info.Binlogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetFieldBinlog() })
+		info.Statslogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetStatsBinlog() })
+		info.Bm25Statslogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetBm25Binlog() })
+		info.Deltalogs = persistedStorage.GetDeltaBinlog()
+	}
+	return info
 }
 
 func persistedFieldBinlogs(
@@ -433,15 +447,18 @@ func currentSplitForGrowingPack(
 		return nil, nil
 	}
 
-	currentSplit, err := currentSplitFromPersistedStorage(schema, meta.GetPersistedStorage())
-	if err != nil {
-		return nil, err
+	persisted := meta.GetPersistedStorage()
+	var currentSplit []storagecommon.ColumnGroup
+	// V3 checkpoints retain a summary for older nodes. The pinned manifest
+	// determines the physical format and field order on a cold start.
+	if !syncmgr.CanPublishManifestOnly(meta.GetStorageVersion(), meta.GetStat().GetLevel(), persisted.GetManifestPath(), persisted.GetStatistics(), len(persisted.GetDeltaBinlog()) > 0) {
+		var err error
+		currentSplit, err = currentSplitFromPersistedStorage(schema, persisted)
+		if err != nil {
+			return nil, err
+		}
 	}
-	// Legacy V3 migration can retain Statistics and the manifest but no
-	// FieldBinlog arrays. Recover its original layout instead of sampling a
-	// different split from the first post-recovery batch.
 	if len(currentSplit) == 0 && meta.GetStorageVersion() == storage.StorageV3 {
-		persisted := meta.GetPersistedStorage()
 		if manifest := persisted.GetManifestPath(); manifest != "" {
 			_, version, err := packed.UnmarshalManifestPath(manifest)
 			if err != nil {

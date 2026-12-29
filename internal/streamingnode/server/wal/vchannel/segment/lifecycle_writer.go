@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -148,38 +149,37 @@ func buildCommitL1SegmentRequest(serverID int64, meta *streamingpb.SegmentAssign
 
 func buildSaveBinlogPathsRequest(serverID int64, meta *streamingpb.SegmentAssignmentMeta) *datapb.SaveBinlogPathsRequest {
 	storage := meta.GetPersistedStorage()
-	binlogs := make([]*datapb.FieldBinlog, 0)
-	statslogs := make([]*datapb.FieldBinlog, 0)
-	bm25logs := make([]*datapb.FieldBinlog, 0)
-	for _, batch := range storage.GetBinlogs() {
-		binlogs = append(binlogs, batch.GetFieldBinlog()...)
-		statslogs = append(statslogs, batch.GetStatsBinlog()...)
-		bm25logs = append(bm25logs, batch.GetBm25Binlog()...)
-	}
-	if storage.GetMergedStatsBinlog() != nil {
-		statslogs = append(statslogs, storage.GetMergedStatsBinlog())
-	}
-
-	return &datapb.SaveBinlogPathsRequest{
+	req := &datapb.SaveBinlogPathsRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(0),
 			commonpbutil.WithMsgID(0),
 			commonpbutil.WithSourceID(serverID),
 		),
-		SegmentID:           meta.GetSegmentId(),
-		CollectionID:        meta.GetCollectionId(),
-		PartitionID:         meta.GetPartitionId(),
-		Field2BinlogPaths:   binlogs,
-		Field2StatslogPaths: statslogs,
-		Field2Bm25LogPaths:  bm25logs,
-		Deltalogs:           storage.GetDeltaBinlog(),
-		Stats:               storage.GetStatistics(),
-		Channel:             meta.GetVchannel(),
-		SegLevel:            meta.GetStat().GetLevel(),
-		StorageVersion:      meta.GetStorageVersion(),
-		WithFullBinlogs:     true,
-		ManifestPath:        storage.GetManifestPath(),
+		SegmentID:       meta.GetSegmentId(),
+		CollectionID:    meta.GetCollectionId(),
+		PartitionID:     meta.GetPartitionId(),
+		Stats:           storage.GetStatistics(),
+		Channel:         meta.GetVchannel(),
+		SegLevel:        meta.GetStat().GetLevel(),
+		StorageVersion:  meta.GetStorageVersion(),
+		WithFullBinlogs: true,
+		ManifestPath:    storage.GetManifestPath(),
 	}
+	// Keep WithFullBinlogs so a manifest-only update replaces any cached
+	// arrays sent by an earlier writer, including on the final commit.
+	if syncmgr.CanPublishManifestOnly(req.StorageVersion, req.SegLevel, req.ManifestPath, req.Stats, len(storage.GetDeltaBinlog()) > 0) {
+		return req
+	}
+	for _, batch := range storage.GetBinlogs() {
+		req.Field2BinlogPaths = append(req.Field2BinlogPaths, batch.GetFieldBinlog()...)
+		req.Field2StatslogPaths = append(req.Field2StatslogPaths, batch.GetStatsBinlog()...)
+		req.Field2Bm25LogPaths = append(req.Field2Bm25LogPaths, batch.GetBm25Binlog()...)
+	}
+	if storage.GetMergedStatsBinlog() != nil {
+		req.Field2StatslogPaths = append(req.Field2StatslogPaths, storage.GetMergedStatsBinlog())
+	}
+	req.Deltalogs = storage.GetDeltaBinlog()
+	return req
 }
 
 var _ Lifecycle = (*segmentLifecycleWriter)(nil)

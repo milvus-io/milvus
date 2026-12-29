@@ -6,6 +6,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -28,10 +29,12 @@ type flushPack struct {
 	Rows         uint64
 	BinarySize   uint64
 	Inserts      []message.ImmutableMessage
+	layout       []storagecommon.ColumnGroup
 }
 
 type flushResult struct {
 	PersistedStorage *streamingpb.L1SegmentPersistedStorage
+	layout           []storagecommon.ColumnGroup
 }
 
 func cloneL1SegmentBinLogs(binlogs []*streamingpb.L1SegmentBinLogs) []*streamingpb.L1SegmentBinLogs {

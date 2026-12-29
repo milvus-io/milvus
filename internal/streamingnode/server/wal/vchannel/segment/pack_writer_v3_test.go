@@ -29,7 +29,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/util/initcore"
@@ -41,7 +43,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 )
 
@@ -347,8 +351,10 @@ func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T)
 	}
 	require.True(t, observe(view, 10))
 	require.ErrorIs(t, flush(view), context.DeadlineExceeded)
+	require.Empty(t, view.layout)
 	require.Nil(t, view.ConsumeDirtyAndGetSnapshot())
 	require.NoError(t, view.FlushInsertChunk(ctx, 10))
+	require.NotEmpty(t, view.layout)
 	require.Len(t, reports, 2)
 	require.True(t, proto.Equal(reports[0], reports[1]))
 	checkpoint := view.ConsumeDirtyAndGetSnapshot()
@@ -357,14 +363,50 @@ func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T)
 	require.NoError(t, err)
 	var recovered streamingpb.SegmentAssignmentMeta
 	require.NoError(t, proto.Unmarshal(wire, &recovered))
+	// A stale rollback summary must not determine the next physical write.
+	recovered.PersistedStorage.Binlogs[0].FieldBinlog[0].ChildFields = []int64{999}
 	view = newSegmentViewFromMeta(&recovered, schema, config)
+	require.Empty(t, view.layout)
 	require.False(t, observe(view, 10))
 	require.True(t, observe(view, 20))
 	require.NoError(t, flush(view))
+	require.NotEmpty(t, view.layout)
 	final := view.ConsumeDirtyAndGetSnapshot()
-	sizes := buildCommitL1SegmentRequest(1, final).GetStats().GetFieldLogicalSizes()
+	require.Len(t, final.PersistedStorage.Binlogs, 1)
+	prefix := final.PersistedStorage.Binlogs[0]
+	require.NotEmpty(t, prefix.FieldBinlog)
+	require.Len(t, prefix.FieldBinlog[0].Binlogs, 1)
+	rowCount := prefix.FieldBinlog[0].Binlogs[0]
+	require.EqualValues(t, 2, rowCount.GetEntriesNum())
+	require.Empty(t, rowCount.GetLogPath())
+	require.Zero(t, rowCount.GetLogID())
+	require.NoError(t, binlog.CompressFieldBinlogs(prefix.GetFieldBinlog()), "an older SN may send this after rollback")
+	require.Empty(t, newGrowingSegmentInfo(final).GetBinlogs())
+	require.Empty(t, buildSaveBinlogPathsRequest(1, final).GetField2BinlogPaths())
+	commit := buildCommitL1SegmentRequest(1, final)
+	require.Empty(t, commit.GetField2BinlogPaths())
+	require.NotEmpty(t, commit.GetManifestPath())
+	sizes := commit.GetStats().GetFieldLogicalSizes()
 	require.EqualValues(t, 2, final.GetStat().GetModifiedRows())
 	require.EqualValues(t, 2, sizes.GetRowCount())
 	require.EqualValues(t, 16, sizes.GetFields()[100].GetPayloadBytes())
 	require.EqualValues(t, 64, sizes.GetFields()[101].GetPayloadBytes())
+
+	// The next append uses the validated in-memory layout without a new read.
+	layout := view.layout
+	restore := mockey.Mock(packed.RestoreColumnGroupsFromManifest).Return(nil, packed.ErrLoonPermanent).Build()
+	defer restore.UnPatch()
+	require.True(t, observe(view, 30))
+	require.NoError(t, flush(view))
+	require.Zero(t, restore.MockTimes())
+	require.Same(t, &layout[0], &view.layout[0])
+	require.EqualValues(t, 3, view.AssignmentMeta().GetStat().GetModifiedRows())
+}
+
+func TestV3GrowingPackValidatesCachedLayout(t *testing.T) {
+	pack := crashTestPack(1, 2, 3, "v1", 10, crashTestSchema(), buildCrashTestInsertMessage(t, "v1", 1, 2, 3, 10, 10))
+	pack.layout = []storagecommon.ColumnGroup{{GroupID: 100, Fields: []int64{100}, Columns: []int{3}}}
+	_, err := NewBulkPackWriter(nil, nil, nil).FlushInsertBuffer(t.Context(), pack)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, retry.IsRecoverable(err))
 }

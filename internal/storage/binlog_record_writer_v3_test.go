@@ -143,8 +143,15 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	requireLogicalSize(t, sizes.Fields[101], 7, 0) // function input "varchar"
 	requireLogicalSize(t, sizes.Fields[102], 8, 0) // one BM25 sparse pair
 
-	_, statsLog, bm25Logs, manifestPath, _ := w.GetLogs()
+	inserts, statsLog, bm25Logs, manifestPath, _ := w.GetLogs()
 	require.NotEmpty(t, manifestPath)
+	require.NotEmpty(t, inserts)
+	for _, group := range inserts {
+		for _, log := range group.GetBinlogs() {
+			require.Empty(t, log.GetLogPath())
+			require.Zero(t, log.GetLogID())
+		}
+	}
 
 	stats, err := packed.GetManifestStats(manifestPath, cfg)
 	require.NoError(t, err)

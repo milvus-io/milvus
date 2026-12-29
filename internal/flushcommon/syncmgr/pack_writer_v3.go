@@ -52,7 +52,6 @@ type packedBatchWriter interface {
 	GetWrittenUncompressed() uint64
 	GetColumnGroupWrittenCompressed(columnGroup typeutil.UniqueID) uint64
 	GetColumnGroupWrittenUncompressed(columnGroup typeutil.UniqueID) uint64
-	GetWrittenPaths(columnGroup typeutil.UniqueID) string
 	GetWrittenRowNum() int64
 	GetFieldLogicalSizes() *datapb.FieldLogicalSizes
 }
@@ -365,8 +364,6 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		tsTo,
 		func(columnGroupID int64) int64 { return int64(w.GetColumnGroupWrittenCompressed(columnGroupID)) },
 		func(columnGroupID int64) int64 { return int64(w.GetColumnGroupWrittenUncompressed(columnGroupID)) },
-		nil,
-		w.GetWrittenPaths,
 		records.nullCounts,
 	)
 	setFieldValidElementCounts(logs, bw.columnGroups, records.validElements(bw.schema))
@@ -393,6 +390,8 @@ func setFieldValidElementCounts(logs map[int64]*datapb.FieldBinlog, columnGroups
 	}
 }
 
+// Group measurements feed the current batch into the statistics collector.
+// Physical paths belong to the writer output committed to the manifest.
 func buildV3ColumnGroupFieldBinlogs(
 	columnGroups []storagecommon.ColumnGroup,
 	entriesNum int64,
@@ -400,8 +399,6 @@ func buildV3ColumnGroupFieldBinlogs(
 	tsTo uint64,
 	compressedSize func(columnGroupID int64) int64,
 	memorySize func(columnGroupID int64) int64,
-	logID func(columnGroupID int64) int64,
-	logPath func(columnGroupID int64) string,
 	fieldNullCounts func(columnGroup storagecommon.ColumnGroup) map[int64]int64,
 ) map[int64]*datapb.FieldBinlog {
 	logs := make(map[int64]*datapb.FieldBinlog, len(columnGroups))
@@ -423,12 +420,6 @@ func buildV3ColumnGroupFieldBinlogs(
 			}
 			if memorySize != nil {
 				binlog.MemorySize = memorySize(columnGroupID)
-			}
-			if logID != nil {
-				binlog.LogID = logID(columnGroupID)
-			}
-			if logPath != nil {
-				binlog.LogPath = logPath(columnGroupID)
 			}
 			if fieldNullCounts != nil {
 				binlog.FieldNullCounts = fieldNullCounts(columnGroup)

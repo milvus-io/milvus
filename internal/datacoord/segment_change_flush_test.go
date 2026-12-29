@@ -197,3 +197,64 @@ func TestSortIndexProgressBeforeReclaim(t *testing.T) {
 		})
 	}
 }
+
+// A rolling upgrade can replace a writer that reported full arrays between
+// two checkpoints. The final seal has neither arrays nor a fresh checkpoint.
+func TestStreamingFlushManifestLogs(t *testing.T) {
+	s, req := newStreamingFlushTestWithRows(t, 0)
+	ctx := t.Context()
+	const id = 2
+	req.SegmentID, req.StorageVersion, req.Flushed = id, 3, false
+	req.CheckPoints[0].SegmentID = id
+	req.CheckPoints[0].NumOfRows = 10
+	req.CheckPoints[0].Position.MsgID = []byte{2}
+	req.StartPositions = []*datapb.SegmentStartPosition{{SegmentID: id, StartPosition: &msgpb.MsgPosition{ChannelName: req.Channel, Timestamp: 20, MsgID: []byte{1}}}}
+	req.ManifestPath = `{"base_path":"files/insert_log/1/1/2","ver":1}`
+	req.Field2BinlogPaths = []*datapb.FieldBinlog{{FieldID: 7, ChildFields: []int64{20}, Format: "parquet", Binlogs: []*datapb.Binlog{{EntriesNum: 10, LogID: 77, MemorySize: 300}}}}
+	req.Stats = &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 300, TimestampFrom: 20, TimestampTo: 100}
+	parent := &datapb.SegmentInfo{
+		ID: id, CollectionID: 1, PartitionID: 1, State: commonpb.SegmentState_Growing,
+		StorageVersion: 3, InsertChannel: req.Channel, Level: datapb.SegmentLevel_L1,
+	}
+	require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(parent)))
+	save := func() *commonpb.Status {
+		t.Helper()
+		status, err := s.SaveBinlogPaths(ctx, proto.CloneOf(req))
+		require.NoError(t, merr.CheckRPCCall(status, err))
+		return status
+	}
+	save()
+	first := s.meta.GetSegment(ctx, id)
+	// Older StreamingNodes resume the same growing segment using this
+	// layout and these logs as the prefix of their next full report.
+	require.Len(t, first.GetBinlogs(), 1)
+	require.EqualValues(t, 77, first.GetBinlogs()[0].GetBinlogs()[0].GetLogID())
+	require.EqualValues(t, 10, first.GetNumOfRows())
+	require.Equal(t, []string{"parquet"}, first.GetStats().GetFormats())
+	require.Len(t, first.GetStats().GetLoadResource().GetColumnGroups(), 1)
+
+	req.ManifestPath = `{"base_path":"files/insert_log/1/1/2","ver":2}`
+	req.Stats = proto.CloneOf(first.GetStats())
+	req.Stats.InsertBinlogCount, req.Stats.InsertBinlogSize = 2, 600
+	req.Stats.LoadResource.ColumnGroups[0].MemorySize = 600
+	req.Stats.TimestampTo = 200
+	req.Field2BinlogPaths, req.StartPositions = nil, nil
+	req.CheckPoints[0].NumOfRows, req.CheckPoints[0].Position.Timestamp = 20, 200
+	req.CheckPoints[0].Position.MsgID = []byte{3}
+	save()
+	require.Empty(t, s.meta.GetSegment(ctx, id).GetBinlogs())
+	req.CheckPoints, req.Flushed = nil, true
+	sealed, err := dataview.ParseFlushResult(save())
+	require.NoError(t, err)
+	got := s.meta.GetSegment(ctx, id)
+	require.Equal(t, commonpb.SegmentState_Flushed, got.GetState())
+	require.EqualValues(t, 20, got.GetNumOfRows())
+	require.EqualValues(t, 20, got.GetTransformStartAfterTimetick())
+	require.EqualValues(t, 20, got.GetStartPosition().GetTimestamp())
+	require.EqualValues(t, 200, got.GetDmlPosition().GetTimestamp())
+	require.Equal(t, req.GetManifestPath(), got.GetManifestPath())
+	require.True(t, proto.Equal(req.Stats, got.Stats))
+	replay, err := dataview.ParseFlushResult(save())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(sealed, replay))
+}

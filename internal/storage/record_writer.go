@@ -19,10 +19,7 @@ package storage
 import (
 	"fmt"
 	"math"
-	"path"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -315,7 +312,6 @@ type packedRecordBatchWriter struct {
 	bufferSize            int64
 	columnGroups          []storagecommon.ColumnGroup
 	bucketName            string
-	pathsMap              map[typeutil.UniqueID]string
 	schema                *schemapb.CollectionSchema
 	arrowSchema           *arrow.Schema
 	columnGroupCompressed map[typeutil.UniqueID]uint64
@@ -351,13 +347,6 @@ func (pw *packedRecordBatchWriter) GetColumnGroupWrittenCompressed(columnGroup t
 	return 0
 }
 
-func (pw *packedRecordBatchWriter) GetWrittenPaths(columnGroup typeutil.UniqueID) string {
-	if path, ok := pw.pathsMap[columnGroup]; ok {
-		return path
-	}
-	return ""
-}
-
 // Close closes the underlying FFI writer and returns the resulting
 // column-groups payload. The writer never touches the manifest — the
 // caller passes the returned handle to packed.CommitManifestUpdates and
@@ -372,9 +361,6 @@ func (pw *packedRecordBatchWriter) Close() (packed.WriterOutput, error) {
 		return nil, err
 	}
 	pw.writer = nil
-	for id := range pw.pathsMap {
-		pw.columnGroupCompressed[id] = uint64(0)
-	}
 	return out, nil
 }
 
@@ -510,14 +496,9 @@ func newPackedRecordBatchWriter(
 	columnGroupUncompressed := make(map[typeutil.UniqueID]uint64)
 	columnGroupCompressed := make(map[typeutil.UniqueID]uint64)
 
-	// provide mock path
-	pathsMap := make(map[typeutil.UniqueID]string)
-	start := time.Now().UnixNano()
 	for _, columnGroup := range columnGroups {
 		columnGroupUncompressed[columnGroup.GroupID] = 0
 		columnGroupCompressed[columnGroup.GroupID] = 0
-		start++
-		pathsMap[columnGroup.GroupID] = path.Join(basePath, strconv.FormatInt(columnGroup.GroupID, 10), strconv.FormatInt(start, 10))
 	}
 
 	return &packedRecordBatchWriter{
@@ -526,7 +507,6 @@ func newPackedRecordBatchWriter(
 		schema:                schema,
 		arrowSchema:           arrowSchema,
 		bufferSize:            bufferSize,
-		pathsMap:              pathsMap,
 		columnGroups:          columnGroups,
 		columnGroupCompressed: columnGroupCompressed,
 		storageConfig:         storageConfig,
@@ -554,7 +534,6 @@ type packedTextBatchWriter struct {
 	bufferSize            int64
 	columnGroups          []storagecommon.ColumnGroup
 	bucketName            string
-	pathsMap              map[typeutil.UniqueID]string
 	schema                *schemapb.CollectionSchema
 	arrowSchema           *arrow.Schema
 	columnGroupCompressed map[typeutil.UniqueID]uint64
@@ -607,13 +586,6 @@ func (pw *packedTextBatchWriter) GetColumnGroupWrittenCompressed(columnGroup typ
 	return 0
 }
 
-func (pw *packedTextBatchWriter) GetWrittenPaths(columnGroup typeutil.UniqueID) string {
-	if path, ok := pw.pathsMap[columnGroup]; ok {
-		return path
-	}
-	return ""
-}
-
 func (pw *packedTextBatchWriter) finishTextSizes(rowsWritten int64, totals map[int64]uint64) {
 	if rowsWritten != pw.rowNum {
 		// The native output doesn't cover exactly the accepted prefix (e.g.
@@ -658,9 +630,6 @@ func (pw *packedTextBatchWriter) Close() (packed.WriterOutput, error) {
 	}
 	if so, ok := out.(*packed.SegmentOutput); ok {
 		pw.finishTextSizes(so.RowsWritten(), so.TextLogicalBytes())
-	}
-	for id := range pw.pathsMap {
-		pw.columnGroupCompressed[id] = uint64(0)
 	}
 	return out, nil
 }
@@ -746,14 +715,9 @@ func NewPackedTextBatchWriter(
 	columnGroupUncompressed := make(map[typeutil.UniqueID]uint64)
 	columnGroupCompressed := make(map[typeutil.UniqueID]uint64)
 
-	// provide mock path
-	pathsMap := make(map[typeutil.UniqueID]string)
-	start := time.Now().UnixNano()
 	for _, columnGroup := range columnGroups {
 		columnGroupUncompressed[columnGroup.GroupID] = 0
 		columnGroupCompressed[columnGroup.GroupID] = 0
-		start++
-		pathsMap[columnGroup.GroupID] = path.Join(basePath, strconv.FormatInt(columnGroup.GroupID, 10), strconv.FormatInt(start, 10))
 	}
 
 	return &packedTextBatchWriter{
@@ -766,7 +730,6 @@ func NewPackedTextBatchWriter(
 		arrowSchema:           arrowSchema,
 		bufferSize:            bufferSize,
 		bucketName:            bucketName,
-		pathsMap:              pathsMap,
 		columnGroups:          columnGroups,
 		columnGroupCompressed: columnGroupCompressed,
 		storageConfig:         storageConfig,

@@ -11,6 +11,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -190,6 +193,9 @@ type SegmentView struct {
 	// recovery anchor: data at or below it is guaranteed to be in object
 	// storage, and it never advances past the observation watermark.
 	durableMeta *streamingpb.SegmentAssignmentMeta
+	// layout is the immutable V3 writer layout at durableMeta's checkpoint.
+	// After recovery the first append restores it from the pinned manifest.
+	layout []storagecommon.ColumnGroup
 	// persistedCheckpointTimeTick is the latest durable snapshot checkpoint
 	// already stored in the recovery catalog.
 	persistedCheckpointTimeTick uint64
@@ -434,7 +440,7 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 	// Publish exactly this stable pack before exposing its recovery snapshot
 	// or releasing the Insert handles. QueryView's W/A Transform coverage
 	// requires the first StartPosition registration in this ordering.
-	appendPersistedStorage(result.PersistedStorage, pack.Meta)
+	installPersistedStorage(pack.Meta, result.PersistedStorage, pack.Meta)
 	var start *msgpb.MsgPosition
 	if pack.Meta.GetStat().GetModifiedRows() == pack.Rows {
 		// Only the first data pack publishes StartPosition. Once its recovery
@@ -452,7 +458,10 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 		return err
 	}
 	chunk := s.pendingFlushChunkLocked(targetTimeTick)
-	appendPersistedStorage(result.PersistedStorage, s.meta, s.durableMeta)
+	installPersistedStorage(pack.Meta, result.PersistedStorage, s.meta, s.durableMeta)
+	if pack.Meta.GetStorageVersion() == storage.StorageV3 {
+		s.layout = result.layout
+	}
 	applyInsertStat(s.durableMeta, *chunk)
 	handles := s.markPendingDataDurableLocked(targetTimeTick)
 	s.mu.Unlock()
@@ -906,6 +915,7 @@ func (s *SegmentView) flushPackForTimeTickLocked(timetick uint64) *flushPack {
 	}
 	chunk := &s.pendingFlushChunks[index]
 	pack := chunk.flushPack(s.durableMeta, s.schema)
+	pack.layout = s.layout
 	applyInsertStat(pack.Meta, *chunk)
 	pack.Meta.CheckpointTimeTick = chunk.toTimeTick
 	return pack
@@ -962,37 +972,68 @@ func firstPendingFlushChunkAfter(chunks []writeOnlyInsertBuffer, timetick uint64
 	})
 }
 
-// appendPersistedStorage gives each target an independent storage container and
-// list, sharing only the cloned, read-only binlog entries and Statistics. Later
-// updates append entries or replace Statistics; they must not mutate shared
-// objects. Callers own the targets or hold the segment lock. External snapshots
-// remain deep copies.
-func appendPersistedStorage(storage *streamingpb.L1SegmentPersistedStorage, metas ...*streamingpb.SegmentAssignmentMeta) {
-	binlogs := cloneL1SegmentBinLogs(storage.GetBinlogs())
-	var statistics *datapb.Statistics
-	if storage.GetStatistics() != nil {
-		statistics = proto.Clone(storage.GetStatistics()).(*datapb.Statistics)
+// manifestCheckpoint keeps just the original column layout and one cumulative
+// row count for older StreamingNodes. On rollback they append new batches and
+// prefer the sum of nonempty batch counts over Stat.ModifiedRows. An empty
+// prefix would make them load only the tail's row count from a full manifest.
+// The descriptor carries no paths or file IDs and is never published as a file.
+func manifestCheckpoint(frontier *streamingpb.SegmentAssignmentMeta, storage *streamingpb.L1SegmentPersistedStorage) *streamingpb.L1SegmentBinLogs {
+	hasDeltas := len(frontier.GetPersistedStorage().GetDeltaBinlog()) > 0 || len(storage.GetDeltaBinlog()) > 0
+	if !syncmgr.CanPublishManifestOnly(frontier.GetStorageVersion(), frontier.GetStat().GetLevel(), storage.GetManifestPath(), storage.GetStatistics(), hasDeltas) ||
+		len(storage.GetBinlogs()) != 1 || len(storage.GetBinlogs()[0].GetFieldBinlog()) == 0 {
+		return nil
 	}
+	batch := storage.GetBinlogs()[0]
+	prefix := &streamingpb.L1SegmentBinLogs{
+		FieldBinlog:  make([]*datapb.FieldBinlog, 0, len(batch.GetFieldBinlog())),
+		FromTimeTick: storage.GetStatistics().GetTimestampFrom(),
+		ToTimeTick:   batch.GetToTimeTick(),
+	}
+	for _, group := range batch.GetFieldBinlog() {
+		if len(group.GetChildFields()) == 0 {
+			return nil
+		}
+		prefix.FieldBinlog = append(prefix.FieldBinlog, &datapb.FieldBinlog{
+			FieldID: group.GetFieldID(), ChildFields: slices.Clone(group.GetChildFields()), Format: group.GetFormat(),
+		})
+	}
+	// persistedRowCount takes the largest group count in each batch.
+	prefix.FieldBinlog[0].Binlogs = []*datapb.Binlog{{EntriesNum: int64(frontier.GetStat().GetModifiedRows())}}
+	return prefix
+}
+
+// installPersistedStorage gives each target an independent storage container
+// and list. Only cloned, immutable entries are shared. Use the pack's frontier
+// for both targets because live metadata may already include pending inserts.
+func installPersistedStorage(frontier *streamingpb.SegmentAssignmentMeta, storage *streamingpb.L1SegmentPersistedStorage, metas ...*streamingpb.SegmentAssignmentMeta) {
+	prefix := manifestCheckpoint(frontier, storage)
+	var binlogs []*streamingpb.L1SegmentBinLogs
+	if prefix == nil {
+		binlogs = cloneL1SegmentBinLogs(storage.GetBinlogs())
+	}
+	statistics := proto.CloneOf(storage.GetStatistics())
 	for _, meta := range metas {
 		if meta.PersistedStorage == nil {
 			meta.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{}
 		}
+		target := meta.PersistedStorage
 		if storage.GetManifestPath() != "" {
-			meta.PersistedStorage.ManifestPath = storage.GetManifestPath()
-		}
-		meta.PersistedStorage.Binlogs = append(meta.PersistedStorage.Binlogs, binlogs...)
-		if storage.GetMergedStatsBinlog() != nil {
-			meta.PersistedStorage.MergedStatsBinlog = cloneFieldBinlog(storage.GetMergedStatsBinlog())
+			target.ManifestPath = storage.GetManifestPath()
 		}
 		if statistics != nil {
-			meta.PersistedStorage.Statistics = statistics
+			target.Statistics = statistics
 		}
-		if len(storage.GetDeltaBinlog()) > 0 {
-			meta.PersistedStorage.DeltaBinlog = append(
-				meta.PersistedStorage.DeltaBinlog,
-				cloneFieldBinlogs(storage.GetDeltaBinlog())...,
-			)
+		if prefix != nil {
+			target.Binlogs = []*streamingpb.L1SegmentBinLogs{prefix}
+			target.MergedStatsBinlog = nil
+			target.DeltaBinlog = nil
+			continue
 		}
+		target.Binlogs = append(target.Binlogs, binlogs...)
+		if storage.GetMergedStatsBinlog() != nil {
+			target.MergedStatsBinlog = cloneFieldBinlog(storage.GetMergedStatsBinlog())
+		}
+		target.DeltaBinlog = append(target.DeltaBinlog, cloneFieldBinlogs(storage.GetDeltaBinlog())...)
 	}
 }
 
