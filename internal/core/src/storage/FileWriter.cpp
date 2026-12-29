@@ -195,10 +195,8 @@ detail::FileHandle::WriteAt(size_t file_offset,
     const auto& token = co_await folly::coro::co_current_cancellation_token;
     const bool unaligned = direct_ && (reinterpret_cast<uintptr_t>(data) &
                                        FileWriter::ALIGNMENT_MASK);
-    const auto scratch_size = unaligned
-                                  ? std::min(FileWriter::DEFAULT_BUFFER_SIZE,
-                                             RoundUpToAlignment(nbyte))
-                                  : FileWriter::ALIGNMENT_BYTES;
+    constexpr size_t kMaxScratchBytes = 512 * 1024;
+    size_t scratch_size = 0;
     std::unique_ptr<void, decltype(&std::free)> scratch(nullptr, &std::free);
     int32_t empty_loops = 0;
     int64_t total_wait_us = 0;
@@ -207,10 +205,10 @@ detail::FileHandle::WriteAt(size_t file_offset,
         // Borrow aligned prefixes. Only the final partial block needs padding.
         auto request = nbyte;
         if (direct_) {
-            request = unaligned
-                          ? std::min(scratch_size, RoundUpToAlignment(nbyte))
-                          : std::max(alignment_bytes,
-                                     nbyte & ~FileWriter::ALIGNMENT_MASK);
+            request = unaligned ? std::min(kMaxScratchBytes,
+                                           RoundUpToAlignment(nbyte))
+                                : std::max(alignment_bytes,
+                                           nbyte & ~FileWriter::ALIGNMENT_MASK);
         }
         auto allowed_bytes =
             rate_limiter.Acquire(request, alignment_bytes, priority_);
@@ -244,8 +242,11 @@ detail::FileHandle::WriteAt(size_t file_offset,
         const auto bytes = std::min(allowed_bytes, nbyte);
         const void* src = data;
         if (unaligned || bytes < allowed_bytes) {
-            if (!scratch)
-                scratch = AllocateBuffer(scratch_size);
+            if (!scratch || scratch_size < allowed_bytes) {
+                scratch.reset();
+                scratch = AllocateBuffer(allowed_bytes);
+                scratch_size = allowed_bytes;
+            }
             std::memcpy(scratch.get(), data, bytes);
             if (bytes < allowed_bytes)
                 std::memset(static_cast<char*>(scratch.get()) + bytes,
