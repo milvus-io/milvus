@@ -1545,6 +1545,59 @@ SegmentGrowingImpl::load_column_group_data_internal(
         std::shared_ptr<milvus::ArrowDataWrapper> r;
 
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
+        auto convert = [&](const arrow::Table& table, auto&& append) {
+            size_t batch_num_rows = table.num_rows();
+            for (int i = 0; i < table.schema()->num_fields(); ++i) {
+                AssertInfo(
+                    table.schema()->field(i)->metadata()->Contains(
+                        milvus_storage::ARROW_FIELD_ID_KEY),
+                    "[StorageV2] field id not found in metadata for field "
+                    "{}",
+                    table.schema()->field(i)->name());
+                auto field_id =
+                    std::stoll(table.schema()
+                                   ->field(i)
+                                   ->metadata()
+                                   ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
+                                   ->data());
+
+                // Skip if field has been dropped from schema
+                if (!schema->has_field(FieldId(field_id))) {
+                    LOG_INFO(
+                        "growing segment skips dropped field {} in column "
+                        "group",
+                        field_id);
+                    continue;
+                }
+
+                for (auto& field : schema->get_fields()) {
+                    if (field.second.get_id().get() != field_id) {
+                        continue;
+                    }
+                    auto data_type = field.second.get_data_type();
+                    auto field_data = storage::CreateFieldData(
+                        data_type,
+                        field.second.get_element_type(),
+                        field.second.is_nullable(),
+                        IsVectorDataType(data_type) &&
+                                !IsSparseFloatVectorDataType(data_type)
+                            ? field.second.get_dim()
+                            : 1,
+                        batch_num_rows,
+                        field.second.is_native_list_array() &&
+                                data_type == DataType::ARRAY
+                            ? std::make_optional(
+                                  field.second.get_array_type_schema())
+                            : std::nullopt);
+                    field_data->FillFieldData(table.column(i));
+                    append(FieldId(field_id), std::move(field_data));
+                }
+            }
+        };
+
+        auto append = [&](FieldId id, FieldDataPtr data) {
+            field_data_map[id].push_back(std::move(data));
+        };
         while (column_group_info.arrow_reader_channel->pop(r)) {
             CheckCancellation(
                 op_ctx,
@@ -1552,56 +1605,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
                 column_group_id.get(),
                 "SegmentGrowingImpl::load_column_group_data_internal()");
             for (const auto& table_info : r->arrow_tables) {
-                size_t batch_num_rows = table_info.table->num_rows();
-                for (int i = 0; i < table_info.table->schema()->num_fields();
-                     ++i) {
-                    AssertInfo(
-                        table_info.table->schema()
-                            ->field(i)
-                            ->metadata()
-                            ->Contains(milvus_storage::ARROW_FIELD_ID_KEY),
-                        "[StorageV2] field id not found in metadata for field "
-                        "{}",
-                        table_info.table->schema()->field(i)->name());
-                    auto field_id =
-                        std::stoll(table_info.table->schema()
-                                       ->field(i)
-                                       ->metadata()
-                                       ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
-                                       ->data());
-
-                    // Skip if field has been dropped from schema
-                    if (!schema->has_field(FieldId(field_id))) {
-                        LOG_INFO(
-                            "growing segment skips dropped field {} in column "
-                            "group",
-                            field_id);
-                        continue;
-                    }
-
-                    for (auto& field : schema->get_fields()) {
-                        if (field.second.get_id().get() != field_id) {
-                            continue;
-                        }
-                        auto data_type = field.second.get_data_type();
-                        auto field_data = storage::CreateFieldData(
-                            data_type,
-                            field.second.get_element_type(),
-                            field.second.is_nullable(),
-                            IsVectorDataType(data_type) &&
-                                    !IsSparseFloatVectorDataType(data_type)
-                                ? field.second.get_dim()
-                                : 1,
-                            batch_num_rows,
-                            field.second.is_native_list_array() &&
-                                    data_type == DataType::ARRAY
-                                ? std::make_optional(
-                                      field.second.get_array_type_schema())
-                                : std::nullopt);
-                        field_data->FillFieldData(table_info.table->column(i));
-                        field_data_map[FieldId(field_id)].push_back(field_data);
-                    }
-                }
+                convert(*table_info.table, append);
             }
         }
         // The loop consumed the close marker, even if the producer failed.
