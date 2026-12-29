@@ -31,13 +31,21 @@ parquet::ArrowReaderProperties arrow_reader_properties =
 
 }  // namespace
 
+std::function<std::string(const std::string&)>
+MakeManifestKeyRetriever(bool needed) {
+    if (needed && PluginLoader::GetInstance().getCipherPlugin()) {
+        return [](const std::string& key_metadata) {
+            return KeyRetriever().GetKey(key_metadata);
+        };
+    }
+    return nullptr;
+}
+
 void
 SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed) {
     // A non-empty callback disables Parquet footer reuse even for plain files.
-    if (needed && PluginLoader::GetInstance().getCipherPlugin()) {
-        reader.set_keyretriever([](const std::string& key_metadata) {
-            return KeyRetriever().GetKey(key_metadata);
-        });
+    if (auto retriever = MakeManifestKeyRetriever(needed)) {
+        reader.set_keyretriever(std::move(retriever));
     }
 }
 
@@ -129,7 +137,9 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
             }
             auto plugin = PluginLoader::GetInstance().getCipherPlugin();
             if (!plugin) {
-                return ::arrow::Status::IOError("missing cipher plugin");
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::PackedUnexpected,
+                    "missing cipher plugin");
             }
             auto decryptor =
                 has_keyset_
@@ -141,7 +151,8 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
                                            context->collection_id,
                                            std::string(context->key));
             if (!decryptor) {
-                return ::arrow::Status::IOError(
+                return milvus_storage::MakeExtendError(
+                    milvus_storage::ExtendStatusCode::PackedUnexpected,
                     "cipher plugin returned no decryptor");
             }
             return decryptor->GetKey();
@@ -154,7 +165,8 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
             if (e.get_error_code() == ErrorCode::MemAllocateFailed) {
                 return ::arrow::Status::OutOfMemory(failure);
             }
-            return ::arrow::Status::IOError(failure);
+            return milvus_storage::MakeExtendError(
+                milvus_storage::ExtendStatusCode::PackedUnexpected, failure);
         } catch (const ::parquet::ParquetStatusException& e) {
             const auto& status = e.status();
             if (auto detail =
@@ -168,11 +180,13 @@ KeyRetriever::GetKey(const std::string& key_metadata) {
                     milvus_storage::ExtendStatusCode::StorageTransientTimeout,
                     failure);
             }
-            return ::arrow::Status::IOError(failure);
+            return milvus_storage::MakeExtendError(
+                milvus_storage::ExtendStatusCode::PackedUnexpected, failure);
         } catch (const std::bad_alloc&) {
             return ::arrow::Status::OutOfMemory(failure);
         } catch (...) {
-            return ::arrow::Status::IOError(failure);
+            return milvus_storage::MakeExtendError(
+                milvus_storage::ExtendStatusCode::PackedUnexpected, failure);
         }
     };
     PARQUET_ASSIGN_OR_THROW(auto key, retrieve());

@@ -190,7 +190,9 @@ class MockTakeReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string&) const override {
+    get_record_batch_reader(const std::string&,
+                            folly::Executor::KeepAlive<>,
+                            size_t) const override {
         return arrow::Status::NotImplemented("mock");
     }
 
@@ -1131,7 +1133,9 @@ class ErrorMockTakeReader : public milvus_storage::api::Reader {
         return nullptr;
     }
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string&) const override {
+    get_record_batch_reader(const std::string&,
+                            folly::Executor::KeepAlive<>,
+                            size_t) const override {
         return arrow::Status::NotImplemented("mock");
     }
     arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>

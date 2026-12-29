@@ -424,24 +424,52 @@ func TestComputeManifestSegmentStats_TextLob(t *testing.T) {
 }
 
 func TestComputeManifestSegmentStats_ExplicitPluginContext(t *testing.T) {
-	key := &indexcgopb.StoragePluginContext{CollectionId: 23, EncryptionZoneId: 17, EncryptionKey: "a2V5"}
-	var received *indexcgopb.StoragePluginContext
-	defer mockey.Mock(packed.NewFFIPackedReader).To(func(_ string, _ *arrow.Schema, _ []string, _ int64,
-		_ *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext,
-	) (*packed.FFIPackedReader, error) {
-		received = plugin
-		return nil, merr.ErrIoKeyNotFound
-	}).Build().UnPatch()
-	_, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
-		ManifestPath: "manifest", PluginContext: key,
-		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
-		}},
-		ColumnGroups: []ManifestStatsColumnGroup{{FieldIDs: []int64{100, 101}}},
+	want := &indexcgopb.StoragePluginContext{CollectionId: 23, EncryptionZoneId: 17, EncryptionKey: "a2V5"}
+
+	t.Run("text schema forwards plugin context to segment reader", func(t *testing.T) {
+		var got *indexcgopb.StoragePluginContext
+		var gotTextCols []packed.TextColumnConfig
+		defer mockey.Mock(packed.NewFFISegmentReader).To(func(_ string, _ *arrow.Schema, _ []string, _ int64,
+			_ *indexpb.StorageConfig, textCols []packed.TextColumnConfig, pluginContext *indexcgopb.StoragePluginContext,
+		) (*packed.FFISegmentReader, error) {
+			gotTextCols = textCols
+			got = pluginContext
+			return nil, merr.ErrIoKeyNotFound
+		}).Build().UnPatch()
+		_, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/23/1/2", 1),
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
+			}},
+			ColumnGroups: []ManifestStatsColumnGroup{{FieldIDs: []int64{100, 101}}},
+			CollectionID: 23, PluginContext: want,
+		})
+		require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+		require.Same(t, want, got)
+		require.Len(t, gotTextCols, 1)
+		require.Equal(t, int64(101), gotTextCols[0].FieldID)
 	})
-	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
-	require.Same(t, key, received)
+
+	t.Run("non-text schema forwards plugin context to packed reader", func(t *testing.T) {
+		var got *indexcgopb.StoragePluginContext
+		defer mockey.Mock(packed.NewFFIPackedReader).To(func(_ string, _ *arrow.Schema, _ []string, _ int64,
+			_ *indexpb.StorageConfig, pluginContext *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext,
+		) (*packed.FFIPackedReader, error) {
+			got = pluginContext
+			return nil, merr.ErrIoKeyNotFound
+		}).Build().UnPatch()
+		_, err := ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/23/1/2", 1),
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			}},
+			ColumnGroups: []ManifestStatsColumnGroup{{FieldIDs: []int64{100}}},
+			CollectionID: 23, PluginContext: want,
+		})
+		require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+		require.Same(t, want, got)
+	})
 }
 
 func TestComputeManifestSegmentStats_DeltaTransientVsFallback(t *testing.T) {
