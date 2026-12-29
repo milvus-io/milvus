@@ -16,6 +16,7 @@
 #include "ThreadPools.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LoadCPUQoS.h"
+#include "storage/AsyncLoadExecutor.h"
 
 #include <math.h>
 #include <atomic>
@@ -343,7 +344,9 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
         capacity->Set(size);
     }
     if (is_load_pool) {
-        load_executor_workers_.store(new_load_workers);
+        load_executor_workers_.store(
+            new_load_workers -
+            static_cast<int64_t>(storage::GetQueryReadWorkerLimit()));
     }
 
     if (is_load_pool && new_load_workers <= old_load_workers &&
@@ -359,9 +362,13 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
 
 int64_t
 ThreadPools::GetLoadExecutorWorkers() {
+    // The cache tracks only resizable HIGH and LOW capacity. Query
+    // readers may be published after the first sizing call at startup.
+    const auto readers =
+        static_cast<int64_t>(storage::GetQueryReadWorkerLimit());
     auto cached_workers = load_executor_workers_.load();
     if (cached_workers >= 0) {
-        return cached_workers;
+        return cached_workers + readers;
     }
 
     auto& high = GetExecutor(ThreadPoolPriority::HIGH);
@@ -370,9 +377,9 @@ ThreadPools::GetLoadExecutorWorkers() {
                            static_cast<int64_t>(low.numThreads());
     if (load_executor_workers_.compare_exchange_strong(cached_workers,
                                                        initial_workers)) {
-        return initial_workers;
+        return initial_workers + readers;
     }
-    return cached_workers;
+    return cached_workers + readers;
 }
 
 }  // namespace milvus

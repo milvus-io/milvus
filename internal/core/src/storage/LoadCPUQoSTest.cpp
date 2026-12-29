@@ -23,6 +23,10 @@
 #include <unistd.h>
 #endif
 #include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <thread>
+#include <folly/ScopeGuard.h>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -76,6 +80,53 @@ TEST(LoadCPUQoSTest, Placement) {
     }
     const auto parent = Membership();
     ASSERT_FALSE(parent.empty());
+    if (std::string_view(mode) == "timeout") {
+        const auto root = "/sys/fs/cgroup" + parent.substr(3);
+        const auto leaf = root + "/milvus-load";
+        const bool reused = std::filesystem::exists(leaf);
+        auto read_weight = [&] {
+            std::string value;
+            EXPECT_TRUE(std::ifstream(leaf + "/cpu.weight") >> value);
+            return value;
+        };
+        const auto previous = reused ? read_weight() : std::string{};
+        const auto requested = previous == "10" ? "11" : "10";
+        auto controllers = [&] {
+            std::ifstream file(root + "/cgroup.subtree_control");
+            std::string line;
+            std::getline(file, line);
+            return line;
+        };
+        auto before = controllers();
+        const int fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ASSERT_GE(fd, 0);
+        auto close_fd = folly::makeGuard([fd] { close(fd); });
+        std::promise<void> resume;
+        EXPECT_FALSE(
+            detail::EnableWithProbeGate(std::string("cpu.weight=") + requested,
+                                        resume.get_future().share()));
+        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
+        EXPECT_EQ(errno, EWOULDBLOCK);
+        std::string tid;
+        EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
+        EXPECT_NE(read_weight(), requested);
+        resume.set_value();
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ASSERT_EQ(errno, EWOULDBLOCK);
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(std::filesystem::exists(leaf), reused);
+        if (reused) {
+            EXPECT_EQ(read_weight(), previous);
+        }
+        EXPECT_EQ(controllers(), before);
+        EXPECT_FALSE(LoadCPUQoSEnabled());
+        return;
+    }
     if (std::string(mode) == "fallback") {
         EXPECT_FALSE(InitLoadCPUQoS("cpu.weight=10"));
         EXPECT_FALSE(LoadCPUQoSEnabled());
@@ -107,6 +158,8 @@ TEST(LoadCPUQoSTest, Placement) {
     auto worker = factory->newThread([&] {
         struct rlimit limit {};
         ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
+        auto restore_limit = folly::makeGuard(
+            [limit] { EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0); });
         auto exhausted = limit;
         exhausted.rlim_cur = 0;
         ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
@@ -136,7 +189,17 @@ TEST(LoadCPUQoSTest, Placement) {
 
     const auto extra = GetAsyncLoadWorkerLimit() - GetAsyncLoadThreadPoolSize();
     const auto cpus = static_cast<size_t>(std::max(1, milvus::CPU_NUM));
-    EXPECT_EQ(extra, cpus + std::min<size_t>(cpus, 4));
+    EXPECT_EQ(extra, cpus);
+    const auto readers = std::min<size_t>(cpus, 4);
+    EXPECT_EQ(GetQueryReadWorkerLimit(), readers);
+    auto check_workers = [readers] {
+        EXPECT_EQ(ThreadPools::GetLoadExecutorWorkers(),
+                  ThreadPools::GetExecutor(HIGH).numThreads() +
+                      ThreadPools::GetExecutor(LOW).numThreads() + readers);
+    };
+    check_workers();
+    ThreadPools::ResizeThreadPool(HIGH, 2.0f);
+    check_workers();
     SetAsyncLoadThreadPoolSize(2);
     EXPECT_EQ(GetAsyncLoadWorkerLimit(), 2 + extra);
     auto high = ResolveLoadExecutor({}, LoadSchedulingPriority::High);

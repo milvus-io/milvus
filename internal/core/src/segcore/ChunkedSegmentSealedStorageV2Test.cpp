@@ -1051,6 +1051,18 @@ TEST_P(TestLazyManifest, LazyManifestNullableVectorMaterializesOnRetrieve) {
     ASSERT_TRUE(proxy->IsLazy());
     ASSERT_FALSE(proxy->IsMaterialized());
 
+    folly::CancellationSource source;
+    source.requestCancellation();
+    OpContext cancelled(source.getToken());
+    cancelled.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    try {
+        segment_impl->prefetch_vector(&cancelled, vec);
+        FAIL() << "cancelled prefetch should not open the lazy reader";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_FALSE(proxy->IsMaterialized());
+
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
     plan->plan_node_->plannodes_ = milvus::test::CreateRetrievePlanByExpr(

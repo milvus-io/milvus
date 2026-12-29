@@ -17,6 +17,7 @@
 #include "storage/IndexEntryReader.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadScheduling.h"
+#include "storage/AsyncLoadExecutor.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -162,8 +163,13 @@ IndexEntryReader::ReadOrderedEntryStream(
     auto& pool = ThreadPools::GetExecutor(priority_);
     auto worker = BindLoadWorker(pool, admission_priority_);
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
-    const size_t max_active_tasks =
-        std::min(num_slices, std::max<size_t>(1, pool.numThreads()));
+    const auto query_readers =
+        admission_priority_ == LoadSchedulingPriority::Urgent
+            ? GetQueryReadWorkerLimit()
+            : 0;
+    const size_t max_active_tasks = std::min(
+        num_slices,
+        query_readers ? query_readers : std::max<size_t>(1, pool.numThreads()));
 
     size_t next_submit = 0;
     uint32_t running_crc = 0;

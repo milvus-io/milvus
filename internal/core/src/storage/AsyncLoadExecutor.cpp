@@ -22,6 +22,7 @@
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include "common/EasyAssert.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
 #include "folly/executors/thread_factory/PriorityThreadFactory.h"
@@ -59,7 +60,7 @@ struct DefaultExecutorState {
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_read;
     // Pools are never replaced. Rebinding does not need the resize lock.
     std::atomic<folly::Executor*> background_id{nullptr};
-    std::atomic<folly::Executor*> query_id{nullptr};
+    std::optional<std::array<size_t, 3>> latest_weights;
 };
 
 DefaultExecutorState&
@@ -101,8 +102,7 @@ SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
     }
     auto& state = GetDefaultExecutorState();
     if (!is_query_load) {
-        if (executor &&
-            executor.get() != state.query_id.load(std::memory_order_acquire)) {
+        if (executor && executor.get() != state.query_load.get()) {
             return executor;
         }
         return GetDefaultAsyncLoadExecutor();
@@ -119,19 +119,23 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     // Create fixed workers here on the startup thread. A lazy worker
     // spawned by a background submitter would inherit its Linux nice.
     auto& state = GetDefaultExecutorState();
-    std::lock_guard lock(state.executor_mutex);
     auto query = MakeLoadPriorityExecutor(
         {state.query_threads, state.query_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
     auto reads = std::make_unique<folly::CPUThreadPoolExecutor>(
         std::pair{state.read_threads, state.read_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QREAD_"));
+    // Construction and destruction can block. Synchronize only the
+    // final weight update and publication with background pool changes.
+    std::lock_guard lock(state.executor_mutex);
+    if (state.latest_weights) {
+        SetLoadPriorityExecutorWeights(*query, *state.latest_weights);
+    }
     if (!commit()) {
         return false;
     }
     state.query_read = std::move(reads);
     state.query_load = std::move(query);
-    state.query_id.store(state.query_load.get(), std::memory_order_release);
     return true;
 }
 
@@ -141,17 +145,22 @@ GetQueryReadExecutor() {
 }
 
 size_t
+GetQueryReadWorkerLimit() {
+    return LoadCPUQoSEnabled() ? GetDefaultExecutorState().read_threads : 0;
+}
+
+size_t
 GetAsyncLoadWorkerLimit() {
     const auto background = static_cast<size_t>(GetAsyncLoadThreadPoolSize());
     const auto& state = GetDefaultExecutorState();
-    return background +
-           (LoadCPUQoSEnabled() ? state.query_threads + state.read_threads : 0);
+    return background + (LoadCPUQoSEnabled() ? state.query_threads : 0);
 }
 
 void
 SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights) {
     auto& state = GetDefaultExecutorState();
     std::lock_guard lock(state.executor_mutex);
+    state.latest_weights = weights;
     if (state.executor) {
         SetLoadPriorityExecutorWeights(*state.executor, weights);
     }

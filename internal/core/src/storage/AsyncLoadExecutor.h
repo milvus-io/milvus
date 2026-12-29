@@ -39,7 +39,11 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
 folly::Executor::KeepAlive<>
 GetQueryReadExecutor();
 
-// Scratch and writer estimates include both foreground pools.
+// Count query reads with synchronous workers, even in async V2 loads.
+size_t
+GetQueryReadWorkerLimit();
+
+// Coroutine workers only. Query reads are counted separately.
 [[nodiscard]] size_t
 GetAsyncLoadWorkerLimit();
 
