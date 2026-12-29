@@ -74,7 +74,8 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 			"common.visibilityFilterEnabled=false is no longer supported: row visibility filtering (timestamp, delete, and TTL) is always enforced; remove the setting to start this querynode")
 	}
 
-	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" {
+	// Standalone and QueryNode share this setup with dedicated StreamingNodes.
+	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" && paramtable.GetRole() != typeutil.StreamingNodeRole {
 		if policy == "idle" {
 			policy = "cpu.idle=1"
 		}

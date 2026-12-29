@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <string_view>
+#include <future>
 #include <folly/executors/thread_factory/ThreadFactory.h>
 
 namespace milvus::storage {
@@ -25,6 +26,13 @@ namespace milvus::storage {
 // Startup only. No filesystem access when disabled.
 bool
 EnableLoadCPUQoS(std::string_view policy) noexcept;
+
+namespace detail {
+// A valid gate holds the migration probe inside the child for timeout tests.
+bool
+EnableWithProbeGate(std::string_view policy,
+                    std::shared_future<void> gate) noexcept;
+}  // namespace detail
 
 bool
 LoadCPUQoSEnabled() noexcept;

@@ -101,7 +101,7 @@ Move(const fs::path& threads) noexcept {
 }
 
 struct Policy {
-    std::string_view file;
+    std::string file;
     int value;
 
     bool
@@ -109,19 +109,26 @@ struct Policy {
         const auto target = group / file;
         const auto requested = std::to_string(value);
         const auto idle = group / "cpu.idle";
+        // A full cgroupfs write commits the policy. A later read can
+        // fail independently and must not turn a committed change into
+        // a reported setup failure on a reused leaf.
         if (file == "cpu.idle") {
-            return HasToken(idle, "1") ||
-                   (Write(idle, "1") && HasToken(idle, "1"));
+            return HasToken(idle, "1") || Write(idle, "1");
         }
         // Older kernels may expose weight without cpu.idle. On restart
         // leave idle mode before setting shares. Clearing idle resets them.
-        const bool was_idle = HasToken(idle, "1");
+        const auto prior = fs::exists(idle) ? ReadToken(idle, "1")
+                                            : std::optional<bool>(false);
+        if (!prior.has_value()) {
+            return false;
+        }
+        const bool was_idle = *prior;
         if (was_idle && !Write(idle, "0")) {
             return false;
         }
         // Always write. The two weight interfaces round on read, so
         // a matching read alone cannot establish the requested shares.
-        if (Write(target, requested) && HasToken(target, requested)) {
+        if (Write(target, requested)) {
             return true;
         }
         if (was_idle && !Write(idle, "1")) {
@@ -152,7 +159,10 @@ ParsePolicy(std::string_view text, Policy& policy) {
 }
 
 bool
-Prepare(Groups& groups, const Policy& policy, std::atomic_flag& finished) {
+Prepare(Groups& groups,
+        const Policy& policy,
+        std::atomic_flag& finished,
+        const std::shared_future<void>& gate) {
     std::ifstream membership("/proc/thread-self/cgroup");
     std::string line;
     while (std::getline(membership, line)) {
@@ -245,7 +255,12 @@ Prepare(Groups& groups, const Policy& policy, std::atomic_flag& finished) {
     // probe has exited, even if startup has already timed out.
     bool moved = false;
     std::thread probe([&] {
-        moved = Move(groups.load_threads) && Move(groups.parent_threads);
+        if (Move(groups.load_threads)) {
+            if (gate.valid()) {
+                gate.wait();
+            }
+            moved = Move(groups.parent_threads);
+        }
     });
     probe.join();
     if (!moved || finished.test_and_set() || !policy.Apply(load)) {
@@ -283,21 +298,24 @@ Place(bool background) noexcept {
 
 bool
 EnableLoadCPUQoS(std::string_view policy) noexcept {
+    return detail::EnableWithProbeGate(policy, {});
+}
+
+bool
+detail::EnableWithProbeGate(std::string_view policy,
+                            std::shared_future<void> gate) noexcept {
 #ifdef __linux__
     try {
         Policy parsed{};
         if (!ParsePolicy(policy, parsed)) {
             return false;
         }
-        static const bool ready = [policy] {
+        static const bool ready = [parsed, gate] {
             static folly::Indestructible<Groups> groups;
             auto finished = std::make_shared<std::atomic_flag>();
-            std::packaged_task<bool()> setup(
-                [text = std::string(policy), finished] {
-                    Policy owned{};
-                    return ParsePolicy(text, owned) &&
-                           Prepare(*groups, owned, *finished);
-                });
+            std::packaged_task<bool()> setup([parsed, finished, gate] {
+                return Prepare(*groups, parsed, *finished, gate);
+            });
             auto result = setup.get_future();
             std::thread supervisor(std::move(setup));
             // Cancellation and policy commit are mutually exclusive.
