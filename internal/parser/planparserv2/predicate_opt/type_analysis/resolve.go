@@ -101,18 +101,7 @@ func (t *TypeInference) resolveContext(column *planpb.ColumnInfo, context *planp
 		if expr.GetIsInField() || len(expr.GetValues()) == 0 {
 			return nil
 		}
-		alternatives := make([]*semantics.Type, 0, len(expr.GetValues()))
-		for _, value := range expr.GetValues() {
-			typ := literalType(value)
-			if typ == nil {
-				return nil
-			}
-			if typ.Kind() == schemapb.DataType_Int64 || typ.Kind() == schemapb.DataType_Double {
-				typ = semantics.JSONNumericDomain
-			}
-			alternatives = append(alternatives, typ)
-		}
-		return semantics.NewUnionType(alternatives, false)
+		return jsonMembershipDomain(expr.GetValues())
 	case *planpb.Expr_CompareExpr:
 		// The parser currently rejects JSON field-to-field comparisons.
 		return nil
@@ -170,6 +159,34 @@ func (t *TypeInference) resolveContext(column *planpb.ColumnInfo, context *planp
 		return semantics.NewScalarType(schemapb.DataType_JSON, true)
 	}
 	return nil
+}
+
+// Collects distinct domains in first-seen order while validating every candidate.
+func jsonMembershipDomain(values []*planpb.GenericValue) *semantics.Type {
+	alternatives := make([]*semantics.Type, 0, 3)
+	var seenNumber, seenBool, seenString bool
+	for _, value := range values {
+		switch value.GetVal().(type) {
+		case *planpb.GenericValue_Int64Val, *planpb.GenericValue_FloatVal:
+			if !seenNumber {
+				alternatives = append(alternatives, semantics.JSONNumericDomain)
+				seenNumber = true
+			}
+		case *planpb.GenericValue_BoolVal:
+			if !seenBool {
+				alternatives = append(alternatives, semantics.BoolType)
+				seenBool = true
+			}
+		case *planpb.GenericValue_StringVal:
+			if !seenString {
+				alternatives = append(alternatives, literalType(value))
+				seenString = true
+			}
+		default:
+			return nil
+		}
+	}
+	return semantics.NewUnionType(alternatives, false)
 }
 
 // Keeps numeric comparisons in an exact mixed domain instead of narrowing JSON to a literal's kind.

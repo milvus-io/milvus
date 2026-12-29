@@ -31,6 +31,8 @@ func TestResolveContextDomains(t *testing.T) {
 		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{ColumnInfo: column, Values: values}}}
 	}
 	numeric := semantics.JSONNumericDomain.WithNullability(true)
+	reverse := membership(integer)
+	reverse.GetTermExpr().IsInField = true
 	cases := []struct {
 		name string
 		expr *planpb.Expr
@@ -47,6 +49,9 @@ func TestResolveContextDomains(t *testing.T) {
 		{"nan equality typed", unary(planpb.OpType_Equal, nan), numeric},
 		{"heterogeneous membership", membership(integer, text), semantics.NewUnionType([]*semantics.Type{numeric, semantics.NewVarCharType(nil, false)}, true)},
 		{"integer membership", membership(integer, integer), numeric},
+		{"mixed numeric membership", membership(floating, integer, floating), numeric},
+		{"invalid trailing candidate", membership(text, boolean, integer, floating, &planpb.GenericValue{}), nil},
+		{"reverse membership unresolved", reverse, nil},
 		{"empty membership unresolved", membership(), nil},
 		{"unbound comparison", unary(planpb.OpType_Equal, nil), nil},
 		{"prefix", unary(planpb.OpType_PrefixMatch, text), semantics.NewVarCharType(nil, true)},
@@ -82,6 +87,26 @@ func TestResolveContextDomains(t *testing.T) {
 			require.True(t, proto.Equal(before, tc.expr))
 		})
 	}
+}
+
+// Union equality ignores order, so check the alternatives directly.
+func TestJSONMembershipDomainOrder(t *testing.T) {
+	column := jsonPath()
+	text := &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "a"}}
+	boolean := &planpb.GenericValue{Val: &planpb.GenericValue_BoolVal{BoolVal: true}}
+	number := &planpb.GenericValue{Val: &planpb.GenericValue_FloatVal{FloatVal: 2.5}}
+	expr := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: column, Values: []*planpb.GenericValue{text, number, text, boolean, number},
+	}}}
+	var inference TypeInference
+	require.NoError(t, inference.Infer(expr))
+	typ, ok := inference.ResolvedType(column, expr)
+	require.True(t, ok)
+	var kinds []schemapb.DataType
+	for _, alternative := range typ.Alternatives() {
+		kinds = append(kinds, alternative.Kind())
+	}
+	require.Equal(t, []schemapb.DataType{schemapb.DataType_VarChar, schemapb.DataType_Int64, schemapb.DataType_Double, schemapb.DataType_Bool}, kinds)
 }
 
 func TestResolveSharedColumnPerContext(t *testing.T) {
