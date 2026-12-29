@@ -761,9 +761,8 @@ BuildSession::NormalizeAndValidateRequest() {
     ValidateOrSetInt64(
         req_.params, "value_type", static_cast<int64_t>(req_.value_type));
     if (json_projection.has_value()) {
-        const bool inner_nullable =
-            json_projection->is_array ? field_spec_.nullable : true;
-        req_.params["nullable"] = inner_nullable;
+        // A non-null JSON document can still lack a value of the projected type.
+        req_.params["nullable"] = true;
         ValidateOrSetInt64(
             req_.params, "element_type", static_cast<int64_t>(DataType::NONE));
         ValidateOrSetInt64(req_.params,

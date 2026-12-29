@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <thread>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +51,8 @@
 #include "exec/expression/JsonContainsExpr.h"
 #include "exec/expression/ExprCacheFlight.h"
 #include "index/Meta.h"
+#include "index/ParamUtils.h"
+#include "index/test_utils/ArtifactTestUtils.h"
 #include "exec/expression/TermExpr.h"
 #include "exec/expression/UnaryExpr.h"
 #include "exec/operator/FilterBitsNode.h"
@@ -59,7 +62,9 @@
 #include "filemanager/InputStream.h"
 #include "futures/Executor.h"
 #include "gtest/gtest.h"
+#include "storage/MemFileManagerImpl.h"
 #include "storage/artifact/ArtifactStats.h"
+#include "storage/artifact/FileSink.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/metadata.h"
@@ -72,6 +77,8 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/Utils.h"
+#include "segcore/default_fs.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "simdjson/padded_string.h"
 #include "storage/ChunkManager.h"
@@ -2447,7 +2454,8 @@ MakeExecPathFixture(const std::vector<std::string>& rows,
     ExecPathFixture f;
     f.schema = std::make_shared<Schema>();
     f.json_fid = f.schema->AddDebugField("json", DataType::JSON);
-    f.segment = segcore::CreateSealedSegment(f.schema);
+    f.segment =
+        segcore::CreateSealedSegment(f.schema, empty_index_meta, ids + 3);
     f.n = static_cast<int64_t>(rows.size());
     if (with_stats) {
         auto stats = BuildAndLoadJsonKeyStats(rows,
@@ -2568,6 +2576,321 @@ TEST(JsonStatsExecPathTest, TypedArrayIndexWinsOverJsonStatsForContains) {
 
         EXPECT_EQ(ContainsPath(ContainsInt(f, 9007199254740993), f),
                   exec::ExprExecPath::JsonStats);
+    }
+}
+
+namespace {
+
+// Unmarked arrays model DOM lookup independently of missing validity data.
+enum class ProjectionFile {
+    Legacy,
+    MissingBitset,
+    Unmarked,
+    Future,
+    Malformed,
+    Current
+};
+
+struct ProjectionCase {
+    std::string type;
+    std::string family;
+    int version = 3;
+};
+
+// Repack builder output to test how the sealed loader infers compatibility.
+segcore::LoadIndexInfo
+LoadProjectionFile(const ExecPathFixture& f,
+                   const ProjectionCase& route,
+                   const std::shared_ptr<FieldData<Json>>& dom_field,
+                   ProjectionFile variant,
+                   int version,
+                   bool mmap,
+                   std::vector<std::string>& files) {
+    const auto& type = route.type;
+    const bool ngram = type == index::NGRAM_INDEX_TYPE;
+    const bool bitmap = route.family == index::families::kBitmap;
+    segcore::LoadIndexInfo info{};
+    info.field_id = f.json_fid.get();
+    info.field_type = DataType::JSON;
+    info.schema = (*f.schema)[f.json_fid].ToProto();
+    info.index_id = 57364;
+    info.index_build_id = 5736400 + milvus::test::expr_index::NextFixtureId();
+    info.segment_id = f.segment->get_segment_id();
+    info.index_version = 1;
+    info.index_engine_version = version;
+    info.enable_mmap = mmap;
+    info.warmup_policy = "disable";
+    info.num_rows = f.n;
+    info.index_params = {
+        {index::INDEX_TYPE, type},
+        {index::SCALAR_INDEX_ENGINE_VERSION, std::to_string(version)},
+        {JSON_PATH, ngram ? "/s" : "/tags"},
+        {JSON_CAST_TYPE, ngram ? "VARCHAR" : "ARRAY_DOUBLE"},
+        {LOAD_PRIORITY, "HIGH"}};
+    if (ngram) {
+        info.index_params[index::MIN_GRAM] = "2";
+        info.index_params[index::MAX_GRAM] = "4";
+    }
+    if (type == index::HYBRID_INDEX_TYPE) {
+        info.index_params[index::BITMAP_INDEX_CARDINALITY_LIMIT] =
+            bitmap ? "16" : "1";
+    }
+    if (route.family == index::families::kSort) {
+        info.index_params[index::ENABLE_ARRAY_SORT_INDEX] = "true";
+    }
+    auto params = index::ParseConfigFromIndexParams(info.index_params);
+    params[index::FIELD_ID] = info.field_id;
+    params["nullable"] = true;
+    params["num_rows"] = f.n;
+    auto adapted = index::AdaptIndexType(
+        {.index_type = type, .field_type = DataType::JSON, .params = params});
+    auto builder =
+        indexbuilder::MakeScalarBuildInputMaterializer(DataType::JSON,
+                                                       adapted.value_type,
+                                                       f.n,
+                                                       adapted.family,
+                                                       adapted.params);
+    builder->Add(variant == ProjectionFile::Unmarked && !ngram ? dom_field
+                                                               : f.json_field);
+    auto artifact = std::move(*builder).Build();
+    auto data = version >= 3 ? index::test::SerializeV3(*artifact)
+                             : index::test::SerializeV1V2(*artifact);
+    if (bitmap && variant == ProjectionFile::Unmarked) {
+        EXPECT_EQ(data.entries.count(index::BITMAP_INDEX_VALID_BITSET), 1);
+    }
+    if (variant == ProjectionFile::Legacy ||
+        variant == ProjectionFile::MissingBitset) {
+        // No document is field NULL: buggy writers emitted no null offsets.
+        if (bitmap) {
+            EXPECT_EQ(data.entries.erase(index::BITMAP_INDEX_VALID_BITSET), 1);
+        } else {
+            EXPECT_EQ(data.entries.erase(index::INDEX_NULL_OFFSET), 1);
+            if (version >= 3) {
+                data.metadata[index::HAS_NULL] = false;
+            }
+        }
+    }
+    if (variant == ProjectionFile::Legacy ||
+        variant == ProjectionFile::Unmarked) {
+        data.metadata.erase(index::JSON_PROJECTION_VALIDITY_VERSION);
+    } else if (variant == ProjectionFile::Future) {
+        data.metadata[index::JSON_PROJECTION_VALIDITY_VERSION] = 2;
+    } else if (variant == ProjectionFile::Malformed) {
+        data.metadata[index::JSON_PROJECTION_VALIDITY_VERSION] = "1";
+    }
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    storage::FileManagerContext context(
+        storage::FieldDataMeta{
+            0, 0, info.segment_id, info.field_id, info.schema},
+        storage::IndexMeta{
+            info.segment_id, info.field_id, info.index_build_id, 1},
+        cm,
+        segcore::GetDefaultArrowFileSystem());
+    if (version >= 3) {
+        auto bytes = index::test::MakePackedArtifactBuffer(data);
+        storage::MemFileManagerImpl manager(context);
+        auto path = manager.GetRemoteIndexObjectPrefix() + "/" +
+                    index::PackedScalarIndexFileName(adapted.artifact_type);
+        cm->Write(path, bytes->mutable_data(), bytes->size());
+        info.index_files = {path};
+        info.index_size = bytes->size();
+    } else {
+        storage::V1DiskSink sink(context);
+        for (const auto& [name, bytes] : data.entries) {
+            sink.WriteEntry(name, bytes.data(), bytes.size());
+        }
+        auto stats = sink.Finish();
+        for (const auto& file : stats.Files()) {
+            info.index_files.push_back(file.file_name);
+            info.index_size += file.file_size;
+        }
+    }
+    files.insert(files.end(), info.index_files.begin(), info.index_files.end());
+    tracer::TraceContext trace{};
+    segcore::LoadIndexData(trace, &info);
+    return info;
+}
+
+}  // namespace
+
+// Legacy files must behave like no index until a compatible rebuild replaces them.
+TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
+    const std::vector<std::string> rows{R"({"tags":[1],"s":"hello"})",
+                                        R"({"tags":[],"s":""})",
+                                        R"({"tags":["x"],"s":"x"})",
+                                        R"({"tags":[2],"s":"bye"})",
+                                        R"({"tags":1,"s":1})",
+                                        R"({"tags":null,"s":null})",
+                                        R"({"tags":{},"s":["hello"]})",
+                                        R"({})",
+                                        R"({"ta\u0067s":[1]})",
+                                        R"({"ta\u0067s":[1],"tags":[2]})"};
+    // DOM selected the first decoded "tags" in both rows; keep the segment bytes untouched.
+    auto dom_rows = rows;
+    dom_rows[rows.size() - 2] = dom_rows.back() = R"({"tags":[1]})";
+    auto dom_field = milvus::test::expr_index::JsonField(dom_rows);
+    std::vector<std::string> files;
+    auto cleanup = folly::makeGuard([&] {
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        for (const auto& path : files) {
+            cm->Remove(path);
+        }
+    });
+    auto raw = MakeExecPathFixture(rows, false, 573640);
+    auto contains = ContainsInt(raw, 1);
+    proto::plan::GenericValue literal;
+    literal.set_string_val("hello");
+    auto like = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(raw.json_fid, DataType::JSON, {"s"}),
+        proto::plan::InnerMatch,
+        literal);
+    auto either = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::Or, contains, like);
+    std::vector<expr::TypedExprPtr> probes{
+        contains, ContainsInt(raw, 2), like, either};
+    for (auto op : {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                    proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
+        for (auto terms :
+             {contains->vals_, std::vector<proto::plan::GenericValue>{}}) {
+            probes.push_back(std::make_shared<expr::JsonContainsExpr>(
+                contains->column_, op, true, terms));
+        }
+    }
+    const auto positive_count = probes.size();
+    for (size_t i = 0; i < positive_count; ++i) {
+        probes.push_back(std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, probes[i]));
+    }
+    auto evaluate = [&](const ExecPathFixture& f) {
+        std::vector<ColumnVectorPtr> results;
+        for (const auto& probe : probes) {
+            results.push_back(
+                milvus::test::EvalExprInBatches(probe, f.segment.get(), f.n)
+                    .result);
+        }
+        return results;
+    };
+    const auto raw_results = evaluate(raw);
+    auto check = [&](const ExecPathFixture& f,
+                     const std::vector<ColumnVectorPtr>& reference) {
+        for (size_t p = 0; p < probes.size(); ++p) {
+            const auto& probe = probes[p];
+            SCOPED_TRACE(probe->ToString());
+            const auto& expected = reference[p];
+            auto actual =
+                milvus::test::EvalExprInBatches(probe, f.segment.get(), f.n)
+                    .result;
+            const BitsetTypeView hits(actual->GetRawData(), f.n);
+            const BitsetTypeView valid(actual->GetValidRawData(), f.n);
+            const BitsetTypeView raw_hits(expected->GetRawData(), f.n);
+            const BitsetTypeView raw_valid(expected->GetValidRawData(), f.n);
+            for (int64_t i = 0; i < f.n; ++i) {
+                EXPECT_EQ(hits[i], raw_hits[i]) << i;
+                EXPECT_EQ(valid[i], raw_valid[i]) << i;
+            }
+        }
+    };
+    int id = 573650;
+    using namespace index::families;
+    for (const auto& route :
+         {ProjectionCase{index::INVERTED_INDEX_TYPE, kInverted},
+          ProjectionCase{index::HYBRID_INDEX_TYPE, kBitmap},
+          ProjectionCase{index::HYBRID_INDEX_TYPE, kInverted},
+          ProjectionCase{
+              index::HYBRID_INDEX_TYPE, kSort, kArrayHybridStlSortMinVersion},
+          ProjectionCase{
+              index::ASCENDING_SORT, kSort, kArrayHybridStlSortMinVersion},
+          ProjectionCase{index::NGRAM_INDEX_TYPE, kNgram}}) {
+        const auto& type = route.type;
+        SCOPED_TRACE(type + "/" + route.family);
+        std::optional<ExecPathFixture> rebuilt;
+        for (bool stats : {false, true}) {
+            SCOPED_TRACE(stats);
+            auto f = MakeExecPathFixture(rows, stats, id += 10);
+            auto* sealed = static_cast<segcore::ChunkedSegmentSealedImpl*>(
+                f.segment.get());
+            auto path = [&] {
+                if (type != index::NGRAM_INDEX_TYPE) {
+                    return ContainsPath(contains, f);
+                }
+                exec::PhyUnaryRangeFilterExpr phy(
+                    {}, like, "like", nullptr, f.segment.get(), f.n, f.n, 0);
+                return phy.GetExecPath();
+            };
+            const auto baseline = path();
+            EXPECT_EQ(baseline,
+                      stats ? exec::ExprExecPath::JsonStats
+                            : exec::ExprExecPath::RawData);
+            // Stats can resolve escaped keys differently from raw containment.
+            const auto control = stats ? evaluate(f) : raw_results;
+            auto opens = std::make_shared<std::atomic<int>>(0);
+            auto install = [&](ProjectionFile variant, int version) {
+                SCOPED_TRACE(static_cast<int>(variant));
+                SCOPED_TRACE(version);
+                auto info = LoadProjectionFile(
+                    f, route, dom_field, variant, version, stats, files);
+                const bool current = variant == ProjectionFile::Current;
+                EXPECT_EQ(info.incompatible_json_projection_validity, !current);
+                EXPECT_EQ(info.index_family, route.family);
+                info.index = std::make_shared<
+                    milvus::test::expr_index::ReaderDecoratingIndex>(
+                    std::move(info.index),
+                    info.index_caps,
+                    [opens](index::IIndexReaderBasePtr reader) {
+                        ++*opens;
+                        return reader;
+                    });
+                auto generation =
+                    sealed->CaptureReadSnapshot()->GetExprCacheGeneration();
+                sealed->TestLoadIndex(info, true, nullptr);
+                ASSERT_NE(generation, nullptr);
+                EXPECT_TRUE(generation->IsRetired());
+                EXPECT_NE(
+                    generation,
+                    sealed->CaptureReadSnapshot()->GetExprCacheGeneration());
+                EXPECT_EQ(path(),
+                          current ? exec::ExprExecPath::ScalarIndex : baseline);
+                check(f,
+                      current && type != index::NGRAM_INDEX_TYPE ? raw_results
+                                                                 : control);
+                if (current) {
+                    EXPECT_GT(opens->load(), 0);
+                } else {
+                    EXPECT_EQ(opens->load(), 0);
+                }
+            };
+            if (type == index::INVERTED_INDEX_TYPE ||
+                type == index::NGRAM_INDEX_TYPE) {
+                EXPECT_THROW(LoadProjectionFile(f,
+                                                route,
+                                                dom_field,
+                                                ProjectionFile::Malformed,
+                                                3,
+                                                stats,
+                                                files),
+                             SegcoreError);
+                install(ProjectionFile::Future, 3);
+            }
+            if (route.family == kBitmap) {
+                install(ProjectionFile::MissingBitset, 3);
+            }
+            if (route.family == kBitmap || type == index::INVERTED_INDEX_TYPE ||
+                type == index::NGRAM_INDEX_TYPE) {
+                install(ProjectionFile::Legacy, stats ? 2 : 1);
+                install(ProjectionFile::Legacy, 3);
+            }
+            install(ProjectionFile::Unmarked, route.version);
+            if (rebuilt) {
+                // Reuse the same predicates across segments at different rebuild stages.
+                check(*rebuilt, raw_results);
+                check(f, control);
+                EXPECT_EQ(opens->load(), 0);
+            }
+            install(ProjectionFile::Current, route.version);
+            rebuilt.emplace(std::move(f));
+        }
     }
 }
 

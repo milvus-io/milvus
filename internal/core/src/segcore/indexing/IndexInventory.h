@@ -45,6 +45,7 @@ class IndexInventory {
         DataType value_type;
         index::ReaderCaps caps;
         index::IndexPtr index;
+        bool incompatible_json_projection_validity{false};
     };
 
     using Factory = std::function<ResolvedData(milvus::OpContext*)>;
