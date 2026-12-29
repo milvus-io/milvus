@@ -107,6 +107,16 @@ func (s *GenericBaseSuite) TestIndexAccess_Nullable() {
 		err := gb.ValidateNullable()
 		s.NoError(err)
 
+		for _, idx := range []int{-1, gb.Len()} {
+			_, err := gb.Get(idx)
+			s.Error(err)
+			_, err = gb.GetAsInt64(idx)
+			s.Error(err)
+			_, err = gb.Value(idx)
+			s.Error(err)
+			s.Panics(func() { gb.MustValue(idx) })
+		}
+
 		for idx, valid := range validData {
 			if valid {
 				v, err := gb.Value(idx)
