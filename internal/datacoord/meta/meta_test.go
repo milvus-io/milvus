@@ -1030,9 +1030,8 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 			Deltalogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, TimestampFrom: 100, TimestampTo: 200, LogSize: 1000}}}},
 		}}
 
-		assert.Equal(t, updated.StartPosition, expected.StartPosition)
-		assert.Equal(t, updated.DmlPosition, expected.DmlPosition)
-		assert.Equal(t, updated.DmlPosition, expected.DmlPosition)
+		assert.True(t, proto.Equal(expected.StartPosition, updated.StartPosition), "unexpected StartPosition: %v", updated.StartPosition)
+		assert.True(t, proto.Equal(expected.DmlPosition, updated.DmlPosition), "unexpected DmlPosition: %v", updated.DmlPosition)
 		assert.Equal(t, len(updated.Binlogs[0].Binlogs), len(expected.Binlogs[0].Binlogs))
 		assert.Equal(t, len(updated.Statslogs[0].Binlogs), len(expected.Statslogs[0].Binlogs))
 		assert.Equal(t, len(updated.Deltalogs[0].Binlogs), len(expected.Deltalogs[0].Binlogs))
@@ -1071,8 +1070,8 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 		updated := meta.GetHealthySegment(context.TODO(), 1)
 		assert.EqualValues(t, 1, updated.getDeltaCount())
 
-		assert.Equal(t, updated.StartPosition, &msgpb.MsgPosition{MsgID: []byte{1, 2, 3}})
-		assert.Equal(t, updated.DmlPosition, &msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 100})
+		assert.True(t, proto.Equal(&msgpb.MsgPosition{MsgID: []byte{1, 2, 3}}, updated.StartPosition), "unexpected StartPosition: %v", updated.StartPosition)
+		assert.True(t, proto.Equal(&msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 100}, updated.DmlPosition), "unexpected DmlPosition: %v", updated.DmlPosition)
 		assert.Equal(t, len(updated.Binlogs[0].Binlogs), 1)
 		assert.Equal(t, len(updated.Statslogs[0].Binlogs), 1)
 		assert.Equal(t, len(updated.Deltalogs[0].Binlogs), 1)
@@ -1108,7 +1107,7 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 
 		updated = meta.GetHealthySegment(context.TODO(), 1)
 		assert.Equal(t, updated.NumOfRows, int64(20))
-		assert.Equal(t, updated.DmlPosition, &msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 101})
+		assert.True(t, proto.Equal(&msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 101}, updated.DmlPosition), "unexpected DmlPosition: %v", updated.DmlPosition)
 		assert.Equal(t, len(updated.Binlogs[0].Binlogs), 2)
 		assert.Equal(t, len(updated.Statslogs[0].Binlogs), 1)
 		assert.Equal(t, len(updated.Deltalogs), 0)
@@ -1130,7 +1129,7 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 
 		updated = meta.GetHealthySegment(context.TODO(), 1)
 		assert.Equal(t, updated.NumOfRows, int64(20))
-		assert.Equal(t, updated.DmlPosition, &msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 101})
+		assert.True(t, proto.Equal(&msgpb.MsgPosition{MsgID: []byte{1, 2, 3}, Timestamp: 101}, updated.DmlPosition), "unexpected DmlPosition: %v", updated.DmlPosition)
 		assert.Equal(t, len(updated.Binlogs[0].Binlogs), 2)
 		assert.Equal(t, len(updated.Statslogs[0].Binlogs), 1)
 		assert.Equal(t, len(updated.Deltalogs), 0)

@@ -202,8 +202,11 @@ func TestSummaryModeRestartPreservesInventory(t *testing.T) {
 	require.Equal(t, before, manifests.ReadCount)
 	require.False(t, recoveredDM.IndexMeta.HasBuildInfo(meta.RestartBuildID))
 	require.Zero(t, recoveredDM.IndexMeta.SegmentIndexes.Len())
-	require.Equal(t, mt.GetSegment(t.Context(), meta.RestartSegID).GetIndexSummaries(), recovered.GetSegment(t.Context(), meta.RestartSegID).GetIndexSummaries())
-	require.Len(t, recovered.GetSegment(t.Context(), meta.RestartSegID).GetIndexSummaries(), 1)
+	want := mt.GetSegment(t.Context(), meta.RestartSegID).GetIndexSummaries()
+	got := recovered.GetSegment(t.Context(), meta.RestartSegID).GetIndexSummaries()
+	require.Len(t, want, 1)
+	require.Len(t, got, 1)
+	require.True(t, proto.Equal(want[0], got[0]), "index summary changed after restart: want %v, got %v", want[0], got[0])
 }
 
 func TestSummaryModeEmptyCompletionAfterDropIndex(t *testing.T) {
