@@ -87,16 +87,18 @@ func TestSplitSwitchRedeliveredAfterRestartWithPersistedSourceBase(t *testing.T)
 	catalog.EXPECT().GetVChannelBase(mock.Anything, "test-pchannel", source).Return(meta, nil)
 	newOwner := func(cp *utility.WALCheckpoint) *recoveryStorageImpl {
 		r := newTestRecoveryStorage(t, cp)
+		summary := walsummary.NewManager(walsummary.ManagerConfig{})
+		summary.InitLastAcked(cp.TimeTick)
 		manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
 			PChannel: r.channel.Name, VChannelMetas: map[string]*streamingpb.VChannelMeta{source: proto.Clone(meta).(*streamingpb.VChannelMeta)},
-			Logger: mlog.With(), Runtime: moduleapi.Runtime{Notifier: r, Scheduler: r.taskScheduler},
+			SummaryManager: summary,
+			Logger:         mlog.With(), Runtime: moduleapi.Runtime{Notifier: r, Scheduler: r.taskScheduler},
 		})
 		require.NoError(t, err)
 		r.vchannelManager = manager
 		t.Cleanup(manager.Close)
 		r.writerCatalog = catalog
-		r.summaryManager = walsummary.NewManager(walsummary.ManagerConfig{})
-		r.summaryManager.InitLastAcked(tick)
+		r.summaryManager = summary
 		r.SetLogger(mlog.With())
 		return r
 	}

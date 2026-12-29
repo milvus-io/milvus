@@ -78,12 +78,33 @@ func TestSplitSourceSwitchCapsTransformLogSyncUp(t *testing.T) {
 	tt := message.NewTimeTickMessageBuilderV1().WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable().WithTimeTick(500).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(2))
 	m.ObserveMessage(ctx, tt)
 
-	// ReadTransform must also report ReadableThrough capped at 100 for srcVC.
+	// SplitSwitchCap is 100 while raw ReadTransform still exposes physical coverage (500)
+	// so Summary-backed L0Materializer can materialize post-switch RetireSplitSource/Drop boundaries.
+	require.EqualValues(t, 100, m.SplitSwitchCap(srcVC))
 	batch, err := m.ReadTransform(ctx, srcVC, 0, 500, ReadLimits{MaxRows: 100, MaxBytes: 1 << 20})
 	require.NoError(t, err)
-	require.LessOrEqual(t, batch.ReadableThrough, uint64(100))
+	require.EqualValues(t, 500, batch.ReadableThrough)
 
-	// Any emitted SyncUp events must never exceed T_switch = 100.
+	// Unbounded local Stream subscription on srcVC must also cap SyncUp at 100.
+	localStream := NewStream(m)
+	defer localStream.Close()
+	localH := &capTestHandler{events: make(chan wal.TransformLogStreamEvent, 16)}
+	localSub, err := localStream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel:           srcVC,
+		StartAfterTimeTick: 0,
+		Handler:            localH,
+	})
+	require.NoError(t, err)
+	defer localSub.Close()
+	select {
+	case ev := <-localH.events:
+		require.NotNil(t, ev.SyncUp)
+		require.LessOrEqual(t, ev.SyncUp.TimeTick, uint64(100))
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for capped local Stream SyncUp")
+	}
+
+	// Any emitted DispatchStream SyncUp events must never exceed T_switch = 100.
 	deadline := time.After(200 * time.Millisecond)
 	for {
 		select {
@@ -153,12 +174,34 @@ func TestRestoreTransformGCTimeTicksRestoresSplitSwitchCap(t *testing.T) {
 		MustBuildMutable().WithTimeTick(500).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(10))
 	m.ObserveMessage(ctx, tt)
 
-	// Restored splitSwitchCap caps fencedSrc's ReadTransform ReadableThrough at 120.
+	// Restored splitSwitchCap caps fencedSrc's SplitSwitchCap and unbounded subscriptions at 120,
+	// while raw ReadTransform keeps full physical coverage (500) for Summary L0Materializer.
+	require.EqualValues(t, 120, m.SplitSwitchCap(fencedSrc))
+	require.Zero(t, m.SplitSwitchCap(targetVC))
+	require.Zero(t, m.SplitSwitchCap(compactRetired))
+
+	dispatch := NewDispatchStream(m)
+	defer dispatch.Close()
+	dh := &capTestHandler{events: make(chan wal.TransformLogStreamEvent, 8)}
+	dsub, err := dispatch.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel:           fencedSrc,
+		StartAfterTimeTick: 0,
+		Handler:            dh,
+	})
+	require.NoError(t, err)
+	defer dsub.Close()
+	select {
+	case ev := <-dh.events:
+		require.NotNil(t, ev.SyncUp)
+		require.EqualValues(t, 120, ev.SyncUp.TimeTick)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for restored DispatchStream capped SyncUp")
+	}
+
 	srcBatch, err := m.ReadTransform(ctx, fencedSrc, 0, 500, ReadLimits{MaxRows: 100, MaxBytes: 1 << 20})
 	require.NoError(t, err)
-	require.EqualValues(t, 120, srcBatch.ReadableThrough)
+	require.EqualValues(t, 500, srcBatch.ReadableThrough)
 
-	// Target vchannel and already-compacted split tombstones are not capped.
 	tgtBatch, err := m.ReadTransform(ctx, targetVC, 0, 500, ReadLimits{MaxRows: 100, MaxBytes: 1 << 20})
 	require.NoError(t, err)
 	require.EqualValues(t, 500, tgtBatch.ReadableThrough)

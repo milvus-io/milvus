@@ -56,6 +56,19 @@ type TransformChangeWatcher interface {
 	WatchTransform(vchannel string) (release func())
 }
 
+// SplitSwitchCapReader optionally reports a split-source VChannel's T_switch
+// ceiling so unbounded TransformLog subscriptions never emit SyncUp past T_switch.
+type SplitSwitchCapReader interface {
+	SplitSwitchCap(vchannel string) uint64
+}
+
+// SplitSwitchCap returns the split-source switch ceiling for vchannel, or 0 if uncapped.
+func (m *Manager) SplitSwitchCap(vchannel string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.splitSwitchCap[vchannel]
+}
+
 func (m *Manager) advanceReadableLocked(tt uint64) {
 	if tt <= m.readableThrough {
 		return
@@ -104,9 +117,6 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		m.readableChanged = make(chan struct{})
 	}
 	readableThrough := max(m.readableThrough, m.queryBarriers[vchannel])
-	if capTick := m.splitSwitchCap[vchannel]; capTick > 0 && readableThrough > capTick {
-		readableThrough = capTick
-	}
 	batch := TransformBatch{CoveredThrough: after, ReadableThrough: readableThrough, Changed: m.readableChanged}
 	if notifier := m.transformNotifiers[vchannel]; notifier != nil {
 		if notifier.changed == nil {

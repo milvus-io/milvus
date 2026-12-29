@@ -319,23 +319,29 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 func TestRetireSplitSourceCompletesDropAndPublishesSplittedState(t *testing.T) {
 	const src = "p1_1v0"
 	scheduler := &recordingVChannelScheduler{}
-	module, err := NewModule(ModuleConfig{
-		PChannel: "p1",
-		VChannel: src,
-		Runtime:  moduleapi.Runtime{Scheduler: scheduler},
-		VChannelMeta: &streamingpb.VChannelMeta{
-			Vchannel:                      src,
-			State:                         streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
-			CheckpointTimeTick:            30,
-			TransformMaterializedTimeTick: 30,
-			CollectionInfo:                &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
-			Split: &streamingpb.VChannelSplitState{
-				SplitTaskId:     7,
-				SourceVchannel:  src,
-				TargetVchannels: []string{"p2_1v1", "p3_1v2"},
-				SwitchTimeTick:  30,
-			},
+	vchMeta := &streamingpb.VChannelMeta{
+		Vchannel:                      src,
+		State:                         streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		CheckpointTimeTick:            30,
+		TransformMaterializedTimeTick: 30,
+		CollectionInfo:                &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     7,
+			SourceVchannel:  src,
+			TargetVchannels: []string{"p2_1v1", "p3_1v2"},
+			SwitchTimeTick:  30,
 		},
+	}
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	summary.RestoreTransformGCTimeTicks(map[string]*streamingpb.VChannelMeta{src: vchMeta})
+	require.EqualValues(t, 30, summary.SplitSwitchCap(src))
+
+	module, err := NewModule(ModuleConfig{
+		PChannel:       "p1",
+		VChannel:       src,
+		SummaryManager: summary,
+		Runtime:        moduleapi.Runtime{Scheduler: scheduler},
+		VChannelMeta:   vchMeta,
 	})
 	require.NoError(t, err)
 
@@ -343,6 +349,7 @@ func TestRetireSplitSourceCompletesDropAndPublishesSplittedState(t *testing.T) {
 		WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src}).
 		WithBody(&message.RetireSplitSourceMessageBody{}).
 		MustBuildMutable().WithTimeTick(45).WithLastConfirmed(walimplstest.NewTestMessageID(44)).IntoImmutableMessage(walimplstest.NewTestMessageID(45))
+	summary.ObserveMessage(context.Background(), raw)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	owner := tracker.Track(raw)
 	dispatch := owner.Clone()
