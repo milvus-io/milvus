@@ -20,6 +20,7 @@
 #include <vector>
 #include "common/Utils.h"
 #include "test_utils/DataGen.h"
+#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
