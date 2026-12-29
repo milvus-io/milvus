@@ -47,14 +47,17 @@ func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
 	}
 	visible := walview.VisibleSegment{
 		SegmentID: 10, PartitionID: 20,
-		Assignment: &streamingpb.SegmentAssignmentMeta{CollectionId: 30, Vchannel: "v1", Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000}},
-		Data:       walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}}},
+		Assignment: &streamingpb.SegmentAssignmentMeta{
+			CollectionId: 30, Vchannel: "v1", StorageVersion: storage.StorageV1,
+			Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000},
+		},
+		Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}}},
 	}
 	before := proto.CloneOf(v2)
 	info, err := loadInfoFromVisibleSegment(visible)
 	require.NoError(t, err)
 	require.EqualValues(t, 230, info.NumOfRows)
-	require.EqualValues(t, storage.StorageV2, info.StorageVersion)
+	require.EqualValues(t, storage.StorageV1, info.StorageVersion)
 	for _, tc := range []struct {
 		kind  storage.BinlogType
 		field *datapb.FieldBinlog
@@ -78,6 +81,11 @@ func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
 	require.EqualValues(t, 1000, info.NumOfRows)
 	require.EqualValues(t, storage.StorageV2, info.StorageVersion)
 	require.True(t, proto.Equal(before.Statslogs[0], v2.Statslogs[0]))
+
+	visible.Assignment = nil
+	info, err = loadInfoFromVisibleSegment(visible)
+	require.NoError(t, err)
+	require.EqualValues(t, storage.StorageV2, info.StorageVersion)
 }
 
 func TestLoadInfoFromVisibleSegmentUsesDurableAssignmentStats(t *testing.T) {
@@ -225,6 +233,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			restored, err := newGrowingSegmentFromVisible(ctx, collection, visible)
 			require.NoError(t, err)
 			defer restored.release()
+			require.NoError(t, restored.loadPersisted(ctx, visible), "an already loaded segment stays loaded")
 			checkSize := func(segment *growingSegment, rows int, known bool, bytes, bits uint64) {
 				t.Helper()
 				read, ok := segment.csegment()
@@ -433,6 +442,7 @@ func TestLoadPersistedWithoutAssignment(t *testing.T) {
 	defer segment.release()
 	create := mockey.Mock(segcore.CreateCSegmentWithContext).To(func(_ context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
 		require.EqualValues(t, 1, req.LoadInfo.CollectionID)
+		require.EqualValues(t, storage.StorageV2, req.LoadInfo.StorageVersion)
 		require.NotEmpty(t, req.LoadInfo.BinlogPaths[0].Binlogs[0].LogPath)
 		return nil, context.Canceled
 	}).Build()
@@ -443,6 +453,9 @@ func TestLoadPersistedWithoutAssignment(t *testing.T) {
 	require.Zero(t, create.Times())
 	log := &datapb.Binlog{LogID: 10}
 	persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{log}}}}}
+	released := newGrowingSegment(collection, 3, 2)
+	released.release()
+	require.ErrorIs(t, released.loadPersisted(t.Context(), visible), merr.ErrServiceInternal)
 	require.ErrorIs(t, segment.loadPersisted(t.Context(), visible), context.Canceled)
 	require.Equal(t, 1, create.Times())
 	require.Empty(t, log.LogPath)

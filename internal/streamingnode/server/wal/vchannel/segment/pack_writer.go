@@ -158,7 +158,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 			Bm25Statslogs: storage.SortFieldBinlogs(writeResult.bm25Binlogs),
 		}
 		if err := binlog.CompressBinLogs(v2.Binlogs, v2.Statslogs, v2.Bm25Statslogs); err != nil {
-			return nil, err
+			return nil, retry.Unrecoverable(err)
 		}
 		persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}
 	}

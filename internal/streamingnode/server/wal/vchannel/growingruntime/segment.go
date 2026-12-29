@@ -159,7 +159,10 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 		return nil
 	}
 	if visible.Assignment == nil {
-		visible.Assignment = &streamingpb.SegmentAssignmentMeta{CollectionId: s.collection.ID()}
+		visible.Assignment = &streamingpb.SegmentAssignmentMeta{
+			CollectionId:   s.collection.ID(),
+			StorageVersion: storage.StorageV2,
+		}
 	}
 	loadInfo, err := loadInfoFromVisibleSegment(visible)
 	if err != nil {
@@ -459,7 +462,8 @@ func loadInfoFromVisibleSegment(segment walview.VisibleSegment) (*querypb.Segmen
 		info.ManifestPath = v3.GetManifestPath()
 		return info, nil
 	}
-	if info.StorageVersion == 0 {
+	// Zero is StorageV1 when an assignment is present.
+	if segment.Assignment == nil {
 		info.StorageVersion = storage.StorageV2
 	}
 	// The WAL view may be shared by several readers. Expand only private copies.

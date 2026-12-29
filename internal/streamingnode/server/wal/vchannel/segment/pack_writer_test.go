@@ -573,6 +573,7 @@ func TestV2GrowingPackRejectsInvalidLogPath(t *testing.T) {
 	}
 	result, err := writer.FlushInsertBuffer(t.Context(), pack)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, retry.IsRecoverable(err))
 	require.Nil(t, result)
 }
 
