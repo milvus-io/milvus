@@ -957,7 +957,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	// Mock SnapshotReader.ReadSnapshot - now called with metadataFilePath instead of collection/snapshot IDs
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.True(t, includeSegments)
+		assert.False(t, includeSegments)
 		return snapshotData, nil
 	}).Build()
 	defer mock2.UnPatch()
@@ -1721,7 +1721,7 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Mock SnapshotReader.ReadSnapshot - only called once with metadataFilePath
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.True(t, includeSegments)
+		assert.False(t, includeSegments)
 		return legacySnapshotData, nil
 	}).Build()
 	defer mock2.UnPatch()
@@ -5788,7 +5788,7 @@ func TestSnapshotMeta_LoadDeltalogOwnerReferences(t *testing.T) {
 			sm.RebuildAllSegmentProtection()
 			read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(
 				func(_ *snapshotstorage.SnapshotReader, _ context.Context, _ string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
-					require.True(t, includeSegments)
+					require.False(t, includeSegments)
 					return &snapshotstorage.SnapshotData{
 						SegmentIDs: []int64{1000}, BuildIDs: []int64{5000},
 						Segments: []*datapb.SegmentDescription{{

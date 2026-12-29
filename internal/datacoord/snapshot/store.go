@@ -114,6 +114,25 @@ type hybridSnapshotStore struct {
 	budgetMu sync.Mutex
 	charged  map[int64]int64
 	used     int64
+
+	refScanMu sync.Mutex
+	refScans  map[int64]*objectRefScanProgress
+}
+
+// objectRefScanBatchSize bounds how many external Avro manifests are read per
+// batch during RefIndex recovery so large snapshots retain verified progress
+// across per-tick timeouts instead of restarting from manifest 0.
+var objectRefScanBatchSize = 64
+
+type objectRefScanProgress struct {
+	mu               sync.Mutex
+	location         string
+	data             *snapshotstorage.SnapshotData
+	nextIdx          int
+	owners           typeutil.UniqueSet
+	avroSeen         typeutil.UniqueSet
+	inlineSeen       typeutil.UniqueSet
+	manifestBindings map[int64]string
 }
 
 func newHybridSnapshotStore(catalog metastore.GenericCatalog, cm storage.ChunkManager, reader *snapshotstorage.SnapshotReader, writer *snapshotstorage.SnapshotWriter) *hybridSnapshotStore {
@@ -127,7 +146,17 @@ func newHybridSnapshotStore(catalog metastore.GenericCatalog, cm storage.ChunkMa
 		opLocks:        lock.NewKeyLock[int64](),
 		gates:          make(map[int64]*materializeGate),
 		charged:        make(map[int64]int64),
+		refScans:       make(map[int64]*objectRefScanProgress),
 	}
+}
+
+func (s *hybridSnapshotStore) clearRefScan(snapshotID int64) {
+	if snapshotID <= 0 {
+		return
+	}
+	s.refScanMu.Lock()
+	delete(s.refScans, snapshotID)
+	s.refScanMu.Unlock()
 }
 
 func (s *hybridSnapshotStore) beginMaterializeGate(ctx context.Context, snapshotID int64) (context.Context, bool) {
@@ -320,14 +349,14 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 	}
 	refsLoaded = true
 	if persisted.GetS3Location() != "" {
-		refData, refErr := s.readObjectSnapshotReferences(reconcileCtx, persisted.GetS3Location())
+		refData, refErr := s.readObjectSnapshotReferences(reconcileCtx, snapshotID, persisted.GetS3Location())
 		if refErr != nil {
 			// The snapshot is durably committed in catalog; if reading all
 			// manifests exceeds the reconcile deadline or hits a transient S3
 			// error, adopt it with an unloaded RefIndex (fail-closed collection
 			// GC block) and let refIndexLoaderLoop recover precise refs.
 			mlog.Warn(ctx, "failed to load reconciled object snapshot references, deferring to background RefIndex loader",
-				mlog.Int64("collectionID", collectionID),
+				mlog.FieldCollectionID(collectionID),
 				mlog.Int64("snapshotID", snapshotID),
 				mlog.Err(refErr))
 			refsLoaded = false
@@ -704,7 +733,7 @@ func (s *hybridSnapshotStore) LoadMetadataBatch(ctx context.Context, infos []*da
 
 func (s *hybridSnapshotStore) loadRefMetadata(ctx context.Context, info *datapb.SnapshotInfo) (*snapshotstorage.SnapshotData, error) {
 	if info.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage {
-		return s.readObjectSnapshotReferences(ctx, info.GetS3Location())
+		return s.readObjectSnapshotReferences(ctx, info.GetId(), info.GetS3Location())
 	}
 	payload, err := s.loadPayload(ctx, info)
 	if err != nil {
@@ -713,14 +742,190 @@ func (s *hybridSnapshotStore) loadRefMetadata(ctx context.Context, info *datapb.
 	return s.extractMetaKVReferences(ctx, info, payload)
 }
 
-func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, location string) (*snapshotstorage.SnapshotData, error) {
-	// segment_ids describes the manifest inventory, not every file owner. Read
-	// the manifests while collection GC remains blocked to recover those owners.
-	data, err := s.reader.ReadSnapshot(ctx, location, true)
-	if err != nil {
+func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, snapshotID int64, location string) (*snapshotstorage.SnapshotData, error) {
+	// segment_ids describes the manifest inventory, not every file owner. Scan
+	// manifests in resumable batches while collection GC stays blocked so large
+	// snapshots converge across per-tick timeouts.
+	var progress *objectRefScanProgress
+	if snapshotID > 0 {
+		s.refScanMu.Lock()
+		if existing, ok := s.refScans[snapshotID]; ok && existing.location == location {
+			progress = existing
+		}
+		s.refScanMu.Unlock()
+	}
+
+	if progress == nil {
+		data, err := s.reader.ReadSnapshot(ctx, location, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(data.ManifestPaths) == 0 && len(data.StorageManifests) == 0 {
+			return populateSnapshotGCReferences(data)
+		}
+		if data.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
+			fullData, err := s.reader.ReadSnapshot(ctx, location, true)
+			if err != nil {
+				return nil, err
+			}
+			return populateSnapshotGCReferences(fullData)
+		}
+		progress, err = newObjectRefScanProgress(location, data)
+		if err != nil {
+			return nil, err
+		}
+		if snapshotID > 0 && len(data.ManifestPaths) > 0 {
+			s.refScanMu.Lock()
+			if existing, ok := s.refScans[snapshotID]; ok && existing.location == location {
+				progress = existing
+			} else {
+				s.refScans[snapshotID] = progress
+			}
+			s.refScanMu.Unlock()
+		}
+	}
+
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+
+	batchSize := objectRefScanBatchSize
+	if batchSize <= 0 {
+		batchSize = 1
+	}
+	manifestPaths := progress.data.ManifestPaths
+	formatVersion := int(progress.data.ManifestFormatVersion)
+	for progress.nextIdx < len(manifestPaths) {
+		end := min(progress.nextIdx+batchSize, len(manifestPaths))
+		segments, err := s.reader.ReadSegmentManifests(ctx, manifestPaths[progress.nextIdx:end], formatVersion)
+		if err != nil {
+			return nil, err
+		}
+		batchOwners := typeutil.NewUniqueSet()
+		batchSeen := typeutil.NewUniqueSet()
+		for i, segment := range segments {
+			if segment == nil {
+				return nil, merr.WrapErrDataIntegrityMsg("snapshot manifest at index %d produced a nil segment", progress.nextIdx+i)
+			}
+			segID := segment.GetSegmentId()
+			if progress.inlineSeen.Contain(segID) {
+				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment %d appears in both manifest_list and segment_meta", segID)
+			}
+			if progress.avroSeen.Contain(segID) || batchSeen.Contain(segID) {
+				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: duplicate manifest for segment %d", segID)
+			}
+			if manifestPath, ok := progress.manifestBindings[segID]; ok {
+				segment.ManifestPath = manifestPath
+			}
+			if err := snapshotio.CheckSegmentSnapshotPaths(segment, snapshotio.ValidateSnapshotPathReference, snapshotio.ValidateSnapshotPathReference); err != nil {
+				return nil, err
+			}
+			if err := collectSegmentDeltalogOwners(segment, batchOwners); err != nil {
+				return nil, err
+			}
+			batchSeen.Insert(segID)
+		}
+		progress.owners.Insert(batchOwners.Collect()...)
+		progress.avroSeen.Insert(batchSeen.Collect()...)
+		progress.nextIdx = end
+	}
+
+	for segID := range progress.manifestBindings {
+		if !progress.avroSeen.Contain(segID) {
+			s.clearRefScanIfMatch(snapshotID, progress)
+			return nil, merr.WrapErrDataIntegrityMsg("storage manifest mapping references unknown segment %d", segID)
+		}
+	}
+	if err := validateScannedSegmentIDs(progress.data.SegmentIDs, progress.avroSeen, progress.inlineSeen); err != nil {
+		s.clearRefScanIfMatch(snapshotID, progress)
 		return nil, err
 	}
-	return populateSnapshotGCReferences(data)
+
+	result := *progress.data
+	result.GCSegmentIDs = progress.owners.Collect()
+	s.clearRefScanIfMatch(snapshotID, progress)
+	return &result, nil
+}
+
+func (s *hybridSnapshotStore) clearRefScanIfMatch(snapshotID int64, progress *objectRefScanProgress) {
+	if snapshotID <= 0 {
+		return
+	}
+	s.refScanMu.Lock()
+	if s.refScans[snapshotID] == progress {
+		delete(s.refScans, snapshotID)
+	}
+	s.refScanMu.Unlock()
+}
+
+func newObjectRefScanProgress(location string, data *snapshotstorage.SnapshotData) (*objectRefScanProgress, error) {
+	progress := &objectRefScanProgress{
+		location:         location,
+		data:             data,
+		owners:           typeutil.NewUniqueSet(data.SegmentIDs...),
+		avroSeen:         typeutil.NewUniqueSet(),
+		inlineSeen:       typeutil.NewUniqueSet(),
+		manifestBindings: make(map[int64]string),
+	}
+	seenMappings := typeutil.NewUniqueSet()
+	channels := data.Collection.GetVirtualChannelNames()
+	for idx, mapping := range data.StorageManifests {
+		if mapping == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("storage manifest mapping at index %d cannot be nil", idx)
+		}
+		segID := mapping.GetSegmentId()
+		if strings.TrimSpace(mapping.GetManifest()) == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("storage manifest mapping for segment %d cannot be empty", segID)
+		}
+		if seenMappings.Contain(segID) {
+			return nil, merr.WrapErrDataIntegrityMsg("duplicate storage manifest mapping for segment %d", segID)
+		}
+		seenMappings.Insert(segID)
+		if mapping.GetSegmentMeta() != nil {
+			inlineSeg, err := snapshotio.ReconstructInlineV3Segment(mapping, channels)
+			if err != nil {
+				return nil, err
+			}
+			if err := snapshotio.CheckSegmentSnapshotPaths(inlineSeg, snapshotio.ValidateSnapshotPathReference, snapshotio.ValidateSnapshotPathReference); err != nil {
+				return nil, err
+			}
+			if err := collectSegmentDeltalogOwners(inlineSeg, progress.owners); err != nil {
+				return nil, err
+			}
+			progress.inlineSeen.Insert(segID)
+			continue
+		}
+		progress.manifestBindings[segID] = mapping.GetManifest()
+	}
+	return progress, nil
+}
+
+func validateScannedSegmentIDs(expected []int64, avroSeen, inlineSeen typeutil.UniqueSet) error {
+	expectedSet := make(map[int64]struct{}, len(expected))
+	for _, segmentID := range expected {
+		if _, ok := expectedSet[segmentID]; ok {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs contain duplicate segment %d", segmentID)
+		}
+		expectedSet[segmentID] = struct{}{}
+	}
+	if len(expected) == 0 {
+		return nil
+	}
+	for _, segmentID := range expected {
+		if !avroSeen.Contain(segmentID) && !inlineSeen.Contain(segmentID) {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: missing segment %d", segmentID)
+		}
+	}
+	for segmentID := range avroSeen {
+		if _, ok := expectedSet[segmentID]; !ok {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: unexpected segment %d", segmentID)
+		}
+	}
+	for segmentID := range inlineSeen {
+		if _, ok := expectedSet[segmentID]; !ok {
+			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: unexpected segment %d", segmentID)
+		}
+	}
+	return nil
 }
 
 func (s *hybridSnapshotStore) extractMetaKVReferences(
@@ -738,24 +943,31 @@ func (s *hybridSnapshotStore) extractMetaKVReferences(
 	return populateSnapshotGCReferences(data)
 }
 
+func collectSegmentDeltalogOwners(segment *datapb.SegmentDescription, owners typeutil.UniqueSet) error {
+	owners.Insert(segment.GetSegmentId())
+	hasV3Manifest := segment.GetStorageVersion() >= storage.StorageV3 && segment.GetManifestPath() != ""
+	for _, field := range segment.GetDeltalogs() {
+		for _, log := range field.GetBinlogs() {
+			if log.GetLogPath() == "" && hasV3Manifest {
+				// V3 segments retain pathless L0 deltalog summary placeholders whose
+				// files are owned by the segment's own manifest (already in owners).
+				continue
+			}
+			owner, ok := parseDeltalogOwnerSegmentID(log.GetLogPath())
+			if !ok {
+				return merr.WrapErrDataIntegrityMsg("cannot determine snapshot deltalog owner")
+			}
+			owners.Insert(owner)
+		}
+	}
+	return nil
+}
+
 func populateSnapshotGCReferences(data *snapshotstorage.SnapshotData) (*snapshotstorage.SnapshotData, error) {
 	owners := typeutil.NewUniqueSet(data.SegmentIDs...)
 	for _, segment := range data.Segments {
-		owners.Insert(segment.GetSegmentId())
-		hasV3Manifest := segment.GetStorageVersion() >= storage.StorageV3 && segment.GetManifestPath() != ""
-		for _, field := range segment.GetDeltalogs() {
-			for _, log := range field.GetBinlogs() {
-				if log.GetLogPath() == "" && hasV3Manifest {
-					// V3 segments retain pathless L0 deltalog summary placeholders whose
-					// files are owned by the segment's own manifest (already in owners).
-					continue
-				}
-				owner, ok := parseDeltalogOwnerSegmentID(log.GetLogPath())
-				if !ok {
-					return nil, merr.WrapErrDataIntegrityMsg("cannot determine snapshot deltalog owner")
-				}
-				owners.Insert(owner)
-			}
+		if err := collectSegmentDeltalogOwners(segment, owners); err != nil {
+			return nil, err
 		}
 	}
 	data.GCSegmentIDs = owners.Collect()
@@ -932,6 +1144,7 @@ func (s *hybridSnapshotStore) dropUnmaterializedMetaKV(ctx context.Context, curr
 // deleteRecords compares the exact record that authorized S3 cleanup.
 func (s *hybridSnapshotStore) deleteRecords(ctx context.Context, info *datapb.SnapshotInfo) error {
 	collectionID, snapshotID := info.GetCollectionId(), info.GetId()
+	s.clearRefScan(snapshotID)
 	if s.payloadCatalog == nil {
 		return s.catalog.Update(ctx, metastore.DropSnapshot(collectionID, snapshotID))
 	}

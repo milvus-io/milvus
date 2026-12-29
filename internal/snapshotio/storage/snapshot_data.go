@@ -839,6 +839,12 @@ func (r *SnapshotReader) readSnapshotFromMetadata(
 	return snapshotData, nil
 }
 
+// ReadSegmentManifests reads a batch of segment manifest Avro files using the
+// reader's configured concurrency permits.
+func (r *SnapshotReader) ReadSegmentManifests(ctx context.Context, paths []string, formatVersion int) ([]*datapb.SegmentDescription, error) {
+	return r.readManifests(ctx, paths, formatVersion, r.ReadSegmentManifest)
+}
+
 func (r *SnapshotReader) readManifests(ctx context.Context, paths []string, formatVersion int, readManifest func(context.Context, string, int) (*datapb.SegmentDescription, error)) ([]*datapb.SegmentDescription, error) {
 	permits := r.manifestReadPermits
 	if permits != nil && cap(permits) == 0 {

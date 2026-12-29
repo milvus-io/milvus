@@ -340,6 +340,9 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	}
 	sm.pinMu.Unlock()
 	sm.SnapshotID2RefIndex.Remove(current.GetId())
+	if sm.store != nil {
+		sm.store.clearRefScan(current.GetId())
+	}
 	sm.removeFromSecondaryIndexes(current)
 	sm.SegmentProtectionMu.Lock()
 	delete(sm.pendingProtections, current.GetId())
@@ -763,9 +766,10 @@ func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstor
 	}
 	snapshot.SnapshotInfo = committed
 	// Catalog committed — safe to insert into in-memory cache and register protection.
+	// GCSegmentIDs was finalized before acquiring pinMu (either in Step 1 or
+	// during reconciled adoption), so avoid rebuilding/sorting under pinMu.
 	sm.pinMu.Lock()
 	if refsLoaded {
-		snapshot.GCSegmentIDs = mergeGCSegmentIDs(snapshot.GCSegmentIDs, snapshot.SegmentIDs)
 		sm.adoptCommittedSnapshot(snapshot)
 	} else {
 		sm.adoptUnloadedCommittedSnapshot(committed)
@@ -1846,7 +1850,10 @@ func (sm *SnapshotMeta) ManifestGenerationMatches(generation uint64) bool {
 
 func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotData) {
 	committed, buildIDs := data.SnapshotInfo, data.BuildIDs
-	gcSegmentIDs := mergeGCSegmentIDs(data.GCSegmentIDs, data.SegmentIDs)
+	gcSegmentIDs := data.GCSegmentIDs
+	if len(gcSegmentIDs) == 0 {
+		gcSegmentIDs = data.SegmentIDs
+	}
 	refs := NewSnapshotRefIndex()
 	refs.SetLoaded(gcSegmentIDs, buildIDs, data.StorageManifests...)
 	sm.SegmentProtectionMu.Lock()
