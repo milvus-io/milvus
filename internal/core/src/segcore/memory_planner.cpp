@@ -285,10 +285,11 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                        prepared_files.size() == remote_files.size(),
                    "[StorageV2] Prepared files must match remote files");
 
-        auto worker = storage::BindLoadWorker(
-            milvus::PriorityForLoad(priority),
+        const auto effective =
             cachinglayer::LoadAdmissionController::ResolvePriority(
-                op_ctx, ToLoadSchedulingPriority(priority)));
+                op_ctx, ToLoadSchedulingPriority(priority));
+        auto worker = storage::BindLoadWorker(
+            milvus::PriorityForLoad(effective), effective);
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];

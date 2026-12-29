@@ -360,12 +360,16 @@ TEST(LoadCPUQoSTest, Placement) {
     {
         auto engine = ResolveLoadExecutor(GetQueryEngineExecutor(),
                                           LoadSchedulingPriority::Urgent);
-        std::promise<void> release;
+        std::promise<void> release, release_one;
+        auto first_released = release_one.get_future().share();
+        bool first_done = false;
         auto released = release.get_future().share();
         std::array<std::promise<void>, 2> started;
         std::vector<folly::Future<folly::Unit>> blocked;
         blocked.reserve(started.size());
         auto unblock = folly::makeGuard([&] {
+            if (!first_done)
+                release_one.set_value();
             release.set_value();
             for (auto& task : blocked) task.wait();
         });
@@ -374,7 +378,7 @@ TEST(LoadCPUQoSTest, Placement) {
                 EXPECT_EQ(Membership(), parent);
                 EXPECT_TRUE(worker_name().starts_with("SEGC_QENGINE_"));
                 signal->set_value();
-                released.wait();
+                (signal == &started.front() ? first_released : released).wait();
             }));
         }
         for (auto& ready : started) {
@@ -387,6 +391,24 @@ TEST(LoadCPUQoSTest, Placement) {
         });
         ASSERT_TRUE(field.wait(std::chrono::seconds(3)).isReady());
         EXPECT_EQ(std::move(field).get(), parent);
+
+        // Free one worker only, so completion order reflects dequeue order.
+        auto order = std::make_shared<std::atomic<int>>(0);
+        auto submit = [&](uint64_t sequence) {
+            auto exec = ResolveLoadExecutor(GetQueryEngineExecutor(),
+                                            LoadSchedulingPriority::Urgent,
+                                            sequence);
+            return folly::via(exec.get(),
+                              [order] { return order->fetch_add(1); });
+        };
+        auto newer = submit(20);
+        auto older = submit(10);
+        release_one.set_value();
+        first_done = true;
+        ASSERT_TRUE(older.wait(std::chrono::seconds(3)).isReady());
+        ASSERT_TRUE(newer.wait(std::chrono::seconds(3)).isReady());
+        EXPECT_EQ(std::move(older).get(), 0);
+        EXPECT_EQ(std::move(newer).get(), 1);
     }
     EXPECT_TRUE(folly::via(urgent.get(), worker_name)
                     .get()

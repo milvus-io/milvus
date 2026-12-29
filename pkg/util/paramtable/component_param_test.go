@@ -3257,14 +3257,25 @@ func TestQueryNodeLoadCPUQoS(t *testing.T) {
 	assert.False(t, item.Export)
 	assert.Equal(t, "off", item.GetValue())
 	for _, tc := range []struct{ input, want string }{
-		{" IDLE ", "idle"}, {"weight:10", "off"}, {"idle", "idle"}, {"OFF", "off"},
-		{"cpu.idle=1", "cpu.idle=1"}, {"cpu.idle=0", "off"},
-		{"cpu.weight=1", "cpu.weight=1"}, {" CPU.WEIGHT=10000 ", "cpu.weight=10000"},
-		{"cpu.weight=0", "off"}, {"cpu.weight=10001", "off"}, {"cpu.weight=1.5", "off"},
-		{"cpu.weight.nice=-20", "cpu.weight.nice=-20"}, {"cpu.weight.nice=19", "cpu.weight.nice=19"},
-		{"cpu.weight.nice=0", "cpu.weight.nice=0"}, {"cpu.weight.nice=-21", "off"},
-		{"cpu.weight.nice=20", "off"}, {"cpu.weight.nice=", "off"},
-		{"cpu.idle=1,cpu.weight=10", "off"}, {"cpu.weight=1,cpu.weight.nice=10", "off"},
+		{" IDLE ", "idle"},
+		{"weight:10", "off"},
+		{"idle", "idle"},
+		{"OFF", "off"},
+		{"cpu.idle=1", "cpu.idle=1"},
+		{"cpu.idle=0", "off"},
+		{"cpu.weight=1", "cpu.weight=1"},
+		{" CPU.WEIGHT=10000 ", "cpu.weight=10000"},
+		{"cpu.weight=0", "off"},
+		{"cpu.weight=10001", "off"},
+		{"cpu.weight=1.5", "off"},
+		{"cpu.weight.nice=-20", "cpu.weight.nice=-20"},
+		{"cpu.weight.nice=19", "cpu.weight.nice=19"},
+		{"cpu.weight.nice=0", "cpu.weight.nice=0"},
+		{"cpu.weight.nice=-21", "off"},
+		{"cpu.weight.nice=20", "off"},
+		{"cpu.weight.nice=", "off"},
+		{"cpu.idle=1,cpu.weight=10", "off"},
+		{"cpu.weight=1,cpu.weight.nice=10", "off"},
 	} {
 		require.NoError(t, pt.Save(item.Key, tc.input))
 		assert.Equal(t, tc.want, item.GetValue())

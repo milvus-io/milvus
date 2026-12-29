@@ -129,9 +129,11 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     auto reads = std::make_unique<folly::CPUThreadPoolExecutor>(
         std::pair{state.read_threads, state.read_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QREAD_"));
-    auto engines = std::make_unique<folly::CPUThreadPoolExecutor>(
-        std::pair{state.read_threads, state.read_threads},
-        std::make_shared<folly::NamedThreadFactory>("SEGC_QENGINE_"));
+    // Preserve MIDDLE's sequence ordering, and FIFO when disabled.
+    auto engines = MakeLoadPriorityExecutor(
+        {state.read_threads, state.read_threads},
+        std::make_shared<folly::NamedThreadFactory>("SEGC_QENGINE_"),
+        1);
     // Construction and destruction can block. Synchronize only the
     // final weight update and publication with background pool changes.
     std::lock_guard lock(state.executor_mutex);

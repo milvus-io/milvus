@@ -16,8 +16,9 @@
 package initcore
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"testing"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestLoadCPUQoSRole(t *testing.T) {
