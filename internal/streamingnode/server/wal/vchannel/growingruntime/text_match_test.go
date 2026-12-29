@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -19,7 +20,10 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -41,12 +45,15 @@ func TestGrowingTextMatchResourceLifetime(t *testing.T) {
 			{Key: common.AnalyzerParamKey, Value: params},
 		},
 	}}}
-	fetches := 0
+	updated := proto.CloneOf(schema)
+	updated.Version++
+	updated.FileResourceIds = []int64{88004}
+	var fetches []int64
 	fileresource.SetResourceFetcher(cm, func(_ context.Context, ids []int64, names []string) ([]*internalpb.FileResourceInfo, error) {
-		fetches++
-		require.Equal(t, schema.GetFileResourceIds(), ids)
+		require.Len(t, ids, 1)
 		require.Empty(t, names)
-		return []*internalpb.FileResourceInfo{{Id: 88003, Name: "terms", Path: file}}, nil
+		fetches = append(fetches, ids[0])
+		return []*internalpb.FileResourceInfo{{Id: ids[0], Name: "terms", Path: file}}, nil
 	})
 	defer fileresource.SetResourceFetcher(nil, nil)
 	inactive := proto.CloneOf(schema)
@@ -54,55 +61,92 @@ func TestGrowingTextMatchResourceLifetime(t *testing.T) {
 	unused, err := fileresource.AcquireTextMatch(t.Context(), inactive)
 	require.NoError(t, err)
 	unused.Close()
-	require.Zero(t, fetches, "a BM25-only field must not trigger index resource downloads")
+	require.Empty(t, fetches, "a BM25-only field must not trigger index resource downloads")
 
-	// Exercise the actual download and lifetime, capturing the binding at the
-	// native boundary without installing a process-wide resource map.
-	create := mockey.Mock(segcore.CreateCCollection).To(func(req *segcore.CreateCCollectionRequest) (*segcore.CCollection, error) {
-		require.Same(t, schema, req.Schema)
-		require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"terms":88003}}`, req.AnalyzerExtraInfo)
+	// Keep the real FileResource manager and capture the binding at the native boundary.
+	var binding string
+	defer mockey.Mock(segcore.CreateCCollection).To(func(req *segcore.CreateCCollectionRequest) (*segcore.CCollection, error) {
+		binding = req.AnalyzerExtraInfo
 		return &segcore.CCollection{}, nil
-	}).Build()
-	defer create.UnPatch()
+	}).Build().UnPatch()
+	defer mockey.Mock((*segcore.CCollection).UpdateSchema).Return(nil).Build().UnPatch()
 	defer mockey.Mock((*segcore.CCollection).Release).Return().Build().UnPatch()
 	native := mock_segcore.NewMockCSegment(t)
-	native.EXPECT().Load(t.Context()).Return(nil).Once()
-	native.EXPECT().Release().Return().Times(3)
+	native.EXPECT().Release().Return().Times(4)
 	defer mockey.Mock(segcore.CreateCSegmentWithContext).Return(native, nil).Build().UnPatch()
 
-	visible := walview.VisibleSegment{SegmentID: 1, Schema: schema, Data: walview.SegmentSnapshotData{
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{},
-	}}
-	canceled, cancel := context.WithCancel(t.Context())
+	// The read schema is ahead of the current write schema. Prepare the latter
+	// even if there are no segments yet.
+	ctx := t.Context()
+	view := walview.VChannelWALView{CollectionID: 1, Schema: updated, WriteSchema: schema}
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = newGrowingSegmentFromVisible(canceled, &segcore.CCollection{}, visible)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, fetches)
+	require.ErrorIs(t, newRuntime().Prepare(canceled, view), context.Canceled)
+	require.Empty(t, fetches)
+	r := newRuntime()
+	defer r.Close()
+	require.NoError(t, r.Prepare(ctx, view))
+	require.Equal(t, []int64{88003}, fetches)
+	oldPath := r.writeResources.Deref().Resolved()[0].LocalPath
+	require.FileExists(t, oldPath)
+	old := r.getOrCreateSegment(1, 1)
 
-	recovered, err := newGrowingSegmentFromVisible(t.Context(), &segcore.CCollection{}, visible)
-	require.NoError(t, err)
-	defer recovered.release()
-	cached := recovered.textResources.Resolved()[0].LocalPath
-	require.FileExists(t, cached)
+	alter := message.NewAlterCollectionMessageBuilderV2().WithVChannel("p_1v0").
+		WithHeader(&messagespb.AlterCollectionMessageHeader{
+			CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}},
+		}).
+		WithBody(&messagespb.AlterCollectionMessageBody{Updates: &messagespb.AlterCollectionMessageUpdates{Schema: updated}}).
+		MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(100))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: alter}))
+	require.Equal(t, []int64{88003, 88004}, fetches)
+	newPath := r.writeResources.Deref().Resolved()[0].LocalPath
+	require.FileExists(t, newPath)
+	require.FileExists(t, oldPath)
 
-	live := newGrowingSegment(&segcore.CCollection{}, 2, 1)
-	live.encodingSchema = schema
-	defer live.release()
-	require.NoError(t, live.ensureCSegment(t.Context(), 10, nil))
-	require.Equal(t, 1, fetches)
-	require.Equal(t, 2, create.Times())
-	recovered.release()
-	require.FileExists(t, cached)
-	_, pinned := live.pinIfVisible(qviews.DataVersion{})
+	// Neither segment has opened a writer before ALTER. Their first use must
+	// keep the binding chosen at allocation, with no further metadata calls.
+	require.NoError(t, old.ensureCSegment(ctx, 101, nil))
+	require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"terms":88003}}`, binding)
+	current := r.getOrCreateSegment(2, 1)
+	require.NoError(t, current.ensureCSegment(ctx, 102, nil))
+	require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"terms":88004}}`, binding)
+	require.Equal(t, []int64{88003, 88004}, fetches)
+
+	_, pinned := old.pinIfVisible(qviews.DataVersion{})
 	require.True(t, pinned)
-	live.release()
-	require.FileExists(t, cached)
-	live.unpin()
-	require.NoFileExists(t, cached)
+	r.Close()
+	require.NoFileExists(t, newPath)
+	require.FileExists(t, oldPath)
+	old.unpin()
+	require.NoFileExists(t, oldPath)
 
-	native.EXPECT().Load(t.Context()).Return(context.Canceled).Once()
-	_, err = newGrowingSegmentFromVisible(t.Context(), &segcore.CCollection{}, visible)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 2, fetches)
-	require.NoFileExists(t, cached, "a failed native load must release its resources")
+	// A historical snapshot can contain an old allocation without any rows.
+	// It needs its own binding before the first post-recovery insert.
+	// Legacy snapshots may also contain two different bodies at one version.
+	view.WriteSchema = proto.CloneOf(updated)
+	view.WriteSchema.Version = schema.Version
+	view.SegmentSnapshot.Segments = []walview.VisibleSegment{
+		{SegmentID: 1, PartitionID: 1, Schema: schema},
+		{SegmentID: 2, PartitionID: 1, Schema: proto.CloneOf(schema), Data: walview.SegmentSnapshotData{
+			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{},
+		}},
+	}
+	native.EXPECT().Load(ctx).Return(nil).Once()
+	recovered := newRuntime()
+	defer recovered.Close()
+	require.NoError(t, recovered.Prepare(ctx, view))
+	require.FileExists(t, newPath)
+	require.FileExists(t, oldPath)
+	require.Same(t, recovered.segments[1].textResources.Deref(), recovered.segments[2].textResources.Deref())
+	require.Equal(t, oldPath, recovered.segments[1].textResources.Deref().Resolved()[0].LocalPath)
+	require.JSONEq(t, `{"storage_name":"analyzer-demand","resource_map":{"terms":88003}}`, binding)
+	recovered.Close()
+	require.NoFileExists(t, oldPath)
+	require.NoFileExists(t, newPath)
+
+	// A failed persisted load releases both the historical and write bindings.
+	native.EXPECT().Load(ctx).Return(context.Canceled).Once()
+	require.ErrorIs(t, newRuntime().Prepare(ctx, view), context.Canceled)
+	require.NoFileExists(t, oldPath)
+	require.NoFileExists(t, newPath)
 }

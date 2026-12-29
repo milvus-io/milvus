@@ -352,11 +352,21 @@ A cache miss on a replacement node requires access to Milvus storage only.
 Admission or loading fails if the resource cannot be resolved. No fallback
 to local preinstalled data occurs for an explicit reference.
 
-For growing text indexes, StreamingNode acquires resources before opening
-the segment writer and holds them until the segment is released. Read
-schemas hold their own references to handle lazy schema changes. The native
-schema copy carries these node-local bindings to Tantivy. They do not enter
-the persisted schema or the user's analyzer configuration.
+For growing text indexes, StreamingNode resolves and pins the write schema's
+FileResources at startup, even if the collection has no segments yet. Snapshot
+recovery and partition expansion also prepare each historical encoding schema
+needed by the selected segments. Each allocation takes a reference to its
+schema's binding. Neither `CreateSegment` nor the first insert needs a metadata
+lookup or file download. Old segments keep their original references across
+schema changes until their last query releases them.
+
+When a live ALTER needs remote files, the runtime applies earlier events and
+barriers, then prepares the new binding outside the dispatcher and event locks.
+The affected channel waits in WAL order and retries preparation until the files
+are available or the runtime closes. Other channels can use the worker in the
+meantime. The dispatcher installs the write schema and its binding together.
+Read schemas hold independent references for lazy schema changes. Only the
+native schema copy carries node-local bindings into Tantivy.
 
 ### Lindera system dictionaries
 

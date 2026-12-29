@@ -198,7 +198,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 					InsertMessages: []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 1000, checkpoint)},
 				},
 			}
-			restored, err := newGrowingSegmentFromVisible(ctx, collection, visible)
+			restored, err := newGrowingSegmentFromVisible(ctx, collection, visible, nil)
 			require.NoError(t, err)
 			defer restored.release()
 			checkSize := func(segment *growingSegment, rows int, known bool, bytes, bits uint64) {
@@ -224,7 +224,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			checkSize(restored, tc.rows+1, knownAfterInsert, tc.bytes+8, 1)
 
 			visible.Data.InsertMessages = append(visible.Data.InsertMessages, tail)
-			reopened, err := newGrowingSegmentFromVisible(ctx, collection, visible)
+			reopened, err := newGrowingSegmentFromVisible(ctx, collection, visible, nil)
 			require.NoError(t, err)
 			defer reopened.release()
 			checkSize(reopened, tc.rows+1, knownAfterInsert, tc.bytes+8, 1)
@@ -268,7 +268,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 					InsertMessages:   tc.wal,
 				},
 			}
-			restored, err := newGrowingSegmentFromVisible(t.Context(), readCollection, visible)
+			restored, err := newGrowingSegmentFromVisible(t.Context(), readCollection, visible, nil)
 			require.NoError(t, err)
 			defer restored.release()
 			read, ok := restored.csegment()
@@ -376,7 +376,7 @@ func TestGrowingRecoveryMetersTextLobTotalBytes(t *testing.T) {
 				InsertMessages:   []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 2000, checkpoint)},
 			},
 		}
-		restored, err := newGrowingSegmentFromVisible(t.Context(), collection, visible)
+		restored, err := newGrowingSegmentFromVisible(t.Context(), collection, visible, nil)
 		require.NoError(t, err)
 		t.Cleanup(restored.release)
 		read, ok := restored.csegment()

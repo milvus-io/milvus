@@ -30,6 +30,19 @@ func AcquireTextMatch(ctx context.Context, schema *schemapb.CollectionSchema) (*
 	if !IsPullEnabled() {
 		return &Resources{}, nil
 	}
+	params := textMatchParams(schema)
+	if len(params) == 0 {
+		return &Resources{}, nil
+	}
+	return Acquire(ctx, schema.GetFileResourceIds(), params...)
+}
+
+// HasRemoteTextMatch reports whether acquiring a text binding may require I/O.
+func HasRemoteTextMatch(schema *schemapb.CollectionSchema) bool {
+	return IsPullEnabled() && len(AnalyzerResourceNames(textMatchParams(schema))) != 0
+}
+
+func textMatchParams(schema *schemapb.CollectionSchema) []string {
 	var params []string
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if !typeutil.IsTextMatchEnabled(field) {
@@ -39,8 +52,5 @@ func AcquireTextMatch(ctx context.Context, schema *schemapb.CollectionSchema) (*
 			params = append(params, value)
 		}
 	}
-	if len(params) == 0 {
-		return &Resources{}, nil
-	}
-	return Acquire(ctx, schema.GetFileResourceIds(), params...)
+	return params
 }

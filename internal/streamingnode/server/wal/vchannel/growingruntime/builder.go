@@ -38,7 +38,6 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		return context.Canceled
 	}
 	r.collection = collection
-	r.writeSchema = writeView.Schema
 	// Retain only the recapture hooks, not the snapshot payload and WAL tail.
 	r.view = walview.VChannelWALView{
 		CaptureQueryView:            view.CaptureQueryView,
@@ -67,7 +66,27 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 }
 
 func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALView) error {
+	bindings := make(snapshotTextResources)
+	defer bindings.close()
+	schema := view.WriteSchema
+	if schema == nil {
+		schema = view.Schema
+	}
+	resources, err := bindings.acquire(ctx, schema)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		if resources != nil {
+			resources.Close()
+		}
+		return context.Canceled
+	}
+	r.writeSchema, r.writeResources = schema, resources
 	collection := r.collection
+	r.mu.Unlock()
 	for _, visible := range view.SegmentSnapshot.Segments {
 		if !r.partitionLoaded(visible.PartitionID) {
 			continue
@@ -77,7 +96,14 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 			return ctx.Err()
 		default:
 		}
-		segment, err := newGrowingSegmentFromVisible(ctx, collection, visible)
+		if visible.Schema == nil {
+			visible.Schema = schema
+		}
+		resources, err := bindings.acquire(ctx, visible.Schema)
+		if err != nil {
+			return err
+		}
+		segment, err := newGrowingSegmentFromVisible(ctx, collection, visible, resources)
 		if err != nil {
 			return err
 		}

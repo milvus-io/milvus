@@ -9,7 +9,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
-	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -31,7 +30,7 @@ type growingSegment struct {
 	encodingSchema         *schemapb.CollectionSchema
 	encodingIndexMeta      *segcorepb.CollectionIndexMeta
 	ownsCollection         bool
-	textResources          *fileresource.Resources
+	textResources          *textResources
 	segmentID              int64
 	partitionID            int64
 	segment                segcore.CSegment
@@ -53,8 +52,9 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 	return segment
 }
 
-func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
+func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment, resources *textResources) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
+	segment.textResources = resources
 	if visible.Schema != nil {
 		segment.encodingSchema = visible.Schema
 	}
@@ -165,32 +165,19 @@ func (s *growingSegment) ensureCSegment(ctx context.Context, timetick uint64, lo
 		return nil
 	}
 	s.mu.Lock()
-	needed, err := s.needsCSegmentLocked(timetick)
-	s.mu.Unlock()
-	if !needed {
-		return err
-	}
-	// Queries can pin segments under the runtime lock. Do not hold the
-	// segment lock while waiting for resource metadata or downloads.
-	resources, err := fileresource.AcquireTextMatch(ctx, s.encodingSchema)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if resources != nil {
-			resources.Close()
-		}
-	}()
-	s.mu.Lock()
 	defer s.mu.Unlock()
 	if needed, err := s.needsCSegmentLocked(timetick); !needed {
 		return err
+	}
+	var extra string
+	if s.textResources != nil {
+		extra = s.textResources.Deref().ExtraInfo()
 	}
 	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
 		CollectionID:      s.collection.ID(),
 		Schema:            s.encodingSchema,
 		IndexMeta:         s.encodingIndexMeta,
-		AnalyzerExtraInfo: resources.ExtraInfo(),
+		AnalyzerExtraInfo: extra,
 	})
 	if err != nil {
 		return err
@@ -213,8 +200,7 @@ func (s *growingSegment) ensureCSegment(ctx context.Context, timetick uint64, lo
 		}
 	}
 	s.collection, s.ownsCollection = collection, true
-	s.segment, s.textResources = segment, resources
-	resources = nil
+	s.segment = segment
 	return nil
 }
 

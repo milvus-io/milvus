@@ -369,9 +369,13 @@ Preserve each version's unique filename and digest while its schemas exist.
 An administrator can also register that filename from the FileResource
 source root. Analyzer construction and recovery
 use FileResource distribution and unpack the data under the resource ID.
-Growing segments pin resources for their encoding schema. Query read schemas
-pin resources separately because a lazy schema change can add a text writer
-to an older segment. The native schema copy carries the local bindings into
+StreamingNode prepares text index resources for the write schema and for
+historical encoding schemas in the snapshot. A live ALTER waits for its
+resources outside the dispatcher worker and application locks. Later events
+on that channel wait for the ALTER. Each growing segment retains its original
+binding, even if its writer opens after another schema change. Query read
+schemas pin resources separately because a lazy schema change can add a text
+writer to an older segment. The native schema copy carries the local bindings into
 Tantivy. Client and persisted field parameters cannot set these bindings.
 Releasing the last native owner releases its resource references.
 
