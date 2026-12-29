@@ -29,6 +29,7 @@ import (
 	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type ManifestLocatorV3 struct {
@@ -83,10 +84,10 @@ func LocateManifestsV3(segments []*datapb.SegmentInfo, collectionID int64) ([]Ma
 	return references, nil
 }
 
-// Decode the object inventory and the non-TEXT Parquet campaign boundaries.
+// Decode the object inventory independently of the storage reader.
 type manifestV3 struct {
 	ColumnGroups []manifestV3ColumnGroup `json:"column_groups"`
-	LOBFiles     []json.RawMessage       `json:"lob_files"`
+	LOBFiles     []LOBObjectV3           `json:"lob_files"`
 	// Each of these artifact families has its own inspection boundary.
 	DeltaLogs json.RawMessage `json:"delta_logs"`
 	Stats     json.RawMessage `json:"stats"`
@@ -130,7 +131,9 @@ func (file manifestV3File) checkColumnSizes(columns []string) error {
 	return nil
 }
 
-type ParquetObjectV3 struct {
+type ParquetObjectV3 = ColumnObjectV3
+
+type ColumnObjectV3 struct {
 	Path    string
 	Columns []string
 	Start   int64
@@ -138,11 +141,36 @@ type ParquetObjectV3 struct {
 	Rows    int64
 }
 
-// ParseParquetObjectsV3 decodes the object references in an exact manifest,
-// returning every physical raw-data object resolved against its base path.
+type LOBObjectV3 struct {
+	Path         string `json:"path"`
+	FieldID      int64  `json:"field_id"`
+	TotalRows    int64  `json:"total_rows"`
+	ValidRows    int64  `json:"valid_rows"`
+	PayloadBytes int64  `json:"file_size_bytes"` // 3.0 counts the original TEXT bytes.
+}
+
+type RawDataObjectsV3 struct {
+	Columns []ColumnObjectV3
+	LOBs    []LOBObjectV3
+}
+
+// ParseParquetObjectsV3 retains the non-TEXT Parquet campaign's strict boundary.
 func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, error) {
+	objects, err := ParseRawDataObjectsV3(raw, basePath, "parquet", 0)
+	if err != nil {
+		return nil, err
+	}
+	return objects.Columns, nil
+}
+
+// ParseRawDataObjectsV3 checks the requested column format and resolves every
+// object in a fresh flush. A zero textFieldID forbids external LOBs.
+func ParseRawDataObjectsV3(raw []byte, basePath, format string, textFieldID int64) (*RawDataObjectsV3, error) {
 	if basePath == "" {
 		return nil, errors.New("invalid manifest base path")
+	}
+	if format != "parquet" && format != "vortex" {
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported column format %q", format)
 	}
 	decoder, err := ocf.NewDecoder(bytes.NewReader(raw))
 	if err != nil {
@@ -175,22 +203,22 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 	if len(violations) != 0 {
 		return nil, violations[0]
 	}
-	return manifest.parquetObjects(basePath)
+	return manifest.rawDataObjects(basePath, format, textFieldID)
 }
 
-func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, error) {
-	if len(manifest.LOBFiles) != 0 {
+func (manifest *manifestV3) rawDataObjects(basePath, format string, textFieldID int64) (*RawDataObjectsV3, error) {
+	if textFieldID == 0 && len(manifest.LOBFiles) != 0 {
 		return nil, errors.New("unexpected LOB objects in non-TEXT manifest")
 	}
 	if len(manifest.ColumnGroups) == 0 {
 		return nil, errors.New("manifest has no column groups")
 	}
-	var objects []ParquetObjectV3
+	var objects []ColumnObjectV3
 	seen := make(map[string]bool)
 	columns := make(map[string]bool)
 	for _, group := range manifest.ColumnGroups {
-		if group.Format != "parquet" {
-			return nil, errors.New("expected parquet column group")
+		if group.Format != format {
+			return nil, merr.WrapErrDataIntegrityMsg("expected %s column group, got %q", format, group.Format)
 		}
 		if len(group.Columns) == 0 || len(group.Files) == 0 {
 			return nil, errors.New("manifest has empty column group")
@@ -216,8 +244,27 @@ func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, 
 				return nil, errors.New("duplicate resolved manifest raw-data object")
 			}
 			seen[name] = true
-			objects = append(objects, ParquetObjectV3{Path: name, Columns: group.Columns, Start: file.Start, End: file.End, Rows: file.End - file.Start})
+			objects = append(objects, ColumnObjectV3{Path: name, Columns: group.Columns, Start: file.Start, End: file.End, Rows: file.End - file.Start})
 		}
 	}
-	return objects, nil
+	field := strconv.FormatInt(textFieldID, 10)
+	if textFieldID != 0 && !columns[field] {
+		return nil, merr.WrapErrDataIntegrityMsg("missing TEXT column %s", field)
+	}
+	// LOB references are relative to the partition's lobs/ directory.
+	root := path.Join(path.Dir(basePath), "lobs")
+	for i := range manifest.LOBFiles {
+		lob := &manifest.LOBFiles[i]
+		if lob.FieldID != textFieldID || lob.TotalRows <= 0 || lob.ValidRows != lob.TotalRows || lob.PayloadBytes <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid flushed LOB metadata for %q", lob.Path)
+		}
+		if strings.HasPrefix(lob.Path, field+"/_data/") {
+			lob.Path = root + "/" + lob.Path
+		}
+		if path.Dir(lob.Path) != path.Join(root, field, "_data") || path.Clean(lob.Path) != lob.Path || seen[lob.Path] {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid or duplicate LOB path %q", lob.Path)
+		}
+		seen[lob.Path] = true
+	}
+	return &RawDataObjectsV3{Columns: objects, LOBs: manifest.LOBFiles}, nil
 }
