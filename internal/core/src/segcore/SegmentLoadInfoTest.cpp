@@ -337,6 +337,8 @@ TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareScalarResourceEstimate) {
 
 TEST_F(SegmentLoadInfoTest, CompactRuntimeInfoForManifest) {
     auto proto = proto_;
+    proto.set_use_take_for_output(true);
+    proto.set_use_take_for_output_vector(true);
     for (int i = 0; i < 16; ++i) {
         proto.add_index_infos()->CopyFrom(proto.index_infos(0));
         proto.add_binlog_paths()->CopyFrom(proto.binlog_paths(0));
@@ -353,6 +355,8 @@ TEST_F(SegmentLoadInfoTest, CompactRuntimeInfoForManifest) {
 
     info.CompactRuntimeInfoForManifest();
 
+    EXPECT_TRUE(info.GetUseTakeForOutput());
+    EXPECT_TRUE(info.GetUseTakeForOutputVector());
     EXPECT_EQ(info.GetIndexInfoCount(), 0);
     EXPECT_FALSE(info.HasIndexInfo(FieldId(101)));
     EXPECT_FALSE(info.HasIndexInfo(FieldId(102)));

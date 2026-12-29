@@ -50,9 +50,11 @@
 #include "arrow/result.h"
 #include "arrow/table.h"
 #include "arrow/type.h"
+#include "arrow/util/byte_size.h"
 #include "bitset/bitset.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
+#include "cachinglayer/TieredStorageConfig.h"
 #include "cachinglayer/Translator.h"
 #include "common/Array.h"
 #include "common/ArrayTextValues.h"
@@ -102,6 +104,7 @@
 #include "knowhere/index/index_static.h"
 #include "knowhere/sparse_utils.h"
 #include "log/Log.h"
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/metadata.h"
@@ -1637,6 +1640,8 @@ ChunkedSegmentSealedImpl::CloneRuntimeResourceState(
     state->json_indices = current->json_indices;
     state->json_stats = current->json_stats;
     state->reader = current->reader;
+    state->take_reader = current->take_reader;
+    state->internal_storage_remote = current->internal_storage_remote;
     state->timestamps = current->timestamps;
     state->timestamp_index = current->timestamp_index;
     state->timestamp_index_slot = current->timestamp_index_slot;
@@ -2033,6 +2038,8 @@ ChunkedSegmentSealedImpl::FreezeRuntimeResourceState(
     runtime->json_indices = current.json_indices;
     runtime->json_stats = current.json_stats;
     runtime->reader = current.reader;
+    runtime->take_reader = current.take_reader;
+    runtime->internal_storage_remote = current.internal_storage_remote;
     runtime->timestamps = current.timestamps;
     runtime->timestamp_index = current.timestamp_index;
     runtime->timestamp_index_slot = current.timestamp_index_slot;
@@ -2742,6 +2749,69 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
 }
 
 void
+ChunkedSegmentSealedImpl::StageColumnGroupReaders(
+    const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+    const SegmentLoadInfo& segment_load_info,
+    const SchemaPtr& schema_snapshot,
+    StagedStateCommitter& committer) {
+    const auto& storage_properties =
+        storage::LoonFFIPropertiesSingleton::GetInstance();
+    auto load_properties = storage_properties.GetProperties(
+        {.talon_stage = storage::kTalonStageLoadOpen});
+    auto take_properties = storage_properties.GetProperties(
+        {.talon_stage = storage::kTalonStageTake});
+    // Equivalent policies share an immutable snapshot. Compare before
+    // creating collection-specific external filesystem aliases.
+    if (take_properties == load_properties) {
+        take_properties.reset();
+    }
+    ArrowSchemaPtr arrow_schema;
+    std::shared_ptr<std::vector<std::string>> needed_columns;
+    if (schema_snapshot->is_external_collection()) {
+        auto with_aliases = [&](const auto& properties) {
+            auto copy =
+                std::make_shared<milvus_storage::api::Properties>(*properties);
+            InjectExternalSpecProperties(*copy,
+                                         segment_load_info.GetCollectionID(),
+                                         schema_snapshot->get_external_source(),
+                                         schema_snapshot->get_external_spec());
+            return copy;
+        };
+        load_properties = with_aliases(load_properties);
+        if (take_properties) {
+            take_properties = with_aliases(take_properties);
+        }
+        needed_columns = segment_load_info.GetExternalColumnNames();
+    } else {
+        arrow_schema = schema_snapshot->ConvertToLoonArrowSchema(
+            /*text_lob_as_binary=*/true);
+        needed_columns = std::make_shared<std::vector<std::string>>();
+        for (const auto& field_id : schema_snapshot->get_field_ids()) {
+            needed_columns->push_back(std::to_string(field_id.get()));
+        }
+    }
+    auto make_reader = [&](const auto& properties) {
+        auto reader = milvus_storage::api::Reader::create(
+            column_groups, arrow_schema, needed_columns, *properties);
+        storage::SetManifestKeyRetriever(
+            *reader, schema_snapshot->NeedsManifestKeyRetriever());
+        return std::shared_ptr<milvus_storage::api::Reader>(std::move(reader));
+    };
+    auto reader = make_reader(load_properties);
+    auto take_reader = take_properties ? make_reader(take_properties) : nullptr;
+    const auto storage_type = load_properties->find(PROPERTY_FS_STORAGE_TYPE);
+    const bool remote =
+        storage_type != load_properties->end() &&
+        std::get<std::string>(storage_type->second) != LOON_FS_TYPE_LOCAL;
+    committer.Commit(
+        [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
+            runtime.reader = std::move(reader);
+            runtime.take_reader = std::move(take_reader);
+            runtime.internal_storage_remote = remote;
+        });
+}
+
+void
 ChunkedSegmentSealedImpl::LoadColumnGroups(
     const SegmentLoadInfo& segment_load_info,
     const SchemaPtr& schema_snapshot,
@@ -2751,35 +2821,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     auto load_cg_start = std::chrono::high_resolution_clock::now();
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::LoadColumnGroups()");
-    const auto& storage_properties =
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-    auto properties = storage_properties.GetProperties(
-        {.talon_stage = milvus::storage::kTalonStageLoadOpen});
     const auto column_groups = segment_load_info.GetColumnGroups();
-
-    if (schema_snapshot->is_external_collection()) {
-        auto external =
-            std::make_shared<milvus_storage::api::Properties>(*properties);
-        InjectExternalSpecProperties(*external,
-                                     segment_load_info.GetCollectionID(),
-                                     schema_snapshot->get_external_source(),
-                                     schema_snapshot->get_external_spec());
-        properties = std::move(external);
-    }
-
-    auto needed_columns = segment_load_info.GetExternalColumnNames();
-    auto reader = std::shared_ptr<milvus_storage::api::Reader>(
-        milvus_storage::api::Reader::create(column_groups,
-                                            /*arrow_schema=*/nullptr,
-                                            needed_columns,
-                                            *properties)
-            .release());
-    storage::SetManifestKeyRetriever(
-        *reader, schema_snapshot->NeedsManifestKeyRetriever());
-    committer.Commit([reader](RuntimeResourceState& runtime,
-                              PublishedSegmentState&) mutable {
-        runtime.reader = std::move(reader);
-    });
+    StageColumnGroupReaders(
+        column_groups, segment_load_info, schema_snapshot, committer);
 
     auto reader_create_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -8193,29 +8237,12 @@ ChunkedSegmentSealedImpl::PrepareLoadDiffForReopen(
                               !diff.column_groups_to_replace.empty() ||
                               !diff.column_groups_to_lazyload.empty() ||
                               !diff.column_groups_to_lazyreplace.empty();
-        if (has_cg_changes) {
-            const auto& storage_properties =
-                milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-            auto properties = storage_properties.GetProperties(
-                {.talon_stage = milvus::storage::kTalonStageLoadOpen});
+        // A new manifest can replace only index-covered columns. Rebind
+        // the reader even if no raw column needs to be loaded.
+        if (has_cg_changes || diff.manifest_updated) {
             auto column_groups = segment_load_info.GetColumnGroups();
-            auto arrow_schema = schema_snapshot->ConvertToLoonArrowSchema(
-                /*text_lob_as_binary=*/true);
-            auto needed_columns = std::make_shared<std::vector<std::string>>();
-            for (const auto& field_id : schema_snapshot->get_field_ids()) {
-                needed_columns->push_back(std::to_string(field_id.get()));
-            }
-            auto reader = std::shared_ptr<milvus_storage::api::Reader>(
-                milvus_storage::api::Reader::create(
-                    column_groups, arrow_schema, needed_columns, *properties)
-                    .release());
-            storage::SetManifestKeyRetriever(
-                *reader, schema_snapshot->NeedsManifestKeyRetriever());
-            committer.Commit(
-                [reader = std::move(reader)](RuntimeResourceState& runtime,
-                                             PublishedSegmentState&) mutable {
-                    runtime.reader = std::move(reader);
-                });
+            StageColumnGroupReaders(
+                column_groups, segment_load_info, schema_snapshot, committer);
             if (!diff.column_groups_to_load.empty()) {
                 LoadColumnGroups(column_groups,
                                  diff.column_groups_to_load,
@@ -9948,6 +9975,97 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
 
 // ---- Shared helpers for TryTakeForRetrieve / TryTakeForSearch ----
 
+// Take bypasses the cell cache. Like the cache translators, estimate logical
+// scan bytes, here from the reader's deduplicated rows and physical columns.
+// Filesystem counters are shared across requests and cannot measure one take.
+struct TakeStorageUsage {
+    bool enabled = cachinglayer::TieredStorageConfig::GetInstance()
+                       .storage_usage_tracking_enabled();
+    StorageCost cost;
+
+    void
+    AddColumn(const ChunkedSegmentSealedImpl::PublishedSegmentState& state,
+              FieldId id,
+              const arrow::Array& column) {
+        if (!enabled) {
+            return;
+        }
+        // Arrow 17 cannot compute referenced ranges for some view layouts.
+        const auto referenced = arrow::util::ReferencedBufferSize(column);
+        const auto bytes = referenced.ok()
+                               ? *referenced
+                               : arrow::util::TotalBufferSize(column);
+        cost.scanned_total_bytes += bytes;
+        if (state.runtime->internal_storage_remote ||
+            state.schema->IsExternalDataField(id)) {
+            cost.scanned_remote_bytes += bytes;
+        }
+    }
+};
+
+struct TakeProjection {
+    struct Field {
+        size_t position;
+        std::string column;
+    };
+    std::vector<Field> fields;
+    std::shared_ptr<std::vector<std::string>> columns;
+    bool has_vectors = false;
+};
+
+// Keep one entry per logical output position, but read each physical column
+// only once (several external struct children can share the same parent).
+static TakeProjection
+BuildTakeProjection(
+    const ChunkedSegmentSealedImpl::PublishedSegmentState& state,
+    const Schema& schema,
+    const std::vector<FieldId>& outputs,
+    bool ignore_non_pk = false) {
+    const bool external = schema.is_external_collection();
+    const bool scalars = state.use_take_for_output;
+    const bool vectors =
+        external
+            ? scalars
+            : state.load_info && state.load_info->GetUseTakeForOutputVector();
+    if (!scalars && !vectors) {
+        return {};
+    }
+
+    TakeProjection projection;
+    std::unordered_set<std::string> seen;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        auto id = outputs[i];
+        if (SystemProperty::Instance().IsSystem(id) ||
+            (ignore_non_pk && schema.get_primary_field_id() != id) ||
+            (external && !schema.IsExternalManifestStoredField(id))) {
+            continue;
+        }
+        const bool vector = IsVectorDataType(schema[id].get_data_type());
+        if (!(vector ? vectors : scalars)) {
+            continue;
+        }
+        if (state.load_info && !state.load_info->HasManifestBinding(id)) {
+            return {};
+        }
+        auto name = state.load_info ? state.load_info->GetStorageColumnName(id)
+                                    : schema.get_storage_column_name(id);
+        if (state.load_info && state.load_info->HasManifestPath() &&
+            !state.load_info->HasManifestColumn(name)) {
+            // Default-filled historical columns require the ordinary path.
+            return {};
+        }
+        if (!projection.columns) {
+            projection.columns = std::make_shared<std::vector<std::string>>();
+        }
+        if (seen.insert(name).second) {
+            projection.columns->push_back(name);
+        }
+        projection.fields.push_back({i, std::move(name)});
+        projection.has_vectors |= vector;
+    }
+    return projection;
+}
+
 static inline void
 LogTakeFallback(const char* caller_tag,
                 int64_t segment_id,
@@ -10515,8 +10633,8 @@ ChunkedSegmentSealedImpl::ExecuteTake(
     // avoid an extra fmt::format allocation on every call.
     segcore::CheckCancellation(op_ctx, id_, caller_tag);
 
-    auto reader = snapshot != nullptr && snapshot->runtime != nullptr
-                      ? snapshot->runtime->reader
+    auto reader = snapshot && snapshot->runtime
+                      ? snapshot->runtime->TakeReader()
                       : nullptr;
     if (!reader) {
         LOG_WARN("[TakeAPI] {} reader is null for segment {}", caller_tag, id_);
@@ -10551,96 +10669,46 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
     int64_t size,
     bool ignore_non_pk,
     bool fill_ids,
-    std::shared_ptr<const PublishedSegmentState> snapshot,
+    SegmentReadSnapshotPtr read_snapshot,
     milvus::OpContext* op_ctx) const {
-    // Fallback for callers without a pinned snapshot (direct tests).
-    if (!snapshot) {
-        snapshot = CapturePublishedState();
-    }
-    auto schema_snapshot = snapshot->schema;
-    if (size == 0 || !snapshot->load_info || !snapshot->use_take_for_output ||
-        !plan->take_for_output_allowed_) {
+    if (size == 0 || !plan->take_for_output_allowed_) {
         return false;
     }
-    const bool is_external_collection =
-        schema_snapshot->is_external_collection();
-
-    auto pk_field_id = plan->schema_->get_primary_field_id();
-    auto is_pk_field = [&](const FieldId& fid) {
-        return pk_field_id.has_value() && pk_field_id.value() == fid;
-    };
-
-    // Collect manifest-backed columns and their field IDs. Internal storage v2
-    // uses field-id strings; external collections may use mapped source column
-    // names, while milvus-table source fields use field-id strings.
-    std::vector<FieldId> take_field_ids;
-    std::vector<std::string> take_column_names;
-    bool has_vector_output = false;
-    for (auto field_id : plan->field_ids_) {
-        if (SystemProperty::Instance().IsSystem(field_id)) {
-            continue;
-        }
-        if (ignore_non_pk && !is_pk_field(field_id)) {
-            continue;
-        }
-        auto& field_meta = schema_snapshot->operator[](field_id);
-        if (is_external_collection &&
-            !schema_snapshot->IsExternalManifestStoredField(field_id)) {
-            continue;
-        }
-        has_vector_output =
-            has_vector_output || IsVectorDataType(field_meta.get_data_type());
-        if (snapshot->load_info &&
-            !snapshot->load_info->HasManifestBinding(field_id)) {
-            return false;
-        }
-        auto column_name =
-            snapshot->load_info
-                ? snapshot->load_info->GetStorageColumnName(field_id)
-                : schema_snapshot->get_storage_column_name(field_id);
-        if (snapshot->load_info && snapshot->load_info->HasManifestPath() &&
-            !snapshot->load_info->HasManifestColumn(column_name)) {
-            // Default-filled historical columns have no remote projection.
-            // Use the regular output path for the entire request so no field
-            // disappears from the positional result schema.
-            return false;
-        }
-        take_field_ids.push_back(field_id);
-        take_column_names.push_back(std::move(column_name));
+    if (!read_snapshot) {
+        read_snapshot = CaptureReadSnapshot();
     }
-    if (take_field_ids.empty()) {
+    const auto snapshot = ToPublishedState(read_snapshot);
+    const auto& schema = *plan->schema_;
+    const auto projection =
+        BuildTakeProjection(*snapshot, schema, plan->field_ids_, ignore_non_pk);
+    if (projection.fields.empty()) {
         return false;
     }
-    auto needed_columns = GetStorageColumnNames(
-        schema_snapshot, take_field_ids, snapshot->load_info.get());
 
     auto ctx = BuildTakeContext(offsets, size);
-    if (SegcoreConfig::default_config().get_reject_remote_vector_output() &&
-        has_vector_output) {
+    auto fallback = [&](std::string_view reason) {
         LogTakeFallback("retrieve",
                         id_,
                         size,
                         ctx.unique_offsets.size(),
-                        take_field_ids.size(),
-                        "reject remote vector output enabled");
+                        projection.fields.size(),
+                        reason);
         return false;
+    };
+    if (SegcoreConfig::default_config().get_reject_remote_vector_output() &&
+        projection.has_vectors) {
+        return fallback("reject remote vector output enabled");
     }
 
     double take_elapsed_ms = 0;
     auto table = ExecuteTake(snapshot,
                              ctx.unique_offsets,
-                             needed_columns,
+                             projection.columns,
                              "retrieve",
                              take_elapsed_ms,
                              op_ctx);
     if (!table) {
-        LogTakeFallback("retrieve",
-                        id_,
-                        size,
-                        ctx.unique_offsets.size(),
-                        take_field_ids.size(),
-                        "take returned no table");
-        return false;
+        return fallback("take returned no table");
     }
 
     // Cancellation can become observable between reader_->take() returning
@@ -10649,154 +10717,62 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
     segcore::CheckCancellation(
         op_ctx, id_, "TryTakeForRetrieve(pre-arrow-convert)");
 
-    // Convert Arrow Table columns to DataArray results
-    auto fields_data = results->mutable_fields_data();
-    auto ids = results->mutable_ids();
-
-    // Build lookup from field_id to index in take_field_ids.
-    std::unordered_map<int64_t, size_t> ext_field_idx;
-    for (size_t fi = 0; fi < take_field_ids.size(); fi++) {
-        ext_field_idx[take_field_ids[fi].get()] = fi;
-    }
-
-    // Pre-combine Arrow chunks for each external / function-output column
-    std::vector<std::shared_ptr<arrow::Array>> combined_arrays(
-        take_field_ids.size());
-    // Struct children share the same physical parent, but normalize separately.
+    // Keep converted fields private until every column succeeds. A fallback
+    // can then use the ordinary path without clearing any caller-owned state.
+    std::vector<std::unique_ptr<DataArray>> taken(plan->field_ids_.size());
+    TakeStorageUsage usage;
     std::unordered_map<std::string, std::shared_ptr<arrow::Array>>
         combined_columns;
-    for (size_t fi = 0; fi < take_field_ids.size(); fi++) {
-        auto column_name = take_column_names[fi];
-        if (auto it = combined_columns.find(column_name);
-            it != combined_columns.end()) {
-            combined_arrays[fi] = it->second;
-            continue;
-        }
-        auto col = table->GetColumnByName(column_name);
-        if (!col || col->num_chunks() == 0) {
-            LOG_WARN(
-                "[TakeAPI] column '{}' not found in take result for "
-                "segment {}",
-                column_name,
-                id_);
-            LogTakeFallback("retrieve",
-                            id_,
-                            size,
-                            ctx.unique_offsets.size(),
-                            take_field_ids.size(),
-                            fmt::format("missing column '{}'", column_name));
-            return false;
-        }
-        if (col->num_chunks() == 1) {
-            combined_arrays[fi] = col->chunk(0);
-        } else {
-            auto combined_result = arrow::Concatenate(col->chunks());
-            if (!combined_result.ok()) {
-                LOG_WARN("[TakeAPI] concatenate failed: {}",
-                         combined_result.status().ToString());
-                LogTakeFallback(
-                    "retrieve",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("concatenate failed: {}",
-                                combined_result.status().ToString()));
-                return false;
+    for (const auto& [position, name] : projection.fields) {
+        const auto field_id = plan->field_ids_[position];
+        auto& combined = combined_columns[name];
+        if (!combined) {
+            auto col = table->GetColumnByName(name);
+            if (!col || col->num_chunks() == 0) {
+                LOG_WARN(
+                    "[TakeAPI] column '{}' not found in take result for "
+                    "segment {}",
+                    name,
+                    id_);
+                return fallback(fmt::format("missing column '{}'", name));
             }
-            combined_arrays[fi] = *combined_result;
-        }
-        combined_columns.emplace(column_name, combined_arrays[fi]);
-    }
-
-    // Emit fields in plan->field_ids_ order so the positional index
-    // matches outputFieldsID in the Proxy's afterReduce.
-    for (auto field_id : plan->field_ids_) {
-        if (SystemProperty::Instance().IsSystem(field_id)) {
-            auto system_type =
-                SystemProperty::Instance().GetSystemFieldType(field_id);
-            FixedVector<int64_t> output(size);
-            milvus::OpContext op_ctx;
-            bulk_subscript(&op_ctx, system_type, offsets, size, output.data());
-            auto data_array = std::make_unique<DataArray>();
-            data_array->set_field_id(field_id.get());
-            data_array->set_type(milvus::proto::schema::DataType::Int64);
-            auto obj = data_array->mutable_scalars()->mutable_long_data();
-            auto data = reinterpret_cast<const int64_t*>(output.data());
-            obj->mutable_data()->Add(data, data + size);
-            fields_data->AddAllocated(data_array.release());
-            continue;
-        }
-
-        if (ignore_non_pk && !is_pk_field(field_id)) {
-            continue;
-        }
-
-        auto& field_meta = schema_snapshot->operator[](field_id);
-
-        // External virtual PK field (not manifest-stored, computed on the fly).
-        if (is_external_collection &&
-            !schema_snapshot->IsExternalManifestStoredField(field_id)) {
-            if (is_pk_field(field_id) &&
-                field_meta.get_data_type() == DataType::INT64) {
-                auto data_array = std::make_unique<DataArray>();
-                data_array->set_field_id(field_id.get());
-                data_array->set_type(milvus::proto::schema::DataType::Int64);
-                auto obj = data_array->mutable_scalars()->mutable_long_data();
-                for (int64_t i = 0; i < size; i++) {
-                    obj->add_data(GetVirtualPK(id_, offsets[i]));
+            if (col->num_chunks() == 1) {
+                combined = col->chunk(0);
+            } else {
+                auto result = arrow::Concatenate(col->chunks());
+                if (!result.ok()) {
+                    LOG_WARN("[TakeAPI] concatenate failed: {}",
+                             result.status().ToString());
+                    return fallback(fmt::format("concatenate failed: {}",
+                                                result.status().ToString()));
                 }
-                if (!ignore_non_pk) {
-                    fields_data->AddAllocated(data_array.release());
-                }
-                if (fill_ids) {
-                    auto int_ids = ids->mutable_int_id();
-                    for (int64_t i = 0; i < size; i++) {
-                        int_ids->add_data(GetVirtualPK(id_, offsets[i]));
-                    }
-                }
+                combined = *result;
             }
-            continue;
+            usage.AddColumn(*snapshot, field_id, *combined);
         }
 
-        // Convert from take() result
-        auto it = ext_field_idx.find(field_id.get());
-        if (it == ext_field_idx.end()) {
-            continue;
-        }
-        size_t fi = it->second;
-        auto arr = combined_arrays[fi];
-
-        // Normalize external arrow types to Milvus internal format.
-        if (is_external_collection) {
-            arr = storage::NormalizeExternalArrow(
-                arr, field_meta, take_column_names[fi]);
+        const auto& field_meta = schema[field_id];
+        auto arr = combined;
+        if (schema.is_external_collection()) {
+            arr = storage::NormalizeExternalArrow(arr, field_meta, name);
         }
 
         auto dynamic_field_names =
             ShouldProjectInternalTakeDynamicField(
-                *schema_snapshot, field_id, plan->target_dynamic_fields_)
+                schema, field_id, plan->target_dynamic_fields_)
                 ? &plan->target_dynamic_fields_
                 : nullptr;
         std::optional<TextLobReadContext> text_lob;
-        if (!is_external_collection &&
+        if (!schema.is_external_collection() &&
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
             if (path_it == snapshot->runtime->text_lob_paths.end()) {
-                LogTakeFallback(
-                    "retrieve",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("missing TEXT LOB path for field {}",
-                                field_id.get()));
-                results->clear_fields_data();
-                results->clear_ids();
-                return false;
+                return fallback(fmt::format(
+                    "missing TEXT LOB path for field {}", field_id.get()));
             }
             text_lob = TextLobReadContext{
-                &path_it->second, schema_snapshot->NeedsManifestKeyRetriever()};
+                &path_it->second,
+                snapshot->schema->NeedsManifestKeyRetriever()};
         }
         auto data_array = ArrowToDataArray(arr,
                                            field_meta,
@@ -10806,54 +10782,53 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                                            text_lob);
         if (!data_array) {
             LOG_WARN(
-                "[TakeAPI] unsupported data type {} for field '{}', "
-                "falling back",
+                "[TakeAPI] unsupported data type {} for field '{}', falling "
+                "back",
                 static_cast<int>(field_meta.get_data_type()),
-                take_column_names[fi]);
-            LogTakeFallback(
-                "retrieve",
-                id_,
-                size,
-                ctx.unique_offsets.size(),
-                take_field_ids.size(),
+                name);
+            return fallback(
                 fmt::format("unsupported data type {} for column '{}'",
                             static_cast<int>(field_meta.get_data_type()),
-                            take_column_names[fi]));
-            results->clear_fields_data();
-            results->clear_ids();
-            return false;
+                            name));
         }
         data_array->set_field_id(field_id.get());
+        taken[position] = std::move(data_array);
+    }
 
-        if (fill_ids && is_pk_field(field_id)) {
-            switch (field_meta.get_data_type()) {
-                case DataType::INT64: {
-                    auto int_ids = ids->mutable_int_id();
-                    auto& src_data = data_array->scalars().long_data();
-                    int_ids->mutable_data()->Add(src_data.data().begin(),
-                                                 src_data.data().end());
-                    break;
-                }
-                case DataType::VARCHAR: {
-                    auto str_ids = ids->mutable_str_id();
-                    auto& src_data = data_array->scalars().string_data();
-                    for (auto i = 0; i < src_data.data_size(); ++i) {
-                        *(str_ids->mutable_data()->Add()) = src_data.data(i);
-                    }
-                    break;
-                }
-                default: {
-                    ThrowInfo(DataTypeInvalid,
-                              fmt::format("unsupported datatype {}",
-                                          field_meta.get_data_type()));
-                }
+    // A synthetic external PK has no physical column in the manifest.
+    const auto pk = schema.get_primary_field_id();
+    if (schema.is_external_collection() && pk &&
+        !schema.IsExternalManifestStoredField(*pk) &&
+        schema[*pk].get_data_type() == DataType::INT64) {
+        for (size_t i = 0; i < plan->field_ids_.size(); ++i) {
+            if (plan->field_ids_[i] != *pk) {
+                continue;
             }
-        }
-
-        if (!ignore_non_pk) {
-            fields_data->AddAllocated(data_array.release());
+            auto data = std::make_unique<DataArray>();
+            data->set_field_id(pk->get());
+            data->set_type(proto::schema::DataType::Int64);
+            auto* values = data->mutable_scalars()->mutable_long_data();
+            for (int64_t row = 0; row < size; ++row) {
+                values->add_data(GetVirtualPK(id_, offsets[row]));
+            }
+            taken[i] = std::move(data);
         }
     }
+    combined_columns.clear();
+    table.reset();
+    FillRetrieveFields(read_snapshot,
+                       plan,
+                       *results,
+                       offsets,
+                       size,
+                       ignore_non_pk,
+                       fill_ids,
+                       op_ctx,
+                       std::move(taken));
+    results->set_scanned_remote_bytes(results->scanned_remote_bytes() +
+                                      usage.cost.scanned_remote_bytes);
+    results->set_scanned_total_bytes(results->scanned_total_bytes() +
+                                     usage.cost.scanned_total_bytes);
 
     LOG_DEBUG(
         "[TakeAPI] segment {} used take() for {} rows ({} unique), "
@@ -10861,7 +10836,7 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         id_,
         size,
         ctx.unique_offsets.size(),
-        take_field_ids.size(),
+        projection.fields.size(),
         take_elapsed_ms);
     return true;
 }
@@ -10879,61 +10854,25 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         snapshot = CapturePublishedState();
     }
     auto schema_snapshot = snapshot->schema;
-    if (size == 0 || !snapshot->load_info || !snapshot->use_take_for_output ||
-        !plan->take_for_output_allowed_) {
+    if (size == 0 || !plan->take_for_output_allowed_) {
         return false;
     }
     const bool is_external_collection =
         schema_snapshot->is_external_collection();
-
-    // Collect manifest-backed columns. Internal storage v2 uses field-id
-    // strings; external collections may use mapped source column names, while
-    // milvus-table source fields use field-id strings.
-    std::vector<FieldId> take_field_ids;
-    std::vector<const FieldMeta*> take_field_metas;
-    std::vector<std::string> take_column_names;
-    bool has_vector_output = false;
-    for (auto field_id : plan->target_entries_) {
-        auto& field_meta = schema_snapshot->operator[](field_id);
-        if (is_external_collection &&
-            !schema_snapshot->IsExternalManifestStoredField(field_id)) {
-            continue;
-        }
-        has_vector_output =
-            has_vector_output || IsVectorDataType(field_meta.get_data_type());
-        if (snapshot->load_info &&
-            !snapshot->load_info->HasManifestBinding(field_id)) {
-            return false;
-        }
-        auto column_name =
-            snapshot->load_info
-                ? snapshot->load_info->GetStorageColumnName(field_id)
-                : schema_snapshot->get_storage_column_name(field_id);
-        if (snapshot->load_info && snapshot->load_info->HasManifestPath() &&
-            !snapshot->load_info->HasManifestColumn(column_name)) {
-            // Default-filled historical columns have no remote projection.
-            // Use the regular output path for the entire request so no field
-            // disappears from the positional result schema.
-            return false;
-        }
-        take_field_ids.push_back(field_id);
-        take_field_metas.push_back(&field_meta);
-        take_column_names.push_back(std::move(column_name));
-    }
-    if (take_field_ids.empty()) {
+    const auto projection =
+        BuildTakeProjection(*snapshot, *schema_snapshot, plan->target_entries_);
+    if (projection.fields.empty()) {
         return false;
     }
-    auto needed_columns = GetStorageColumnNames(
-        schema_snapshot, take_field_ids, snapshot->load_info.get());
 
     auto ctx = BuildTakeContext(seg_offsets, size);
     if (SegcoreConfig::default_config().get_reject_remote_vector_output() &&
-        has_vector_output) {
+        projection.has_vectors) {
         LogTakeFallback("search",
                         id_,
                         size,
                         ctx.unique_offsets.size(),
-                        take_field_ids.size(),
+                        projection.fields.size(),
                         "reject remote vector output enabled");
         return false;
     }
@@ -10941,7 +10880,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     double take_elapsed_ms = 0;
     auto table = ExecuteTake(snapshot,
                              ctx.unique_offsets,
-                             needed_columns,
+                             projection.columns,
                              "search",
                              take_elapsed_ms,
                              op_ctx);
@@ -10950,7 +10889,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                         id_,
                         size,
                         ctx.unique_offsets.size(),
-                        take_field_ids.size(),
+                        projection.fields.size(),
                         "take returned no table");
         return false;
     }
@@ -10961,18 +10900,21 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     segcore::CheckCancellation(
         op_ctx, id_, "TryTakeForSearch(pre-arrow-convert)");
 
-    // Convert Arrow Table columns to DataArray and store in SearchResult
+    // Publish only after every conversion succeeds. A late fallback must
+    // release partial output and leave caller-owned fields untouched.
+    std::vector<std::pair<FieldId, std::unique_ptr<DataArray>>> taken;
+    taken.reserve(projection.fields.size());
+    TakeStorageUsage usage;
     // Cache raw parents only; each child needs its own normalization below.
     std::unordered_map<std::string, std::shared_ptr<arrow::Array>>
         combined_columns;
     std::unordered_map<std::string, size_t> remaining_column_uses;
-    for (const auto& name : take_column_names) {
-        ++remaining_column_uses[name];
+    for (const auto& field : projection.fields) {
+        ++remaining_column_uses[field.column];
     }
-    for (size_t fi = 0; fi < take_field_ids.size(); fi++) {
-        auto field_id = take_field_ids[fi];
-        auto& field_meta = *take_field_metas[fi];
-        auto column_name = take_column_names[fi];
+    for (const auto& [position, column_name] : projection.fields) {
+        auto field_id = plan->target_entries_[position];
+        const auto& field_meta = (*schema_snapshot)[field_id];
         auto col = table->GetColumnByName(column_name);
         if (!col || col->num_chunks() == 0) {
             LOG_WARN("[TakeAPI] search column '{}' not found for segment {}",
@@ -10982,7 +10924,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                             id_,
                             size,
                             ctx.unique_offsets.size(),
-                            take_field_ids.size(),
+                            projection.fields.size(),
                             fmt::format("missing column '{}'", column_name));
             return false;
         }
@@ -11001,7 +10943,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                     id_,
                     size,
                     ctx.unique_offsets.size(),
-                    take_field_ids.size(),
+                    projection.fields.size(),
                     fmt::format("concatenate failed: {}",
                                 combined_result.status().ToString()));
                 return false;
@@ -11013,6 +10955,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         } else {
             // Do not retain unique columns or parents whose last child is read.
             combined_columns.erase(column_name);
+            usage.AddColumn(*snapshot, field_id, *arr);
         }
 
         // Normalize external arrow types to Milvus internal format.
@@ -11035,10 +10978,9 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                     id_,
                     size,
                     ctx.unique_offsets.size(),
-                    take_field_ids.size(),
+                    projection.fields.size(),
                     fmt::format("missing TEXT LOB path for field {}",
                                 field_id.get()));
-                results.output_fields_data_.clear();
                 return false;
             }
             text_lob = TextLobReadContext{
@@ -11061,16 +11003,22 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 id_,
                 size,
                 ctx.unique_offsets.size(),
-                take_field_ids.size(),
+                projection.fields.size(),
                 fmt::format("unsupported data type {} for column '{}'",
                             static_cast<int>(field_meta.get_data_type()),
                             column_name));
-            results.output_fields_data_.clear();
             return false;
         }
         data_array->set_field_id(field_id.get());
-        results.output_fields_data_[field_id] = std::move(data_array);
+        taken.emplace_back(field_id, std::move(data_array));
     }
+    for (auto& [id, data] : taken) {
+        results.output_fields_data_[id] = std::move(data);
+    }
+    results.search_storage_cost_.scanned_remote_bytes +=
+        usage.cost.scanned_remote_bytes;
+    results.search_storage_cost_.scanned_total_bytes +=
+        usage.cost.scanned_total_bytes;
 
     LOG_DEBUG(
         "[TakeAPI] search: segment {} used take() for {} rows ({} unique), "
@@ -11078,7 +11026,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         id_,
         size,
         ctx.unique_offsets.size(),
-        take_field_ids.size(),
+        projection.fields.size(),
         take_elapsed_ms);
     return true;
 }

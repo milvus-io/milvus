@@ -419,11 +419,14 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 	if loadInfo == nil {
 		return
 	}
+	cfg := &paramtable.Get().QueryNodeCfg
 	if typeutil.IsExternalCollection(schema) {
-		loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.ExternalCollectionUseTakeForOutput.GetAsBool()
+		loadInfo.UseTakeForOutput = cfg.ExternalCollectionUseTakeForOutput.GetAsBool()
+		loadInfo.UseTakeForOutputVector = false
 		return
 	}
-	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
+	loadInfo.UseTakeForOutput = cfg.InternalCollectionUseTakeForOutputScalar.GetAsBool()
+	loadInfo.UseTakeForOutputVector = cfg.InternalCollectionUseTakeForOutputVector.GetAsBool()
 }
 
 func (loader *segmentLoader) unregister(segments ...*querypb.SegmentLoadInfo) {

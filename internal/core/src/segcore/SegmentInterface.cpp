@@ -670,43 +670,55 @@ SegmentInternalInterface::FillTargetEntryWithSnapshot(
         return;
     }
 
-    auto chunked = dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
-    auto pinned =
-        chunked ? ChunkedSegmentSealedImpl::ToPublishedState(snapshot)
-                : std::shared_ptr<
-                      const ChunkedSegmentSealedImpl::PublishedSegmentState>();
-
-    // Fast path: use take() API for eligible output fields.
-    // Use dynamic_cast to avoid adding new virtual methods (vtable layout
-    // change causes SIGSEGV in cgo boundary).
-    if (chunked) {
-        AssertInfo(pinned != nullptr, "sealed output requires a read snapshot");
+    if (auto* chunked = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
+        AssertInfo(snapshot != nullptr,
+                   "sealed output requires a read snapshot");
         if (chunked->TryTakeForRetrieve(plan,
                                         results,
                                         offsets,
                                         size,
                                         ignore_non_pk,
                                         fill_ids,
-                                        pinned,
+                                        snapshot,
                                         op_ctx)) {
             return;
         }
     }
+    FillRetrieveFields(snapshot,
+                       plan,
+                       *results,
+                       offsets,
+                       size,
+                       ignore_non_pk,
+                       fill_ids,
+                       op_ctx);
+}
 
-    auto fields_data = results->mutable_fields_data();
-    auto ids = results->mutable_ids();
+void
+SegmentInternalInterface::FillRetrieveFields(
+    const SegmentReadSnapshotPtr& snapshot,
+    const query::RetrievePlan* plan,
+    proto::segcore::RetrieveResults& results,
+    const int64_t* offsets,
+    int64_t size,
+    bool ignore_non_pk,
+    bool fill_ids,
+    milvus::OpContext* op_ctx,
+    std::vector<std::unique_ptr<DataArray>> taken) const {
+    auto fields_data = results.mutable_fields_data();
+    auto ids = results.mutable_ids();
     auto pk_field_id = plan->schema_->get_primary_field_id();
-
-    auto is_pk_field = [pk_field_id](const FieldId& field_id) -> bool {
-        return pk_field_id.has_value() && pk_field_id.value() == field_id;
+    auto requested = [&](FieldId id) {
+        return !ignore_non_pk || pk_field_id == id ||
+               SystemProperty::Instance().IsSystem(id);
     };
 
     std::vector<FieldId> field_ids;
     field_ids.reserve(plan->field_ids_.size());
-    for (auto field_id : plan->field_ids_) {
-        if (SystemProperty::Instance().IsSystem(field_id) || !ignore_non_pk ||
-            is_pk_field(field_id)) {
-            field_ids.push_back(field_id);
+    for (size_t i = 0; i < plan->field_ids_.size(); ++i) {
+        auto id = plan->field_ids_[i];
+        if (requested(id) && (taken.empty() || !taken[i])) {
+            field_ids.push_back(id);
         }
     }
 
@@ -757,22 +769,33 @@ SegmentInternalInterface::FillTargetEntryWithSnapshot(
     auto fetched_fields =
         FetchOutputFields(field_ids, get_segment_id(), op_ctx, fetch_one);
 
-    for (auto& fetched : fetched_fields) {
-        auto field_id = fetched.field_id;
-        auto& col = fetched.field_data;
-        results->set_scanned_remote_bytes(results->scanned_remote_bytes() +
-                                          fetched.scanned_remote_bytes);
-        results->set_scanned_total_bytes(results->scanned_total_bytes() +
-                                         fetched.scanned_total_bytes);
+    // FetchOutputFields preserves input order. Merge only after all reads
+    // succeed, keeping repeated fields and PK materialization positional.
+    auto next = fetched_fields.begin();
+    for (size_t i = 0; i < plan->field_ids_.size(); ++i) {
+        auto field_id = plan->field_ids_[i];
+        if (!requested(field_id)) {
+            continue;
+        }
+        std::unique_ptr<DataArray> col;
+        if (!taken.empty() && taken[i]) {
+            col = std::move(taken[i]);
+        } else {
+            col = std::move(next->field_data);
+            results.set_scanned_remote_bytes(results.scanned_remote_bytes() +
+                                             next->scanned_remote_bytes);
+            results.set_scanned_total_bytes(results.scanned_total_bytes() +
+                                            next->scanned_total_bytes);
+            ++next;
+        }
         if (SystemProperty::Instance().IsSystem(field_id)) {
             fields_data->AddAllocated(col.release());
             continue;
         }
 
         auto& field_meta = plan->schema_->operator[](field_id);
-        if (fill_ids && is_pk_field(field_id)) {
-            // fill_ids should be true when the first Retrieve was called. The reduce phase depends on the ids to do
-            // merge-sort.
+        if (fill_ids && pk_field_id == field_id) {
+            // Reduction needs IDs for merge-sort.
             auto col_data = col.get();
             switch (field_meta.get_data_type()) {
                 case DataType::INT64: {

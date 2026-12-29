@@ -531,7 +531,8 @@ func (p *commonConfig) TalonNamespace() string {
 		namespaceType = "Tiered"
 	}
 	caseMode := "meta"
-	if p.StorageTalonEnabledStages.GetAsUint32() == common.TalonStagesAll {
+	// Take reads file contents, so it shares the data namespace with all.
+	if p.StorageTalonEnabledStages.GetAsUint32()&common.TalonStageTake != 0 {
 		caseMode = "all"
 	}
 	return strings.Join([]string{clusterID, namespaceType, caseMode}, "-")
@@ -571,7 +572,7 @@ To share a Pulsar instance among multiple Milvus instances, consider changing th
 		Version:      "3.0.1",
 		DefaultValue: "",
 		Forbidden:    true,
-		Doc:          "Cloud cluster ID. Leave empty to use Talon's default namespace. Otherwise Talon uses <clusterId>-<type>-<case-mode>, with all for enabledStages=all and meta for manifest, load_open, or both.",
+		Doc:          "Cloud cluster ID. Leave empty to use Talon's default namespace. Otherwise Talon uses <clusterId>-<type>-<case-mode>, with all when take is enabled (including enabledStages=all) and meta for metadata-only stages.",
 		Export:       true,
 	}
 	p.CloudClusterID.Init(base.mgr)
@@ -1626,7 +1627,7 @@ Rows whose child elements are all null are always promoted to row-level null for
 		Version:      "3.0.1",
 		DefaultValue: "all",
 		Forbidden:    true,
-		Doc:          "Comma-separated Talon read stages: all preserves unrestricted routing; load_open enables QueryNode milvus-storage reader-open metadata, including footers; manifest enables QueryNode segment-manifest reads during load. Combine load_open,manifest to enable both. Other reads use origin storage when stages are restricted. Cannot combine all with other stages. Requires a restart.",
+		Doc:          "Talon read stages. Use all for unrestricted routing, or combine load_open (reader-open metadata), manifest (segment manifests during load) and take (QueryNode take() for any output field). Other reads use origin storage with a restricted list. Requires a restart.",
 		Formatter: func(value string) string {
 			mask, ok := common.ParseTalonEnabledStages(value)
 			if !ok {
@@ -4794,12 +4795,13 @@ type queryNodeConfig struct {
 	PartialResultRequiredDataRatio ParamItem `refreshable:"true"`
 
 	// output fields take
-	InternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
-	ExternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
-	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
-	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
-	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
-	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
+	InternalCollectionUseTakeForOutputScalar ParamItem `refreshable:"true"`
+	InternalCollectionUseTakeForOutputVector ParamItem `refreshable:"true"`
+	ExternalCollectionUseTakeForOutput       ParamItem `refreshable:"true"`
+	TakeForOutputResultCountLimit            ParamItem `refreshable:"true"`
+	ExternalCollectionSamplePerSegment       ParamItem `refreshable:"true"`
+	ExternalCollectionSampleRows             ParamItem `refreshable:"true"`
+	ExternalCollectionRawDataFactor          ParamItem `refreshable:"true"`
 }
 
 func formatDurationWithMillisecondFallback(v string) string {
@@ -6476,14 +6478,30 @@ user-task-polling:
 	}
 	p.PartialResultRequiredDataRatio.Init(base.mgr)
 
-	p.InternalCollectionUseTakeForOutput = ParamItem{
-		Key:          "queryNode.internalCollection.useTakeForOutput",
-		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          `When true, use take() API to fetch output fields from internal storage instead of bulk_subscript`,
-		Export:       false,
+	// The deprecated useTakeForOutput controlled both field types. ParamItem
+	// tries fallbacks for the raw default too, so keep it empty to let an
+	// explicit false override a legacy true.
+	initInternalTake := func(item *ParamItem, key, doc string) {
+		*item = ParamItem{
+			Key:          key,
+			Version:      "3.0.0",
+			DefaultValue: "",
+			FallbackKeys: []string{"queryNode.internalCollection.useTakeForOutput"},
+			Formatter: func(value string) string {
+				if value == "" {
+					return "false"
+				}
+				return value
+			},
+			Doc:    doc,
+			Export: false,
+		}
+		item.Init(base.mgr)
 	}
-	p.InternalCollectionUseTakeForOutput.Init(base.mgr)
+	initInternalTake(&p.InternalCollectionUseTakeForOutputScalar, "queryNode.internalCollection.useTakeForOutputScalar",
+		"Allow take() for internal scalar output fields, including primary keys. Defaults to false. Applied on segment load or reopen.")
+	initInternalTake(&p.InternalCollectionUseTakeForOutputVector, "queryNode.internalCollection.useTakeForOutputVector",
+		"Allow take() for internal vector output fields. Defaults to false. Applied on segment load or reopen.")
 
 	p.ExternalCollectionUseTakeForOutput = ParamItem{
 		Key:          "queryNode.externalCollection.useTakeForOutput",

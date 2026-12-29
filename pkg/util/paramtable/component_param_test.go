@@ -435,6 +435,40 @@ func TestMembershipFilterSizeFallbackKeys(t *testing.T) {
 	})
 }
 
+func TestComponentParam_InternalCollectionTakeFallback(t *testing.T) {
+	const legacyKey = "queryNode.internalCollection.useTakeForOutput"
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	scalar := &params.QueryNodeCfg.InternalCollectionUseTakeForOutputScalar
+	vector := &params.QueryNodeCfg.InternalCollectionUseTakeForOutputVector
+	require.Equal(t, "queryNode.internalCollection.useTakeForOutputScalar", scalar.Key)
+	require.Equal(t, "queryNode.internalCollection.useTakeForOutputVector", vector.Key)
+	require.Equal(t, "false", scalar.GetValue())
+	require.Equal(t, "false", vector.GetValue())
+
+	check := func(wantScalar, wantVector bool) {
+		t.Helper()
+		require.Equal(t, wantScalar, scalar.GetAsBool())
+		require.Equal(t, wantVector, vector.GetAsBool())
+	}
+	check(false, false)
+	require.NoError(t, params.Save(legacyKey, "true"))
+	check(true, true)
+	require.NoError(t, params.Save(scalar.Key, "false"))
+	check(false, true)
+	require.NoError(t, params.Save(vector.Key, "false"))
+	check(false, false)
+	require.NoError(t, params.Reset(scalar.Key))
+	check(true, false)
+	require.NoError(t, params.Save(vector.Key, ""))
+	check(true, true)
+	require.NoError(t, params.Save(legacyKey, "false"))
+	check(false, false)
+	require.NoError(t, params.Save(vector.Key, "true"))
+	check(false, true)
+	require.True(t, params.QueryNodeCfg.ExternalCollectionUseTakeForOutput.GetAsBool())
+}
+
 func TestComponentParam_StorageTalonParams(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
@@ -484,7 +518,7 @@ func TestComponentParam_StorageTalonEnabledStages(t *testing.T) {
 		for _, tc := range []struct {
 			stages string
 			mask   uint32
-		}{{"load_open", 1}, {"manifest", 2}, {"load_open, manifest", 3}} {
+		}{{"load_open", 1}, {"manifest", 2}, {"load_open, manifest", 3}, {"take", 4}, {"load_open, manifest, take", 7}} {
 			t.Run(tc.stages, func(t *testing.T) {
 				dir := t.TempDir()
 				t.Setenv("MILVUSCONF", dir)
@@ -509,6 +543,9 @@ func TestComponentParam_StorageTalonEnabledStages(t *testing.T) {
 		{name: "repeated", stages: "load_open,load_open", mask: 1, suffix: "meta"},
 		{name: "manifest", stages: "manifest", mask: 2, suffix: "meta"},
 		{name: "combined", stages: "load_open,manifest", mask: 3, suffix: "meta"},
+		{name: "take", stages: "take", mask: 4, suffix: "all"},
+		{name: "take_with_manifest", stages: "manifest, take", mask: 6, suffix: "all"},
+		{name: "all_named", stages: "take,manifest,load_open", mask: 7, suffix: "all"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
@@ -1229,9 +1266,15 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.PartialResultRequiredDataRatio.Key, "0.8")
 		assert.Equal(t, 0.8, Params.PartialResultRequiredDataRatio.GetAsFloat())
 
-		assert.False(t, Params.InternalCollectionUseTakeForOutput.GetAsBool())
-		params.Save(Params.InternalCollectionUseTakeForOutput.Key, "true")
-		assert.True(t, Params.InternalCollectionUseTakeForOutput.GetAsBool())
+		assert.False(t, Params.InternalCollectionUseTakeForOutputScalar.GetAsBool())
+		params.Save(Params.InternalCollectionUseTakeForOutputScalar.Key, "true")
+		assert.True(t, Params.InternalCollectionUseTakeForOutputScalar.GetAsBool())
+		assert.False(t, Params.InternalCollectionUseTakeForOutputVector.GetAsBool())
+		params.Reset(Params.InternalCollectionUseTakeForOutputScalar.Key)
+		params.Save(Params.InternalCollectionUseTakeForOutputVector.Key, "true")
+		assert.False(t, Params.InternalCollectionUseTakeForOutputScalar.GetAsBool())
+		assert.True(t, Params.InternalCollectionUseTakeForOutputVector.GetAsBool())
+		params.Reset(Params.InternalCollectionUseTakeForOutputVector.Key)
 		assert.True(t, Params.ExternalCollectionUseTakeForOutput.GetAsBool())
 		params.Save(Params.ExternalCollectionUseTakeForOutput.Key, "false")
 		assert.False(t, Params.ExternalCollectionUseTakeForOutput.GetAsBool())
