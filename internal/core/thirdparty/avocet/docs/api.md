@@ -100,7 +100,7 @@ of both maps.
 Each family chooses its own `Writer::Config`. The inverted writer uses
 `InvertedBuildConfig`. Other families can define different settings.
 
-[`avocet/config.h`](../include/avocet/config.h) · Used by [Create](#create)
+[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · Used by [Create](#create)
 
 | Field | Contract |
 | --- | --- |
