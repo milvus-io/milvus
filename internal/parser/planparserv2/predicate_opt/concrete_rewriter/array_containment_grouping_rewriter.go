@@ -46,7 +46,7 @@ func (r *ArrayContainmentGroupingRewriter) RewriteLogical(node *expressions.Logi
 	if err != nil {
 		return absent, err
 	}
-	result, err := groupContainments(rebuilt, rebuilt.Children(), kinds)
+	result, err := groupContainments(rebuilt, node.Operator(), kinds)
 	if err != nil {
 		return absent, err
 	}
@@ -73,7 +73,8 @@ type containmentGrouping struct {
 // Prepares independent groups per kind in first-occurrence order; any error prevents partial publication.
 // For example, [contains(a, 1), flag, contains(a, 2)] under OR becomes
 // [contains_any(a, [1, 2]), flag], because flag matches no kind and keeps its position.
-func groupContainments(source expressions.Expression, operands []expressions.Expression, kinds []containmentGrouping) (expressions.Expression, error) {
+func groupContainments(source expressions.Expression, operator expressions.LogicalOperator, kinds []containmentGrouping) (expressions.Expression, error) {
+	operands := source.Children()
 	type collectedGroup struct {
 		kind    int
 		members []*arrayContainment
@@ -137,7 +138,7 @@ func groupContainments(source expressions.Expression, operands []expressions.Exp
 	}
 	result := retained[0]
 	if len(retained) > 1 {
-		result = expressions.NewLogicalExpression(expressions.And, retained)
+		result = expressions.NewLogicalExpression(operator, retained)
 	}
 	// Type guard → changed result Type falls back to source.
 	if !result.Type().Equal(source.Type()) {
