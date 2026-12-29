@@ -20,9 +20,12 @@ package transformlogbuffer
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -1149,4 +1152,360 @@ func TestBufferSplitSourceV3AndV4BoundBeforeTargetPreparePreservesV3Range(t *tes
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected parent p0 stream to close once V1 guard and pending reg1 are released")
 	}
+}
+
+// callbackLockedStream models EventStream.recvLoop + checkpointEventHandler.mu:
+// delivering any event holds streamLock across Handler.Handle, and closing any
+// subscription on the same physical stream acquires streamLock (so synchronous
+// sub.Close() from inside Handle deadlocks deterministically).
+type callbackLockedStream struct {
+	*fakeStream
+	streamLock sync.Mutex
+	subsMu     sync.Mutex
+	subs       []*callbackLockedSub
+}
+
+type callbackLockedSub struct {
+	stream   *callbackLockedStream
+	id       int64
+	vchannel string
+	handler  wal.TransformLogEventHandler
+	closed   atomic.Bool
+}
+
+func (s *callbackLockedSub) ID() int64        { return s.id }
+func (s *callbackLockedSub) VChannel() string { return s.vchannel }
+func (s *callbackLockedSub) Close() error {
+	s.stream.streamLock.Lock()
+	defer s.stream.streamLock.Unlock()
+	s.closed.Store(true)
+	return nil
+}
+
+func (s *callbackLockedSub) deliver(ev wal.TransformLogStreamEvent) {
+	s.stream.streamLock.Lock()
+	defer s.stream.streamLock.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	s.handler.Handle(ev)
+}
+
+func (s *callbackLockedStream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
+	raw, err := s.fakeStream.Subscribe(ctx, opt)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &callbackLockedSub{
+		stream:   s,
+		id:       raw.ID(),
+		vchannel: opt.VChannel,
+		handler:  opt.Handler,
+	}
+	s.subsMu.Lock()
+	s.subs = append(s.subs, wrapped)
+	s.subsMu.Unlock()
+	return wrapped, nil
+}
+
+func (s *callbackLockedStream) subAt(idx int) *callbackLockedSub {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	return s.subs[idx]
+}
+
+type callbackLockStreamManager struct {
+	mu      sync.Mutex
+	streams map[string]*callbackLockedStream
+}
+
+func newCallbackLockStreamManager() *callbackLockStreamManager {
+	return &callbackLockStreamManager{streams: make(map[string]*callbackLockedStream)}
+}
+
+func (m *callbackLockStreamManager) AcquireStream(_ context.Context, pchannel string) (wal.TransformLogStream, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.streams[pchannel]
+	if st == nil {
+		st = &callbackLockedStream{fakeStream: newFakeStream()}
+		m.streams[pchannel] = st
+	}
+	return st, nil
+}
+
+func (m *callbackLockStreamManager) stream(pchannel string) *callbackLockedStream {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.streams[pchannel]
+}
+
+func TestBufferSplitSourceApplyFailureInCallbackDoesNotDeadlockSubscriptionClose(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("source_entry_at_switch_timetick_with_failing_apply", func(t *testing.T) {
+		mgr := newCallbackLockStreamManager()
+		buf := New(mgr, 2)
+		defer buf.Close()
+
+		srcVC := "p0_17v0"
+		tgtVC := "p1_17v1"
+
+		prewarmGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		defer prewarmGuard.Release()
+		_, err = prewarmGuard.Prepare(ctx)
+		require.NoError(t, err)
+
+		srcSub := mgr.stream("p0").subAt(0)
+		seg := &fakeSegment{id: 1701, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+		reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+		require.NoError(t, err)
+		defer reg.Unregister()
+
+		// Move seg into sourceLive.
+		srcSub.deliver(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
+		require.NoError(t, reg.WaitCatchup(ctx))
+
+		// Bind cutover with switchTick = 50 while seg is in sourceLive.
+		cutoverGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 50,
+		}))
+		require.NoError(t, err)
+		defer cutoverGuard.Release()
+
+		// Inject apply error and deliver source entry at ts == switchTimeTick (50).
+		seg.mu.Lock()
+		seg.err = errors.New("apply failed at switch timetick")
+		seg.mu.Unlock()
+
+		delivered := make(chan struct{})
+		go func() {
+			srcSub.deliver(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 50}})
+			close(delivered)
+		}()
+
+		select {
+		case <-delivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onSourceEntry deadlocked closing source subscription on stream callback goroutine")
+		}
+
+		require.Eventually(t, func() bool {
+			return srcSub.closed.Load()
+		}, 2*time.Second, time.Millisecond)
+		select {
+		case <-mgr.stream("p0").Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected parent p0 stream to close asynchronously after finishing Stage 1")
+		}
+	})
+
+	t.Run("same_pchannel_stage2_apply_failure_finishes_source_asynchronously", func(t *testing.T) {
+		mgr := newCallbackLockStreamManager()
+		buf := New(mgr, 2)
+		defer buf.Close()
+
+		// Both source and target share physical stream "p0".
+		srcVC := "p0_18v0"
+		tgtVC := "p0_18v1"
+
+		v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		_, err = v1Guard.Prepare(ctx)
+		require.NoError(t, err)
+		srcSub := mgr.stream("p0").subAt(0)
+
+		v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+		require.NoError(t, err)
+		defer v3Guard.Release()
+		_, err = v3Guard.Prepare(ctx)
+		require.NoError(t, err)
+		tgtSub := mgr.stream("p0").subAt(1)
+
+		seg3 := &fakeSegment{id: 1801, vchannel: tgtVC, partitionID: 1, startAfter: 60}
+		reg3, err := buf.RegisterSegment(ctx, tgtVC, seg3)
+		require.NoError(t, err)
+		defer reg3.Unregister()
+		tgtSub.deliver(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 65}})
+		require.NoError(t, reg3.WaitCatchup(ctx))
+
+		// Keep retentionStart pinned below postDrainStart (60) via a Stage-2 pending
+		// registration whose startFrom=20 (after forcing sourceDone=false with V1 released
+		// by placing a pending pin at 20 before releasing V1).
+		segPin := &fakeSegment{id: 1802, vchannel: tgtVC, partitionID: 1, startAfter: 20}
+		regPin, err := buf.RegisterSegment(ctx, tgtVC, segPin)
+		require.NoError(t, err)
+		defer regPin.Unregister()
+		v1Guard.Release()
+
+		// Remove regPin under vb.mu just before delivering Stage-2 entry on p0 where seg3.apply fails,
+		// so removeRegistration(reg3, true) inside onStreamEntry observes retentionStart >= 60 and
+		// closes srcSub on the SAME p0 callbackLockedStream.
+		vb := buf.channels[tgtVC]
+		vb.mu.Lock()
+		delete(vb.pending, regPin.(*registration))
+		vb.mu.Unlock()
+
+		seg3.mu.Lock()
+		seg3.err = errors.New("stage-2 apply failed")
+		seg3.mu.Unlock()
+
+		delivered := make(chan struct{})
+		go func() {
+			tgtSub.deliver(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 70}})
+			close(delivered)
+		}()
+
+		select {
+		case <-delivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onStreamEntry deadlocked closing same-pchannel source subscription on callback goroutine")
+		}
+		require.Eventually(t, func() bool {
+			return srcSub.closed.Load()
+		}, 2*time.Second, time.Millisecond)
+	})
+}
+
+func TestBufferSplitSourceBindEarlierViewWithoutPrepareAutoResubscribesStage2(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("earlier_post_drain_v3_released_without_prepare", func(t *testing.T) {
+		mgr := newFakeStreamManager()
+		buf := New(mgr, 2)
+		defer buf.Close()
+
+		srcVC := "p0_19v0"
+		tgtVC := "p1_19v1"
+
+		// 1. Retain V1 (start=30, switch=0) on Stage 1.
+		v1Guard, err := buf.Bind(splitQueryView(tgtVC, 30, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		defer v1Guard.Release()
+		_, err = v1Guard.Prepare(ctx)
+		require.NoError(t, err)
+
+		// 2. V4 (start=90, post-drain) prepares Stage 2 at 90 and serves live deletes.
+		v4Guard, err := buf.Bind(splitQueryView(tgtVC, 90, nil))
+		require.NoError(t, err)
+		defer v4Guard.Release()
+		_, err = v4Guard.Prepare(ctx)
+		require.NoError(t, err)
+
+		tgtStream := mgr.stream("p1")
+		require.NotNil(t, tgtStream)
+		tgtStream.mu.Lock()
+		require.Len(t, tgtStream.subscriptions, 1)
+		require.EqualValues(t, 90, tgtStream.subscriptions[0].StartAfterTimeTick)
+		oldHandler := tgtStream.subscriptions[0].Handler
+		tgtStream.mu.Unlock()
+
+		seg4 := &fakeSegment{id: 1904, vchannel: tgtVC, partitionID: 1, startAfter: 90}
+		reg4, err := buf.RegisterSegment(ctx, tgtVC, seg4)
+		require.NoError(t, err)
+		defer reg4.Unregister()
+
+		oldHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 95}})
+		oldHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 100}})
+		require.NoError(t, reg4.WaitCatchup(ctx))
+		require.NoError(t, v4Guard.WaitTransformVisible(ctx, 100))
+		require.Equal(t, []uint64{95}, seg4.appliedTicks())
+
+		// 3. Earlier post-drain V3 (start=60) binds and immediately releases WITHOUT calling Prepare!
+		v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+		require.NoError(t, err)
+		v3Guard.Release()
+
+		// Buffer must automatically resubscribe Stage 2 from 60 without waiting for V3.Prepare().
+		require.Eventually(t, func() bool {
+			tgtStream.mu.Lock()
+			defer tgtStream.mu.Unlock()
+			return len(tgtStream.subscriptions) == 2
+		}, 2*time.Second, time.Millisecond)
+
+		tgtStream.mu.Lock()
+		require.EqualValues(t, 60, tgtStream.subscriptions[1].StartAfterTimeTick)
+		newHandler := tgtStream.subscriptions[1].Handler
+		tgtStream.mu.Unlock()
+
+		// Deliver replay + new entry > 100 on replacement subscription; V4 keeps receiving deletes and advancing visibility.
+		newHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 70}})
+		newHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 95}})
+		newHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 115}})
+		newHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 120}})
+
+		require.NoError(t, v4Guard.WaitTransformVisible(ctx, 120))
+		require.Equal(t, []uint64{95, 115}, seg4.appliedTicks())
+	})
+
+	t.Run("cutover_v2_released_without_prepare_while_v4_serving", func(t *testing.T) {
+		mgr := newFakeStreamManager()
+		buf := New(mgr, 2)
+		defer buf.Close()
+
+		srcVC := "p0_20v0"
+		tgtVC := "p1_20v1"
+
+		v1Guard, err := buf.Bind(splitQueryView(tgtVC, 30, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		defer v1Guard.Release()
+		_, err = v1Guard.Prepare(ctx)
+		require.NoError(t, err)
+
+		v4Guard, err := buf.Bind(splitQueryView(tgtVC, 90, nil))
+		require.NoError(t, err)
+		defer v4Guard.Release()
+		_, err = v4Guard.Prepare(ctx)
+		require.NoError(t, err)
+
+		tgtStream := mgr.stream("p1")
+		tgtStream.mu.Lock()
+		oldHandler := tgtStream.subscriptions[0].Handler
+		tgtStream.mu.Unlock()
+
+		seg4 := &fakeSegment{id: 2004, vchannel: tgtVC, partitionID: 1, startAfter: 90}
+		reg4, err := buf.RegisterSegment(ctx, tgtVC, seg4)
+		require.NoError(t, err)
+		defer reg4.Unregister()
+		oldHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 100}})
+		require.NoError(t, reg4.WaitCatchup(ctx))
+
+		// Cutover V2 (switchTick=50 < 90) binds and releases WITHOUT calling Prepare.
+		v2Guard, err := buf.Bind(splitQueryView(tgtVC, 30, &viewpb.SplitSource{
+			ParentVchannel: srcVC,
+			SwitchTimetick: 50,
+		}))
+		require.NoError(t, err)
+		v2Guard.Release()
+
+		require.Eventually(t, func() bool {
+			tgtStream.mu.Lock()
+			defer tgtStream.mu.Unlock()
+			return len(tgtStream.subscriptions) == 2
+		}, 2*time.Second, time.Millisecond)
+
+		tgtStream.mu.Lock()
+		require.EqualValues(t, 50, tgtStream.subscriptions[1].StartAfterTimeTick)
+		newHandler := tgtStream.subscriptions[1].Handler
+		tgtStream.mu.Unlock()
+
+		newHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 115}})
+		newHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 120}})
+		require.NoError(t, v4Guard.WaitTransformVisible(ctx, 120))
+		require.Equal(t, []uint64{115}, seg4.appliedTicks())
+	})
 }
