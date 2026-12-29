@@ -97,14 +97,16 @@ class TextColumnCache {
     std::shared_ptr<CachedTextLobReader>
     GetOrCreateReader(const std::string& lob_base_path,
                       std::shared_ptr<arrow::fs::FileSystem> fs,
-                      const milvus_storage::api::Properties& properties);
+                      const milvus_storage::api::Properties& properties,
+                      milvus_storage::KeyRetriever key_retriever = nullptr);
 
     std::vector<std::string>
-    ReadBatch(const std::string& lob_base_path,
-              std::shared_ptr<arrow::fs::FileSystem> fs,
-              const milvus_storage::api::Properties& properties,
-              const std::vector<milvus_storage::lob_column::EncodedRef>&
-                  encoded_refs);
+    ReadBatch(
+        const std::string& lob_base_path,
+        std::shared_ptr<arrow::fs::FileSystem> fs,
+        const milvus_storage::api::Properties& properties,
+        const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     // Read multiple texts directly into destination (zero-copy optimization)
     // Parameters:
@@ -119,7 +121,8 @@ class TextColumnCache {
         std::shared_ptr<arrow::fs::FileSystem> fs,
         const milvus_storage::api::Properties& properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
-        google::protobuf::RepeatedPtrField<std::string>* dst);
+        google::protobuf::RepeatedPtrField<std::string>* dst,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     void
     Clear();
@@ -128,7 +131,7 @@ class TextColumnCache {
     TextColumnCacheConfig config_;
     TextLobReaderFactory reader_factory_;
 
-    // Key: lob_base_path
+    // Key: key retriever presence and lob_base_path
     // Value: LobColumnReader and its per-reader lock.
     mutable std::mutex reader_cache_mutex_;
     milvus_storage::LRUCache<std::string, std::shared_ptr<CachedTextLobReader>>

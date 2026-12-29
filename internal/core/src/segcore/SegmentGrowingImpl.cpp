@@ -2258,11 +2258,14 @@ SegmentGrowingImpl::bulk_subscript_text_impl(FieldId field_id,
             resolved.Add();
         }
         auto& cache = GetGlobalTextColumnCache();
-        cache.ReadBatchInto(text_lob_paths_.at(field_id),
-                            fs,
-                            *properties,
-                            encoded_refs,
-                            &resolved);
+        auto schema = get_schema_snapshot();
+        cache.ReadBatchInto(
+            text_lob_paths_.at(field_id),
+            fs,
+            *properties,
+            encoded_refs,
+            &resolved,
+            storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
         for (size_t j = 0; j < loaded_indices.size(); ++j) {
             set_output(loaded_indices[j], std::move(*resolved.Mutable(j)));
         }
@@ -3009,6 +3012,8 @@ SegmentGrowingImpl::BuildTextIndexFromTextLobRefs(
     auto fs = milvus::segcore::GetDefaultArrowFileSystem();
     auto& cache = GetGlobalTextColumnCache();
     const auto& lob_base_path = text_lob_paths_.at(field_id);
+    auto key_retriever = storage::MakeManifestKeyRetriever(
+        get_schema_snapshot()->has_encryption_zone());
 
     auto pinned = GetTextIndex(nullptr, field_id);
     auto index = pinned.get();
@@ -3048,8 +3053,11 @@ SegmentGrowingImpl::BuildTextIndexFromTextLobRefs(
             }
 
             if (!encoded_refs.empty()) {
-                auto texts = cache.ReadBatch(
-                    lob_base_path, fs, *properties, encoded_refs);
+                auto texts = cache.ReadBatch(lob_base_path,
+                                             fs,
+                                             *properties,
+                                             encoded_refs,
+                                             key_retriever);
                 AssertInfo(
                     texts.size() == pending_indices.size(),
                     "TEXT LOB batch read returned inconsistent result size, "
