@@ -2650,7 +2650,9 @@ class TestVectorlessCompaction(VectorlessTestBase):
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
     @staticmethod
-    def _check_manual_plans(plans, job, identity):
+    def _check_manual_plans(plans, job, identity, inputs):
+        # A task and its output can agree on the same wrong channel. Anchor both to the original inputs.
+        channels = {seg.segment_id: seg.insert_channel for seg in inputs}
         sources, targets = set(), set()
         for plan in plans:
             TestVectorlessCompaction._check_plan_segments(plan)
@@ -2658,6 +2660,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
             assert plan.compaction_type.name == "MixCompaction", plan
             assert (plan.collection_id, plan.partition_id) == identity, plan
             assert plan.sources and sources.isdisjoint(plan.sources), plans
+            assert plan.channel and all(channels.get(sid) == plan.channel for sid in plan.sources), plan
             sources.update(plan.sources)
             assert plan.targets and targets.isdisjoint(plan.targets), plans
             targets.update(plan.targets)
@@ -2774,7 +2777,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
                 break
             time.sleep(0.2)
         plans = TestVectorlessCompaction._completed_plans(client, job, deadline=deadline)
-        sources, targets = self._check_manual_plans(plans, job, identity)
+        sources, targets = self._check_manual_plans(plans, job, identity, before)
         assert any(len(plan.sources) >= 2 for plan in plans), (job, plans)
         assert sources <= sources_before and targets.isdisjoint(sources_before), (before, plans)
         deadline = time.monotonic() + 120

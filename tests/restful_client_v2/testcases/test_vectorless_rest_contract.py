@@ -249,7 +249,9 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
         assert plan.plan_id > 0 and plan.trigger_id == job and plan.collection_id == collection_id, plan
         assert plan.compaction_type.name == "MixCompaction" and plan.partition_id > 0 and plan.channel, plan
         assert plan.state.name in {"Completed", "Cleaned"} and not plan.failure_reason, plan
-        assert len(plan.sources) >= 2 and plan.targets and plan.target == plan.targets[0], plan
+        # A delete adds no L1 segment. A single-source rewrite must consume the previous Mix output.
+        assert len(plan.sources) >= 2 or (len(plan.sources) == 1 and set(plan.sources) == merge_targets), plan
+        assert plan.targets and plan.target == plan.targets[0], plan
         for ids, seen in ((plan.sources, sources), (plan.targets, targets)):
             assert len(set(ids)) == len(ids) and seen.isdisjoint(ids) and min(ids) > 0, plan
             seen.update(ids)
