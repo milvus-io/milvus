@@ -6,20 +6,15 @@ import (
 	"time"
 )
 
-type (
-	mirrorRaceKey     struct{}
-	mirrorDeadlineKey struct{}
-)
-
 // raceMirror publishes the first successful branch. Only the optional target
 // may outlive the foreground request, bounded by the timeout supplied by SN.
 func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
-	target := source.mirror.prepare(source.routing)
+	target := source.mirror.prepare(dispatchOptions{scope: source.opts.scope, clonePayload: true})
 	timeout := time.Duration(source.warmupTimeoutMs) * time.Millisecond
 	// Both plans can borrow the same payload bytes after restoration.
-	ctx = context.WithValue(ctx, mirrorRaceKey{}, true)
+	source.opts.clonePayload = true
 	primaryCtx, cancelPrimary := context.WithCancel(ctx)
 	defer cancelPrimary()
 	mirrorCtx, cancelMirror := context.WithCancel(context.WithoutCancel(ctx))
@@ -44,7 +39,7 @@ func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 	var foreground atomic.Pointer[time.Time]
 	if deadline, ok := ctx.Deadline(); ok {
 		foreground.Store(&deadline)
-		mirrorCtx = context.WithValue(mirrorCtx, mirrorDeadlineKey{}, &foreground)
+		target.opts.mirrorDeadline = &foreground
 	}
 	// Buffered results let a canceled loser exit independently after the winner returns.
 	type completion struct {

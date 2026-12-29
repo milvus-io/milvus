@@ -228,7 +228,6 @@ func TestLegacyShardSearchReductionPreservesEmptyWorkerFeatureBits(t *testing.T)
 }
 
 func TestLegacyShardSearchCollectorMaxOutputSizeWorkerSplitParity(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}}

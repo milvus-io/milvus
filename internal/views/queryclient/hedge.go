@@ -16,8 +16,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type pendingQNKey struct{}
-
 type overtakenCall struct {
 	nodeID int64
 	start  time.Time
@@ -95,7 +93,7 @@ func (s *shardViewQueryClient) selectHedge(ctx context.Context, r *shardRetrySta
 		return nil
 	}
 	unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-	_, routing := s.breaker.begin(ctx, r.key.vchannel, unavailable, changed)
+	routing := s.breaker.begin(ctx, r.key.vchannel, unavailable, changed)
 	pick, ok := s.selector.Select(ctx, r.resolved, RouteFilter{
 		selection:        cfg,
 		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, routing.constraints),
@@ -120,7 +118,7 @@ func (s *shardViewQueryClient) selectHedge(ctx context.Context, r *shardRetrySta
 	r.tried[pick.Primary.key()] = struct{}{}
 	r.replicas[pick.Primary.ShardID.ReplicaID] = struct{}{}
 	countHedge("sent")
-	return pick.Primary.prepareAttempt(routing, r.key.collectionID, true)
+	return pick.Primary.prepareAttempt(routing, qnScope{r.key.collectionID, cfg.Decay}, true)
 }
 
 func (s *shardViewQueryClient) recordOvertaken(ctx context.Context, id int64, tracker *pendingQNTracker, now time.Time, decay time.Duration) {
@@ -147,8 +145,9 @@ func raceQN[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetrySt
 		Delay: max(cfg.HedgeMinDelay, p99),
 		Prepare: func(branch context.Context, i int) func() (T, error) {
 			if i == 0 {
-				branch = context.WithValue(branch, pendingQNKey{}, tracker)
+				primary.opts.pending = tracker
 			}
+			shards[i].opts.clonePayload = true
 			return prepare(branch, i, shards[i])
 		},
 		Admit: func(finished func() bool) bool {
@@ -185,19 +184,15 @@ func runHedge[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetry
 	defer func() {
 		for i := range failures {
 			for _, failure := range failures[i].take() {
-				failure.observe(ctx, s.breaker)
+				failure.observe(ctx, primary.opts.routing, s.breaker)
 			}
 		}
 	}()
-	// Both branches can run two-stage FilterOnly concurrently while a canceled
-	// loser is still active; match mirror.go so payloads are deep-cloned.
-	ctx = context.WithValue(ctx, mirrorRaceKey{}, true)
-
 	value, shard, _, _, err := raceQN(ctx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() (*batchResponses[T], error) {
 		buffer := &batchResponses[T]{values: make([]*T, 0, len(shard.plan.WorkNodes))}
 		responses[i] = buffer
 		failures[i].deferred = true
-		branch = context.WithValue(branch, workerFailuresKey{}, &failures[i])
+		shard.opts.failures = &failures[i]
 		return func() (*batchResponses[T], error) { return buffer, run(branch, shard, buffer) }
 	}, func(i int) { responses[i].discard() })
 	return attemptResult[*batchResponses[T]]{plan: shard.plan, value: value, err: err}

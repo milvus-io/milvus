@@ -471,7 +471,7 @@ func TestStreamingProxyRetryUsesStreamingNodePlan(t *testing.T) {
 				ctx, cancel := context.WithTimeout(WithQueryRetryContext(t.Context(), retry), 5*time.Second)
 				defer cancel()
 				changed := make(chan struct{})
-				client.breaker.observe(ctx, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(),
+				client.breaker.observe(ctx, nil, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(),
 					&viewerror.NodeSessionUnavailable{Cause: status.Error(codes.Unavailable, "worker unavailable"), Changed: changed})
 				if !alternative {
 					close(changed)

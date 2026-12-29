@@ -27,7 +27,7 @@ import (
 // A worker stream must outlive setup. Each sub-search has its own cancel
 // function; only a setup failure cancels all the sub-searches together.
 func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *plannedShard, count int, register func(context.CancelFunc),
-	open func(context.Context, qviews.WorkNode, int) (reduce.ReduceStream[T], error),
+	open func(context.Context, workerDispatcher, qviews.WorkNode, int) (reduce.ReduceStream[T], error),
 	combine func(int, []reduce.ReduceStream[T]) (reduce.ReduceStream[T], error),
 ) (streams []*workerGroup[T], err error) {
 	workerCtxs := make([]context.Context, count)
@@ -42,7 +42,6 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 			// The ordinary stream's parent already follows client shutdown.
 			workerCtxs[i], cancels[i] = context.WithCancel(ctx) //nolint:gosec // G118: workerGroup owns cancellation on success, cancelAll on failure.
 		}
-		workerCtxs[i] = context.WithValue(workerCtxs[i], workerFailuresKey{}, &failures[i])
 		if register != nil {
 			register(cancels[i])
 		}
@@ -67,9 +66,11 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 		}
 	}()
 	var mu sync.Mutex
-	err = s.fanOutToWorkNodes(ctx, a.plan.WorkNodes, a.response, a.plan.ShardID, func(_ context.Context, node qviews.WorkNode, _ *executionPlan, id qviews.ShardID) error {
+	err = s.dispatch(a.opts).fanOutToWorkNodes(ctx, a.plan.WorkNodes, a.response, a.plan.ShardID, func(_ context.Context, node qviews.WorkNode, _ *executionPlan, id qviews.ShardID) error {
 		for i := range count {
-			child, err := open(workerCtxs[i], node, i)
+			opts := a.opts
+			opts.failures = &failures[i]
+			child, err := open(workerCtxs[i], s.dispatch(opts), node, i)
 			if err != nil {
 				cancelAll()
 				return err
@@ -90,7 +91,7 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 		if combineErr != nil {
 			return streams, combineErr
 		}
-		stream := &arbitratedStream[T]{ReduceStream: childStream, failures: &failures[i], ctx: workerCtxs[i]}
+		stream := &arbitratedStream[T]{ReduceStream: childStream, failures: &failures[i], gated: a.opts.gate != nil, ctx: workerCtxs[i]}
 		children[i] = nil
 		streams = append(streams, &workerGroup[T]{arbitratedStream: stream, cancel: cancels[i]})
 	}
@@ -103,6 +104,7 @@ type arbitratedStream[T any] struct {
 	reduce.ReduceStream[T]
 	ctx       context.Context
 	failures  *workerFailures
+	gated     bool
 	onFirst   func()
 	onFailure func(error)
 }
@@ -123,7 +125,7 @@ func (s *arbitratedStream[T]) Recv() (T, error) {
 	// Closing a sibling can cancel this worker context after a real failure
 	// has already arrived. Keep its evidence for branch or round arbitration.
 	ctx := s.ctx
-	if s.onFailure != nil || ctx.Value(breakerGateKey{}) != nil {
+	if s.onFailure != nil || s.gated {
 		ctx = context.WithoutCancel(ctx)
 	}
 	err = selectFailure(ctx, errs)
@@ -193,10 +195,10 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			}
 		}
 		var stage searchOptimization
-		if err := s.prepareSearchOptimization(a.executionContext(planCtx), a.response, a.plan.ShardID, channels, &stage, planned); err != nil {
+		if err := s.dispatch(a.opts).prepareSearchOptimization(planCtx, a.response, a.plan.ShardID, channels, &stage, planned); err != nil {
 			return nil, err
 		}
-		return openWorkerStreams(a.executionContext(streamCtx), s, a, len(requests), register, func(ctx context.Context, node qviews.WorkNode, i int) (searchreducestream.ReduceStream, error) {
+		return openWorkerStreams(streamCtx, s, a, len(requests), register, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, i int) (searchreducestream.ReduceStream, error) {
 			selection := qviews.WorkNodeSelection(plan.WorkNodes, node)
 			segments := selection.GetSegmentSelection()
 			if hybrid {
@@ -213,7 +215,7 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			subStage := &stage.stages[i]
 			workerRequest := proto.Clone(planned[i]).(*internalpb.SearchRequest)
 			workerRequest.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			stream, err := s.queryServiceClient.SearchOnViewStream(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
+			stream, err := workers.SearchOnViewStream(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
 				LegacyReq: workerRequest, SegmentSelection: segments, ShardId: a.plan.ShardID.IntoProto(),
 				Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 			})
@@ -261,8 +263,8 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
 		plan := a.response
-		return openWorkerStreams(a.executionContext(ctx), s, a, 1, nil, func(ctx context.Context, node qviews.WorkNode, _ int) (queryreducestream.ReduceStream, error) {
-			stream, err := s.queryServiceClient.QueryOnViewStream(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
+		return openWorkerStreams(ctx, s, a, 1, nil, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, _ int) (queryreducestream.ReduceStream, error) {
+			stream, err := workers.QueryOnViewStream(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
 				LegacyReq: legacyRetrieveRequestForNode(plan, node), SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
 				ShardId: a.plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes),
 			})
@@ -358,7 +360,6 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	ctx = s.withRetryContext(ctx)
 	params.streaming = true
 	params.selection = s.selectionConfig()
-	ctx = context.WithValue(ctx, qnScopeKey{}, qnScope{params.collectionID, params.selection.Decay})
 	if setupCtx == nil {
 		setupCtx = ctx
 	} else {

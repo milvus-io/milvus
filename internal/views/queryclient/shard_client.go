@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -81,6 +80,7 @@ type shardViewQueryClient struct {
 	cancel             context.CancelFunc
 	queryPlanClient    QueryPlanClient
 	queryServiceClient ViewQueryServiceClient
+	hitRoutes          *searchHitRoutes
 }
 
 // workerReduceStream merges attempt-local search metadata once.
@@ -183,8 +183,8 @@ func newShardViewQueryClient(
 	queryServiceClient ViewQueryServiceClient,
 ) *shardViewQueryClient {
 	ctx, cancel := context.WithCancel(context.Background())
-	stats := &qnStatsStore{}
-	s := &shardViewQueryClient{
+	stats := newQNStatsStore()
+	return &shardViewQueryClient{
 		selector:           latencyWeightedSelector{stats: stats},
 		stats:              stats,
 		retryBudget:        lbstats.NewRetryBudget(),
@@ -196,8 +196,6 @@ func newShardViewQueryClient(
 		queryPlanClient:    queryPlanClient,
 		queryServiceClient: queryServiceClient,
 	}
-	s.queryServiceClient = &circuitBreakingViewClient{owner: s, inner: queryServiceClient}
-	return s
 }
 
 func (s *shardViewQueryClient) Close() { s.cancel() }
@@ -261,11 +259,7 @@ type plannedShard struct {
 	warmupTimeoutMs     int64
 	hasDifferentReplica bool
 	plan                *ShardPlan
-	routing             *routingAttempt
-}
-
-func (p *plannedShard) executionContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, routingAttemptKey{}, p.routing)
+	opts                dispatchOptions
 }
 
 // This state follows one shard across stream setup and pre-output restarts.
@@ -382,7 +376,6 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 	if r.retry.TryMarkDeposited(r.key) {
 		s.retryBudget.Deposit(started)
 	}
-	ctx = context.WithValue(ctx, qnScopeKey{}, qnScope{params.collectionID, params.selection.Decay})
 	var loadCheck *collectionLoadCheck
 	stalls := 0
 	for {
@@ -398,7 +391,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 			}
 		}
 		unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-		attemptCtx, routing := s.breaker.begin(ctx, vchannel, unavailable, changed)
+		routing := s.breaker.begin(ctx, vchannel, unavailable, changed)
 		soft := false
 		if transient != nil {
 			for _, node := range transient.avoid {
@@ -410,7 +403,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 		}
 		metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 		r.attemptStarted = time.Now()
-		plan, err := s.executeRoutingAttempt(attemptCtx, vchannel, params, routing, r)
+		plan, err := s.executeRoutingAttempt(ctx, vchannel, params, routing, r)
 		if err == nil {
 			if !params.streaming {
 				now := time.Now()
@@ -546,7 +539,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 			}
 			if routing.stale() {
 				unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-				ctx, routing = s.breaker.begin(ctx, vchannel, unavailable, changed)
+				routing = s.breaker.begin(ctx, vchannel, unavailable, changed)
 			}
 			pick, ok = s.selectLocal(ctx, r, routing, params, bypass)
 			if ok {
@@ -585,7 +578,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 		r.tried[pick.Mirror.key()] = struct{}{}
 	}
 	r.previous = routing
-	primary := pick.Primary.prepareAttempt(routing, params.collectionID, pick.HasDifferentReplica)
+	primary := pick.Primary.prepareAttempt(routing, qnScope{params.collectionID, params.selection.Decay}, pick.HasDifferentReplica)
 	primary.mirror, primary.warmupTimeoutMs = pick.Mirror, pick.WarmupTimeoutMs
 	plan, err := params.execute(ctx, primary)
 	if err == nil {
@@ -642,14 +635,14 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 
 // fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.
 // QN connection failures return promptly for replica reselection. SN failover stays local to the WAL group.
-func (s *shardViewQueryClient) fanOutToWorkNodes(
+func (s workerDispatcher) fanOutToWorkNodes(
 	ctx context.Context,
 	workNodes []qviews.WorkNode,
 	plan *executionPlan,
 	shardID qviews.ShardID,
 	dispatchNode func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shardID qviews.ShardID) error,
 ) error {
-	if foreground, ok := ctx.Value(mirrorDeadlineKey{}).(*atomic.Pointer[time.Time]); ok {
+	if foreground := s.opts.mirrorDeadline; foreground != nil {
 		if deadline := foreground.Load(); deadline != nil {
 			ctx = contextutil.WithQueryQueueDeadline(ctx, *deadline)
 		}

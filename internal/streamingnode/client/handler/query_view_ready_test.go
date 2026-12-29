@@ -29,18 +29,15 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 	for _, method := range []string{"plan", "mvcc", "search", "query"} {
 		mockey.PatchConvey(method, t, func() {
 			term := int64(1)
-			calls, waits := 0, 0
-			mockey.Mock(fakeAssignmentWatcher.SnapshotReplicas).To(func(fakeAssignmentWatcher, context.Context, string) ([]types.PChannelInfoAssigned, uint64) {
-				return []types.PChannelInfoAssigned{{Channel: types.PChannelInfo{Name: "p0", Term: term, AccessMode: types.AccessModeRW}, Node: types.StreamingNodeInfo{ServerID: 100 + term}}}, uint64(term)
-			}).Build()
-			mockey.Mock(fakeAssignmentWatcher.WatchRevision).To(func(_ fakeAssignmentWatcher, _ context.Context, revision uint64) error {
-				require.EqualValues(t, 1, revision)
-				waits++
+			calls := 0
+			var changed chan struct{}
+			snapshots := mockey.Mock(fakeAssignmentWatcher.Replicas).To(func(fakeAssignmentWatcher, string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
 				// Discovery can lag longer than the orchestrator's three attempts.
-				if waits == 4 {
+				if calls == 4 {
 					term = 2
 				}
-				return nil
+				changed = make(chan struct{})
+				return []types.PChannelInfoAssigned{{Channel: types.PChannelInfo{Name: "p0", Term: term, AccessMode: types.AccessModeRW}, Node: types.StreamingNodeInfo{ServerID: 100 + term}}}, changed
 			}).Build()
 			attempt := func(ctx context.Context) error {
 				calls++
@@ -51,6 +48,8 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, term, channel.Term)
 				if term == 1 {
+					// Assignment changes during the RPC, before the planner waits.
+					close(changed)
 					if calls == 2 {
 						return grpcstatus.Error(codes.Unavailable, "connection lost")
 					}
@@ -109,12 +108,12 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 			}
 			if method == "search" || method == "query" {
 				require.Equal(t, 1, calls)
-				require.Zero(t, waits)
+				require.Equal(t, 1, snapshots.Times())
 				require.Zero(t, reports.Times())
 				return
 			}
 			require.Equal(t, 5, calls)
-			require.Equal(t, 4, waits)
+			require.Equal(t, 5, snapshots.Times())
 			require.Equal(t, 1, reports.Times())
 		})
 	}
@@ -130,7 +129,7 @@ func TestQueryViewRPCDoesNotWaitForViewOrRequestErrors(t *testing.T) {
 	} {
 		mockey.PatchConvey(failure.Error(), t, func() {
 			call := mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).Return(nil, viewerror.ConvertViewError(viewpb.ViewQueryService_QueryOnView_FullMethodName, failure)).Build()
-			wait := mockey.Mock(fakeAssignmentWatcher.WatchRevision).Return(context.Canceled).Build()
+			snapshots := mockey.Mock(fakeAssignmentWatcher.Replicas).Return(queryTestRoutes()[:1], nil).Build()
 			client := newTestHandlerClient(nil, &fakeViewQueryServiceClient{}, nil)
 			_, err := testSN(client).QueryOnView(t.Context(), testTarget(nil), &viewpb.QueryOnViewRequest{})
 			require.Equal(t, grpcstatus.Code(failure), grpcstatus.Code(err))
@@ -139,7 +138,7 @@ func TestQueryViewRPCDoesNotWaitForViewOrRequestErrors(t *testing.T) {
 			// No pick was observed by this injected transport: do not infer a node
 			// from the handler's assignment or routing input.
 			require.Nil(t, viewerror.RPCContextFromDetails(grpcstatus.Convert(err).Details()))
-			require.Zero(t, wait.Times())
+			require.Equal(t, 1, snapshots.Times())
 		})
 	}
 }
@@ -153,34 +152,31 @@ func TestQueryPlanExclusionReturnsToOrchestratorWithoutReadinessRetry(t *testing
 			}
 			call := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).Return(nil, failure).Build()
 			defer call.UnPatch()
-			wait := mockey.Mock(fakeAssignmentWatcher.WatchRevision).Return(context.Canceled).Build()
-			defer wait.UnPatch()
+			snapshots := mockey.Mock(fakeAssignmentWatcher.Replicas).Return(queryTestRoutes()[:1], nil).Build()
+			defer snapshots.UnPatch()
 			client := newTestHandlerClient(&fakeQueryPlanServiceClient{}, nil, nil)
 			_, _, err := testSN(client).GetQueryPlan(t.Context(), "p0_100v0", &viewpb.GetQueryPlanRequest{}, queryclient.PlanOptions{})
 			require.True(t, viewerror.AsViewError(viewerror.ConvertViewError("GetQueryPlan", err)).IsAllCandidatesExcluded())
 			require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 			require.Equal(t, 1, call.Times())
-			require.Zero(t, wait.Times())
+			require.Equal(t, 1, snapshots.Times())
 		})
 	}
 }
 
 func TestQueryViewRPCWaitForReadyCancellation(t *testing.T) {
 	for _, scenario := range []string{"deadline", "cancel", "already canceled", "closed client"} {
-		mockey.PatchConvey(scenario, t, func() {
-			client := newTestHandlerClient(&fakeQueryPlanServiceClient{}, nil, nil)
-			client.watcher = fakeAssignmentWatcher{}
-			mockey.Mock(fakeAssignmentWatcher.SnapshotReplicas).Return(queryTestRoutes()[:1], uint64(1)).Build()
+		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 			defer cancel()
-			mockey.Mock(fakeAssignmentWatcher.WatchRevision).To(func(_ fakeAssignmentWatcher, ctx context.Context, _ uint64) error {
+			calls := 0
+			client := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				calls++
 				if scenario == "cancel" {
 					cancel()
 				}
-				<-ctx.Done()
-				return ctx.Err()
-			}).Build()
-			call := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).Return(nil, viewerror.ConvertViewError(viewpb.QueryPlanService_GetQueryPlan_FullMethodName, viewerror.NewGRPCStatusFromViewError(viewerror.NewOnShutdownError("closed")).Err())).Build()
+				return nil, viewerror.ConvertViewError(viewpb.QueryPlanService_GetQueryPlan_FullMethodName, viewerror.NewGRPCStatusFromViewError(viewerror.NewOnShutdownError("closed")).Err())
+			}}, nil, nil)
 			if scenario == "already canceled" {
 				cancel()
 			}
@@ -191,16 +187,16 @@ func TestQueryViewRPCWaitForReadyCancellation(t *testing.T) {
 			switch scenario {
 			case "closed client":
 				require.ErrorIs(t, err, ErrClientClosed)
-				require.Zero(t, call.Times())
+				require.Zero(t, calls)
 			case "already canceled":
 				require.ErrorIs(t, err, context.Canceled)
-				require.Zero(t, call.Times())
+				require.Zero(t, calls)
 			case "cancel":
 				require.ErrorIs(t, err, context.Canceled)
-				require.Equal(t, 1, call.Times())
+				require.Equal(t, 1, calls)
 			default:
 				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.Equal(t, 1, call.Times())
+				require.Equal(t, 1, calls)
 			}
 			client.lifetime.SetState(typeutil.LifetimeStateStopped)
 			client.lifetime.Wait()

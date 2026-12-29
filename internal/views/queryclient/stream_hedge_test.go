@@ -210,7 +210,7 @@ func TestStreamHedgeWinningPlan(t *testing.T) {
 				key := qnKey{100, 11}
 				for i := range 2 {
 					s.stats.record(ctx, key, time.Now(), time.Now(), time.Second, queryNodeFailure)
-					require.Equal(t, i == 1, s.stats.estimate(key, time.Now(), time.Second).penalty > 0)
+					require.Equal(t, i == 1, s.stats.estimate(key, time.Now(), time.Second).Penalty > 0)
 				}
 			})
 		})
@@ -259,7 +259,8 @@ func TestStreamHedgeOverload(t *testing.T) {
 				s := hedgeTestClient(t, resp, service)
 				s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 6)
 				if mode == "skipped" {
-					defer mockey.Mock((*qnStatsStore).AllowHedge).Return(false).Build().UnPatch()
+					s.stats.RecordHedge(100, time.Now(), false, time.Second)
+					defer mockey.Mock((*lbstats.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
 				}
 				streams, plan, err := s.SearchStreams(ctx, &ShardSearchRequest{Req: req, VChannel: "p_100v0"}, 1)
 				key := logicalShard{100, "p_100v0"}
@@ -377,25 +378,25 @@ func TestStreamHedgeGate(t *testing.T) {
 		b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
 		key := logicalShard{100, "p_100v0"}
 		a := &routingAttempt{collectionID: 100, hasDifferentReplica: true}
-		ctx := context.WithValue(WithQueryRetryContext(t.Context(), r), routingAttemptKey{}, a)
+		ctx := WithQueryRetryContext(t.Context(), r)
 		failure := &workNodeFailure{node: qviews.NewQueryNode(11), nodeID: 11, shardID: qviews.ShardID{VChannel: key.vchannel, ReplicaID: 1}, err: merr.ErrServiceUnavailable}
-		gate.record(ctx, failure, b)
+		gate.record(ctx, a, failure, b)
 		require.False(t, r.WorkerAttributedFailure())
 		if live {
 			start := make(chan struct{})
 			var wg sync.WaitGroup
 			for range 16 {
-				wg.Go(func() { <-start; gate.record(ctx, failure, b) })
+				wg.Go(func() { <-start; gate.record(ctx, a, failure, b) })
 			}
 			wg.Go(func() { <-start; gate.activate(b) })
 			close(start)
 			wg.Wait()
-			gate.record(ctx, failure, b)
+			gate.record(ctx, a, failure, b)
 			require.Len(t, r.shards[key].transient.avoid, 18)
 		} else {
 			gate.freezeAndReplay(b)
 			gate.freezeAndReplay(b)
-			gate.record(ctx, failure, b)
+			gate.record(ctx, a, failure, b)
 			require.Len(t, r.shards[key].transient.avoid, 1)
 		}
 		require.Contains(t, a.failedWorkers, int64(11))
@@ -406,14 +407,14 @@ func TestStreamHedgeGate(t *testing.T) {
 func TestStreamHedgePendingStages(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tracker := &pendingQNTracker{}
-		ctx := context.WithValue(t.Context(), pendingQNKey{}, tracker)
+		ctx := t.Context()
 		child := &closeOnlyStream{entered: make(chan struct{}), closed: make(chan struct{})}
 		client := newShardViewQueryClient(1, nil, &legacyServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
 			assert.Contains(t, tracker.PendingNodeIDs(), int64(11))
 			return child, nil
 		}})
 		defer client.Close()
-		stream, err := client.queryServiceClient.SearchOnViewStream(ctx, qviews.NewQueryNode(11), &viewpb.SearchOnViewRequest{})
+		stream, err := client.dispatch(dispatchOptions{pending: tracker}).SearchOnViewStream(ctx, qviews.NewQueryNode(11), &viewpb.SearchOnViewRequest{})
 		require.NoError(t, err)
 		require.Empty(t, tracker.PendingNodeIDs())
 		go func() { _, _ = stream.Recv() }()
@@ -423,8 +424,8 @@ func TestStreamHedgePendingStages(t *testing.T) {
 		require.Empty(t, tracker.PendingNodeIDs())
 		synctest.Wait()
 		est := client.stats.estimate(qnKey{0, 11}, time.Now(), time.Second)
-		require.False(t, est.known)
-		require.Zero(t, est.inflight)
+		require.False(t, est.Known)
+		require.Zero(t, est.Inflight)
 	})
 }
 
@@ -451,8 +452,8 @@ func TestStreamHedgeSNOpenBarrier(t *testing.T) {
 		}
 		synctest.Wait()
 		est := s.stats.estimate(qnKey{100, 11}, time.Now(), time.Second)
-		require.True(t, est.known)
-		require.Equal(t, 2*time.Millisecond, est.mean)
+		require.True(t, est.Known)
+		require.Equal(t, 2*time.Millisecond, est.Mean)
 	})
 	synctest.Test(t, func(t *testing.T) {
 		req := newTestSearchRequest(1)
@@ -476,13 +477,19 @@ func TestStreamHedgeSNOpenBarrier(t *testing.T) {
 			s.stats.record(t.Context(), key, time.Now(), time.Now(), time.Second, queryNodeFailure)
 		}
 		est := s.stats.estimate(key, time.Now(), time.Second)
-		require.Zero(t, est.penalty)
-		require.False(t, est.known)
-		require.Zero(t, est.inflight)
+		require.Zero(t, est.Penalty)
+		require.False(t, est.Known)
+		require.Zero(t, est.Inflight)
 	})
 }
 
 func TestStreamHedgeFilterOnlyFailure(t *testing.T) {
+	original := workerDispatcher.SearchOnView
+	defer mockey.Mock(workerDispatcher.SearchOnView).Origin(&original).To(func(d workerDispatcher, ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		assert.True(t, d.opts.clonePayload)
+		assert.NotNil(t, d.opts.gate)
+		return original(d, ctx, node, req)
+	}).Build().UnPatch()
 	enableTwoStageSearch(t)
 	plan := twoStageResponse(t, qviews.ShardID{VChannel: "p_100v0", ReplicaID: 1})
 	plan.WorkNodes = plan.WorkNodes[:1]
@@ -492,8 +499,7 @@ func TestStreamHedgeFilterOnlyFailure(t *testing.T) {
 	addAlternative(resp, 2, 12)
 	r := NewQueryRetryContext()
 	s := hedgeTestClient(t, resp, &legacyServiceClient{searchOnView: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-		assert.NotNil(t, ctx.Value(mirrorRaceKey{}))
-		assert.NotNil(t, ctx.Value(breakerGateKey{}))
+		assert.True(t, req.GetExecutionOptions().GetEnableExprCache())
 		assert.True(t, req.GetExecutionOptions().GetFilterOnly())
 		assert.False(t, r.WorkerAttributedFailure())
 		return nil, merr.ErrParameterInvalid

@@ -300,28 +300,14 @@ func snTestTarget(source *types.PChannelInfoAssigned) *WALTarget {
 	return &WALTarget{StreamingNode: qviews.StreamingNode{PChannel: "p0"}, Source: source}
 }
 
-func (f *snFixture) GetAllWALReplicas(context.Context, string) []types.PChannelInfoAssigned {
+func (f *snFixture) WALReplicas(string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
 	if f.watcher.replicas != nil {
-		return slices.Clone(f.watcher.replicas)
+		return slices.Clone(f.watcher.replicas), nil
 	}
-	return []types.PChannelInfoAssigned{*f.watcher.assignment}
-}
-
-func (f *snFixture) SnapshotWALReplicas(ctx context.Context, ch string) ([]types.PChannelInfoAssigned, uint64) {
-	return f.GetAllWALReplicas(ctx, ch), 0
-}
-
-func (f *snFixture) HasWALReplica(ctx context.Context, ch string, id, replica int64) bool {
-	for _, r := range f.GetAllWALReplicas(ctx, ch) {
-		if r.Node.ServerID == id && r.Channel.WALReplicaID == replica {
-			return true
-		}
-	}
-	return false
+	return []types.PChannelInfoAssigned{*f.watcher.assignment}, nil
 }
 
 func (*snFixture) UnavailableNodes() ([]int64, <-chan struct{})                           { return nil, nil }
-func (*snFixture) WatchWALRevision(context.Context, uint64) error                         { return context.Canceled }
 func (*snFixture) ReportAssignmentError(context.Context, types.PChannelInfo, error) error { return nil }
 
 func (f *snFixture) GetQueryPlan(ctx context.Context, route types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {

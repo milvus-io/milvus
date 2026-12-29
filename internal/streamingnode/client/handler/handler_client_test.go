@@ -297,18 +297,6 @@ func TestDial(t *testing.T) {
 // Existing producer and consumer tests only provide a writer.
 type writerOnlyWatcher struct{ *mock_assignment.MockWatcher }
 
-func (w writerOnlyWatcher) SnapshotReplicas(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
-	return w.GetAllReplicas(ctx, channel), 0
-}
-
-func (w writerOnlyWatcher) WatchRevision(context.Context, uint64) error {
-	return context.Canceled
-}
-
-func (w writerOnlyWatcher) GetAllReplicas(ctx context.Context, channel string) []types.PChannelInfoAssigned {
-	return fakeAssignmentWatcher{assignment: w.Get(ctx, channel)}.GetAllReplicas(ctx, channel)
-}
-
-func (w writerOnlyWatcher) HasReplica(ctx context.Context, channel string, node, id int64) bool {
-	return fakeAssignmentWatcher{assignment: w.Get(ctx, channel)}.HasReplica(ctx, channel, node, id)
+func (w writerOnlyWatcher) Replicas(channel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
+	return fakeAssignmentWatcher{assignment: w.Get(context.Background(), channel)}.Replicas(channel)
 }

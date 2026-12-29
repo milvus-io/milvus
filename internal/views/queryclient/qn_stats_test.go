@@ -22,17 +22,31 @@ import (
 func TestQNStoreBoundsAndLifetime(t *testing.T) {
 	const decay = 10 * time.Second
 	now := time.Now()
-	s := &qnStatsStore{}
+	s := newQNStatsStore()
 	end := s.BeginNode(7, now, decay)
+	const finePerShard, qnShardCount = 256, 64
 	for i := int64(1); i <= finePerShard+10; i++ {
 		id := i * qnShardCount
 		s.record(t.Context(), qnKey{id, 7}, now.Add(-time.Second), now, decay, queryOK)
 		s.recordShard(id, now, time.Second, decay)
 	}
-	require.Len(t, s.fine[7].Entries, finePerShard)
-	require.Len(t, s.collections[0].Entries, collectionsPerShard)
+	checkSizes := func(fine, samples int) {
+		t.Helper()
+		var f, n int
+		for i := int64(1); i <= finePerShard+10; i++ {
+			id := i * qnShardCount
+			if _, ok := s.ReadFine(qnKey{id, 7}, now, decay); ok {
+				f++
+			}
+			if _, ok := s.P99(id, now); ok {
+				n++
+			}
+		}
+		require.Equal(t, fine, f)
+		require.Equal(t, samples, n)
+	}
+	checkSizes(finePerShard, 16)
 	id := int64((finePerShard + 10) * qnShardCount)
-	require.Nil(t, s.collections[0].Entries[id].Value.Outcomes)
 	require.True(t, s.AllowHedge(id, now, 0.9))
 	for range 10 {
 		s.RecordHedge(id, now, false, decay)
@@ -40,16 +54,17 @@ func TestQNStoreBoundsAndLifetime(t *testing.T) {
 	require.False(t, s.AllowHedge(id, now, 0.9))
 	require.True(t, s.AllowHedge(id, now, 0.01))
 	require.True(t, s.AllowHedge(id, now.Add(time.Minute), 0.9))
-	require.True(t, s.estimate(qnKey{1, 7}, now, decay).known)
-	s.maybeCleanup(now.Add(4*time.Minute), decay)
-	require.Empty(t, s.fine[7].Entries)
-	require.Empty(t, s.collections[0].Entries)
-	require.Equal(t, 1, s.estimate(qnKey{1, 7}, now, decay).inflight)
+	require.True(t, s.estimate(qnKey{1, 7}, now, decay).Known)
+	s.MaybeCleanup(now.Add(4*time.Minute), decay)
+	checkSizes(0, 0)
+	require.Equal(t, 1, s.estimate(qnKey{1, 7}, now, decay).Inflight)
 	end()
-	s.maybeCleanup(now.Add(4*time.Minute+time.Second), decay)
-	require.Contains(t, s.nodes[7].Entries, int64(7))
-	s.maybeCleanup(now.Add(5*time.Minute), decay)
-	require.Empty(t, s.nodes[7].Entries)
+	s.MaybeCleanup(now.Add(4*time.Minute+time.Second), decay)
+	_, ok := s.ReadNode(7, now, decay)
+	require.True(t, ok)
+	s.MaybeCleanup(now.Add(5*time.Minute), decay)
+	_, ok = s.ReadNode(7, now, decay)
+	require.False(t, ok)
 	require.Equal(t, 6*time.Minute, lbstats.IdleTTL(time.Minute))
 	ctx, cancel := context.WithDeadline(t.Context(), now.Add(time.Second))
 	defer cancel()
@@ -57,7 +72,7 @@ func TestQNStoreBoundsAndLifetime(t *testing.T) {
 }
 
 func TestQNConcurrentCleanup(t *testing.T) {
-	s := &qnStatsStore{}
+	s := newQNStatsStore()
 	now := time.Now()
 	const decay = time.Second
 	var wg sync.WaitGroup
@@ -72,14 +87,14 @@ func TestQNConcurrentCleanup(t *testing.T) {
 				s.RecordHedge(id, now, true, decay)
 				s.P99(id, now)
 				s.AllowHedge(id, now, 0.3)
-				s.maybeCleanup(now.Add(time.Duration(j+1)*4*time.Minute), decay)
-				assert.Positive(t, s.estimate(k, now, decay).inflight)
+				s.MaybeCleanup(now.Add(time.Duration(j+1)*4*time.Minute), decay)
+				assert.Positive(t, s.estimate(k, now, decay).Inflight)
 				end()
 			}
 		})
 	}
 	wg.Wait()
-	require.Zero(t, s.estimate(qnKey{1, 1}, now, decay).inflight)
+	require.Zero(t, s.estimate(qnKey{1, 1}, now, decay).Inflight)
 }
 
 func TestQNSingleHopAttribution(t *testing.T) {
@@ -91,7 +106,7 @@ func TestQNSingleHopAttribution(t *testing.T) {
 	client := newShardViewQueryClient(2, nil, inner)
 	defer client.Close()
 	read := func(id int64) error {
-		_, err := client.queryServiceClient.ReadHitsOnView(t.Context(), node, &viewpb.ReadHitsOnViewRequest{
+		_, err := client.dispatch(dispatchOptions{}).ReadHitsOnView(t.Context(), node, &viewpb.ReadHitsOnViewRequest{
 			ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto(), CollectionId: id,
 		})
 		return err
@@ -105,19 +120,20 @@ func TestQNSingleHopAttribution(t *testing.T) {
 	inner.resp = &viewpb.ReadHitsOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Status(merr.ErrServiceUnavailable)}}
 	require.Equal(t, queryTransient, classifyQueryError(read(9)))
 	est := client.stats.estimate(k, time.Now(), decay)
-	require.False(t, est.known)
-	require.Zero(t, est.inflight)
-	require.Greater(t, est.penalty, 50*time.Second)
+	require.False(t, est.Known)
+	require.Zero(t, est.Inflight)
+	require.Greater(t, est.Penalty, 50*time.Second)
 	inner.resp.LegacyResults.Status = merr.Status(merr.ErrServiceTooManyRequests)
 	require.Equal(t, queryQNOverload, classifyQueryError(read(9)))
-	require.Greater(t, client.stats.estimate(k, time.Now(), decay).penalty, 50*time.Second)
+	require.Greater(t, client.stats.estimate(k, time.Now(), decay).Penalty, 50*time.Second)
 	require.Empty(t, client.breaker.nodes)
 	inner.resp.LegacyResults.Status = merr.Success()
 	require.NoError(t, read(0))
-	require.True(t, client.stats.estimate(qnKey{0, 5}, time.Now(), decay).known)
-	require.Empty(t, client.stats.fineShard(qnKey{0, 5}).Entries)
+	require.True(t, client.stats.estimate(qnKey{0, 5}, time.Now(), decay).Known)
+	_, ok := client.stats.ReadFine(qnKey{0, 5}, time.Now(), decay)
+	require.False(t, ok)
 	require.NoError(t, read(9))
-	require.True(t, client.stats.estimate(k, time.Now(), decay).known)
+	require.True(t, client.stats.estimate(k, time.Now(), decay).Known)
 }
 
 func TestQNStreamLifecycle(t *testing.T) {
@@ -132,10 +148,10 @@ func TestQNStreamLifecycle(t *testing.T) {
 				node = qviews.NewStreamingNodeFromVChannel("p_1v0")
 			}
 			key := breakerTestKey("p_1v0", 1, 1, 1)
-			state := func() nodeEstimate { return client.stats.estimate(qnKey{1, 7}, time.Now(), 10*time.Second) }
-			stream, err := observeViewStream(ctx, client.queryServiceClient.(*circuitBreakingViewClient), node, 1, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchstream.ReduceStream, error) {
+			state := func() lbstats.NodeEstimate { return client.stats.estimate(qnKey{1, 7}, time.Now(), 10*time.Second) }
+			stream, err := observeViewStream(ctx, client.dispatch(dispatchOptions{}), node, 1, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchstream.ReduceStream, error) {
 				if scenario != "sn" {
-					require.Equal(t, 1, state().inflight)
+					require.Equal(t, 1, state().Inflight)
 				}
 				switch scenario {
 				case "nil":
@@ -152,7 +168,7 @@ func TestQNStreamLifecycle(t *testing.T) {
 			})
 			if scenario == "nil" || scenario == "openError" {
 				require.Error(t, err)
-				require.Equal(t, nodeEstimate{}, state())
+				require.Equal(t, lbstats.NodeEstimate{}, state())
 				return
 			}
 			require.NoError(t, err)
@@ -170,23 +186,23 @@ func TestQNStreamLifecycle(t *testing.T) {
 			case "chunk":
 				_, err = stream.Recv()
 				require.NoError(t, err)
-				require.True(t, state().known)
-				require.Equal(t, 1, state().inflight)
+				require.True(t, state().Known)
+				require.Equal(t, 1, state().Inflight)
 				_, err = stream.Recv()
 				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-				require.Zero(t, state().penalty)
+				require.Zero(t, state().Penalty)
 			case "failedStatus":
 				_, err = stream.Recv()
 				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-				require.Zero(t, state().penalty)
+				require.Zero(t, state().Penalty)
 			default:
 				_, err = stream.Recv()
 				require.ErrorIs(t, err, io.EOF)
 				require.NoError(t, stream.Close())
 			}
-			require.Eventually(t, func() bool { return state().inflight == 0 }, time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return state().Inflight == 0 }, time.Second, time.Millisecond)
 			if scenario != "concurrent" {
-				require.Equal(t, scenario == "chunk" || scenario == "eof", state().known)
+				require.Equal(t, scenario == "chunk" || scenario == "eof", state().Known)
 			}
 		})
 	}
@@ -195,27 +211,30 @@ func TestQNStreamLifecycle(t *testing.T) {
 func TestQNStatsIgnoreOverload(t *testing.T) {
 	now := time.Now()
 	const decay = 10 * time.Second
-	s := &qnStatsStore{}
+	s := newQNStatsStore()
 	k := qnKey{1, 1}
 	record := func(class queryErrorClass, elapsed time.Duration) {
 		s.record(t.Context(), k, now.Add(-elapsed), now, decay, class)
 	}
 	record(queryQNOverload, time.Millisecond)
-	require.Empty(t, s.nodes[1].Entries)
-	require.Empty(t, s.fineShard(k).Entries)
-
+	_, nodeExists := s.ReadNode(1, now, decay)
+	_, fineExists := s.ReadFine(k, now, decay)
+	require.False(t, nodeExists)
+	require.False(t, fineExists)
 	record(queryOK, 2*time.Millisecond)
 	record(queryNodeFailure, 0)
-	// Check both tiers independently because estimate merges their penalties.
-	node := &s.nodes[1].Entries[1].Value.latency
-	fine := &s.fineShard(k).Entries[k].Value
-	beforeNode, beforeFine := *node, *fine
+	beforeNode, _ := s.ReadNode(1, now, decay)
+	beforeFine, _ := s.ReadFine(k, now, decay)
 	record(queryQNOverload, time.Second)
-	require.Equal(t, beforeNode, *node)
-	require.Equal(t, beforeFine, *fine)
+	node, _ := s.ReadNode(1, now, decay)
+	fine, _ := s.ReadFine(k, now, decay)
+	require.Equal(t, beforeNode, node)
+	require.Equal(t, beforeFine, fine)
 	record(queryTransient, 0)
-	require.Equal(t, nodeEstimate{known: true, mean: 2 * time.Millisecond}, s.estimate(k, now, decay))
+	require.Equal(t, lbstats.NodeEstimate{Known: true, Mean: 2 * time.Millisecond}, s.estimate(k, now, decay))
 	record(queryNodeFailure, 0)
-	require.Equal(t, time.Minute, node.CurrentPenalty(now, decay))
-	require.Equal(t, time.Minute, fine.CurrentPenalty(now, decay))
+	node, _ = s.ReadNode(1, now, decay)
+	fine, _ = s.ReadFine(k, now, decay)
+	require.Equal(t, time.Minute, node.Penalty)
+	require.Equal(t, time.Minute, fine.Penalty)
 }

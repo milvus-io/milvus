@@ -29,12 +29,9 @@ import (
 )
 
 // StreamingNodeTransport exposes WAL discovery and one RPC per explicit route.
-// Snapshots are caller-owned. Revision changes include RO membership.
+// WALReplicas returns a private snapshot and signals assignment changes, including RO membership.
 type StreamingNodeTransport interface {
-	SnapshotWALReplicas(ctx context.Context, pchannel string) ([]types.PChannelInfoAssigned, uint64)
-	GetAllWALReplicas(ctx context.Context, pchannel string) []types.PChannelInfoAssigned
-	HasWALReplica(ctx context.Context, pchannel string, nodeID, replicaID int64) bool
-	WatchWALRevision(ctx context.Context, revision uint64) error
+	WALReplicas(pchannel string) ([]types.PChannelInfoAssigned, <-chan struct{})
 	UnavailableNodes() ([]int64, <-chan struct{})
 	ReportAssignmentError(ctx context.Context, pchannel types.PChannelInfo, err error) error
 	GetQueryPlan(ctx context.Context, route types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
@@ -47,8 +44,8 @@ type StreamingNodeTransport interface {
 }
 
 // HasAlternativeWALReplica checks non-Strong planning capacity without advancing rotation.
-func (qvc *SNClient) HasAlternativeWALReplica(ctx context.Context, vchannel string) bool {
-	routes := qvc.transport.GetAllWALReplicas(ctx, funcutil.ToPhysicalChannel(vchannel))
+func (qvc *SNClient) HasAlternativeWALReplica(_ context.Context, vchannel string) bool {
+	routes, _ := qvc.transport.WALReplicas(funcutil.ToPhysicalChannel(vchannel))
 	ready, _ := qvc.readyRoutes(routes, false)
 	return len(ready) >= 2
 }
@@ -72,7 +69,7 @@ type SNClient struct {
 }
 
 func NewSNClient(transport StreamingNodeTransport, config func() SelectionConfig) *SNClient {
-	return &SNClient{transport: transport, config: config, stats: &snStatsStore{}, retryBudget: lbstats.NewRetryBudget()}
+	return &SNClient{transport: transport, config: config, stats: newSNStatsStore(), retryBudget: lbstats.NewRetryBudget()}
 }
 
 func (qvc *SNClient) selectionConfig() SelectionConfig { return selectionConfig(qvc.config) }
@@ -134,7 +131,7 @@ func onWriter[T any](ctx context.Context, c *SNClient, channel string, failFast 
 		if err := ctx.Err(); err != nil {
 			return zero, nil, err
 		}
-		routes, revision := c.transport.SnapshotWALReplicas(ctx, channel)
+		routes, walChanged := c.transport.WALReplicas(channel)
 		for _, route := range routes {
 			if route.Channel.AccessMode != types.AccessModeRW {
 				continue
@@ -156,33 +153,22 @@ func onWriter[T any](ctx context.Context, c *SNClient, channel string, failFast 
 		if failFast {
 			return zero, nil, viewerror.NewAllCandidatesExcluded()
 		}
-		if err := c.waitRevision(ctx, revision, nil, delay.NextBackOff()); err != nil {
+		if err := waitChange(ctx, walChanged, nil, delay.NextBackOff()); err != nil {
 			return zero, nil, err
 		}
 	}
 }
 
-func (c *SNClient) waitRevision(ctx context.Context, revision uint64, changed <-chan struct{}, delay time.Duration) error {
-	waitCtx, cancel := context.WithTimeout(ctx, delay)
-	defer cancel()
-	var err error
-	if changed == nil {
-		err = c.transport.WatchWALRevision(waitCtx, revision)
-	} else {
-		done := make(chan error, 1)
-		go func() { done <- c.transport.WatchWALRevision(waitCtx, revision) }()
-		select {
-		case err = <-done:
-		case <-changed:
-			cancel()
-			<-done
-			return ctx.Err()
-		}
+func waitChange(ctx context.Context, walChanged, availChanged <-chan struct{}, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-walChanged:
+	case <-availChanged:
+	case <-timer.C:
 	}
-	if waitCtx.Err() == context.DeadlineExceeded {
-		return ctx.Err()
-	}
-	return err
+	return ctx.Err()
 }
 
 // Only ordinary planning can try the full assignment while the picker warms up.
@@ -208,10 +194,10 @@ func sameWALReplica(a, b types.PChannelInfoAssigned) bool {
 	return a.Node.ServerID == b.Node.ServerID && a.Channel.WALReplicaID == b.Channel.WALReplicaID
 }
 
-func (qvc *SNClient) candidates(ctx context.Context, channel string, opts PlanOptions) ([]types.PChannelInfoAssigned, uint64, <-chan struct{}) {
+func (qvc *SNClient) candidates(ctx context.Context, channel string, opts PlanOptions) ([]types.PChannelInfoAssigned, <-chan struct{}, <-chan struct{}) {
 	excluded := opts.ExcludedReplica
-	routes, revision := qvc.transport.SnapshotWALReplicas(ctx, channel)
-	routes, changed := qvc.readyRoutes(routes, excluded == nil)
+	routes, walChanged := qvc.transport.WALReplicas(channel)
+	routes, availChanged := qvc.readyRoutes(routes, excluded == nil)
 	if excluded != nil {
 		routes = slices.DeleteFunc(routes, func(r types.PChannelInfoAssigned) bool { return sameWALReplica(r, *excluded) })
 	}
@@ -234,7 +220,7 @@ func (qvc *SNClient) candidates(ctx context.Context, channel string, opts PlanOp
 			}
 		}
 	}
-	return routes, revision, changed
+	return routes, walChanged, availChanged
 }
 
 // A replica that answered with View or MVCC lag may serve a replan even
@@ -277,7 +263,7 @@ func (qvc *SNClient) planOnReplica(ctx context.Context, channel string, req *vie
 	cfg := qvc.selectionConfig()
 	slot := opts.hedgeSlot
 	failFast := opts.ExcludedReplica != nil || opts.FailFast
-	routes, revision, availabilityChanged := qvc.candidates(ctx, channel, opts)
+	routes, walChanged, availChanged := qvc.candidates(ctx, channel, opts)
 	if len(routes) == 0 && failFast {
 		return nil, nil, viewerror.NewAllCandidatesExcluded()
 	}
@@ -307,7 +293,7 @@ func (qvc *SNClient) planOnReplica(ctx context.Context, channel string, req *vie
 			if winner := results[0]; winner.err == nil {
 				if qvc.stats != nil {
 					now := time.Now()
-					qvc.stats.recordPlan(channel, now, now.Sub(start), cfg.Decay)
+					qvc.stats.AddSample(channel, now, now.Sub(start), cfg.Decay)
 				}
 				return winner.resp, &winner.target, nil
 			}
@@ -327,11 +313,8 @@ func (qvc *SNClient) planOnReplica(ctx context.Context, channel string, req *vie
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		if round.overload != nil {
-			if round.lagErr != nil {
-				return nil, nil, round.lagErr
-			}
-			return nil, nil, markWALGroupOverload(round.overload)
+		if err := round.overloadResult(); err != nil {
+			return nil, nil, err
 		}
 		if round.excludedErr != nil {
 			return nil, nil, round.excludedErr
@@ -339,28 +322,53 @@ func (qvc *SNClient) planOnReplica(ctx context.Context, channel string, req *vie
 		if failFast || !round.shouldWait {
 			return nil, nil, round.lastErr
 		}
-		if err := qvc.waitRevision(ctx, revision, availabilityChanged, delay.NextBackOff()); err != nil {
+		if err := waitChange(ctx, walChanged, availChanged, delay.NextBackOff()); err != nil {
 			return nil, nil, err
 		}
-		routes, revision, availabilityChanged = qvc.candidates(ctx, channel, opts)
+		routes, walChanged, availChanged = qvc.candidates(ctx, channel, opts)
 	}
 }
 
+// Both phases fold failures in route order. Exclusion or unavailability
+// cannot relieve overload, but a lagging replica may serve a new plan.
+type walFailureState struct {
+	lastErr, overload, lagErr error
+}
+
+func (s *walFailureState) record(err error, ve *viewerror.ViewError) (overloaded, lagged bool) {
+	if merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
+		s.overload = err
+		return true, false
+	}
+	s.lastErr = err
+	if isWALReplicaLagError(ve) {
+		s.lagErr = err
+		return false, true
+	}
+	return false, false
+}
+
+func (s *walFailureState) overloadResult() error {
+	if s.overload == nil {
+		return nil
+	}
+	if s.lagErr != nil {
+		return s.lagErr
+	}
+	return markWALGroupOverload(s.overload)
+}
+
 type planRoundState struct {
-	lastErr, overload, lagErr, excludedErr error
-	shouldWait                             bool
+	walFailureState
+	excludedErr error
+	shouldWait  bool
 }
 
 // Fold failures in candidate order, using the assignment's original writer term.
 func (r *planRoundState) fold(ctx context.Context, c *SNClient, route types.PChannelInfoAssigned, err error) (terminalErr error, overloaded bool) {
-	if merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
-		r.overload = err
-		return nil, true
-	}
-	r.lastErr = err
 	ve := viewerror.AsViewError(err)
-	if isWALReplicaLagError(ve) {
-		r.lagErr = err
+	if busy, _ := r.record(err, ve); busy {
+		return nil, true
 	}
 	if route.Channel.AccessMode == types.AccessModeRO && (ve.IsViewNotFound() || ve.IsAllCandidatesExcluded()) {
 		if ve.IsAllCandidatesExcluded() {
@@ -412,7 +420,7 @@ func (p planRPC) admitHedge(ctx context.Context, slot planSlot, now time.Time) b
 	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && deadline.Sub(now) <= 20*time.Millisecond {
 		return false
 	}
-	if !p.qvc.stats.AllowHedge(p.channel, now, rand.Float64()) {
+	if p.qvc.stats != nil && !p.qvc.stats.AllowHedge(p.channel, now, rand.Float64()) {
 		countHedge("skipped_low_win_rate")
 		return false
 	}
@@ -429,7 +437,10 @@ func (p planRPC) race(ctx context.Context, routes []types.PChannelInfoAssigned, 
 	var scored atomic.Bool
 	start := time.Now()
 	stats := p.qvc.stats
-	p99, _ := stats.P99(p.channel, start)
+	var p99 time.Duration
+	if stats != nil {
+		p99, _ = stats.P99(p.channel, start)
+	}
 	winner, _, errs := lbstats.RaceHedge(ctx, lbstats.Hedge[planAttemptResult]{
 		Delay: max(p.cfg.HedgeMinDelay, p99),
 		Admit: func(finished func() bool) bool { return !finished() && p.admitHedge(ctx, slot, time.Now()) },
@@ -449,7 +460,11 @@ func (p planRPC) race(ctx context.Context, routes []types.PChannelInfoAssigned, 
 			}
 			countHedge("won")
 		},
-		RecordOutcome: func(now time.Time, won bool) { stats.RecordHedge(p.channel, now, won, p.cfg.Decay) },
+		RecordOutcome: func(now time.Time, won bool) {
+			if stats != nil {
+				stats.RecordHedge(p.channel, now, won, p.cfg.Decay)
+			}
+		},
 		CountFailures: func(errs [2]error) bool { return !isQueryInputError(errs[0]) && !isQueryInputError(errs[1]) },
 	})
 	if len(errs) == 0 {

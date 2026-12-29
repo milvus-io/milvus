@@ -359,34 +359,17 @@ func (w fakeAssignmentWatcher) Get(context.Context, string) *types.PChannelInfoA
 	return w.assignment
 }
 
-func (w fakeAssignmentWatcher) GetAllReplicas(context.Context, string) []types.PChannelInfoAssigned {
+func (w fakeAssignmentWatcher) Replicas(string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
 	if w.replicas != nil {
-		return append([]types.PChannelInfoAssigned(nil), w.replicas...)
+		return append([]types.PChannelInfoAssigned(nil), w.replicas...), nil
 	}
 	if w.assignment == nil {
-		return nil
+		return nil, nil
 	}
-	return []types.PChannelInfoAssigned{*w.assignment}
-}
-
-func (w fakeAssignmentWatcher) HasReplica(ctx context.Context, channel string, node, id int64) bool {
-	for _, r := range w.GetAllReplicas(ctx, channel) {
-		if r.Node.ServerID == node && r.Channel.WALReplicaID == id {
-			return true
-		}
-	}
-	return false
+	return []types.PChannelInfoAssigned{*w.assignment}, nil
 }
 
 func (w fakeAssignmentWatcher) Watch(context.Context, string, *types.PChannelInfoAssigned) error {
-	return context.Canceled
-}
-
-func (w fakeAssignmentWatcher) SnapshotReplicas(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
-	return w.GetAllReplicas(ctx, channel), 0
-}
-
-func (w fakeAssignmentWatcher) WatchRevision(context.Context, uint64) error {
 	return context.Canceled
 }
 
@@ -706,50 +689,57 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 		{"invalid", []error{context.DeadlineExceeded}, false, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			routes := queryTestRoutes()
-			svc := &fakeQueryPlanServiceClient{}
-			owner := newTestHandlerClient(svc, nil, nil)
-			owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
-			owner.rebalanceTrigger = &analyzerTrigger{}
-			reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).To(func(_ *analyzerTrigger, _ context.Context, ch types.PChannelInfo, _ error) error {
-				require.Equal(t, routes[0].Channel, ch)
-				return nil
-			}).Build()
-			defer reports.UnPatch()
-
-			var ids []int64
-			svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-				id, _ := contextutil.GetPickServerID(ctx)
-				channel, err := decodeOutgoingQueryViewPChannel(ctx)
-				require.NoError(t, err)
-				require.Equal(t, id+10, channel.WALReplicaID)
-				require.Zero(t, channel.Term)
-				ids = append(ids, id)
-				if len(ids) <= len(tc.failures) {
-					return nil, tc.failures[len(ids)-1]
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.want == context.Canceled {
+					time.AfterFunc(time.Millisecond, cancel)
 				}
-				return &viewpb.GetQueryPlanResponse{}, nil
-			}
-			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
-			_, selected, err := testSN(owner).GetQueryPlan(t.Context(), "p0_100v0", req, queryclient.PlanOptions{PreviousReplica: &routes[0]})
-			require.ErrorIs(t, err, tc.want)
-			if tc.report {
-				require.Equal(t, 1, reports.Times())
-			} else {
-				require.Zero(t, reports.Times())
-			}
-			if tc.want == nil {
-				require.EqualValues(t, ids[len(ids)-1], selected.Node.ServerID)
-			} else {
-				require.Nil(t, selected)
-			}
-			want := []int64{2, 3, 1}
-			if tc.want != nil {
-				want = want[:len(tc.failures)]
-			} else {
-				want = want[:len(tc.failures)+1]
-			}
-			require.Equal(t, want, ids)
+				routes := queryTestRoutes()
+				svc := &fakeQueryPlanServiceClient{}
+				owner := newTestHandlerClient(svc, nil, nil)
+				owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
+				owner.rebalanceTrigger = &analyzerTrigger{}
+				reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).To(func(_ *analyzerTrigger, _ context.Context, ch types.PChannelInfo, _ error) error {
+					require.Equal(t, routes[0].Channel, ch)
+					return nil
+				}).Build()
+				defer reports.UnPatch()
+
+				var ids []int64
+				svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					id, _ := contextutil.GetPickServerID(ctx)
+					channel, err := decodeOutgoingQueryViewPChannel(ctx)
+					require.NoError(t, err)
+					require.Equal(t, id+10, channel.WALReplicaID)
+					require.Zero(t, channel.Term)
+					ids = append(ids, id)
+					if len(ids) <= len(tc.failures) {
+						return nil, tc.failures[len(ids)-1]
+					}
+					return &viewpb.GetQueryPlanResponse{}, nil
+				}
+				req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
+				_, selected, err := testSN(owner).GetQueryPlan(ctx, "p0_100v0", req, queryclient.PlanOptions{PreviousReplica: &routes[0]})
+				require.ErrorIs(t, err, tc.want)
+				if tc.report {
+					require.Equal(t, 1, reports.Times())
+				} else {
+					require.Zero(t, reports.Times())
+				}
+				if tc.want == nil {
+					require.EqualValues(t, ids[len(ids)-1], selected.Node.ServerID)
+				} else {
+					require.Nil(t, selected)
+				}
+				want := []int64{2, 3, 1}
+				if tc.want != nil {
+					want = want[:len(tc.failures)]
+				} else {
+					want = want[:len(tc.failures)+1]
+				}
+				require.Equal(t, want, ids)
+			})
 		})
 	}
 }
@@ -773,44 +763,51 @@ func testQueryWALReplicaMiss(t *testing.T, followerMiss, writerMiss *viewerror.V
 		{name: "writer confirms miss", writerErr: writerMiss, want: writerMiss},
 		{name: "follower only", roOnly: true, want: followerMiss},
 		{name: "follower only fail fast", roOnly: true, failFast: true, want: followerMiss},
-		// The fake watcher returns context.Canceled on WatchRevision.
+		// Cancellation interrupts the wait unless an RO exclusion takes precedence.
 		{name: "writer unavailable waits", writerErr: status.Error(codes.Unavailable, "down"), want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			routes := queryTestRoutes()
-			ordered := routes[:2]
-			if tc.roOnly {
-				ordered = ordered[1:]
-			}
-			var ids []int64
-			svc := &fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-				require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
-				id, _ := contextutil.GetPickServerID(ctx)
-				ids = append(ids, id)
-				if id == 2 {
-					return nil, followerMiss
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.want == context.Canceled {
+					time.AfterFunc(time.Millisecond, cancel)
 				}
-				if tc.writerErr != nil {
-					return nil, tc.writerErr
+				routes := queryTestRoutes()
+				ordered := routes[:2]
+				if tc.roOnly {
+					ordered = ordered[1:]
 				}
-				return &viewpb.GetQueryPlanResponse{}, nil
-			}}
-			owner := newTestHandlerClient(svc, nil, nil)
-			owner.watcher = fakeAssignmentWatcher{replicas: ordered}
-			resp, _, err := testSN(owner).GetQueryPlan(t.Context(), "p0_100v0", &viewpb.GetQueryPlanRequest{
-				Mvcc:               &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10},
-				RoutingConstraints: &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}},
-			}, queryclient.PlanOptions{PreviousReplica: &routes[0], FailFast: tc.failFast})
-			if tc.want == context.Canceled && followerMiss.IsAllCandidatesExcluded() {
-				tc.want = followerMiss
-			}
-			if tc.want == nil {
-				require.NoError(t, err)
-			} else {
-				require.Same(t, tc.want, err)
-			}
-			require.Equal(t, tc.want == nil, resp != nil)
-			require.Equal(t, []int64{2, 1}[:len(ordered)], ids)
+				var ids []int64
+				svc := &fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
+					id, _ := contextutil.GetPickServerID(ctx)
+					ids = append(ids, id)
+					if id == 2 {
+						return nil, followerMiss
+					}
+					if tc.writerErr != nil {
+						return nil, tc.writerErr
+					}
+					return &viewpb.GetQueryPlanResponse{}, nil
+				}}
+				owner := newTestHandlerClient(svc, nil, nil)
+				owner.watcher = fakeAssignmentWatcher{replicas: ordered}
+				resp, _, err := testSN(owner).GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{
+					Mvcc:               &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10},
+					RoutingConstraints: &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}},
+				}, queryclient.PlanOptions{PreviousReplica: &routes[0], FailFast: tc.failFast})
+				if tc.want == context.Canceled && followerMiss.IsAllCandidatesExcluded() {
+					tc.want = followerMiss
+				}
+				if tc.want == nil {
+					require.NoError(t, err)
+				} else {
+					require.Same(t, tc.want, err)
+				}
+				require.Equal(t, tc.want == nil, resp != nil)
+				require.Equal(t, []int64{2, 1}[:len(ordered)], ids)
+			})
 		})
 	}
 }
@@ -968,7 +965,10 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 					return
 				}
 				if scenario == "watcher closed" {
-					require.ErrorIs(t, err, context.Canceled)
+					// The closed watcher no longer supplies a route or a wakeup.
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, time.Second, time.Since(start))
+					require.Equal(t, []int64{1}, ids)
 					return
 				}
 				require.NoError(t, err)

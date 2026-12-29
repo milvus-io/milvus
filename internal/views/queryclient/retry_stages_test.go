@@ -59,7 +59,7 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 			require.Equal(t, tc.name != "local", r.WorkerAttributedFailure())
 			require.Zero(t, r.ShardAttempts(1, key.ShardID.VChannel))
 			require.Equal(t, 1, service.queryCallCount)
-			_, snapshot := client.shardClient.breaker.begin(ctx, key.ShardID.VChannel, nil, nil)
+			snapshot := client.shardClient.breaker.begin(ctx, key.ShardID.VChannel, nil, nil)
 			exclusions := qviews.NewQueryRoutingExclusions(key.ShardID.VChannel, snapshot.constraints)
 			require.Equal(t, tc.name == "view", exclusions.ExcludesView(key))
 			require.Equal(t, tc.name == "gone" || tc.name == "shutdown", exclusions.ExcludesNode(11))
@@ -228,7 +228,7 @@ func TestFailedStreamChunkRetainsWorkerIdentity(t *testing.T) {
 	key := breakerTestKey("p_1v0", 1, 5, 7)
 	node := qviews.NewQueryNode(11)
 	for _, cause := range []error{merr.ErrServiceUnavailable, merr.ErrServiceTooManyRequests, merr.ErrIoTooManyRequests} {
-		stream, err := observeViewStream(ctx, client.queryServiceClient.(*circuitBreakingViewClient), node, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchreducestream.ReduceStream, error) {
+		stream, err := observeViewStream(ctx, client.dispatch(dispatchOptions{routing: a}), node, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (searchreducestream.ReduceStream, error) {
 			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: &internalpb.SearchResults{Status: merr.Status(cause)}}}}, nil
 		})
 		require.NoError(t, err)

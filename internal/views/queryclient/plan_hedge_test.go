@@ -34,7 +34,7 @@ func hedgePlanClient(n int, call func(context.Context, int64) error) *SNClient {
 	}}, nil)
 	owner.watcher = snRoutes{replicas: queryTestRoutes()[:n]}
 	client := NewSNClient(owner, nil)
-	client.stats = &snStatsStore{}
+	client.stats = newSNStatsStore()
 	client.config = func() SelectionConfig {
 		return SelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Millisecond}
 	}
@@ -75,16 +75,16 @@ func TestPlanHedgePublishesOnlyWinningWAL(t *testing.T) {
 				require.EqualValues(t, tc.winner+10, source.Channel.WALReplicaID)
 				require.Equal(t, queryTestRoutes()[tc.winner-1].Channel, source.Channel)
 				require.False(t, client.retryBudget.TryConsume(time.Now()))
-				require.Equal(t, 1, client.stats.estimate("p0", 3-tc.winner, time.Now(), snTestDecay).inflight)
+				require.Equal(t, 1, client.stats.estimate("p0", 3-tc.winner, time.Now(), snTestDecay).Inflight)
 				close(release)
 				synctest.Wait()
 				require.Equal(t, tc.winner, source.Node.ServerID)
-				require.Zero(t, client.stats.estimate("p0", 3-tc.winner, time.Now(), snTestDecay).inflight)
+				require.Zero(t, client.stats.estimate("p0", 3-tc.winner, time.Now(), snTestDecay).Inflight)
 				if tc.winner == 2 {
 					// One more failure is below threshold, two more reach it.
 					for i := range 2 {
 						client.stats.RecordOvertaken(ctx, 1, begin, time.Now(), snTestDecay)
-						require.Equal(t, i == 1, client.stats.estimate("p0", 1, time.Now(), snTestDecay).penalty > 0)
+						require.Equal(t, i == 1, client.stats.estimate("p0", 1, time.Now(), snTestDecay).Penalty > 0)
 					}
 				}
 			})
@@ -133,7 +133,7 @@ func TestPlanHedgeFailureOrder(t *testing.T) {
 						return nil
 					}).Build()
 					defer reports.UnPatch()
-					watch := mockey.Mock((*snFixture).WatchWALRevision).Return(context.Canceled).Build()
+					watch := mockey.Mock(waitChange).Return(context.Canceled).Build()
 					defer watch.UnPatch()
 					_, _, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
 					require.ErrorIs(t, err, tc.want)
@@ -193,7 +193,8 @@ func TestPlanHedgeAdmission(t *testing.T) {
 				case "statistics":
 					req.Request = &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}
 				case "low win rate":
-					defer mockey.Mock((*snStatsStore).AllowHedge).Return(false).Build().UnPatch()
+					client.stats.RecordHedge("p0", time.Now(), false, time.Second)
+					defer mockey.Mock((*lbstats.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
 				case "budget":
 					counter := metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_budget")
 					before := testutil.ToFloat64(counter)
@@ -204,7 +205,7 @@ func TestPlanHedgeAdmission(t *testing.T) {
 					defer stop()
 					ctx = short
 				case "p99":
-					client.stats.recordPlan("p0", time.Now(), 5*time.Millisecond, snTestDecay)
+					client.stats.AddSample("p0", time.Now(), 5*time.Millisecond, snTestDecay)
 				case "closed":
 					client.transport.(*snFixture).closed = true
 				}
@@ -251,7 +252,7 @@ func TestPlanHedgeAcrossWatch(t *testing.T) {
 				return nil
 			})
 			client.retryBudget = nil
-			defer mockey.Mock((*snFixture).WatchWALRevision).To(func(*snFixture, context.Context, uint64) error {
+			defer mockey.Mock(waitChange).To(func(context.Context, <-chan struct{}, <-chan struct{}, time.Duration) error {
 				round.Add(1)
 				return nil
 			}).Build().UnPatch()

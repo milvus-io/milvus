@@ -2,8 +2,9 @@
 
 ## Phase 1 binding
 
-`queryclient.SNClient` obtains an assignment snapshot and revision through
-the thin SN transport. `PlanOptions` carries writer preference, previous and
+`queryclient.SNClient` uses the SN transport's `WALReplicas` to obtain a private
+assignment snapshot and its change notification channel in one call.
+`PlanOptions` carries writer preference, previous and
 excluded assignments, fail-fast policy and hedge admission. Eligible
 non-Strong plans can race a second WAL via `lbstats.RaceHedge`. Only the
 winning assignment binds the plan. A forced Hybrid overload switch uses
@@ -13,7 +14,9 @@ preserving the original overload if planning fails.
 The planner tries the remaining candidates after an RO exclusion. If none
 succeeds and there is no overload, `ALL_CANDIDATES_EXCLUDED` takes precedence
 over a sibling's request to wait. Proxy refreshes routing constraints before
-another round. Writer discovery can wait on `WatchWALRevision`.
+another round. Writer discovery waits for an assignment change, cancellation
+or the backoff timer. Replica planning also wakes when the node availability
+snapshot changes. Each retry reads fresh snapshots and notification channels.
 
 Strong Phase 1 planning and `GetMVCCTimestamp` require the advertised RW, a
 positive matching writer term and writer admission. For non-Strong Phase 1 MVCC

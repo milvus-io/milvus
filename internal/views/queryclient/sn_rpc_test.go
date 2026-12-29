@@ -25,13 +25,13 @@ import (
 
 func TestSNObservePinnedRPCs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := &snStatsStore{}
+		s := newSNStatsStore()
 		routes := queryTestRoutes()
 		check := func(ctx context.Context, id int64) {
 			got, ok := contextutil.GetPickServerID(ctx)
 			require.True(t, ok)
 			require.Equal(t, id, got)
-			require.Equal(t, 1, s.estimate("p0", id, time.Now(), snTestDecay).inflight)
+			require.Equal(t, 1, s.estimate("p0", id, time.Now(), snTestDecay).Inflight)
 			time.Sleep(3 * time.Millisecond)
 		}
 		plan := &snPlanFixture{
@@ -66,22 +66,28 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 		_, err := client.GetMVCCTimestamp(t.Context(), qviews.ShardID{VChannel: "p0_1v0"}, &viewpb.GetMVCCTimestampRequest{})
 		require.NoError(t, err)
 		writer := s.estimate("p0", 1, time.Now(), snTestDecay)
-		require.True(t, writer.known)
-		require.Zero(t, writer.inflight)
-		require.Zero(t, writer.penalty)
+		require.True(t, writer.Known)
+		require.Zero(t, writer.Inflight)
+		require.Zero(t, writer.Penalty)
 		// Converting the floating-point decayed mean back to nanoseconds truncates.
-		require.InDelta(t, 3*time.Millisecond, writer.mean, 1)
+		require.InDelta(t, 3*time.Millisecond, writer.Mean, 1)
 		ctx := t.Context()
 		_, err = client.ReadHitsOnView(ctx, snTestTarget(&routes[1]), &viewpb.ReadHitsOnViewRequest{})
 		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 		require.Equal(t, 1, hits)
-		require.Equal(t, snEstimate{}, s.estimate("p0", 2, time.Now(), snTestDecay))
+		require.Equal(t, lbstats.NodeEstimate{}, s.estimate("p0", 2, time.Now(), snTestDecay))
 		_, err = client.ReadHitsOnView(ctx, snTestTarget(&routes[1]), &viewpb.ReadHitsOnViewRequest{})
 		require.NoError(t, err)
 		require.Equal(t, 2, hits)
+		// A replacement on the same node cannot serve the original offsets.
+		original := routes[1]
+		routes[1].Channel.WALReplicaID++
+		_, err = client.ReadHitsOnView(ctx, snTestTarget(&original), &viewpb.ReadHitsOnViewRequest{})
+		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+		require.Equal(t, 2, hits)
 		est := s.estimate("p0", 2, time.Now(), snTestDecay)
-		require.Zero(t, est.inflight)
-		require.Equal(t, 3*time.Millisecond, est.mean)
+		require.Zero(t, est.Inflight)
+		require.Equal(t, 3*time.Millisecond, est.Mean)
 		_, ok := s.P99("p0", time.Now())
 		require.False(t, ok)
 	})
@@ -89,7 +95,7 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 
 func TestSNObserveFirstWALChunk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := &snStatsStore{}
+		s := newSNStatsStore()
 		chunk := &internalpb.SearchResults{NumQueries: 7}
 		owner := newSNFixture(nil, &snViewFixture{searchOnViewStream: func(ctx context.Context) (searchreducestream.ReduceStream, error) {
 			time.Sleep(2 * time.Millisecond)
@@ -98,19 +104,38 @@ func TestSNObserveFirstWALChunk(t *testing.T) {
 		client := NewSNClient(owner, nil)
 		client.stats = s
 		defer mockey.Mock((*fakeSearchStream).Recv).To(func(*fakeSearchStream) (*internalpb.SearchResults, error) {
-			require.Equal(t, 1, s.estimate("p0", 101, time.Now(), snTestDecay).inflight)
+			require.Equal(t, 1, s.estimate("p0", 101, time.Now(), snTestDecay).Inflight)
 			time.Sleep(8 * time.Millisecond)
 			return chunk, nil
 		}).Build().UnPatch()
 		stream, err := client.SearchOnViewStream(t.Context(), snTestTarget(nil), &viewpb.SearchOnViewRequest{})
 		require.NoError(t, err)
 		defer stream.Close()
-		require.Equal(t, snEstimate{known: true, mean: 10 * time.Millisecond}, s.estimate("p0", 101, time.Now(), snTestDecay))
+		require.Equal(t, lbstats.NodeEstimate{Known: true, Mean: 10 * time.Millisecond}, s.estimate("p0", 101, time.Now(), snTestDecay))
 		time.Sleep(time.Second)
 		got, err := stream.Recv()
 		require.NoError(t, err)
 		require.Same(t, chunk, got)
-		require.Equal(t, 10*time.Millisecond, s.estimate("p0", 101, time.Now(), snTestDecay).mean)
+		require.Equal(t, 10*time.Millisecond, s.estimate("p0", 101, time.Now(), snTestDecay).Mean)
+	})
+}
+
+func TestWaitChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		wal, avail := make(chan struct{}), make(chan struct{})
+		close(wal)
+		require.NoError(t, waitChange(t.Context(), wal, avail, time.Second))
+		close(avail)
+		require.NoError(t, waitChange(t.Context(), nil, avail, time.Second))
+		require.Equal(t, start, time.Now())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Millisecond, cancel)
+		require.ErrorIs(t, waitChange(ctx, nil, nil, time.Second), context.Canceled)
+		require.Equal(t, time.Millisecond, time.Since(start))
+		require.NoError(t, waitChange(t.Context(), nil, nil, time.Second))
+		require.Equal(t, time.Second+time.Millisecond, time.Since(start))
 	})
 }
 
@@ -129,12 +154,8 @@ func TestSNRetryBudgetOnceAcrossWatch(t *testing.T) {
 			}
 			return &viewpb.GetQueryPlanResponse{}, nil
 		}}, nil)
-		defer mockey.Mock((*snFixture).WatchWALRevision).To(func(_ *snFixture, ctx context.Context, _ uint64) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}).Build().UnPatch()
 		client := NewSNClient(owner, nil)
-		client.stats = &snStatsStore{}
+		client.stats = newSNStatsStore()
 		client.retryBudget = budget
 		start := time.Now()
 		_, _, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
@@ -142,7 +163,7 @@ func TestSNRetryBudgetOnceAcrossWatch(t *testing.T) {
 		require.Equal(t, 3, calls)
 		require.True(t, budget.TryConsume(time.Now()))
 		require.False(t, budget.TryConsume(time.Now()))
-		require.Equal(t, time.Millisecond, client.stats.estimate("p0", 101, time.Now(), snTestDecay).mean)
+		require.Equal(t, time.Millisecond, client.stats.estimate("p0", 101, time.Now(), snTestDecay).Mean)
 		p99, ok := client.stats.P99("p0", time.Now())
 		require.True(t, ok)
 		require.Equal(t, time.Since(start), p99)
@@ -207,7 +228,7 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 				}})
 				owner.watcher = snRoutes{replicas: routes}
 				client := NewSNClient(owner, nil)
-				client.stats = &snStatsStore{}
+				client.stats = newSNStatsStore()
 				client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), tc.credit, 0, 2)
 				for range 2 {
 					require.True(t, client.retryBudget.TryConsume(time.Now()))
@@ -229,7 +250,7 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 	}
 }
 
-func TestSNWriterRevisionAndExcludedSibling(t *testing.T) {
+func TestSNWriterChangeAndExcludedSibling(t *testing.T) {
 	routes := queryTestRoutes()
 	writerCalls := 0
 	owner := newSNFixture(&snPlanFixture{
@@ -252,11 +273,11 @@ func TestSNWriterRevisionAndExcludedSibling(t *testing.T) {
 	}, nil)
 	owner.watcher.replicas = routes[1:]
 	client := NewSNClient(owner, nil)
-	watch := mockey.Mock((*snFixture).WatchWALRevision).To(func(f *snFixture, _ context.Context, _ uint64) error {
+	watch := mockey.Mock(waitChange).To(func(context.Context, <-chan struct{}, <-chan struct{}, time.Duration) error {
 		if writerCalls > 1 {
 			return context.Canceled
 		}
-		f.watcher.replicas = routes[:2]
+		owner.watcher.replicas = routes[:2]
 		return nil
 	}).Build()
 	defer watch.UnPatch()
@@ -272,7 +293,7 @@ func TestSNWriterRevisionAndExcludedSibling(t *testing.T) {
 	require.Equal(t, 2, watch.Times())
 	require.Equal(t, 1, report.Times())
 	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 1}
-	// Neither candidate order can turn this exclusion into a revision wait.
+	// Neither candidate order can turn this exclusion into an assignment wait.
 	for range 2 {
 		_, _, err = client.GetQueryPlan(t.Context(), "p0_100v0", req, PlanOptions{})
 		require.True(t, IsAllCandidatesExcluded(err))

@@ -51,7 +51,7 @@ const minSNCost = 100 * time.Microsecond
 func (s latencyWeightedWALSelector) weightedOrder(channel string, routes []types.PChannelInfoAssigned, cfg SelectionConfig, now time.Time, draw float64) []types.PChannelInfoAssigned {
 	type candidate struct {
 		index    int
-		estimate snEstimate
+		estimate lbstats.NodeEstimate
 		cost     float64
 	}
 	pool := make([]candidate, len(routes))
@@ -60,8 +60,8 @@ func (s latencyWeightedWALSelector) weightedOrder(channel string, routes []types
 	for i, r := range routes {
 		est := s.client.stats.estimate(channel, r.Node.ServerID, now, cfg.Decay)
 		pool[i] = candidate{index: i, estimate: est}
-		if est.known {
-			total += float64(est.mean)
+		if est.Known {
+			total += float64(est.Mean)
 			known++
 		}
 	}
@@ -71,11 +71,7 @@ func (s latencyWeightedWALSelector) weightedOrder(channel string, routes []types
 	}
 
 	for i, c := range pool {
-		est := c.estimate
-		if !est.known {
-			est.mean = fallback
-		}
-		pool[i].cost = float64(max(est.mean, est.penalty, minSNCost)) * float64(est.inflight+1)
+		pool[i].cost = lbstats.NodeCost(c.estimate, fallback, minSNCost)
 	}
 	first := lbstats.PickCost(pool, func(c candidate) float64 { return c.cost }, cfg.MinShare, draw)
 	// Only the primary is sampled. Ties on failover retain the watcher's order.

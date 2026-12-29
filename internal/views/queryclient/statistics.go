@@ -60,8 +60,9 @@ func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, c
 			}
 			// Each retry replaces both the growing count and any partial QN counts.
 			rows.Store(statistics.GetRowCount())
-			err = s.fanOutToWorkNodes(a.executionContext(ctx), a.plan.WorkNodes, plan, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shard qviews.ShardID) error {
-				response, err := s.queryServiceClient.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
+			workers := s.dispatch(a.opts)
+			err = workers.fanOutToWorkNodes(ctx, a.plan.WorkNodes, plan, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shard qviews.ShardID) error {
+				response, err := workers.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
 					ShardId: shard.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 					PartitionIds: plan.GetStatisticsRequest().GetPartitionIds(),
 				})

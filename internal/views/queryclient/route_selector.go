@@ -282,22 +282,17 @@ func (r *CandidateRoute) weight() float64 {
 
 const minNodeCost = 100 * time.Microsecond
 
-func (r *CandidateRoute) cost(nodes map[int64]nodeEstimate, fallback time.Duration) float64 {
+func (r *CandidateRoute) cost(nodes map[int64]lbstats.NodeEstimate, fallback time.Duration) float64 {
 	cost := float64(minNodeCost)
 	for _, worker := range r.WorkNodes {
 		if qn, ok := worker.(qviews.QueryNode); ok {
-			est := nodes[qn.ID]
-			mean := est.mean
-			if !est.known {
-				mean = fallback
-			}
-			cost = max(cost, float64(max(mean, est.penalty, minNodeCost))*float64(est.inflight+1))
+			cost = max(cost, lbstats.NodeCost(nodes[qn.ID], fallback, minNodeCost))
 		}
 	}
 	return cost
 }
 
-func replicaCost(routes []*CandidateRoute, nodes map[int64]nodeEstimate, fallback time.Duration) float64 {
+func replicaCost(routes []*CandidateRoute, nodes map[int64]lbstats.NodeEstimate, fallback time.Duration) float64 {
 	if len(routes) == 1 {
 		return routes[0].cost(nodes, fallback)
 	}
@@ -331,7 +326,7 @@ func costRoutes(routes []*CandidateRoute, bypass bool) []*CandidateRoute {
 }
 
 func (s latencyWeightedSelector) pickReplica(collectionID int64, pool candidatePool, f RouteFilter, now time.Time) int64 {
-	nodes := make(map[int64]nodeEstimate)
+	nodes := make(map[int64]lbstats.NodeEstimate)
 	var total float64
 	var known int
 	for _, id := range pool.ids {
@@ -347,8 +342,8 @@ func (s latencyWeightedSelector) pickReplica(collectionID int64, pool candidateP
 				}
 				est := s.stats.estimate(qnKey{collectionID, qn.ID}, now, f.selection.Decay)
 				nodes[qn.ID] = est
-				if est.known {
-					total += float64(est.mean)
+				if est.Known {
+					total += float64(est.Mean)
 					known++
 				}
 			}
@@ -374,7 +369,7 @@ type executionPlan struct {
 	Mvcc      *viewpb.QueryPlanMVCC
 }
 
-func (r *CandidateRoute) prepare(routing *routingAttempt) *plannedShard {
+func (r *CandidateRoute) prepare(opts dispatchOptions) *plannedShard {
 	g := r.Group
 	retained := &ShardPlan{
 		ShardID: r.ShardID, Version: r.Version.IntoProto(),
@@ -393,12 +388,12 @@ func (r *CandidateRoute) prepare(routing *routingAttempt) *plannedShard {
 	default:
 		group.Request = &viewpb.QueryPlanGroup_StatisticsRequest{StatisticsRequest: proto.CloneOf(g.StatisticsReq)}
 	}
-	return &plannedShard{plan: retained, routing: routing, response: &executionPlan{source: retained.walReplica, QueryPlanGroup: group, WorkNodes: r.RawNodes, Version: retained.Version, Mvcc: retained.Mvcc}}
+	return &plannedShard{plan: retained, opts: opts, response: &executionPlan{source: retained.walReplica, QueryPlanGroup: group, WorkNodes: r.RawNodes, Version: retained.Version, Mvcc: retained.Mvcc}}
 }
 
-func (r *CandidateRoute) prepareAttempt(routing *routingAttempt, collectionID int64, alternative bool) *plannedShard {
-	routing.collectionID, routing.hasDifferentReplica = collectionID, alternative
-	shard := r.prepare(routing)
+func (r *CandidateRoute) prepareAttempt(routing *routingAttempt, scope qnScope, alternative bool) *plannedShard {
+	routing.collectionID, routing.hasDifferentReplica = scope.collectionID, alternative
+	shard := r.prepare(dispatchOptions{routing: routing, scope: scope})
 	shard.hasDifferentReplica = alternative
 	return shard
 }

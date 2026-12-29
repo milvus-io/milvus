@@ -326,7 +326,7 @@ func TestShardRoutingStalePlanRetriesImmediately(t *testing.T) {
 			plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})
 			if calls == 1 {
 				key := qviews.QueryViewKey{ShardID: id, QueryViewVersion: qviews.FromProtoQueryViewVersion(plan.Version)}
-				client.breaker.observe(t.Context(), qviews.NewQueryNode(11), key, time.Now(), viewerror.NewViewNotFound("retired"))
+				client.breaker.observe(t.Context(), nil, qviews.NewQueryNode(11), key, time.Now(), viewerror.NewViewNotFound("retired"))
 			} else {
 				require.Len(t, req.GetRoutingConstraints().GetExcludedQueryViews(), 1)
 			}

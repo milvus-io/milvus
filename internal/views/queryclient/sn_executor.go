@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,13 @@ func firstWALChunk[T any](stream reduce.ReduceStream[*T], err error) (reduce.Red
 	return &primedReduceStream[*T]{ReduceStream: stream, hasFirst: true, first: first}, nil
 }
 
+func (qvc *SNClient) hasWALReplica(channel string, serverID, replicaID int64) bool {
+	routes, _ := qvc.transport.WALReplicas(channel)
+	return slices.ContainsFunc(routes, func(r types.PChannelInfoAssigned) bool {
+		return r.Node.ServerID == serverID && r.Channel.WALReplicaID == replicaID
+	})
+}
+
 func (qvc *SNClient) ReadHitsOnView(ctx context.Context, target *WALTarget, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
 	// Never resolve a fresh PChannel owner for offsets from an earlier Search.
 	source := target.Source
@@ -50,7 +58,7 @@ func (qvc *SNClient) ReadHitsOnView(ctx context.Context, target *WALTarget, req 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !qvc.transport.HasWALReplica(ctx, channel, source.Node.ServerID, source.Channel.WALReplicaID) {
+	if !qvc.hasWALReplica(channel, source.Node.ServerID, source.Channel.WALReplicaID) {
 		return nil, viewerror.NewViewInvalidated("WAL replica removed after Search")
 	}
 	return observeSNRPC(ctx, qvc.stats, channel, *source, qvc.selectionConfig().Decay, func() (*viewpb.ReadHitsOnViewResponse, error) {
@@ -70,7 +78,8 @@ func rotateReadyRoutes(rounds *sync.Map, channel string, routes []types.PChannel
 }
 
 func (qvc *SNClient) phase2Candidates(ctx context.Context, channel string, source *types.PChannelInfoAssigned) []types.PChannelInfoAssigned {
-	routes, _ := qvc.readyRoutes(qvc.transport.GetAllWALReplicas(ctx, channel), false)
+	routes, _ := qvc.transport.WALReplicas(channel)
+	routes, _ = qvc.readyRoutes(routes, false)
 	routes = qvc.walSelector(&qvc.phase2Rounds).Order(ctx, channel, routes)
 	if source == nil {
 		return routes
@@ -90,44 +99,33 @@ func (qvc *SNClient) phase2Candidates(ctx context.Context, channel string, sourc
 // walReplicaExecutor keeps failure state for one Phase 2 worker across one
 // ready snapshot. The planning replica alone can invalidate the view early.
 type walReplicaExecutor struct {
+	walFailureState
 	source    *types.PChannelInfoAssigned
 	sourceErr error
-	lastErr   error
-	overload  error
-	lagErr    error
 }
 
-func (e *walReplicaExecutor) retry(route types.PChannelInfoAssigned, err error) bool {
+func (e *walReplicaExecutor) retry(route types.PChannelInfoAssigned, err error) (retry, overloaded bool) {
 	isSource := e.source != nil && sameWALReplica(route, *e.source)
 	ve := viewerror.AsViewError(err)
-	switch {
-	case merr.GetErrorType(err) == merr.InputError || ve.IsSchemaMismatch() || (isSource && ve.IsViewInvalidated()):
-		return false
-	case merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests):
-		e.overload = err
-	case isWALReplicaLagError(ve):
-		e.lagErr = err
-	case ve.IsAllCandidatesExcluded() || queryViewRPCNeedsWaitForReady(err):
-		// Excluded and unavailable replicas cannot relieve overload.
-	default:
-		return false
+	if merr.GetErrorType(err) == merr.InputError || ve.IsSchemaMismatch() || (isSource && ve.IsViewInvalidated()) {
+		return false, false
+	}
+	busy, lagged := e.record(err, ve)
+	if !busy && !lagged && !ve.IsAllCandidatesExcluded() && !queryViewRPCNeedsWaitForReady(err) {
+		return false, false
 	}
 	if isSource {
 		e.sourceErr = err
 	}
-	e.lastErr = err
-	return true
+	return true, busy
 }
 
-func (e *walReplicaExecutor) exhausted(ctx context.Context, qvc *SNClient, channel string) error {
-	if s := e.source; s != nil && !qvc.transport.HasWALReplica(ctx, channel, s.Node.ServerID, s.Channel.WALReplicaID) {
+func (e *walReplicaExecutor) exhausted(qvc *SNClient, channel string) error {
+	if s := e.source; s != nil && !qvc.hasWALReplica(channel, s.Node.ServerID, s.Channel.WALReplicaID) {
 		return viewerror.NewViewInvalidated("WAL replica removed after query planning")
 	}
-	if e.overload != nil {
-		if e.lagErr != nil {
-			return e.lagErr
-		}
-		return markWALGroupOverload(e.overload)
+	if err := e.overloadResult(); err != nil {
+		return err
 	}
 	if e.sourceErr != nil {
 		return e.sourceErr
@@ -176,14 +174,15 @@ func executeWALReplicaRPC[T any](
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		if !executor.retry(route, err) {
+		retry, busy := executor.retry(route, err)
+		if !retry {
 			return zero, err
 		}
-		if merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
+		if busy {
 			routes = qvc.afterOverload(false, routes, executor.lagErr != nil)
 		}
 	}
-	return zero, executor.exhausted(ctx, qvc, channel)
+	return zero, executor.exhausted(qvc, channel)
 }
 
 // WALTarget belongs to exactly one worker RPC. Search offsets must be read

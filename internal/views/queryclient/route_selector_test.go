@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -88,8 +89,8 @@ func TestResolveRestoresBeforeFilterAndClonesBeforeHybridTuning(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			branch := route.prepare(nil)
-			assert.NoError(t, client.prepareSearchOptimization(t.Context(), branch.response, route.ShardID, 1, &searchOptimization{}, nil))
+			branch := route.prepare(dispatchOptions{})
+			assert.NoError(t, client.dispatch(branch.opts).prepareSearchOptimization(t.Context(), branch.response, route.ShardID, 1, &searchOptimization{}, nil))
 			sub := branch.response.GetLegacySearchRequest().SubReqs[0]
 			sub.Topk++
 			sub.PlaceholderGroup[0] = 'X'
@@ -145,8 +146,8 @@ func TestLocallyFilteredROPlanReplansWriterFirst(t *testing.T) {
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}, nil
 	}})
 	defer client.Close()
-	attempt, _ := client.breaker.begin(ctx, "p_1v0", nil, nil)
-	client.breaker.observe(attempt, qviews.NewQueryNode(11), breakerTestKey("p_1v0", 1, 0, 1), time.Now(), viewerror.NewViewInvalidated("retired"))
+	attempt := client.breaker.begin(ctx, "p_1v0", nil, nil)
+	client.breaker.observe(ctx, attempt, qviews.NewQueryNode(11), breakerTestKey("p_1v0", 1, 0, 1), time.Now(), viewerror.NewViewInvalidated("retired"))
 	plan, err := client.Search(ctx, retrySearchRequest())
 	require.NoError(t, err)
 	require.Same(t, rw, plan.walReplica)
@@ -228,11 +229,11 @@ func TestHybridMirrorWarmupKeepsIndependentRequests(t *testing.T) {
 	require.NotNil(t, pick.Mirror)
 	client := newShardViewQueryClient(1, nil, &legacyServiceClient{})
 	defer client.Close()
-	primary := pick.Primary.prepare(nil)
+	primary := pick.Primary.prepare(dispatchOptions{})
 	primary.mirror, primary.warmupTimeoutMs = pick.Mirror, 5000
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	result := raceMirror(t.Context(), client.ctx, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
-		err := client.prepareSearchOptimization(ctx, branch.response, branch.plan.ShardID, 1, &searchOptimization{}, nil)
+		err := client.dispatch(branch.opts).prepareSearchOptimization(ctx, branch.response, branch.plan.ShardID, 1, &searchOptimization{}, nil)
 		branch.response.GetLegacySearchRequest().SubReqs[0].Topk = branch.response.Version.QueryVersion
 		if branch == primary {
 			<-started
@@ -289,9 +290,9 @@ func TestWeightedCandidatePool(t *testing.T) {
 	require.Len(t, filterCandidatePool(plan, f).ids, 2)
 	require.Same(t, c, costRoutes([]*CandidateRoute{a, c}, true)[0])
 	require.Same(t, c, costRoutes([]*CandidateRoute{c, a}, true)[0])
-	nodes := map[int64]nodeEstimate{
-		11: {known: true, mean: time.Millisecond, inflight: 1},
-		13: {penalty: 8 * time.Millisecond},
+	nodes := map[int64]lbstats.NodeEstimate{
+		11: {Known: true, Mean: time.Millisecond, Inflight: 1},
+		13: {Penalty: 8 * time.Millisecond},
 	}
 	routes := []*CandidateRoute{a, c}
 	require.Len(t, costRoutes(routes, false), 2)
@@ -313,7 +314,7 @@ func TestWeightedCandidatePool(t *testing.T) {
 func TestWeightedReplicaShare(t *testing.T) {
 	now := time.Now()
 	const decay = time.Minute
-	stats := &qnStatsStore{}
+	stats := newQNStatsStore()
 	selector := latencyWeightedSelector{stats}
 	plan := &ResolvedPlan{CollectionID: 1}
 	for id := int64(1); id <= 2; id++ {
@@ -344,8 +345,8 @@ func TestWeightedReplicaShare(t *testing.T) {
 	require.InDelta(t, 0.8, firstShare(0.2), 0.05)
 	require.InDelta(t, 0.5, firstShare(0.8), 0.06)
 	stats.record(t.Context(), qnKey{2, 1}, now.Add(-time.Second), now, decay, queryOK)
-	require.Equal(t, time.Millisecond, stats.estimate(qnKey{1, 1}, now, decay).mean)
-	require.Greater(t, stats.estimate(qnKey{3, 1}, now, decay).mean, 400*time.Millisecond)
+	require.Equal(t, time.Millisecond, stats.estimate(qnKey{1, 1}, now, decay).Mean)
+	require.Greater(t, stats.estimate(qnKey{3, 1}, now, decay).Mean, 400*time.Millisecond)
 	plan.Routes[1].WorkNodes = []qviews.WorkNode{qviews.NewStreamingNodeFromVChannel("p_1v0"), qviews.NewQueryNode(1)}
 	require.InDelta(t, 0.5, firstShare(0), 0.06)
 }

@@ -40,14 +40,9 @@ type SearchHitReader interface {
 // searchHitRoutes stores one route per responding RPC. No worker handle
 // survives the RPC, so abandoning a stream needs no additional cleanup.
 type searchHitRoutes struct {
-	client SearchHitClient[qviews.WorkNode]
+	client *shardViewQueryClient
 	mu     sync.Mutex
 	owners []hitOwner
-}
-
-type locationSearchClient struct {
-	ViewQueryServiceClient
-	routes *searchHitRoutes
 }
 
 func locationRequest(req *viewpb.SearchOnViewRequest) *viewpb.SearchOnViewRequest {
@@ -59,22 +54,6 @@ func locationRequest(req *viewpb.SearchOnViewRequest) *viewpb.SearchOnViewReques
 	out.ExecutionOptions = shallowcopy.Message(req.ExecutionOptions)
 	out.ExecutionOptions.ReturnHitLocations = true
 	return out
-}
-
-func (c *locationSearchClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	result, err := c.ViewQueryServiceClient.SearchOnView(ctx, node, locationRequest(req))
-	if err == nil {
-		err = c.routes.recorder(ctx, node, req)(result.GetLegacyResults())
-	}
-	return result, err
-}
-
-func (c *locationSearchClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
-	stream, err := c.ViewQueryServiceClient.SearchOnViewStream(ctx, node, locationRequest(req))
-	if err != nil {
-		return nil, err
-	}
-	return &locationStream{ReduceStream: stream, record: c.routes.recorder(ctx, node, req)}, nil
 }
 
 type locationStream struct {
@@ -90,9 +69,8 @@ func (s *locationStream) Recv() (*internalpb.SearchResults, error) {
 	return r, err
 }
 
-func (s *searchHitRoutes) recorder(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) func(*internalpb.SearchResults) error {
+func (s *searchHitRoutes) recorder(attempt *routingAttempt, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) func(*internalpb.SearchResults) error {
 	source := sync.OnceValue(func() uint32 {
-		attempt, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt)
 		worker := node
 		if target, ok := node.(*WALTarget); ok {
 			worker = target.StreamingNode
@@ -222,22 +200,17 @@ func (s *searchHitRoutes) Read(ctx context.Context, loc *internalpb.SearchHitLoc
 		b.groupIndex = nil
 		batchList = append(batchList, b)
 	}
-	var changed <-chan struct{}
-	if availability, ok := s.client.(interface {
-		UnavailableQueryNodes() ([]int64, <-chan struct{})
-	}); ok {
-		_, changed = availability.UnavailableQueryNodes()
-	}
+	_, changed := s.client.queryServiceClient.UnavailableQueryNodes()
 	if err := fanOut(ctx, len(batchList), func(readCtx context.Context, i int) error {
 		b := batchList[i]
 		req := proto.Clone(b.owner.request).(*viewpb.ReadHitsOnViewRequest)
 		req.OutputFieldIds = fields
 		req.DynamicFields = dynamic
 		req.Segments = b.groups
-		rpcCtx := context.WithValue(readCtx, routingAttemptKey{}, &routingAttempt{
+		routing := &routingAttempt{
 			pickerChanged: changed, collectionID: req.GetCollectionId(), hasDifferentReplica: b.owner.hasDifferentReplica,
-		})
-		response, err := s.client.ReadHitsOnView(rpcCtx, targetNode(b.owner.node, b.owner.walReplica), req)
+		}
+		response, err := s.client.dispatch(dispatchOptions{routing: routing}).ReadHitsOnView(readCtx, targetNode(b.owner.node, b.owner.walReplica), req)
 		if err != nil {
 			return err
 		}

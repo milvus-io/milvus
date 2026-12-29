@@ -110,7 +110,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, nil, service)
 			var stage searchOptimization
-			err := client.prepareSearchOptimization(t.Context(), planResponse.execution(), id, 3, &stage, nil)
+			err := client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), planResponse.execution(), id, 3, &stage, nil)
 			require.Equal(t, tc.wantErr, err != nil)
 			require.Equal(t, tc.completed, stage.stages[0].completed)
 			require.Equal(t, !tc.wantErr, optimized)
@@ -200,7 +200,7 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 			// No service is installed: entering the filter round would panic.
 			client := newShardViewQueryClient(1, nil, nil)
 			var stage searchOptimization
-			require.NoError(t, client.prepareSearchOptimization(t.Context(), planResponse.execution(), id, 1, &stage, nil))
+			require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), planResponse.execution(), id, 1, &stage, nil))
 			require.False(t, stage.stages[0].completed)
 			require.Nil(t, stage.stages[0].filters)
 		})
@@ -214,7 +214,7 @@ func TestTwoStageSearchRejectsMalformedPlanBeforeFilter(t *testing.T) {
 	response.GetLegacySearchRequest().SerializedExprPlan = []byte{0xff}
 	client := newShardViewQueryClient(1, nil, nil)
 	var stage searchOptimization
-	err := client.prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil)
+	err := client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Nil(t, stage.stages[0].filters)
 }
@@ -237,7 +237,9 @@ func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
 	done := make(chan error, 1)
 	client := newShardViewQueryClient(1, nil, service)
 	var stage searchOptimization
-	go func() { done <- client.prepareSearchOptimization(ctx, planResponse.execution(), id, 1, &stage, nil) }()
+	go func() {
+		done <- client.dispatch(dispatchOptions{}).prepareSearchOptimization(ctx, planResponse.execution(), id, 1, &stage, nil)
+	}()
 	<-entered
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
@@ -637,7 +639,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	client.queryHook = hook
 
 	var stage searchOptimization
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), planResponse.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), planResponse.execution(), id, 1, &stage, nil))
 	require.False(t, stage.stages[0].completed)
 	require.True(t, hook.gotInput.AutoFilterEnabled)
 	require.Equal(t, "HNSW", hook.gotInput.IndexType)
@@ -667,7 +669,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 		},
 	}
 	client.queryHook = nil
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), autoOffResp.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), autoOffResp.execution(), id, 1, &stage, nil))
 	require.False(t, stage.stages[0].completed)
 	require.Equal(t, "HNSW", activeHook.gotInput.IndexType)
 	require.Equal(t, []string{"STL_SORT"}, activeHook.gotInput.ScalarIndexTypes(103))
@@ -695,7 +697,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	}
 	nilHook := &testFilterPolicyHook{decision: true}
 	client.queryHook = nilHook
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), nilOptResp.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), nilOptResp.execution(), id, 1, &stage, nil))
 	require.False(t, nilHook.runCalled)
 	require.Nil(t, nilHook.gotInput.Anns)
 	var outPlan planpb.PlanNode
@@ -710,7 +712,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 			SubReqs:      []*internalpb.SubSearchRequest{{FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan}},
 		},
 	}
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), hybridResp.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), hybridResp.execution(), id, 1, &stage, nil))
 	require.False(t, nilHook.runCalled)
 	require.Nil(t, nilHook.gotInput.Anns)
 	require.NoError(t, proto.Unmarshal(hybridResp.GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &outPlan))
@@ -884,7 +886,7 @@ func TestANNAdmissionAndTuning(t *testing.T) {
 			hook := &tuningHook{}
 			client.queryHook = hook
 			var stage searchOptimization
-			require.NoError(t, client.prepareSearchOptimization(t.Context(), response.execution(), id, 0, &stage, nil))
+			require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 0, &stage, nil))
 			require.Equal(t, tc.filters, calls)
 			require.Equal(t, tc.effective, hook.params[common.SegmentNumKey])
 			require.Equal(t, tc.filters == 0, hook.params[common.WithFilterKey])
@@ -922,7 +924,7 @@ func TestSingleStageKnowhereAndStrictGroup(t *testing.T) {
 	req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5, GroupByFieldId: 2, GroupSize: 3, StrictGroupSize: true, SearchParams: "{}"})
 	client := newShardViewQueryClient(1, nil, nil)
 	var stage searchOptimization
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
 	tuned := response.GetLegacySearchRequest()
 	require.False(t, tuned.GetIsTopkReduce())
 	require.False(t, tuned.GetIsRecallEvaluation())
@@ -1188,7 +1190,7 @@ func TestHybridElementFilterSkipsOnlyItsFilterRound(t *testing.T) {
 
 	client := newShardViewQueryClient(1, nil, service)
 	var stage searchOptimization
-	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
 	assert.Equal(t, []int64{102}, filtered)
 	assert.Equal(t, map[int64][]bool{101: {false}, 102: {true}}, secondStages)
 	require.Len(t, stage.subOptions, 2)
@@ -1238,7 +1240,7 @@ func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	var stage searchOptimization
-	require.NoError(t, client.prepareSearchOptimization(ctx, response.execution(), id, 1, &stage, nil))
+	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(ctx, response.execution(), id, 1, &stage, nil))
 	require.False(t, req.IsTopkReduce)
 	require.True(t, req.SubReqs[2].Skip)
 	require.Equal(t, []byte("skipped"), req.SubReqs[2].SerializedExprPlan)
@@ -1250,5 +1252,5 @@ func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {
 	require.NoError(t, stage.merge(qviews.NewQueryNode(11), result, false))
 	require.EqualValues(t, 203, result.LegacyResults.ScannedTotalBytes)
 	response.ClientOptimizeInfo.SubSearchOptimizations = response.ClientOptimizeInfo.SubSearchOptimizations[:1]
-	require.ErrorIs(t, client.prepareSearchOptimization(ctx, response.execution(), id, 1, &stage, nil), merr.ErrServiceInternal)
+	require.ErrorIs(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(ctx, response.execution(), id, 1, &stage, nil), merr.ErrServiceInternal)
 }

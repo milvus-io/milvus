@@ -238,7 +238,7 @@ func TestTierTwoRechecksPhaseOneResult(t *testing.T) {
 		plans++
 		if plans == 1 {
 			// A concurrent shard observed this failure while our plan was in flight.
-			breaker.observe(ctx, qviews.NewQueryNode(11), breakerTestKey("other", 2, 1, 1), time.Now(), status.Error(codes.Unavailable, "disconnected"))
+			breaker.observe(ctx, nil, qviews.NewQueryNode(11), breakerTestKey("other", 2, 1, 1), time.Now(), status.Error(codes.Unavailable, "disconnected"))
 			return retrySearchPlan(vc, 1, 11, false), nil
 		}
 		require.Equal(t, []int64{11}, req.GetRoutingConstraints().GetExcludedQueryNodeIds())

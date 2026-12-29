@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -18,18 +19,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Attribute worker failures before reduction, optimization or rendering.
-// Retained requery also uses this wrapper but never changes its pinned plan.
-type circuitBreakingViewClient struct {
-	owner *shardViewQueryClient
-	inner ViewQueryServiceClient
+// Each branch owns its options. A stream reducer replaces only failures,
+// sharing the branch gate with FilterOnly and sibling sub-searches.
+type dispatchOptions struct {
+	routing        *routingAttempt
+	scope          qnScope
+	failures       *workerFailures
+	gate           *breakerGate
+	pending        *pendingQNTracker
+	clonePayload   bool
+	mirrorDeadline *atomic.Pointer[time.Time]
 }
 
-type workerFailuresKey struct{}
+type workerDispatcher struct {
+	owner *shardViewQueryClient
+	opts  dispatchOptions
+}
 
-// A gate spans FilterOnly and all sub-searches of one speculative branch.
-// Each reducer still owns its own workerFailures for error arbitration.
-type breakerGateKey struct{}
+func (s *shardViewQueryClient) dispatch(opts dispatchOptions) workerDispatcher {
+	return workerDispatcher{owner: s, opts: opts}
+}
 
 type gateState int
 
@@ -41,6 +50,7 @@ const (
 
 type gatedFailure struct {
 	ctx     context.Context
+	routing *routingAttempt
 	failure *workNodeFailure
 }
 
@@ -50,15 +60,15 @@ type breakerGate struct {
 	buffered []gatedFailure
 }
 
-func (g *breakerGate) record(ctx context.Context, failure *workNodeFailure, breaker *QueryViewCircuitBreaker) {
+func (g *breakerGate) record(ctx context.Context, routing *routingAttempt, failure *workNodeFailure, breaker *QueryViewCircuitBreaker) {
 	g.mu.Lock()
 	state := g.state
 	if state == gateDeferred {
-		g.buffered = append(g.buffered, gatedFailure{ctx, failure})
+		g.buffered = append(g.buffered, gatedFailure{ctx, routing, failure})
 	}
 	g.mu.Unlock()
 	if state == gateLive {
-		failure.observe(ctx, breaker)
+		failure.observe(ctx, routing, breaker)
 	}
 }
 
@@ -77,7 +87,7 @@ func (g *breakerGate) replay(state gateState, b *QueryViewCircuitBreaker) {
 	g.buffered = nil
 	g.mu.Unlock()
 	for _, f := range buffered {
-		f.failure.observe(f.ctx, b)
+		f.failure.observe(f.ctx, f.routing, b)
 	}
 }
 
@@ -98,11 +108,11 @@ func (f *workerFailures) take() []*workNodeFailure {
 	return failures
 }
 
-func (e *workNodeFailure) observe(ctx context.Context, b *QueryViewCircuitBreaker) {
-	b.observe(ctx, e.node, qviews.QueryViewKey{ShardID: e.shardID, QueryViewVersion: e.version}, e.started, e)
+func (e *workNodeFailure) observe(ctx context.Context, routing *routingAttempt, b *QueryViewCircuitBreaker) {
+	b.observe(ctx, routing, e.node, qviews.QueryViewKey{ShardID: e.shardID, QueryViewVersion: e.version}, e.started, e)
 }
 
-func (c *circuitBreakingViewClient) workerError(ctx context.Context, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, started time.Time, err error) error {
+func (c workerDispatcher) workerError(ctx context.Context, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, started time.Time, err error) error {
 	if err == nil || errors.Is(err, io.EOF) {
 		return err
 	}
@@ -120,7 +130,7 @@ func (c *circuitBreakingViewClient) workerError(ctx context.Context, node qviews
 		if errors.As(err, &session) {
 			failure.changed = session.Changed
 		}
-		if a, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt); a != nil {
+		if a := c.opts.routing; a != nil {
 			failure.collectionID = a.collectionID
 			if failure.changed == nil {
 				failure.changed = a.pickerChanged
@@ -133,7 +143,7 @@ func (c *circuitBreakingViewClient) workerError(ctx context.Context, node qviews
 			failure.nodeID = route.Node.ServerID
 		}
 	}
-	if group, _ := ctx.Value(workerFailuresKey{}).(*workerFailures); group != nil {
+	if group := c.opts.failures; group != nil {
 		group.mu.Lock()
 		group.failures = append(group.failures, failure)
 		group.mu.Unlock()
@@ -141,15 +151,13 @@ func (c *circuitBreakingViewClient) workerError(ctx context.Context, node qviews
 			return failure
 		}
 	}
-	if gate, _ := ctx.Value(breakerGateKey{}).(*breakerGate); gate != nil {
-		gate.record(ctx, failure, c.owner.breaker)
+	if gate := c.opts.gate; gate != nil {
+		gate.record(ctx, c.opts.routing, failure, c.owner.breaker)
 	} else {
-		failure.observe(ctx, c.owner.breaker)
+		failure.observe(ctx, c.opts.routing, c.owner.breaker)
 	}
 	return failure
 }
-
-type qnScopeKey struct{}
 
 type qnScope struct {
 	collectionID int64
@@ -158,13 +166,13 @@ type qnScope struct {
 
 // Direct and retained reads can bypass executeShard. Their request carries
 // the collection when available, otherwise only record global node stats.
-func (c *circuitBreakingViewClient) beginQN(ctx context.Context, node qviews.WorkNode, collectionID int64, started time.Time) (func(), func(error, time.Duration)) {
+func (c workerDispatcher) beginQN(ctx context.Context, node qviews.WorkNode, collectionID int64, started time.Time) (func(), func(error, time.Duration)) {
 	qn, ok := node.(qviews.QueryNode)
 	if !ok {
 		return nil, nil
 	}
-	scope, ok := ctx.Value(qnScopeKey{}).(qnScope)
-	if !ok {
+	scope := c.opts.scope
+	if scope.decay == 0 {
 		scope = qnScope{collectionID, c.owner.selectionConfig().Decay}
 	}
 	end := c.owner.stats.BeginNode(qn.ID, started, scope.decay)
@@ -180,8 +188,7 @@ func (c *circuitBreakingViewClient) beginQN(ctx context.Context, node qviews.Wor
 }
 
 // Track only the time inside a worker call, excluding the fanout barrier.
-func trackQN(ctx context.Context, node qviews.WorkNode, started time.Time) func() bool {
-	tracker, _ := ctx.Value(pendingQNKey{}).(*pendingQNTracker)
+func trackQN(tracker *pendingQNTracker, node qviews.WorkNode, started time.Time) func() bool {
 	if qn, ok := node.(qviews.QueryNode); ok && tracker != nil {
 		call := tracker.begin(qn.ID, started)
 		return func() bool { return tracker.finish(call) }
@@ -189,10 +196,10 @@ func trackQN(ctx context.Context, node qviews.WorkNode, started time.Time) func(
 	return func() bool { return false }
 }
 
-func observeViewRPC[T any](ctx context.Context, c *circuitBreakingViewClient, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, call func() (T, error)) (T, error) {
+func observeViewRPC[T any](ctx context.Context, c workerDispatcher, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, call func() (T, error)) (T, error) {
 	started := time.Now()
 	end, record := c.beginQN(ctx, node, collectionID, started)
-	finish := trackQN(ctx, node, started)
+	finish := trackQN(c.opts.pending, node, started)
 	resp, err := call()
 	if err == nil {
 		switch result := any(resp).(type) {
@@ -220,24 +227,36 @@ func observeViewRPC[T any](ctx context.Context, c *circuitBreakingViewClient, no
 	return resp, err
 }
 
-func (c *circuitBreakingViewClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
-	return c.inner.UnavailableQueryNodes()
+func (c workerDispatcher) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	routes := c.owner.hitRoutes
+	if routes != nil {
+		req = locationRequest(req)
+	}
+	result, err := observeViewRPC(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (*viewpb.SearchOnViewResponse, error) {
+		return c.owner.queryServiceClient.SearchOnView(ctx, node, req)
+	})
+	if err == nil && routes != nil {
+		err = routes.recorder(c.opts.routing, node, req)(result.GetLegacyResults())
+	}
+	return result, err
 }
 
-func (c *circuitBreakingViewClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	return observeViewRPC(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (*viewpb.SearchOnViewResponse, error) { return c.inner.SearchOnView(ctx, node, req) })
+func (c workerDispatcher) QueryOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	return observeViewRPC(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (*viewpb.QueryOnViewResponse, error) {
+		return c.owner.queryServiceClient.QueryOnView(ctx, node, req)
+	})
 }
 
-func (c *circuitBreakingViewClient) QueryOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	return observeViewRPC(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (*viewpb.QueryOnViewResponse, error) { return c.inner.QueryOnView(ctx, node, req) })
+func (c workerDispatcher) StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	return observeViewRPC(ctx, c, node, 0, req.ShardId, req.Version, func() (*viewpb.StatisticsOnViewResponse, error) {
+		return c.owner.queryServiceClient.StatisticsOnView(ctx, node, req)
+	})
 }
 
-func (c *circuitBreakingViewClient) StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
-	return observeViewRPC(ctx, c, node, 0, req.ShardId, req.Version, func() (*viewpb.StatisticsOnViewResponse, error) { return c.inner.StatisticsOnView(ctx, node, req) })
-}
-
-func (c *circuitBreakingViewClient) ReadHitsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
-	return observeViewRPC(ctx, c, node, req.GetCollectionId(), req.ShardId, req.Version, func() (*viewpb.ReadHitsOnViewResponse, error) { return c.inner.ReadHitsOnView(ctx, node, req) })
+func (c workerDispatcher) ReadHitsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return observeViewRPC(ctx, c, node, req.GetCollectionId(), req.ShardId, req.Version, func() (*viewpb.ReadHitsOnViewResponse, error) {
+		return c.owner.queryServiceClient.ReadHitsOnView(ctx, node, req)
+	})
 }
 
 type workerChunk interface {
@@ -301,11 +320,11 @@ func (s *observedViewStream[T]) Close() error {
 	return s.ReduceStream.Close()
 }
 
-func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingViewClient, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, call func() (reduce.ReduceStream[T], error)) (reduce.ReduceStream[T], error) {
+func observeViewStream[T workerChunk](ctx context.Context, c workerDispatcher, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, call func() (reduce.ReduceStream[T], error)) (reduce.ReduceStream[T], error) {
 	started := time.Now()
 	end, record := c.beginQN(ctx, node, collectionID, started)
 	observe := func(err error) error { return c.workerError(ctx, node, collectionID, shard, version, started, err) }
-	finish := trackQN(ctx, node, started)
+	finish := trackQN(c.opts.pending, node, started)
 	stream, err := call()
 	openDuration := time.Since(started)
 	overtaken := finish()
@@ -327,8 +346,8 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 		release := sync.OnceFunc(end)
 		stopCancel := context.AfterFunc(ctx, release)
 		result.finish = func() { stopCancel(); release() }
-		if ctx.Value(pendingQNKey{}) != nil {
-			result.track = func() func() bool { return trackQN(ctx, node, time.Now()) }
+		if c.opts.pending != nil {
+			result.track = func() func() bool { return trackQN(c.opts.pending, node, time.Now()) }
 		}
 		result.record = func(err error, recvDuration time.Duration) {
 			if overtaken {
@@ -346,14 +365,22 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 	return result, nil
 }
 
-func (c *circuitBreakingViewClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
-	return observeViewStream(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (reduce.ReduceStream[*internalpb.SearchResults], error) {
-		return c.inner.SearchOnViewStream(ctx, node, req)
+func (c workerDispatcher) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
+	routes := c.owner.hitRoutes
+	if routes != nil {
+		req = locationRequest(req)
+	}
+	stream, err := observeViewStream(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (reduce.ReduceStream[*internalpb.SearchResults], error) {
+		return c.owner.queryServiceClient.SearchOnViewStream(ctx, node, req)
 	})
+	if err == nil && routes != nil {
+		stream = &locationStream{ReduceStream: stream, record: routes.recorder(c.opts.routing, node, req)}
+	}
+	return stream, err
 }
 
-func (c *circuitBreakingViewClient) QueryOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
+func (c workerDispatcher) QueryOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
 	return observeViewStream(ctx, c, node, req.GetLegacyReq().GetCollectionID(), req.ShardId, req.Version, func() (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
-		return c.inner.QueryOnViewStream(ctx, node, req)
+		return c.owner.queryServiceClient.QueryOnViewStream(ctx, node, req)
 	})
 }

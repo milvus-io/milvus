@@ -41,8 +41,6 @@ type excludedView struct {
 	expires time.Time
 }
 
-type routingAttemptKey struct{}
-
 // A missing picker entry is avoided until the picker changes. A confirmed
 // session removal is avoided until expiry, even if the shared table is full.
 type localNodeExclusion struct {
@@ -122,7 +120,7 @@ func (e localNodeExclusion) expired(now time.Time) bool {
 	}
 }
 
-func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, unavailable []int64, pickerChanged <-chan struct{}) (context.Context, *routingAttempt) {
+func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, unavailable []int64, pickerChanged <-chan struct{}) *routingAttempt {
 	a := &routingAttempt{
 		breaker: b, vchannel: vchannel, constraints: &viewpb.QueryRoutingConstraints{},
 		pickerChanged: pickerChanged, retry: QueryRetryContextFromContext(ctx),
@@ -177,7 +175,7 @@ func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, un
 	for key := range views {
 		a.constraints.ExcludedQueryViews = append(a.constraints.ExcludedQueryViews, &viewpb.QueryViewIdentity{ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto()})
 	}
-	return context.WithValue(ctx, routingAttemptKey{}, a), a
+	return a
 }
 
 func (b *QueryViewCircuitBreaker) excludeViewLocked(key qviews.QueryViewKey, now time.Time) {
@@ -202,14 +200,13 @@ func (b *QueryViewCircuitBreaker) excludeViewLocked(key qviews.QueryViewKey, now
 
 // observe accepts independent worker outcomes even if a sibling has already
 // canceled the fanout. Only the error itself establishes failure evidence.
-func (b *QueryViewCircuitBreaker) observe(ctx context.Context, node qviews.WorkNode, key qviews.QueryViewKey, started time.Time, err error) {
+func (b *QueryViewCircuitBreaker) observe(ctx context.Context, a *routingAttempt, node qviews.WorkNode, key qviews.QueryViewKey, started time.Time, err error) {
 	class := classifyQueryError(err)
 	if class == queryOK || class == queryCanceled || class == queryLocalClient {
 		return
 	}
 	qn, isQN := node.(qviews.QueryNode)
 	r := QueryRetryContextFromContext(ctx)
-	a, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt)
 	if r != nil {
 		r.mu.Lock()
 		r.workerAttributedFailure = true

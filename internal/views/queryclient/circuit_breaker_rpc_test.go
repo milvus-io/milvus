@@ -31,7 +31,7 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 					b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
 					key := breakerTestKey("p_1v0", 1, 1, 1)
 					ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
-					client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b, stats: &qnStatsStore{}}, inner: &fakeViewQueryServiceClient{}}
+					client := (&shardViewQueryClient{breaker: b, stats: newQNStatsStore(), queryServiceClient: &fakeViewQueryServiceClient{}}).dispatch(dispatchOptions{routing: attempt})
 					var err error
 					switch method {
 					case "search":
@@ -78,7 +78,7 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 
 func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
 	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
-	client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b}}
+	client := (&shardViewQueryClient{breaker: b}).dispatch(dispatchOptions{})
 	key := breakerTestKey("p_1v0", 1, 1, 1)
 	failure := viewerror.NewViewInvalidated("old WAL owner closed")
 	_, err := observeViewRPC(context.Background(), client, qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel), 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) { return 0, failure })
@@ -91,7 +91,7 @@ func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
 func TestStreamingWorkerAttributionPrefersActualServer(t *testing.T) {
 	key := breakerTestKey("p_1v0", 3, 5, 8)
 	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
-	client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b}}
+	client := (&shardViewQueryClient{breaker: b}).dispatch(dispatchOptions{})
 	sn := qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel)
 	for _, server := range []int64{11, 12} {
 		ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)

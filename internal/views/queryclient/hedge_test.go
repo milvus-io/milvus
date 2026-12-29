@@ -74,6 +74,38 @@ func hedgeTestClient(t *testing.T, resp *viewpb.GetQueryPlanResponse, service Vi
 	return s
 }
 
+func TestHedgeDispatchOptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resp := retrySearchPlan("p_1v0", 1, 11, true)
+		s := hedgeTestClient(t, resp, &legacyServiceClient{})
+		params := retrySearchRequest().params()
+		params.execute = func(ctx context.Context, primary *plannedShard) (*ShardPlan, error) {
+			started := make(chan struct{})
+			res := runHedge(ctx, s, params.retryState, params.selection, primary, func(branch context.Context, shard *plannedShard, _ *batchResponses[int]) error {
+				opts := shard.opts
+				assert.Equal(t, shard == primary, opts.pending != nil)
+				assert.True(t, opts.clonePayload)
+				assert.True(t, opts.failures.deferred)
+				assert.EqualValues(t, 1, opts.routing.collectionID)
+				assert.True(t, opts.routing.hasDifferentReplica)
+				assert.Equal(t, qnScope{1, params.selection.Decay}, opts.scope)
+				if shard == primary {
+					close(started)
+					<-branch.Done()
+					return branch.Err()
+				}
+				<-started
+				assert.NotSame(t, primary.opts.routing, opts.routing)
+				return nil
+			})
+			return res.plan, res.err
+		}
+		plan, err := s.executeShard(t.Context(), "p_1v0", params)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+	})
+}
+
 func TestHedgeWinnerDoesNotJoinLoser(t *testing.T) {
 	for _, op := range []string{"search", "query"} {
 		for _, winner := range []int64{1, 2} {
@@ -84,10 +116,6 @@ func TestHedgeWinnerDoesNotJoinLoser(t *testing.T) {
 					resp := retrySearchPlan("p_1v0", 1, 11, true)
 					started, release := make(chan struct{}), make(chan struct{})
 					run := func(ctx context.Context, id int64) error {
-						assert.Equal(t, id == 1, ctx.Value(pendingQNKey{}) != nil)
-						attempt := ctx.Value(routingAttemptKey{}).(*routingAttempt)
-						assert.EqualValues(t, 1, attempt.collectionID)
-						assert.True(t, attempt.hasDifferentReplica)
 						if id == winner {
 							<-started
 							return nil
@@ -271,16 +299,16 @@ func TestHedgePendingRPCsOnSameNode(t *testing.T) {
 		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
 		require.EqualValues(t, 2, calls.Load())
 		key := qnKey{1, 11}
-		require.Equal(t, 1, s.stats.estimate(key, time.Now(), time.Second).inflight)
+		require.Equal(t, 1, s.stats.estimate(key, time.Now(), time.Second).Inflight)
 		close(release)
 		synctest.Wait()
 		require.Empty(t, r.failedNodes)
-		require.Zero(t, s.stats.estimate(key, time.Now(), time.Second).inflight)
+		require.Zero(t, s.stats.estimate(key, time.Now(), time.Second).Inflight)
 		for i := range 2 {
 			for _, id := range []int64{11, 12} {
 				k := qnKey{1, id}
 				s.stats.record(t.Context(), k, time.Now(), time.Now(), time.Second, queryNodeFailure)
-				require.Equal(t, i == 1 && id == 11, s.stats.estimate(k, time.Now(), time.Second).penalty > 0)
+				require.Equal(t, i == 1 && id == 11, s.stats.estimate(k, time.Now(), time.Second).Penalty > 0)
 			}
 		}
 	})
@@ -334,7 +362,8 @@ func TestHedgeAdmission(t *testing.T) {
 				case "budget":
 					require.True(t, s.retryBudget.TryConsume(time.Now()))
 				case "low win rate":
-					defer mockey.Mock((*qnStatsStore).AllowHedge).Return(false).Build().UnPatch()
+					s.stats.RecordHedge(1, time.Now(), false, time.Second)
+					defer mockey.Mock((*lbstats.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
 				case "finish during select":
 					original := firstReplicaSelector.Select
 					defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
@@ -445,7 +474,7 @@ func TestOvertakenRPCsCountOncePerNode(t *testing.T) {
 	s.recordOvertaken(t.Context(), 100, tracker, now, time.Second)
 	key := qnKey{100, 11}
 	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
-	require.Zero(t, s.stats.estimate(key, now, time.Second).penalty)
+	require.Zero(t, s.stats.estimate(key, now, time.Second).Penalty)
 	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
-	require.Positive(t, s.stats.estimate(key, now, time.Second).penalty)
+	require.Positive(t, s.stats.estimate(key, now, time.Second).Penalty)
 }

@@ -18,12 +18,9 @@ import (
 )
 
 // QueryViewClient exposes WAL discovery and one RPC per explicit route.
-// Snapshots are caller-owned. Revision changes include RO membership.
+// WALReplicas returns a private snapshot and signals assignment changes, including RO membership.
 type QueryViewClient interface {
-	SnapshotWALReplicas(ctx context.Context, pchannel string) ([]types.PChannelInfoAssigned, uint64)
-	GetAllWALReplicas(ctx context.Context, pchannel string) []types.PChannelInfoAssigned
-	HasWALReplica(ctx context.Context, pchannel string, nodeID, replicaID int64) bool
-	WatchWALRevision(ctx context.Context, revision uint64) error
+	WALReplicas(pchannel string) ([]types.PChannelInfoAssigned, <-chan struct{})
 	UnavailableNodes() ([]int64, <-chan struct{})
 	ReportAssignmentError(ctx context.Context, pchannel types.PChannelInfo, err error) error
 	GetQueryPlan(ctx context.Context, route types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
@@ -54,20 +51,8 @@ func (hc *handlerClientImpl) QueryViewClient() QueryViewClient {
 	return hc.queryViewClient
 }
 
-func (qvc *queryViewClient) SnapshotWALReplicas(ctx context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
-	return qvc.owner.watcher.SnapshotReplicas(ctx, channel)
-}
-
-func (qvc *queryViewClient) GetAllWALReplicas(ctx context.Context, channel string) []types.PChannelInfoAssigned {
-	return qvc.owner.watcher.GetAllReplicas(ctx, channel)
-}
-
-func (qvc *queryViewClient) HasWALReplica(ctx context.Context, channel string, nodeID, replicaID int64) bool {
-	return qvc.owner.watcher.HasReplica(ctx, channel, nodeID, replicaID)
-}
-
-func (qvc *queryViewClient) WatchWALRevision(ctx context.Context, revision uint64) error {
-	return qvc.owner.watcher.WatchRevision(ctx, revision)
+func (qvc *queryViewClient) WALReplicas(pchannel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
+	return qvc.owner.watcher.Replicas(pchannel)
 }
 
 func (qvc *queryViewClient) UnavailableNodes() ([]int64, <-chan struct{}) {

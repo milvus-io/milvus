@@ -204,3 +204,103 @@ func TestRaceHedgeCancellationDiscardsUnpublishedResult(t *testing.T) {
 		t.Fatalf("winner %d, discarded %d, errors %v", winner, discarded, errs)
 	}
 }
+
+func TestStoreLifetimeAndIsolation(t *testing.T) {
+	hash := func(id int) uint64 { return uint64(id) }
+	s := NewStore(64, 64, hash, hash)
+	other := NewStore(64, 64, hash, hash)
+	now := time.Now()
+	const decay = time.Second
+	end := s.BeginNode(1, now, decay)
+	update := func(l *DecayedLatency) { l.RecordSuccess(now, time.Millisecond, decay) }
+	s.UpdateNode(1, now, update)
+	s.UpdateFine(1, now, decay, update)
+	s.DeleteFineIfOlder(1, now.Add(-1))
+	if est, ok := s.ReadFine(1, now, decay); !ok || !est.Known || est.Mean != time.Millisecond {
+		t.Fatal(est)
+	}
+	s.DeleteFineIfOlder(1, now)
+	if _, ok := s.ReadFine(1, now, decay); ok {
+		t.Fatal("equal timestamp retained")
+	}
+	s.AddSample(1, now, time.Millisecond, decay)
+	if s.sampleShard(1).Entries[1].Value.Outcomes != nil {
+		t.Fatal("allocated hedge state before first hedge")
+	}
+	for range 10 {
+		s.RecordHedge(1, now, false, decay)
+	}
+	if s.AllowHedge(1, now, 0.8) || !other.AllowHedge(1, now, 0.8) {
+		t.Fatal("shared outcome")
+	}
+	if _, ok := other.ReadNode(1, now, decay); ok {
+		t.Fatal("shared node")
+	}
+	if _, ok := other.P99(1, now); ok {
+		t.Fatal("shared sample")
+	}
+	if value, ok := s.P99(1, now); !ok || value != time.Millisecond {
+		t.Fatal(value)
+	}
+	s.UpdateFine(1, now, decay, update)
+	s.MaybeCleanup(now.Add(4*time.Minute), decay)
+	if est, ok := s.ReadNode(1, now, decay); !ok || est.Inflight != 1 || !est.Known {
+		t.Fatal(est)
+	}
+	if _, ok := s.ReadFine(1, now, decay); ok {
+		t.Fatal("idle fine entry")
+	}
+	if _, ok := s.P99(1, now); ok {
+		t.Fatal("idle sample")
+	}
+	end()
+	s.MaybeCleanup(now.Add(5*time.Minute), decay)
+	if _, ok := s.ReadNode(1, now, decay); ok {
+		t.Fatal("unreferenced node")
+	}
+}
+
+func TestStoreConcurrentCleanup(t *testing.T) {
+	hash := func(id int) uint64 { return uint64(id) }
+	s := NewStore(128, 128, hash, hash)
+	now := time.Now()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 100 {
+				key := 1 + 64*i
+				at := now.Add(time.Duration(j) * time.Minute)
+				end := s.BeginNode(1, at, time.Second)
+				s.UpdateFine(key, at, time.Second, func(l *DecayedLatency) { l.RecordOverload(at, time.Second, time.Second) })
+				s.AddSample(key, at, time.Second, time.Second)
+				s.RecordHedge(key, at, true, time.Second)
+				s.MaybeCleanup(at.Add(4*time.Minute), time.Second)
+				if est, ok := s.ReadNode(1, at, time.Second); !ok || est.Inflight < 1 {
+					t.Error("lost live node")
+				}
+				s.ReadFine(key, at, time.Second)
+				s.P99(key, at)
+				s.AllowHedge(key, at, 0.5)
+				s.DeleteFineIfOlder(key, at)
+				end()
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestNodeCost(t *testing.T) {
+	for _, tc := range []struct {
+		est  NodeEstimate
+		want float64
+	}{
+		{NodeEstimate{Mean: 20, Inflight: 2}, 15},
+		{NodeEstimate{Known: true, Mean: 1}, 2},
+		{NodeEstimate{Known: true, Mean: 7, Inflight: 1}, 14},
+		{NodeEstimate{Penalty: 9, Inflight: 2}, 27},
+	} {
+		if got := NodeCost(tc.est, 5, 2); got != tc.want {
+			t.Fatalf("%+v cost %v, want %v", tc.est, got, tc.want)
+		}
+	}
+}

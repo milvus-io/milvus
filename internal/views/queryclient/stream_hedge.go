@@ -149,17 +149,10 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardViewQuery
 	first, shard, winner, sent, err := raceQN(execCtx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() ([]firstChunk[T], error) {
 		b := &streamBranch[T]{}
 		branches[i] = b
-		bind := func(parent context.Context) (context.Context, context.CancelFunc) {
-			ctx := context.WithValue(parent, mirrorRaceKey{}, true)
-			ctx = context.WithValue(ctx, breakerGateKey{}, &b.gate)
-			if tracker := branch.Value(pendingQNKey{}); tracker != nil {
-				ctx = context.WithValue(ctx, pendingQNKey{}, tracker)
-			}
-			return context.WithCancel(ctx)
-		}
+		shard.opts.gate = &b.gate
 		var plan, stream context.Context
-		plan, b.planCancel = bind(branch)
-		stream, b.streamCancel = bind(streamCtx)
+		plan, b.planCancel = context.WithCancel(branch)
+		stream, b.streamCancel = context.WithCancel(streamCtx)
 
 		return func() ([]firstChunk[T], error) { return b.prime(execCtx, plan, stream, shard, open) }
 	}, discard)

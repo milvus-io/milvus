@@ -331,7 +331,7 @@ func mirrorTestShard(resp *viewpb.GetQueryPlanResponse) *plannedShard {
 	if err != nil {
 		panic(err)
 	}
-	primary := plan.Routes[0].prepare(nil)
+	primary := plan.Routes[0].prepare(dispatchOptions{})
 	primary.mirror = plan.Routes[1]
 	primary.warmupTimeoutMs = primary.mirror.Dispatch.WarmupTimeoutMs
 	return primary
@@ -417,8 +417,7 @@ func TestDetachedMirrorCannotPublishLateFailures(t *testing.T) {
 					}
 					close(started)
 					<-release
-					attempt, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt)
-					if id == 12 && (ctx.Err() != nil || QueryRetryContextFromContext(ctx) != nil || attempt != nil) {
+					if id == 12 && (ctx.Err() != nil || QueryRetryContextFromContext(ctx) != nil) {
 						t.Error("warmup must outlive source without retaining foreground routing state")
 					}
 					return nil, &viewerror.NodeSessionUnavailable{NodeID: id, Gone: true, Cause: picker.ErrSubConnNotExist}
@@ -616,12 +615,20 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		filterStarted, finishFilter := make(chan struct{}), make(chan struct{})
 		ann := make(chan time.Time, 1)
 		client := &shardViewQueryClient{}
-		result := raceMirror(ctx, nil, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+		primary := mirrorTestShard(resp)
+		primary.opts = dispatchOptions{routing: &routingAttempt{collectionID: 1}, scope: qnScope{1, time.Second}}
+		result := raceMirror(ctx, nil, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+			if !branch.opts.clonePayload || branch.opts.scope != primary.opts.scope {
+				t.Error("both branches must clone payloads and retain the QN scope")
+			}
 			if branch.plan.Version.QueryVersion == 2 {
+				if branch.opts.routing != nil || branch.opts.mirrorDeadline == nil || branch.opts.mirrorDeadline.Load() == nil {
+					t.Error("mirror must inherit the foreground deadline without the routing attempt")
+				}
 				close(filterStarted)
 				<-finishFilter
 			}
-			return client.fanOutToWorkNodes(ctx, branch.plan.WorkNodes, branch.response, branch.plan.ShardID, func(ctx context.Context, _ qviews.WorkNode, plan *executionPlan, _ qviews.ShardID) error {
+			return client.dispatch(branch.opts).fanOutToWorkNodes(ctx, branch.plan.WorkNodes, branch.response, branch.plan.ShardID, func(ctx context.Context, _ qviews.WorkNode, plan *executionPlan, _ qviews.ShardID) error {
 				if plan.Version.QueryVersion == 1 {
 					<-filterStarted
 				} else {
@@ -646,15 +653,15 @@ func TestMirrorSharedMissingWorkerBlocksMaximum(t *testing.T) {
 	target.WorkNodes = append(target.WorkNodes, resp.Groups[0].Routes[0].WorkNodes[0])
 	client := newShardViewQueryClient(1, nil, &legacyServiceClient{})
 	request := WithQueryRetryContext(t.Context(), NewQueryRetryContext())
-	ctx, _ := client.breaker.begin(request, "channel", nil, changed)
-	client.breaker.observe(ctx, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
-	client.breaker.observe(ctx, qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
-	_, retry := client.breaker.begin(request, "channel", nil, nil)
+	a := client.breaker.begin(request, "channel", nil, changed)
+	client.breaker.observe(request, a, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
+	client.breaker.observe(request, a, qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
+	retry := client.breaker.begin(request, "channel", nil, nil)
 	require.Equal(t, (<-chan struct{})(changed), retry.pickerChanged)
 	require.ElementsMatch(t, []int64{11, 12}, retry.constraints.ExcludedQueryNodeIds)
 	require.True(t, qviews.NewQueryRoutingExclusions("channel", retry.constraints).ExcludesRoute("channel", qviews.FromProtoDataVersion(resp.Groups[0].DataVersion), target))
 	close(changed)
-	_, retry = client.breaker.begin(request, "channel", nil, nil)
+	retry = client.breaker.begin(request, "channel", nil, nil)
 	require.False(t, qviews.NewQueryRoutingExclusions("channel", retry.constraints).ExcludesRoute("channel", qviews.FromProtoDataVersion(resp.Groups[0].DataVersion), target))
 }
 

@@ -183,9 +183,9 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	if req.ReturnHitLocations {
 		// Bind sources to this attempt only. Concurrent searches share the base client.
-		routes := &searchHitRoutes{client: c.shardClient.queryServiceClient}
+		routes := &searchHitRoutes{client: c.shardClient}
 		shard := *c.shardClient
-		shard.queryServiceClient = &locationSearchClient{ViewQueryServiceClient: shard.queryServiceClient, routes: routes}
+		shard.hitRoutes = routes
 		client := *c
 		client.shardClient = &shard
 		c = &client
@@ -534,13 +534,14 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 		}
 		_, changed := c.shardClient.queryServiceClient.UnavailableQueryNodes()
 		// A pinned refill observes failures but never filters or replans.
-		ctx = context.WithValue(ctx, routingAttemptKey{}, &routingAttempt{pickerChanged: changed, collectionID: req.Req.GetCollectionID(), hasDifferentReplica: plan.hasDifferentReplica})
+		routing := &routingAttempt{pickerChanged: changed, collectionID: req.Req.GetCollectionID(), hasDifferentReplica: plan.hasDifferentReplica}
+		workers := c.shardClient.dispatch(dispatchOptions{routing: routing})
 
 		return fanOut(ctx, len(plan.WorkNodes), func(executionCtx context.Context, index int) error {
 			node := plan.WorkNodes[index]
 			request := proto.Clone(base).(*internalpb.RetrieveRequest)
 			request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, targetNode(node, plan.walReplica), &viewpb.QueryOnViewRequest{
+			response, err := workers.QueryOnView(executionCtx, targetNode(node, plan.walReplica), &viewpb.QueryOnViewRequest{
 				SegmentSelection: qviews.WorkNodeSelection(plan.Selections, node).GetSegmentSelection(),
 				LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 			})

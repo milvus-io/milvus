@@ -20,6 +20,7 @@ func NewWatcher(r resolver.Resolver) Watcher {
 		cancel:      cancel,
 		r:           r,
 		cond:        *syncutil.NewContextCond(&sync.Mutex{}),
+		changed:     make(chan struct{}),
 		assignments: make(map[string]types.PChannelInfoAssigned),
 	}
 	go w.execute()
@@ -33,7 +34,7 @@ type watcherImpl struct {
 	cancel      context.CancelFunc
 	r           resolver.Resolver
 	cond        syncutil.ContextCond
-	revision    uint64
+	changed     chan struct{}
 	replicas    map[string][]types.PChannelInfoAssigned
 	assignments map[string]types.PChannelInfoAssigned // map pchannel to node.
 }
@@ -45,6 +46,7 @@ func (w *watcherImpl) execute() {
 	defer func() {
 		w.cond.LockAndBroadcast()
 		w.closed = true
+		close(w.changed)
 		w.cond.L.Unlock()
 		mlog.Info(w.ctx, "assignment watcher close", mlog.Err(err))
 	}()
@@ -79,7 +81,8 @@ func (w *watcherImpl) updateAssignment(state discoverer.VersionedState) {
 		})
 	}
 	w.cond.LockAndBroadcast()
-	w.revision++
+	close(w.changed)
+	w.changed = make(chan struct{})
 	w.replicas = replicas
 	w.assignments = newAssignments
 	w.cond.L.Unlock()
@@ -96,38 +99,13 @@ func (w *watcherImpl) Get(ctx context.Context, channel string) *types.PChannelIn
 	return nil
 }
 
-func (w *watcherImpl) GetAllReplicas(ctx context.Context, channel string) []types.PChannelInfoAssigned {
-	routes, _ := w.SnapshotReplicas(ctx, channel)
-	return routes
-}
-
-func (w *watcherImpl) SnapshotReplicas(_ context.Context, channel string) ([]types.PChannelInfoAssigned, uint64) {
+func (w *watcherImpl) Replicas(channel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
 	w.cond.L.Lock()
 	defer w.cond.L.Unlock()
-	return slices.Clone(w.replicas[channel]), w.revision
-}
-
-func (w *watcherImpl) WatchRevision(ctx context.Context, revision uint64) error {
-	w.cond.L.Lock()
-	for !w.closed && w.revision == revision {
-		if err := w.cond.Wait(ctx); err != nil {
-			return err // Wait unlocks on error.
-		}
+	if w.closed {
+		return nil, nil
 	}
-	closed := w.closed
-	w.cond.L.Unlock()
-	if closed {
-		return context.Canceled
-	}
-	return nil
-}
-
-func (w *watcherImpl) HasReplica(_ context.Context, channel string, serverID, replicaID int64) bool {
-	w.cond.L.Lock()
-	defer w.cond.L.Unlock()
-	return slices.ContainsFunc(w.replicas[channel], func(r types.PChannelInfoAssigned) bool {
-		return r.Node.ServerID == serverID && r.Channel.WALReplicaID == replicaID
-	})
+	return slices.Clone(w.replicas[channel]), w.changed
 }
 
 // Watch watches the channel assignment.

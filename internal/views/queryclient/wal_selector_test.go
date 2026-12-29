@@ -36,7 +36,7 @@ func TestSNWeightedOrder(t *testing.T) {
 	}
 	// No samples: uniform primary, stable tie order on failover.
 	require.Equal(t, []types.PChannelInfoAssigned{routes[1], routes[0], routes[2]}, order(0.4))
-	s := &snStatsStore{}
+	s := newSNStatsStore()
 	client.stats = s
 	s.RecordRPC(t.Context(), "p0", routes[0], now.Add(-9*time.Millisecond), now, nil, snTestDecay)
 	s.RecordRPC(t.Context(), "p0", routes[1], now.Add(-time.Millisecond), now, nil, snTestDecay)
@@ -63,7 +63,7 @@ func TestSNWeightedOrder(t *testing.T) {
 
 func TestSNWeightedOrderIgnoresOverload(t *testing.T) {
 	routes := queryTestRoutes()[:2]
-	s := &snStatsStore{}
+	s := newSNStatsStore()
 	sel := latencyWeightedWALSelector{client: &SNClient{stats: s}}
 	cfg := SelectionConfig{LatencyWeighted: true, Decay: snTestDecay, MinShare: 0.001}
 	now := time.Now()
@@ -81,7 +81,7 @@ func TestSNSelectorPolicyAndConstraints(t *testing.T) {
 	owner := newSNFixture(nil, nil)
 	owner.watcher = snRoutes{replicas: routes}
 	client := NewSNClient(owner, nil)
-	client.stats = &snStatsStore{}
+	client.stats = newSNStatsStore()
 	weighted := true
 	reads := 0
 	client.config = func() SelectionConfig {
