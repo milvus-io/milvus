@@ -126,6 +126,7 @@ type SearchTask struct {
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
+	omittedPkFromPlan      bool
 	highlighter            Highlighter
 	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
 	reducedResult          *milvuspb.SearchResults
@@ -960,6 +961,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 		}
 		if t.needRequery {
+			t.omittedPkFromPlan = false
 			plan.OutputFieldIds = rerankInputFieldIDs
 		} else {
 			primaryFieldSchema, err := t.schema.GetPkField()
@@ -969,7 +971,10 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
 			if allFieldIDs.Len() > 0 {
+				t.omittedPkFromPlan = false
 				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			} else {
+				t.omittedPkFromPlan = true
 			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
@@ -1315,6 +1320,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 	}
 	if t.needRequery {
+		t.omittedPkFromPlan = false
 		plan.OutputFieldIds = rerankInputFieldIDs
 	} else {
 		primaryFieldSchema, err := t.schema.GetPkField()
@@ -1324,7 +1330,10 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
 		if allFieldIDs.Len() > 0 {
+			t.omittedPkFromPlan = false
 			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		} else {
+			t.omittedPkFromPlan = true
 		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
@@ -1803,6 +1812,34 @@ func appendFinalSearchChunk(
 	currentSize int64,
 	maxOutputSize int64,
 ) (int64, error) {
+	return appendFinalSearchChunkWithPKQuota(
+		output,
+		chunk,
+		seenPerQuery,
+		offset,
+		limit,
+		initialRows,
+		scoreInfo,
+		preserveCandidates,
+		currentSize,
+		maxOutputSize,
+		false,
+	)
+}
+
+func appendFinalSearchChunkWithPKQuota(
+	output *schemapb.SearchResultData,
+	chunk *schemapb.SearchResultData,
+	seenPerQuery []int64,
+	offset int64,
+	limit int64,
+	initialRows int64,
+	scoreInfo searchScoreInfo,
+	preserveCandidates bool,
+	currentSize int64,
+	maxOutputSize int64,
+	chargePrimaryKey bool,
+) (int64, error) {
 	if chunk.GetNumQueries() != output.GetNumQueries() {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK nq %d does not match final result nq %d", chunk.GetNumQueries(), output.GetNumQueries())
 	}
@@ -1895,6 +1932,8 @@ func appendFinalSearchChunk(
 			if fieldIndexComputer != nil {
 				fieldIndexes := fieldIndexComputer.Compute(rowIndex)
 				appendedSize += queryclient.AppendSearchFields(output.FieldsData, chunk.GetFieldsData(), rowIndex, fieldIndexes...)
+			} else if chargePrimaryKey {
+				appendedSize += searchPKRowByteSize(chunk.GetIds(), rowIndex)
 			}
 			if groupIndexComputer != nil {
 				// A Chunk with no nulls may omit validity; keep it aligned across Chunks.
@@ -2001,7 +2040,7 @@ func (t *SearchTask) consumeSearchResultStream(
 				return nil, scoreInfo, recvErr
 			}
 		}
-		appendedSize, appendErr := appendFinalSearchChunk(
+		appendedSize, appendErr := appendFinalSearchChunkWithPKQuota(
 			data,
 			chunk.GetResultData(),
 			seenPerQuery,
@@ -2012,6 +2051,7 @@ func (t *SearchTask) consumeSearchResultStream(
 			preserveCandidates,
 			resultSize,
 			maxOutputSize,
+			t.omittedPkFromPlan,
 		)
 		if restore != nil {
 			restore()
@@ -2349,7 +2389,12 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		}
 		t.result.Results.FieldsData = append(t.result.Results.FieldsData, pkFieldData)
 		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
-		if queryclient.SearchFieldsSize(t.result.Results.FieldsData) > maxOutputSize {
+		if queryclient.SearchFieldsSize(t.result.Results.FieldsData)+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	} else if t.omittedPkFromPlan {
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if searchIDsByteSize(t.result.Results.GetIds())+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
 			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 	}

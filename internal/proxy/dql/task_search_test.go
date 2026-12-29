@@ -8541,16 +8541,18 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_varchar_pk_enforces_max_output_size", func(t *testing.T) {
+	t.Run("omitted_varchar_pk_enforces_incremental_and_groupby_max_output_size", func(t *testing.T) {
 		varcharPKSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
 			Name: "varchar_pk_collection",
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
 				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+				{FieldID: 102, Name: "grp", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
 			},
 		})
 		widePK1 := strings.Repeat("a", 600)
 		widePK2 := strings.Repeat("b", 600)
+		widePK3 := strings.Repeat("c", 600)
 
 		for _, stream := range []bool{false, true} {
 			t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
@@ -8561,7 +8563,44 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 				})
 				require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, strconv.FormatBool(stream)))
 
-				runOnce := func(outFields []string, maxBytes int64) error {
+				makeChunk := func(pks []string, scores []float32, grpVals []string) *internalpb.SearchResults {
+					rd := &schemapb.SearchResultData{
+						NumQueries: 1,
+						TopK:       10,
+						Topks:      []int64{int64(len(pks))},
+						Ids: &schemapb.IDs{
+							IdField: &schemapb.IDs_StrId{
+								StrId: &schemapb.StringArray{Data: pks},
+							},
+						},
+						Scores: scores,
+					}
+					if len(grpVals) > 0 {
+						gbCol := &schemapb.FieldData{
+							FieldId:   102,
+							FieldName: "grp",
+							Type:      schemapb.DataType_VarChar,
+							Field: &schemapb.FieldData_Scalars{
+								Scalars: &schemapb.ScalarField{
+									Data: &schemapb.ScalarField_StringData{
+										StringData: &schemapb.StringArray{Data: grpVals},
+									},
+								},
+							},
+						}
+						rd.GroupByFieldValue = gbCol
+						rd.GroupByFieldValues = []*schemapb.FieldData{gbCol}
+					}
+					return &internalpb.SearchResults{
+						Status:     merr.Success(),
+						MetricType: metric.L2,
+						NumQueries: 1,
+						TopK:       10,
+						ResultData: rd,
+					}
+				}
+
+				runChunks := func(outFields []string, groupByField string, maxBytes int64, chunks []*internalpb.SearchResults) (int, error) {
 					withTempMaxOutputSize(t, maxBytes)
 					translated, userOut, userDyn, _, requestedPK, err := translateOutputFields(outFields, varcharPKSchema, true)
 					require.NoError(t, err)
@@ -8573,48 +8612,79 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 					task.Base = &commonpb.MsgBase{Timestamp: 1}
 					task.Nq, task.request.Nq = 1, 1
 					task.request.OutputFields = outFields
+					if groupByField != "" {
+						task.request.SearchParams = append(append([]*commonpb.KeyValuePair(nil), task.request.SearchParams...),
+							&commonpb.KeyValuePair{Key: GroupByFieldKey, Value: groupByField},
+						)
+					}
 					task.OutputFieldsId = outIDs
 					task.userOutputFields = userOut
 					task.userDynamicFields = userDyn
 					task.userRequestedPkFieldExplicitly = requestedPK
 					require.NoError(t, task.initSearchRequest(ctx))
 					require.False(t, task.needRequery)
+					require.True(t, task.omittedPkFromPlan)
 
-					chunk := &internalpb.SearchResults{
-						Status:     merr.Success(),
-						MetricType: metric.L2,
-						NumQueries: 1,
-						TopK:       10,
-						ResultData: &schemapb.SearchResultData{
-							NumQueries: 1,
-							TopK:       10,
-							Topks:      []int64{2},
-							Ids: &schemapb.IDs{
-								IdField: &schemapb.IDs_StrId{
-									StrId: &schemapb.StringArray{Data: []string{widePK1, widePK2}},
-								},
-							},
-							Scores: []float32{0.1, 0.2},
-						},
-					}
 					res := &queryclient.LegacySearchResult{}
+					var streamReader *searchTaskReduceStream
 					if stream {
-						res.Stream = &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
+						streamReader = &searchTaskReduceStream{chunks: append([]*internalpb.SearchResults(nil), chunks...)}
+						res.Stream = streamReader
 					} else {
-						res.Results = []*internalpb.SearchResults{chunk}
+						res.Results = chunks
 					}
 					task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: &fakeLegacyQueryClient{searchResult: res}}
-					require.NoError(t, task.Execute(ctx))
-					return task.PostExecute(ctx)
+					if err := task.Execute(ctx); err != nil {
+						remaining := 0
+						if streamReader != nil {
+							remaining = len(streamReader.chunks)
+						}
+						return remaining, err
+					}
+					err = task.PostExecute(ctx)
+					remaining := 0
+					if streamReader != nil {
+						remaining = len(streamReader.chunks)
+					}
+					return remaining, err
 				}
 
-				err := runOnce([]string{"pk"}, 1024)
+				// Both explicit PK-only and empty output_fields enforce maxOutputSize incrementally,
+				// stopping mid-stream on chunk 2 before draining chunk 3.
+				for _, outFields := range [][]string{{"pk"}, nil} {
+					threeChunks := []*internalpb.SearchResults{
+						makeChunk([]string{widePK1}, []float32{0.1}, nil),
+						makeChunk([]string{widePK2}, []float32{0.2}, nil),
+						makeChunk([]string{widePK3}, []float32{0.3}, nil),
+					}
+					remaining, err := runChunks(outFields, "", 1024, threeChunks)
+					require.Error(t, err)
+					assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+					assert.ErrorContains(t, err, "maxOutputSize")
+					if stream {
+						assert.Equal(t, 1, remaining, "streaming reducer must stop on chunk 2 without draining chunk 3")
+					}
+
+					_, err = runChunks(outFields, "", 2048, []*internalpb.SearchResults{
+						makeChunk([]string{widePK1, widePK2}, []float32{0.1, 0.2}, nil),
+					})
+					require.NoError(t, err)
+				}
+
+				// Explicit PK + group-by field combines PK bytes (700) and group-by bytes (700) against maxOutputSize (1024).
+				pk700 := strings.Repeat("p", 700)
+				grp700 := strings.Repeat("g", 700)
+				_, err := runChunks([]string{"pk"}, "grp", 1024, []*internalpb.SearchResults{
+					makeChunk([]string{pk700}, []float32{0.1}, []string{grp700}),
+				})
 				require.Error(t, err)
 				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 				assert.ErrorContains(t, err, "maxOutputSize")
 
-				require.NoError(t, runOnce([]string{"pk"}, 2048))
-				require.NoError(t, runOnce(nil, 1024))
+				_, err = runChunks([]string{"pk"}, "grp", 2048, []*internalpb.SearchResults{
+					makeChunk([]string{pk700}, []float32{0.1}, []string{grp700}),
+				})
+				require.NoError(t, err)
 			})
 		}
 	})
