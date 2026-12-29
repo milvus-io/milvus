@@ -123,6 +123,16 @@ func getCollectionAndPartitionIDs(ctx context.Context, r reqPartNames) (int64, m
 	if err != nil {
 		return 0, nil, err
 	}
+	// Resolve regex selectors the same way as the DQL task so the limiter
+	// receives the matched partition IDs instead of a failed literal lookup.
+	if len(r.GetPartitionNames()) > 0 && Params.ProxyCfg.PartitionNameRegexp.GetAsBool() {
+		parts, err := getPartitionIDs(ctx, r.GetDbName(), r.GetCollectionName(), r.GetPartitionNames())
+		if err != nil {
+			return 0, nil, err
+		}
+		return db.dbID, map[int64][]int64{collectionID: parts}, nil
+	}
+
 	parts := make([]int64, len(r.GetPartitionNames()))
 	for i, s := range r.GetPartitionNames() {
 		part, err := globalMetaCache.GetPartitionInfo(ctx, r.GetDbName(), r.GetCollectionName(), s)
