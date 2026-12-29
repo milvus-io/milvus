@@ -62,7 +62,6 @@ using vector_load_params::ParseVectorShapeMetadata;
 using vector_load_params::ValidateLoadedDimension;
 using vector_load_params::ValidateLoadedShape;
 
-constexpr const char* kEnableDiskMmap = "enable_disk_mmap";
 constexpr uint32_t kDefaultBeamwidth = 8;
 
 // Range-check a normalized integer before narrowing to a disk-backend option.
@@ -262,33 +261,6 @@ DecodeEmptyEmbeddingList(bool use_async, storage::FileSource& source) {
         co_await source.ReadEntryAsync(EMPTY_EMB_LIST_OFFSETS_KEY, use_async));
 }
 
-// Replace caller path/mmap settings with the selected backend generation
-// settings.
-void
-PrepareCommonLoadConfig(Config& config,
-                        const RuntimeParams& params,
-                        const DiskOpenOptions& open_options,
-                        const std::string& prefix,
-                        bool stream_backend,
-                        bool enable_mmap) {
-    config.erase(MMAP_FILE_PATH);
-    config.erase(kEnableDiskMmap);
-    config[ENABLE_MMAP] = enable_mmap;
-    if (stream_backend &&
-        params.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
-        config[kEnableDiskMmap] = enable_mmap;
-    }
-    config[DISK_ANN_PREFIX_PATH] = prefix;
-    if (params.index_type != knowhere::IndexEnum::INDEX_DISKANN) {
-        return;
-    }
-    config[DISK_ANN_PREPARE_WARM_UP] = false;
-    config[DISK_ANN_PREPARE_USE_BFS_CACHE] = false;
-    AssertInfo(open_options.load_threads.has_value(),
-               "validated DiskANN load thread count is missing");
-    config[DISK_ANN_THREADS_NUM] = *open_options.load_threads;
-}
-
 // Stream backends may create local disk files even when mmap is disabled.
 void
 EnsureLocalIndexDirectory(const std::string& path) {
@@ -448,9 +420,8 @@ OpenEngine(bool use_async,
             }
         }
 
-        auto config = params.knowhere_config;
-        PrepareCommonLoadConfig(
-            config, params, open_options, prefix, stream_backend, enable_mmap);
+        auto config = vector_load_params::PrepareDiskLoadConfig(
+            params, open_options.load_threads, prefix, enable_mmap);
         if (plan.has_validity) {
             bool needs_external_validity = true;
             auto inspect = [&] {
