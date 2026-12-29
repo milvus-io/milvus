@@ -35,6 +35,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/GeometryCache.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "common/QueryResult.h"
 #include "common/SystemProperty.h"
@@ -55,7 +56,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
-#include "storage/LoadPriority.h"
+#include "storage/LoadContext.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -140,15 +141,8 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     // Use a per-call OpContext for storage_usage; sharing op_ctx across
     // segments would make each segment's search_storage_cost_ accumulate
     // every prior segment's bytes.
-    milvus::OpContext local_ctx(
-        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
-        op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    storage::LoadContext read(op_ctx);
+    auto& local_ctx = read.ctx;
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);
     results.pk_type_ = DataType(field_data->type());
@@ -351,7 +345,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
     // Filtering and deferred reads share an order but count I/O separately.
     milvus::OpContext fte_op_ctx(cancel_token);
-    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
     query::ExecPlanNodeVisitor visitor(*this,
                                        timestamp,
                                        cancel_token,
@@ -841,7 +835,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into the take() + Arrow-convert
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntryWithSnapshot(snapshot,
                                 trace_ctx,

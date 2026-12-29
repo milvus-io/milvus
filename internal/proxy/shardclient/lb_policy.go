@@ -458,6 +458,13 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				mlog.Int64s("excluded", excludeNodes.Collect()),
 				mlog.Err(err),
 			)
+			// An input error from the coordinator is final, for example a
+			// collection that the user released: a Proxy that still had the old
+			// shard leaders cached failed on them first, and must end with the
+			// same error as a Proxy that asked the coordinator at once.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			// The exec error from an earlier attempt is normally the more
 			// informative one to end on, and for an unscoped request it stays
 			// that way -- unchanged from before the scope existed.
@@ -541,7 +548,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			// Check the caller context: a gRPC cancellation error does not
 			// unwrap to context.Canceled. Internal cancellation and deadline
 			// expiry keep the existing blacklist policy.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) {
 				return false, err
 			}
 			// An input error is the request's own fault: re-dispatching it to

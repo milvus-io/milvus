@@ -124,7 +124,7 @@ func (m *ReplicaManager) Recover(ctx context.Context, collections []int64) error
 		}
 
 		if collectionSet.Contain(replica.GetCollectionID()) {
-			rep := NewReplicaWithPriority(replica, commonpb.LoadPriority_HIGH)
+			rep := newReplica(replica)
 			grouped[rep.GetCollectionID()] = append(grouped[rep.GetCollectionID()], rep)
 			mlog.Info(ctx, "recover replica",
 				mlog.FieldCollectionID(replica.GetCollectionID()),
@@ -226,17 +226,19 @@ func (m *ReplicaManager) SpawnWithReplicaConfig(ctx context.Context, params Spaw
 	for _, config := range params.Configs {
 		if existedReplica, ok := m.flatReplicas.Get(config.GetReplicaId()); ok &&
 			existedReplica.GetCollectionID() == params.CollectionID {
-			// if the replica is already existed, just update the resource group
+			// A transfer changes placement only. Older load configs may
+			// carry the request priority instead of the replica's priority.
 			mutableReplica := existedReplica.CopyForWrite()
 			mutableReplica.SetResourceGroup(config.GetResourceGroupName())
 			replicas = append(replicas, mutableReplica.IntoReplica())
 			continue
 		}
-		replica := NewReplicaWithPriority(&querypb.Replica{
+		replica := newReplica(&querypb.Replica{
 			ID:            config.GetReplicaId(),
 			CollectionID:  params.CollectionID,
 			ResourceGroup: config.ResourceGroupName,
-		}, config.GetPriority())
+			LoadPriority:  config.GetPriority(),
+		})
 		if enableChannelExclusiveMode {
 			mutableReplica := replica.CopyForWrite()
 			mutableReplica.TryEnableChannelExclusiveMode(params.Channels...)
@@ -334,11 +336,12 @@ func (m *ReplicaManager) Spawn(ctx context.Context, collection int64, replicaNum
 				return nil, err
 			}
 
-			replica := NewReplicaWithPriority(&querypb.Replica{
+			replica := newReplica(&querypb.Replica{
 				ID:            id,
 				CollectionID:  collection,
 				ResourceGroup: rgName,
-			}, loadPriority)
+				LoadPriority:  loadPriority,
+			})
 			mutableReplica := replica.CopyForWrite()
 			if cfg.waitRGReady {
 				mutableReplica.SetWaitRGReadyAt(time.Now())

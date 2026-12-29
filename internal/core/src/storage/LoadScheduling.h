@@ -28,4 +28,9 @@ namespace milvus::storage {
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory);
 
+// For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
+// Callers serialize resizes and handle disabling the pool separately.
+void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count);
+
 }  // namespace milvus::storage

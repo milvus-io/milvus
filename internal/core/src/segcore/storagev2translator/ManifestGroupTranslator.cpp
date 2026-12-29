@@ -55,6 +55,7 @@
 #include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 #include "storage/Util.h"
@@ -644,7 +645,9 @@ std::vector<
 ManifestGroupTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    storage::LoadContext operation(ctx, load_priority_);
+    ctx = &operation.ctx;
+    const auto priority = ResolveLoadPriority(ctx);
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "ManifestGroupTranslator::get_cells()");
 
@@ -685,7 +688,6 @@ ManifestGroupTranslator::get_cells(
         std::move(cell_specs),
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
-        priority,
         [this, priority](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {

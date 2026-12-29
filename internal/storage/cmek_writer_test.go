@@ -35,13 +35,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type unavailableWriterCipher struct {
+type unavailableKeyCipher struct {
 	hook.Cipher
 	lookups int
 }
 
-func (c *unavailableWriterCipher) GetUnsafeKey(int64, int64) []byte { c.lookups++; return nil }
-func (*unavailableWriterCipher) GetEncryptor(int64, int64) (hook.Encryptor, []byte, error) {
+func (c *unavailableKeyCipher) GetUnsafeKey(int64, int64) []byte { c.lookups++; return nil }
+func (*unavailableKeyCipher) GetEncryptor(int64, int64) (hook.Encryptor, []byte, error) {
 	return nil, nil, nil
 }
 
@@ -49,7 +49,7 @@ func TestBinlogWriterRequiresTargetKeyBeforeOutput(t *testing.T) {
 	paramtable.Init()
 	for _, version := range []int64{StorageV2, StorageV3} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
-			cipher := &unavailableWriterCipher{}
+			cipher := &unavailableKeyCipher{}
 			patch := mockey.Mock(hookutil.GetCipher).Return(cipher).Build()
 			defer patch.UnPatch()
 			schema := &schemapb.CollectionSchema{Name: "encrypted", Fields: []*schemapb.FieldSchema{

@@ -228,12 +228,12 @@ func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*m
 func (req *AlterLoadConfigRequest) generateReplicas(ctx context.Context) ([]*messagespb.LoadReplicaConfig, error) {
 	// fill up the existsReplicaNum found the redundant replicas and the replicas that should be kept
 	existsReplicaNum := make(map[string]int)
-	keptReplicas := make(map[int64]struct{}) // replica that should be kept
-	redundantReplicas := make([]int64, 0)    // replica that should be removed
+	keptReplicas := make(map[int64]struct{})      // replica that should be kept
+	redundantReplicas := make([]*meta.Replica, 0) // replica that should be removed
 	loadReplicaConfigs := make([]*messagespb.LoadReplicaConfig, 0)
 	for _, replica := range req.Current.Replicas {
 		if existsReplicaNum[replica.GetResourceGroup()] >= req.Expected.ExpectedReplicaNumber[replica.GetResourceGroup()] {
-			redundantReplicas = append(redundantReplicas, replica.GetID())
+			redundantReplicas = append(redundantReplicas, replica)
 			continue
 		}
 		keptReplicas[replica.GetID()] = struct{}{}
@@ -249,14 +249,13 @@ func (req *AlterLoadConfigRequest) generateReplicas(ctx context.Context) ([]*mes
 	for rg, num := range req.Expected.ExpectedReplicaNumber {
 		for i := existsReplicaNum[rg]; i < num; i++ {
 			if len(redundantReplicas) > 0 {
-				// reuse the replica from redundant replicas.
-				// make a transfer operation from a resource group to another resource group.
-				replicaID := redundantReplicas[0]
+				// Keep the priority of the specific replica being moved.
+				replica := redundantReplicas[0]
 				redundantReplicas = redundantReplicas[1:]
 				loadReplicaConfigs = append(loadReplicaConfigs, &messagespb.LoadReplicaConfig{
-					ReplicaId:         replicaID,
+					ReplicaId:         replica.GetID(),
 					ResourceGroupName: rg,
-					Priority:          req.Expected.ExpectedPriority,
+					Priority:          replica.LoadPriority(),
 				})
 			} else {
 				// allocate a new replica.

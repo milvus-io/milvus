@@ -89,20 +89,15 @@ func NewHandlersV2(proxyClient types.ProxyComponent) *HandlersV2 {
 	return h
 }
 
-// dqlAdmission rejects a DQL request with 429 while the proxy's DQL queue is
-// full, before the body is decoded. The scheduler's Enqueue stays the
-// authority; this only pre-fires the TooManyRequests verdict Enqueue would
-// return after the decoding cost had already been paid, so admitting a request
-// that later hits a full queue (or vice versa) is benign.
-func (h *HandlersV2) dqlAdmission(handler gin.HandlerFunc) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if paramtable.Get().HTTPCfg.DQLAdmissionEnabled.GetAsBool() && h.dqlQueueFull() {
-			err := merr.WrapErrTooManyRequests(int32(proxy.Params.ProxyCfg.MaxTaskNum.GetAsInt()))
-			rejectQueueFullBeforeDecode(c, err)
-			return
-		}
-		handler(c)
+// dqlAdmission rejects a DQL request with 429 before reading its body when
+// the queue is full. The scheduler still checks capacity on enqueue.
+func (h *HandlersV2) dqlAdmission(c *gin.Context) {
+	if !paramtable.Get().HTTPCfg.DQLAdmissionEnabled.GetAsBool() || !h.dqlQueueFull() {
+		return
 	}
+
+	err := merr.WrapErrTooManyRequests(int32(proxy.Params.ProxyCfg.MaxTaskNum.GetAsInt()))
+	rejectQueueFullBeforeDecode(c, err)
 }
 
 // Admission aborts before wrapperPost, the only ProxyFunctionCall site for v2
@@ -264,8 +259,16 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/common/run_analyzer": "RunAnalyzer",
 }
 
-func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
-	executeDQL := router.Group("", h.executeDQLAdmission, h.executeDQLReadTimeout)
+func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin.HandlerFunc) {
+	// Route groups inherit authentication. DQL admission and the ExecuteDQL
+	// read deadline must run before middleware that reads the request body.
+	dql := group.Group("", h.dqlAdmission)
+	dql.Use(bodyMiddleware...)
+	router := group.Group("", bodyMiddleware...)
+
+	executeDQL := group.Group("", h.executeDQLAdmission, h.executeDQLReadTimeout)
+	executeDQL.Use(bodyMiddleware...)
+
 	router.POST(CollectionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listCollections))))
 	router.POST(CollectionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.hasCollection))))
 	// todo review the return data
@@ -276,7 +279,7 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 	router.POST(CollectionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.dropCollection))))
 	router.POST(CollectionCategory+TruncateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.truncateCollection))))
 	router.POST(CollectionCategory+RenameAction, timeoutMiddleware(wrapperPost(func() any { return &RenameCollectionReq{} }, wrapperTraceLog(h.renameCollection))))
-	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.loadCollection))))
+	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadCollectionReq{} }, wrapperTraceLog(h.loadCollection))))
 	router.POST(CollectionCategory+RefreshLoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.refreshLoadCollection))))
 	router.POST(CollectionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.releaseCollection))))
 	router.POST(CollectionCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionReqWithProperties{} }, wrapperTraceLog(h.alterCollectionProperties))))
@@ -305,18 +308,18 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 	router.POST(DataBaseCategory+AlterAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	router.POST(DataBaseCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	// Query
-	router.POST(EntityCategory+QueryAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+QueryAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &QueryReqV2{
 			Limit:        100,
 			OutputFields: []string{DefaultOutputFields},
 		}
-	}, wrapperTraceLog(h.query))), true)))
+	}, wrapperTraceLog(h.query))), true))
 	// Get
-	router.POST(EntityCategory+GetAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+	dql.POST(EntityCategory+GetAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &CollectionIDReq{
 			OutputFields: []string{DefaultOutputFields},
 		}
-	}, wrapperTraceLog(h.get))), true)))
+	}, wrapperTraceLog(h.get))), true))
 	// Delete
 	router.POST(EntityCategory+DeleteAction, restfulSizeMiddleware(timeoutMiddleware(wrapperPost(func() any {
 		return &CollectionFilterReq{}
@@ -330,24 +333,18 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 		return &CollectionDataReq{}
 	}, wrapperTraceLog(h.upsert))), false))
 	// Search
-	router.POST(EntityCategory+SearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &SearchReqV2{
-			Limit: 100,
-		}
-	}, wrapperTraceLog(h.search))), true)))
+	dql.POST(EntityCategory+SearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+		return &SearchReqV2{Limit: 100}
+	}, wrapperTraceLog(h.search))), true))
 	executeDQL.POST(EntityCategory+ExecuteDQLAction, h.executeDQLRoute())
 	// advanced_search, backward compatible uri
-	router.POST(EntityCategory+AdvancedSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &HybridSearchReq{
-			Limit: 100,
-		}
-	}, wrapperTraceLog(h.advancedSearch))), true)))
+	dql.POST(EntityCategory+AdvancedSearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+		return &HybridSearchReq{Limit: 100}
+	}, wrapperTraceLog(h.advancedSearch))), true))
 	// HybridSearch
-	router.POST(EntityCategory+HybridSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &HybridSearchReq{
-			Limit: 100,
-		}
-	}, wrapperTraceLog(h.advancedSearch))), true)))
+	dql.POST(EntityCategory+HybridSearchAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
+		return &HybridSearchReq{Limit: 100}
+	}, wrapperTraceLog(h.advancedSearch))), true))
 
 	router.POST(PartitionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.listPartitions))))
 	router.POST(PartitionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.hasPartitions))))
@@ -355,7 +352,7 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 
 	router.POST(PartitionCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.createPartition))))
 	router.POST(PartitionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.dropPartition))))
-	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
+	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadPartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
 	router.POST(PartitionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.releasePartitions))))
 
 	router.POST(UserCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listUsers))))
@@ -553,13 +550,22 @@ func handleBoundRESTPost(gCtx *gin.Context, req any, v2 handlerFuncV2) {
 // data array as []map[string]interface{}. Insert and upsert parse that array
 // with the collection schema after fetching it from the proxy.
 func bindCollectionDataMetadata(c *gin.Context, req *CollectionDataReq) error {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return err
+	// A middleware that already read the body leaves it under BodyBytesKey, as
+	// ShouldBindBodyWith expects: httpcompress.RequestBodyMiddleware does for a
+	// decompressed one. Reading the request again would copy the whole body.
+	var body []byte
+	if cached, ok := c.Get(gin.BodyBytesKey); ok {
+		body, _ = cached.([]byte)
+	}
+	if body == nil {
+		var err error
+		if body, err = io.ReadAll(c.Request.Body); err != nil {
+			return err
+		}
+		c.Set(gin.BodyBytesKey, body)
 	}
 	// Row conversion borrows this buffer through unsafe.String. Do not mutate
 	// or pool it after caching: converted field strings may still alias it.
-	c.Set(gin.BodyBytesKey, body)
 	if len(bytes.TrimSpace(body)) == 0 {
 		return io.EOF
 	}
@@ -807,7 +813,7 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		return nil, err
 	}
 	if checkLimit {
-		_, err := CheckLimiter(ctx, req, pxy)
+		rejection, err := CheckLimiter(ctx, req, pxy)
 		if err != nil {
 			mlog.Warn(context.TODO(), "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
 			hookutil.GetExtension().ReportAction(ctx, req, WrapErrorToResponse(merr.ErrHTTPRateLimit), nil, ginCtx.FullPath(), hookutil.ActionAuthorize)
@@ -815,7 +821,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 				HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
 				HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + err.Error(),
 			})
-			return nil, RestRequestInterceptorErr
+			// Hand the limiter's response to the metrics wrapper, which reads the
+			// outcome from its status: a rate limit (ErrServiceRateLimit) then
+			// counts as status="retry", like on the gRPC path. With a nil response
+			// it counted as a system rejection. The HTTP response is already
+			// written; the sentinel error tells the caller to skip its own.
+			return rejection, RestRequestInterceptorErr
 		}
 	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
@@ -1123,10 +1134,13 @@ func (h *HandlersV2) refreshLoadCollection(ctx context.Context, c *gin.Context, 
 }
 
 func (h *HandlersV2) loadCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	getter, _ := anyReq.(requestutil.CollectionNameGetter)
+	httpReq := anyReq.(*LoadCollectionReq)
 	req := &milvuspb.LoadCollectionRequest{
 		DbName:         dbName,
-		CollectionName: getter.GetCollectionName(),
+		CollectionName: httpReq.CollectionName,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	return h.loadCollectionInternal(ctx, c, req, dbName)
 }
@@ -3430,11 +3444,14 @@ func (h *HandlersV2) dropPartition(ctx context.Context, c *gin.Context, anyReq a
 }
 
 func (h *HandlersV2) loadPartitions(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	httpReq := anyReq.(*PartitionsReq)
+	httpReq := anyReq.(*LoadPartitionsReq)
 	req := &milvuspb.LoadPartitionsRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionNames: httpReq.PartitionNames,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadPartitions", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {

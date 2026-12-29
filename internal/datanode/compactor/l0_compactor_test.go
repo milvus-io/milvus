@@ -38,7 +38,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -448,21 +447,6 @@ func (s *LevelZeroCompactionTaskSuite) TestAggregateDeleteReadBuffer() {
 	}).Build()
 	defer patch.UnPatch()
 	_, err := s.task.Compact()
-	s.ErrorIs(err, stop)
-}
-
-func (s *LevelZeroCompactionTaskSuite) TestPackedOutputPluginContext() {
-	s.task.pluginContext = &indexcgopb.StoragePluginContext{CollectionId: 42, EncryptionZoneId: 7, EncryptionKey: "AQID"}
-	stop := errors.New("stop at packed writer")
-	patch := mockey.Mock(packed.NewPackedWriter).To(func(
-		_ []string, _ *arrow.Schema, _, _ int64, _ []storagecommon.ColumnGroup, _ *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext,
-	) (*packed.PackedWriter, error) {
-		s.Same(s.task.pluginContext, plugin)
-		return nil, stop
-	}).Build()
-	defer patch.UnPatch()
-	segment := &datapb.CompactionSegmentBinlogs{CollectionID: 42, Manifest: packed.MarshalManifestPath(s.T().TempDir(), 1)}
-	_, err := s.task.openOutput(s.T().Context(), segment, schemapb.DataType_Int64, 1024)
 	s.ErrorIs(err, stop)
 }
 

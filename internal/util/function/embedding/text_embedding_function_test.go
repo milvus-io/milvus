@@ -46,6 +46,9 @@ type TextEmbeddingFunctionSuite struct {
 }
 
 func (s *TextEmbeddingFunctionSuite) SetupTest() {
+	// TEI and vLLM read the MILVUSAI_ environment variable as a key; clear it so
+	// a value in the test environment does not change these tests.
+	s.T().Setenv("MILVUSAI_", "")
 	paramtable.Init()
 	paramtable.Get().CredentialCfg.Credential.GetFunc = func() map[string]string {
 		return map[string]string{

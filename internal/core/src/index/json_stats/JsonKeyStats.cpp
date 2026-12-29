@@ -63,6 +63,7 @@
 #include "segcore/Utils.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadSequence.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -1474,8 +1475,9 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                  mmap_filepath_);
     }
     load_priority_ = config[milvus::LOAD_PRIORITY];
-    storage::ScopedLoadSequence load_sequence(op_ctx, nullptr, load_priority_);
-    const auto priority = milvus::ResolveLoadPriority(op_ctx, load_priority_);
+    storage::LoadContext operation(op_ctx, load_priority_);
+    storage::ScopedLoadSequence load_sequence(&operation.ctx);
+    const auto priority = milvus::ResolveLoadPriority(&operation.ctx);
     LOG_INFO("load json stats for segment {} with load priority: {}",
              segment_id_,
              static_cast<int>(load_priority_));
@@ -1534,7 +1536,8 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
         LoadMetaFile(local_meta_file);
     }
 
-    // load shredding data (files are already absolute paths)
+    // Cache slots charge synchronous warmup I/O to the caller. Their
+    // translators bind load_priority_ independently for each read.
     LoadShreddingData(shredding_data_files, warmup_policy, op_ctx);
 
     auto index_size =
