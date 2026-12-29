@@ -332,6 +332,8 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 			return err
 		}
 		data.IndexFilesFromManifest = true
+	} else if err := packed.ExpandManifestStats(ctx, info, nil); err != nil {
+		return err
 	}
 	files, builds, err := collectSnapshotIndexSummaries(info, definitions, tasks, h.s.meta.ChunkManager.RootPath())
 	if err != nil {
@@ -355,13 +357,16 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 	info.ManifestPath = pinned
 	info.IndexSummaries = nil
 	cfg := meta.CreateStorageConfig()
-	entries, err := h.s.meta.ReadManifestIndexesWithIO(ctx, nil, info.ManifestPath, cfg)
+	// Read indexes and both stats families from the same pinned revision.
+	// Snapshot metadata preserves the full TEXT key including attempt directories.
+	past, err := h.s.meta.ReadManifestSnapshotMetaWithIO(ctx, nil, info.ManifestPath, cfg)
 	if err != nil {
 		return nil, err
 	}
-	info.ManifestHasIndex = len(entries) > 0
+	info.ManifestHasIndex = len(past.Indexes) > 0
+	info.TextStatsLogs, info.JsonKeyStats = past.TextIndexStats, past.JSONKeyStats
 	var builds []int64
-	for _, entry := range entries {
+	for _, entry := range past.Indexes {
 		if definitions[entry.IndexID] == nil {
 			continue
 		}
@@ -406,7 +411,6 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 			info.FieldLogicalSizesManifest = pinned
 		}
 	}
-	info.TextStatsLogs, info.JsonKeyStats, err = packed.ReadManifestStatsPlaceholders(ctx, info.ManifestPath, cfg)
 	// V3 readers resolve the old revision's columns and deltas from its manifest.
 	// Copy restores delete counts and bytes from the files it actually copied.
 	if stats != nil {
@@ -417,7 +421,7 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 	info.Deltalogs = nil
 	info.Statslogs = nil
 	info.Bm25Statslogs = nil
-	return builds, err
+	return builds, nil
 }
 
 // A backfill can replace a single column in place. Compare its file descriptors

@@ -588,6 +588,13 @@ func (s *Server) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoR
 			channelCPs[vchannel] = s.meta.GetChannelCheckpoint(vchannel)
 		}
 	}
+	// Resolve stats files only on request and only on detached response copies.
+	if req.GetIncludeStatsFiles() {
+		if err := expandSegmentStats(ctx, infos); err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+	}
 	resp.Infos = infos
 	resp.ChannelCheckpoint = channelCPs
 	if projectIndexes {

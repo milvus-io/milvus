@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1250,12 +1251,21 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 
 	testCases := []struct {
 		name           string
+		summary        bool
 		preStats       map[int64]*datapb.JsonKeyStats
 		logs           map[int64]*datapb.JsonKeyStats
 		expectCommit   bool
 		expectManifest string
 		expectStats    bool
 	}{
+		{
+			name:           "summary_commit",
+			summary:        true,
+			logs:           freshStats,
+			expectCommit:   true,
+			expectManifest: committedManifest,
+			expectStats:    true,
+		},
 		{
 			name:           "fresh_commit",
 			logs:           freshStats,
@@ -1267,7 +1277,7 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 			// Result already persisted (same BuildID): the idempotent-replay guard
 			// short-circuits before any manifest transaction.
 			name:           "already_applied_skip",
-			preStats:       map[int64]*datapb.JsonKeyStats{500: {FieldID: 500, BuildID: s.taskID}},
+			preStats:       map[int64]*datapb.JsonKeyStats{500: {FieldID: 500, BuildID: s.taskID, Version: 1, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}},
 			logs:           freshStats,
 			expectCommit:   false,
 			expectManifest: currentManifest,
@@ -1284,6 +1294,10 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 
 	for _, testCase := range testCases {
 		s.Run(testCase.name, func() {
+			opt := &Params.DataCoordCfg.WriteManifestStatsSummaries
+			original := opt.GetValue()
+			defer func() { s.Require().NoError(Params.Save(opt.Key, original)) }()
+			s.Require().NoError(Params.Save(opt.Key, strconv.FormatBool(testCase.summary)))
 			restore := s.installJSONStatsSegment(currentManifest)
 			defer restore()
 			if testCase.preStats != nil {
@@ -1338,14 +1352,49 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
-				// The SegmentInfo dual-write keeps paths relative; only the manifest
-				// entry carries the reconstructed absolute form.
-				s.Equal(relativeFiles, segment.GetJsonKeyStats()[500].GetFiles())
+				got := segment.GetJsonKeyStats()[500]
+				s.EqualValues(1, got.GetVersion())
+				s.EqualValues(common.JSONStatsDataFormatVersion, got.GetJsonKeyStatsDataFormat())
+				if testCase.summary {
+					s.Empty(got.GetFiles())
+				} else {
+					s.Equal(relativeFiles, got.GetFiles())
+				}
+				s.Equal(relativeFiles, testCase.logs[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}
 		})
 	}
+}
+
+func (s *statsTaskSuite) TestSummaryCommitFailureKeepsWorkerFiles() {
+	opt := &Params.DataCoordCfg.WriteManifestStatsSummaries
+	original := opt.GetValue()
+	defer func() { s.Require().NoError(Params.Save(opt.Key, original)) }()
+	s.Require().NoError(Params.Save(opt.Key, "true"))
+
+	manifest := packed.MarshalManifestPath("files/insert_log/1/2/1179", 2)
+	restore := s.installJSONStatsSegment(manifest)
+	defer restore()
+	failure := merr.WrapErrStorageMsg("manifest unavailable")
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).Return(packed.ManifestUpdateResult{}, failure).Build()
+	defer commit.UnPatch()
+
+	result := &workerpb.StatsResult{
+		TaskID: s.taskID, CollectionID: s.collID, PartitionID: s.partID, SegmentID: s.segID, Channel: "ch1",
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+			500: {FieldID: 500, BuildID: s.taskID, Version: 1, Files: []string{"shared_key_index/data"}},
+		},
+	}
+	ctx := context.Background()
+	s.ErrorIs(s.newJSONStatsTask().SetJobInfo(ctx, result), merr.ErrStorage)
+	s.Positive(commit.Times())
+	seg := s.mt.GetHealthySegment(ctx, s.segID)
+	s.Require().NotNil(seg)
+	s.Equal(manifest, seg.GetManifestPath())
+	s.Empty(seg.GetJsonKeyStats())
+	s.Equal([]string{"shared_key_index/data"}, result.JsonKeyStatsLogs[500].GetFiles())
 }
 
 // TestSetJobInfoTextStatsResultManifestHandling exercises the structured-delta
@@ -1371,12 +1420,21 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 
 	testCases := []struct {
 		name           string
+		summary        bool
 		preStats       map[int64]*datapb.TextIndexStats
 		logs           map[int64]*datapb.TextIndexStats
 		expectCommit   bool
 		expectManifest string
 		expectStats    bool
 	}{
+		{
+			name:           "summary_commit",
+			summary:        true,
+			logs:           freshStats,
+			expectCommit:   true,
+			expectManifest: committedManifest,
+			expectStats:    true,
+		},
 		{
 			name:           "fresh_commit",
 			logs:           freshStats,
@@ -1388,7 +1446,7 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			// Result already persisted (same BuildID): the idempotent-replay guard
 			// short-circuits before any manifest transaction.
 			name:           "already_applied_skip",
-			preStats:       map[int64]*datapb.TextIndexStats{500: {FieldID: 500, BuildID: s.taskID}},
+			preStats:       map[int64]*datapb.TextIndexStats{500: {FieldID: 500, BuildID: s.taskID, Version: 1, CurrentScalarIndexVersion: 7}},
 			logs:           freshStats,
 			expectCommit:   false,
 			expectManifest: currentManifest,
@@ -1405,6 +1463,10 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 
 	for _, testCase := range testCases {
 		s.Run(testCase.name, func() {
+			opt := &Params.DataCoordCfg.WriteManifestStatsSummaries
+			original := opt.GetValue()
+			defer func() { s.Require().NoError(Params.Save(opt.Key, original)) }()
+			s.Require().NoError(Params.Save(opt.Key, strconv.FormatBool(testCase.summary)))
 			restore := s.installJSONStatsSegment(currentManifest)
 			defer restore()
 			if testCase.preStats != nil {
@@ -1460,6 +1522,15 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
+				got := segment.GetTextStatsLogs()[500]
+				s.EqualValues(1, got.GetVersion())
+				s.EqualValues(7, got.GetCurrentScalarIndexVersion())
+				if testCase.summary {
+					s.Empty(got.GetFiles())
+				} else {
+					s.Equal(files, got.GetFiles())
+				}
+				s.Equal(files, testCase.logs[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}

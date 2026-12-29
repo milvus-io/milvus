@@ -2875,6 +2875,7 @@ func (m *Meta) completeMixCompactionMutation(
 		// Statistics is computed at the compactor and shipped on the
 		// CompactionSegment. V3 outputs whose stats live in the manifest
 		// are populated correctly there; the receiver does not recompute.
+		prepareCompactionStats(compactToProto)
 		if err := m.installReportedStats(compactToProto, compactToSegment.GetStats()); err != nil {
 			return nil, err
 		}
@@ -3419,6 +3420,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// Statistics is computed at the compactor and shipped on the
 	// CompactionSegment. V3 outputs whose stats live in the manifest are
 	// populated correctly there; the receiver does not recompute.
+	prepareCompactionStats(segmentInfo)
 	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {
 		return nil, err
 	}
@@ -3694,6 +3696,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		ExpirQuantiles:              resultSegment.GetExpirQuantiles(),
 		SchemaVersion:               schemaVersion,
 	}
+	prepareCompactionStats(segmentInfo)
 	if err := m.installReportedStats(segmentInfo, resultSegment.GetStats()); err != nil {
 		return nil, err
 	}

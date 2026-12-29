@@ -2786,6 +2786,24 @@ func TestWriteSegmentIndexToManifest(t *testing.T) {
 	assert.False(t, params.DataCoordCfg.WriteSegmentIndexToManifest.GetAsBool())
 }
 
+func TestWriteManifestStatsSummaries(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	t.Cleanup(base.Manager().Close)
+	params := NewComponentParamForConfigGeneration(base)
+
+	item := &params.DataCoordCfg.WriteManifestStatsSummaries
+	require.Equal(t, "dataCoord.stats.writeManifestSummaries", item.Key)
+	require.Equal(t, "false", item.DefaultValue)
+	require.False(t, item.GetAsBool())
+	require.True(t, item.Export)
+	field, ok := reflect.TypeFor[dataCoordConfig]().FieldByName("WriteManifestStatsSummaries")
+	require.True(t, ok)
+	require.Equal(t, "false", field.Tag.Get("refreshable"))
+
+	require.NoError(t, params.Save(item.Key, "true"))
+	require.True(t, item.GetAsBool())
+}
+
 func TestManifestIndexBackfillParams(t *testing.T) {
 	params := ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))

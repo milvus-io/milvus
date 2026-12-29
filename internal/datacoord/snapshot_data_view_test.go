@@ -255,7 +255,15 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		Columns: []string{"2", "3", "5"}, Format: "parquet",
 		Files: []packed.ColumnGroupFileEntry{{Path: filepath.Join(base, "_data/first.parquet"), EndIndex: 2000}},
 	}}
-	old, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{ColumnGroups: columns, Indexes: []packed.ManifestIndexInfo{entry}})
+	textKey := base + "/_stats/text_index.3/940/1/index.v3"
+	jsonKey := base + "/_stats/json_stats.5/shared_key_index/data"
+	old, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		ColumnGroups: columns, Indexes: []packed.ManifestIndexInfo{entry},
+		Stats: []packed.StatEntry{
+			{Key: "text_index.3", Files: []string{textKey}, Metadata: map[string]string{"build_id": "940", "version": "1"}},
+			{Key: "json_stats.5", Files: []string{jsonKey}, Metadata: map[string]string{"build_id": "941", "version": "1"}},
+		},
+	})
 	require.NoError(t, err)
 	p := admissionSegment(1)
 	p.ManifestPath = old
@@ -274,12 +282,17 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	entry.Path = "57/1"
 	postCutDelete := filepath.Join(base, "delta", "post-cut")
 	current, err := packed.CommitManifestUpdates(old, cfg, &packed.ManifestUpdates{
-		Indexes:   []packed.ManifestIndexInfo{entry},
+		Indexes: []packed.ManifestIndexInfo{entry},
+		Stats: []packed.StatEntry{{
+			Key: "text_index.3", Files: []string{base + "/_stats/text_index.3/942/2/index.v3"},
+			Metadata: map[string]string{"build_id": "942", "version": "2"},
+		}},
 		DeltaLogs: []packed.DeltaLogEntry{{Path: postCutDelete, NumEntries: 1}},
 	})
 	require.NoError(t, err)
 	updated := p.Clone()
 	updated.ManifestPath = current
+	updated.TextStatsLogs = map[int64]*datapb.TextIndexStats{3: {FieldID: 3, BuildID: 942, Version: 2}}
 	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 2000, Fields: map[int64]*datapb.FieldLogicalSize{3: {PayloadBytes: 8000}}}
 	updated.FieldLogicalSizesManifest = current
 	updated.Stats = &datapb.Statistics{
@@ -310,6 +323,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.True(t, result.IndexFilesFromManifest)
 	require.True(t, result.Segments[0].GetManifestHasIndex())
 	require.True(t, packed.SameManifestPath(old, result.Segments[0].ManifestPath))
+	require.Equal(t, []string{textKey}, result.Segments[0].TextIndexFiles[3].GetFiles())
+	require.EqualValues(t, 940, result.Segments[0].TextIndexFiles[3].GetBuildID())
+	require.Equal(t, []string{jsonKey}, result.Segments[0].JsonKeyIndexFiles[5].GetFiles())
 	require.Empty(t, result.Segments[0].GetDeltalogs())
 	deltas, err := packed.GetDeltaLogPathsFromManifest(current, cfg)
 	require.NoError(t, err)
@@ -340,11 +356,16 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		require.True(t, found && !busy)
 		require.EqualValues(t, 1, minimum)
 		require.NoError(t, sm.SaveSnapshot(t.Context(), result))
-		require.Equal(t, []int64{56, 59}, result.BuildIDs)
+		require.ElementsMatch(t, []int64{56, 59, 940, 941}, result.BuildIDs)
 		sm.SetManifestIndexReader(m.ReadManifestIndexesWithIO)
 		saved, err := sm.ReadSnapshotDataByID(t.Context(), 1, "historical", true, 42)
 		require.NoError(t, err)
 		require.Len(t, saved.Segments[0].IndexFiles, 2)
+		require.Equal(t, []string{textKey}, saved.Segments[0].TextIndexFiles[3].GetFiles())
+		require.Equal(t, []string{jsonKey}, saved.Segments[0].JsonKeyIndexFiles[5].GetFiles())
+		require.True(t, sm.IsBuildIDGCBlocked(1, 940))
+		require.True(t, sm.IsBuildIDGCBlocked(1, 941))
+		require.False(t, sm.IsBuildIDGCBlocked(1, 942))
 		for _, id := range []int64{56, 57, 58, 59, 60} {
 			require.Equal(t, id == 56 || id == 59, sm.IsBuildIDGCBlocked(1, id))
 		}

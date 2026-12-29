@@ -360,6 +360,33 @@ func TestStatsResolverManifest(t *testing.T) {
 	resolver := NewStatsResolver(newManifest, storageConfig)
 	assert.True(t, resolver.isManifest())
 
+	t.Run("catalog expansion keeps text attempt paths and relative JSON paths", func(t *testing.T) {
+		info := &datapb.SegmentInfo{
+			StorageVersion: 3, ManifestPath: newManifest,
+			TextStatsLogs: map[int64]*datapb.TextIndexStats{
+				400: {FieldID: 400, BuildID: 9001, Version: 7},
+			},
+			JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+				300: {FieldID: 300, BuildID: 7000, Version: 7, JsonKeyStatsDataFormat: 3},
+			},
+		}
+		// The V3 QueryView sends only the JSON field map. Both file lists
+		// are resolved from the manifest without changing that input.
+		loaded := NewStatsResolverFromLoadInfo(&querypb.SegmentLoadInfo{
+			ManifestPath: newManifest, JsonKeyStatsLogs: info.GetJsonKeyStats(),
+		}).TextAndJSONIndexStatsWithBasePaths()
+		require.NoError(t, loaded.Err())
+		require.Equal(t, []string{filepath.Base(textPath)}, loaded.TextIndexStats[400].GetFiles())
+		require.Equal(t, filepath.Dir(textPath), loaded.TextBasePaths[400])
+		require.Equal(t, []string{"shared_key_index/.managed.json_0"}, loaded.JSONKeyStats[300].GetFiles())
+		require.Empty(t, info.JsonKeyStats[300].GetFiles())
+
+		require.NoError(t, ExpandManifestStats(t.Context(), info, storageConfig))
+		require.Equal(t, []string{textPath}, info.GetTextStatsLogs()[400].GetFiles())
+		require.Equal(t, []string{"shared_key_index/.managed.json_0"}, info.GetJsonKeyStats()[300].GetFiles())
+		require.False(t, HasManifestStatsSummaries(info))
+	})
+
 	t.Run("BloomFilterPaths returns exact path", func(t *testing.T) {
 		paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 		require.NoError(t, err)

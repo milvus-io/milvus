@@ -184,6 +184,25 @@ func (s *CoordinatorBrokerDataCoordSuite) resetMock() {
 	s.mixcoord.ExpectedCalls = nil
 }
 
+func (s *CoordinatorBrokerDataCoordSuite) TestResourceEstimationAcceptsStatsSummaries() {
+	s.mixcoord.EXPECT().GetSegmentInfo(mock.Anything, mock.MatchedBy(func(req *datapb.GetSegmentInfoRequest) bool {
+		return !req.GetIncludeStatsFiles() && req.GetIndexResourceCollectionId() == 1
+	})).Return(&datapb.GetSegmentInfoResponse{
+		Status: merr.Success(),
+		Infos: []*datapb.SegmentInfo{{
+			ID: 42, CollectionID: 1, StorageVersion: 3,
+			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {FieldID: 100, MemorySize: 128, BuildID: 9001}},
+			JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, LogSize: 64, BuildID: 9002}},
+		}},
+	}, nil).Once()
+
+	infos, _, err := s.broker.GetSegmentInfoForResourceEstimation(s.T().Context(), 1, 42)
+	s.Require().NoError(err)
+	s.Require().Len(infos, 1)
+	s.EqualValues(128, infos[0].GetTextStatsLogs()[100].GetMemorySize())
+	s.EqualValues(64, infos[0].GetJsonKeyStats()[101].GetLogSize())
+}
+
 func (s *CoordinatorBrokerDataCoordSuite) TestGetRecoveryInfoV2() {
 	collectionID := int64(100)
 	partitionID := int64(1000)

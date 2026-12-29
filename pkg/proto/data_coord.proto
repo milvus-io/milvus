@@ -309,6 +309,9 @@ message GetSegmentInfoRequest {
   bool includeUnHealthy =3;
   // A nonzero collection ID requests the index resource projection for preflight checks.
   int64 index_resource_collection_id = 4;
+  // Resolve missing TEXT and JSON stats file lists from pinned V3 manifests.
+  // By default, return the stored metadata without fetching these files.
+  bool include_stats_files = 5;
 }
 
 message GetSegmentInfoResponse {

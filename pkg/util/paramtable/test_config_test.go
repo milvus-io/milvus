@@ -130,6 +130,7 @@ func matchesReleaseDefault(t *testing.T, defaults *ComponentParam, key, raw stri
 	coord := &defaults.DataCoordCfg
 	for _, item := range []*ParamItem{
 		&defaults.CommonCfg.UseLoonFFI,
+		&coord.WriteManifestStatsSummaries,
 		&coord.ForceRebuildScalarSegmentIndex,
 		&coord.BumpSchemaVersionCompactionEnabled,
 		&coord.EnableAutoCompaction,

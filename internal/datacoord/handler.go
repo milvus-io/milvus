@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -662,6 +664,9 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 	segmentIDs := make([]int64, 0, len(segmentInfos))
 	var manifestBuildIDs []int64
+	if err := expandSegmentStats(ctx, segmentInfos); err != nil {
+		return nil, err
+	}
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
 	for _, segInfo := range segmentInfos {
 		indexFiles, buildIDs, err := collectSnapshotIndexSummaries(segInfo, indexDefinitions, tasks[segInfo.GetID()], rootPath)
@@ -684,6 +689,33 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	data.SnapshotInfo.PartitionIds = append(slices.Clone(collInfo.Partitions), collInfo.DroppingPartitions...)
 	populateSnapshotMetadata(data, collInfo, indexes)
 	return data, nil
+}
+
+// expandSegmentStats runs only on detached segments after releasing metadata
+// locks. Bound parallel reads for snapshots and GetSegmentInfo requests for files.
+func expandSegmentStats(ctx context.Context, infos []*datapb.SegmentInfo) error {
+	var group *errgroup.Group
+	var readCtx context.Context
+	for _, info := range infos {
+		if !packed.HasManifestStatsSummaries(info) {
+			continue
+		}
+		if group == nil {
+			group, readCtx = errgroup.WithContext(ctx)
+			group.SetLimit(meta.SegmentIndexManifestReadConcurrency())
+		}
+		if readCtx.Err() != nil {
+			break
+		}
+		group.Go(func() error { return packed.ExpandManifestStats(readCtx, info, nil) })
+	}
+	if group == nil {
+		return nil
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func snapshotIndexInfo(idx *model.Index) *indexpb.IndexInfo {

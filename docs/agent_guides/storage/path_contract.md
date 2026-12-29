@@ -42,6 +42,11 @@ Explore is a separate layout: local temporary manifests live under
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
   consuming boundary.
+- On a segment with a committed StorageV3 manifest, an empty TEXT or JSON file
+  list with a matching field ID and a positive build ID represents a
+  [stats summary](../../design-docs/design_docs/20261229-manifest-stats-summaries.md).
+  Resolve the pinned revision before exporting files. Preserve the TEXT attempt
+  directory and leave existing lists and placeholders without a build ID intact.
 - Reshard, Import V2, L0 import and L0 compaction share the scratch root
   `localStorage.path/import_v3_spill/` with Import V3 merge runs. Each task
   removes its own temporary files. Startup cleanup removes abandoned files

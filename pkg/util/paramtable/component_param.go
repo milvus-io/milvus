@@ -7258,6 +7258,9 @@ type dataCoordConfig struct {
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
+
+	WriteManifestStatsSummaries ParamItem `refreshable:"false"`
+
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
 	JSONStatsTriggerCount ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks now run on TaskCheckInterval.
@@ -9528,6 +9531,17 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 		Export:       false,
 	}
 	p.StatsTaskPendingLimit.Init(base.mgr)
+
+	p.WriteManifestStatsSummaries = ParamItem{
+		Key:          "dataCoord.stats.writeManifestSummaries",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc: `For StorageV3 text indexes and JSON key statistics, write only summaries to SegmentInfo when the manifest holds the file lists. Unverified historical records keep their file lists.
+Keep this option disabled during rolling upgrades. Enable it only after upgrading all components. Restart DataCoord to apply changes.
+Disabling this option does not restore file lists to existing summaries.`,
+		Export: true,
+	}
+	p.WriteManifestStatsSummaries.Init(base.mgr)
 
 	p.JSONStatsTriggerCount = ParamItem{
 		Key:          "dataCoord.jsonShreddingTriggerCount",

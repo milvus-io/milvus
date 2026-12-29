@@ -849,15 +849,13 @@ func (st *StatsTask) commitTextIndexStats(ctx context.Context, result *workerpb.
 				Stats: packed.TextIndexStatEntries(textStats, pinnedScalarIndexVersion(textStats)),
 			},
 		},
-		CatalogMutation: meta.SegmentCatalogMutation{TextStats: textStats},
+		CatalogMutation: meta.ManifestStatsMutation(segment.SegmentInfo, textStats, nil),
 	}))
 }
 
 // commitJSONKeyStats is the JsonKeyIndexJob analog of commitTextIndexStats.
-// The manifest requires absolute stat-file paths, while the result ships
-// manifest-relative paths (kept relative for the SegmentInfo dual-write and read
-// reconstruction), so it rebuilds the absolute form against the segment's stable
-// base path — exactly the conversion the worker applied before it stopped baking.
+// Resolve the worker's relative JSON paths against the segment's stable base
+// for the manifest transaction. Full SegmentInfo records keep relative paths.
 func (st *StatsTask) commitJSONKeyStats(ctx context.Context, result *workerpb.StatsResult) error {
 	segment := st.Meta.GetSegment(ctx, st.GetSegmentID())
 	if !canCommitStatsManifestDelta(segment) {
@@ -891,7 +889,7 @@ func (st *StatsTask) commitJSONKeyStats(ctx context.Context, result *workerpb.St
 				Stats: entries,
 			},
 		},
-		CatalogMutation: meta.SegmentCatalogMutation{JSONKeyStats: jsonStats},
+		CatalogMutation: meta.ManifestStatsMutation(segment.SegmentInfo, nil, jsonStats),
 	}))
 }
 
@@ -907,7 +905,7 @@ func canCommitStatsManifestDelta(segment *meta.SegmentInfo) bool {
 
 // statsAlreadyCommitted is a restart-safe idempotent-replay guard. Every field's
 // BuildID equals its stats task's globally unique task ID, and CommitSegmentManifest
-// dual-writes the stats into SegmentInfo atomically with the manifest pointer, so a
+// persists full stats or their summaries atomically with the manifest pointer, so a
 // persisted BuildID that matches this result is an exactly-once token: the commit
 // already landed (even across a DataCoord restart, since TextStatsLogs/JsonKeyStats
 // are persisted to etcd and reloaded, unlike a V3 segment's manifest-only binlogs).
