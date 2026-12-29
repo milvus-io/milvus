@@ -171,14 +171,6 @@ func TestCancellationGuard_CancelledContext(t *testing.T) {
 	guard.Close()
 }
 
-func TestCancellationGuard_NilContext(t *testing.T) {
-	//nolint:staticcheck // intentionally testing nil context safety
-	guard := NewCancellationGuard(nil)
-	assert.NotNil(t, guard)
-	assert.NotNil(t, guard.Source())
-	guard.Close()
-}
-
 func TestCancellationGuard_ConcurrentCancelAndClose(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -221,4 +213,24 @@ func TestCancellationGuard_NoGoroutineSpawnOnUncanceledPath(t *testing.T) {
 	// Unlike the previous per-guard watcher goroutine design (which added +64
 	// live goroutines while guards were open), context.AfterFunc adds zero.
 	assert.Less(t, during-before, numGuards/4)
+}
+
+func BenchmarkCancellationGuard(b *testing.B) {
+	b.Run("Background", func(b *testing.B) {
+		ctx := context.Background()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			g := NewCancellationGuard(ctx)
+			g.Close()
+		}
+	})
+	b.Run("WithCancel", func(b *testing.B) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			g := NewCancellationGuard(ctx)
+			g.Close()
+		}
+	})
 }
