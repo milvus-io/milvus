@@ -2879,13 +2879,242 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm2.getStore().refScanMu.Unlock()
 		require.False(t, hasScan, "dropping snapshot must release partial scan state")
 
-		// Verify integrity validation rejects unknown storage manifest mapping and missing segment IDs.
+		// Verify integrity validation rejects missing manifests when SegmentIDs is
+		// non-empty and rejects unknown storage manifest mappings while keeping
+		// collection GC fail-closed blocked.
+		sm3 := CreateTestSnapshotMeta(t)
+		sm3.catalog = cat
+		sm3.chunkManager = cm
+		sm3.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm3.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm3.Close()
+
+		sm3.SnapshotID2Info.Insert(83, &datapb.SnapshotInfo{
+			Id: 83, CollectionId: 312, Name: "missing_manifests", S3Location: "s3://bucket/missing",
+		})
+		sm3.SnapshotID2RefIndex.Insert(83, NewSnapshotRefIndex())
+		sm3.RebuildAllSegmentProtection()
+		func() {
+			patch := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(&snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{Id: 83, CollectionId: 312},
+				SegmentIDs:   []int64{1000},
+			}, nil).Build()
+			defer patch.UnPatch()
+			require.True(t, sm3.loadUnloadedRefIndexes())
+		}()
+		sm3.RebuildAllSegmentProtection()
+		ref83, ok := sm3.SnapshotID2RefIndex.Get(83)
+		require.True(t, ok)
+		require.False(t, ref83.IsLoaded(), "non-empty SegmentIDs with zero manifests must fail closed")
+		require.True(t, sm3.IsSegmentGCBlocked(312, 9999), "collection GC must stay blocked when manifests are missing")
+
+		sm4 := CreateTestSnapshotMeta(t)
+		sm4.catalog = cat
+		sm4.chunkManager = cm
+		sm4.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm4.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm4.Close()
+		sm4.SnapshotID2Info.Insert(84, &datapb.SnapshotInfo{
+			Id: 84, CollectionId: 313, Name: "unknown_mapping", S3Location: "s3://bucket/unknown_mapping",
+		})
+		sm4.SnapshotID2RefIndex.Insert(84, NewSnapshotRefIndex())
+		sm4.RebuildAllSegmentProtection()
+		func() {
+			patchMeta := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(&snapshotstorage.SnapshotData{
+				SnapshotInfo:  &datapb.SnapshotInfo{Id: 84, CollectionId: 313},
+				SegmentIDs:    []int64{1000},
+				ManifestPaths: []string{"s3://bucket/manifests/1000.avro"},
+				StorageManifests: []*datapb.StorageV2SegmentManifest{{
+					SegmentId: 9999,
+					Manifest:  "root/insert_log/313/1/9999@1",
+				}},
+			}, nil).Build()
+			defer patchMeta.UnPatch()
+			patchAvro := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).Return(
+				[]*datapb.SegmentDescription{{SegmentId: 1000}}, nil,
+			).Build()
+			defer patchAvro.UnPatch()
+			require.True(t, sm4.loadUnloadedRefIndexes())
+		}()
+		sm4.RebuildAllSegmentProtection()
+		ref84, ok := sm4.SnapshotID2RefIndex.Get(84)
+		require.True(t, ok)
+		require.False(t, ref84.IsLoaded(), "unknown storage manifest mapping must fail closed")
+		require.True(t, sm4.IsSegmentGCBlocked(313, 8888))
+		sm4.getStore().refScanMu.Lock()
+		_, hasScan84 := sm4.getStore().refScans[84]
+		sm4.getStore().refScanMu.Unlock()
+		require.False(t, hasScan84, "integrity failure must clear scan state")
+
+		// Verify validateScannedSegmentIDs edge cases directly.
 		err := validateScannedSegmentIDs([]int64{1, 1}, typeutil.NewUniqueSet(1), typeutil.NewUniqueSet())
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		err = validateScannedSegmentIDs([]int64{1, 2}, typeutil.NewUniqueSet(1), typeutil.NewUniqueSet())
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		err = validateScannedSegmentIDs([]int64{1}, typeutil.NewUniqueSet(1, 2), typeutil.NewUniqueSet())
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
+
+	t.Run("resumable manifest scan shrinks batch on first-batch timeout and converges", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+		oldBatchSize := objectRefScanBatchSize
+		objectRefScanBatchSize = 4
+		defer func() { objectRefScanBatchSize = oldBatchSize }()
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		sm.chunkManager = cm
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(314, 85, "shrink_on_timeout")
+		data.Segments = []*datapb.SegmentDescription{
+			{
+				SegmentId:      8501,
+				PartitionId:    1,
+				NumOfRows:      10,
+				StorageVersion: storage.StorageV2,
+				Deltalogs: []*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/delta_log/314/1/8601/1"}},
+				}},
+			},
+			{SegmentId: 8502, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
+			{SegmentId: 8503, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
+			{
+				SegmentId:      8504,
+				PartitionId:    1,
+				NumOfRows:      10,
+				StorageVersion: storage.StorageV2,
+				Deltalogs: []*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: cm.RootPath() + "/delta_log/314/-1/8604/2"}},
+				}},
+			},
+			{SegmentId: 8505, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
+		}
+		data.GCSegmentIDs = []int64{8501, 8502, 8503, 8504, 8505, 8601, 8604}
+		require.NoError(t, sm.SaveSnapshot(ctx, data))
+
+		sm2 := CreateTestSnapshotMeta(t)
+		sm2.catalog = cat
+		sm2.chunkManager = cm
+		sm2.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm2.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm2.Close()
+		require.NoError(t, sm2.reload(ctx))
+		sm2.RebuildAllSegmentProtection()
+
+		ref, ok := sm2.SnapshotID2RefIndex.Get(85)
+		require.True(t, ok)
+
+		// Any multi-file batch exceeds the per-tick deadline even on batch 0,
+		// while single-file reads succeed (capped at 2 per tick). Batch size
+		// must shrink 4 -> 2 -> 1 and converge without losing progress.
+		var attemptedSizes []int
+		var readPaths []string
+		var successesThisTick int
+		var originRead func(*snapshotstorage.SnapshotReader, context.Context, []string, int) ([]*datapb.SegmentDescription, error)
+		func() {
+			patch := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).Origin(&originRead).To(
+				func(r *snapshotstorage.SnapshotReader, callCtx context.Context, paths []string, formatVersion int) ([]*datapb.SegmentDescription, error) {
+					attemptedSizes = append(attemptedSizes, len(paths))
+					if len(paths) > 1 || successesThisTick >= 2 {
+						return nil, context.DeadlineExceeded
+					}
+					successesThisTick++
+					readPaths = append(readPaths, paths...)
+					return originRead(r, callCtx, paths, formatVersion)
+				}).Build()
+			defer patch.UnPatch()
+
+			// Tick 1: tries 4 -> timeout -> shrinks to 2.
+			successesThisTick = 0
+			require.True(t, sm2.loadUnloadedRefIndexes())
+			sm2.RebuildAllSegmentProtection()
+			require.False(t, ref.IsLoaded())
+			require.True(t, sm2.IsSegmentGCBlocked(314, 8999))
+
+			// Tick 2: tries 2 -> timeout -> shrinks to 1.
+			successesThisTick = 0
+			require.True(t, sm2.loadUnloadedRefIndexes())
+			sm2.RebuildAllSegmentProtection()
+			require.False(t, ref.IsLoaded())
+			require.True(t, sm2.IsSegmentGCBlocked(314, 8999))
+
+			// Tick 3..5: reads single manifests (2, 2, 1) and converges.
+			for tick := 0; tick < 3; tick++ {
+				successesThisTick = 0
+				require.True(t, sm2.loadUnloadedRefIndexes())
+				sm2.RebuildAllSegmentProtection()
+				if tick < 2 {
+					require.False(t, ref.IsLoaded())
+					require.True(t, sm2.IsSegmentGCBlocked(314, 8999))
+				}
+			}
+		}()
+
+		require.Equal(t, []int{4, 2, 1, 1, 1, 1, 1, 1, 1}, attemptedSizes)
+		require.Len(t, readPaths, 5)
+		require.True(t, ref.IsLoaded())
+		for _, expected := range []int64{8501, 8502, 8503, 8504, 8505, 8601, 8604} {
+			require.True(t, sm2.IsSegmentGCBlocked(314, expected), "expected segment %d protected", expected)
+		}
+		require.False(t, sm2.IsSegmentGCBlocked(314, 8999))
+	})
+
+	t.Run("drop racing between metadata read and scan registration does not leak refScans", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		sm.chunkManager = cm
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(315, 86, "drop_during_load")
+		data.Segments = []*datapb.SegmentDescription{
+			{SegmentId: 8601, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
+		}
+		require.NoError(t, sm.SaveSnapshot(ctx, data))
+
+		sm2 := CreateTestSnapshotMeta(t)
+		sm2.catalog = cat
+		sm2.chunkManager = cm
+		sm2.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm2.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm2.Close()
+		require.NoError(t, sm2.reload(ctx))
+		sm2.RebuildAllSegmentProtection()
+
+		// Simulate DropSnapshot completing after ReadSnapshot(false) returns metadata
+		// and before readObjectSnapshotReferences inserts progress into refScans.
+		var originRead func(*snapshotstorage.SnapshotReader, context.Context, string, bool) (*snapshotstorage.SnapshotData, error)
+		func() {
+			patch := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Origin(&originRead).To(
+				func(r *snapshotstorage.SnapshotReader, callCtx context.Context, location string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+					metaData, err := originRead(r, callCtx, location, includeSegments)
+					if err == nil {
+						require.NoError(t, sm2.DropSnapshot(ctx, 315, "drop_during_load"))
+					}
+					return metaData, err
+				}).Build()
+			defer patch.UnPatch()
+			sm2.loadUnloadedRefIndexes()
+		}()
+
+		_, exists := sm2.SnapshotID2RefIndex.Get(86)
+		require.False(t, exists)
+		sm2.getStore().refScanMu.Lock()
+		_, leaked := sm2.getStore().refScans[86]
+		sm2.getStore().refScanMu.Unlock()
+		require.False(t, leaked, "stale refScans entry must be cleaned when snapshot drops mid-load")
 	})
 
 	t.Run("ambiguous save and retry adoption preserve committed deltalog owners", func(t *testing.T) {

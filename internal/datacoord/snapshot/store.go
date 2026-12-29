@@ -129,6 +129,7 @@ type objectRefScanProgress struct {
 	location         string
 	data             *snapshotstorage.SnapshotData
 	nextIdx          int
+	batchSize        int
 	owners           typeutil.UniqueSet
 	avroSeen         typeutil.UniqueSet
 	inlineSeen       typeutil.UniqueSet
@@ -156,6 +157,17 @@ func (s *hybridSnapshotStore) clearRefScan(snapshotID int64) {
 	}
 	s.refScanMu.Lock()
 	delete(s.refScans, snapshotID)
+	s.refScanMu.Unlock()
+}
+
+func (s *hybridSnapshotStore) clearRefScanIfLocation(snapshotID int64, location string) {
+	if snapshotID <= 0 {
+		return
+	}
+	s.refScanMu.Lock()
+	if existing, ok := s.refScans[snapshotID]; ok && existing.location == location {
+		delete(s.refScans, snapshotID)
+	}
 	s.refScanMu.Unlock()
 }
 
@@ -591,6 +603,22 @@ func snapshotPayloadReferences(info *datapb.SnapshotInfo, payload *datapb.Snapsh
 	return &snapshotstorage.SnapshotData{SegmentIDs: payload.GetSegmentIds(), BuildIDs: payload.GetBuildIds(), StorageManifests: metadata.GetStoragev2ManifestList()}, nil
 }
 
+func (s *hybridSnapshotStore) readMetaKVPayload(
+	ctx context.Context,
+	info *datapb.SnapshotInfo,
+	payload *datapb.SnapshotMetaKVPayload,
+	includeSegments bool,
+) (*snapshotstorage.SnapshotData, error) {
+	data, err := s.reader.ReadSnapshotFromPayload(ctx, payload, includeSegments)
+	if err != nil {
+		return nil, err
+	}
+	if data.SnapshotInfo.GetId() != info.GetId() || data.SnapshotInfo.GetCollectionId() != info.GetCollectionId() {
+		return nil, merr.WrapErrDataIntegrityMsg("inline snapshot content identity disagrees with catalog")
+	}
+	return data, nil
+}
+
 func (s *hybridSnapshotStore) Load(ctx context.Context, info *datapb.SnapshotInfo, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 	if info == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil")
@@ -602,14 +630,7 @@ func (s *hybridSnapshotStore) Load(ctx context.Context, info *datapb.SnapshotInf
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.reader.ReadSnapshotFromPayload(ctx, payload, includeSegments)
-	if err != nil {
-		return nil, err
-	}
-	if data.SnapshotInfo.GetId() != info.GetId() || data.SnapshotInfo.GetCollectionId() != info.GetCollectionId() {
-		return nil, merr.WrapErrDataIntegrityMsg("inline snapshot content identity disagrees with catalog")
-	}
-	return data, nil
+	return s.readMetaKVPayload(ctx, info, payload, includeSegments)
 }
 
 func (s *hybridSnapshotStore) cleanupOrphanPayloads(ctx context.Context, timeout time.Duration, orphans []snapshotKey) []snapshotKey {
@@ -760,9 +781,6 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 		if err != nil {
 			return nil, err
 		}
-		if len(data.ManifestPaths) == 0 && len(data.StorageManifests) == 0 {
-			return populateSnapshotGCReferences(data)
-		}
 		if data.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
 			fullData, err := s.reader.ReadSnapshot(ctx, location, true)
 			if err != nil {
@@ -788,16 +806,20 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 	progress.mu.Lock()
 	defer progress.mu.Unlock()
 
-	batchSize := objectRefScanBatchSize
-	if batchSize <= 0 {
-		batchSize = 1
-	}
 	manifestPaths := progress.data.ManifestPaths
 	formatVersion := int(progress.data.ManifestFormatVersion)
+	madeProgress := false
 	for progress.nextIdx < len(manifestPaths) {
+		batchSize := progress.batchSize
+		if batchSize <= 0 {
+			batchSize = max(objectRefScanBatchSize, 1)
+		}
 		end := min(progress.nextIdx+batchSize, len(manifestPaths))
 		segments, err := s.reader.ReadSegmentManifests(ctx, manifestPaths[progress.nextIdx:end], formatVersion)
 		if err != nil {
+			if !madeProgress && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && batchSize > 1 {
+				progress.batchSize = max(batchSize/2, 1)
+			}
 			return nil, err
 		}
 		batchOwners := typeutil.NewUniqueSet()
@@ -827,6 +849,7 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 		progress.owners.Insert(batchOwners.Collect()...)
 		progress.avroSeen.Insert(batchSeen.Collect()...)
 		progress.nextIdx = end
+		madeProgress = true
 	}
 
 	for segID := range progress.manifestBindings {
@@ -861,6 +884,7 @@ func newObjectRefScanProgress(location string, data *snapshotstorage.SnapshotDat
 	progress := &objectRefScanProgress{
 		location:         location,
 		data:             data,
+		batchSize:        max(objectRefScanBatchSize, 1),
 		owners:           typeutil.NewUniqueSet(data.SegmentIDs...),
 		avroSeen:         typeutil.NewUniqueSet(),
 		inlineSeen:       typeutil.NewUniqueSet(),
@@ -933,10 +957,7 @@ func (s *hybridSnapshotStore) extractMetaKVReferences(
 	info *datapb.SnapshotInfo,
 	payload *datapb.SnapshotMetaKVPayload,
 ) (*snapshotstorage.SnapshotData, error) {
-	if _, err := snapshotPayloadReferences(info, payload); err != nil {
-		return nil, err
-	}
-	data, err := s.reader.ReadSnapshotFromPayload(ctx, payload, true)
+	data, err := s.readMetaKVPayload(ctx, info, payload, true)
 	if err != nil {
 		return nil, err
 	}

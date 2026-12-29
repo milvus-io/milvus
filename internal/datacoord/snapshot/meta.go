@@ -631,6 +631,7 @@ func (sm *SnapshotMeta) refIndexLoaderLoop() {
 func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 	var infos []*datapb.SnapshotInfo
 	refIndexes := make(map[UniqueID]*SnapshotRefIndex)
+	refLocations := make(map[UniqueID]string)
 	sm.SnapshotID2RefIndex.Range(func(id UniqueID, refIndex *SnapshotRefIndex) bool {
 		if refIndex.IsLoaded() {
 			return true // Already loaded, skip
@@ -641,6 +642,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		}
 		infos = append(infos, info)
 		refIndexes[id] = refIndex
+		refLocations[id] = info.GetS3Location()
 		return true
 	})
 	store := sm.getStore()
@@ -654,6 +656,11 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 	store.LoadMetadataBatch(sm.loaderCtx, infos, isLive, func(id int64, snapshotData *snapshotstorage.SnapshotData, err error) {
 		refIndex, ok := refIndexes[id]
 		if !ok {
+			return
+		}
+		currentRef, stillPresent := sm.SnapshotID2RefIndex.Get(id)
+		if !stillPresent || currentRef != refIndex {
+			store.clearRefScanIfLocation(id, refLocations[id])
 			return
 		}
 		if err != nil {
