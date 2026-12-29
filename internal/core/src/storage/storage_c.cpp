@@ -31,6 +31,7 @@
 #include "storage/MmapManager.h"
 #include "storage/PluginLoader.h"
 #include "storage/RemoteChunkManagerSingleton.h"
+#include "storage/StorageThreadFactory.h"
 #include "storage/ThreadPools.h"
 #include "storage/KeyRetriever.h"
 #include "storage/Types.h"
@@ -236,6 +237,15 @@ InitStorageRuntime(const int cpu_threads, const int io_threads) {
             return milvus::FailureCStatus(milvus::UnexpectedError,
                                           status.ToString());
         }
+#ifdef __linux__
+        // Start the creator before a low-priority caller can lazily create a pool.
+        try {
+            milvus::storage::StorageWorkerCreator();
+        } catch (const std::exception& e) {
+            LOG_WARN("Storage worker creator will retry on first use: {}",
+                     e.what());
+        }
+#endif
         UpdateArrowIOThreadPoolMetrics();
         return milvus::SuccessCStatus();
     }

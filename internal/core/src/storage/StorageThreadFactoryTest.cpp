@@ -29,12 +29,13 @@ TEST(StorageThreadFactoryTest, LowSubmitterCanCreateAndGrowHigherPriorityPool) {
     if (initial > 10) {
         GTEST_SKIP() << "Process cannot lower nice to 10 without privileges";
     }
-    auto low = MakeStorageThreadFactory("test_low", 19);
-    auto submitter = low->newThread([] {
+    StorageWorkerCreator();
+    std::thread submitter([] {
+        ASSERT_EQ(setpriority(PRIO_PROCESS, 0, 19), 0);
         EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 19);
         folly::CPUThreadPoolExecutor pool(
             std::pair<size_t, size_t>{1, 1},
-            MakeStorageThreadFactory("test_high", 10));
+            MakeStorageThreadFactory("test_high"));
         std::promise<int> first;
         std::promise<int> second;
         std::promise<void> release;

@@ -31,8 +31,7 @@
 namespace milvus::storage {
 
 #ifdef __linux__
-// Linux inherits nice from the spawning thread. A LOW submitter growing
-// HIGH cannot raise a child from 19 to 10 without extra privileges.
+// A worker spawned by a nice-19 caller may lack permission to return to 10.
 // Keep one startup-priority worker for thread creation only.
 inline std::shared_ptr<folly::CPUThreadPoolExecutor>
 StorageWorkerCreator() {
@@ -44,9 +43,9 @@ StorageWorkerCreator() {
 
 class StorageThreadFactory final : public folly::PriorityThreadFactory {
  public:
-    StorageThreadFactory(const std::string& name, int nice)
+    explicit StorageThreadFactory(const std::string& name)
         : folly::PriorityThreadFactory(
-              std::make_shared<folly::NamedThreadFactory>(name), nice),
+              std::make_shared<folly::NamedThreadFactory>(name), /* nice */ 10),
           creator_(StorageWorkerCreator()) {
     }
 
@@ -67,9 +66,9 @@ class StorageThreadFactory final : public folly::PriorityThreadFactory {
 #endif
 
 inline std::shared_ptr<folly::ThreadFactory>
-MakeStorageThreadFactory(const std::string& name, int nice) {
+MakeStorageThreadFactory(const std::string& name) {
 #ifdef __linux__
-    return std::make_shared<StorageThreadFactory>(name, nice);
+    return std::make_shared<StorageThreadFactory>(name);
 #else
     return std::make_shared<folly::NamedThreadFactory>(name);
 #endif
