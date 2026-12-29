@@ -41,6 +41,7 @@
 #include "folly/io/async/EventBaseManager.h"
 #include "folly/io/async/IoUringBackend.h"
 #include "folly/system/ThreadName.h"
+#include "log/Log.h"
 
 namespace milvus::storage {
 
@@ -133,10 +134,13 @@ class FileIoBackend final : public folly::IoUringBackend {
     bool
     InstallPolls() {
         needsDelayedInit_ = false;
-        if (addTimerFd() && addSignalFds())
+        const bool timer_added = addTimerFd();
+        if (timer_added && addSignalFds())
             return true;
         // Discard the unsubmitted poll as the base closes this ring.
         waitingToSubmit_ = 0;
+        LOG_WARN("io_uring unavailable while installing the Folly {} poll",
+                 timer_added ? "signal" : "timer");
         return false;
     }
 
@@ -501,8 +505,12 @@ IoUringExecutor::~IoUringExecutor() = default;
 std::unique_ptr<IoUringExecutor>
 IoUringExecutor::TryCreate() {
     const int rc = CheckKernelSupport();
-    if (rc == -ENOSYS || rc == -EPERM || rc == -EACCES || rc == -EOPNOTSUPP)
+    if (rc == -ENOSYS || rc == -EPERM || rc == -EACCES || rc == -EOPNOTSUPP) {
+        LOG_WARN("io_uring unavailable after kernel probe (error {}): {}",
+                 -rc,
+                 std::error_code(-rc, std::generic_category()).message());
         return nullptr;
+    }
     if (rc < 0)
         ThrowInfo(rc == -ENOMEM ? ErrorCode::MemAllocateFailed
                                 : ErrorCode::FileWriteFailed,
@@ -514,7 +522,8 @@ IoUringExecutor::TryCreate() {
         if (!executor->impl_->Start())
             return nullptr;
         return executor;
-    } catch (const folly::IoUringBackend::NotAvailable&) {
+    } catch (const folly::IoUringBackend::NotAvailable& error) {
+        LOG_WARN("Folly io_uring backend unavailable: {}", error.what());
         return nullptr;
     } catch (const std::bad_alloc&) {
         ThrowInfo(ErrorCode::MemAllocateFailed,
