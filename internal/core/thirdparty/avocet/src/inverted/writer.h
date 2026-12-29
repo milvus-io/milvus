@@ -6,7 +6,6 @@
 #include <atomic>
 #include <memory>
 #include <span>
-#include <utility>
 
 #include <folly/ScopeGuard.h>
 
@@ -30,13 +29,6 @@ namespace avocet {
 template <ScalarKey Key>
 struct InvertedIndexWriter<Key>::Impl {
     Impl(const Config& config, std::unique_ptr<inverted::Builder<Key>> builder);
-
-    [[nodiscard]] static std::unique_ptr<InvertedIndexWriter>
-    Wrap(const Config& config,
-         std::unique_ptr<inverted::Builder<Key>> builder) {
-        return std::unique_ptr<InvertedIndexWriter>(new InvertedIndexWriter(
-            std::make_unique<Impl>(config, std::move(builder))));
-    }
 
     static const Impl&
     Get(const InvertedIndexWriter& writer) noexcept {

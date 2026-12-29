@@ -228,7 +228,7 @@ InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
     return avocet::internal::Capture([&] {
         internal::CheckCancelled(context);
         auto searcher = impl_->backend->CreateSearcher(context, config);
-        return InvertedSearcher<Key>::Impl::Wrap(
+        return InvertedSearcher<Key>::Impl::FromBackend(
             this->shared_from_this(), std::move(searcher), context);
     });
 }
@@ -245,7 +245,10 @@ InvertedIndexWriter<Key>::Create(const InvertedBuildConfig& config) noexcept {
                                        "Avocet positions require Utf8 keys");
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        return Impl::Wrap(config, backend->CreateBuilder(config));
+        auto impl =
+            std::make_unique<Impl>(config, backend->CreateBuilder(config));
+        return std::unique_ptr<InvertedIndexWriter>(
+            new InvertedIndexWriter(std::move(impl)));
     });
 }
 
@@ -276,7 +279,7 @@ OpenIndex(inverted::StorageSource input,
                 *validity_source, info.row_count, context);
         auto opened = backend->Open(std::move(source), config, context);
         internal::CheckCancelled(context);
-        return InvertedIndex<Key>::Impl::Wrap(
+        return InvertedIndex<Key>::Impl::FromBackend(
             std::move(opened), info.row_count, std::move(validity));
     } catch (...) {
         return internal::CurrentFailure();
@@ -311,7 +314,7 @@ OpenIndexAsync(inverted::StorageSource input,
         auto opened = co_await backend->OpenAsync(
             std::move(source), std::move(config), context);
         internal::CheckSearchCancellation(context, token);
-        co_return InvertedIndex<Key>::Impl::Wrap(
+        co_return InvertedIndex<Key>::Impl::FromBackend(
             std::move(opened), info.row_count, std::move(validity));
     } catch (...) {
         co_return avocet::internal::CurrentFailure();

@@ -94,7 +94,7 @@ class RecordingIndex final : public inverted::BackendIndex<Key> {
 template <ScalarKey Key>
 std::shared_ptr<InvertedIndex<Key>>
 WrapRecordingIndex(IndexState& state) {
-    return InvertedIndex<Key>::Impl::Wrap(
+    return InvertedIndex<Key>::Impl::FromBackend(
         std::make_shared<RecordingIndex<Key>>(state), state.documents, nullptr);
 }
 

@@ -12,15 +12,18 @@ using Family = InvertedIndex<int64_t>;
 
 TEST(InvertedMetadata, EmptyIndexPreservesRequestedPositionMode) {
     for (bool positioned : {false, true}) {
-        RecordingState state;
-        auto writer_owner = MakeWriter<Utf8>(
-            {.row_count = 0, .with_positions = positioned}, state);
+        auto state = StartRecording<Utf8>();
+        auto writer_owner =
+            InvertedIndexWriter<Utf8>::Create({.row_count = 0,
+                                               .with_positions = positioned,
+                                               .options = kOptions})
+                .value();
         auto& writer = *writer_owner;
         writer.Finish(nullptr).value();
         for (bool reported : {false, true}) {
-            state.position_format.reset();
+            state->position_format.reset();
             if (reported)
-                state.position_format =
+                state->position_format =
                     internal::ComponentFormat{"test.positions", 1};
             auto metadata = DescribeBuild(writer);
             if (reported != positioned) {

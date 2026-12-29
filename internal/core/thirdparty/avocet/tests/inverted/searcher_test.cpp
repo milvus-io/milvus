@@ -139,7 +139,8 @@ struct CountingIndex final : inverted::BackendIndex<Key> {
 std::shared_ptr<InvertedIndex<int64_t>>
 WrapFailureIndex(std::shared_ptr<FailureIndex> backend) {
     const auto rows = static_cast<uint64_t>(backend->rows);
-    return InvertedIndex<int64_t>::Impl::Wrap(std::move(backend), rows, nullptr);
+    return InvertedIndex<int64_t>::Impl::FromBackend(
+        std::move(backend), rows, nullptr);
 }
 
 TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
@@ -257,7 +258,7 @@ TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
 
 TEST(InvertedSearcher, RejectsUnsupportedQueriesBeforeDispatch) {
     int calls = 0;
-    auto index = InvertedIndex<Utf8>::Impl::Wrap(
+    auto index = InvertedIndex<Utf8>::Impl::FromBackend(
         std::make_shared<CountingIndex<Utf8>>(calls), 0, nullptr);
     auto searcher = index->CreateSearcher(nullptr).value();
     const std::array<std::string_view, 2> terms{"red", "fox"};
@@ -289,7 +290,7 @@ TEST(InvertedSearcher, RejectsUnsupportedQueriesBeforeDispatch) {
 
 TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {
     int utf8_calls = 0;
-    auto utf8_index = InvertedIndex<Utf8>::Impl::Wrap(
+    auto utf8_index = InvertedIndex<Utf8>::Impl::FromBackend(
         std::make_shared<CountingIndex<Utf8>>(utf8_calls), 0, nullptr);
     auto utf8 = utf8_index->CreateSearcher(nullptr).value();
 
@@ -335,7 +336,7 @@ TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {
 
     // Bytes queries permit arbitrary binary payloads except in PrefixedUtf8Pattern suffix.
     int bytes_calls = 0;
-    auto bytes_index = InvertedIndex<Bytes>::Impl::Wrap(
+    auto bytes_index = InvertedIndex<Bytes>::Impl::FromBackend(
         std::make_shared<CountingIndex<Bytes>>(bytes_calls), 0, nullptr);
     auto bytes = bytes_index->CreateSearcher(nullptr).value();
     EXPECT_TRUE(bytes->Search(Pattern{PatternKind::Prefix, "\xff"},

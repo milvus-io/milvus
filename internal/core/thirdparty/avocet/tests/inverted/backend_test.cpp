@@ -190,7 +190,7 @@ TEST(InvertedBackend, DirectoryCodecIsPendingInTheApplicationArchive) {
                 Status(ErrorCode::Unexpected, "write"));
         }
     };
-    auto state = StartRecording<int64_t>();
+    StartRecording<int64_t>();
     auto dir = std::make_shared<Directory>();
     LoadConfig config{.options = kOptions};
     ExpectNativeCode(Family::Open(dir, config, nullptr),
@@ -198,7 +198,8 @@ TEST(InvertedBackend, DirectoryCodecIsPendingInTheApplicationArchive) {
     ExpectNativeCode(
         folly::coro::blockingWait(Family::OpenAsync(dir, config, nullptr)),
         milvus::NotImplemented);
-    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
     auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     ExpectNativeCode(writer.WriteTo(*dir, nullptr), milvus::NotImplemented);

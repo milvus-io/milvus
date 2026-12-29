@@ -329,7 +329,7 @@ InvertedIndexWriter<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
                 "Cannot consume an Avocet build during serialization");
         auto built = std::move(impl_->built);
         auto validity = std::move(impl_->validity);
-        return InvertedIndex<Key>::Impl::Wrap(
+        return InvertedIndex<Key>::Impl::FromBackend(
             std::move(*built).OpenBuilt(context),
             impl_->expected_rows,
             std::move(validity));

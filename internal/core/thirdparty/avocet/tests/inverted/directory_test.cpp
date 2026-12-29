@@ -154,7 +154,8 @@ EmitPayload(const inverted::ComponentSink& sink) {
 
 TEST(Directory, SameBuildAndBackendAcrossLayouts) {
     auto state = StartRecording<int64_t>();
-    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
     auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     state->emit = EmitPayload;
@@ -211,11 +212,12 @@ TEST(Directory, SameBuildAndBackendAcrossLayouts) {
 }
 
 TEST(Directory, RejectsEmptyAndMixedFileMetadataBeforeDescribe) {
-    RecordingState state;
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto state = StartRecording<int64_t>();
+    auto writer =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
     writer->Finish(nullptr).value();
     int calls = 0;
-    state.on_describe = [&] {
+    state->on_describe = [&] {
         ++calls;
         UnusedDirectory output;
         ExpectNativeCode(writer->WriteTo(output, nullptr),
@@ -235,12 +237,14 @@ TEST(Directory, RejectsEmptyAndMixedFileMetadataBeforeDescribe) {
     auto metadata = DescribeBuild(*writer, files).value();
     EXPECT_EQ(metadata.at("avocet.file"), "encrypted.v1");
     EXPECT_EQ(calls, 3);
+    state->on_describe = {};
     EXPECT_TRUE(std::move(*writer).IntoIndex(nullptr));
 }
 
 TEST(Directory, FailedAndCancelledSinksPreserveTheFinishedBuild) {
     auto state = StartRecording<int64_t>();
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
     writer->Finish(nullptr).value();
     state->emit = EmitPayload;
 
@@ -279,7 +283,7 @@ TEST(Directory, FailedAndCancelledSinksPreserveTheFinishedBuild) {
 }
 
 TEST(Directory, PreflightAndLookupFailures) {
-    auto state = StartRecording<int64_t>();
+    StartRecording<int64_t>();
     const LoadConfig config{.options = kOptions};
     Family::DirectorySource missing;
     ExpectNativeCode(Family::Open(missing, config, nullptr),
@@ -301,7 +305,8 @@ TEST(Directory, PreflightAndLookupFailures) {
         folly::coro::blockingWait(Family::OpenAsync(dir, config, &ctx)),
         milvus::FollyCancel);
     UnusedDirectory output;
-    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner =
+        Family::Writer::Create({.row_count = 0, .options = kOptions}).value();
     auto& writer = *writer_owner;
     ExpectNativeCode(writer.WriteTo(output, nullptr), milvus::UnexpectedError);
     writer.Finish(nullptr).value();

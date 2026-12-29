@@ -13,7 +13,6 @@
 
 #include "avocet/inverted/backend.h"
 #include "common/EasyAssert.h"
-#include "inverted/writer.h"
 #include "recording_index.h"
 
 namespace avocet::test {
@@ -137,13 +136,6 @@ class RecordingBuilder final : public inverted::Builder<Key> {
  private:
     RecordingState& state_;
 };
-
-template <ScalarKey Key>
-std::unique_ptr<InvertedIndexWriter<Key>>
-MakeWriter(const InvertedBuildConfig& config, RecordingState& state) {
-    return InvertedIndexWriter<Key>::Impl::Wrap(
-        config, std::make_unique<RecordingBuilder<Key>>(config, state));
-}
 
 template <ScalarKey Key>
 class RecordingBackend final : public inverted::Backend<Key> {

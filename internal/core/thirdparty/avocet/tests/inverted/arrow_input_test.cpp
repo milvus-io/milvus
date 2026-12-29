@@ -52,19 +52,22 @@ TEST(InvertedArrowInput, CancellableValidationKeepsUtf8Boundaries) {
             *Array<arrow::Int32Builder, int32_t>({0, 1}), *tokens));
     };
     for (bool positioned : {false, true}) {
-        RecordingState state;
-        auto writer_owner = MakeWriter<Utf8>(
-            {.row_count = 1, .with_positions = positioned}, state);
+        auto state = StartRecording<Utf8>();
+        auto writer_owner =
+            InvertedIndexWriter<Utf8>::Create({.row_count = 1,
+                                               .with_positions = positioned,
+                                               .options = kOptions})
+                .value();
         auto& writer = *writer_owner;
         for (const auto& text : {prefix + "\xf0\x9f", valid + "\xff"}) {
             auto bad = writer.AddRows(*make_rows(text, positioned), &context);
             ASSERT_FALSE(bad);
             EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
         }
-        EXPECT_TRUE(state.calls.empty());
+        EXPECT_EQ(state->calls, (std::vector<std::string>{"builder"}));
         auto rows = make_rows(valid, positioned);
         ASSERT_TRUE(writer.AddRows(*rows, &context));
-        EXPECT_EQ(state.last_rows, rows->data());
+        EXPECT_EQ(state->last_rows, rows->data());
     }
 }
 
@@ -72,8 +75,9 @@ TEST(InvertedArrowInput, CancellableValidationChecksOffsetsAndNullCounts) {
     folly::CancellationSource source;
     milvus::OpContext context;
     context.cancellation_token = source.getToken();
-    RecordingState state;
-    auto writer_owner = MakeWriter<Bytes>({.row_count = 3}, state);
+    auto state = StartRecording<Bytes>();
+    auto writer_owner =
+        InvertedIndexWriter<Bytes>::Create({.row_count = 3}).value();
     auto& writer = *writer_owner;
     auto input = Array<arrow::BinaryBuilder, std::string>({"a", "b", "c"});
     auto offsets = input->data()->Copy();
@@ -86,7 +90,7 @@ TEST(InvertedArrowInput, CancellableValidationChecksOffsetsAndNullCounts) {
         ASSERT_FALSE(bad);
         EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
     }
-    EXPECT_TRUE(state.calls.empty());
+    EXPECT_EQ(state->calls, (std::vector<std::string>{"builder"}));
     EXPECT_TRUE(writer.AddRows(*input, &context));
 }
 
