@@ -345,7 +345,7 @@ that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
 
 Lindera can also load a registered system dictionary. For example, register
-`builtin://lindera/ipadic/2.7.0-20070801` as `ja_ipadic` with `AddFileResource`,
+`lindera:ipadic:2.7.0-20070801` as `ja_ipadic` with `AddFileResource`,
 then set `dict_kind` to `ipadic` and `system_resource` to
 `{"type":"remote","resource_name":"ja_ipadic"}`.
 The node builds the dictionary once per cold resource cache from the verified
@@ -355,11 +355,15 @@ public download. A separate `user_dict` reference still works. See the
 
 Sudachi and Kiwi use preinstalled system data under the same root unless
 `system_resource` references a registered archive. For managed data, an
-administrator calls `AddFileResource` with `builtin://sudachi/20261015` or
-`builtin://kiwi/0.26.0`. RootCoord fetches and verifies the pinned archive,
+administrator calls `AddFileResource` with `sudachi:20261015` or
+`kiwi:0.26.0`. RootCoord fetches and verifies the pinned archive,
 then registers its Milvus storage path. The operator settings
 `function.analyzer.sudachi.download_urls` and `function.analyzer.kiwi.download_urls`
-select HTTPS mirrors for that step only. Analyzer construction and recovery
+select HTTPS mirrors for the shipped versions. Operators can add a compatible
+[version in milvus.yaml](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#add-a-compatible-dictionary-version).
+Preserve each version's unique filename and digest while its schemas exist.
+An administrator can also register that filename from the FileResource
+source root. Analyzer construction and recovery
 use FileResource distribution and unpack the data under the resource ID.
 Growing segments pin resources for their encoding schema. Query read schemas
 pin resources separately because a lazy schema change can add a text writer

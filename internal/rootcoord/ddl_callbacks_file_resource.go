@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 
@@ -55,12 +54,13 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 	// Builtin URIs are registration inputs only. Persist the resolved storage
 	// path so replay and consumers use the ordinary FileResource flow.
 	resourcePath := req.GetPath()
-	builtin := strings.HasPrefix(resourcePath, "builtin://")
-	if builtin {
-		resourcePath, err = fileresource.ResolveBuiltinSource(c.storage, req.GetPath())
+	var builtin *fileresource.BuiltinSource
+	if fileresource.IsBuiltinSource(resourcePath) {
+		builtin, err = fileresource.NewBuiltinSource(c.storage, resourcePath)
 		if err != nil {
 			return err
 		}
+		resourcePath = builtin.Path()
 	}
 
 	// Keep the read bound and its final check consistent across the unlocked I/O.
@@ -71,7 +71,7 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 	for {
 		resource := c.meta.FindFileResource(ctx, req.GetName())
 		// Unchanged ordinary registrations retain their original admission policy.
-		if !builtin && (resource == nil || resource.GetPath() != resourcePath) {
+		if builtin == nil && (resource == nil || resource.GetPath() != resourcePath) {
 			resourcePath, err = fileresource.RestrictSource(c.storage).ResolvePath(resourcePath)
 			if err != nil {
 				return err
@@ -82,11 +82,11 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		}
 		// Repeating a builtin request can restore a missing archive. Always
 		// apply the current limit, as the name may be dropped while unlocked.
-		if !prepared && (builtin || resource == nil) {
+		if !prepared && (builtin != nil || resource == nil) {
 			broadcaster.Close()
 			broadcaster = nil
-			if builtin {
-				err = fileresource.PrepareBuiltinSource(ctx, c.storage, req.GetPath(), maxFileSize)
+			if builtin != nil {
+				err = builtin.Prepare(ctx, maxFileSize)
 			} else {
 				size, err = c.fileResourceAdmissionSize(ctx, resourcePath, maxFileSize)
 			}

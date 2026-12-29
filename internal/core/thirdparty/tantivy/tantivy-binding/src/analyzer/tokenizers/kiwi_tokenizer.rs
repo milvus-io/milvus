@@ -77,7 +77,7 @@ pub(super) const MODEL_FILES: &[(&str, u64, &str)] = &[
     ),
 ];
 
-fn verify_model(dir: &Path) -> Result<()> {
+fn verify_model(dir: &Path, configured: bool) -> Result<()> {
     for &(name, size, expected) in MODEL_FILES {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -90,14 +90,20 @@ fn verify_model(dir: &Path) -> Result<()> {
             |_| InternalError(format!("cannot read Kiwi {VERSION} model file {name}"));
         let mut file = options.open(dir.join(name)).map_err(unavailable)?;
         let metadata = file.metadata().map_err(unavailable)?;
-        if !metadata.is_file() || metadata.len() != size {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > 1 << 30
+            || (!configured && metadata.len() != size)
+        {
             return Err(InternalError(format!(
                 "invalid Kiwi {VERSION} model file {name}"
             )));
         }
         let mut digest = Sha256::new();
         std::io::copy(&mut file, &mut digest).map_err(unavailable)?;
-        if format!("{:x}", digest.finalize()) != expected {
+        if configured {
+            super::morphology_assets::verify_configured_digest(dir, name, &digest.finalize())?;
+        } else if format!("{:x}", digest.finalize()) != expected {
             return Err(InternalError(format!(
                 "Kiwi {VERSION} model checksum mismatch for {name}"
             )));
@@ -251,9 +257,9 @@ impl Analysis<'_> {
 }
 
 impl Model {
-    fn open(library: &Path, model: &Path) -> Result<Self> {
+    fn open(library: &Path, model: &Path, configured: bool) -> Result<Self> {
         let api = Api::load(library)?;
-        verify_model(model)?;
+        verify_model(model, configured)?;
         let dir = CString::new(model.as_os_str().as_encoded_bytes())
             .map_err(|_| InternalError("Kiwi model path contains NUL".into()))?;
         const BUILD_DEFAULT: c_int = 15;
@@ -283,7 +289,7 @@ impl KiwiTokenizer {
                     "{LIB_ENV} must point to the Kiwi {VERSION} library"
                 ))
             })?;
-        let dir = super::morphology_assets::KIWI.resolve(
+        let (dir, configured) = super::morphology_assets::KIWI.resolve(
             params,
             helper,
             || resource_dir("kiwi", VERSION),
@@ -291,8 +297,8 @@ impl KiwiTokenizer {
             verify_model,
         )?;
         let model = match params.and_then(|p| p.get("user_dictionary")) {
-            Some(value) => user_dictionary::load(&library, &dir, value, helper)?,
-            None => Self::shared_model(&library, &dir)?,
+            Some(value) => user_dictionary::load(&library, &dir, configured, value, helper)?,
+            None => Self::shared_model(&library, &dir, configured)?,
         };
         Ok(Self {
             model,
@@ -300,7 +306,7 @@ impl KiwiTokenizer {
         })
     }
 
-    fn shared_model(library: &Path, dir: &Path) -> Result<Arc<Model>> {
+    fn shared_model(library: &Path, dir: &Path, configured: bool) -> Result<Arc<Model>> {
         // One operator-selected installation per process. Serialize cold
         // initialization only; retries remain possible after a load failure.
         static CACHE: Mutex<Option<(PathBuf, PathBuf, Arc<Model>)>> = Mutex::new(None);
@@ -312,7 +318,7 @@ impl KiwiTokenizer {
                 return Ok(Arc::clone(model));
             }
         }
-        let model = Arc::new(Model::open(library, dir)?);
+        let model = Arc::new(Model::open(library, dir, configured)?);
         *cache = Some((library.to_owned(), dir.to_owned(), Arc::clone(&model)));
         Ok(model)
     }
@@ -527,7 +533,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(verify_model(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
+            matches!(verify_model(Path::new("/missing-kiwi-installation-test"), false), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
         );
     }
 
@@ -537,7 +543,7 @@ mod tests {
         let lib = PathBuf::from(std::env::var_os(LIB_ENV).unwrap());
         let dir = PathBuf::from(std::env::var_os("MILVUS_KIWI_TEST_MODEL").unwrap());
         let make = |params: Value| KiwiTokenizer {
-            model: KiwiTokenizer::shared_model(&lib, &dir).unwrap(),
+            model: KiwiTokenizer::shared_model(&lib, &dir, false).unwrap(),
             options: Arc::new(Options::parse(params.as_object()).unwrap()),
         };
         let filtered = make(json!({}));

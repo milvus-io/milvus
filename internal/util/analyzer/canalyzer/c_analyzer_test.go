@@ -374,7 +374,9 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	previousPolicy := params.FunctionCfg.AnalyzerOnError.SwapTempValue("empty")
 	defer params.FunctionCfg.AnalyzerOnError.SwapTempValue(previousPolicy)
 
-	options := BuildRuntimeOptions()
+	options, err := BuildRuntimeOptions()
+	require.NoError(t, err)
+	require.Empty(t, options["dictionary_versions"])
 	assert.Equal(t, "empty", options["on_error"])
 	assert.Equal(t, params.TLSAllowedPath.GetValue(), options["tls_allowed_path"])
 	assert.Equal(t, localResourcePath, options[DefaultDictPathKey])
@@ -387,6 +389,37 @@ func TestBuildRuntimeOptions(t *testing.T) {
 		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz"}},
 		buildLinderaDownloadURLs(map[string]string{".ipadic": "http://a.test/ipadic.tar.gz"}),
 	)
+}
+
+func TestBuildRuntimeOptionsDictionaryVersions(t *testing.T) {
+	cfg := paramtable.Get()
+	const key = "function.analyzer.dictionary_versions.lindera.ko-dic.2.2.0."
+	digest := strings.Repeat("ab", 32)
+	group := map[string]string{
+		key + "filename": "mecab-2.2.0.tar.gz",
+		key + "size":     "1234",
+		key + "sha256":   digest,
+		key + "url":      "https://example.test/archive?token=private",
+	}
+	t.Cleanup(func() {
+		for k := range group {
+			cfg.Reset(k)
+		}
+	})
+	require.NoError(t, cfg.SaveGroup(group))
+	opts, err := BuildRuntimeOptions()
+	require.NoError(t, err)
+	data, err := json.Marshal(opts["dictionary_versions"])
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`{"mecab-2.2.0.tar.gz":{"kind":"lindera:ko-dic","size":1234,"sha256":%q}}`, digest), string(data))
+	all, err := json.Marshal(opts)
+	require.NoError(t, err)
+	require.NotContains(t, string(all), "token=private")
+
+	require.NoError(t, cfg.SaveGroup(map[string]string{key + "size": "-1"}))
+	opts, err = BuildRuntimeOptions()
+	require.Error(t, err)
+	require.Nil(t, opts)
 }
 
 func testAnalyzerDictionaryFiles(t *testing.T) {

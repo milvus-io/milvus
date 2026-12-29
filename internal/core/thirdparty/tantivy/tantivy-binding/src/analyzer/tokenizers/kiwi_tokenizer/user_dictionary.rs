@@ -155,9 +155,9 @@ impl Drop for Builder<'_> {
     }
 }
 
-fn build(library: &Path, dir: &Path, words: &[Word]) -> Result<Model> {
+fn build(library: &Path, dir: &Path, configured: bool, words: &[Word]) -> Result<Model> {
     let api = Api::load(library)?;
-    verify_model(dir)?;
+    verify_model(dir, configured)?;
     let path = CString::new(dir.as_os_str().as_encoded_bytes())
         .map_err(|_| InternalError("Kiwi model path contains NUL".into()))?;
     // SAFETY: Api::load verified the 0.26.0 ABI. Resolve all symbols before
@@ -226,6 +226,7 @@ struct Entry {
 pub(super) fn load(
     library: &Path,
     dir: &Path,
+    configured: bool,
     value: &Value,
     helper: &mut FileResourcePathHelper,
 ) -> Result<Arc<Model>> {
@@ -254,7 +255,7 @@ pub(super) fn load(
     let model = match hit {
         Some(model) => model,
         None => {
-            let model = Arc::new(build(library, dir, &words)?);
+            let model = Arc::new(build(library, dir, configured, &words)?);
             entries.push(Entry {
                 library: library.to_owned(),
                 dir: dir.to_owned(),
@@ -368,8 +369,8 @@ mod tests {
         assert_eq!(validate_analyzer(&remote, &info).unwrap(), [73]);
         let lib = PathBuf::from(std::env::var_os(super::super::LIB_ENV).unwrap());
         let mut helper = FileResourcePathHelper::from_json(&info, true).unwrap();
-        let from_file = load(&lib, &dir, &resource, &mut helper).unwrap();
-        let from_list = load(&lib, &dir, &json!([original]), &mut helper).unwrap();
+        let from_file = load(&lib, &dir, false, &resource, &mut helper).unwrap();
+        let from_list = load(&lib, &dir, false, &json!([original]), &mut helper).unwrap();
         assert!(Arc::ptr_eq(&from_file, &from_list));
         check_index_with_resources(&remote, &info, original, original);
         let mut registered = create_analyzer(&remote, &info).unwrap().clone();

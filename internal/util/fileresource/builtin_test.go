@@ -52,19 +52,23 @@ func TestBuiltinSourceURIs(t *testing.T) {
 		"builtin://lindera/ko-dic/2.1.1-20180720":         "mecab-ko-dic-2.1.1-20180720.tar.gz",
 		"builtin://lindera/cc-cedict/0.1.0-20200409":      "CC-CEDICT-MeCab-0.1.0-20200409.tar.gz",
 	} {
-		dst, err := ResolveBuiltinSource(cm, uri)
-		require.NoError(t, err)
-		require.Equal(t, "objects/file_resource/builtin/"+file, dst)
-		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 1), merr.ErrParameterTooLarge)
+		short := strings.ReplaceAll(strings.TrimPrefix(uri, "builtin://"), "/", ":")
+		for _, selector := range []string{uri, short} {
+			require.True(t, IsBuiltinSource(selector))
+			source, err := NewBuiltinSource(cm, selector)
+			require.NoError(t, err)
+			require.Equal(t, "objects/file_resource/builtin/"+file, source.Path())
+			require.ErrorIs(t, source.Prepare(t.Context(), 1), merr.ErrParameterTooLarge)
+		}
 	}
 	for _, uri := range []string{
 		"https://example.com/file", "builtin://kiwi/latest", "builtin://kiwi/0.26.0?url=x", "builtin://sudachi/20261015/..",
 		"builtin://lindera/ipadic/latest", "builtin://lindera/ko_dic/2.1.1-20180720",
 		"builtin://lindera/cc-cedict/0.1.0-20200409?url=x", "builtin://lindera/unidic/2.1.2/..",
+		"sudachi:latest", "kiwi:0.26.0?url=x", "lindera:ipadic:2/3", "builtin://kiwi:0.26.0",
 	} {
-		_, err := ResolveBuiltinSource(cm, uri)
+		_, err := NewBuiltinSource(cm, uri)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		require.ErrorIs(t, PrepareBuiltinSource(t.Context(), cm, uri, 0), merr.ErrParameterInvalid)
 	}
 	setting := &paramtable.Get().FunctionCfg.KiwiDownloadURLs
 	old := setting.SwapTempValue("https://first.invalid/a, https://second.invalid/b")
@@ -72,6 +76,73 @@ func TestBuiltinSourceURIs(t *testing.T) {
 	a, err := lookupBuiltin("builtin://kiwi/0.26.0")
 	require.NoError(t, err)
 	require.Equal(t, []string{"https://first.invalid/a", "https://second.invalid/b"}, a.urls)
+}
+
+func TestConfiguredDictionaryRegistration(t *testing.T) {
+	root := t.TempDir()
+	setSourceRoot(t, root)
+	cm := storage.NewLocalChunkManager()
+	cfg := paramtable.Get()
+	const prefix = "function.analyzer.dictionary_versions.kiwi.0.27.1."
+	group := map[string]string{
+		prefix + "filename": "model-0.27.1.tgz",
+		prefix + "size":     "4",
+		prefix + "sha256":   testArchive().digest,
+	}
+	t.Cleanup(func() {
+		for key := range group {
+			cfg.Reset(key)
+		}
+	})
+	require.NoError(t, cfg.SaveGroup(group))
+	const selector = "kiwi:0.27.1"
+	pinned, err := NewBuiltinSource(cm, selector)
+	require.NoError(t, err)
+	path := pinned.Path()
+	require.Equal(t, filepath.Join(root, "builtin", "model-0.27.1.tgz"), path)
+	require.False(t, IsBuiltinSource(path))
+	require.False(t, IsBuiltinSource("dictionaries/local.whl"))
+	require.Empty(t, pinned.archive.urls)
+	require.ErrorContains(t, pinned.Prepare(t.Context(), 4), "pre-stage")
+	require.NoError(t, os.WriteFile(path, []byte("data"), 0o600))
+	require.NoError(t, pinned.Prepare(t.Context(), 4))
+	require.ErrorIs(t, pinned.Prepare(t.Context(), 3), merr.ErrParameterTooLarge)
+
+	// Configuration can change while the DDL lock is released. The original
+	// registration must still verify the file it resolved before unlocking.
+	require.NoError(t, cfg.SaveGroup(map[string]string{
+		prefix + "filename": "other.tgz",
+		prefix + "sha256":   strings.Repeat("ab", 32),
+	}))
+	current, err := NewBuiltinSource(cm, selector)
+	require.NoError(t, err)
+	require.NotEqual(t, path, current.Path())
+	require.Equal(t, path, pinned.Path())
+	require.NoError(t, pinned.Prepare(t.Context(), 4))
+	require.NoFileExists(t, current.Path())
+
+	require.NoError(t, os.Remove(path))
+	group[prefix+"url"] = "http://mirror.test/model.tgz"
+	require.NoError(t, cfg.SaveGroup(group))
+	a, err := lookupBuiltin(selector)
+	require.NoError(t, err)
+	_, err = a.download(t.Context(), builtinTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, "http://mirror.test/model.tgz", req.URL.String())
+		return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"http://mirror.test/redirected"}}, Body: http.NoBody}, nil
+	}))
+	require.ErrorContains(t, err, "unexpected HTTP status")
+	err = a.prepare(t.Context(), RestrictSource(cm), 4, builtinTransport(func(*http.Request) (*http.Response, error) {
+		return builtinResponse("fake"), nil
+	}))
+	require.ErrorContains(t, err, "checksum mismatch")
+	require.NoFileExists(t, path)
+	require.NoError(t, a.prepare(t.Context(), RestrictSource(cm), 4, builtinTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "http://mirror.test/model.tgz" {
+			return nil, fmt.Errorf("unexpected mirror")
+		}
+		return builtinResponse("data"), nil
+	})))
+	require.FileExists(t, path)
 }
 
 func TestBuiltinLinderaMirrors(t *testing.T) {
@@ -153,8 +224,9 @@ func TestBuiltinSourceLocal(t *testing.T) {
 func TestBuiltinSourceAcquireAfterRestart(t *testing.T) {
 	setSourceRoot(t, t.TempDir())
 	cm := storage.NewLocalChunkManager()
-	dst, err := ResolveBuiltinSource(cm, "builtin://sudachi/20261015")
+	source, err := NewBuiltinSource(cm, "builtin://sudachi/20261015")
 	require.NoError(t, err)
+	dst := source.Path()
 	a := testArchive()
 	a.filename = filepath.Base(dst)
 	var requests atomic.Int32

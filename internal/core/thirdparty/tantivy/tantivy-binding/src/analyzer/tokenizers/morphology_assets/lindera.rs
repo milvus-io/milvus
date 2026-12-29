@@ -21,30 +21,35 @@ fn archive(kind: &DictionaryKind) -> Asset {
     // distinguishes separate resources with the same original filename.
     match kind {
         DictionaryKind::CcCedict => Asset {
+            kind: "lindera:cc-cedict",
             file_name: "CC-CEDICT-MeCab-0.1.0-20200409.tar.gz",
             cache_name: ".lindera-cc-cedict-0.42.4",
             bytes: 8_229_477,
             sha256: "ed3cf9e3ec8a80647f0ec783dc09dad43b8ccad2e994f5eab6ff13a41d0916c8",
         },
         DictionaryKind::IPADIC => Asset {
+            kind: "lindera:ipadic",
             file_name: "mecab-ipadic-2.7.0-20070801.tar.gz",
             cache_name: ".lindera-ipadic-0.42.4",
             bytes: 12_240_922,
             sha256: "099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550",
         },
         DictionaryKind::IPADICNEologd => Asset {
+            kind: "lindera:ipadic-neologd",
             file_name: "mecab-ipadic-neologd-0.0.7-20200820.tar.gz",
             cache_name: ".lindera-ipadic-neologd-0.42.4",
             bytes: 83_748_006,
             sha256: "d55c02c204932858b179050554276a33364a9deffe15380ce7ac53edeb6a8ea2",
         },
         DictionaryKind::KoDic => Asset {
+            kind: "lindera:ko-dic",
             file_name: "mecab-ko-dic-2.1.1-20180720.tar.gz",
             cache_name: ".lindera-ko-dic-0.42.4",
             bytes: 49_767_335,
             sha256: "702ced21c6167e9d9aebc674ab5ee54af58d4443975f2940d37d0567c020591a",
         },
         DictionaryKind::UniDic => Asset {
+            kind: "lindera:unidic",
             file_name: "unidic-mecab-2.1.2.tar.gz",
             cache_name: ".lindera-unidic-0.42.4",
             bytes: 140_515_741,
@@ -60,19 +65,30 @@ pub(in crate::analyzer::tokenizers) fn load_lindera(
 ) -> Result<Arc<Dictionary>> {
     let asset = archive(kind);
     // Bind before looking in the cache so validation always records the ID.
-    let (source, dir) = asset.bind(reference, helper)?;
-    let key = (kind.as_str().to_owned(), Some(dir.clone()));
+    let bound = asset.bind(reference, helper)?;
+    let key = (kind.as_str().to_owned(), Some(bound.dir.clone()));
     cached_dictionary(key, || {
-        load_or_install(&dir, load_built, |stage| {
+        load_or_install(&bound.dir, load_built, |stage| {
             let input = tempfile::tempdir_in(stage)?;
-            let file = asset.snapshot(&source, stage)?;
-            let root = asset.file_name.trim_end_matches(".tar.gz");
+            let file = bound.snapshot(stage)?;
+            let root = bound
+                .source
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".tar.gz"))
+                .ok_or_else(|| InternalError("invalid Lindera archive name".into()))?;
             unpack_sources(file, root, input.path())?;
-            resolve_builder(kind.clone())
-                .and_then(|builder| builder.build_dictionary(input.path(), stage))
-                .map_err(|_| {
-                    InternalError(format!("cannot build Lindera {} dictionary", kind.as_str()))
-                })?;
+            // An administrator-supplied version can still be incompatible
+            // with the builder, which indexes some definition fields directly.
+            std::panic::catch_unwind(|| {
+                resolve_builder(kind.clone())
+                    .and_then(|builder| builder.build_dictionary(input.path(), stage))
+            })
+            .ok()
+            .and_then(std::result::Result::ok)
+            .ok_or_else(|| {
+                InternalError(format!("cannot build Lindera {} dictionary", kind.as_str()))
+            })?;
             fs::write(stage.join("built.sha256"), built_digest(stage)?)?;
             Ok(())
         })

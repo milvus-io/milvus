@@ -360,22 +360,22 @@ func TestFileResourceBuiltinRegistration(t *testing.T) {
 	const uri = "builtin://sudachi/20261015"
 	req := &milvuspb.AddFileResourceRequest{Name: "dictionary", Path: uri}
 	preparations := 0
-	patch := mockey.Mock(fileresource.PrepareBuiltinSource).
-		To(func(_ context.Context, manager storage.ChunkManager, source string, limit int64) error {
+	patch := mockey.Mock((*fileresource.BuiltinSource).Prepare).
+		To(func(source *fileresource.BuiltinSource, _ context.Context, limit int64) error {
 			// Each completed request releases two guards. This one must
 			// release its first guard before preparing the source.
 			api.AssertNumberOfCalls(t, "Close", 2*preparations+1)
 			preparations++
-			require.Same(t, cm, manager)
-			require.Equal(t, uri, source)
+			require.Equal(t, "dict/builtin/sudachidict_core-20261015-py3-none-any.whl", source.Path())
 			require.Equal(t, int64(128<<20), limit)
 			return nil
 		}).Build()
 	defer patch.UnPatch()
 
-	for range 2 {
+	for _, selector := range []string{uri, "sudachi:20261015"} {
+		req.Path = selector
 		require.NoError(t, merr.CheckRPCCall(core.AddFileResource(ctx, req)))
-		require.Equal(t, uri, req.GetPath())
+		require.Equal(t, selector, req.GetPath())
 		resource := meta.FindFileResource(ctx, req.GetName())
 		require.Equal(t, int64(123), resource.GetId())
 		require.Equal(t, "dict/builtin/sudachidict_core-20261015-py3-none-any.whl", resource.GetPath())
@@ -406,9 +406,9 @@ func TestFileResourceBuiltinPreparationRechecksName(t *testing.T) {
 	core := newTestCore(withMeta(meta), withStorage(mock_storage.NewMockChunkManager(t)))
 	api := mockFileResourceBroadcast(t, core)
 	req := &milvuspb.AddFileResourceRequest{Name: other.Name, Path: "builtin://kiwi/0.26.0"}
-	patch := mockey.Mock(fileresource.PrepareBuiltinSource).
-		To(func(downloadCtx context.Context, _ storage.ChunkManager, source string, _ int64) error {
-			require.Equal(t, req.GetPath(), source)
+	patch := mockey.Mock((*fileresource.BuiltinSource).Prepare).
+		To(func(source *fileresource.BuiltinSource, downloadCtx context.Context, _ int64) error {
+			require.Equal(t, "dict/builtin/kiwi_model_v0.26.0_base.tgz", source.Path())
 			if ctx.Err() == nil {
 				cancel()
 				return downloadCtx.Err()

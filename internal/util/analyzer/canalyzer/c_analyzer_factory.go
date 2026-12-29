@@ -33,6 +33,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/util/analyzer/dictconfig"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/pkg/v3/config"
@@ -76,16 +77,25 @@ func InitOptions() error {
 	return nil
 }
 
-func BuildRuntimeOptions() map[string]any {
+func BuildRuntimeOptions() (map[string]any, error) {
 	cfg := paramtable.Get()
-	return map[string]any{
-		LinderaDictURLKey:  buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
-		DefaultDictPathKey: cfg.FunctionCfg.LocalResourcePath.GetValue(),
-		"tls_allowed_path": cfg.TLSAllowedPath.GetValue(),
-		"max_dict_size":    cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
-		"on_error":         cfg.FunctionCfg.AnalyzerOnError.GetValue(),
-		ResourcePathKey:    pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
+	versions, err := dictconfig.Parse(cfg.FunctionCfg.DictionaryVersions.GetValue())
+	if err != nil {
+		return nil, err
 	}
+	archives := make(map[string]dictconfig.Metadata, len(versions))
+	for _, version := range versions {
+		archives[version.Filename] = version.Metadata
+	}
+	return map[string]any{
+		"dictionary_versions": archives,
+		LinderaDictURLKey:     buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
+		DefaultDictPathKey:    cfg.FunctionCfg.LocalResourcePath.GetValue(),
+		"tls_allowed_path":    cfg.TLSAllowedPath.GetValue(),
+		"max_dict_size":       cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
+		"on_error":            cfg.FunctionCfg.AnalyzerOnError.GetValue(),
+		ResourcePathKey:       pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
+	}, nil
 }
 
 func buildLinderaDownloadURLs(values map[string]string) map[string][]string {
@@ -97,7 +107,11 @@ func buildLinderaDownloadURLs(values map[string]string) map[string][]string {
 }
 
 func updateParams() error {
-	bytes, err := json.Marshal(BuildRuntimeOptions())
+	options, err := BuildRuntimeOptions()
+	if err != nil {
+		return err
+	}
+	bytes, err := json.Marshal(options)
 	if err != nil {
 		return err
 	}

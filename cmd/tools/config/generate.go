@@ -84,6 +84,11 @@ func collectRecursive(params *paramtable.ComponentParam, data *[]DocContent, val
 			item := subVal.Interface().(paramtable.ParamGroup)
 			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.KeyPrefix), mlog.String("variable", val.Type().Field(j).Name))
 			refreshable := tag.Get("refreshable")
+			// Document operator-defined sensitive groups without exporting their values.
+			if item.Export && item.Sensitive && item.Doc != "" {
+				*data = append(*data, DocContent{strings.TrimSuffix(item.KeyPrefix, "."), "{}", item.Version, refreshable, true, item.Doc})
+				continue
+			}
 
 			// Sort group items to stablize the output order
 			m := item.GetValue()

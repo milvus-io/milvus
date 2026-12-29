@@ -25,12 +25,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sys/unix"
 
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer/dictconfig"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -39,78 +41,93 @@ import (
 // The request selects an exact release, never a URL, filename or digest.
 // Keep these pins in sync with the native analyzer's archive verification.
 type builtinArchive struct {
-	filename string
-	size     int64
-	digest   string
-	urls     []string
+	filename  string
+	size      int64
+	digest    string
+	urls      []string
+	allowHTTP bool // Only operator-defined dictionary_versions may use HTTP.
 }
 
-func lookupBuiltin(uri string) (builtinArchive, error) {
+// IsBuiltinSource recognizes the reserved registration forms. Ordinary
+// FileResource paths still go through RestrictSource.
+func IsBuiltinSource(path string) bool {
+	return strings.HasPrefix(path, "builtin://") || strings.HasPrefix(path, "sudachi:") ||
+		strings.HasPrefix(path, "kiwi:") || strings.HasPrefix(path, "lindera:")
+}
+
+func lookupBuiltin(selector string) (builtinArchive, error) {
+	if path, ok := strings.CutPrefix(selector, "builtin://"); ok {
+		if strings.Contains(path, ":") {
+			return builtinArchive{}, merr.WrapErrParameterInvalidMsg("invalid built-in dictionary version")
+		}
+		selector = strings.ReplaceAll(path, "/", ":")
+	}
 	cfg := &paramtable.Get().FunctionCfg
-	var a builtinArchive
+	a, shipped := dictconfig.Shipped(selector)
+	if !shipped {
+		versions, err := dictconfig.Parse(cfg.DictionaryVersions.GetValue())
+		if err != nil {
+			return builtinArchive{}, err
+		}
+		configured, ok := versions[selector]
+		if !ok {
+			return builtinArchive{}, merr.WrapErrParameterInvalidMsg("unknown built-in file resource")
+		}
+		return builtinArchive{
+			filename: configured.Filename, size: configured.Size, digest: configured.SHA256,
+			urls: configured.URLs, allowHTTP: true,
+		}, nil
+	}
 	var official string
-	switch uri {
-	case "builtin://sudachi/20261015":
-		a = builtinArchive{
-			filename: "sudachidict_core-20261015-py3-none-any.whl",
-			size:     76_937_301,
-			digest:   "6d7774b518e64c88a0578975d569590b3dae3b3c834f166486aa611879ee9d98",
-			urls:     cfg.SudachiDownloadURLs.GetAsStrings(),
-		}
-		official = "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/" + a.filename
-	case "builtin://kiwi/0.26.0":
-		a = builtinArchive{
-			filename: "kiwi_model_v0.26.0_base.tgz",
-			size:     98_444_456,
-			digest:   "544210d3570ab29d7de1bc9b0f386a7bc1858c795a7ae0db7b0000671aabe198",
-			urls:     cfg.KiwiDownloadURLs.GetAsStrings(),
-		}
-		official = "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/" + a.filename
-	case "builtin://lindera/ipadic/2.7.0-20070801":
-		return linderaArchive("ipadic", "mecab-ipadic-2.7.0-20070801.tar.gz", 12_240_922,
-			"099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550"), nil
-	case "builtin://lindera/ipadic-neologd/0.0.7-20200820":
-		return linderaArchive("ipadic-neologd", "mecab-ipadic-neologd-0.0.7-20200820.tar.gz", 83_748_006,
-			"d55c02c204932858b179050554276a33364a9deffe15380ce7ac53edeb6a8ea2"), nil
-	case "builtin://lindera/unidic/2.1.2":
-		return linderaArchive("unidic", "unidic-mecab-2.1.2.tar.gz", 140_515_741,
-			"24ac75fe4e44d973b55e65847c35fa4aec2db7a41a07b49ca125146db9fc1189"), nil
-	case "builtin://lindera/ko-dic/2.1.1-20180720":
-		return linderaArchive("ko-dic", "mecab-ko-dic-2.1.1-20180720.tar.gz", 49_767_335,
-			"702ced21c6167e9d9aebc674ab5ee54af58d4443975f2940d37d0567c020591a"), nil
-	case "builtin://lindera/cc-cedict/0.1.0-20200409":
-		return linderaArchive("cc-cedict", "CC-CEDICT-MeCab-0.1.0-20200409.tar.gz", 8_229_477,
-			"ed3cf9e3ec8a80647f0ec783dc09dad43b8ccad2e994f5eab6ff13a41d0916c8"), nil
+	switch a.Kind {
+	case "sudachi":
+		a.URLs = cfg.SudachiDownloadURLs.GetAsStrings()
+		official = "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/" + a.Filename
+	case "kiwi":
+		a.URLs = cfg.KiwiDownloadURLs.GetAsStrings()
+		official = "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/" + a.Filename
 	default:
-		return builtinArchive{}, merr.WrapErrParameterInvalidMsg("unknown built-in file resource")
+		kind := strings.TrimPrefix(a.Kind, "lindera:")
+		mirrors := cfg.LinderaDownloadUrls.GetValue()
+		raw, ok := mirrors[kind]
+		if !ok {
+			raw = mirrors["."+kind]
+		}
+		a.URLs = paramtable.ParseAsStings(raw)
+		official = "https://lindera.dev/" + a.Filename
 	}
-	if len(a.urls) == 0 {
-		a.urls = []string{official}
+	if len(a.URLs) == 0 {
+		a.URLs = []string{official}
 	}
-	return a, nil
+	return builtinArchive{filename: a.Filename, size: a.Size, digest: a.SHA256, urls: a.URLs}, nil
 }
 
-func linderaArchive(kind, filename string, size int64, digest string) builtinArchive {
-	mirrors := paramtable.Get().FunctionCfg.LinderaDownloadUrls.GetValue()
-	raw, ok := mirrors[kind]
-	if !ok {
-		// Match the optional leading dot accepted by the tokenizer configuration.
-		raw = mirrors["."+kind]
-	}
-	urls := paramtable.ParseAsStings(raw)
-	if len(urls) == 0 {
-		urls = []string{"https://lindera.dev/" + filename}
-	}
-	return builtinArchive{filename: filename, size: size, digest: digest, urls: urls}
+// BuiltinSource pins one version across the unlocked download and registration,
+// even when an administrator refreshes the catalog in between.
+type BuiltinSource struct {
+	archive builtinArchive
+	source  *restrictedSource
+	path    string
 }
 
-// ResolveBuiltinSource computes the stable registration path without doing I/O.
-func ResolveBuiltinSource(cm storage.ChunkManager, uri string) (string, error) {
-	a, err := lookupBuiltin(uri)
+func NewBuiltinSource(cm storage.ChunkManager, selector string) (*BuiltinSource, error) {
+	a, err := lookupBuiltin(selector)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return a.destination(RestrictSource(cm))
+	source := RestrictSource(cm)
+	dst, err := a.destination(source)
+	if err != nil {
+		return nil, err
+	}
+	return &BuiltinSource{archive: a, source: source, path: dst}, nil
+}
+
+func (b *BuiltinSource) Path() string { return b.path }
+
+// Prepare verifies or downloads the archive and must run outside DDL locks.
+func (b *BuiltinSource) Prepare(ctx context.Context, limit int64) error {
+	return b.archive.prepare(ctx, b.source, limit, nil)
 }
 
 func (a builtinArchive) destination(source *restrictedSource) (string, error) {
@@ -121,21 +138,13 @@ func (a builtinArchive) destination(source *restrictedSource) (string, error) {
 }
 
 type builtinKey struct {
-	cm   storage.ChunkManager
-	path string
+	cm     storage.ChunkManager
+	path   string
+	size   int64
+	digest string
 }
 
 var builtinFlights syncutil.FlightGroup[builtinKey, struct{}]
-
-// PrepareBuiltinSource materializes a pinned archive before the registration
-// broadcast. It may wait for storage or HTTPS and must run outside DDL locks.
-func PrepareBuiltinSource(ctx context.Context, cm storage.ChunkManager, uri string, limit int64) error {
-	a, err := lookupBuiltin(uri)
-	if err != nil {
-		return err
-	}
-	return a.prepare(ctx, RestrictSource(cm), limit, nil)
-}
 
 func (a builtinArchive) prepare(ctx context.Context, source *restrictedSource, limit int64, transport http.RoundTripper) error {
 	if limit > 0 && a.size > limit {
@@ -145,7 +154,8 @@ func (a builtinArchive) prepare(ctx context.Context, source *restrictedSource, l
 	if err != nil {
 		return err
 	}
-	_, err = builtinFlights.Do(ctx, builtinKey{source.cm, dst}, func(ctx context.Context) (struct{}, error) {
+	key := builtinKey{cm: source.cm, path: dst, size: a.size, digest: a.digest}
+	_, err = builtinFlights.Do(ctx, key, func(ctx context.Context) (struct{}, error) {
 		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		defer cancel()
 		return struct{}{}, a.install(ctx, source, dst, transport)
@@ -167,6 +177,9 @@ func (a builtinArchive) install(ctx context.Context, source *restrictedSource, d
 	// An operator can pre-stage the archive for disconnected installations.
 	if ok, err := a.checkStored(ctx, source, dst); err != nil || ok {
 		return err
+	}
+	if len(a.urls) == 0 {
+		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", a.filename)
 	}
 	data, err := a.download(ctx, transport)
 	if err != nil {
@@ -245,7 +258,10 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			return nil, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil || req.URL.Scheme != "https" || req.URL.Host == "" || req.URL.User != nil {
+		if err != nil || req.URL.Host == "" || req.URL.User != nil {
+			continue
+		}
+		if req.URL.Scheme != "https" && !(a.allowHTTP && req.URL.Scheme == "http") {
 			continue
 		}
 		req.Header.Set("Accept-Encoding", "identity")

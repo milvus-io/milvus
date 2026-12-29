@@ -1,11 +1,12 @@
-//! Japanese morphology using Sudachi.rs and a pinned SudachiDict Core snapshot.
+//! Japanese morphology using Sudachi.rs and verified dictionary snapshots.
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use once_cell::sync::OnceCell;
+use once_cell::sync::{Lazy, OnceCell};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sudachi::analysis::stateless_tokenizer::StatelessTokenizer;
@@ -32,7 +33,9 @@ const VERSION: &str = "20261015";
 const DICT_BYTES: u64 = 202_236_003;
 const DICT_SHA256: &str = "e815659f6ad6f6118725103d47d317d660276ff3a15f668f8fc123ec3c4e6646";
 
-fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
+const MAX_CONFIGURED_BYTES: u64 = 1 << 30;
+
+fn verified_bytes(dir: &Path, configured: bool) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -42,24 +45,35 @@ fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
     }
     let read_error = |e: io::Error| {
         TantivyBindingError::InternalError(format!(
-            "cannot read SudachiDict Core {VERSION} ({})",
+            "cannot read Sudachi system dictionary ({})",
             e.kind()
         ))
     };
     let file = options.open(dir.join("system.dic")).map_err(read_error)?;
     let metadata = file.metadata().map_err(read_error)?;
-    if !metadata.is_file() || metadata.len() != DICT_BYTES {
+    let size = metadata.len();
+    if !metadata.is_file()
+        || !(1..=MAX_CONFIGURED_BYTES).contains(&size)
+        || (!configured && size != DICT_BYTES)
+    {
         return Err(TantivyBindingError::InternalError(
-            "invalid SudachiDict Core file or size".into(),
+            "invalid Sudachi system dictionary file or size".into(),
         ));
     }
     // Keep the exact verified bytes alive. An in-place update must not change
     // the dictionary under the parser or invalidate a live mmap.
-    let mut bytes = Vec::with_capacity(DICT_BYTES as usize + 1);
-    file.take(DICT_BYTES + 1)
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(size + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
+    if bytes.len() as u64 != size {
+        return Err(TantivyBindingError::InternalError(
+            "Sudachi system dictionary size changed while reading".into(),
+        ));
+    }
+    if configured {
+        super::morphology_assets::verify_configured_file(dir, "system.dic", &bytes)?;
+    } else if format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
         return Err(TantivyBindingError::InternalError(
             "SudachiDict Core checksum mismatch".into(),
         ));
@@ -67,45 +81,108 @@ fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Keep one verified, immutable snapshot of the pinned Core data even when
-// different fields add different user vocabularies.
-pub(super) fn load_system_bytes(dir: &Path) -> Result<&'static [u8]> {
-    static CORE: OnceCell<(PathBuf, Vec<u8>)> = OnceCell::new();
-    let (root, data) =
-        CORE.get_or_try_init(|| verified_bytes(dir).map(|bytes| (dir.to_owned(), bytes)))?;
-    if root != dir {
-        // Changing the resource root must still check its local installation.
-        verified_bytes(dir)?;
+fn verify_installation(dir: &Path, configured: bool) -> Result<()> {
+    let bytes = verified_bytes(dir, configured)?;
+    if configured {
+        // The previous generation shipped a file with the same name but
+        // a different binary format. Do not publish an unusable cache.
+        std::panic::catch_unwind(|| {
+            sudachi::dic::binary_loader::BinaryDictionary::load_system(&bytes).map(drop)
+        })
+        .ok()
+        .and_then(std::result::Result::ok)
+        .ok_or_else(|| {
+            TantivyBindingError::InternalError(
+                "incompatible Sudachi system.dic: Sudachi.rs 0.7 requires a V1 dictionary".into(),
+            )
+        })?;
     }
-    Ok(data)
+    Ok(())
 }
 
-fn load_dictionary(dir: &Path) -> Result<JapaneseDictionary> {
-    let bytes = load_system_bytes(dir)?;
+fn system_storage(dir: &Path, configured: bool) -> Result<Storage> {
+    // A configured dictionary owns its exact verified bytes. Only the pinned
+    // release can share a process-lifetime snapshot across user vocabularies.
+    if configured {
+        return verified_bytes(dir, true).map(Storage::Owned);
+    }
+    static CORE: OnceCell<(PathBuf, Vec<u8>)> = OnceCell::new();
+    let (root, data) =
+        CORE.get_or_try_init(|| verified_bytes(dir, false).map(|bytes| (dir.to_owned(), bytes)))?;
+    if root != dir {
+        verified_bytes(dir, false)?;
+    }
+    Ok(Storage::Borrowed(data))
+}
+
+fn load_dictionary(system: Storage) -> Result<JapaneseDictionary> {
     let cfg = Config::new_embedded().map_err(|_| {
         TantivyBindingError::InternalError("invalid embedded Sudachi configuration".into())
     })?;
-    JapaneseDictionary::from_cfg_storage(&cfg, SudachiDicData::new(Storage::Borrowed(bytes)))
-        .map_err(|_| {
-            TantivyBindingError::InternalError("failed to initialize SudachiDict Core".into())
-        })
+    JapaneseDictionary::from_cfg_storage(&cfg, SudachiDicData::new(system)).map_err(|_| {
+        TantivyBindingError::InternalError("failed to initialize Sudachi system dictionary".into())
+    })
 }
 
-fn dictionary(dir: &Path) -> Result<Arc<JapaneseDictionary>> {
-    // Single-flight per process, only on analyzer creation. A failed load
-    // never populates the cache, so provisioning can be retried in place.
-    static CACHE: Mutex<Option<(PathBuf, Arc<JapaneseDictionary>)>> = Mutex::new(None);
+#[derive(Hash, PartialEq, Eq)]
+struct DictionaryKey {
+    dir: PathBuf,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
+}
+
+#[derive(Default)]
+pub(super) struct DictionaryCache {
+    // Preserve one warm pinned dictionary. Other versions only stay alive
+    // while an analyzer still owns them, even if their files are evicted.
+    recent: Option<Arc<JapaneseDictionary>>,
+    live: HashMap<DictionaryKey, Weak<JapaneseDictionary>>,
+}
+
+impl DictionaryCache {
+    pub(super) fn get_or_build(
+        &mut self,
+        dir: &Path,
+        configured: bool,
+        user_digest: Option<[u8; 32]>,
+        build: impl FnOnce(Storage) -> Result<JapaneseDictionary>,
+    ) -> Result<Arc<JapaneseDictionary>> {
+        let key = DictionaryKey {
+            dir: dir.to_owned(),
+            configured,
+            user_digest,
+        };
+        let dictionary = match self.live.get(&key).and_then(Weak::upgrade) {
+            Some(dict) => dict,
+            None => {
+                let system = system_storage(dir, configured)?;
+                // Incompatible dictionary data must fail construction without
+                // poisoning the cache or unwinding through the C interface.
+                let dict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(system)))
+                    .map_err(|_| {
+                        TantivyBindingError::InternalError(
+                            "Sudachi dictionary initialization failed".into(),
+                        )
+                    })??;
+                let dict = Arc::new(dict);
+                self.live.insert(key, Arc::downgrade(&dict));
+                dict
+            }
+        };
+        if !configured {
+            self.recent = Some(dictionary.clone());
+        }
+        self.live.retain(|_, entry| entry.strong_count() > 0);
+        Ok(dictionary)
+    }
+}
+
+fn dictionary(dir: &Path, configured: bool) -> Result<Arc<JapaneseDictionary>> {
+    static CACHE: Lazy<Mutex<DictionaryCache>> = Lazy::new(Default::default);
     let mut cache = CACHE.lock().map_err(|_| {
         TantivyBindingError::InternalError("Sudachi dictionary cache lock poisoned".into())
     })?;
-    if let Some((path, dict)) = cache.as_ref() {
-        if path == dir {
-            return Ok(Arc::clone(dict));
-        }
-    }
-    let dict = Arc::new(load_dictionary(dir)?);
-    *cache = Some((dir.to_owned(), Arc::clone(&dict)));
-    Ok(dict)
+    cache.get_or_build(dir, configured, None, load_dictionary)
 }
 
 #[derive(Clone)]
@@ -117,6 +194,11 @@ pub(super) struct SudachiTokenizer {
 }
 
 impl SudachiTokenizer {
+    #[cfg(test)]
+    pub(super) fn lexicon_size(&self) -> u32 {
+        self.dict.inner.lexicon().size()
+    }
+
     pub(super) fn from_json(
         params: Option<&Map<String, Value>>,
         helper: &mut FileResourcePathHelper,
@@ -140,16 +222,16 @@ impl SudachiTokenizer {
         helper: &mut FileResourcePathHelper,
     ) -> Result<Self> {
         let opts = Options::parse(params)?;
-        let dir = super::morphology_assets::SUDACHI.resolve(
+        let (dir, configured) = super::morphology_assets::SUDACHI.resolve(
             params,
             helper,
             dir,
             super::morphology_assets::extract_sudachi,
-            |staged| verified_bytes(staged).map(drop),
+            verify_installation,
         )?;
         let inner = match opts.user_dictionary {
-            Some(value) => sudachi_user_dictionary::load(&dir, value, helper)?,
-            None => dictionary(&dir)?,
+            Some(value) => sudachi_user_dictionary::load(&dir, configured, value, helper)?,
+            None => dictionary(&dir, configured)?,
         };
         let pos_actions = pos_actions(&inner, opts.filter_pos, &opts.stop_tags)?;
         let dict = ConfiguredDictionary::new(
@@ -434,6 +516,38 @@ mod tests {
             panic!("unverified system dictionary must fail")
         };
         assert!(message.contains("size"));
+    }
+
+    #[test]
+    fn configured_storage_owns_the_verified_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let file = dir.join("system.dic");
+        let original = b"configured snapshot";
+        std::fs::write(&file, original).unwrap();
+        assert!(system_storage(dir, true).is_err());
+        std::fs::write(dir.join(".system.dic.sha256"), Sha256::digest(original)).unwrap();
+        assert!(verify_installation(dir, true)
+            .unwrap_err()
+            .to_string()
+            .contains("V1 dictionary"));
+        let Storage::Owned(bytes) = system_storage(dir, true).unwrap() else {
+            panic!("configured dictionaries must own their bytes")
+        };
+        // The marker does not authorize this file as the shipped default.
+        assert!(system_storage(dir, false).is_err());
+        std::fs::write(&file, b"configured snapsh0t").unwrap();
+        assert!(system_storage(dir, true).is_err());
+        assert_eq!(bytes.as_slice(), original);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&file).unwrap();
+            let target = dir.join("target");
+            std::fs::write(&target, original).unwrap();
+            std::os::unix::fs::symlink(target, &file).unwrap();
+            assert!(system_storage(dir, true).is_err());
+        }
     }
 
     #[test]

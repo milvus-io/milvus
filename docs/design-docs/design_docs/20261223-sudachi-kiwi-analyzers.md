@@ -30,15 +30,26 @@ produce the tokens on which their indexes depend.
 ### Step 1. Register the system data once
 
 Use PyMilvus to register only the languages the cluster needs. RootCoord
-downloads a pinned archive to Milvus storage and verifies it before
-registering its name and ID.
+resolves the tokenizer and version to a predefined source, downloads
+the archive to Milvus storage and verifies it before registering its name
+and ID. Clients do not supply URLs.
 
 ```python
 from pymilvus import DataType, MilvusClient
 
 client = MilvusClient(uri="http://localhost:19530")
-client.add_file_resource(name="ja_core", path="builtin://sudachi/20261015", timeout=360)
-client.add_file_resource(name="ko_base", path="builtin://kiwi/0.26.0", timeout=360)
+client.add_file_resource(name="ja_core", path="sudachi:20261015", timeout=360)
+client.add_file_resource(name="ko_base", path="kiwi:0.26.0", timeout=360)
+```
+
+Alternatively, register a file already present in the FileResource source
+directory. On local storage this is a path on the Milvus server. On object
+storage use the complete permitted key. Retain the source for future
+recovery. The filename must match a shipped or operator-configured archive.
+
+```python
+# Local storage, relative to common.fileResource.allowedPath
+client.add_file_resource(name="ja_local", path="sudachidict_core-20261015-py3-none-any.whl")
 ```
 
 ### Step 2. Load the registered resources by name
@@ -302,20 +313,23 @@ The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi
 
 ### Resource registration and recovery
 
-Only `AddFileResource` interprets these versioned identifiers. They select
-fixed data archives. An analyzer definition cannot supply a download URL.
+Only `AddFileResource` interprets version selectors. The syntax is
+`sudachi:<version>`, `kiwi:<version>` or `lindera:<dict_kind>:<version>`.
+The earlier `builtin://sudachi/20261015` form and its Kiwi and Lindera
+equivalents remain supported. An unknown version fails before any download.
+The following versions are available without extra configuration.
 
 | Registration path | Source | Filename in storage |
 | --- | --- | --- |
-| `builtin://sudachi/20261015` | [SudachiDict Core](https://pypi.org/project/SudachiDict-core/20261015/#files) | `sudachidict_core-20261015-py3-none-any.whl` |
-| `builtin://kiwi/0.26.0` | [Kiwi CoNGram base](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0) | `kiwi_model_v0.26.0_base.tgz` |
+| `sudachi:20261015` | [SudachiDict Core](https://pypi.org/project/SudachiDict-core/20261015/#files) | `sudachidict_core-20261015-py3-none-any.whl` |
+| `kiwi:0.26.0` | [Kiwi CoNGram base](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0) | `kiwi_model_v0.26.0_base.tgz` |
 
 Registration stores the archive in the `builtin/` subdirectory of the
 configured FileResource source root. With object storage this is a shared
 object key. With local storage, keep the source directory on persistent
 storage accessible to all participating processes. The configured
 `common.fileResource.maxFileSize` must accommodate the selected archive.
-The largest of the seven archives is UniDic at 140,515,741 bytes.
+The largest of the seven shipped archives is UniDic at 140,515,741 bytes.
 Registration checks length and SHA-256 outside the cluster DDL lock and
 persists the actual storage path. Repeat the same registration to retry
 a failed download or restore a missing source while keeping the same ID.
@@ -343,15 +357,15 @@ path that matches `dict_kind`. The original archives are available from
 
 | `dict_kind` | Registration path | Filename in storage |
 | --- | --- | --- |
-| `ipadic` | `builtin://lindera/ipadic/2.7.0-20070801` | `mecab-ipadic-2.7.0-20070801.tar.gz` |
-| `ipadic-neologd` | `builtin://lindera/ipadic-neologd/0.0.7-20200820` | `mecab-ipadic-neologd-0.0.7-20200820.tar.gz` |
-| `unidic` | `builtin://lindera/unidic/2.1.2` | `unidic-mecab-2.1.2.tar.gz` |
-| `ko-dic` | `builtin://lindera/ko-dic/2.1.1-20180720` | `mecab-ko-dic-2.1.1-20180720.tar.gz` |
-| `cc-cedict` | `builtin://lindera/cc-cedict/0.1.0-20200409` | `CC-CEDICT-MeCab-0.1.0-20200409.tar.gz` |
+| `ipadic` | `lindera:ipadic:2.7.0-20070801` | `mecab-ipadic-2.7.0-20070801.tar.gz` |
+| `ipadic-neologd` | `lindera:ipadic-neologd:0.0.7-20200820` | `mecab-ipadic-neologd-0.0.7-20200820.tar.gz` |
+| `unidic` | `lindera:unidic:2.1.2` | `unidic-mecab-2.1.2.tar.gz` |
+| `ko-dic` | `lindera:ko-dic:2.1.1-20180720` | `mecab-ko-dic-2.1.1-20180720.tar.gz` |
+| `cc-cedict` | `lindera:cc-cedict:0.1.0-20200409` | `CC-CEDICT-MeCab-0.1.0-20200409.tar.gz` |
 
 ```python
 client.add_file_resource(
-    name="ja_ipadic", path="builtin://lindera/ipadic/2.7.0-20070801", timeout=360
+    name="ja_ipadic", path="lindera:ipadic:2.7.0-20070801", timeout=360
 )
 ja = {"tokenizer": {
     "type": "lindera",
@@ -380,6 +394,56 @@ Omitting `system_resource` keeps Lindera's existing dictionary selection,
 including embedded dictionaries, local installations and downloads where
 enabled. Registering an archive alone does not change existing collections.
 
+### Add a compatible dictionary version
+
+Milvus ships the seven selectors above. To add another compatible archive,
+configure `function.analyzer.dictionary_versions` on all participating nodes.
+The following example adds [SudachiDict Small 20261015](https://pypi.org/project/SudachiDict-small/20261015/).
+The filename, size and SHA-256 refer to the original compressed wheel.
+
+```yaml
+function:
+  analyzer:
+    dictionary_versions:
+      sudachi:
+        "small-20261015":
+          filename: sudachidict_small-20261015-py3-none-any.whl
+          size: 42482871
+          sha256: 37e4b4c15e483d84dcdfe8fb05545c9dd8fcab806fd2146eaa8c2e804b31d403
+          url:
+            - https://files.pythonhosted.org/packages/a7/e3/b6e1c3869ed6278cdae6bb237b886bac92531a9081d0877e08ebaa2423d4/sudachidict_small-20261015-py3-none-any.whl
+```
+
+```python
+client.add_file_resource(name="ja_small", path="sudachi:small-20261015", timeout=360)
+client.run_analyzer("東京大学", {"tokenizer": {
+    "type": "sudachi",
+    "system_resource": {"type": "remote", "resource_name": "ja_small"},
+}})
+```
+
+Use the same properties under `kiwi.<version>` or
+`lindera.<dict_kind>.<version>`. Each version requires a unique filename.
+Treat its definition as immutable. Retain old definitions on every node
+while existing schemas depend on them. Register a different name for a new
+version. A change to the system dictionary can change tokenization and
+requires rebuilding affected text indexes and BM25 vectors.
+
+RootCoord tries the configured URLs in order. Use HTTPS when available.
+For an additional release, an operator can explicitly configure an HTTP
+mirror. The same size and SHA-256 checks apply. Without a URL, provision
+the archive in storage first. A caller can only select a predefined release
+or register a file in the permitted storage location.
+
+Check compatibility before adding a release. Sudachi.rs 0.7 requires the [V1 dictionary format](https://github.com/WorksApplications/sudachi.rs/blob/5de0410b6edfd428fc510cc9763440772e9619d5/docs/migration_guide.md).
+Use a Small, Core or Full wheel with a V1 system dictionary and the same
+license layout. The 20260723 Core wheel contains the old format.
+Kiwi expects the CoNGram base model files under
+`models/cong/base` and the installed Kiwi 0.26.0 library ABI. Lindera uses
+the selected dictionary builder and expects a source directory named after
+the archive without `.tar.gz`. A format or library ABI change can require
+a software upgrade. A dictionary registration never installs native code.
+
 ### Packaging and mirrors
 
 On Linux, `make install` builds libkiwi from pinned sources and stages
@@ -389,8 +453,9 @@ network access, set `MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
 the five source archives named in `scripts/prepare_kiwi.sh`. The model
 archive is unnecessary for this packaging step.
 
-To use internal mirrors, configure the relevant lists in `milvus.yaml`. Use the exact
-published archives, including their original compression. Each setting
+To mirror the shipped releases, configure the relevant HTTPS lists in
+`milvus.yaml`. Use the exact published archives, including their original
+compression. Each setting
 accepts a YAML list or comma-separated URLs. An empty list uses the official
 source. A nonempty list replaces it, in the order given.
 
@@ -481,14 +546,16 @@ cargo +1.89 test --locked --lib --no-default-features --features analyzer-offlin
 
 Set `MILVUS_TEST_ASSET_ARCHIVES` to a directory containing the original
 archives with the filenames listed above. The first two commands use the
-Sudachi and Kiwi archives. The last two use the five Lindera archives.
-Run the tests serially with network access disabled.
+Sudachi and Kiwi archives. The next two use the five Lindera archives.
+The `configured_sudachi_versions_coexist` test additionally needs the
+Small wheel shown above. Run the tests serially with networking disabled.
 
 ```sh
 cargo +1.89 test --locked --lib system_resource_native_pipeline -- --ignored --test-threads=1
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline system_resource_native_pipeline -- --ignored --test-threads=1
 cargo +1.89 test --locked --lib morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib configured_sudachi_versions_coexist -- --ignored --test-threads=1
 ```
 
 The tests exercise missing and invalid archives, first extraction, cache
