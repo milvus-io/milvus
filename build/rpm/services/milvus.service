@@ -30,4 +30,5 @@ Restart=always
 
 # Start main service
 Environment="MILVUSCONF=/etc/milvus/configs/"
+Environment="MILVUS_KIWI_LIBRARY=/lib64/milvus/kiwi/libkiwi.so.0.26.0"
 ExecStart=/usr/bin/milvus-server run standalone

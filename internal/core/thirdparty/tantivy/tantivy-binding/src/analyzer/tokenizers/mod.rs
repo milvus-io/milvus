@@ -13,6 +13,8 @@ mod kiwi_tokenizer;
 mod lang_ident_tokenizer;
 mod lindera_tokenizer;
 pub(crate) mod morphology;
+#[cfg(feature = "analyzer-remote-tls")]
+mod morphology_assets;
 #[cfg(test)]
 mod morphology_tests;
 mod ngram_tokenizer_with_chars;

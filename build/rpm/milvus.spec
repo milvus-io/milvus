@@ -33,6 +33,7 @@ mkdir -p %{buildroot}/etc/ld.so.conf.d/
 
 # bin
 echo 'export MILVUSCONF=/etc/milvus/configs/' > %{buildroot}/usr/bin/milvus
+echo 'export MILVUS_KIWI_LIBRARY="${MILVUS_KIWI_LIBRARY:-/lib64/milvus/kiwi/libkiwi.so.0.26.0}"' >> %{buildroot}/usr/bin/milvus
 echo 'milvus-server $@' >> %{buildroot}/usr/bin/milvus
 chmod 755 %{buildroot}/usr/bin/milvus
 install -m 755 bin/milvus %{buildroot}/usr/bin/milvus-server
@@ -40,6 +41,7 @@ install -m 755 bin/etcd %{buildroot}/usr/bin/milvus-etcd
 install -m 755 bin/minio %{buildroot}/usr/bin/milvus-minio
 
 # lib
+cp -a lib/kiwi %{buildroot}/lib64/milvus/
 for lib in \
     libaddress_sorting.so* \
     libbson-1.0.so* \
@@ -120,6 +122,7 @@ systemctl daemon-reload
 /usr/bin/milvus-etcd
 /usr/bin/milvus-minio
 
+/lib64/milvus/kiwi
 /lib64/milvus/libaddress_sorting.so*
 /lib64/milvus/libbson-1.0.so*
 /lib64/milvus/libbsoncxx.so*

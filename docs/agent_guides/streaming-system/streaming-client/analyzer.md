@@ -344,9 +344,12 @@ is also below `function.analyzer.local_resource_path`. Before upgrading a node
 that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
 
-Sudachi and Kiwi use versioned, operator-provisioned system assets under
-the same root. Install identical assets on every cluster before creating
-a field that uses them. The Kiwi shared library is a deployment setting.
+Sudachi and Kiwi use versioned system assets under the same root. Online
+builds fetch missing data on first use, verify the archive and model hashes
+and publish the version directory atomically. The optional operator settings
+`function.analyzer.sudachi.download_urls` and `function.analyzer.kiwi.download_urls`
+select HTTPS mirrors. Offline builds require preinstalled data. The Kiwi
+shared library is supplied by the deployment and is never fetched at runtime.
 Neither backend accepts paths from the analyzer JSON. Sudachi accepts a
 registered CSV user dictionary. Kiwi accepts inline terms or a registered
 UTF-8 TXT/TSV dictionary. Both use the existing remote resource reference

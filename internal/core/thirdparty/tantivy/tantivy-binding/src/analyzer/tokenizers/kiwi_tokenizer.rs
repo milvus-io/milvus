@@ -24,7 +24,7 @@ const LIB_ENV: &str = "MILVUS_KIWI_LIBRARY";
 
 // Pinned contents of the v0.26.0 CoNGram base model. Validate before calling
 // the native model reader, which expects trusted, complete binary files.
-const MODEL_FILES: &[(&str, u64, &str)] = &[
+pub(super) const MODEL_FILES: &[(&str, u64, &str)] = &[
     (
         "combiningRule.txt",
         3732,
@@ -78,6 +78,13 @@ const MODEL_FILES: &[(&str, u64, &str)] = &[
 ];
 
 fn verify_model(dir: &Path) -> Result<()> {
+    #[cfg(feature = "analyzer-remote-tls")]
+    return super::morphology_assets::KIWI.load(dir, verify_model_files);
+    #[cfg(not(feature = "analyzer-remote-tls"))]
+    verify_model_files(dir)
+}
+
+fn verify_model_files(dir: &Path) -> Result<()> {
     for &(name, size, expected) in MODEL_FILES {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -521,7 +528,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(verify_model(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
+            matches!(verify_model_files(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
         );
     }
 

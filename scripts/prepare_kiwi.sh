@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Build Kiwi 0.26.0 and install the verified CoNGram base dictionary.
 # Usage: scripts/prepare_kiwi.sh DICT_ROOT LIB_DIR [LOCAL_ARCHIVES_DIR]
-# Both destinations must be operator-owned and separate from uploaded resources.
+#        scripts/prepare_kiwi.sh --library-only NEW_PACKAGE_DIR [LOCAL_ARCHIVES_DIR]
+# Destinations must be operator-owned and separate from uploaded resources.
 # Requires Python 3, tar, CMake, a C++17 compiler and curl (online only).
-# For offline builds, supply a directory containing the six named archives below.
+# Offline builds take MILVUS_KIWI_ARCHIVES_DIR or a final directory argument.
+# Library-only packaging needs the five pinned source archives, never model.tgz.
 set -euo pipefail
 python3 - "$@" <<'PY'
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -16,12 +19,16 @@ import sys
 import tempfile
 
 if len(sys.argv) not in (3, 4) or not all(sys.argv[1:]):
-    sys.exit("usage: scripts/prepare_kiwi.sh DICT_ROOT LIB_DIR [LOCAL_ARCHIVES_DIR]")
+    sys.exit("usage: scripts/prepare_kiwi.sh (DICT_ROOT LIB_DIR | --library-only NEW_PACKAGE_DIR) [LOCAL_ARCHIVES_DIR]")
 
 version = "0.26.0"
-model = Path(sys.argv[1]).resolve() / "kiwi" / version
-lib_dir = Path(sys.argv[2]).resolve()
-cache = Path(sys.argv[3]) if len(sys.argv) == 4 else None
+library_only = sys.argv[1] == "--library-only"
+lib_dir = Path(sys.argv[2]).absolute()
+model = None if library_only else Path(sys.argv[1]).resolve() / "kiwi" / version
+archives = sys.argv[3] if len(sys.argv) == 4 else os.environ.get("MILVUS_KIWI_ARCHIVES_DIR")
+cache = Path(archives) if archives else None
+if not cache and os.environ.get("CARGO_NET_OFFLINE", "").lower() in ("1", "on", "true"):
+    sys.exit("Offline Kiwi builds require MILVUS_KIWI_ARCHIVES_DIR or LOCAL_ARCHIVES_DIR")
 if sys.platform == "darwin":
     lib_name = f"libkiwi.{version}.dylib"
 elif sys.platform.startswith("linux"):
@@ -29,7 +36,7 @@ elif sys.platform.startswith("linux"):
 else:
     sys.exit("Kiwi installation supports macOS and Linux")
 library = lib_dir / lib_name
-for target in (model, library):
+for target in ((lib_dir,) if library_only else (model, library)):
     if target.exists() or target.is_symlink():
         sys.exit(f"Refusing to overwrite {target}")
 
@@ -56,12 +63,17 @@ sources = {
         "544210d3570ab29d7de1bc9b0f386a7bc1858c795a7ae0db7b0000671aabe198"),
 }
 
+if library_only:
+    del sources["model.tgz"]
+
 with tempfile.TemporaryDirectory() as scratch:
     scratch = Path(scratch)
     src, build, data = scratch / "src", scratch / "build", scratch / "data"
     for name, (url, expected) in sources.items():
         archive = scratch / name
         if cache is not None:
+            if not (cache / name).is_file():
+                sys.exit(f"Missing Kiwi archive: {cache / name}")
             shutil.copyfile(cache / name, archive)
         else:
             subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
@@ -84,8 +96,29 @@ with tempfile.TemporaryDirectory() as scratch:
                     "-DKIWI_BUILD_MODEL_BUILDER=OFF"], check=True)
     subprocess.run(["cmake", "--build", build, "--target", "kiwi", "--parallel",
                     os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")], check=True)
+    # Check the native ABI in the builder, before publishing any files.
+    native = ctypes.CDLL(str(build / lib_name))
+    native.kiwi_version.restype = ctypes.c_char_p
+    if native.kiwi_version() != version.encode():
+        sys.exit("Unexpected Kiwi library version")
+    data.mkdir(exist_ok=True)
     for notice in ("LICENSE", "NOTICE", "third_party/json/LICENSE.MIT", "third_party/eigen/COPYING.MPL2"):
         shutil.copyfile(src / notice, data / Path(notice).name)
+
+    if library_only:
+        for dependency in ("cpp-btree", "streamvbyte"):
+            shutil.copyfile(src / "third_party" / dependency / "LICENSE", data / f"LICENSE.{dependency}")
+        # Keep the exact source locations with the packaged third-party notices.
+        (data / "SOURCES").write_text("".join(f"{url}  sha256:{sha}\n" for url, sha in sources.values()))
+        lib_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=lib_dir.parent) as stage:
+            ready = Path(stage) / "kiwi"
+            ready.mkdir()
+            shutil.copytree(data, ready / "licenses")
+            shutil.copy(build / lib_name, ready / lib_name)
+            ready.rename(lib_dir)
+        print(f"Installed Kiwi {version} library and notices in {lib_dir}")
+        sys.exit(0)
 
     # Each artifact is staged on its destination filesystem. Publish the
     # model as a directory so a running process cannot see partial files.

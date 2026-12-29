@@ -14,6 +14,7 @@ analyzer-remote-tls = [
     "dep:md5",
     "dep:flate2",
     "dep:tar",
+    "dep:zip",
     "lindera-dictionary/build_rs",
     "tonic/_tls-any",
     "tonic/tls-ring",
@@ -40,8 +41,8 @@ tantivy-5 = { package = "tantivy", git = "https://github.com/zilliztech/tantivy"
 # Preserve persisted analyzer output independently of Tantivy upgrades.
 rust-stemmers = { git = "https://github.com/milvus-io/rust-stemmers.git", rev = "3b2545218f76e797baecbf91fa1cbd2c0db60726" }
 lindera = "0.42.4"
-# Pin tokenizer semantics for persisted indexes. Dictionaries and the Kiwi
-# runtime are installed by operators, never fetched when opening an analyzer.
+# Pin tokenizer semantics for persisted indexes. Only data files can be
+# fetched on first use. The Kiwi runtime is installed during packaging.
 sudachi = { git = "https://github.com/WorksApplications/sudachi.rs.git", rev = "5de0410b6edfd428fc510cc9763440772e9619d5" } # v0.7.0
 unicode-normalization = "0.1"
 libloading = "0.8"
@@ -95,6 +96,7 @@ md5 = { version = "0.7.0", optional = true }
 rand = "0.9.1"
 flate2 = { version = "1.1.0", optional = true }
 tar = { version = "0.4.44", optional = true }
+zip = { version = "5.1.1", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]
 criterion = "0.5"

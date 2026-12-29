@@ -22,6 +22,36 @@ produce the tokens on which their indexes depend.
 
 ## Public interfaces
 
+### Try both tokenizers
+
+In an online Milvus image, use PyMilvus to preview the tokens before
+creating a collection. The first call on each node can take longer while
+the selected dictionary or model downloads.
+
+```python
+from pymilvus import DataType, MilvusClient
+
+client = MilvusClient(uri="http://localhost:19530")
+ja = {"tokenizer": "sudachi"}
+ko = {"tokenizer": "kiwi"}
+print(client.run_analyzer("関西国際空港を歩いた。", ja, timeout=240))
+# 関西 / 国際 / 空港 / 歩く
+print(client.run_analyzer("서울에서 사과를 먹었다.", ko, timeout=240))
+# 서울 / 사과 / 먹
+
+schema = client.create_schema()
+schema.add_field("id", DataType.INT64, is_primary=True)
+schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=128)
+schema.add_field("title_ja", DataType.VARCHAR, max_length=4096,
+                 enable_analyzer=True, analyzer_params=ja, enable_match=True)
+schema.add_field("title_ko", DataType.VARCHAR, max_length=4096,
+                 enable_analyzer=True, analyzer_params=ko, enable_match=True)
+```
+
+Use `enable_match=True` for text and phrase matching. For BM25, use the
+analyzed field as the input to a BM25 function with a sparse vector output.
+Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
+
 ### Runtime error policy
 
 Set `function.analyzer.on_error` in `milvus.yaml` for Lindera, Sudachi
@@ -197,10 +227,9 @@ analyzer construction, including cache hits.
 
 ## Design details
 
-1. The binding validates the options and opens the operator-installed resources
+1. The binding validates the options and loads the pinned system resources
    when building an analyzer. An analyzer clone shares the immutable model.
-   The binding uses operator-provisioned base models and the file-resource
-   cache. Failed builds are never cached.
+   User dictionaries use the file-resource cache. Failed builds are never cached.
 2. Sudachi uses the embedded configuration and a verified owned dictionary
    snapshot. Kiwi uses the versioned C API loaded from the absolute path in the
    process environment. The library must remain installed at a trusted location.
@@ -242,9 +271,56 @@ analyzer construction, including cache hits.
 ## Deployment and compatibility
 
 The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi.rs/tree/v0.7.0).
-Provision the relevant assets on **every** participant that constructs an
-analyzer, including recovery, indexing and standby clusters. The following
-is an example for a Linux image with an explicitly configured resource root.
+
+### Online installations
+
+On first use, Milvus looks for the version directory under
+`function.analyzer.local_resource_path` (default `localStorage.path/analyzer`).
+An existing installation works read-only. If absent, an online build needs a
+writable cache and HTTPS access to the selected archive. Sudachi uses the
+[Core wheel from PyPI](https://pypi.org/project/SudachiDict-core/20261015/#files)
+and Kiwi uses the
+[CoNGram base model from GitHub](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0).
+Only the requested tokenizer triggers a download. Linux images include the
+Kiwi native library. The tokenizer only extracts data files at runtime.
+
+On Linux, `make install` builds libkiwi from pinned sources and stages
+it with its license notices in `lib/kiwi/`. The images and packaged services
+set `MILVUS_KIWI_LIBRARY` to the installed absolute path. For builds without
+network access, set `MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
+the five source archives named in `scripts/prepare_kiwi.sh`. The model
+archive is unnecessary for this packaging step.
+
+To use internal mirrors, set one or both lists in `milvus.yaml`. Use the exact
+published archives, including their original compression. Each setting
+accepts a YAML list or comma-separated URLs. An empty list uses the official
+source. A nonempty list replaces it, in the order given.
+
+```yaml
+function:
+  analyzer:
+    sudachi:
+      download_urls:
+        - https://mirror.example/sudachidict_core-20261015-py3-none-any.whl
+    kiwi:
+      download_urls:
+        - https://mirror.example/kiwi_model_v0.26.0_base.tgz
+```
+
+A per-tokenizer file lock serializes installation across processes sharing
+a cache. Milvus checks the size and SHA-256 of the archive, extracts only
+the expected files, validates their contents and publishes the version
+directory by atomic rename. A failed download can be retried on the next
+request. An invalid existing installation fails validation. Repair it or
+move it aside while the node is stopped. Persist the cache across restarts
+and preinstall the files to avoid waiting for a first request.
+
+### Offline and custom installations
+
+Builds with `analyzer-offline` require preinstalled data and never contact
+mirrors. Provision each participating node, including recovery, indexing
+and standby clusters. For a custom Linux installation with an explicit root,
+run the relevant commands below before startup.
 The script arguments are operator paths, never schema parameters.
 
 ```sh
@@ -272,8 +348,7 @@ install check for a partially published pair and provision into clean paths.
 | [Kiwi v0.26.0](https://github.com/bab2min/Kiwi/tree/v0.26.0) | Shared library and `kiwi/0.26.0/` CoNGram model, about 121 MiB model files | Apache-2.0, preserve [third-party notices](https://github.com/bab2min/Kiwi/blob/v0.26.0/NOTICE), including Eigen MPL-2.0 and its source availability requirements |
 
 These are pinned system assets like the Lindera installation, independent of
-request-supplied resource files and their upload limits. If the resource
-root is unset in yaml, Milvus derives it from `localStorage.path/analyzer`.
+request-supplied resource files and their upload limits.
 The current logical names must retain their dictionary and ABI semantics.
 An incompatible upgrade requires new versioned semantics and reindexing.
 The analyzer JSON follows normal collection DDL and WAL replication.
@@ -299,6 +374,13 @@ cd internal/core/thirdparty/tantivy/tantivy-binding
 cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
 cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
 ```
+
+To test cold installation, run `morphology_native_pipeline` in isolation with
+an empty `MILVUS_TEST_MORPHOLOGY_ROOT` in the default build. Repeat with the
+offline binary and the same directory. Both runs must produce identical
+tokens, positions and offsets. The `morphology_assets` unit tests exercise
+concurrent first use, cache reuse, failed installation and retry without
+accessing external services.
 
 Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
 affix grouping, missing and corrupt assets, raw and normalized

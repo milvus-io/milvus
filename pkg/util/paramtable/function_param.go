@@ -44,6 +44,8 @@ type functionConfig struct {
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	AnalyzerOnError               ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
+	SudachiDownloadURLs           ParamItem  `refreshable:"true"`
+	KiwiDownloadURLs              ParamItem  `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
 	AnalyzerRunnerConcurrency     ParamItem  `refreshable:"true"`
@@ -373,6 +375,26 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Sensitive: true,
 	}
 	p.LinderaDownloadUrls.Init(base.mgr)
+
+	p.SudachiDownloadURLs = ParamItem{
+		Key:          "function.analyzer.sudachi.download_urls",
+		Version:      "3.1.0",
+		DefaultValue: "",
+		Doc:          "Comma-separated HTTPS mirror URLs for the pinned SudachiDict Core archive, tried in order. Leave empty to use the official source.",
+		Export:       true,
+		Sensitivity:  Sensitive,
+	}
+	p.SudachiDownloadURLs.Init(base.mgr)
+
+	p.KiwiDownloadURLs = ParamItem{
+		Key:          "function.analyzer.kiwi.download_urls",
+		Version:      "3.1.0",
+		DefaultValue: "",
+		Doc:          "Comma-separated HTTPS mirror URLs for the pinned Kiwi CoNGram model archive, tried in order. Leave empty to use the official source.",
+		Export:       true,
+		Sensitivity:  Sensitive,
+	}
+	p.KiwiDownloadURLs.Init(base.mgr)
 
 	p.ZillizProviders = ParamGroup{
 		KeyPrefix: "function.models.zilliz.",

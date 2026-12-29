@@ -494,6 +494,12 @@ fn morphology_native_pipeline() {
     let _guard = error_policy("empty");
     let path = PathBuf::from(std::env::var_os("MILVUS_TEST_MORPHOLOGY_ROOT").unwrap());
     let empty = TempDir::new().unwrap();
+    // An incomplete preinstallation must fail even in an online build.
+    // Offline builds exercise the fully absent directory as well.
+    #[cfg(feature = "analyzer-remote-tls")]
+    for subdir in ["sudachi/20261015", "kiwi/0.26.0"] {
+        std::fs::create_dir_all(empty.path().join(subdir)).unwrap();
+    }
     set_options(&json!({"default_dict_path":empty.path()}).to_string()).unwrap();
     for name in ["sudachi", "kiwi"] {
         // Runtime fallback must never hide a missing model during initialization.

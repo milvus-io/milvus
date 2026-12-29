@@ -33,6 +33,13 @@ const DICT_BYTES: u64 = 202_236_003;
 const DICT_SHA256: &str = "e815659f6ad6f6118725103d47d317d660276ff3a15f668f8fc123ec3c4e6646";
 
 fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
+    #[cfg(feature = "analyzer-remote-tls")]
+    return super::morphology_assets::SUDACHI.load(dir, read_dictionary);
+    #[cfg(not(feature = "analyzer-remote-tls"))]
+    read_dictionary(dir)
+}
+
+fn read_dictionary(dir: &Path) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

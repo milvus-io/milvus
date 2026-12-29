@@ -15,5 +15,6 @@ StandardError=inherit
 Restart=always
 
 Environment=MILVUSCONF=/etc/milvus/configs/
+Environment=MILVUS_KIWI_LIBRARY=/usr/lib/milvus/kiwi/libkiwi.so.0.26.0
 ExecStart=/usr/bin/milvus run standalone
 

@@ -101,6 +101,23 @@ impl RuntimeOptionInner {
                 }
             },
         };
+        // Validate both lists before publishing any part of a mirror update.
+        for key in [SUDACHI_DOWNLOAD_KEY, KIWI_DOWNLOAD_KEY] {
+            if let Some(value) = m.get(key) {
+                let valid = value.as_array().is_some_and(|items| {
+                    items.iter().all(|item| {
+                        item.as_str()
+                            .and_then(|s| url::Url::parse(s).ok())
+                            .is_some_and(|url| url.scheme() == "https" && url.has_host())
+                    })
+                });
+                if !valid {
+                    return Err(TantivyBindingError::InvalidArgument(format!(
+                        "{key} must be a list of HTTPS URLs"
+                    )));
+                }
+            }
+        }
         for (key, value) in m.to_owned() {
             if key != "on_error" {
                 self.set(key, value)?;
@@ -152,6 +169,27 @@ impl RuntimeOptionInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_mirrors_are_operator_https_lists() {
+        let runtime = RuntimeOption::new();
+        let update = |params: json::Value| runtime.set_json(&params.to_string());
+        let urls = json::json!(["https://mirror.example/core.whl"]);
+        update(json::json!({"sudachi_download_urls": urls, "kiwi_download_urls": []})).unwrap();
+        for bad in [
+            json::json!(null),
+            json::json!("url"),
+            json::json!([1]),
+            json::json!(["file:///tmp/model"]),
+            json::json!(["http://mirror.example"]),
+        ] {
+            assert!(
+                update(json::json!({"sudachi_download_urls": [], "kiwi_download_urls": bad}))
+                    .is_err()
+            );
+            assert_eq!(runtime.get(SUDACHI_DOWNLOAD_KEY).as_ref(), Some(&urls));
+        }
+    }
 
     #[test]
     fn analyzer_on_error_defaults_to_panic_and_survives_resource_updates() {
