@@ -264,11 +264,15 @@ TEST(AvocetValidity, RequiresStorageForEveryRow) {
     }
 }
 
-// Exercise the application archive as well as the signatures. Cancellation
-// reaches both entry points before any backend or input stream is needed.
+// Link the application archive for each key. Invalid row counts and
+// cancellation fail before backend lookup or any storage access.
 template <LoadableIndex I>
 void
-CheckCancelledOpen(milvus::OpContext& context) {
+CheckEntryPoints(milvus::OpContext& context) {
+    auto writer = I::Writer::Create({.row_count = (uint64_t{1} << 32) + 1});
+    ASSERT_FALSE(writer);
+    EXPECT_EQ(writer.error().Code(), ErrorCode::InvalidParameter);
+
     auto sync = I::Open(IndexFile{nullptr}, {}, &context);
     ASSERT_FALSE(sync);
     EXPECT_EQ(sync.error().Code(), ErrorCode::Cancelled);
@@ -278,20 +282,20 @@ CheckCancelledOpen(milvus::OpContext& context) {
     EXPECT_EQ(async.error().Code(), ErrorCode::Cancelled);
 }
 
-TEST(AvocetIndex, BothOpenModesLinkForEveryScalarKey) {
+TEST(AvocetIndex, WriterAndBothOpenModesLinkForEveryScalarKey) {
     folly::CancellationSource cancel;
     milvus::OpContext context;
     context.cancellation_token = cancel.getToken();
     cancel.requestCancellation();
-    CheckCancelledOpen<InvertedIndex<bool>>(context);
-    CheckCancelledOpen<InvertedIndex<int8_t>>(context);
-    CheckCancelledOpen<InvertedIndex<int16_t>>(context);
-    CheckCancelledOpen<InvertedIndex<int32_t>>(context);
-    CheckCancelledOpen<InvertedIndex<int64_t>>(context);
-    CheckCancelledOpen<InvertedIndex<float>>(context);
-    CheckCancelledOpen<InvertedIndex<double>>(context);
-    CheckCancelledOpen<InvertedIndex<Bytes>>(context);
-    CheckCancelledOpen<InvertedIndex<Utf8>>(context);
+    CheckEntryPoints<InvertedIndex<bool>>(context);
+    CheckEntryPoints<InvertedIndex<int8_t>>(context);
+    CheckEntryPoints<InvertedIndex<int16_t>>(context);
+    CheckEntryPoints<InvertedIndex<int32_t>>(context);
+    CheckEntryPoints<InvertedIndex<int64_t>>(context);
+    CheckEntryPoints<InvertedIndex<float>>(context);
+    CheckEntryPoints<InvertedIndex<double>>(context);
+    CheckEntryPoints<InvertedIndex<Bytes>>(context);
+    CheckEntryPoints<InvertedIndex<Utf8>>(context);
 }
 
 }  // namespace

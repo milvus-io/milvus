@@ -72,7 +72,9 @@ TEST(InvertedWriter, SerializationGuardsReleaseOnFailure) {
     auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     milvus::MemoryOutputStream output;
+    int callbacks = 0;
     state.emit = [&](const inverted::ComponentSink&) {
+        ++callbacks;
         ExpectNativeCode(writer.WriteTo(output, nullptr),
                          milvus::UnexpectedError);
         ExpectNativeCode(std::move(writer).IntoIndex(nullptr),
@@ -84,6 +86,7 @@ TEST(InvertedWriter, SerializationGuardsReleaseOnFailure) {
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     auto failed = EmitComponents(writer, sink, nullptr);
     ASSERT_FALSE(failed);
+    EXPECT_EQ(callbacks, 1);
     EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
     EXPECT_EQ(state.calls, (std::vector<std::string>{"finish", "write"}));
     state.fail_write = false;
