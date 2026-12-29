@@ -38,6 +38,7 @@
 
 #include <folly/ScopeGuard.h>
 #include <folly/Indestructible.h>
+#include <folly/executors/thread_factory/InitThreadFactory.h>
 #include "log/Log.h"
 #include "storage/LoadPriority.h"
 #endif
@@ -151,7 +152,7 @@ ParsePolicy(std::string_view text, Policy& policy) {
 }
 
 bool
-Prepare(Groups& groups, const Policy& policy) {
+Prepare(Groups& groups, const Policy& policy, std::atomic_flag& finished) {
     std::ifstream membership("/proc/thread-self/cgroup");
     std::string line;
     while (std::getline(membership, line)) {
@@ -216,7 +217,8 @@ Prepare(Groups& groups, const Policy& policy) {
         }
     }
     if (!HasToken(load / "cgroup.type", "threaded") ||
-        HasToken(load / "cgroup.freeze", "1")) {
+        (fs::exists(load / "cgroup.freeze") &&
+         !HasToken(load / "cgroup.freeze", "0"))) {
         return false;
     }
     // Only reuse a leaf without any existing workers.
@@ -239,20 +241,14 @@ Prepare(Groups& groups, const Policy& policy) {
             return false;
         }
     }
-    // A concurrent freeze must not block QueryNode startup. The probe
-    // owns its paths and never touches startup state after a timeout.
-    std::packaged_task<bool()> check(
-        [child = groups.load_threads, parent = groups.parent_threads] {
-            return Move(child) && Move(parent);
-        });
-    auto result = check.get_future();
-    std::thread probe(std::move(check));
-    if (result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        probe.detach();
-        return false;
-    }
+    // The supervisor retains the lock and rollback guards until the
+    // probe has exited, even if startup has already timed out.
+    bool moved = false;
+    std::thread probe([&] {
+        moved = Move(groups.load_threads) && Move(groups.parent_threads);
+    });
     probe.join();
-    if (!result.get() || !policy.Apply(load)) {
+    if (!moved || finished.test_and_set() || !policy.Apply(load)) {
         return false;
     }
     groups.owner_fd = fd;
@@ -282,31 +278,6 @@ Place(bool background) noexcept {
     return false;
 }
 
-class PlacementFactory final : public folly::ThreadFactory {
- public:
-    PlacementFactory(std::shared_ptr<folly::ThreadFactory> inner,
-                     LoadWorker role)
-        : inner_(std::move(inner)), role_(role) {
-    }
-
-    const std::string&
-    getNamePrefix() const override {
-        return inner_->getNamePrefix();
-    }
-
-    std::thread
-    newThread(folly::Func&& fn) override {
-        return inner_->newThread([role = role_, fn = std::move(fn)]() mutable {
-            worker = role;
-            Place(false);
-            fn();
-        });
-    }
-
- private:
-    std::shared_ptr<folly::ThreadFactory> inner_;
-    LoadWorker role_;
-};
 }  // namespace
 #endif
 
@@ -318,12 +289,28 @@ EnableLoadCPUQoS(std::string_view policy) noexcept {
         if (!ParsePolicy(policy, parsed)) {
             return false;
         }
-        static const bool ready = [&parsed] {
+        static const bool ready = [policy] {
             static folly::Indestructible<Groups> groups;
-            if (!Prepare(*groups, parsed)) {
+            auto finished = std::make_shared<std::atomic_flag>();
+            std::packaged_task<bool()> setup(
+                [text = std::string(policy), finished] {
+                    Policy owned{};
+                    return ParsePolicy(text, owned) &&
+                           Prepare(*groups, owned, *finished);
+                });
+            auto result = setup.get_future();
+            std::thread supervisor(std::move(setup));
+            // Cancellation and policy commit are mutually exclusive.
+            if (result.wait_for(std::chrono::seconds(5)) !=
+                    std::future_status::ready &&
+                !finished->test_and_set()) {
+                supervisor.detach();
                 return false;
             }
-            // Worker pools can outlive other static objects at shutdown.
+            supervisor.join();
+            if (!result.get()) {
+                return false;
+            }
             active.store(&*groups, std::memory_order_release);
             return true;
         }();
@@ -349,7 +336,11 @@ std::shared_ptr<folly::ThreadFactory>
 WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 #ifdef __linux__
     if (LoadCPUQoSEnabled()) {
-        return std::make_shared<PlacementFactory>(std::move(factory), role);
+        return std::make_shared<folly::InitThreadFactory>(std::move(factory),
+                                                          [role] {
+                                                              worker = role;
+                                                              Place(false);
+                                                          });
     }
 #endif
     return factory;

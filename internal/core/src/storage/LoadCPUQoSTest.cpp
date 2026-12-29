@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <string>
 #include <gtest/gtest.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -118,17 +119,21 @@ TEST(LoadCPUQoSTest, Placement) {
             EXPECT_EQ(Membership(), child);
             // A writer born in this task inherits the child. Force its
             // initial move to fail and verify the first callback retries.
-            auto writer = WithLoadCPUQoS(
-                std::make_shared<folly::NamedThreadFactory>("writer_retry"),
-                LoadWorker::Foreground);
+            FileWriteWorkerPool writer;
             ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
-            auto thread = writer->newThread([&] {
-                ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+            writer.SetWorker(1);
+            std::promise<void> restored;
+            ASSERT_TRUE(writer.AddTask([&] {
+                EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
                 EXPECT_EQ(Membership(), child);
-                ScopedLoadTask write;
-                EXPECT_EQ(Membership(), parent);
-            });
-            thread.join();
+                restored.set_value();
+            }));
+            restored.get_future().get();
+            std::promise<std::string> write_result;
+            ASSERT_TRUE(
+                writer.AddTask([&] { write_result.set_value(Membership()); }));
+            EXPECT_EQ(write_result.get_future().get(), parent);
+            writer.SetWorker(0);
         }
         EXPECT_EQ(Membership(), parent);
     });

@@ -62,6 +62,18 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
 		return err
 	}
+	nodeID := paramtable.GetNodeID()
+
+	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
+	// bypass it used to gate returned deleted rows to readers and was removed;
+	// row visibility filtering is now always enforced. The key stays
+	// recognized so an operator who set it to false gets this explicit
+	// failure instead of a silent behavior change on upgrade.
+	if !paramtable.Get().CommonCfg.VisibilityFilterEnabled.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg(
+			"common.visibilityFilterEnabled=false is no longer supported: row visibility filtering (timestamp, delete, and TTL) is always enforced; remove the setting to start this querynode")
+	}
+
 	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" {
 		if policy == "idle" {
 			policy = "cpu.idle=1"
@@ -74,18 +86,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		} else {
 			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
 		}
-	}
-
-	nodeID := paramtable.GetNodeID()
-
-	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
-	// bypass it used to gate returned deleted rows to readers and was removed;
-	// row visibility filtering is now always enforced. The key stays
-	// recognized so an operator who set it to false gets this explicit
-	// failure instead of a silent behavior change on upgrade.
-	if !paramtable.Get().CommonCfg.VisibilityFilterEnabled.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg(
-			"common.visibilityFilterEnabled=false is no longer supported: row visibility filtering (timestamp, delete, and TTL) is always enforced; remove the setting to start this querynode")
 	}
 
 	cGlogConf := C.CString(path.Join(paramtable.GetBaseTable().GetConfigDir(), paramtable.DefaultGlogConf))
