@@ -49,7 +49,7 @@ struct DefaultExecutorState {
     std::mutex executor_mutex;
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
-    std::unique_ptr<folly::CPUThreadPoolExecutor> urgent;
+    std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
 };
 
 DefaultExecutorState&
@@ -81,7 +81,8 @@ GetDefaultAsyncLoadExecutor() {
 }
 
 folly::Executor::KeepAlive<>
-SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent) {
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
+                        bool is_query_load) {
     if (!LoadCPUQoSEnabled()) {
         return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
     }
@@ -91,18 +92,18 @@ SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent) {
     {
         std::lock_guard lock(state.executor_mutex);
         if (executor && executor.get() != state.executor.get() &&
-            executor.get() != state.urgent.get()) {
+            executor.get() != state.query_load.get()) {
             return executor;
         }
-        if (urgent) {
-            if (!state.urgent) {
-                state.urgent = MakeLoadPriorityExecutor(
+        if (is_query_load) {
+            if (!state.query_load) {
+                state.query_load = MakeLoadPriorityExecutor(
                     {static_cast<size_t>(std::max(1, milvus::CPU_NUM)), 1},
                     WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>(
-                                       "SEGC_URGENT_"),
+                                       "SEGC_QALOAD_"),
                                    false));
             }
-            return folly::getKeepAliveToken(state.urgent.get());
+            return folly::getKeepAliveToken(state.query_load.get());
         }
     }
     return GetDefaultAsyncLoadExecutor();
@@ -115,8 +116,8 @@ SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights) {
     if (state.executor) {
         SetLoadPriorityExecutorWeights(*state.executor, weights);
     }
-    if (state.urgent) {
-        SetLoadPriorityExecutorWeights(*state.urgent, weights);
+    if (state.query_load) {
+        SetLoadPriorityExecutorWeights(*state.query_load, weights);
     }
 }
 

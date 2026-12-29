@@ -26,8 +26,10 @@ namespace milvus::storage {
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor();
 
+// Query loads include search and retrieve requests marked Urgent.
 folly::Executor::KeepAlive<>
-SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent);
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
+                        bool is_query_load);
 
 // Configures workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because

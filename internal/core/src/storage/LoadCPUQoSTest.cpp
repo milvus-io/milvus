@@ -99,6 +99,17 @@ TEST(LoadCPUQoSTest, Placement) {
     auto low = ResolveLoadExecutor(urgent.copy(), LoadSchedulingPriority::Low);
     EXPECT_EQ(folly::via(high.get(), &Membership).get(), child);
     EXPECT_EQ(folly::via(urgent.get(), &Membership).get(), parent);
+    auto worker_name = [] {
+        std::ifstream comm("/proc/thread-self/comm");
+        std::string name;
+        std::getline(comm, name);
+        return name;
+    };
+    EXPECT_TRUE(folly::via(urgent.get(), worker_name)
+                    .get()
+                    .starts_with("SEGC_QALOAD_"));
+    EXPECT_TRUE(
+        folly::via(low.get(), worker_name).get().starts_with("SEGC_ALOAD_"));
     EXPECT_EQ(folly::via(low.get(), &Membership).get(), child);
     for (auto priority : {HIGH, MIDDLE, LOW}) {
         auto& pool = ThreadPools::GetExecutor(priority);
