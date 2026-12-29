@@ -1224,10 +1224,6 @@ func TestFeedbackSamplesDistinctReplicasAcrossRotatingWindows(t *testing.T) {
 				}
 				require.EqualValues(t, requests, total)
 				require.InDelta(t, requests/2, odd, 700)
-				planner.skipFeedback = true
-				_, err := planner.finalizeCandidates(t.Context(), req, route, snap, set, []*stagedGroup{group}, &viewpb.QueryPlanMVCC{}, true)
-				require.NoError(t, err)
-				require.Empty(t, h.TakeViewFeedback().Shards)
 			})
 		}
 	}

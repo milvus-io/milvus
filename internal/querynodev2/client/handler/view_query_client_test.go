@@ -230,7 +230,7 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 			client := &queryViewClient{owner: owner, service: fakeLazyService[viewpb.ViewQueryServiceClient]{}}
 			_, err := executeViewQueryRPC(t.Context(), client, 11, func(ctx context.Context, _ viewpb.ViewQueryServiceClient, _ <-chan struct{}) (*viewpb.QueryOnViewResponse, error) {
 				require.True(t, contextutil.IsFailFastPick(ctx))
-				// A picker update during dispatch must not hide the captured revision.
+				// Another node changes availability during dispatch.
 				owner.availability = balancer.NewNodeAvailability()
 				return nil, tc.failure
 			})
@@ -239,6 +239,9 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 				require.ErrorAs(t, err, &unavailable)
 				require.Same(t, tc.failure, unavailable.Cause)
 				require.EqualValues(t, 11, unavailable.NodeID)
+				if !picker.IsErrSubConnNoExist(tc.failure) && !viewerror.AsViewError(tc.failure).IsNotPrimary() {
+					_, changed = owner.availability.Snapshot()
+				}
 				require.Equal(t, changed, unavailable.Changed)
 			} else {
 				require.Equal(t, tc.failure, err)
@@ -431,11 +434,16 @@ func TestQueryNodePickerReportsReadinessByNodeID(t *testing.T) {
 }
 
 func TestViewStreamSessionFailure(t *testing.T) {
-	for _, failure := range []error{viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("replaced")).Err(), picker.ErrSubConnNotExist} {
+	for _, failure := range []error{viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("replaced")).Err(), picker.ErrSubConnNotExist, viewerror.NewOnShutdownError("stopping"), status.Error(codes.Unavailable, "lost")} {
 		mockey.PatchConvey(failure.Error(), t, func() {
 			mockey.Mock((*fakeSearchOnViewClientStream).Recv).Return(nil, failure).Build()
 			mockey.Mock((*fakeQueryOnViewClientStream).Recv).Return(nil, failure).Build()
+			var revision chan struct{}
+			mockey.Mock((*balancer.NodeAvailability).Snapshot).To(func(*balancer.NodeAvailability) ([]int64, <-chan struct{}) {
+				return nil, revision
+			}).Build()
 			for _, gone := range []bool{false, true} {
+				revision = make(chan struct{})
 				owner := &clientImpl{lifetime: typeutil.NewLifetime(), availability: balancer.NewNodeAvailability(), sessionChanges: &sessionChanges{}}
 				_, changed := owner.availability.Snapshot()
 				searchRPC, queryRPC := &fakeSearchOnViewClientStream{}, &fakeQueryOnViewClientStream{}
@@ -448,8 +456,13 @@ func TestViewStreamSessionFailure(t *testing.T) {
 				require.NoError(t, err)
 				query, err := client.QueryOnViewStream(t.Context(), 11, &viewpb.QueryOnViewRequest{})
 				require.NoError(t, err)
-				// Discovery can change between dispatch and the first response.
-				owner.availability = balancer.NewNodeAvailability()
+				// An unrelated picker change invalidates the original revision.
+				close(revision)
+				revision = make(chan struct{})
+				inFlight := !picker.IsErrSubConnNoExist(failure) && !viewerror.AsViewError(failure).IsNotPrimary()
+				if inFlight {
+					_, changed = owner.availability.Snapshot()
+				}
 				if gone {
 					owner.sessionChanges.gone = map[int64]sessionRemoval{11: {until: time.Now().Add(time.Minute), ctx: t.Context()}}
 				}
@@ -461,6 +474,14 @@ func TestViewStreamSessionFailure(t *testing.T) {
 					require.Same(t, failure, missing.Cause)
 					require.Equal(t, changed, missing.Changed)
 					require.Equal(t, gone, missing.Gone)
+					require.Equal(t, owner.sessionChanges.removal(11), missing.Removal)
+					if inFlight {
+						select {
+						case <-missing.Changed:
+							t.Fatal("failure captured a stale revision")
+						default:
+						}
+					}
 				}
 				require.NoError(t, search.Close())
 				require.NoError(t, query.Close())

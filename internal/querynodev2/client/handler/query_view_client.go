@@ -133,8 +133,13 @@ func (qvc *queryViewClient) wrapNodeSessionUnavailable(err error, nodeID int64, 
 	if !missing && !ve.IsOnShutdown() && status.Code(err) != codes.Unavailable {
 		return err
 	}
+	// Picker misses belong to the dispatch revision. An in-flight failure can
+	// arrive much later, after unrelated changes have closed that revision.
+	if !missing {
+		_, changed = qvc.UnavailableNodes()
+	}
 	var removal context.Context
-	if missing && qvc.owner.sessionChanges != nil {
+	if qvc.owner.sessionChanges != nil {
 		removal = qvc.owner.sessionChanges.removal(nodeID)
 	}
 	return &viewerror.NodeSessionUnavailable{
