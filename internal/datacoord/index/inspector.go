@@ -790,10 +790,10 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 // segments in meta. Builds for dropped field indexes also need to reach the
 // scheduler so it can cancel them and let GC reclaim their artifacts.
 func (i *IndexInspector) reloadFromMeta() {
-	// The scheduler is already running. An Unissued build can be visited
+	// The scheduler may already be running. An Unissued build can be visited
 	// before the InProgress builds that occupy all available slots.
-	if gate, ok := i.scheduler.(task.IndexRecoveryGate); ok {
-		finish := gate.BeginIndexRecovery()
+	if gate, ok := i.scheduler.(task.RecoveryGate); ok {
+		finish := gate.BeginRecovery(taskcommon.Index)
 		defer finish()
 	}
 

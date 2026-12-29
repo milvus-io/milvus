@@ -159,10 +159,12 @@ func TestIndexInspector_inspect(t *testing.T) {
 type recoveryScheduler struct {
 	*task.MockGlobalScheduler
 	recovering bool
+	taskType   taskcommon.Type
 }
 
-func (s *recoveryScheduler) BeginIndexRecovery() func() {
+func (s *recoveryScheduler) BeginRecovery(taskType taskcommon.Type) func() {
 	s.recovering = true
+	s.taskType = taskType
 	return func() { s.recovering = false }
 }
 
@@ -237,10 +239,12 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 
 	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(scheduled task.Task) {
 		assert.True(t, scheduler.recovering)
+		assert.Equal(t, taskcommon.Index, scheduler.taskType)
 		assert.Equal(t, int64(4), scheduled.GetTaskSlot())
 	}).Return()
 	inspector.reloadFromMeta()
 	assert.False(t, scheduler.recovering)
+	assert.Equal(t, taskcommon.Index, scheduler.taskType)
 }
 
 // A notification round takes only the notified segments, deduplicated; the

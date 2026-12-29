@@ -54,6 +54,17 @@ type PublishingTask interface {
 	QueryTaskForPublication(cluster session.Cluster) func()
 }
 
+// DeferredReconcileTask is implemented by tasks whose worker execution has
+// finished and whose remaining publication reconciliation has been handed off
+// to an independent rate-limited reconciler. The scheduler removes the task
+// and releases its execution admission slot without dropping the worker result,
+// then invokes OnDeferredReconcileRemoved so the reconciler activates only
+// after scheduler removal completes.
+type DeferredReconcileTask interface {
+	ShouldDeferReconcile() bool
+	OnDeferredReconcileRemoved()
+}
+
 // CoordinatorResult determines how the scheduler handles a local completion attempt.
 type CoordinatorResult int
 

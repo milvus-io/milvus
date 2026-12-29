@@ -3,12 +3,15 @@ package etcdkv
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -68,6 +71,45 @@ func getContextWithTimeout(ctx context.Context, timeoutDuration time.Duration) (
 func markCompacted(err, wrapped error) error {
 	if errors.Is(err, rpctypes.ErrCompacted) {
 		return errors.Mark(wrapped, kv.ErrCompacted)
+	}
+	return wrapped
+}
+
+// requestTooLargeError tags a wrapped KV error with rpctypes.ErrRequestTooLarge
+// while preserving the underlying merr chain via Unwrap. Implementing Is
+// ensures both stdlib errors.Is and cockroachdb errors.Is detect it.
+type requestTooLargeError struct{ cause error }
+
+func (e requestTooLargeError) Error() string        { return e.cause.Error() }
+func (e requestTooLargeError) Unwrap() error        { return e.cause }
+func (e requestTooLargeError) Is(target error) bool { return target == rpctypes.ErrRequestTooLarge }
+
+// isOversizedRequestErr reports whether err is a definitive pre-proposal
+// request-size rejection: either etcd's server-side ErrRequestTooLarge or
+// gRPC's client-side MaxCallSendMsgSize rejection. Other ResourceExhausted
+// errors (rate limits, database quota) return false.
+func isOversizedRequestErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, rpctypes.ErrRequestTooLarge) {
+		return true
+	}
+	var grpcStatus interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcStatus) {
+		st := grpcStatus.GRPCStatus()
+		return st != nil && st.Code() == codes.ResourceExhausted &&
+			strings.Contains(st.Message(), "trying to send message larger than max")
+	}
+	return status.Code(err) == codes.ResourceExhausted &&
+		strings.Contains(err.Error(), "trying to send message larger than max")
+}
+
+// markRequestTooLarge preserves rpctypes.ErrRequestTooLarge across KV wrapping
+// for both server-side and client-side oversized request rejections.
+func markRequestTooLarge(err, wrapped error) error {
+	if wrapped != nil && isOversizedRequestErr(err) {
+		return requestTooLargeError{cause: wrapped}
 	}
 	return wrapped
 }

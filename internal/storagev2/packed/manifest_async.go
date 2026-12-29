@@ -545,7 +545,7 @@ type ManifestUpdateResult struct {
 // close its own IO context. Close drains accepted work.
 func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManifestPath string, config *indexpb.StorageConfig, updates *ManifestUpdates, complete func(ManifestUpdateResult, error)) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return &ManifestCommitError{Outcome: ManifestNotCommitted, Err: err}
 	}
 	if updates.isEmpty() {
 		complete(ManifestUpdateResult{ManifestPath: baseManifestPath}, nil)
@@ -553,10 +553,13 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 	}
 	baseManifest, parseErr := ParseManifestPath(baseManifestPath)
 	if parseErr != nil {
-		return merr.WrapErrDataIntegrity(parseErr, "parse base manifest path %q", baseManifestPath)
+		return &ManifestCommitError{
+			Outcome: ManifestNotCommitted,
+			Err:     merr.WrapErrDataIntegrity(parseErr, "parse base manifest path %q", baseManifestPath),
+		}
 	}
 	if err := io.acquire(ctx); err != nil {
-		return err
+		return &ManifestCommitError{Outcome: ManifestNotCommitted, Err: err}
 	}
 	err := io.submitOpen(ctx, baseManifest, config, C.LOON_TRANSACTION_RESOLVE_OVERWRITE, func(result manifestOpenResult) {
 		finish := func(updateResult ManifestUpdateResult, err error) {
@@ -567,12 +570,15 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 			complete(updateResult, err)
 		}
 		if result.err != nil {
-			finish(ManifestUpdateResult{}, result.err)
+			// Open failed before submitCommit was ever called, so no commit
+			// could have been attempted.
+			finish(ManifestUpdateResult{}, &ManifestCommitError{Outcome: ManifestNotCommitted, Err: result.err})
 			return
 		}
 		changed, hasIndexes, err := applyAsyncManifestUpdates(result.transaction, baseManifestPath, updates)
 		if err != nil {
-			finish(ManifestUpdateResult{}, err)
+			// Transaction preparation failed before submitCommit.
+			finish(ManifestUpdateResult{}, &ManifestCommitError{Outcome: ManifestNotCommitted, Err: err})
 			return
 		}
 		if !changed {
@@ -596,8 +602,9 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 	})
 	if err != nil {
 		io.release()
+		return &ManifestCommitError{Outcome: ManifestNotCommitted, Err: err}
 	}
-	return err
+	return nil
 }
 
 // OVERWRITE applies mutations to this transaction's exact read revision, even

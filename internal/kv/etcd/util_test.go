@@ -2,16 +2,22 @@ package etcdkv
 
 import (
 	"context"
+	stderrors "errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/suite"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type EtcdKVUtilSuite struct {
@@ -172,6 +178,50 @@ func (s *EtcdKVUtilSuite) TestGetContextWithTimeout() {
 		// Wait for timeout
 		<-newCtx.Done()
 		s.ErrorIs(newCtx.Err(), context.DeadlineExceeded, "context should be canceled due to timeout")
+	})
+}
+
+func (s *EtcdKVUtilSuite) TestMarkRequestTooLarge() {
+	s.Run("server-side ErrRequestTooLarge", func() {
+		raw := rpctypes.ErrRequestTooLarge
+		wrapped := markRequestTooLarge(raw, merr.WrapErrIoFailed("k", raw))
+		s.True(errors.Is(wrapped, rpctypes.ErrRequestTooLarge))
+		s.True(stderrors.Is(wrapped, rpctypes.ErrRequestTooLarge))
+		s.True(errors.Is(wrapped, merr.ErrIoFailed))
+	})
+
+	s.Run("client-side gRPC MaxCallSendMsgSize rejection", func() {
+		raw := status.Error(codes.ResourceExhausted, "grpc: trying to send message larger than max (2097200 vs. 2097152)")
+		wrappedPut := markRequestTooLarge(raw, merr.WrapErrIoFailed("k", raw))
+		s.True(errors.Is(wrappedPut, rpctypes.ErrRequestTooLarge))
+		s.True(stderrors.Is(wrappedPut, rpctypes.ErrRequestTooLarge))
+		s.True(errors.Is(wrappedPut, merr.ErrIoFailed))
+
+		wrappedTxn := markRequestTooLarge(raw, merr.WrapErrIoFailedErr(raw, "execute etcd txn failed"))
+		s.True(errors.Is(wrappedTxn, rpctypes.ErrRequestTooLarge))
+		s.True(stderrors.Is(wrappedTxn, rpctypes.ErrRequestTooLarge))
+		s.True(errors.Is(wrappedTxn, merr.ErrIoFailed))
+
+		wrappedCause := errors.Wrap(raw, "wrapped clientv3 call")
+		wrappedNested := markRequestTooLarge(wrappedCause, merr.WrapErrIoFailedErr(wrappedCause, "execute etcd txn failed"))
+		s.True(errors.Is(wrappedNested, rpctypes.ErrRequestTooLarge))
+		s.True(stderrors.Is(wrappedNested, rpctypes.ErrRequestTooLarge))
+	})
+
+	s.Run("other ResourceExhausted and transient errors are not marked", func() {
+		cases := []error{
+			rpctypes.ErrTooManyRequests,
+			rpctypes.ErrNoSpace,
+			status.Error(codes.ResourceExhausted, "etcdserver: mvcc: database space exceeded"),
+			status.Error(codes.ResourceExhausted, "rate limit exceeded"),
+			status.Error(codes.Unavailable, "connection closed"),
+			context.DeadlineExceeded,
+		}
+		for _, raw := range cases {
+			wrapped := markRequestTooLarge(raw, merr.WrapErrIoFailedErr(raw, "execute etcd txn failed"))
+			s.False(errors.Is(wrapped, rpctypes.ErrRequestTooLarge), "unexpected ErrRequestTooLarge mark for %v", raw)
+			s.False(stderrors.Is(wrapped, rpctypes.ErrRequestTooLarge), "unexpected stdlib ErrRequestTooLarge mark for %v", raw)
+		}
 	})
 }
 

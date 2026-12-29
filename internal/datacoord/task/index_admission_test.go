@@ -140,7 +140,7 @@ func TestIndexAdmissionHotUpdate(t *testing.T) {
 func TestIndexAdmissionRecovery(t *testing.T) {
 	s, limit := admissionScheduler(t)
 	limit(1)
-	finish := s.BeginIndexRecovery()
+	finish := s.BeginRecovery(taskcommon.Index)
 	waiting := newBuild(1)
 	s.Enqueue(waiting)
 	s.schedule()

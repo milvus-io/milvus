@@ -877,7 +877,7 @@ func (kv *etcdKV) putEtcdMeta(ctx context.Context, key, val string, opts ...clie
 		metrics.MetaOpCounter.WithLabelValues(metrics.MetaPutLabel, metrics.FailLabel).Inc()
 	}
 
-	return resp, merr.WrapErrIoFailed(key, err)
+	return resp, markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 }
 
 func (kv *etcdKV) removeEtcdMeta(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.DeleteResponse, error) {
@@ -938,8 +938,10 @@ func (kv *etcdKV) executeTxn(txn clientv3.Txn, ops ...clientv3.Op) (*clientv3.Tx
 
 	if err != nil {
 		// Keep the existing IO classification at this boundary, but retain the
-		// driver cause so callers can distinguish transient etcd errors.
-		err = merr.WrapErrIoFailedErr(err, "execute etcd txn failed")
+		// driver cause so callers can distinguish transient etcd errors and
+		// client-side oversized message rejections.
+		rawErr := err
+		err = markRequestTooLarge(rawErr, merr.WrapErrIoFailedErr(rawErr, "execute etcd txn failed"))
 	}
 	return resp, err
 }

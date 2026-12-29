@@ -561,6 +561,23 @@ func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
 	}
 }
 
+func TestComponentParam_MaxInProgressStatsTasks(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.MaxInProgressStatsTasks
+	require.Equal(t, "dataCoord.scheduler.maxInProgressStatsTasks", limit.Key)
+	field, ok := reflect.TypeOf(&params.DataCoordCfg).Elem().FieldByName("MaxInProgressStatsTasks")
+	require.True(t, ok)
+	assert.Equal(t, "true", field.Tag.Get("refreshable"))
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	assert.Equal(t, 512, limit.GetAsInt())
+	for _, value := range []int{256, 64, 0, -1} {
+		require.NoError(t, params.Save(limit.Key, fmt.Sprint(value)))
+		assert.Equal(t, value, limit.GetAsInt())
+	}
+}
+
 func TestComponentParam_DataCoordSnapshotExportMaxConcurrentJobs(t *testing.T) {
 	Init()
 	params := Get()

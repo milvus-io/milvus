@@ -251,6 +251,16 @@ func (stm *StatsTaskMeta) UpdateVersion(taskID, nodeID int64) error {
 }
 
 func (stm *StatsTaskMeta) UpdateTaskState(taskID int64, state indexpb.JobState, failReason string) error {
+	return stm.UpdateTaskStateWithContext(stm.ctx, taskID, state, failReason)
+}
+
+func (stm *StatsTaskMeta) UpdateTaskStateWithContext(ctx context.Context, taskID int64, state indexpb.JobState, failReason string) error {
+	if ctx == nil {
+		ctx = stm.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	stm.keyLock.Lock(taskID)
 	defer stm.keyLock.Unlock(taskID)
 
@@ -262,9 +272,15 @@ func (stm *StatsTaskMeta) UpdateTaskState(taskID int64, state indexpb.JobState, 
 	cloneT := proto.Clone(t).(*indexpb.StatsTask)
 	cloneT.State = state
 	cloneT.FailReason = failReason
+	if state == indexpb.JobState_JobStateInit {
+		// Clear NodeID once a reset back to Init is durably recorded so restart
+		// recovery can distinguish cleanly reset Init tasks from tasks whose
+		// UpdateVersion bound a worker before InProgress persisted.
+		cloneT.NodeID = 0
+	}
 
-	if err := stm.catalog.Update(stm.ctx, metastore.SaveStatsTask(cloneT)); err != nil {
-		mlog.Warn(stm.ctx, "update stats task state failed",
+	if err := stm.catalog.Update(ctx, metastore.SaveStatsTask(cloneT)); err != nil {
+		mlog.Warn(ctx, "update stats task state failed",
 			mlog.FieldTaskID(t.GetTaskID()),
 			mlog.Err(err))
 		return err
@@ -369,11 +385,46 @@ func (stm *StatsTaskMeta) HasStatsTask(segmentID int64, subJobType indexpb.Stats
 	return exists
 }
 
+// GetDurableStatsTask reads the authoritative StatsTask record directly from
+// catalog so callers can reconcile an ambiguous Failed state write before
+// querying the worker, resetting to Init, or re-entering SetJobInfo.
+func (stm *StatsTaskMeta) GetDurableStatsTask(ctx context.Context, taskID int64) (*indexpb.StatsTask, error) {
+	if stm.catalog == nil {
+		if t, ok := stm.tasks.Get(taskID); ok {
+			return proto.Clone(t).(*indexpb.StatsTask), nil
+		}
+		return nil, merr.ErrIoKeyNotFound
+	}
+	if ctx == nil {
+		ctx = stm.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return metastore.GetStatsTask(ctx, stm.catalog, taskID)
+}
+
+// SyncTaskFromCatalog updates the in-memory task maps to match an authoritative
+// record read directly from catalog.
+func (stm *StatsTaskMeta) SyncTaskFromCatalog(t *indexpb.StatsTask) {
+	if t == nil {
+		return
+	}
+	taskID := t.GetTaskID()
+	stm.keyLock.Lock(taskID)
+	defer stm.keyLock.Unlock(taskID)
+	cloned := proto.Clone(t).(*indexpb.StatsTask)
+	stm.tasks.Insert(taskID, cloned)
+	secondaryKey := createSecondaryIndexKey(cloned.GetSegmentID(), cloned.GetSubJobType().String())
+	stm.segmentID2Tasks.Insert(secondaryKey, cloned)
+}
+
 func (stm *StatsTaskMeta) CanCleanedTasks() []int64 {
 	needCleanedTaskIDs := make([]int64, 0)
 	stm.tasks.Range(func(key UniqueID, value *indexpb.StatsTask) bool {
-		if value.GetCanRecycle() && (value.GetState() == indexpb.JobState_JobStateFinished ||
-			value.GetState() == indexpb.JobState_JobStateFailed) {
+		if value.GetCanRecycle() &&
+			(value.GetState() == indexpb.JobState_JobStateFinished ||
+				value.GetState() == indexpb.JobState_JobStateFailed) {
 			needCleanedTaskIDs = append(needCleanedTaskIDs, key)
 		}
 		return true

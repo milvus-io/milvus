@@ -28,9 +28,9 @@ type PriorityQueue interface {
 	Push(task Task)
 	// Pop get the task next ready to run.
 	Pop() Task
-	PopNonIndex() Task
-	Counts() (total, indexes int)
-	LocalCandidates(indexBlocked, workerBlocked bool) []int64
+	PopFiltered(skipIndex, skipStats bool) Task
+	Counts() (total, indexes, stats int)
+	LocalCandidates(indexBlocked, statsBlocked, workerBlocked bool) []int64
 	Get(taskID int64) Task
 	Remove(taskID int64)
 	TaskCount() int
@@ -41,13 +41,14 @@ type PriorityQueue interface {
 
 var _ PriorityQueue = &priorityQueuePolicy{}
 
-// Merge the heads by task ID normally. When index dispatch is capped, the
-// other heap remains directly accessible regardless of the index backlog.
+// Merge the heads by task ID normally. When index or stats dispatch is capped,
+// the unblocked heaps remain directly accessible regardless of the capped backlog.
 type priorityQueuePolicy struct {
-	lock           sync.RWMutex
-	tasks          map[int64]*pendingTask
-	other, indexes taskHeap
-	indexCursor    int
+	lock                  sync.RWMutex
+	tasks                 map[int64]*pendingTask
+	other, indexes, stats taskHeap
+	indexCursor           int
+	statsCursor           int
 }
 
 type pendingTask struct {
@@ -84,10 +85,14 @@ func NewPriorityQueuePolicy() *priorityQueuePolicy {
 }
 
 func (q *priorityQueuePolicy) queueFor(task Task) *taskHeap {
-	if task.GetTaskType() == taskcommon.Index {
+	switch task.GetTaskType() {
+	case taskcommon.Index:
 		return &q.indexes
+	case taskcommon.Stats:
+		return &q.stats
+	default:
+		return &q.other
 	}
-	return &q.other
 }
 
 func (q *priorityQueuePolicy) Push(task Task) {
@@ -102,18 +107,32 @@ func (q *priorityQueuePolicy) Push(task Task) {
 }
 
 func (q *priorityQueuePolicy) Pop() Task {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	if len(q.indexes) > 0 && (len(q.other) == 0 || q.indexes[0].GetTaskID() < q.other[0].GetTaskID()) {
-		return q.pop(&q.indexes)
-	}
-	return q.pop(&q.other)
+	return q.PopFiltered(false, false)
 }
 
-func (q *priorityQueuePolicy) PopNonIndex() Task {
+func (q *priorityQueuePolicy) PopFiltered(skipIndex, skipStats bool) Task {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	return q.pop(&q.other)
+	var best *taskHeap
+	consider := func(h *taskHeap) {
+		if len(*h) == 0 {
+			return
+		}
+		if best == nil || (*h)[0].GetTaskID() < (*best)[0].GetTaskID() {
+			best = h
+		}
+	}
+	consider(&q.other)
+	if !skipIndex {
+		consider(&q.indexes)
+	}
+	if !skipStats {
+		consider(&q.stats)
+	}
+	if best == nil {
+		return nil
+	}
+	return q.pop(best)
 }
 
 func (q *priorityQueuePolicy) pop(h *taskHeap) Task {
@@ -140,10 +159,10 @@ func (q *priorityQueuePolicy) TaskCount() int {
 	return len(q.tasks)
 }
 
-func (q *priorityQueuePolicy) Counts() (total, indexes int) {
+func (q *priorityQueuePolicy) Counts() (total, indexes, stats int) {
 	q.lock.RLock()
 	defer q.lock.RUnlock()
-	return len(q.tasks), len(q.indexes)
+	return len(q.tasks), len(q.indexes), len(q.stats)
 }
 
 func (q *priorityQueuePolicy) TaskCountBy(filter func(Task) bool) int {
@@ -161,10 +180,13 @@ func (q *priorityQueuePolicy) TaskCountBy(filter func(Task) bool) int {
 func (q *priorityQueuePolicy) TaskCountByType(kind taskcommon.Type) int {
 	q.lock.RLock()
 	defer q.lock.RUnlock()
-	if kind == taskcommon.Index {
+	switch kind {
+	case taskcommon.Index:
 		return len(q.indexes)
+	case taskcommon.Stats:
+		return len(q.stats)
 	}
-	// A stats admission check must not walk the capped index backlog.
+	// Uncapped admission checks must not walk capped index or stats backlogs.
 	count := 0
 	for _, item := range q.other {
 		if item.GetTaskType() == kind {
@@ -177,7 +199,7 @@ func (q *priorityQueuePolicy) TaskCountByType(kind taskcommon.Type) int {
 func (q *priorityQueuePolicy) TaskIDs() []int64 {
 	q.lock.RLock()
 	defer q.lock.RUnlock()
-	return taskIDs(q.other, q.indexes)
+	return taskIDs(q.other, q.indexes, q.stats)
 }
 
 func taskIDs(heaps ...taskHeap) []int64 {
@@ -194,26 +216,50 @@ func taskIDs(heaps ...taskHeap) []int64 {
 	return ids
 }
 
-// LocalCandidates keeps coordinator-only index completions moving even
-// while worker dispatch is capped. Rotate through a bounded window instead
-// of walking and repricing the entire backlog on every scheduler tick.
-func (q *priorityQueuePolicy) LocalCandidates(indexBlocked, workerBlocked bool) []int64 {
-	if !indexBlocked {
+func nextHeapWindow(h taskHeap, cursor *int) taskHeap {
+	const batchSize = 128
+	if len(h) == 0 {
+		*cursor = 0
+		return nil
+	}
+	if *cursor >= len(h) {
+		*cursor = 0
+	}
+	start := *cursor
+	*cursor = min(start+batchSize, len(h))
+	return h[start:*cursor]
+}
+
+// LocalCandidates keeps coordinator-only completions moving even while worker
+// dispatch is capped. Rotate through a bounded window for each capped heap
+// instead of walking and repricing the entire backlog on every scheduler tick.
+func (q *priorityQueuePolicy) LocalCandidates(indexBlocked, statsBlocked, workerBlocked bool) []int64 {
+	if !indexBlocked && !statsBlocked {
 		return q.TaskIDs()
 	}
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	const batchSize = 128
-	if q.indexCursor >= len(q.indexes) {
-		q.indexCursor = 0
-	}
-	start := q.indexCursor
-	q.indexCursor = min(start+batchSize, len(q.indexes))
-	window := q.indexes[start:q.indexCursor]
+	var heaps [3]taskHeap
+	n := 0
 	if workerBlocked {
-		return taskIDs(q.other, window)
+		heaps[n] = q.other
+		n++
 	}
-	return taskIDs(window)
+	if indexBlocked {
+		heaps[n] = nextHeapWindow(q.indexes, &q.indexCursor)
+		n++
+	} else if workerBlocked {
+		heaps[n] = q.indexes
+		n++
+	}
+	if statsBlocked {
+		heaps[n] = nextHeapWindow(q.stats, &q.statsCursor)
+		n++
+	} else if workerBlocked {
+		heaps[n] = q.stats
+		n++
+	}
+	return taskIDs(heaps[:n]...)
 }
 
 func (q *priorityQueuePolicy) Remove(id int64) {
