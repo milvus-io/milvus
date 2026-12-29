@@ -188,10 +188,11 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
 const std::string kKey = "footer-reuse.parquet";
 
 arrow::Result<std::shared_ptr<arrow::Buffer>>
-MakePackedFile(int32_t base = 0) {
+MakePackedFile(int32_t base = 0, int group_count = 3) {
     RowGroupMetadataVector groups;
-    for (int i = 0; i < 3; ++i) {
-        groups.Add(RowGroupMetadata(8, 2, 2 * i));
+    const int rows = 6 / group_count;
+    for (int i = 0; i < group_count; ++i) {
+        groups.Add(RowGroupMetadata(sizeof(int32_t) * rows, rows, rows * i));
     }
     GroupFieldIDList fields(std::vector<std::vector<int>>{{100}});
     auto kv = arrow::key_value_metadata(
@@ -217,7 +218,7 @@ MakePackedFile(int32_t base = 0) {
         *table,
         arrow::default_memory_pool(),
         output,
-        2,
+        rows,
         props.build(),
         ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
     return output->Finish();
@@ -357,6 +358,111 @@ class GrowingFooterTest : public ::testing::Test {
                                             keys);
     static constexpr auto priority = proto::common::LoadPriority::HIGH;
 };
+
+TEST_F(GrowingFooterTest, ReadsSmallFilesConcurrentlyWithinBudget) {
+    using namespace std::chrono_literals;
+    auto small = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    auto files =
+        PrepareGrowingParquetFiles(keys, small, priority, nullptr, 1, 100);
+    const auto footer_reads = small->counts->footer_reads.load();
+    const auto old_bytes = admission.CapacityBytes();
+    auto restore =
+        folly::makeGuard([&] { admission.SetCapacityBytes(old_bytes); });
+    admission.SetCapacityBytes(48);
+    admission.SetCapacitySlots(4);
+
+    std::promise<void> second;
+    auto ready = second.get_future();
+    std::atomic<int> started{0};
+    std::vector<int> seen(files.size());
+    auto consume = [&](size_t index, const arrow::Table& table) {
+        EXPECT_EQ(table.num_rows(), 6);
+        ++seen[index];
+        const int n = ++started;
+        if (n == 1) {
+            EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+        } else if (n == 2) {
+            admission.UpdateMetrics();
+            EXPECT_EQ(
+                cachinglayer::monitor::internal_load_admission_reserved_bytes
+                    .Value(),
+                48);
+            EXPECT_EQ(
+                cachinglayer::monitor::internal_load_admission_reserved_slots
+                    .Value(),
+                2);
+            second.set_value();
+        }
+    };
+    ASSERT_TRUE(TryReadGrowingRowGroups(files, priority, nullptr, consume));
+    EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
+    EXPECT_EQ(small->counts->footer_reads, footer_reads);
+    EXPECT_EQ(small->counts->handles, 0);
+    admission.UpdateMetrics();
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_bytes.Value(),
+        0);
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_slots.Value(),
+        0);
+}
+
+TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
+    auto small = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    auto files =
+        PrepareGrowingParquetFiles(keys, small, priority, nullptr, 1, 100);
+    admission.SetCapacitySlots(1);
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    std::atomic<int> converted{0};
+    auto consume = [&](size_t, const arrow::Table&) {
+        ++converted;
+        cancel.requestCancellation();
+    };
+    small->counts->fail_reads = true;
+    try {
+        TryReadGrowingRowGroups(files, priority, &ctx, consume);
+        FAIL() << "expected read failure";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
+    }
+    EXPECT_EQ(converted, 0);
+    small->counts->fail_reads = false;
+    try {
+        TryReadGrowingRowGroups(files, priority, &ctx, consume);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(converted, 1);
+    EXPECT_EQ(small->counts->handles, 0);
+    admission.UpdateMetrics();
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_bytes.Value(),
+        0);
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_slots.Value(),
+        0);
+}
+
+TEST_F(GrowingFooterTest, RowGroupFallbackDoesNotReadData) {
+    auto files =
+        PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100);
+    auto unexpected = [](size_t, const arrow::Table&) {
+        FAIL() << "unexpected row group";
+    };
+    EXPECT_FALSE(TryReadGrowingRowGroups(files, priority, nullptr, unexpected));
+    EXPECT_EQ(fs->counts->data_reads, 0);
+
+    auto small = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    files = PrepareGrowingParquetFiles(keys, small, priority, nullptr, 1, 100);
+    storage::SetLoadAsyncReadEnabled(false);
+    EXPECT_FALSE(TryReadGrowingRowGroups(files, priority, nullptr, unexpected));
+    EXPECT_EQ(small->counts->data_reads, 0);
+}
 
 TEST_F(GrowingFooterTest, OverlapsOpensAndReusesFootersInBinlogOrder) {
     std::promise<void> second_open;
