@@ -393,7 +393,7 @@ class FileWriteWorkerPool {
                 {threads, threads},
                 WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>(
                                    "MILVUS_FL_WR_"),
-                               false));
+                               LoadWorker::Foreground));
             std::lock_guard lock(executor_mutex_);
             executor_ = std::move(next);
         } else {

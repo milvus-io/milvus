@@ -29,23 +29,24 @@ EnableLoadCPUQoS(std::string_view policy) noexcept;
 bool
 LoadCPUQoSEnabled() noexcept;
 
-// Foreground workers may be spawned by a background submitter. Explicitly
-// place both kinds of worker before Folly starts consuming tasks.
-std::shared_ptr<folly::ThreadFactory>
-WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, bool background);
+enum class LoadWorker { Shared, Background, Foreground };
 
-// Shared synchronous workers keep their concurrency limit. Temporarily run
-// urgent work in the parent and restore placement even on cancellation.
-class ScopedUrgentLoad {
+// Explicitly place new workers, including those spawned by a background task.
+std::shared_ptr<folly::ThreadFactory>
+WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role);
+
+// Shared pools wait and dequeue in the parent. Only the body of a
+// background task runs in the child, after Folly installs RequestContext.
+class ScopedLoadTask {
  public:
-    explicit ScopedUrgentLoad(bool urgent) noexcept;
-    ~ScopedUrgentLoad();
-    ScopedUrgentLoad(const ScopedUrgentLoad&) = delete;
-    ScopedUrgentLoad&
-    operator=(const ScopedUrgentLoad&) = delete;
+    ScopedLoadTask();
+    ~ScopedLoadTask();
+    ScopedLoadTask(const ScopedLoadTask&) = delete;
+    ScopedLoadTask&
+    operator=(const ScopedLoadTask&) = delete;
 
  private:
-    bool restore_;
+    bool restore_ = false;
 };
 
 }  // namespace milvus::storage

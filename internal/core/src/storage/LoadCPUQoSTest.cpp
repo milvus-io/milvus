@@ -16,6 +16,13 @@
 
 #include "storage/LoadCPUQoS.h"
 #include "storage/storage_c.h"
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -29,8 +36,8 @@ namespace milvus::storage {
 namespace {
 TEST(LoadCPUQoSTest, DisabledPreservesFactory) {
     auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
-    EXPECT_EQ(WithLoadCPUQoS(factory, true), factory);
-    EXPECT_EQ(WithLoadCPUQoS(factory, false), factory);
+    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Shared), factory);
+    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Foreground), factory);
 }
 
 TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
@@ -81,6 +88,39 @@ TEST(LoadCPUQoSTest, Placement) {
     EXPECT_EQ(Membership(), parent);
     const auto child =
         parent + (parent.ends_with("/") ? "" : "/") + "milvus-load";
+    // A second open file description must not be able to take ownership
+    // even before any lazy workers have entered the child.
+    const auto root = "/sys/fs/cgroup" + parent.substr(3);
+    const int fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
+    EXPECT_EQ(errno, EWOULDBLOCK);
+    close(fd);
+
+    // This opt-in test runs in an isolated process. Fail one migration
+    // with EMFILE and check the same worker retries after recovery.
+    auto factory =
+        WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>("qos_retry"),
+                       LoadWorker::Shared);
+    auto worker = factory->newThread([&] {
+        struct rlimit limit {};
+        ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
+        auto exhausted = limit;
+        exhausted.rlim_cur = 0;
+        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+        {
+            ScopedLoadTask failed;
+            ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+            EXPECT_EQ(Membership(), parent);
+        }
+        {
+            ScopedLoadTask retry;
+            EXPECT_EQ(Membership(), child);
+        }
+        EXPECT_EQ(Membership(), parent);
+    });
+    worker.join();
+
     const auto path = "/sys/fs/cgroup" + child.substr(3) + "/";
     std::ifstream policy(path + requested.substr(0, sep));
     std::string value;

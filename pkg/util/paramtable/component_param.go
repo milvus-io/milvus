@@ -5565,7 +5565,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Version:      "3.0.1",
 		DefaultValue: "off",
 		Export:       false,
-		Doc:          "Linux cgroup v2 CPU policy for load workers. Choose off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Requires delegation and a restart.",
+		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers. The MILVUS_LOAD_ executor is excluded. Choose off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Requires delegation and a restart.",
 		Formatter: func(v string) string {
 			policy := strings.ToLower(strings.TrimSpace(v))
 			switch policy {

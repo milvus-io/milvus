@@ -22,15 +22,8 @@
 
 #include "log/Log.h"
 #include "storage/LoadScheduling.h"
-#include "storage/LoadPriority.h"
 
 namespace milvus {
-
-bool
-ThreadPool::IsUrgentLoad() {
-    return storage::CurrentLoadSchedulingKey().priority ==
-           LoadSchedulingPriority::Urgent;
-}
 
 int CPU_NUM = DEFAULT_CPU_NUM;
 std::atomic<int> THREAD_POOL_MAX_THREADS_SIZE(
@@ -103,12 +96,13 @@ ThreadPool::ThreadPool(float thread_core_coefficient,
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
     auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
-    executor_ =
-        order_loads_by_sequence
-            ? storage::MakeLoadPriorityExecutor(
-                  threads, storage::WithLoadCPUQoS(std::move(factory), true))
-            : std::make_unique<folly::CPUThreadPoolExecutor>(
-                  threads, std::move(factory));
+    executor_ = order_loads_by_sequence
+                    ? storage::MakeLoadPriorityExecutor(
+                          threads,
+                          storage::WithLoadCPUQoS(std::move(factory),
+                                                  storage::LoadWorker::Shared))
+                    : std::make_unique<folly::CPUThreadPoolExecutor>(
+                          threads, std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used
     // (WAIT_SECONDS=2). Use the per-instance setter rather than the global
     // folly "threadtimeout_ms" gflag: the flag is read once in the base
