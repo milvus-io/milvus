@@ -54,6 +54,12 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
+    // No path of this expression reads the mask.
+    bool
+    ConsumesBitmapInput() const override {
+        return false;
+    }
+
     void
     DetermineExecPath() override;
 

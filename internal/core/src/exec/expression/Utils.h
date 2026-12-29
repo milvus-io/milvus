@@ -47,6 +47,17 @@ IsTextIndexOpType(proto::plan::OpType op) {
            op == proto::plan::OpType::TextMatchFuzzy;
 }
 
+// LIKE-family and regex ops. On an index path they are served by the ngram
+// index, FM-index candidates or a pattern-capable scalar index.
+inline bool
+IsPatternMatchOpType(proto::plan::OpType op) {
+    return op == proto::plan::OpType::Match ||
+           op == proto::plan::OpType::PrefixMatch ||
+           op == proto::plan::OpType::PostfixMatch ||
+           op == proto::plan::OpType::InnerMatch ||
+           op == proto::plan::OpType::RegexMatch;
+}
+
 [[maybe_unused]] static ColumnVectorPtr
 GetColumnVector(const VectorPtr& result) {
     ColumnVectorPtr res;

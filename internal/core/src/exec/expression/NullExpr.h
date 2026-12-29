@@ -66,6 +66,12 @@ class PhyNullExpr : public SegmentExpr {
     bool
     CanExecuteAllAtOnce() const override;
 
+    // No path of this expression reads the mask.
+    bool
+    ConsumesBitmapInput() const override {
+        return false;
+    }
+
     void
     DetermineExecPath() override;
 
