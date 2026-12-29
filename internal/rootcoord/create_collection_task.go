@@ -531,13 +531,13 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	schemautil.MarkStructSubFieldsTextMatch(target.GetStructArrayFields())
 	err = resolveSchemaAnalyzerPaths(target, nil)
 	if err == nil {
-		if mismatch := schemautil.ValidateMilvusTableSchemaIdentity(target, sourceSchema); mismatch != nil {
+		if mismatch := typeutil.ValidateMilvusTableSchemaIdentity(target, sourceSchema); mismatch != nil {
 			err = merr.Wrap(mismatch, "milvus-table target schema must match source snapshot schema")
 		}
 	}
 	if err != nil {
 		// Only an identical duplicate can bypass fresh admission in Prepare.
-		if schemautil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema) != nil {
+		if typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema) != nil {
 			return err
 		}
 		t.newMilvusTablePathErr = err

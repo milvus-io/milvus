@@ -707,7 +707,7 @@ func jsonDocumentForStorage(field string, document string) ([]byte, error) {
 		return nil, err
 	}
 
-	if json.HasLoneSurrogate(document) {
+	if common.HasLoneSurrogate(document) {
 		// Decode with UseNumber so every number keeps its literal. Going through
 		// float64 would rewrite the ones that need more than 53 bits, and an
 		// earlier version tried to predict which those were: it asked whether the
@@ -1435,7 +1435,7 @@ func checkAndSetData(body []byte, collSchema *schemapb.CollectionSchema, partial
 			if !compatibilityMode {
 				var keyErr error
 				data.ForEach(func(key, _ gjson.Result) bool {
-					if json.HasLoneSurrogate(key.Raw) {
+					if common.HasLoneSurrogate(key.Raw) {
 						keyErr = merr.WrapErrParameterInvalidMsg(
 							"field name %s contains an unpaired surrogate, which the JSON engine cannot read", key.Raw)
 						return false

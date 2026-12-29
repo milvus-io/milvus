@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -68,7 +67,7 @@ func (t *RefreshExternalCollectionTask) initializeMilvusTableFieldMapping() erro
 		return err
 	}
 	target := t.req.GetSchema()
-	if err := schemautil.ValidateMilvusTableSchemaIdentity(target, source); err != nil {
+	if err := typeutil.ValidateMilvusTableSchemaIdentity(target, source); err != nil {
 		return merr.Wrap(err, "resolve milvus-table source fields")
 	}
 	sourceFields := make(map[string]*schemapb.FieldSchema)

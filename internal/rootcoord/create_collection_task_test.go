@@ -39,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -48,6 +47,7 @@ import (
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -1859,7 +1859,7 @@ func TestPrepareSchemaPreservesMilvusTableDynamicDefinition(t *testing.T) {
 				require.Equal(t, 1, dynamicFields)
 				require.True(t, proto.Equal(expectedMeta, typeutil.GetDynamicField(schema)), "source dynamic definition must survive schema preparation (replay=%t)", replay)
 				// Exercise the same strict identity boundary used by refresh.
-				require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(schema, source))
+				require.NoError(t, typeutil.ValidateMilvusTableSchemaIdentity(schema, source))
 				schema = proto.Clone(schema).(*schemapb.CollectionSchema)
 			}
 			require.Equal(t, 1, metadataReads, "replay must not reopen the source snapshot")
@@ -1874,8 +1874,10 @@ func TestMilvusTableBuiltinAnalyzerIdentity(t *testing.T) {
 	for _, tc := range []struct{ key, raw, expanded string }{
 		{common.AnalyzerParamKey, legacy, pinned},
 		{common.MultiAnalyzerParamKey, `{"by_field":"lang","analyzers":{"default":` + legacy + `}}`, `{"by_field":"lang","analyzers":{"default":` + pinned + `}}`},
-		{common.MultiAnalyzerParamKey, `{"by_field":"lang","alias":{"x":"\ud800","en":"default"},"analyzers":{"default":` + legacy + `}}`,
-			`{"analyzers":{"\u0064efault":{"filter":["lowercase"],"tokenizer":"standard"}},"alias":{"\u0065n":"d\u0065fault","x":"\ud800"},"by_field":"lang"}`},
+		{
+			common.MultiAnalyzerParamKey, `{"by_field":"lang","alias":{"x":"\ud800","en":"default"},"analyzers":{"default":` + legacy + `}}`,
+			`{"analyzers":{"\u0064efault":{"filter":["lowercase"],"tokenizer":"standard"}},"alias":{"\u0065n":"d\u0065fault","x":"\ud800"},"by_field":"lang"}`,
+		},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
@@ -1885,11 +1887,11 @@ func TestMilvusTableBuiltinAnalyzerIdentity(t *testing.T) {
 			target := proto.Clone(source).(*schemapb.CollectionSchema)
 			target.Fields[0].ExternalField = "body"
 			target.Fields[0].TypeParams[0].Value = tc.expanded
-			require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
+			require.NoError(t, typeutil.ValidateMilvusTableSchemaIdentity(target, source))
 			require.Equal(t, tc.raw, source.Fields[0].TypeParams[0].Value)
 			require.Equal(t, tc.expanded, target.Fields[0].TypeParams[0].Value)
 			target.Fields[0].TypeParams[0].Value = strings.Replace(tc.expanded, "lowercase", "uppercase", 1)
-			require.Error(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
+			require.Error(t, typeutil.ValidateMilvusTableSchemaIdentity(target, source))
 		})
 	}
 }
@@ -1969,7 +1971,7 @@ func TestPrepareSchemaMilvusTableStruct(t *testing.T) {
 						require.Contains(t, infos[0].Params, `"tokenizer":"standard"`)
 						require.Contains(t, infos[0].Params, "/words.txt")
 					}
-					require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
+					require.NoError(t, typeutil.ValidateMilvusTableSchemaIdentity(target, source))
 				}
 				require.True(t, proto.Equal(original, source))
 			})
@@ -1978,8 +1980,10 @@ func TestPrepareSchemaMilvusTableStruct(t *testing.T) {
 }
 
 func TestPrepareMilvusTableSnapshotSchemaKeepsTargetAllocation(t *testing.T) {
-	sourceText := &schemapb.FieldSchema{FieldID: 106, Name: "text", DataType: schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"standard","filter":["lowercase"]}`}}}
+	sourceText := &schemapb.FieldSchema{
+		FieldID: 106, Name: "text", DataType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"standard","filter":["lowercase"]}`}},
+	}
 	mockReadMetadata := mockey.Mock(packed.ReadMilvusTableSnapshotMetadata).
 		Return(&datapb.SnapshotMetadata{
 			Collection: &datapb.CollectionDescription{
@@ -2004,8 +2008,10 @@ func TestPrepareMilvusTableSnapshotSchemaKeepsTargetAllocation(t *testing.T) {
 			{FieldID: 101, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			{FieldID: 0, Name: "id", DataType: schemapb.DataType_Int64, ExternalField: "pk"},
 			{FieldID: 0, Name: "embedding", DataType: schemapb.DataType_FloatVector, ExternalField: "vec"},
-			{Name: "body", DataType: schemapb.DataType_VarChar, ExternalField: "text",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: `{"type":"standard"}`}}},
+			{
+				Name: "body", DataType: schemapb.DataType_VarChar, ExternalField: "text",
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: `{"type":"standard"}`}},
+			},
 		},
 	}
 	task := &createCollectionTask{

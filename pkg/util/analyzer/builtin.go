@@ -17,7 +17,7 @@
 package analyzer
 
 import (
-	stdjson "encoding/json"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -25,13 +25,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type config = map[string]any
-type builtins map[string]func(config) config
+type (
+	config   = map[string]any
+	builtins map[string]func(config) config
+)
 
 // New requests use this list. Each builder owns the options for its type.
 var current = builtins{
@@ -99,8 +100,17 @@ func withStopWords(opts config, tokenizer string, filters ...any) config {
 
 // ExpandFields pins the presets in newly submitted fields, including dormant ones.
 func ExpandFields(fields ...*schemapb.FieldSchema) error {
+	return current.expandFields(fields, false)
+}
+
+// ExpandForComparison normalizes field copies using the original preset definitions.
+func ExpandForComparison(fields ...*schemapb.FieldSchema) error {
+	return legacy.expandFields(fields, true)
+}
+
+func (b builtins) expandFields(fields []*schemapb.FieldSchema, canonical bool) error {
 	for _, field := range fields {
-		if err := ExpandParams(field.GetTypeParams()); err != nil {
+		if err := b.expandParams(field.GetTypeParams(), canonical); err != nil {
 			return err
 		}
 	}
@@ -110,11 +120,6 @@ func ExpandFields(fields ...*schemapb.FieldSchema) error {
 // ExpandParams rewrites only analyzer entries in field parameters or ALTER properties.
 func ExpandParams(params []*commonpb.KeyValuePair) error {
 	return current.expandParams(params, false)
-}
-
-// ExpandForComparison uses frozen definitions and normalizes the JSON on a comparison copy.
-func ExpandForComparison(params []*commonpb.KeyValuePair) error {
-	return legacy.expandParams(params, true)
 }
 
 func (b builtins) expandParams(params []*commonpb.KeyValuePair, canonical bool) error {
@@ -176,14 +181,20 @@ func (b builtins) expand(params string, multi, canonical bool) (string, error) {
 	if !canonical && !strings.Contains(params, `"type"`) && !strings.Contains(params, `\u`) {
 		return params, nil
 	}
-	if json.HasLoneSurrogate(params) {
-		if multi && stdjson.Valid([]byte(params)) {
+	// Invalid and dormant definitions must reach the original validator unchanged.
+	if !json.Valid([]byte(params)) {
+		return params, nil
+	}
+	if common.HasLoneSurrogate(params) {
+		if multi {
 			return b.expandMultiAnalyzerRaw(params, "", canonical)
 		}
 		return params, nil
 	}
 	var cfg config
-	if json.UnmarshalUseNumber([]byte(params), &cfg) != nil || cfg == nil {
+	decoder := json.NewDecoder(strings.NewReader(params))
+	decoder.UseNumber()
+	if decoder.Decode(&cfg) != nil || cfg == nil {
 		return params, nil
 	}
 	var changed bool
@@ -195,7 +206,7 @@ func (b builtins) expand(params string, multi, canonical bool) (string, error) {
 	if !changed && !canonical {
 		return params, nil
 	}
-	resolved, err := stdjson.Marshal(cfg)
+	resolved, err := json.Marshal(cfg)
 	if err != nil {
 		return "", merr.WrapErrServiceInternalMsg("cannot serialize analyzer parameters")
 	}
@@ -244,7 +255,7 @@ func (b builtins) expandMultiAnalyzerRaw(params, group string, canonical bool) (
 	obj.ForEach(func(key, value gjson.Result) bool {
 		// BM25 uses encoding/json for name lookup, including malformed surrogate pairs.
 		var name string
-		if stdjson.Unmarshal([]byte(key.Raw), &name) != nil {
+		if json.Unmarshal([]byte(key.Raw), &name) != nil {
 			err = merr.WrapErrParameterInvalidMsg("invalid multi analyzer key")
 			return false
 		}
@@ -257,12 +268,12 @@ func (b builtins) expandMultiAnalyzerRaw(params, group string, canonical bool) (
 		}
 		// An invalid sibling must not make valid names or aliases spelling-sensitive.
 		if canonical {
-			if !json.HasLoneSurrogate(key.Raw) {
-				encoded, _ := stdjson.Marshal(name)
+			if !common.HasLoneSurrogate(key.Raw) {
+				encoded, _ := json.Marshal(name)
 				key.Raw = string(encoded)
 			}
-			if value.Type == gjson.String && !json.HasLoneSurrogate(value.Raw) {
-				encoded, _ := stdjson.Marshal(value.Str)
+			if value.Type == gjson.String && !common.HasLoneSurrogate(value.Raw) {
+				encoded, _ := json.Marshal(value.Str)
 				raw = string(encoded)
 			}
 		}

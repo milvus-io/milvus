@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	builtin "github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -64,7 +65,7 @@ func sameJSONParams(a, b string) bool {
 	}
 	// Decoding would equate malformed escapes with a literal replacement character.
 	var left, right any
-	return !json.HasLoneSurrogate(a) && !json.HasLoneSurrogate(b) &&
+	return !common.HasLoneSurrogate(a) && !common.HasLoneSurrogate(b) &&
 		json.UnmarshalUseNumber([]byte(a), &left) == nil &&
 		json.UnmarshalUseNumber([]byte(b), &right) == nil &&
 		reflect.DeepEqual(left, right)
@@ -121,7 +122,7 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 			if !multi && kv.GetKey() != common.AnalyzerParamKey {
 				continue
 			}
-			if before, ok := common.GetStringValue(old.GetTypeParams(), kv.Key); ok && analyzer.EqualParams(kv.Value, before, multi) {
+			if before, ok := common.GetStringValue(old.GetTypeParams(), kv.Key); ok && builtin.EqualParams(kv.Value, before, multi) {
 				kv.Value = before
 			}
 		}
@@ -135,7 +136,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 	}
 	cfg := paramtable.Get()
 	resolve := func(value, before string) (string, error) {
-		if analyzer.EqualParams(value, before, false) {
+		if builtin.EqualParams(value, before, false) {
 			return value, nil
 		}
 		return analyzer.ResolveLocalPaths(value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
@@ -154,7 +155,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 		if kv.GetKey() != key {
 			continue
 		}
-		if had && analyzer.EqualParams(kv.Value, before, named) {
+		if had && builtin.EqualParams(kv.Value, before, named) {
 			kv.Value = before
 			continue
 		}
@@ -184,7 +185,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 			data, _ := json.Marshal(multi)
 			kv.Value = string(data)
 		}
-		if had && analyzer.EqualParams(kv.Value, before, named) {
+		if had && builtin.EqualParams(kv.Value, before, named) {
 			kv.Value = before
 		}
 	}

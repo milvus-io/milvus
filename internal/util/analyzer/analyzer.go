@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/util/analyzer/canalyzer"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -130,7 +131,7 @@ func ResolveLocalPaths(params, dictionaryRoot, tlsRoot string) (string, error) {
 		return params, nil
 	}
 	// Re-encoding would turn an invalid escape into a valid replacement character.
-	if json.HasLoneSurrogate(params) {
+	if common.HasLoneSurrogate(params) {
 		return "", merr.WrapErrParameterInvalidMsg("unpaired surrogate in analyzer parameters")
 	}
 	resolved, err := json.Marshal(value)
