@@ -792,7 +792,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         before = await resolve(api.search(docs, **q))
         req = search(docs, **q)
         good, bad = await execute(api, [req, search(docs, data=[[1.0]])])
-        assert_failed(bad, 1100, "vector dimension mismatch")
+        # In 3.0 the dimension check occurs in segcore, as for ordinary Search.
+        assert_failed(bad, 2000, "vector dimension mismatch", "expected vector size(byte) 8, actual 4")
         # The typed and ordinary paths share the decoder. Check known rows before comparing them.
         (baseline,) = before
         assert [h["id"] for h in baseline] == ([1300, 1255] if mixed else [1000, 1001])
@@ -1601,7 +1602,7 @@ class TestExecuteDQLSharedIndexes(TestMilvusClientV2Base):
         assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx([4095, 4093, 4094, 4092])
         assert ids(ranged) == [["k4094", "k4093", "k4092"]]
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([4094, 4093, 4092])
-        assert_failed(results[-3], 1100, "vector dimension mismatch")
+        assert_failed(results[-3], 2000, "vector dimension mismatch", "expected vector size(byte) 32, actual 4")
         assert_failed(results[-2], 1100, "metric", "[expected=COSINE]", "[actual=HAMMING]")
         assert ids(results[-1]) == [[1000, 1001]]
 
