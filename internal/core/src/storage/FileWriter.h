@@ -397,11 +397,8 @@ class PositionedFileWriter {
     FinishAsync();
 
  private:
-    // Validates the range and reports whether direct I/O needs a scratch buffer.
-    bool
-    NeedsAlignedCopy(size_t file_offset, const void* data, size_t size) const;
-    folly::coro::Task<void>
-    WriteAtInline(size_t file_offset, const void* data, size_t size);
+    void
+    ValidateWrite(size_t file_offset, const void* data, size_t size) const;
 
     const size_t file_size_;
     detail::FileHandle file_;

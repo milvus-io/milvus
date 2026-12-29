@@ -777,6 +777,29 @@ TEST_F(FileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
     }
 }
 
+TEST_F(FileWriterTest, AsyncDirectWritesSpanMultipleGrantsAndTrimPadding) {
+    using folly::coro::blockingWait;
+    LocalFileIOPool::GetInstance().Configure(1);
+    const auto path = (test_dir_ / "async_direct_grants").string();
+    const size_t size = 3 * FileWriter::DEFAULT_BUFFER_SIZE + 17;
+    auto buffer = std::unique_ptr<char, decltype(&std::free)>(
+        static_cast<char*>(std::aligned_alloc(
+            kBufferSize, 4 * FileWriter::DEFAULT_BUFFER_SIZE)),
+        &std::free);
+    ASSERT_TRUE(buffer);
+    for (size_t i = 0; i <= size; ++i)
+        buffer.get()[i] = static_cast<char>(i % 251);
+    for (auto* data : {buffer.get(), buffer.get() + 1}) {
+        io::WriteRateLimiter::GetInstance().Configure(
+            1000, 81920000, 81920000, 1, 1, 1);
+        PositionedFileWriter writer(
+            path, size, io::Priority::LOW, FileWriter::WriteMode::DIRECT);
+        blockingWait(writer.WriteAtAsync(0, data, size));
+        EXPECT_EQ(writer.Finish(), size);
+        EXPECT_EQ(ReadFile(path), std::string(data, size));
+    }
+}
+
 TEST_F(FileWriterTest, CancelledAsyncOpenPreservesExistingFile) {
     using folly::coro::blockingWait;
     using folly::coro::co_withCancellation;
