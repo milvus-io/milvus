@@ -27,6 +27,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -64,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/readiness"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -597,13 +599,67 @@ func TestRootCoord_DropAlias(t *testing.T) {
 }
 
 func TestRootCoord_AlterAlias(t *testing.T) {
-	t.Run("not healthy", func(t *testing.T) {
-		c := newTestCore(withAbnormalCode())
-		ctx := context.Background()
-		resp, err := c.AlterAlias(ctx, &milvuspb.AlterAliasRequest{})
-		assert.NoError(t, err)
-		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
-	})
+	tests := []struct {
+		name         string
+		stateCode    commonpb.StateCode
+		broadcastErr error
+		wantTotal    float64
+		wantSuccess  float64
+		wantFail     float64
+	}{
+		{
+			name:      "not healthy",
+			stateCode: commonpb.StateCode_Abnormal,
+		},
+		{
+			name:        "success",
+			stateCode:   commonpb.StateCode_Healthy,
+			wantTotal:   1,
+			wantSuccess: 1,
+		},
+		{
+			name:         "alias already set on collection",
+			stateCode:    commonpb.StateCode_Healthy,
+			broadcastErr: errIgnoredAlterAlias,
+			wantTotal:    1,
+			wantSuccess:  1,
+		},
+		{
+			name:         "broadcast failed",
+			stateCode:    commonpb.StateCode_Healthy,
+			broadcastErr: errors.New("mock broadcast error"),
+			wantTotal:    1,
+			wantFail:     1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestCore(withStateCode(tt.stateCode))
+			mocker := mockey.Mock((*Core).broadcastAlterAlias).Return(tt.broadcastErr).Build()
+			defer mocker.UnPatch()
+
+			alterTotal := metrics.RootCoordDDLReqCounter.WithLabelValues("AlterAlias", metrics.TotalLabel)
+			alterSuccess := metrics.RootCoordDDLReqCounter.WithLabelValues("AlterAlias", metrics.SuccessLabel)
+			alterFail := metrics.RootCoordDDLReqCounter.WithLabelValues("AlterAlias", metrics.FailLabel)
+			dropTotal := metrics.RootCoordDDLReqCounter.WithLabelValues("DropAlias", metrics.TotalLabel)
+			// Compare deltas because the counters are shared with other tests.
+			beforeTotal, beforeSuccess := testutil.ToFloat64(alterTotal), testutil.ToFloat64(alterSuccess)
+			beforeFail, beforeDropTotal := testutil.ToFloat64(alterFail), testutil.ToFloat64(dropTotal)
+
+			resp, err := c.AlterAlias(t.Context(), &milvuspb.AlterAliasRequest{
+				DbName:         "test",
+				Alias:          "test_alias",
+				CollectionName: "test_collection",
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, tt.wantSuccess > 0, merr.Ok(resp))
+			assert.Equal(t, tt.wantTotal, testutil.ToFloat64(alterTotal)-beforeTotal, "AlterAlias total")
+			assert.Equal(t, tt.wantSuccess, testutil.ToFloat64(alterSuccess)-beforeSuccess, "AlterAlias success")
+			assert.Equal(t, tt.wantFail, testutil.ToFloat64(alterFail)-beforeFail, "AlterAlias fail")
+			assert.Equal(t, beforeDropTotal, testutil.ToFloat64(dropTotal), "AlterAlias must not increment DropAlias total")
+		})
+	}
 }
 
 func TestRootCoord_DescribeAlias(t *testing.T) {
