@@ -53,6 +53,7 @@ var errFieldDataTypeNotMatch = errors.New("FieldData type not matched")
 
 // IDColumns converts schemapb.IDs to corresponding column
 // currently Int64 / string may be in IDs
+// Cap each bounded slice at its end so appending IDs cannot overwrite the next query.
 func IDColumns(schema *entity.Schema, ids *schemapb.IDs, begin, end int) (Column, error) {
 	var idColumn Column
 	pkField := schema.PKField()
@@ -66,7 +67,7 @@ func IDColumns(schema *entity.Schema, ids *schemapb.IDs, begin, end int) (Column
 			return NewColumnInt64(pkField.Name, nil), nil
 		}
 		if end >= 0 {
-			idColumn = NewColumnInt64(pkField.Name, data[begin:end])
+			idColumn = NewColumnInt64(pkField.Name, data[begin:end:end])
 		} else {
 			idColumn = NewColumnInt64(pkField.Name, data[begin:])
 		}
@@ -76,7 +77,7 @@ func IDColumns(schema *entity.Schema, ids *schemapb.IDs, begin, end int) (Column
 			return NewColumnVarChar(pkField.Name, nil), nil
 		}
 		if end >= 0 {
-			idColumn = NewColumnVarChar(pkField.Name, data[begin:end])
+			idColumn = NewColumnVarChar(pkField.Name, data[begin:end:end])
 		} else {
 			idColumn = NewColumnVarChar(pkField.Name, data[begin:])
 		}

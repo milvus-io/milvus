@@ -171,17 +171,18 @@ func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string
 					}
 					entry.HighlightResults = append(entry.HighlightResults, &entity.HighlightResult{
 						FieldName: hl.FieldName,
-						Datas:     hl.Datas[offset:end],
+						Datas:     hl.Datas[offset:end:end],
 					})
 				}
 			}
-			entry.Scores = results.GetScores()[offset : offset+rc]
+			// A caller may append to one result without changing the next query.
+			entry.Scores = results.GetScores()[offset : offset+rc : offset+rc]
 			if len(elementIndices) > 0 {
 				if elementIndicesErr != nil {
 					entry.Err = elementIndicesErr
 					return
 				}
-				entry.ElementOffsets = elementIndices[offset : offset+rc]
+				entry.ElementOffsets = elementIndices[offset : offset+rc : offset+rc]
 			}
 
 			// set recall if returned
