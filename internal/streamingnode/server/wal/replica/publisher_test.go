@@ -190,3 +190,35 @@ func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
 	p.PublishView(view, viewpb.QueryViewState_QueryViewStateDown)
 	check(false)
 }
+
+func TestPublisherHandoffSuccessor(t *testing.T) {
+	p := NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 5}, WithSelfReplicaID(1))
+	defer p.Close()
+	topology := &streamingpb.WALReplicaTopology{Revision: 7, WriterReplicaId: 2, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}
+	p.SetMembers(topology, false)
+	key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "p", ReplicaID: 20}, QueryViewVersion: qviews.QueryViewVersion{QueryVersion: 1}}
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "p", ReplicaId: 20, Version: key.QueryViewVersion.IntoProto()}}
+	p.PublishView(view, viewpb.QueryViewState_QueryViewStateUp)
+	_, _, err := p.Subscribe(1)
+	require.ErrorIs(t, err, io.EOF)
+	sub, snapshot, err := p.Subscribe(2)
+	require.NoError(t, err)
+	require.EqualValues(t, 5, snapshot.Checkpoint.TimeTick)
+	require.Len(t, snapshot.QueryViews, 1)
+	const ready = viewpb.QueryViewState_QueryViewStateReady
+	sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: ready})
+	p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 8})
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	update, err := sub.Next(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 8, update.Checkpoint.TimeTick)
+	sub.ReportFloor(5)
+	revision, floor := p.CleanupFloor(8)
+	require.Zero(t, revision)
+	require.Zero(t, floor)
+	require.ErrorIs(t, p.WithReports(ctx, key, ready, func(*streamingpb.WALReplicaTopology) error {
+		t.Fatal("unconfirmed membership committed")
+		return nil
+	}), context.DeadlineExceeded)
+}

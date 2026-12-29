@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,6 +46,7 @@ type balanceNodes struct {
 	firstWriter  *streamingpb.WALAdvertisement
 	allowReports chan struct{}
 	firstSync    chan struct{}
+	confirmed    atomic.Int64
 	once         sync.Once
 	notify       chan struct{}
 }
@@ -115,6 +117,9 @@ func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
 			}
 			response.Replicas = append(response.Replicas, local)
 		}
+	}
+	if s.id == 1 && slices.Contains(req.ConfirmedQueryMemberships, "p") {
+		s.nodes.confirmed.Store(response.ObservedRevision)
 	}
 	s.nodes.once.Do(func() {
 		first := req.Topologies[0]
@@ -283,11 +288,25 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		second := wait("p", 2)
 		require.Greater(t, second.WriterTerm, first.WriterTerm)
 		require.Equal(t, first.Members, second.Members)
+		// Wait until node 1 has reported its RO for the full revision. Replace
+		// node 2 with a cold registration in the preferred group in one step.
+		revision := max(second.Revision, wait("q", 2).Revision, wait("r", 2).Revision)
+		require.Eventually(t, func() bool {
+			return nodes.confirmed.Load() >= revision
+		}, 10*time.Second, 20*time.Millisecond)
 		nodes.mu.Lock()
 		delete(nodes.groups, 2)
+		nodes.groups[4] = "reader"
+		nodes.mu.Unlock()
+		// One term for the warm reader, then another for policy-driven handoff.
+		restored := wait("p", 4)
+		require.Equal(t, second.WriterTerm+2, restored.WriterTerm)
+		require.Equal(t, first.WriterReplicaId, restored.Members[0].WalReplicaId)
+		nodes.mu.Lock()
+		delete(nodes.groups, 4)
 		nodes.mu.Unlock()
 		third := wait("p", 1)
-		require.Greater(t, third.WriterTerm, second.WriterTerm)
+		require.Greater(t, third.WriterTerm, restored.WriterTerm)
 		require.Equal(t, first.WriterReplicaId, third.WriterReplicaId)
 
 		// The destination confirms a manual transfer even while the source advertisement is stale.

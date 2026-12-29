@@ -80,6 +80,46 @@ func TestPackedImportRequiresCipherCapability(t *testing.T) {
 	writer, err := NewFFIPackedWriter(root, schema, groups, cfg, keyset)
 	require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
 	require.Nil(t, writer)
+
+	segWriter, err := NewFFISegmentWriter(schema, &SegmentWriterConfig{SegmentPath: filepath.Join(root, "seg")}, cfg, keyset)
+	require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
+	require.Nil(t, segWriter)
+
+	segReader, err := NewFFISegmentReader(MarshalManifestPath(filepath.Join(root, "seg"), 1), schema, []string{"pk"}, 1<<20, cfg, nil, keyset)
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorContains(t, err, "missing cipher plugin")
+	require.Nil(t, segReader)
+
 	_, err = os.Stat(paths[0])
 	require.True(t, os.IsNotExist(err))
+}
+
+func TestClassifySegmentFFIError(t *testing.T) {
+	require.NoError(t, classifySegmentFFIError(nil, "write segment batch"))
+
+	transient := classifySegmentFFIError(
+		merr.Wrapf(ErrLoonTransient, "FFI operation failed (code=110): transient KMS error"),
+		"write segment batch",
+	)
+	require.ErrorIs(t, transient, ErrLoonTransient)
+	require.ErrorIs(t, transient, merr.ErrServiceUnavailable)
+	require.True(t, merr.IsRetryableErr(transient))
+	require.True(t, merr.IsRetryableErr(merr.Error(merr.Status(transient))))
+
+	noSuchUpload := classifySegmentFFIError(
+		noSuchUploadError{err: merr.Wrapf(ErrLoonTransient, "FFI operation failed (code=101): NoSuchUpload")},
+		"close segment writer",
+	)
+	require.ErrorIs(t, noSuchUpload, ErrLoonTransient)
+	require.True(t, IsNoSuchUpload(noSuchUpload))
+	require.True(t, merr.IsRetryableErr(merr.Error(merr.Status(noSuchUpload))))
+
+	permanent := classifySegmentFFIError(
+		merr.Wrapf(ErrLoonPermanent, "FFI operation failed (code=105): AccessDenied"),
+		"write segment batch",
+	)
+	require.ErrorIs(t, permanent, ErrLoonPermanent)
+	require.ErrorIs(t, permanent, merr.ErrStorage)
+	require.False(t, merr.IsRetryableErr(permanent))
+	require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(permanent))))
 }

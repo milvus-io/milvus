@@ -105,7 +105,7 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 		q.events.Unlock()
 		return true, err
 	}
-	delta, err := q.catchUpDeltaLocked(ctx, cursor, snap.observed, meta.Vchannel, nil)
+	delta, err := q.catchUpDeltaLocked(ctx, cursor, snap.observed, scopeFilter(scope, meta.Vchannel), nil)
 	if err != nil {
 		return true, err
 	}

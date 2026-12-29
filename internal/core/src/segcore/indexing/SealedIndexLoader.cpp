@@ -244,6 +244,21 @@ SealedIndexLoader::SealedIndexLoader(
         config_ = index::AnnotateJsonProjectionCompleteness(std::move(config_),
                                                             *source);
     }
+    if (index_load_info_.field_type == DataType::JSON) {
+        const bool has_valid_bitset =
+            resolved_family == index::families::kBitmap &&
+            (packed_source ? packed_source->Directory().HasEntry(
+                                 index::BITMAP_INDEX_VALID_BITSET)
+                           : prepared_legacy_source_->HasEntry(
+                                 index::BITMAP_INDEX_VALID_BITSET));
+        incompatible_json_projection_validity_ =
+            index::HasIncompatibleJsonProjectionValidity(
+                adapted.family,
+                resolved_family,
+                config_,
+                packed_source ? &packed_source->Metadata() : nullptr,
+                has_valid_bitset);
+    }
     const auto loader_entry =
         index::LoaderRegistry::Instance().Lookup(resolved_family);
     AssertInfo(static_cast<bool>(loader_entry),

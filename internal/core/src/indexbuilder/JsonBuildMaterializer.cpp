@@ -51,12 +51,17 @@ namespace {
 
 constexpr size_t kChunkRows = 64 * 1024;
 
+using ProjectionValidityVersion =
+    index::JsonProjectedIndexArtifact::ValidityVersion;
+
 struct ProjectionParams {
     std::string json_path;
     std::vector<std::string> path_tokens;
     JsonCastType cast_type;
     JsonCastFunction cast_function;
     bool emit_legacy_non_exist_sidecar{true};
+    ProjectionValidityVersion validity_version{
+        ProjectionValidityVersion::Unverified};
 };
 
 enum class RowPresence {
@@ -334,7 +339,8 @@ class ProjectedBase : public BuildInputMaterializer {
                 params_.cast_type,
                 row_count_,
                 std::move(non_exist_offsets_),
-                params_.emit_legacy_non_exist_sidecar);
+                params_.emit_legacy_non_exist_sidecar,
+                params_.validity_version);
         } catch (...) {
             builder.reset();
             throw;
@@ -606,11 +612,9 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                                    index::ScalarBuildInput<ArrayView>>> builder,
                                ProjectionParams params,
                                int64_t expected_rows,
-                               DataType element_type,
-                               bool require_array)
+                               DataType element_type)
         : ProjectedBase(std::move(builder), std::move(params), expected_rows),
-          element_type_(element_type),
-          require_array_(require_array) {
+          element_type_(element_type) {
     }
 
     void
@@ -626,20 +630,21 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
             std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                value_result<simdjson::dom::element> root;
-                const auto presence = Locate(source, row, Params(), root);
-                batch->validity[i] = presence != RowPresence::FieldNull;
-                if (presence != RowPresence::Present)
+                if (!source.IsValid(row)) {
+                    batch->validity[i] = false;
                     non_exist.push_back(i);
-                if (presence == RowPresence::Present ||
-                    (require_array_ && presence != RowPresence::FieldNull)) {
-                    const bool is_array = ExtractArray(root, batch->rows[i]);
-                    if (require_array_) {
-                        // CONTAINS is unknown for missing, null and non-array
-                        // paths, but valid for empty/all-uncastable arrays.
-                        batch->validity[i] = is_array;
-                    }
+                    continue;
                 }
+                const auto& json = source.Document(row);
+                const bool has_path =
+                    path_exists(json.dom_doc(), Params().path_tokens);
+                auto doc = json.doc();
+                const bool exists =
+                    has_path && json.exist(Params().json_path, &doc);
+                if (!exists)
+                    non_exist.push_back(i);
+                // Empty arrays are valid for CONTAINS even when EXISTS is false.
+                batch->validity[i] = ExtractArray(doc, batch->rows[i]);
             }
             for (auto& row : batch->rows) batch->views.push_back(MakeView(row));
             AddRows(count, non_exist);
@@ -662,12 +667,12 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
 
  private:
     bool
-    ExtractArray(const value_result<simdjson::dom::element>& root,
-                 Row& row) const {
-        auto array = root.at_pointer(Params().json_path).get_array();
+    ExtractArray(value_result<document>& doc, Row& row) const {
+        // at_pointer rewinds the document after EXISTS without parsing it again.
+        auto array = doc.at_pointer(Params().json_path).get_array();
         if (array.error() != simdjson::SUCCESS)
             return false;
-        for (const auto element : array.value()) {
+        for (auto&& element : array.value()) {
             if (element_type_ == DataType::BOOL) {
                 auto value = element.get<bool>();
                 if (value.error() == simdjson::SUCCESS)
@@ -736,7 +741,6 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
     }
 
     DataType element_type_{DataType::NONE};
-    bool require_array_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -766,15 +770,15 @@ MakeJsonBuildMaterializer(DataType value_type,
     auto inner_params =
         MakeInnerParams(family, projection.cast_type, value_type, params);
     if (projection.cast_type.data_type() == JsonCastType::DataType::ARRAY) {
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<ArrayProjectedMaterializer>(
             CreateBuilder<ArrayView>(family, inner_params, value_type),
             std::move(projection),
             expected_rows,
-            value_type,
-            family == index::families::kHybrid ||
-                family == index::families::kSort);
+            value_type);
     }
     if (family == index::families::kNgram) {
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<NgramProjectedMaterializer>(
             CreateBuilder<index::JsonProjectedString>(
                 family, inner_params, value_type),
