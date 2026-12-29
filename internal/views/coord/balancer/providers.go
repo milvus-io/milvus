@@ -8,6 +8,7 @@ import (
 // Shared read types live in api so publishers need not depend on the policy.
 type (
 	NodeInfo           = balancerapi.NodeInfo
+	NodeSnapshot       = balancerapi.NodeSnapshot
 	SegmentDataView    = balancerapi.SegmentDataView
 	ShardDataView      = balancerapi.ShardDataView
 	PartitionDataView  = balancerapi.PartitionDataView

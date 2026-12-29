@@ -579,6 +579,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 					mlog.Int64("newNodeID", nodeID),
 					mlog.String("nodeAddr", addr),
 				)
+				s.publishQueryNodeDown(old.ID())
 				s.nodeMgr.Remove(old.ID())
 				s.handleNodeDown(old.ID())
 			}
@@ -611,6 +612,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 			return
 		}
 		log.Info(s.ctx, "a node down, remove it")
+		s.publishQueryNodeDown(nodeID)
 		s.nodeMgr.Remove(nodeID)
 		s.handleNodeDown(nodeID)
 	}
@@ -676,6 +678,7 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 		nodeSession, ok := sessionMap[node.ID()]
 		if !ok {
 			// node in node manager but session not exist, means it's offline
+			s.publishQueryNodeDown(node.ID())
 			s.nodeMgr.Remove(node.ID())
 			s.handleNodeDown(node.ID())
 		} else {

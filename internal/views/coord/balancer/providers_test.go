@@ -64,7 +64,7 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	// Use real replaying source hooks; mock only the node source boundary.
 	nodes := &testNodePublisher{}
 	nodePatch := mockey.Mock((*testNodePublisher).RegisterNodeListener).To(func(_ *testNodePublisher, listener balancercache.NodeListener) func() {
-		listener(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
+		listener(nil, &NodeSnapshot{Version: 1, Nodes: map[int64]*NodeInfo{1: {NodeID: 1, Alive: true, ResourceGroup: "rg1"}}})
 		return func() {}
 	}).Build()
 	t.Cleanup(func() { nodePatch.UnPatch() })

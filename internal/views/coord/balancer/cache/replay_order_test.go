@@ -196,9 +196,7 @@ func (s *replaySources) replay(c *Cache, r *rand.Rand, order []string) {
 	for _, source := range order {
 		switch source {
 		case "nodes":
-			for _, id := range shuffled(r, s.nodes) {
-				c.PublishNode(id, s.nodes[id])
-			}
+			c.PublishNodeSnapshot(nil, &api.NodeSnapshot{Version: 1, Nodes: s.nodes})
 		case "configs":
 			for _, id := range shuffled(r, s.configs) {
 				c.PublishLoadConfig(id, s.configs[id], s.versions[id])
@@ -324,9 +322,7 @@ type orderedNodePublisher struct {
 
 func (p orderedNodePublisher) RegisterNodeListener(listener NodeListener) func() {
 	*p.order = append(*p.order, "nodes")
-	for id, info := range p.nodes {
-		listener(id, info)
-	}
+	listener(nil, &api.NodeSnapshot{Version: 1, Nodes: p.nodes})
 	return func() {}
 }
 

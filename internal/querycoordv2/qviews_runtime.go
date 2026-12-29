@@ -189,6 +189,8 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 
 	shardViewRegistry.SetResourceWatermarksReader(watermarks)
 	loadConfigStore.EnableGC()
+	// Replay the complete node topology before selecting recovered shard targets.
+	// NewDefaultBalancer then takes over target refresh for live topology changes.
 	balanceCache := cache.NewFromSources(balancer.DefaultBalanceConfig(), loadConfigStore, deps.dataViewProvider, shardViewRegistry, nodePublisher)
 	var schemaVersion balancer.SchemaVersionProvider
 	if deps.getCollectionInfo != nil {

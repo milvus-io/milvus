@@ -2,22 +2,24 @@ package nodeview
 
 import (
 	"context"
+	"maps"
 	"sync"
 
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Both sources must synchronously replay and serialize committed updates with
 // registration. Callbacks run at the source commit point, never as a pull worker.
 // Discovery can fail or be canceled before its initial state is available.
 type QueryNodeStatePublisher interface {
-	RegisterQueryNodeListener(context.Context, func(int64, *qnmanager.NodeInfo)) (func(), error)
+	RegisterQueryNodeListener(context.Context, func(*qnmanager.NodeSnapshot)) (func(), error)
 }
 type ResourceGroupStatePublisher interface {
-	RegisterResourceGroupListener(func(string, []int64)) func()
+	RegisterResourceGroupListener(func(map[string][]int64)) func()
 }
 
 type nodeFacts struct {
@@ -30,24 +32,27 @@ type nodeFacts struct {
 // A session label has precedence; overlapping RG bindings choose the smallest
 // name. Cache subscribers only read results.
 type QueryNodePublisher struct {
-	mu           sync.Mutex
-	facts        map[int64]nodeFacts
-	groups       map[string]map[int64]struct{}
-	bindings     map[int64]map[string]struct{}
-	published    map[int64]*api.NodeInfo
-	listeners    map[uint64]cache.NodeListener
-	nextListener uint64
-	unsubscribe  []func()
+	mu                   sync.Mutex
+	facts                map[int64]nodeFacts
+	lastDiscoveryVersion typeutil.Version
+	groupBindings        map[int64]string
+	snapshot             *api.NodeSnapshot
+	listeners            map[uint64]cache.NodeListener
+	nextListener         uint64
+	unsubscribe          []func()
 }
 
 func newQueryNodePublisher() *QueryNodePublisher {
-	return &QueryNodePublisher{facts: make(map[int64]nodeFacts), groups: make(map[string]map[int64]struct{}), bindings: make(map[int64]map[string]struct{}), published: make(map[int64]*api.NodeInfo), listeners: make(map[uint64]cache.NodeListener)}
+	return &QueryNodePublisher{
+		snapshot:  &api.NodeSnapshot{Nodes: make(map[int64]*api.NodeInfo)},
+		listeners: make(map[uint64]cache.NodeListener),
+	}
 }
 
 func NewQueryNodePublisher(ctx context.Context, nodes QueryNodeStatePublisher, groups ResourceGroupStatePublisher) (*QueryNodePublisher, error) {
 	p := newQueryNodePublisher()
-	p.unsubscribe = append(p.unsubscribe, groups.RegisterResourceGroupListener(p.onGroup))
-	stop, err := nodes.RegisterQueryNodeListener(ctx, p.onNode)
+	p.unsubscribe = append(p.unsubscribe, groups.RegisterResourceGroupListener(p.onGroups))
+	stop, err := nodes.RegisterQueryNodeListener(ctx, p.onNodes)
 	if err != nil {
 		p.Close()
 		return nil, err
@@ -62,30 +67,45 @@ func (p *QueryNodePublisher) Close() {
 	}
 }
 
+// Snapshot returns the current immutable topology.
+func (p *QueryNodePublisher) Snapshot() *api.NodeSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.snapshot
+}
+
+// RegisterNodeListener synchronously replays the baseline, including an empty
+// cluster. Listeners run under the publication lock and must not re-enter p.
 func (p *QueryNodePublisher) RegisterNodeListener(listener cache.NodeListener) func() {
 	p.mu.Lock()
 	p.nextListener++
 	id := p.nextListener
 	p.listeners[id] = listener
-	for nodeID, node := range p.published {
-		listener(nodeID, node)
-	}
+	listener(nil, p.snapshot)
 	p.mu.Unlock()
 	return func() { p.mu.Lock(); delete(p.listeners, id); p.mu.Unlock() }
 }
 
-func (p *QueryNodePublisher) onNode(id int64, info *qnmanager.NodeInfo) {
+func (p *QueryNodePublisher) onNodes(snap *qnmanager.NodeSnapshot) {
+	if snap == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if info == nil {
-		delete(p.facts, id)
-	} else {
-		facts := p.facts[id]
-		facts.label = info.ServerLabels[sessionutil.LabelResourceGroup]
-		facts.stopping = info.Stopping
-		p.facts[id] = facts
+	if p.lastDiscoveryVersion != nil && snap.Version != nil && p.lastDiscoveryVersion.GT(snap.Version) {
+		return
 	}
-	p.publishLocked(id)
+	p.lastDiscoveryVersion = snap.Version
+	facts := make(map[int64]nodeFacts, len(snap.Nodes))
+	for id, info := range snap.Nodes {
+		facts[id] = nodeFacts{
+			label:    info.ServerLabels[sessionutil.LabelResourceGroup],
+			stopping: info.Stopping,
+			down:     p.facts[id].down,
+		}
+	}
+	p.facts = facts
+	p.publishLocked()
 }
 
 // PublishNodeDown invalidates a known session before QueryCoord removes its
@@ -99,62 +119,50 @@ func (p *QueryNodePublisher) PublishNodeDown(id int64) {
 	}
 	facts.down = true
 	p.facts[id] = facts
-	p.publishLocked(id)
+	p.publishLocked()
 }
 
-func (p *QueryNodePublisher) onGroup(name string, nodes []int64) {
+func (p *QueryNodePublisher) onGroups(groups map[string][]int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	affected := make(map[int64]struct{})
-	for nodeID := range p.groups[name] {
-		affected[nodeID] = struct{}{}
-		delete(p.bindings[nodeID], name)
-		if len(p.bindings[nodeID]) == 0 {
-			delete(p.bindings, nodeID)
-		}
-	}
-	delete(p.groups, name)
-	if len(nodes) > 0 {
-		p.groups[name] = make(map[int64]struct{}, len(nodes))
-	}
-	for _, nodeID := range nodes {
-		affected[nodeID] = struct{}{}
-		p.groups[name][nodeID] = struct{}{}
-		if p.bindings[nodeID] == nil {
-			p.bindings[nodeID] = make(map[string]struct{})
-		}
-		p.bindings[nodeID][name] = struct{}{}
-	}
-	for nodeID := range affected {
-		p.publishLocked(nodeID)
-	}
-}
-
-func (p *QueryNodePublisher) publishLocked(id int64) {
-	facts, exists := p.facts[id]
-	rg := facts.label
-	if rg == "" {
-		for name := range p.bindings[id] {
-			if rg == "" || name < rg {
-				rg = name
+	bindings := make(map[int64]string)
+	for name, ids := range groups {
+		for _, id := range ids {
+			if old, ok := bindings[id]; !ok || name < old {
+				bindings[id] = name
 			}
 		}
 	}
-	var next *api.NodeInfo
-	// A Worker QN can still serve an UpView after leaving its resource group.
-	if exists && !facts.down {
-		next = &api.NodeInfo{NodeID: id, Alive: true, Stopping: facts.stopping, ResourceGroup: rg}
+	p.groupBindings = bindings
+	p.publishLocked()
+}
+
+func (p *QueryNodePublisher) publishLocked() {
+	prev := p.snapshot
+	nodes := make(map[int64]*api.NodeInfo, len(p.facts))
+	for id, facts := range p.facts {
+		if facts.down {
+			continue
+		}
+		rg := facts.label
+		if rg == "" {
+			rg = p.groupBindings[id]
+		}
+		// An unassigned worker can still serve an existing UpView.
+		candidate := api.NodeInfo{NodeID: id, Alive: true, Stopping: facts.stopping, ResourceGroup: rg}
+		if old := prev.Nodes[id]; old != nil && *old == candidate {
+			nodes[id] = old
+		} else {
+			nodes[id] = &candidate
+		}
 	}
-	old := p.published[id]
-	if (old == nil && next == nil) || (old != nil && next != nil && *old == *next) {
+	// All equal entries share pointers, so pointer equality suffices here.
+	if maps.Equal(prev.Nodes, nodes) {
 		return
 	}
-	if next == nil {
-		delete(p.published, id)
-	} else {
-		p.published[id] = next
-	}
+	next := &api.NodeSnapshot{Version: prev.Version + 1, Nodes: nodes}
+	p.snapshot = next
 	for _, listener := range p.listeners {
-		listener(id, next)
+		listener(prev, next)
 	}
 }

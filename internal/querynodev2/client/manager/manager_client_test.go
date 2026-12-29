@@ -23,7 +23,7 @@ import (
 func TestGetAllQueryNodesReturnsSessionNodeInfo(t *testing.T) {
 	r := &fakeResolver{state: newQueryNodeVersionedState(1, map[int64]queryNodeSessionInfo{
 		10: {},
-		20: {stopping: true, labels: map[string]string{sessionutil.LabelResourceGroup: "rg-from-session"}},
+		20: {hostName: "qn-20", version: "3.0.1", stopping: true, labels: map[string]string{sessionutil.LabelResourceGroup: "rg-from-session"}},
 	})}
 	m := &managerClientImpl{
 		lifetime: typeutil.NewLifetime(),
@@ -37,7 +37,7 @@ func TestGetAllQueryNodesReturnsSessionNodeInfo(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, map[int64]*NodeInfo{
 		10: {ServerID: 10, Address: "localhost:10"},
-		20: {ServerID: 20, Address: "localhost:20", Stopping: true, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg-from-session"}},
+		20: {ServerID: 20, HostName: "qn-20", Version: "3.0.1", Address: "localhost:20", Stopping: true, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg-from-session"}},
 	}, nodes)
 }
 
@@ -120,8 +120,9 @@ func TestRegisterNodeChangedNotifier(t *testing.T) {
 }
 
 type queryNodeSessionInfo struct {
-	stopping bool
-	labels   map[string]string
+	hostName, version string
+	stopping          bool
+	labels            map[string]string
 }
 
 func newQueryNodeVersionedState(version int64, sessions map[int64]queryNodeSessionInfo) discoverer.VersionedState {
@@ -136,6 +137,8 @@ func newQueryNodeVersionedState(version int64, sessions map[int64]queryNodeSessi
 			ServerID:     serverID,
 			Address:      fmt.Sprintf("localhost:%d", serverID),
 			Stopping:     info.stopping,
+			HostName:     info.hostName,
+			Version:      info.version,
 			ServerLabels: info.labels,
 		}
 		state.State.Addresses = append(state.State.Addresses, grpcresolver.Address{

@@ -52,6 +52,36 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestQViewsRuntimeRequiresInitialPublications(t *testing.T) {
+	ctx := t.Context()
+	deps := qviewsRuntimeDependencies{}
+	checkMissing := func(source string) {
+		t.Helper()
+		runtime, err := newQViewsRuntime(ctx, deps)
+		require.ErrorContains(t, err, source)
+		require.Nil(t, runtime)
+	}
+	checkMissing("query view catalog")
+	deps.queryViewCatalog = &fakeQueryViewCatalog{}
+	checkMissing("resource group manager")
+	deps.resourceGroupManager = &fakeRuntimeResourceGroupManager{}
+	checkMissing("DataView provider")
+	deps.dataViewProvider = &fakeRuntimeDataViewProvider{}
+	checkMissing("querynode client")
+	deps.queryNodeClient = &fakeRuntimeQueryNodeClient{}
+	checkMissing("querynode manager client")
+
+	deps.viewSyncClient = &fakeRuntimeViewSyncClient{}
+	deps.loadConfigDependencies = loadmgrtest.Dependencies(t)
+	detached := false
+	defer mockey.Mock((*fakeRuntimeResourceGroupManager).RegisterResourceGroupListener).Return(func() { detached = true }).Build().UnPatch()
+	defer mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).Return(nil, context.Canceled).Build().UnPatch()
+	runtime, err := newQViewsRuntime(ctx, deps)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, runtime)
+	require.True(t, detached)
+}
+
 func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 	ctx := context.Background()
 	catalog := metastoremocks.NewQueryCoordCatalog(t)
@@ -72,12 +102,15 @@ func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 			listener(100, data)
 			return func() { detached++ }
 		}).Build(),
-		mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
-			listener(10, &qnmanager.NodeInfo{ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
+		mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+			listener(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{
+				10: {ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}},
+				20: {ServerID: 20},
+			}})
 			return func() { detached++ }, nil
 		}).Build(),
-		mockey.Mock((*fakeRuntimeResourceGroupManager).RegisterResourceGroupListener).To(func(_ *fakeRuntimeResourceGroupManager, listener func(string, []int64)) func() {
-			listener("rg1", []int64{10})
+		mockey.Mock((*fakeRuntimeResourceGroupManager).RegisterResourceGroupListener).To(func(_ *fakeRuntimeResourceGroupManager, listener func(map[string][]int64)) func() {
+			listener(map[string][]int64{"rg2": {10, 20}})
 			return func() { detached++ }
 		}).Build(),
 	} {
@@ -107,6 +140,7 @@ func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 	require.NoError(t, runtime.balanceCache.WaitForReady(ctx))
 	require.Same(t, data, runtime.balanceCache.GetCollection(100).DataView())
 	require.Equal(t, "rg1", runtime.balanceCache.GetNode(10).Info().ResourceGroup)
+	require.Equal(t, "rg2", runtime.balanceCache.GetNode(20).Info().ResourceGroup)
 	feedbackID := qviews.ShardID{ReplicaID: 1000, VChannel: "p_100v0"}
 	require.Same(t, runtime.viewFeedback, runtime.resources.ViewFeedback)
 	runtime.viewFeedback.OnViewFeedback(runtimeTestFeedbackWindow(feedbackID, 5))
@@ -283,11 +317,13 @@ var (
 	_ loadmgr.DirtyCollectionNotifier = func(int64) {}
 )
 
-func (c *fakeRuntimeQueryNodeClient) RegisterQueryNodeListener(context.Context, func(int64, *qnmanager.NodeInfo)) (func(), error) {
+func (c *fakeRuntimeQueryNodeClient) RegisterQueryNodeListener(_ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+	listener(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{}})
 	return func() {}, nil
 }
 
-func (m *fakeRuntimeResourceGroupManager) RegisterResourceGroupListener(func(string, []int64)) func() {
+func (m *fakeRuntimeResourceGroupManager) RegisterResourceGroupListener(listener func(map[string][]int64)) func() {
+	listener(map[string][]int64{})
 	return func() {}
 }
 

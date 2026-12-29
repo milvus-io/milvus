@@ -29,9 +29,9 @@ type managerClientImpl struct {
 	mu                   sync.RWMutex
 	nodeChangedNotifiers []func()
 	watchStarted         bool
-	nodeListeners        map[uint64]func(int64, *NodeInfo)
+	nodeListeners        map[uint64]func(*NodeSnapshot)
 	nextNodeListener     uint64
-	nodes                map[int64]*NodeInfo
+	snapshot             *NodeSnapshot
 	discoveryReady       chan struct{}
 	watchCancel          context.CancelFunc
 	watchWG              sync.WaitGroup
@@ -105,27 +105,29 @@ func (c *managerClientImpl) GetAllQueryNodes(ctx context.Context) (map[int64]*No
 		return nil, err
 	}
 
+	return buildNodeInfoMap(state), nil
+}
+
+func buildNodeInfoMap(state resolver.VersionedState) map[int64]*NodeInfo {
 	result := make(map[int64]*NodeInfo, len(state.State.Addresses))
 	for serverID, session := range state.Sessions() {
 		result[serverID] = &NodeInfo{
 			ServerID:     serverID,
 			Address:      session.Address,
 			Stopping:     session.Stopping,
-			ServerLabels: copyServerLabels(session.ServerLabels),
+			HostName:     session.HostName,
+			Version:      session.Version,
+			ServerLabels: maps.Clone(session.ServerLabels),
 		}
 	}
-	return result, nil
+	return result
 }
 
-func copyServerLabels(labels map[string]string) map[string]string {
-	if labels == nil {
-		return nil
-	}
-	cp := make(map[string]string, len(labels))
-	for k, v := range labels {
-		cp[k] = v
-	}
-	return cp
+func nodeInfoMapsEqual(a, b map[int64]*NodeInfo) bool {
+	return maps.EqualFunc(a, b, func(x, y *NodeInfo) bool {
+		return x.ServerID == y.ServerID && x.Address == y.Address && x.Stopping == y.Stopping &&
+			x.HostName == y.HostName && x.Version == y.Version && maps.Equal(x.ServerLabels, y.ServerLabels)
+	})
 }
 
 func (c *managerClientImpl) CreateViewSyncClient(ctx context.Context, queryNodeID int64) (viewpb.ViewSyncServiceClient, error) {
@@ -146,13 +148,13 @@ func (c *managerClientImpl) CreateViewSyncClient(ctx context.Context, queryNodeI
 
 func (c *managerClientImpl) Close() {
 	c.lifetime.SetState(typeutil.LifetimeStateStopped)
-	c.mu.RLock()
+	c.mu.Lock()
+	close(c.stopped)
 	cancel := c.watchCancel
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	close(c.stopped)
 	c.lifetime.Wait()
 	c.watchWG.Wait()
 
@@ -169,7 +171,7 @@ func (c *routedViewSyncServiceClient) SyncQueryView(ctx context.Context, opts ..
 	return c.client.SyncQueryView(contextutil.WithPickServerID(ctx, c.queryNodeID), opts...)
 }
 
-func (c *managerClientImpl) RegisterQueryNodeListener(ctx context.Context, listener func(int64, *NodeInfo)) (func(), error) {
+func (c *managerClientImpl) RegisterQueryNodeListener(ctx context.Context, listener func(*NodeSnapshot)) (func(), error) {
 	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, merr.WrapErrServiceUnavailableMsg("querynode manager client is closing")
 	}
@@ -186,44 +188,44 @@ func (c *managerClientImpl) RegisterQueryNodeListener(ctx context.Context, liste
 	case <-ready:
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Discovery and shutdown can both be ready when the select returns.
+	select {
+	case <-c.stopped:
+		return nil, merr.WrapErrServiceUnavailableMsg("querynode manager client is closing")
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.nodeListeners == nil {
-		c.nodeListeners = make(map[uint64]func(int64, *NodeInfo))
+		c.nodeListeners = make(map[uint64]func(*NodeSnapshot))
 	}
 	c.nextNodeListener++
 	id := c.nextNodeListener
 	c.nodeListeners[id] = listener
-	for nodeID, node := range c.nodes {
-		listener(nodeID, node)
-	}
-	c.mu.Unlock()
+	listener(c.snapshot)
 	return func() { c.mu.Lock(); delete(c.nodeListeners, id); c.mu.Unlock() }, nil
 }
 
 func (c *managerClientImpl) publishNodeState(state resolver.VersionedState) {
-	next := make(map[int64]*NodeInfo)
-	for id, session := range state.Sessions() {
-		next[id] = &NodeInfo{ServerID: id, Address: session.Address, Stopping: session.Stopping, ServerLabels: copyServerLabels(session.ServerLabels)}
-	}
+	next := &NodeSnapshot{Version: state.Version, Nodes: buildNodeInfoMap(state)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for id := range c.nodes {
-		if _, ok := next[id]; !ok {
-			for _, listener := range c.nodeListeners {
-				listener(id, nil)
-			}
-		}
+	prev := c.snapshot
+	if prev != nil && prev.Version != nil && next.Version != nil && prev.Version.GT(next.Version) {
+		return
 	}
-	for id, node := range next {
-		old := c.nodes[id]
-		if old != nil && old.Address == node.Address && old.Stopping == node.Stopping && maps.Equal(old.ServerLabels, node.ServerLabels) {
-			continue
-		}
-		for _, listener := range c.nodeListeners {
-			listener(id, node)
-		}
-	}
-	if c.nodes == nil {
+	// Retain the latest revision even if discovery did not change any facts.
+	c.snapshot = next
+	if prev == nil {
 		close(c.discoveryReady)
+		return
 	}
-	c.nodes = next
+	if nodeInfoMapsEqual(prev.Nodes, next.Nodes) {
+		return
+	}
+	for _, listener := range c.nodeListeners {
+		listener(next)
+	}
 }

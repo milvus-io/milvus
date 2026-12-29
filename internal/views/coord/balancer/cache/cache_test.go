@@ -3,8 +3,10 @@ package cache
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -377,4 +379,179 @@ func BenchmarkCacheRetainedVersions(b *testing.B) {
 
 func cacheConfig(collection, replica int64) *loadmgr.LoadConfig {
 	return &loadmgr.LoadConfig{CollectionID: collection, PartitionIDs: []int64{1}, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: replica, ResourceGroup: "rg1"}}}
+}
+
+func TestPublishNodeSnapshotReconcilesAndNotifiesOnce(t *testing.T) {
+	c := New(nil)
+	c.PublishNode(9, &api.NodeInfo{Alive: true, ResourceGroup: "stale"})
+	first := &api.NodeSnapshot{Version: 1, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, ResourceGroup: "z"},
+		2: {NodeID: 2, Alive: true, ResourceGroup: "a"},
+		3: {NodeID: 3, Alive: true, ResourceGroup: "z"},
+		4: {NodeID: 4, Alive: true},
+	}}
+	var scopes []api.TriggerScope
+	c.SetNotifier(func(scope api.TriggerScope) { scopes = append(scopes, scope) })
+	c.PublishNodeSnapshot(nil, first)
+	require.Equal(t, []api.TriggerScope{{DirtyNodes: []int64{1, 2, 3, 4, 9}, DirtyResourceGroups: []string{"a", "stale", "z"}}}, scopes)
+	require.Nil(t, c.GetNode(9))
+	require.Nil(t, c.GetResourceGroup("stale"))
+	retained := c.GetResourceGroup("z")
+	unchanged := c.GetNode(4)
+	second := &api.NodeSnapshot{Version: 2, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, ResourceGroup: "a"},
+		2: {NodeID: 2, Alive: true, ResourceGroup: "a", Stopping: true},
+		4: first.Nodes[4],
+		5: {NodeID: 5, Alive: true, ResourceGroup: "a"},
+	}}
+	scopes = nil
+	c.PublishNodeSnapshot(first, second)
+	require.Equal(t, []api.TriggerScope{{DirtyNodes: []int64{1, 2, 3, 5}, DirtyResourceGroups: []string{"a", "z"}}}, scopes)
+	require.Nil(t, c.GetNode(3))
+	require.True(t, c.GetNode(2).Info().Stopping)
+	require.Same(t, unchanged, c.GetNode(4))
+	require.Nil(t, c.GetResourceGroup("z"))
+	require.Nil(t, c.GetResourceGroup(""))
+	require.Equal(t, []int64{1, 3}, slices.Collect(retained.RangeNodes))
+	require.Equal(t, []int64{1, 5}, slices.Collect(c.GetResourceGroup("a").RangeNodes))
+	c.PublishNodeSnapshot(second, nil)
+	c.PublishNodeSnapshot(second, second)
+	require.Len(t, scopes, 1)
+
+	// A full replay must also correct slots modified through PublishNode.
+	c.PublishNode(1, nil)
+	c.PublishNodeSnapshot(nil, second)
+	require.True(t, c.GetNode(1).Info().Alive)
+	c.PublishNodeSnapshot(nil, &api.NodeSnapshot{Nodes: map[int64]*api.NodeInfo{}})
+	require.Empty(t, slices.Collect(c.RangeNodeIDs))
+}
+
+func TestPublishNodeSnapshotLiveTransitionLocksOnlyChangedNodes(t *testing.T) {
+	c := New(nil)
+	first := &api.NodeSnapshot{Version: 1, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, ResourceGroup: "rg1"},
+		2: {NodeID: 2, Alive: true, ResourceGroup: "rg1"},
+	}}
+	c.PublishNodeSnapshot(nil, first)
+
+	// Hold the unchanged node's slot lock across a live transition that updates only node 1.
+	// If PublishNodeSnapshot attempted to lock unchanged nodes, this call would deadlock.
+	unchangedSlot := c.node(2)
+	unchangedSlot.mu.Lock()
+	defer unchangedSlot.mu.Unlock()
+
+	second := &api.NodeSnapshot{Version: 2, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, Stopping: true, ResourceGroup: "rg1"},
+		2: first.Nodes[2],
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.PublishNodeSnapshot(first, second)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("live transition blocked on unchanged node slot lock")
+	}
+	require.True(t, c.GetNode(1).Info().Stopping)
+	require.Equal(t, []int64{2}, slices.Collect(c.GetResourceGroup("rg1").RangeNodes))
+}
+
+func TestPublishNodeSnapshotRefreshesEachShardOnce(t *testing.T) {
+	c := New(nil)
+	shard := cacheShard(1, 10)
+	stats := cacheStats(1000, 1, 10, coordview.SegmentStateUp, true)
+	stats.Segments[1000].Nodes[2] = coordview.SegmentStatePreparing
+	c.PublishShard(shard, stats)
+	both := &api.NodeSnapshot{Version: 1, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, ResourceGroup: "g"},
+		2: {NodeID: 2, Alive: true, ResourceGroup: "g"},
+	}}
+	var refreshed []qviews.ShardID
+	var refresh func(*Cache, qviews.ShardID)
+	defer mockey.Mock((*Cache).RefreshShardTarget).Origin(&refresh).To(func(cache *Cache, id qviews.ShardID) {
+		refreshed = append(refreshed, id)
+		refresh(cache, id)
+	}).Build().UnPatch()
+	c.PublishNodeSnapshot(nil, both)
+	require.Equal(t, []qviews.ShardID{shard}, refreshed)
+	var scopes []api.TriggerScope
+	c.SetScheduler(func(scope api.TriggerScope) { scopes = append(scopes, scope) })
+	c.PublishNodeSnapshot(both, &api.NodeSnapshot{Version: 2, Nodes: map[int64]*api.NodeInfo{}})
+	require.Len(t, refreshed, 1, "controller owns live refresh")
+	require.Equal(t, []api.TriggerScope{{DirtyNodes: []int64{1, 2}, DirtyResourceGroups: []string{"g"}}}, scopes)
+	require.False(t, c.GetNode(1).Info().Alive)
+	require.Equal(t, "g", c.GetNode(1).Info().ResourceGroup)
+	require.EqualValues(t, 10, c.GetNode(1).Info().UpLogicalSize)
+	c.PublishShard(shard, nil)
+	require.Empty(t, slices.Collect(c.RangeNodeIDs))
+}
+
+func TestPublishNodeSnapshotConcurrentShardUpdates(t *testing.T) {
+	c := New(nil)
+	shard := cacheShard(1, 10)
+	c.PublishLoadConfig(1, cacheConfig(1, 10), 1)
+	topology := func(version uint64) *api.NodeSnapshot {
+		groups := []string{"rg1", "rg2"}
+		return &api.NodeSnapshot{Version: version, Nodes: map[int64]*api.NodeInfo{
+			1: {NodeID: 1, Alive: true, ResourceGroup: groups[version%2]},
+			2: {NodeID: 2, Alive: true, ResourceGroup: groups[(version+1)%2]},
+		}}
+	}
+	initial := topology(0)
+	c.PublishNodeSnapshot(nil, initial)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		<-start
+		prev := initial
+		for i := uint64(1); i <= 300; i++ {
+			next := topology(i)
+			c.PublishNodeSnapshot(prev, next)
+			prev = next
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range 300 {
+			stats := cacheStats(1000, 1, int64(i), coordview.SegmentStateUp, true)
+			stats.Segments[1000].Nodes[2] = coordview.SegmentStatePreparing
+			c.PublishShard(shard, stats)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 300 {
+			c.RefreshShardTarget(shard)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 2000 {
+			for _, name := range []string{"rg1", "rg2"} {
+				group := c.GetResourceGroup(name)
+				if group == nil || group.nodes.len() != 1 {
+					t.Errorf("torn membership for %s", name)
+					return
+				}
+			}
+		}
+	}()
+	close(start)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("topology and shard writers did not finish")
+	}
+	require.EqualValues(t, 299, c.GetNode(1).Info().UpLogicalSize)
+	require.EqualValues(t, 299, c.GetNode(2).Info().PendingLogicalSize)
+	require.Equal(t, []int64{1}, slices.Collect(c.GetResourceGroup("rg1").RangeNodes))
 }

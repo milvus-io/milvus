@@ -8,3 +8,10 @@ type NodeInfo struct {
 	Stopping      bool
 	ResourceGroup string
 }
+
+// NodeSnapshot is the coordinator's full topology at one local revision.
+// Subscribers must not mutate Nodes or its entries.
+type NodeSnapshot struct {
+	Version uint64
+	Nodes   map[int64]*NodeInfo
+}

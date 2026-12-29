@@ -50,7 +50,7 @@ import (
 var errNodeNotEnough = errors.New("nodes not enough")
 
 type ResourceManager struct {
-	qviewListeners    map[uint64]func(string, []int64)
+	qviewListeners    map[uint64]func(map[string][]int64)
 	nextQViewListener uint64
 
 	incomingNode typeutil.UniqueSet // incomingNode is a temporary set for incoming hangup node,
@@ -97,6 +97,7 @@ func (rm *ResourceManager) Recover(ctx context.Context) error {
 
 	// Resource group meta upgrade to latest version.
 	upgrades := make([]*querypb.ResourceGroup, 0)
+	recovered := make([]*ResourceGroup, 0, len(rgs))
 	nodeToRG := make(map[int64]string) // local map for duplicate node detection during recovery
 	for _, meta := range rgs {
 		needUpgrade := meta.Config == nil
@@ -110,10 +111,10 @@ func (rm *ResourceManager) Recover(ctx context.Context) error {
 			}
 			nodeToRG[node] = rg.GetName()
 		}
-		rm.setupInMemResourceGroup(rg)
+		recovered = append(recovered, rg)
 		mlog.Info(context.TODO(), "Recover resource group",
 			mlog.String("rgName", rg.GetName()),
-			mlog.Int64s("nodes", rm.groups[rg.GetName()].GetNodes()),
+			mlog.Int64s("nodes", rg.GetNodes()),
 			mlog.Any("config", rg.GetConfig()),
 		)
 		if needUpgrade {
@@ -122,8 +123,11 @@ func (rm *ResourceManager) Recover(ctx context.Context) error {
 	}
 	if len(upgrades) > 0 {
 		mlog.Info(context.TODO(), "upgrade resource group meta into latest", mlog.Int("num", len(upgrades)))
-		return rm.catalog.SaveResourceGroup(ctx, upgrades...)
+		if err := rm.catalog.SaveResourceGroup(ctx, upgrades...); err != nil {
+			return err
+		}
 	}
+	rm.setupInMemResourceGroups(recovered...)
 	return nil
 }
 
@@ -246,12 +250,12 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 	}
 
 	// Commit updates to memory.
+	rm.setupInMemResourceGroups(modifiedRG...)
 	for _, rg := range modifiedRG {
 		mlog.Info(context.TODO(), "update resource group",
 			mlog.String("rgName", rg.GetName()),
 			mlog.Any("config", rg.GetConfig()),
 		)
-		rm.setupInMemResourceGroup(rg)
 	}
 
 	// notify that resource group config has been changed.
@@ -403,6 +407,8 @@ func (rm *ResourceManager) RemoveResourceGroup(ctx context.Context, rgName strin
 // Returns ignored=true if the resource group doesn't exist (idempotent
 // no-op for callers to translate to success).
 func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgName string) (ignored bool, err error) {
+	rm.rwmutex.Lock()
+	defer rm.rwmutex.Unlock()
 	if rm.groups[rgName] == nil {
 		// Idempotent promise: delete a non-exist rg should be ok
 		return true, nil
@@ -448,7 +454,7 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	// After recovering, all node assigned to these rg has been removed.
 	// no secondary index need to be removed.
 	delete(rm.groups, rgName)
-	rm.publishResourceGroupLocked(rgName, nil)
+	rm.publishResourceGroupsLocked()
 	metrics.QueryCoordResourceGroupInfo.DeletePartialMatch(prometheus.Labels{
 		metrics.ResourceGroupLabelName: rgName,
 	})
@@ -1007,9 +1013,7 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 	}
 
 	// Commit updates to memory.
-	for _, rg := range modifiedRG {
-		rm.setupInMemResourceGroup(rg)
-	}
+	rm.setupInMemResourceGroups(modifiedRG...)
 	mlog.Info(context.TODO(), "transfer node to resource group",
 		mlog.String("rgName", rgName),
 		mlog.String("originalRG", originalRG),
@@ -1127,15 +1131,20 @@ func (rm *ResourceManager) validateResourceGroupIsDeletable(rgName string) error
 	return nil
 }
 
-// setupInMemResourceGroup setup resource group in memory.
 func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
-	metrics.InitQueryCoordLoadDemand(r.GetName())
+	rm.setupInMemResourceGroups(r)
+}
 
-	// clear old metrics and nodeIDMap entries.
-	// Use GetAllNodes (bypasses label filter) to ensure all physical nodes are cleaned up,
-	// even when the RG's label filter has changed.
-	if oldR, ok := rm.groups[r.GetName()]; ok {
-		for _, nodeID := range oldR.GetAllNodes() {
+// Caller holds rwmutex. Clear all physical assignments before installing any
+// replacements so a donor cannot erase a recipient that sorts before it.
+func (rm *ResourceManager) setupInMemResourceGroups(rgs ...*ResourceGroup) {
+	for _, r := range rgs {
+		old := rm.groups[r.GetName()]
+		if old == nil {
+			continue
+		}
+		// Label filters affect placement, but the reverse index tracks physical nodes.
+		for _, nodeID := range old.GetAllNodes() {
 			metrics.QueryCoordResourceGroupInfo.DeletePartialMatch(prometheus.Labels{
 				metrics.ResourceGroupLabelName: r.GetName(),
 				metrics.NodeIDLabelName:        strconv.FormatInt(nodeID, 10),
@@ -1143,16 +1152,15 @@ func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
 			delete(rm.nodeIDMap, nodeID)
 		}
 	}
-	// add new metrics and nodeIDMap entries.
-	for _, nodeID := range r.GetAllNodes() {
-		metrics.QueryCoordResourceGroupInfo.WithLabelValues(
-			r.GetName(),
-			strconv.FormatInt(nodeID, 10),
-		).Set(1)
-		rm.nodeIDMap[nodeID] = r.GetName()
+	for _, r := range rgs {
+		metrics.InitQueryCoordLoadDemand(r.GetName())
+		for _, nodeID := range r.GetAllNodes() {
+			metrics.QueryCoordResourceGroupInfo.WithLabelValues(r.GetName(), strconv.FormatInt(nodeID, 10)).Set(1)
+			rm.nodeIDMap[nodeID] = r.GetName()
+		}
+		rm.groups[r.GetName()] = r
 	}
-	rm.groups[r.GetName()] = r
-	rm.publishResourceGroupLocked(r.GetName(), r.GetNodes())
+	rm.publishResourceGroupsLocked()
 }
 
 func (rm *ResourceManager) GetResourceGroupsJSON(ctx context.Context) string {
@@ -1208,27 +1216,41 @@ func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context, publis
 			rm.handleNodeUp(context.Background(), node.ID())
 		}
 	}
+
+	// Republish after nodeMgr is populated so NodeFilter groups expose
+	// recovered workers even when no physical membership changed.
+	rm.publishResourceGroupsLocked()
 }
 
 // RegisterResourceGroupListener atomically replays membership and subscribes to
-// committed changes. Callbacks must not re-enter the manager or perform I/O.
-func (rm *ResourceManager) RegisterResourceGroupListener(listener func(string, []int64)) func() {
+// committed changes. Callbacks must not mutate snapshots, re-enter the manager or perform I/O.
+func (rm *ResourceManager) RegisterResourceGroupListener(listener func(map[string][]int64)) func() {
 	rm.rwmutex.Lock()
 	if rm.qviewListeners == nil {
-		rm.qviewListeners = make(map[uint64]func(string, []int64))
+		rm.qviewListeners = make(map[uint64]func(map[string][]int64))
 	}
 	rm.nextQViewListener++
 	id := rm.nextQViewListener
 	rm.qviewListeners[id] = listener
-	for name, group := range rm.groups {
-		listener(name, group.GetNodes())
-	}
+	listener(rm.resourceGroupsSnapshotLocked())
 	rm.rwmutex.Unlock()
 	return func() { rm.rwmutex.Lock(); delete(rm.qviewListeners, id); rm.rwmutex.Unlock() }
 }
 
-func (rm *ResourceManager) publishResourceGroupLocked(name string, nodes []int64) {
+func (rm *ResourceManager) resourceGroupsSnapshotLocked() map[string][]int64 {
+	groups := make(map[string][]int64, len(rm.groups))
+	for name, group := range rm.groups {
+		groups[name] = group.GetNodes()
+	}
+	return groups
+}
+
+func (rm *ResourceManager) publishResourceGroupsLocked() {
+	if len(rm.qviewListeners) == 0 {
+		return
+	}
+	groups := rm.resourceGroupsSnapshotLocked()
 	for _, listener := range rm.qviewListeners {
-		listener(name, nodes)
+		listener(groups)
 	}
 }
