@@ -33,7 +33,6 @@
 #include "storage/MmapManager.h"
 #include "storage/PluginLoader.h"
 #include "storage/RemoteChunkManagerSingleton.h"
-#include "storage/Util.h"
 #include "storage/ThreadPools.h"
 #include "storage/KeyRetriever.h"
 #include "storage/Types.h"
@@ -163,8 +162,11 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             rate_config.refill_period_us,
             rate_config.avg_bps,
             rate_config.max_burst_bps);
-        milvus::storage::LocalFileIOPool::GetInstance().Configure(
-            c_disk_write_config.nr_threads);
+        auto& pool = milvus::storage::LocalFileIOPool::GetInstance();
+        const auto workers = c_disk_write_config.nr_threads;
+        // Starting workers can fail. Stopping them drains writes at the active rate.
+        if (workers > 0)
+            pool.Configure(workers);
         using milvus::storage::FileWriter;
         const auto buffer_kib =
             std::min<uint64_t>(c_disk_write_config.buffer_size_kb,
@@ -178,6 +180,8 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             c_disk_write_config.rate_limiter_config.high_priority_ratio,
             c_disk_write_config.rate_limiter_config.middle_priority_ratio,
             c_disk_write_config.rate_limiter_config.low_priority_ratio);
+        if (workers <= 0)
+            pool.Configure(workers);
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

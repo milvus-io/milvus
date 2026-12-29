@@ -155,6 +155,28 @@ TEST_F(FileWriterTest, BothWriteModesApplyConfiguredBufferSize) {
     EXPECT_EQ(FileWriterTestAccessor::BufferSize(writer), 1024 * 1024);
 }
 
+TEST_F(FileWriterTest, DisablePublishesRateBeforeDrainingPool) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    limiter.Configure(100000, 4096, 4096, 1, 1, 1);
+
+    // Hold the old executor as a suspended write would.
+    auto executor = pool.GetExecutor();
+    auto update = std::async(std::launch::async, [] {
+        return InitDiskFileWriterConfig(
+            {"buffered", 64, 0, {100000, 4096, 4096, -1, -1, -1}});
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pool.GetWorkerCount() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(pool.GetWorkerCount(), 0);
+    EXPECT_FALSE(limiter.IsLimited(io::Priority::LOW));
+    executor.reset();
+    EXPECT_EQ(update.get().error_code, 0);
+}
+
 TEST_F(FileWriterTest, InvalidDiskConfigDoesNotPublishState) {
     const auto previous_mode = FileWriter::GetMode();
     const auto previous_buffer_size = FileWriter::GetBufferSize();
