@@ -116,6 +116,19 @@ TEST(LoadCPUQoSTest, Placement) {
         {
             ScopedLoadTask retry;
             EXPECT_EQ(Membership(), child);
+            // A writer born in this task inherits the child. Force its
+            // initial move to fail and verify the first callback retries.
+            auto writer = WithLoadCPUQoS(
+                std::make_shared<folly::NamedThreadFactory>("writer_retry"),
+                LoadWorker::Foreground);
+            ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+            auto thread = writer->newThread([&] {
+                ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+                EXPECT_EQ(Membership(), child);
+                ScopedLoadTask write;
+                EXPECT_EQ(Membership(), parent);
+            });
+            thread.join();
         }
         EXPECT_EQ(Membership(), parent);
     });

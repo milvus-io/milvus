@@ -412,7 +412,14 @@ class FileWriteWorkerPool {
         if (executor_ == nullptr) {
             return false;
         }
-        executor_->add(std::move(task));
+        if (LoadCPUQoSEnabled()) {
+            executor_->add([task = std::move(task)] {
+                ScopedLoadTask placement;
+                task();
+            });
+        } else {
+            executor_->add(std::move(task));
+        }
         return true;
     }
 

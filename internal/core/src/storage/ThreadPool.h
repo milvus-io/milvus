@@ -152,7 +152,6 @@ class ThreadPool {
                           queue_metric,
                           execute_metric,
                           completed_metric]() mutable {
-            storage::ScopedLoadTask scope;
             auto execute_start = std::chrono::steady_clock::now();
             if (queue_metric) {
                 queue_metric->Observe(
@@ -171,6 +170,7 @@ class ThreadPool {
                 }
             };
             try {
+                storage::ScopedLoadTask scope;
                 task(bound);
             } catch (...) {
                 observe_execute();

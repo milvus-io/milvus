@@ -29,7 +29,7 @@ EnableLoadCPUQoS(std::string_view policy) noexcept;
 bool
 LoadCPUQoSEnabled() noexcept;
 
-enum class LoadWorker { Shared, Background, Foreground };
+enum class LoadWorker { Shared, Foreground };
 
 // Explicitly place new workers, including those spawned by a background task.
 std::shared_ptr<folly::ThreadFactory>

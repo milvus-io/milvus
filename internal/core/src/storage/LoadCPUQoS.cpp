@@ -30,7 +30,9 @@
 #include <filesystem>
 #include <future>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -48,30 +50,40 @@ namespace fs = std::filesystem;
 // Fixed for the lifetime of the process. Do not keep a shared write offset
 // or reuse an open cgroup.threads across credentials and thread lifetimes.
 struct Groups {
-    fs::path parent;
-    fs::path load;
+    fs::path parent_threads;
+    fs::path load_threads;
     // Keep the advisory lock through lazy pool creation and idle periods.
     int owner_fd = -1;
 };
 std::atomic<const Groups*> active{nullptr};
 enum class Placement { Unknown, Parent, Child };
 thread_local Placement current = Placement::Unknown;
-thread_local LoadWorker worker = LoadWorker::Foreground;
-thread_local bool managed = false;
+thread_local std::optional<LoadWorker> worker;
 
-bool
-HasToken(const fs::path& path, const std::string& value) {
+std::optional<bool>
+ReadToken(const fs::path& path, std::string_view value) {
     std::ifstream file(path);
+    if (!file) {
+        return std::nullopt;
+    }
     for (std::string token; file >> token;) {
         if (token == value) {
             return true;
         }
     }
+    if (file.bad() || !file.eof()) {
+        return std::nullopt;
+    }
     return false;
 }
 
 bool
-Write(const fs::path& path, const std::string& value) {
+HasToken(const fs::path& path, std::string_view value) {
+    return ReadToken(path, value).value_or(false);
+}
+
+bool
+Write(const fs::path& path, std::string_view value) noexcept {
     int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -82,9 +94,9 @@ Write(const fs::path& path, const std::string& value) {
 }
 
 bool
-Move(const fs::path& group) {
+Move(const fs::path& threads) noexcept {
     // Zero selects the calling thread without a cross-thread migration.
-    return Write(group / "cgroup.threads", "0");
+    return Write(threads, "0");
 }
 
 struct Policy {
@@ -150,9 +162,8 @@ Prepare(Groups& groups, const Policy& policy) {
     if (!line.starts_with("0::/") || line.find("..") != std::string::npos) {
         return false;
     }
-    auto& root = groups.parent;
-    root = fs::path("/sys/fs/cgroup" + line.substr(3));
-    groups.load = root / "milvus-load";
+    const auto root = fs::path("/sys/fs/cgroup" + line.substr(3));
+    const auto load = root / "milvus-load";
     struct statfs info {};
     // Validate the mount against the calling thread. A bind mount and the
     // cgroup namespace need not have the same root. Never modify host root.
@@ -177,39 +188,46 @@ Prepare(Groups& groups, const Policy& policy) {
     const auto control = root / "cgroup.subtree_control";
     auto rollback = folly::makeGuard([&] {
         if (created) {
-            rmdir(groups.load.c_str());
+            rmdir(load.c_str());
         }
         if (enabled_cpu) {
             Write(control, "-cpu");
         }
     });
-    const bool enable_cpu = !HasToken(control, "cpu");
-    const bool create = !fs::exists(groups.load);
+    // Never roll back a controller whose original state is unknown.
+    const auto cpu = ReadToken(control, "cpu");
+    if (!cpu.has_value()) {
+        return false;
+    }
+    const bool enable_cpu = !*cpu;
+    const bool create = !fs::exists(load);
     if (create || enable_cpu) {
         // Enabling a controller also affects siblings.
         for (const auto& entry : fs::directory_iterator(root)) {
-            if (entry.is_directory() && entry.path() != groups.load) {
+            if (entry.is_directory() && entry.path() != load) {
                 return false;
             }
         }
     }
     if (create) {
-        created = fs::create_directory(groups.load);
-        if (!created || !Write(groups.load / "cgroup.type", "threaded")) {
+        created = fs::create_directory(load);
+        if (!created || !Write(load / "cgroup.type", "threaded")) {
             return false;
         }
     }
-    if (!HasToken(groups.load / "cgroup.type", "threaded") ||
-        HasToken(groups.load / "cgroup.freeze", "1")) {
+    if (!HasToken(load / "cgroup.type", "threaded") ||
+        HasToken(load / "cgroup.freeze", "1")) {
         return false;
     }
     // Only reuse a leaf without any existing workers.
-    for (const auto& entry : fs::directory_iterator(groups.load)) {
+    for (const auto& entry : fs::directory_iterator(load)) {
         if (entry.is_directory()) {
             return false;
         }
     }
-    std::ifstream tasks(groups.load / "cgroup.threads");
+    groups.parent_threads = root / "cgroup.threads";
+    groups.load_threads = load / "cgroup.threads";
+    std::ifstream tasks(groups.load_threads);
     if (!tasks || tasks.peek() != std::char_traits<char>::eof() ||
         !tasks.eof() || tasks.bad()) {
         return false;
@@ -223,9 +241,10 @@ Prepare(Groups& groups, const Policy& policy) {
     }
     // A concurrent freeze must not block QueryNode startup. The probe
     // owns its paths and never touches startup state after a timeout.
-    std::packaged_task<bool()> check([load = groups.load, parent = root] {
-        return Move(load) && Move(parent);
-    });
+    std::packaged_task<bool()> check(
+        [child = groups.load_threads, parent = groups.parent_threads] {
+            return Move(child) && Move(parent);
+        });
     auto result = check.get_future();
     std::thread probe(std::move(check));
     if (result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
@@ -233,7 +252,7 @@ Prepare(Groups& groups, const Policy& policy) {
         return false;
     }
     probe.join();
-    if (!result.get() || !policy.Apply(groups.load)) {
+    if (!result.get() || !policy.Apply(load)) {
         return false;
     }
     groups.owner_fd = fd;
@@ -252,12 +271,9 @@ Place(bool background) noexcept {
     if (!groups) {
         return false;
     }
-    try {
-        if (Move(background ? groups->load : groups->parent)) {
-            current = target;
-            return true;
-        }
-    } catch (...) {
+    if (Move(background ? groups->load_threads : groups->parent_threads)) {
+        current = target;
+        return true;
     }
     static std::atomic_flag warned = ATOMIC_FLAG_INIT;
     if (!warned.test_and_set()) {
@@ -282,8 +298,7 @@ class PlacementFactory final : public folly::ThreadFactory {
     newThread(folly::Func&& fn) override {
         return inner_->newThread([role = role_, fn = std::move(fn)]() mutable {
             worker = role;
-            managed = true;
-            Place(role == LoadWorker::Background);
+            Place(false);
             fn();
         });
     }
@@ -342,16 +357,13 @@ WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 
 ScopedLoadTask::ScopedLoadTask() {
 #ifdef __linux__
-    if (!managed) {
-        return;
-    }
-    // Retry placement on the next task after any transient failure.
     if (worker == LoadWorker::Shared) {
+        // Retry placement on the next task after any transient failure.
         restore_ = CurrentLoadSchedulingKey().priority !=
                    LoadSchedulingPriority::Urgent;
         Place(restore_);
-    } else {
-        Place(worker == LoadWorker::Background);
+    } else if (worker == LoadWorker::Foreground) {
+        Place(false);
     }
 #endif
 }
