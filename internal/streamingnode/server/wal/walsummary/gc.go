@@ -335,14 +335,11 @@ func (m *Manager) chunkReleasedLocked(chunk *streamingpb.PChannelSummaryChunkInd
 		if index.GetTransform() == nil {
 			continue
 		}
-		floor := m.dataViewRetention[index.GetVchannel()]
-		if floor == 0 {
-			// No GC position yet: nothing of this vchannel may be released.
-			return false
-		}
-		end := index.GetTransform().GetEndTimeTick()
-		if end > floor {
-			// The chunk still holds records past the GC position.
+		// Both the oldest retained DataView and the catalog-confirmed L0
+		// cursor must cover this section. Missing pins protect all history.
+		vc := index.GetVchannel()
+		floor := min(m.dataViewRetention[vc], m.gcFrontiers[vc])
+		if floor == 0 || index.GetTransform().GetEndTimeTick() > floor {
 			return false
 		}
 	}

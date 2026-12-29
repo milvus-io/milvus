@@ -19,8 +19,10 @@
 #include <utility>
 #include <nlohmann/json.hpp>
 #include "common/CGoCatch.h"
+#include "common/Json.h"
 #include "grep/Grep.h"
 #include "grep/GrepBatchReader.h"
+#include "grep/GrepJson.h"
 #include "grep/GrepResult.h"
 #include "grep/IndexCondition.h"
 #include "grep/SegmentGrepTestHooks.h"
@@ -153,6 +155,8 @@ struct GrepInputBatch {
     int64_t input_begin = 0;
     TakeResultPtr taken;
     const std::string_view* values = nullptr;
+    const Json* json_values = nullptr;
+    bool is_json = false;
     ValidityView validity;
     std::unique_ptr<DataArray> owned;
     std::optional<TextReadBatch> text_views;
@@ -167,16 +171,26 @@ struct GrepInputBatch {
                        data.size <= remaining,
                    "incomplete grep take batch");
         count = data.size;
-        values = data.values.data_as<std::string_view>();
+        AssertInfo(!data.data_skipped,
+                   "grep take batch unexpectedly skipped values");
+        if (is_json)
+            json_values = data.values.data_as<Json>();
+        else
+            values = data.values.data_as<std::string_view>();
         validity = data.validity;
     }
 
+    bool
+    IsTaken() const {
+        return taken != nullptr;
+    }
+
     std::optional<std::string_view>
-    Text(int64_t index) const {
-        if (values) {
-            return validity && !validity[index]
-                       ? std::nullopt
-                       : std::optional<std::string_view>(values[index]);
+    RawText(int64_t index) const {
+        if (taken) {
+            if (validity && !validity[index])
+                return std::nullopt;
+            return is_json ? json_values[index].data() : values[index];
         }
         if (!owned_positions.empty()) {
             index = owned_positions[index];
@@ -190,7 +204,9 @@ struct GrepInputBatch {
         if (!validity.empty() && !validity[index]) {
             return std::nullopt;
         }
-        return owned->scalars().string_data().data(index);
+        const auto& scalars = owned->scalars();
+        return is_json ? scalars.json_data().data(index)
+                       : scalars.string_data().data(index);
     }
 };
 
@@ -329,7 +345,7 @@ struct GrepProbeBudget {
         const auto available = batch.count;
         int64_t accepted = 0;
         while (accepted < available && rows < row_limit) {
-            const auto value = batch.Text(accepted);
+            const auto value = batch.RawText(accepted);
             const auto length = value ? value->size() : 0;
             if (length > kProbeMaxBytes - bytes) {
                 exhausted = true;
@@ -414,6 +430,7 @@ struct GrepMatchProgress {
     int64_t consumed = 0;
 };
 
+template <typename Check>
 GrepMatchProgress
 MatchGrepBatch(const GrepInputBatch& batch,
                int64_t begin,
@@ -421,7 +438,9 @@ MatchGrepBatch(const GrepInputBatch& batch,
                Session& session,
                const CGrepScanOptions& opt,
                int64_t scanned_rows,
-               GrepResultBuilder& output) {
+               GrepResultBuilder& output,
+               JsonPathProjector* projector,
+               const Check& check) {
     std::vector<std::string_view> texts;
     std::vector<int64_t> input_positions;
     int64_t consumed = 0;
@@ -429,6 +448,7 @@ MatchGrepBatch(const GrepInputBatch& batch,
     while (consumed < batch.count && output.MatchedUnits() < opt.limit &&
            (opt.max_scan_rows == 0 ||
             scanned_rows + scanned < opt.max_scan_rows)) {
+        check();
         texts.clear();
         input_positions.clear();
         const auto quota = opt.limit - output.MatchedUnits();
@@ -442,20 +462,33 @@ MatchGrepBatch(const GrepInputBatch& batch,
             std::min<int64_t>(opt.batch_size, batch.count - consumed);
         const auto group_end = consumed + group_size;
         while (consumed < group_end && potential_units < quota) {
-            auto text = batch.Text(consumed++);
-            if (!text) {
+            if ((consumed % 64) == 0)
+                check();
+            if (projector && projector->Full())
+                break;
+            const auto index = consumed++;
+            auto raw = batch.RawText(index);
+            if (!raw)
                 continue;
+            if (projector) {
+                if (!projector->Append(*raw, batch.IsTaken()))
+                    continue;
+            } else {
+                texts.push_back(*raw);
             }
-            texts.push_back(*text);
-            input_positions.push_back(original_positions
-                                          ? original_positions[consumed - 1]
-                                          : begin + consumed - 1);
+            input_positions.push_back(
+                original_positions ? original_positions[index] : begin + index);
             potential_units +=
                 std::min(output.Contribution(input_positions.back()),
                          quota - potential_units);
         }
-        if (texts.empty())
+        if (projector)
+            projector->Finish(texts);
+        if (texts.empty()) {
+            if (projector)
+                projector->Reset();
             continue;
+        }
 
         const auto remaining = opt.max_result_bytes - output.TotalBytes();
         if (remaining == 0)
@@ -470,6 +503,8 @@ MatchGrepBatch(const GrepInputBatch& batch,
         scanned += texts.size();
         output.Append(result, input_positions, opt.max_result_bytes);
         CheckResultBudget(output.TotalBytes(), opt.max_result_bytes);
+        if (projector)
+            projector->Reset();
     }
     return {scanned, consumed};
 }
@@ -480,6 +515,7 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                 int64_t size,
                 const arrow::ListArray* elements,
                 const CGrepScanOptions& opt,
+                std::string_view json_pointer,
                 const std::vector<std::string_view>& patterns,
                 const folly::CancellationToken& cancel_token) {
     const bool debug_enabled = VLOG_IS_ON(GLOG_DEBUG);
@@ -511,9 +547,15 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     const auto schema = segment->get_schema_snapshot();
     const FieldId field(opt.field_id);
     const auto& meta = (*schema)[field];
-    AssertInfo(meta.get_data_type() == DataType::VARCHAR ||
-                   meta.get_data_type() == DataType::TEXT,
-               "grep requires a text field");
+    const auto type = meta.get_data_type();
+    const bool is_json = type == DataType::JSON;
+    AssertInfo(is_json || type == DataType::VARCHAR || type == DataType::TEXT,
+               "grep requires a VarChar, Text or JSON field");
+    AssertInfo(is_json || json_pointer.empty(),
+               "grep json_pointer is only allowed on JSON fields");
+    std::optional<JsonPathProjector> projector;
+    if (!json_pointer.empty())
+        projector.emplace(json_pointer);
     if (opt.has_max_count && opt.max_count == 0) {
         // Like rg, a zero matching-line cap skips regex compilation. Keep
         // request validation and cancellation checks, but do not read text
@@ -538,21 +580,22 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     milvus::OpContext op_ctx(cancel_token);
     const auto snapshot = segment->CaptureReadSnapshot();
     const auto rows = segment->get_row_count();
-    const bool varchar = meta.get_data_type() == DataType::VARCHAR &&
-                         segment->HasFieldData(field);
+    const bool can_take =
+        is_json || (type == DataType::VARCHAR && segment->HasFieldData(field));
     const auto growing_column =
-        varchar && !snapshot ? segment->GetColumn(field) : nullptr;
-    const auto* view_column =
-        snapshot && varchar ? snapshot->GetColumn(field) : growing_column.get();
-    const bool use_views = varchar && view_column;
-
-    auto index = PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
+        can_take && !snapshot ? segment->GetColumn(field) : nullptr;
+    const auto* view_column = snapshot && can_take ? snapshot->GetColumn(field)
+                                                   : growing_column.get();
+    const bool use_views = view_column != nullptr;
+    const auto target = is_json ? TargetType::Json : TargetType::StringView;
+    auto index =
+        is_json ? std::nullopt
+                : PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
     // A borrowed view lets Probe check byte lengths without materializing an
     // unbounded batch. TEXT and VARCHAR without such views remain index-first.
-    auto mode = !index ? GrepMode::Scan
-                : meta.get_data_type() == DataType::VARCHAR && use_views
-                    ? GrepMode::Probe
-                    : GrepMode::Index;
+    auto mode = !index                                   ? GrepMode::Scan
+                : type == DataType::VARCHAR && use_views ? GrepMode::Probe
+                                                         : GrepMode::Index;
     // Saturate before multiplying: unlike the former policy, all positive
     // limits may use Probe, including values larger than INT64_MAX / 2.
     const auto probe_row_budget =
@@ -607,8 +650,8 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
     bool zero_hit = false;
     constexpr int64_t kTextWindowFactor = 8;
     constexpr int64_t kMaxTextWindowRowsCap = 8192;
-    if (meta.get_data_type() == DataType::TEXT && !meta.is_external_field() &&
-        published && published->fields->has_field(field) &&
+    if (type == DataType::TEXT && !meta.is_external_field() && published &&
+        published->fields->has_field(field) &&
         snapshot->GetColumn(field) != nullptr) {
         const int64_t max_window_rows =
             opt.batch_size >= kMaxTextWindowRowsCap / kTextWindowFactor
@@ -697,13 +740,16 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                 using_index ? original_positions.data() + batch.input_begin
                             : nullptr;
             const auto matched_before = output.MatchedUnits();
-            const auto progress = MatchGrepBatch(batch,
-                                                 batch.input_begin,
-                                                 batch_positions,
-                                                 session,
-                                                 opt,
-                                                 scanned_rows,
-                                                 output);
+            const auto progress =
+                MatchGrepBatch(batch,
+                               batch.input_begin,
+                               batch_positions,
+                               session,
+                               opt,
+                               scanned_rows,
+                               output,
+                               projector ? &*projector : nullptr,
+                               check);
             zero_hit = output.MatchedUnits() == matched_before;
             scanned_rows += progress.scanned;
             begin = batch.input_begin + progress.consumed;
@@ -737,12 +783,13 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
         }
         if (read_count != 0) {
             GrepInputBatch batch;
+            batch.is_json = is_json;
             batch.count = read_count;
             if (read_column != nullptr) {
                 batch.taken = read_column->Take(
                     &op_ctx,
                     {OffsetView::From(read_offsets, read_count),
-                     TargetType::StringView,
+                     target,
                      nullptr,
                      TakePinPolicy::CurrentCell});
                 AssertInfo(batch.taken != nullptr,
@@ -780,7 +827,9 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                     session,
                     opt,
                     scanned_rows,
-                    output);
+                    output,
+                    projector ? &*projector : nullptr,
+                    check);
                 scanned_rows += progress.scanned;
                 consumed += progress.consumed;
                 if (consumed == read_count ||
@@ -845,6 +894,15 @@ ScanGrep(void* segment,
     try {
         AssertInfo(segment && request && out_schema && out_array,
                    "null grep argument");
+        AssertInfo(request->json_pointer_bytes == 0 ||
+                       request->json_pointer != nullptr,
+                   "grep json_pointer_bytes requires non-null json_pointer");
+        const std::string_view json_pointer =
+            request->json_pointer_bytes == 0
+                ? std::string_view{}
+                : std::string_view(
+                      reinterpret_cast<const char*>(request->json_pointer),
+                      request->json_pointer_bytes);
         const auto* options = &request->options;
         const auto* patterns = request->patterns;
         const auto pattern_bytes = request->pattern_bytes;
@@ -921,6 +979,7 @@ ScanGrep(void* segment,
                 input->num_rows(),
                 elements.get(),
                 *options,
+                json_pointer,
                 views,
                 token);
         } catch (const milvus::grep::GrepError& error) {

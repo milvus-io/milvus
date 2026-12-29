@@ -10,16 +10,12 @@ required persistence consumers and Coordinator broadcast acknowledgement have
 finished. The resulting continuous successful prefix, capped by
 `WALSummary.LastAcked()`, bounds the global recovery checkpoint.
 
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained for future QueryView wiring; the two implementations are not run together.
-
 ## 1. Scope
 
 One WAL message may create asynchronous work in multiple SegmentViews and
 copied records in WALSummary. Segment work participates in reference-counted
 completion; Summary has its own confirmation frontier. The current
-[WAL L0 materializer](l0_materializer.md) holds Delete and explicit Flush/lifecycle
+[L0 materializer](l0_materializer.md) holds only explicit Flush/lifecycle
 handles until L0 output/registration and dirty materialization metadata succeed.
 Broadcast messages additionally wait for consuming-side Ack to StreamingCoord.
 
@@ -106,15 +102,15 @@ without data loss; until that protocol exists, poison never means success.
 ```text
 Owner O = Tracker.Track(M)
 dispatch D = O.Clone()
-Summary.ObserveMessage(M) // install records and readable coverage first
-manager.ObserveMessage(D) // Segment state, then retained L0 Delete/Flush work
+Summary.ObserveForRecovery(M) // install records and readable coverage first
+manager.ObserveMessage(D) // Segment state, then L0 window updates
 D.Release()
 BroadcastAck.Accept(O)
 ```
 
 PChannel-wide routing clones once for every affected VChannel. SegmentView
 clones when it exposes asynchronous work. Summary copies records without
-retaining source handles; WALMaterializer clones Delete and explicit completion
+retaining source handles; L0Materializer clones only explicit completion
 requests before dispatch returns.
 
 There is no special untracked metadata flow. Every recovered or live WAL
@@ -132,19 +128,13 @@ One object chunk may cover multiple handles. Retriable failures keep uncovered
 handles live. Terminal failures poison and release them; the Tracker retains
 the incomplete positions and cannot advance through them.
 
-### WAL L0 Materializer
+### Summary L0 Materializer
 
-The current materializer buffers retained Delete/Txn messages and explicit
-Flush/lifecycle requests. It writes and registers all output before installing
-dirty VChannel materialization metadata and releasing covered handles. Size,
-age, Flush and recovery-tail requests drive batches. All L1 created before
-the batch boundary must complete final publication across every partition.
-L1 tasks do not wait for L0; L0 returns scheduler delay while L1 is outstanding,
-and their handles join before request completion. Retries/cancellation cannot complete unfinished work.
-
-This pins ordinary Deletes as well as Flush requests in the global WAL replay
-range. The retained Summary-reader implementation instead holds only explicit
-Flush handles; its separate contract applies when QueryView is enabled.
+Capacity, explicit completion and Summary backlog drive bounded reads after
+earlier L1 final publication. Only explicit requests retain handles through
+output, registration and dirty cursor installation. Summary confirmation
+protects ordinary Deletes even when the global checkpoint advances beyond M.
+Retries and cancellation keep unfinished requests pending.
 
 ### Metadata Components
 
@@ -222,8 +212,7 @@ reconstructed by replay from the global checkpoint.
 
 1. Every WAL message has one Tracker entry and one Owner.
 2. Each async Segment consumer and each VChannel requiring explicit L0
-   completion owns an independent Retained clone. The current WAL materializer
-   also retains Delete/Txn handles; Summary itself does not.
+   completion owns an independent Retained clone. Neither Summary nor L0 retains ordinary Delete/Txn handles.
 3. Finalization occurs only at reference count zero.
 4. Completed payloads are released independently of ordered-prefix progress.
 5. Tracker checkpoint progress is continuous and monotonic.

@@ -174,7 +174,6 @@ class GroupChunkTranslatorTest : public ::testing::TestWithParam<bool> {
             schema_->get_field_ids().size(),
             proto::common::LoadPriority::LOW,
             "disable",
-            MmapChunkWritebackMode::Disabled,
             /* force_one_row_group_per_cell */ true);
     }
 };
@@ -439,8 +438,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
             true,
             schema_->get_field_ids().size(),
             milvus::proto::common::LoadPriority::LOW,
-            /* warmup_policy */ "",
-            MmapChunkWritebackMode::Disabled);
+            /* warmup_policy */ "");
     };
     auto translator = make_translator();
     milvus::storage::SetLoadAsyncReadEnabled(true);
@@ -671,7 +669,6 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
         schema_->get_field_ids().size(),
         milvus::proto::common::LoadPriority::LOW,
         /* warmup_policy */ "",
-        MmapChunkWritebackMode::Disabled,
         /* force_one_row_group_per_cell */ false);
 
     // Test total number of cells across all files
@@ -836,7 +833,6 @@ TEST_P(GroupChunkTranslatorTest,
             schema_->get_field_ids().size(),
             milvus::proto::common::LoadPriority::LOW,
             /* warmup_policy */ "",
-            MmapChunkWritebackMode::Disabled,
             /* force_one_row_group_per_cell */ true,
             std::move(metrics_by_field));
         return std::make_pair(std::move(translator), total_row_groups);

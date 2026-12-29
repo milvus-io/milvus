@@ -36,6 +36,8 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/segment_c.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/index_test_utils.h"
 #include "test_utils/GenExprProto.h"

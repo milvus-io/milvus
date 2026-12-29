@@ -20,22 +20,24 @@ func TestRESTLoadForwardsWarmupHintIncludingRefreshValidation(t *testing.T) {
 	require.NoError(t, paramtable.Get().Save(quota, "false"))
 	t.Cleanup(func() { _ = paramtable.Get().Reset(quota) })
 	for _, tc := range []struct {
-		action  string
-		body    string
-		warmup  string
-		present bool
-		refresh bool
+		action   string
+		body     string
+		warmup   string
+		present  bool
+		refresh  bool
+		priority string
 	}{
-		{LoadAction, `{"collectionName":"warmup_test"}`, "", false, false},
-		{LoadAction, `{"collectionName":"warmup_test","warmupHint":true}`, "true", true, false},
-		{LoadAction, `{"collectionName":"warmup_test","warmupHint":false}`, "false", true, false},
-		{RefreshLoadAction, `{"collectionName":"warmup_test","warmupHint":true}`, "true", true, true},
+		{LoadAction, `{"collectionName":"warmup_test"}`, "", false, false, ""},
+		{LoadAction, `{"collectionName":"warmup_test","warmupHint":true}`, "true", true, false, ""},
+		{LoadAction, `{"collectionName":"warmup_test","warmupHint":true,"priority":"low"}`, "true", true, false, "low"},
+		{LoadAction, `{"collectionName":"warmup_test","warmupHint":false}`, "false", true, false, ""},
+		{RefreshLoadAction, `{"collectionName":"warmup_test","warmupHint":true}`, "true", true, true, ""},
 	} {
 		t.Run(tc.action+tc.body, func(t *testing.T) {
 			proxy := mocks.NewMockProxy(t)
 			proxy.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadCollectionRequest) bool {
 				value, present := req.GetLoadParams()["warmup_hint"]
-				return value == tc.warmup && present == tc.present && req.GetRefresh() == tc.refresh
+				return value == tc.warmup && present == tc.present && req.GetRefresh() == tc.refresh && req.GetLoadParams()["load_priority"] == tc.priority
 			})).Return(commonSuccessStatus, nil).Once()
 			engine := initHTTPServerV2(proxy, false)
 			req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, tc.action), bytes.NewBufferString(tc.body))

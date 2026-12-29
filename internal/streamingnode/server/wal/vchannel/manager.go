@@ -6,7 +6,6 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -25,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -58,6 +56,7 @@ type PChannelManagerConfig struct {
 	L0Materializer     l0materializer.Materializer
 	L0MaterializeRows  uint64
 	L0MaterializeBytes uint64
+	OnFatal            func(error)
 }
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
@@ -77,7 +76,6 @@ type PChannelRecoveryManager struct {
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
 	closeOnce   sync.Once
-	wg          sync.WaitGroup
 	config      PChannelManagerConfig
 }
 
@@ -100,7 +98,7 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
-		module, err := manager.newModule(vchannel)
+		module, err := manager.newModule(vchannel, 0)
 		if err != nil {
 			manager.Close()
 			return nil, err
@@ -303,26 +301,11 @@ func (m *PChannelRecoveryManager) requestPersistThrough(vchannel string, targetT
 	module.requestPersistThrough(targetTimeTick, underPressure)
 }
 
-// Start runs one shared L0 age check.
-func (m *PChannelRecoveryManager) Start() {
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-m.closeCtx.Done():
-				return
-			case now := <-ticker.C:
-				maxAge := paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second)
-				m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
-					module.l0Materializer.FlushStale(now, maxAge)
-					return true
-				})
-			}
-		}
-	}()
+// RequestL0BacklogThrough routes Summary's age and retention requests.
+func (m *PChannelRecoveryManager) RequestL0BacklogThrough(vchannel string, through uint64) {
+	if module := m.Module(vchannel); module != nil {
+		module.RequestL0BacklogThrough(through)
+	}
 }
 
 func (m *PChannelRecoveryManager) Close() {
@@ -336,7 +319,6 @@ func (m *PChannelRecoveryManager) Close() {
 			_ = m.queryTransformLogStream.Close()
 		}
 	})
-	m.wg.Wait()
 }
 
 func (m *PChannelRecoveryManager) shouldBroadcast(msg message.ImmutableMessage) bool {
@@ -377,7 +359,7 @@ func (m *PChannelRecoveryManager) moduleForMessage(
 	if module != nil || !createsCollection {
 		return module
 	}
-	module, err := m.newModule(vchannel)
+	module, err := m.newModule(vchannel, msg.TimeTick())
 	if err != nil {
 		return nil
 	}
@@ -385,7 +367,7 @@ func (m *PChannelRecoveryManager) moduleForMessage(
 	return module
 }
 
-func (m *PChannelRecoveryManager) newModule(vchannel string) (*VChannelRecoveryModule, error) {
+func (m *PChannelRecoveryManager) newModule(vchannel string, createdAt uint64) (*VChannelRecoveryModule, error) {
 	runtime := m.config.Runtime
 	runtime.Notifier = &dirtyTrackingNotifier{
 		inner: runtime.Notifier,
@@ -395,6 +377,7 @@ func (m *PChannelRecoveryManager) newModule(vchannel string) (*VChannelRecoveryM
 	}
 	module, err := newModuleFromOwnedRecoveryState(ModuleConfig{
 		QueryRetention:             m.config.QueryRetention,
+		createdAt:                  createdAt,
 		QueryScheduler:             m.config.QueryScheduler,
 		QueryRuntimeModuleBuilders: m.config.QueryRuntimeModuleBuilders,
 		QueryViewLoadInfoProvider:  m.config.QueryViewLoadInfoProvider,
@@ -413,6 +396,7 @@ func (m *PChannelRecoveryManager) newModule(vchannel string) (*VChannelRecoveryM
 		L0Materializer:             m.config.L0Materializer,
 		L0MaterializeRows:          m.config.L0MaterializeRows,
 		L0MaterializeBytes:         m.config.L0MaterializeBytes,
+		OnFatal:                    m.config.OnFatal,
 		OnCleanup:                  m.removeModule,
 		OnL0Materialized: func(through uint64) {
 			if m.config.SummaryManager != nil {

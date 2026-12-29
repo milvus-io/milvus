@@ -83,12 +83,6 @@ type CollectionNameReq struct {
 	PartitionNames []string `json:"partitionNames"` // get partitions load state
 }
 
-// CollectionLoadReq keeps the load-only option out of other collection APIs.
-type CollectionLoadReq struct {
-	CollectionNameReq
-	WarmupHint *bool `json:"warmupHint"`
-}
-
 func (req *CollectionNameReq) GetDbName() string {
 	return req.DbName
 }
@@ -99,6 +93,12 @@ func (req *CollectionNameReq) GetCollectionName() string {
 
 func (req *CollectionNameReq) GetPartitionNames() []string {
 	return req.PartitionNames
+}
+
+type LoadCollectionReq struct {
+	CollectionNameReq
+	Priority   string `json:"priority"`
+	WarmupHint *bool  `json:"warmupHint"`
 }
 
 type CollectionReqWithProperties struct {
@@ -809,6 +809,11 @@ func (req *HybridSearchReq) GetCollectionName() string { return req.CollectionNa
 type ReturnErrMsg struct {
 	Code    int32  `json:"code"`
 	Message string `json:"message"`
+}
+
+type LoadPartitionsReq struct {
+	PartitionsReq
+	Priority string `json:"priority"`
 }
 
 type PartitionsReq struct {

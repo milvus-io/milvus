@@ -75,6 +75,7 @@ func TestManagerGCReleaseAndDataViewFloorTransform(t *testing.T) {
 	// Advance the GC position through 200 (Coord DataView retention):
 	// chunks 0 (end 100) and 1 (end 200) are fully consumed and released;
 	// chunk 2 (end 300) still holds records past the position and stays.
+	manager.AdvanceGCTimeTick("v1", 200)
 	manager.SetDataViewRetention("v1", 200)
 	require.NoError(t, gcSummary(ctx, manager))
 	chunks := manager.Manifest().GetChunks()
@@ -85,6 +86,7 @@ func TestManagerGCReleaseAndDataViewFloorTransform(t *testing.T) {
 	assert.Error(t, err)
 
 	// Advance past everything: all chunks are released.
+	manager.AdvanceGCTimeTick("v1", 400)
 	manager.SetDataViewRetention("v1", 400)
 	require.NoError(t, gcSummary(ctx, manager))
 	assert.Empty(t, manager.Manifest().GetChunks())
@@ -103,8 +105,8 @@ func TestDataViewRetentionAllowsGCReleaseTransform(t *testing.T) {
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Len(t, manager.Manifest().GetChunks(), 1)
 
-	// A DataView frontier beyond the retained history makes it releasable
-	// regardless of materialization.
+	// Both frontiers cover the retained history.
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.NoError(t, gcSummary(ctx, manager))
 	assert.Empty(t, manager.Manifest().GetChunks())
@@ -175,6 +177,7 @@ func TestMixedSummaryConsumersPersistRecoverAndGC(t *testing.T) {
 	require.Equal(t, []int64{2}, keys.Inserts[0].GetIds().GetIntId().GetData())
 	require.NoError(t, recovered.GCOnce(ctx))
 	require.Len(t, recovered.Manifest().GetChunks(), 1, "unknown transform frontier pins its chunk")
+	recovered.AdvanceGCTimeTick("mixed", 100)
 	recovered.SetDataViewRetention("mixed", 100)
 	require.NoError(t, recovered.GCOnce(ctx))
 	require.Empty(t, recovered.Manifest().GetChunks(), "later inserts and insert-only vchannels do not pin consumed transforms")
@@ -197,6 +200,7 @@ func TestMixedSummaryDDLPreservesRequestHistory(t *testing.T) {
 	manager.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Len(t, manager.Manifest().GetChunks(), 1, "DDL observation is not durable transform materialization")
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Empty(t, manager.Manifest().GetChunks())
@@ -260,6 +264,7 @@ func TestTransformReadBoundsAndMissingObject(t *testing.T) {
 	records, err := manager.ReadTransformEntries(ctx, "v1", 0, 99)
 	require.NoError(t, err)
 	require.Empty(t, records)
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.True(t, manager.chunkReleasedLocked(manager.manifest.Chunks[0]))
 	require.NoError(t, store.DeleteChunk(ctx, 0, store.Term()))
