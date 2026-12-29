@@ -39,6 +39,10 @@
 #include "storage/MmapManager.h"
 
 namespace milvus::segcore {
+
+thread_local const GrowingIndexSet::AppendObserver*
+    GrowingIndexSet::append_observer_for_testing = nullptr;
+
 namespace {
 
 template <typename T>

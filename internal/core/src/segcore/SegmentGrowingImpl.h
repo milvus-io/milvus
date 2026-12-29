@@ -1095,6 +1095,16 @@ class SegmentGrowingImpl : public SegmentGrowing {
     mutable std::shared_mutex text_lob_mutex_;
 };
 
+// Maximum logical rows fed in one iteration of
+// SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady when a contiguous
+// staged vector input covers the feed cursor. Decouples growing vector Append
+// batching from storage chunkRows (default 128). Dense slices target 8 MiB
+// per vector field and cap the expansion at 4096 logical rows, preserving
+// min_batch_rows as a floor. The byte target is not a total memory bound. Schemas
+// containing sparse vectors keep min_batch_rows because NNZ varies per row.
+int64_t
+ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows);
+
 inline SegmentGrowingPtr
 CreateGrowingSegment(
     SchemaPtr schema,
