@@ -787,26 +787,30 @@ func (l *Lease) Release() {
 		return
 	}
 	entry := l.entry
-	refs := entry.refs.Add(-1)
-	if refs == 0 && entry.closing.Load() {
-		entry.close()
-		return
-	}
-	if refs == 0 {
-		entry.manager.scheduleIdleClose(entry)
-	}
-}
-
-func (m *Manager) scheduleIdleClose(entry *managerEntry) {
-	if m.config.IdleTTL == 0 {
-		m.removeAndClose(entry)
-		return
-	}
+	m := entry.manager
+	// Keep the last-reference decision atomic with acquisition and shutdown.
 	m.mu.Lock()
-	if m.entries[entry.key] != entry || entry.refs.Load() != 0 || m.closed {
+	if entry.refs.Add(-1) != 0 {
 		m.mu.Unlock()
 		return
 	}
+	if entry.closing.Load() {
+		m.mu.Unlock()
+		entry.close()
+		return
+	}
+	if m.config.IdleTTL == 0 {
+		delete(m.entries, entry.key)
+		m.markClosingLocked(entry)
+		m.mu.Unlock()
+		entry.close()
+		return
+	}
+	m.scheduleIdleCloseLocked(entry)
+	m.mu.Unlock()
+}
+
+func (m *Manager) scheduleIdleCloseLocked(entry *managerEntry) {
 	if entry.timer != nil {
 		entry.timer.Stop()
 	}
@@ -815,16 +819,11 @@ func (m *Manager) scheduleIdleClose(entry *managerEntry) {
 	entry.timer = time.AfterFunc(m.config.IdleTTL, func() {
 		m.removeAndCloseTimer(entry, timerID)
 	})
-	m.mu.Unlock()
-}
-
-func (m *Manager) removeAndClose(entry *managerEntry) {
-	m.removeAndCloseTimer(entry, 0)
 }
 
 func (m *Manager) removeAndCloseTimer(entry *managerEntry, timerID uint64) {
 	m.mu.Lock()
-	if (timerID != 0 && entry.timerID != timerID) || m.entries[entry.key] != entry || entry.refs.Load() != 0 {
+	if entry.timerID != timerID || m.entries[entry.key] != entry || entry.refs.Load() != 0 {
 		m.mu.Unlock()
 		return
 	}

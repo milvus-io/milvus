@@ -884,6 +884,40 @@ func TestManagerKeepsPendingCloseWithinLimits(t *testing.T) {
 	second.Release()
 }
 
+func TestManagerClosePreservesReacquiredSession(t *testing.T) {
+	session := &testSession{}
+	backend := &testBackend{new: func(string) *testSession { return session }}
+	manager, err := NewManager(backend, Config{IdleTTL: time.Hour})
+	require.NoError(t, err)
+	first, err := manager.Acquire(context.Background(), newTestModel(t))
+	require.NoError(t, err)
+
+	// Hold the cache lock until Release has claimed the lease. Its reference
+	// must remain counted until it can decide whether to close under the lock.
+	released := make(chan struct{})
+	func() {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		go func() {
+			first.Release()
+			close(released)
+		}()
+		require.Eventually(t, first.released.Load, time.Second, time.Millisecond)
+		require.Equal(t, int64(1), first.entry.refs.Load())
+	}()
+
+	second, ok := manager.tryAcquire(first.Identity())
+	require.True(t, ok)
+	manager.Close()
+	<-released
+	require.Zero(t, session.close.Load())
+	require.Equal(t, session.MemoryBytes(), manager.MemoryBytes())
+
+	second.Release()
+	require.Equal(t, int32(1), session.close.Load())
+	require.Zero(t, manager.MemoryBytes())
+}
+
 func TestManagerCloseStopsIdleTimer(t *testing.T) {
 	session := &testSession{}
 	backend := &testBackend{new: func(string) *testSession { return session }}
