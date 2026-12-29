@@ -1,12 +1,12 @@
 # WAL replica protocol
 
-`StreamingNodeWALReplicaService` exposes five RPCs. Sync exchanges desired topology and observed state. Watch replicates checkpoint and QueryView signals. Preparing, Catchup and Seal coordinate the transfer of write ownership. [Protocol definitions](../../../../pkg/proto/streaming.proto) · [Replica state machine](wal-replica-state-machine.md) · [Replica workflows](wal-replicas.md)
+`StreamingNodeWALReplicaService` exposes five RPCs. Sync exchanges desired topology and observed state. Watch replicates checkpoint and QueryView signals and carries persisted TimeTick probes. Preparing, Catchup and Seal coordinate the transfer of write ownership. [Protocol definitions](../../../../pkg/proto/streaming.proto) · [Replica state machine](wal-replica-state-machine.md) · [Replica workflows](wal-replicas.md)
 
 | Workflow | Messages and responsibilities |
 | --- | --- |
 | Placement and recovery | Coord sends the complete topology over SyncWALReplicas. Each SN reports its local instances and their state. Clients discover serving endpoints through SN sessions. |
 | Cold RO startup | Establish a local baseline from etcd and the shared WAL. Read objects as needed for historical queries. |
-| Steady state, reconnection or change of source | The RO opens WatchWALReplicaState. Its first response contains the checkpoint and full QueryView signal set. Subsequent responses carry changes. The RO reports local view state and the released buffer prefix on the same stream. |
+| Steady state, reconnection or change of source | The RO opens WatchWALReplicaState. Its first response contains the checkpoint and full QueryView signal set. Subsequent responses carry changes or replies to RO probes. The RO reports local view state and the released buffer prefix on the same stream. |
 | A/7 → B/8 | B requests a durable TimeTick from A in Preparing. Once B observes it locally, B requests Catchup. A drains persistence. B stages recovery from the frozen baseline, then requests Seal. |
 | Failover | Once the target writer's session is confirmed lost, Coord selects a successor and broadcasts a new topology. The authorized successor recovers from durable storage and the WAL. |
 
@@ -26,7 +26,7 @@ Before recovery, Coord validates the legacy assignments under `streamingcoord-me
 
 `SessionRaw.WALReplicas` lists a node's serving instances as WALAdvertisement entries. The enclosing registration supplies the address, NodeID and lease. A node can advertise at most one instance per PChannel. [SessionRaw](../../../../internal/util/sessionutil/session_util.go)
 
-**WALReplicas.** The list is empty on first registration. An instance advertises RO or RW after opening local admission. On close, it stops admission before withdrawing the route. A positive `writer_term` identifies an RW that can accept Append and Strong requests for that term. An RO omits the field. OpenWALReplicaWatch identifies its source term, so an RO can keep the same advertisement while switching sources. RO advertisements support reconciliation and handoff. The RW handles all WAL queries. The SN rewrites its session only when local serving state changes. One serialized publisher handles the entire node, including GoingStop. A PUT checks registration identity and the version it read and preserves the original lease. If the outcome is unknown, reread and retry idempotently. An expired registration must stay expired.
+**WALReplicas.** The list is empty on first registration. An instance advertises RO or RW after opening local admission. On close, it stops admission before withdrawing the route. A positive `writer_term` identifies an RW that can accept Append and Strong requests for that term. An RO omits the field. OpenWALReplicaWatch identifies its source term, so an RO can keep the same advertisement while switching sources. A replica can serve a read addressed to its WALReplicaID across in-place role changes. Strong planning and `GetMVCCTimestamp` require the RW. The SN rewrites its session only when local serving state changes. One serialized publisher handles the entire node, including GoingStop. A PUT checks registration identity and the version it read and preserves the original lease. If the outcome is unknown, reread and retry idempotently. An expired registration must stay expired.
 
 **CChannel.** The active StreamingCoord creates the immutable binding at `streamingcoord-meta/cchannel` in the configured metadata store using put-if-absent. Each streaming client node registers its MetaKV at startup. One background task retries the read with backoff until it succeeds or the node stops. Callers wait for the cached name with their own context. WAL handoff only changes the writer endpoint advertised for that PChannel.
 
@@ -34,7 +34,21 @@ Before recovery, Coord validates the legacy assignments under `streamingcoord-me
 
 AssignmentDiscover still supplies replication configuration, StreamingVersion, control version and existing error feedback. Its response fields 2 (assignments) and 3 (cchannel) retire from client route discovery. QueryView directory SubscribeReplicas requests carry the current writer term and subscribe to logical query replicas that are Up on the RW. Reject old connections to a replaced instance by ID.
 
-For Strong queries, the current RW provides the MVCC point and the client carries the writer term. Bounded, Session and Eventually requests carry WALReplicaID and obtain a point from the RW based on completed writes. A Customized request with a valid timestamp B uses `barrier_mvcc` to read at B on the RW. Seal ends directory subscriptions. Clients resubscribe on the new writer and receive a fresh snapshot. TODO: scope directory subscriptions to the selected physical replica when enabling RO query routing. The client keeps the NodeID and WALReplicaID that supplied the point with its shard plan. It sends WAL operations for Search, Retrieve, two-stage search and primary-key lookups to that instance and sends sealed work to the QNs selected by the plan. The SN checks instance identity, view version and MVCC. If the source becomes invalid, the client discards partial results for that shard, obtains a new point and retries. A lookup depending on an already merged result requires an outer retry of the whole operation. Replica selection stays in caller memory and requires no new QueryView or WAL synchronization fields.
+The SN checks the PChannel and physical WALReplicaID. Strong planning requires
+a positive writer term. Legacy term-only requests still resolve the writer.
+Seal ends directory subscriptions. A replacement instance cannot accept an
+old instance's plan by matching only the PChannel.
+
+On RO entry each RPC gets one readiness deadline, computed from
+`queryView.roWaitTimeTickMultiplier` (default 4) times `proxy.timeTickInterval`
+and capped at half the remaining caller deadline. A nonpositive budget permits
+only immediately ready reads. Phase 1 shares the budget across view recovery,
+scanner coverage and runtime visibility. Phase 2 checks the fixed Growing and
+Transform pair against the local scan when Growing is needed and acquires the
+exact Ready or Up version. It can wait for a Strong plan ahead of the latest
+probe. A local readiness timeout returns `NotPrimary` while the caller is live.
+Pinning and execution retain the caller's deadline. RW delegation to the shared
+reader does not impose an RO deadline.
 
 The legacy upgrade-only access_mode, Assign/Remove workflow and its dedicated types retire from this design. CollectStatus can continue to provide node metrics.
 
@@ -42,12 +56,43 @@ The legacy upgrade-only access_mode, Assign/Remove workflow and its dedicated ty
 
 The serving writer excludes its own `WALReplicaID` from Watch membership. During handoff the desired `writer_replica_id` already names the successor, which keeps receiving checkpoints and QueryView targets from the predecessor. Until membership is confirmed for the serving writer, reports cannot authorize QueryView commits or advance the cleanup floor.
 
-WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens with an `open` request identifying the writer instance and term it discovered in the session and its own subscriber instance. The RW verifies identity and role. When the endpoint relinquishes write ownership, callbacks and reports on its old streams expire. The first response on every connection is a `snapshot`, followed by `changes`. Both use the following fields.
+WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens with an `open` request identifying the writer instance and term it discovered in the session and its own subscriber instance. The RW verifies identity and role. When the endpoint relinquishes write ownership, callbacks and reports on its old streams expire. The first response on every connection is a `snapshot`, followed by `changes` or `persisted_time_tick` replies. Only snapshots and changes carry `WALReplicaState`.
 
 | WALReplicaState field | First response | Changes and RO behavior |
 | --- | --- | --- |
 | checkpoint | Latest durable WALCheckpoint, projected to time_tick and message_id. Omit if none has been published. | Notify after successful persistence. The first value and subsequent values from the same writer can coalesce to the latest position. Use it only to truncate the local buffer. Absence means no change in this batch. |
 | query_views | Complete effective signal set for the PChannel, one entry per logical view, including targets still draining. | Both snapshot and changes carry the full QueryViewOfShard for each included view, with meta, control fields, SN resources and QN distribution. meta.state identifies a Preparing target, durable Up, Down or Dropped. An omitted view in a changes frame retains its prior state. |
+| supports_persisted_time_tick_probe | True for writers that accept probes. | Snapshot only. Without this flag an RO sends only view and floor reports. |
+
+Each successful subscription asks the TimeTick inspector to persist a PChannel
+`RecoveryBarrier`. Concurrent requests can share a sync with pending scoped
+barriers. If an earlier append blocks the ACK prefix, the inspector retries at
+the next periodic sync. After a successful append the writer publishes the
+query prefix before WAB delivery. Each scanner establishes the execution
+baseline from ordered WAL records independently of watch delivery.
+
+An RO sends `persisted_time_tick_probe` with an increasing `seq` immediately
+after a capable snapshot and every `max(1ms, common.gracefulTime / 2)` while
+grace is positive. It piggybacks best-effort `shard_access` counts by VChannel
+and logical replica ID. With grace disabled it checks once a second and sends
+only pending feedback. The RW timestamps counts in its own feedback window.
+With confirmed membership and a nonzero durable prefix it replies with
+`probe_seq`, `time_tick` and `has_unconfirmed_writes`. It sends no unsolicited
+samples to older readers.
+
+The RO retains at most eight pending send times. It accepts only a matching
+sequence in the current term and retires that sequence and all earlier ones.
+Disconnect or a fresh snapshot clears pending probes and freshness, including
+on same-term reconnect. Bounded admission checks the monotonic age since send
+and requires nonzero scanner progress. If the scanner trails the durable
+prefix or completed query writes exceed it, scanner physical lag must also
+fit within grace. Otherwise an idle, caught-up scanner can serve.
+
+For Session guarantees, scalar barriers and explicit MVCC pairs, disconnect
+preserves the last known durable TimeTick W. Before view selection and again
+at MVCC resolution, `through < floor && W < floor` returns `NotPrimary`.
+For `through < floor <= W` the RO can wait for coverage within the remaining
+budget. A sample never advances scanner progress or the release floor.
 
 After receiving the snapshot, the RO sends local QueryView state in `view_report` and the released buffer prefix in `buffer_floor`. The floor accounts for loading and recovery cursors. Floor reports can coalesce. A new connection reports again and supersedes late reports from the old one. The RW uses all members' floors to select tombstones and checks the PChannel revision in the actual GC transaction. [Tombstone collection](wal-replica-commit.md#recoverystorage-tombstone-collection)
 
@@ -60,7 +105,7 @@ A cold process can recover a durable Up while a Down command still awaits group 
 ## 4. Confirming Up and Down
 
 1. On Preparing, the RW distributes the target to the confirmed participants. Each replica pins its local suffix and live subscription, loads the view's durable baseline, checks the schema and growing/sealed ownership for the target DataVersion, and catches up to the required position before reporting Ready. The RW prepares locally and aggregates Ready reports for Coord. This lets Coord request Up without an RO first having to observe Up.
-2. Once Coord requests Up and all current participants are Ready, the RW persists Up under its grant. Only then does it send Up to ROs and report it to Coord. A newly added or restarted RO receiving a durable Up must still complete local UpRecovering and the same resource checks before serving.
+2. Once Coord requests Up and all current participants are Ready, the RW persists Up under its grant. It then publishes Up and applies it locally. It reports Up to Coord only after local Up and an Up report from each current RO. A disconnect withdraws that report until the RO reports again or leaves the topology. A newer command cancels the wait. A newly added or restarted RO receiving a durable Up must still complete local UpRecovering and the same resource checks before serving.
 3. QueryCoord's Syncer sends Down to the current RW, which forwards the target to participants. RW and RO run the same local QueryView state machine. Up drains serving leases and in-flight references. Preparing, Ready, UpRecovering and Unrecoverable can go directly to Down, retaining resources until Dropped. An RO reports local Down only to the RW, or Dropped if it already released the version. The RW confirms its own drain and those of current members, using session exit as evidence for a departed member. It then deletes the SN's durable Up and confirms Down to QueryCoord. If the RW crashes, Syncer resends outstanding targets to the new writer.
 4. The RO sends the logical view key and local state in WALQueryViewReport. The RW takes WALReplicaID and writer term from the current watch and tracks each view per replica. Only reports valid for the current transition advance confirmation. A repeated Ready counts once. Once the target is Down, a late Ready cannot confirm drain. An RO accepts an asynchronous preparation result only if it still belongs to the current resource reference. [Report matching](../../../../internal/views/coord/coordview/syncer/pending_sync_query_views.go) · [Preparation checks](../../../../internal/streamingnode/server/wal/vchannel/queryresource/manager.go)
 
@@ -74,7 +119,7 @@ When A/B expands to A/B/C, an existing Ready from B remains valid on the same in
 
 When serially processing a report, the RW rechecks the active watch, WALReplicaID, view key and target state. A report queued by the old receive task before replacement must still be discarded when executed afterwards. Replacement takes effect when the RW installs the new watch. Closing the RO socket cannot synchronously revoke a Ready already received by the RW. When reacquiring the same key, first stop local serving admission. A durable Up arriving before local readiness takes the UpRecovering path.
 
-On each PChannel the RW serializes membership changes, reports and commits. After confirmation, CommitReplicaQueryView publishes Up or deletes its durable record in a transaction guarded by the current topology and the writer's catalog term. A topology change requires reconciliation. A writer-term conflict ends catalog writes for that grant. ROs perform local resource and state transitions. [Catalog commit](../../../../internal/metastore/kv/streamingnode/kv_catalog.go) · [Replica confirmation](../../../../internal/streamingnode/server/wal/adaptor/replica_views.go)
+The RW checks membership and reports under `Publisher.mu`. It captures the confirmed topology and releases the mutex before the conditional catalog transaction. After confirmation, CommitReplicaQueryView publishes Up or deletes its durable record in a transaction guarded by the current topology and the writer's catalog term. A topology change requires reconciliation. A writer-term conflict ends catalog writes for that grant. ROs perform local resource and state transitions. [Catalog commit](../../../../internal/metastore/kv/streamingnode/kv_catalog.go) · [Replica confirmation](../../../../internal/streamingnode/server/wal/adaptor/replica_views.go)
 
 Waiting for all participants lets a slow but valid RO delay a new Up. Ordinary Down also waits for existing leases. A retry timeout cannot prove drain. An already readable view that satisfies MVCC continues serving according to local state. [View leases](../qviews/query_view_lease.md)
 

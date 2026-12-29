@@ -15,7 +15,7 @@ type viewFeedback struct {
 	notify chan struct{}
 }
 
-func (s *viewFeedback) record(id qviews.ShardID, now int64) {
+func (s *viewFeedback) record(id qviews.ShardID, count uint64, now int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.shards == nil {
@@ -26,7 +26,7 @@ func (s *viewFeedback) record(id qviews.ShardID, now int64) {
 	}
 	sample := s.shards[id]
 	sample.ShardID = id
-	sample.RequestCount++
+	sample.RequestCount += count
 	sample.LastAccessUnixNanos = max(sample.LastAccessUnixNanos, now)
 	s.shards[id] = sample
 	if len(s.shards) >= qviews.ViewFeedbackMaxEntries {
@@ -69,7 +69,12 @@ func (s *viewFeedback) take() qviews.ViewFeedbackWindow {
 }
 
 func (h *SNQueryViewHandler) RecordShardAccess(id qviews.ShardID) {
-	h.feedback.record(id, time.Now().UnixNano())
+	h.MergeShardAccess(id, 1)
+}
+
+// MergeShardAccess timestamps forwarded counts on the writer's window clock.
+func (h *SNQueryViewHandler) MergeShardAccess(id qviews.ShardID, count uint64) {
+	h.feedback.record(id, count, time.Now().UnixNano())
 }
 
 func (h *SNQueryViewHandler) TakeViewFeedback() qviews.ViewFeedbackWindow {

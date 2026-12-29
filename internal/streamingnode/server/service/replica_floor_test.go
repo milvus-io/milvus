@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"io"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -14,13 +17,21 @@ import (
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+type replicaFloorManager struct{ walmanager.Manager }
+
+func (*replicaFloorManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error) { panic("mockey") }
 
 type gcWriterWAL struct {
 	wal.WAL
@@ -39,12 +50,12 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	p := replica.NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 130})
 	defer p.Close()
 	p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 7, WriterTerm: 4, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}, true)
-	lookup := mockey.Mock((*replicaManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build()
+	lookup := mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build()
 	defer lookup.UnPatch()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer()
-	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(srv, NewWALReplicaService(&replicaManager{}, nil))
+	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(srv, NewWALReplicaService(&replicaFloorManager{}, nil))
 	go func() { _ = srv.Serve(listener) }()
 	defer srv.Stop()
 	client := manager.NewWALReplicaClient(etcd)
@@ -74,24 +85,33 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		client.Follow(ctx, types.PChannelInfo{Name: "p", WALReplicaID: 2}, func(ctx context.Context, s *streamingpb.WALReplicaState, snapshot bool) error {
-			events := deltas
-			if snapshot {
-				events = snapshots
-			}
-			select {
-			case events <- s.GetCheckpoint().GetTimeTick():
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}, func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
-			select {
-			case floor := <-floors:
-				return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_BufferFloor{BufferFloor: floor}}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+		client.Follow(ctx, types.PChannelInfo{Name: "p", WALReplicaID: 2}, manager.ReplicaWatchHandler{
+			PersistedTimeTick: func(int64, *streamingpb.WALReplicaPersistedTimeTick) {},
+			Disconnected:      func(int64) {},
+			Apply: func(ctx context.Context, term int64, s *streamingpb.WALReplicaState, snapshot bool) error {
+				if term == 5 {
+					cancel()
+					return ctx.Err()
+				}
+				events := deltas
+				if snapshot {
+					events = snapshots
+				}
+				select {
+				case events <- s.GetCheckpoint().GetTimeTick():
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+			NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+				select {
+				case floor := <-floors:
+					return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_BufferFloor{BufferFloor: floor}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
 		})
 	}()
 	defer func() { cancel(); <-done }()
@@ -119,4 +139,111 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	require.Zero(t, r, "replacement stream needs its own floor")
 	floors <- 135
 	require.Eventually(t, func() bool { return at(135) }, 5*time.Second, time.Millisecond)
+	// The original stream stays open. Only session discovery announces the new term.
+	raw, err = json.Marshal(&sessionutil.SessionRaw{Address: listener.Addr().String(), Version: "3.0.0", ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(5)}}})
+	require.NoError(t, err)
+	_, err = etcd.Put(ctx, prefix+"1", string(raw))
+	require.NoError(t, err)
+	<-done
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+}
+
+type probeWatch struct {
+	grpc.ServerStream
+	ctx      context.Context
+	open     *streamingpb.OpenWALReplicaWatch
+	requests chan *streamingpb.WatchWALReplicaStateRequest
+	failSend bool
+	sending  sync.Mutex
+	sent     chan *streamingpb.WatchWALReplicaStateResponse
+}
+
+func (w *probeWatch) Context() context.Context { return w.ctx }
+
+func (w *probeWatch) Recv() (*streamingpb.WatchWALReplicaStateRequest, error) {
+	if w.open != nil {
+		open := w.open
+		w.open = nil
+		return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_Open{Open: open}}, nil
+	}
+	select {
+	case req := <-w.requests:
+		return req, nil
+	case <-w.ctx.Done():
+		return nil, w.ctx.Err()
+	}
+}
+
+func (w *probeWatch) Send(response *streamingpb.WatchWALReplicaStateResponse) error {
+	if !w.sending.TryLock() {
+		panic("concurrent watch sends")
+	}
+	defer w.sending.Unlock()
+	if w.failSend {
+		return io.ErrClosedPipe
+	}
+	w.sent <- response
+	return nil
+}
+
+func TestWatchWALReplicaProbes(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+	defer resource.Release()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := replica.NewPublisher(nil)
+		defer p.Close()
+		topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+		p.SetMembers(topology, true)
+		p.SetProbeHandler(func() (uint64, bool) { return 123, true }, nil)
+		defer mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build().UnPatch()
+		var triggers []types.PChannelInfo
+		defer mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "TriggerRecoveryBarrier")).To(func(ch types.PChannelInfo) {
+			triggers = append(triggers, ch)
+		}).Build().UnPatch()
+		w := &probeWatch{
+			ctx: ctx, requests: make(chan *streamingpb.WatchWALReplicaStateRequest),
+			sent: make(chan *streamingpb.WatchWALReplicaStateResponse, 16),
+			open: &streamingpb.OpenWALReplicaWatch{Pchannel: "p", WriterTerm: 4, WriterReplicaId: 1, SubscriberReplicaId: 2},
+		}
+		result := make(chan error, 1)
+		go func() { result <- NewWALReplicaService(&replicaFloorManager{}, nil).WatchWALReplicaState(w) }()
+		synctest.Wait()
+		require.Equal(t, []types.PChannelInfo{{Name: "p", Term: 4, WALReplicaID: 1, AccessMode: types.AccessModeRW}}, triggers)
+		require.True(t, (<-w.sent).GetSnapshot().GetSupportsPersistedTimeTickProbe())
+		// A legacy reader continues reporting views without sending probes.
+		w.requests <- &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_ViewReport{
+			ViewReport: &streamingpb.WALQueryViewReport{
+				View:       &viewpb.QueryViewKey{Shard: &viewpb.ShardID{Vchannel: "p_1v0", ReplicaId: 1}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}},
+				LocalState: viewpb.QueryViewState_QueryViewStateUp,
+			},
+		}}
+		time.Sleep(time.Minute)
+		p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 100})
+		synctest.Wait()
+		require.Len(t, w.sent, 1)
+		require.EqualValues(t, 100, (<-w.sent).GetChanges().GetCheckpoint().GetTimeTick())
+		probe := &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_PersistedTimeTickProbe{
+			PersistedTimeTickProbe: &streamingpb.WALReplicaPersistedTimeTickProbe{Seq: 7},
+		}}
+		p.SetMembers(topology, false)
+		w.requests <- probe
+		synctest.Wait()
+		p.SetMembers(topology, true)
+		synctest.Wait()
+		require.Empty(t, w.sent)
+		w.requests <- probe
+		reply := (<-w.sent).GetPersistedTimeTick()
+		require.EqualValues(t, 123, reply.TimeTick)
+		require.EqualValues(t, 7, reply.ProbeSeq)
+		require.True(t, reply.HasUnconfirmedWrites)
+		w.failSend = true
+		w.requests <- probe
+		require.ErrorIs(t, <-result, io.ErrClosedPipe)
+		synctest.Wait()
+		w.open = &streamingpb.OpenWALReplicaWatch{Pchannel: "p", WriterTerm: 4, WriterReplicaId: 1, SubscriberReplicaId: 2}
+		require.ErrorIs(t, NewWALReplicaService(&replicaFloorManager{}, nil).WatchWALReplicaState(w), io.ErrClosedPipe)
+	})
 }

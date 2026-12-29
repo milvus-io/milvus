@@ -1438,6 +1438,7 @@ message WatchWALReplicaStateRequest {
         WALQueryViewReport view_report = 2;
         // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
         uint64 buffer_floor = 3;
+        WALReplicaPersistedTimeTickProbe persisted_time_tick_probe = 4;
     }
 }
 
@@ -1448,7 +1449,26 @@ message WatchWALReplicaStateResponse {
         WALReplicaState snapshot = 1;
         // Only changed signals. Omission leaves the corresponding state unchanged.
         WALReplicaState changes = 2;
+        // Sent only in response to a probe on this watch.
+        WALReplicaPersistedTimeTick persisted_time_tick = 3;
     }
+}
+
+message WALReplicaShardAccess {
+    int64 replica_id = 1;
+    string vchannel = 2;
+    uint64 request_count = 3;
+}
+
+message WALReplicaPersistedTimeTickProbe {
+    uint64 seq = 1;
+    repeated WALReplicaShardAccess shard_access = 2;
+}
+
+message WALReplicaPersistedTimeTick {
+    uint64 time_tick = 1;
+    uint64 probe_seq = 2;
+    bool has_unconfirmed_writes = 3;
 }
 
 // Notification payload. RO bootstraps independently from the catalog and WAL.
@@ -1458,6 +1478,8 @@ message WALReplicaState {
     WALCheckpoint checkpoint = 1;
     // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
+    // Snapshot only. Older writers reject unknown requests and close the watch.
+    bool supports_persisted_time_tick_probe = 3;
 }
 
 // Reports the current local state of this view. The active watch identifies

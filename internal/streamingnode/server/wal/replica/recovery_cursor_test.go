@@ -393,3 +393,36 @@ func TestFilteredWindowsReuseObservedClasses(t *testing.T) {
 	// A partial index must never be applied to a different message range.
 	require.Equal(t, []message.ImmutableMessage{upsert}, filterMessagesWithClasses(batch, []MessageClass{MessageClassDelete}, 10, 15, filter))
 }
+
+func TestReplicaHandoffIgnoresSubscriptionBarriers(t *testing.T) {
+	b := NewBuffer(10)
+	defer b.Close()
+	c, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer c.Close()
+	observe := func(tick uint64) message.ImmutableMessage {
+		msg := message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().
+			WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
+			MustBuildMutable().WithTimeTick(tick).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+		b.ObserveRecoveryBarrier(msg, utility.NewTxnBuffer(nil, nil), utility.NewTxnTombstones())
+		b.Observe([]message.ImmutableMessage{msg}, tick)
+		return msg
+	}
+	previous := observe(20)
+	probe := observe(30)
+	_, _, err = c.WaitWriterBarrier(t.Context(), 0, probe)
+	require.NoError(t, err)
+	_, _, ok := c.TakeTransactions(previous)
+	require.False(t, ok)
+	txns, tombstones, ok := c.TakeTransactions(probe)
+	require.True(t, ok)
+	require.NotNil(t, txns)
+	require.NotNil(t, tombstones)
+	// Only after startup state is transferred can the new writer admit watches.
+	next := observe(40)
+	_, _, ok = c.TakeTransactions(next)
+	require.False(t, ok)
+	pair, ok := b.QueryMVCC().ReplicaSnapshot("v", 0)
+	require.True(t, ok)
+	require.EqualValues(t, 40, pair.TransformingTimetick)
+}

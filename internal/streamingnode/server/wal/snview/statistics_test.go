@@ -38,7 +38,7 @@ func TestStatisticsGrowingHandlesUseSelectedDataVersion(t *testing.T) {
 		version := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 8}, QueryVersion: 9}
 		released := 0
 		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{LoadInfoVersion: 12}, Release: func() { released++ }}
-		mockey.Mock((*SNQueryViewHandler).acquireUpView).Return(lease, nil).Build()
+		mockey.Mock((*SNQueryViewHandler).acquireView).Return(lease, nil).Build()
 		mockey.Mock((*SNQueryViewHandler).queryRuntime).Return(runtime, nil).Build()
 		mockey.Mock((*mockQueryRuntime).ResolvePartitions).To(func(_ *mockQueryRuntime, load uint64, partitions []int64) ([]int64, error) {
 			require.EqualValues(t, 12, load)
@@ -74,7 +74,7 @@ func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
 	mockey.PatchConvey("release only resources acquired for the requested scope", t, func() {
 		released := 0
 		lease := &QueryViewLease{Meta: &viewpb.QueryViewMeta{}, Release: func() { released++ }}
-		acquire := mockey.Mock((*SNQueryViewHandler).acquireUpView).Return(lease, nil).Build()
+		acquire := mockey.Mock((*SNQueryViewHandler).acquireView).Return(lease, nil).Build()
 		handler := &SNQueryViewHandler{}
 		pin := func(scope viewquery.ReadScope) (*sqscheduler.PinnedSegments, error) {
 			opened, err := handler.OpenScope(t.Context(), scope)
