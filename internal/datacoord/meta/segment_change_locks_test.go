@@ -23,11 +23,14 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSegmentChangeRegistrationLocksOperatorSources(t *testing.T) {
@@ -159,4 +162,145 @@ func TestSegmentChangeCompactionUsesHeldWriterLocks(t *testing.T) {
 	for _, id := range []int64{2, 3} {
 		require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, id).GetState())
 	}
+}
+
+type lockOrderCheckingIndexCatalog struct {
+	SegmentIndexCatalog
+	t                    *testing.T
+	m                    *Meta
+	segmentIDs           []int64
+	expectManifestLocked bool
+	calls                int
+}
+
+func (c *lockOrderCheckingIndexCatalog) assertNoLowerLocksHeld(op string) {
+	c.calls++
+	require.True(c.t, c.m.groupMu.TryLock(), "%s must not be called while holding groupMu", op)
+	c.m.groupMu.Unlock()
+	writerLocks := c.m.GetSegmentLocks()
+	manifestLocks := c.m.GetSegmentManifestLocks()
+	for _, id := range c.segmentIDs {
+		require.True(c.t, writerLocks.TryLock(id), "%s must not be called while holding segment writer lock %d", op, id)
+		writerLocks.Unlock(id)
+		if c.expectManifestLocked {
+			require.False(c.t, manifestLocks.TryLock(id), "%s must run after holding segment manifest lock %d", op, id)
+		} else {
+			require.True(c.t, manifestLocks.TryLock(id), "%s must not be called while holding segment manifest lock %d", op, id)
+			manifestLocks.Unlock(id)
+		}
+	}
+}
+
+func (c *lockOrderCheckingIndexCatalog) HasIndex(collectionID int64) bool {
+	c.assertNoLowerLocksHeld("HasIndex")
+	return true
+}
+
+func (c *lockOrderCheckingIndexCatalog) GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index {
+	c.assertNoLowerLocksHeld("GetIndexesForCollection")
+	return []*model.Index{{CollectionID: collID, FieldID: 101, IndexID: 1}}
+}
+
+func (c *lockOrderCheckingIndexCatalog) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	c.assertNoLowerLocksHeld("GetIndexedSegments")
+	return append([]int64(nil), segmentIDs...)
+}
+
+func TestPublishGroupNeverCallsIndexCatalogUnderGroupOrWriterLocks(t *testing.T) {
+	ctx := context.Background()
+	parent := flushedTestSegment(1, 10)
+	child := flushedTestSegment(2, 10)
+	child.IsInvisible = true
+	child.IsSorted = true
+	m, _ := newSegmentLockTestMeta(t, parent, child)
+	m.AddCollection(&CollectionInfo{ID: 100, Schema: NewTestSchema()})
+
+	previous := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue("0")
+	defer Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.SwapTempValue(previous)
+
+	g := &model.SegmentChangeGroup{
+		GroupID:              100,
+		SourceJobID:          100,
+		CollectionID:         100,
+		Source:               model.SegmentChangeSourceMixCompaction,
+		State:                model.SegmentChangeStateReady,
+		NewSegmentIDs:        []int64{2},
+		SupersededSegmentIDs: []int64{1},
+	}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+
+	checker := &lockOrderCheckingIndexCatalog{
+		t:                    t,
+		m:                    m,
+		segmentIDs:           []int64{2},
+		expectManifestLocked: true,
+	}
+	m.IndexCatalog = checker
+
+	require.NoError(t, m.PublishGroup(ctx, g, NewMockAllocator(t)))
+	require.GreaterOrEqual(t, checker.calls, 2, "expected IndexCatalog to be queried under manifest lock before groupMu")
+	require.False(t, m.GetSegment(ctx, 2).GetIsInvisible())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 1).GetState())
+}
+
+func TestPublishGroupRejectsSchemaAdvanceWhileWaitingForManifestLock(t *testing.T) {
+	ctx := context.Background()
+	parent := flushedTestSegment(1, 10)
+	parent.SchemaVersion = 1
+	child := flushedTestSegment(2, 10)
+	child.IsInvisible = true
+	child.IsSorted = true
+	child.SchemaVersion = 1
+	m, _ := newSegmentLockTestMeta(t, parent, child)
+
+	v1Schema := proto.Clone(NewTestSchema()).(*schemapb.CollectionSchema)
+	v1Schema.Version = 1
+	m.AddCollection(&CollectionInfo{ID: 100, Schema: v1Schema})
+
+	g := &model.SegmentChangeGroup{
+		GroupID:              101,
+		SourceJobID:          101,
+		CollectionID:         100,
+		Source:               model.SegmentChangeSourceMixCompaction,
+		State:                model.SegmentChangeStateReady,
+		NewSegmentIDs:        []int64{2},
+		SupersededSegmentIDs: []int64{1},
+	}
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+
+	manifestLocks := m.GetSegmentManifestLocks()
+	manifestLocks.Lock(2)
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			manifestLocks.Unlock(2)
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- m.PublishGroup(ctx, g, NewMockAllocator(t))
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("PublishGroup did not wait for child manifest lock: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	v2Schema := proto.Clone(v1Schema).(*schemapb.CollectionSchema)
+	v2Schema.Version = 2
+	m.AddCollection(&CollectionInfo{ID: 100, Schema: v2Schema})
+
+	unlocked = true
+	manifestLocks.Unlock(2)
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	case <-time.After(5 * time.Second):
+		t.Fatal("PublishGroup did not finish after releasing manifest lock")
+	}
+	require.True(t, m.GetSegment(ctx, 2).GetIsInvisible(), "stale-schema child must stay invisible")
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1).GetState(), "parent must stay live")
 }

@@ -159,18 +159,19 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	}
 	defer locks.UnlockMany(segmentIDs)
 
-	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). The
-	// inspector may have marked the group READY up to a tick ago; in the window
-	// a member's index state can regress (rebuild retry / index DDL) or a
-	// schema bump can land, and publishing would expose an indexed-out or
-	// schema-behind member while its superseded parents are retired — data
-	// temporarily vanishing from queries. A failed re-check returns an error
-	// and the caller regresses the group to STAGED for re-evaluation.
+	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). Capture
+	// the collection schema and index completion AFTER acquiring the manifest
+	// locks so neither can go stale while PublishGroup waits for them, and
+	// BEFORE taking groupMu or any segment writer lock so PublishGroup never
+	// calls into IndexMeta while holding lower-tier locks (global lock order is
+	// segment manifest locks -> IndexMeta.RWMutex -> segment writer locks ->
+	// groupMu; see CommitSegmentManifest and segment_locks.go).
 	coll := m.GetCollection(g.CollectionID)
 	readiness := m.PrepareReadiness(coll)
 	if readiness == nil {
 		return merr.WrapErrServiceInternalMsg("segment change group %d collection or schema is unavailable at publish", g.GroupID)
 	}
+	readiness.SnapshotIndexedSegments(segmentIDs)
 
 	// Phase 2: read and validate the members under groupMu.RLock and build the
 	// loadable projection. The read lock is released before the DataView lock is
