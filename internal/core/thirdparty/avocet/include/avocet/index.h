@@ -122,26 +122,15 @@ class IndexWriterBase {
             milvus::OpContext* context) const noexcept;
 };
 
-/** @brief A writer that can transfer a finished build to an immutable index. */
-template <class I>
-class IndexWriter : public IndexWriterBase {
- public:
-    /** @brief Transfer the finished build for immediate search.
-     * Cancellation before dispatch preserves the build. Dispatch consumes it
-     * even if opening the index fails.
-     */
-    [[nodiscard]] virtual Result<std::shared_ptr<I>>
-    IntoIndex(milvus::OpContext* context) && noexcept = 0;
-};
-
 /** @brief Check the writer and request interface of one complete family.
  * Each family chooses its writer configuration and query type. Loading is checked separately.
  */
 template <class I>
 concept IndexContract =
     std::derived_from<I, Index> &&
-    std::derived_from<typename I::Writer, IndexWriter<I>> &&
+    std::derived_from<typename I::Writer, IndexWriterBase> &&
     requires(const I& index,
+             typename I::Writer& writer,
              const typename I::Writer::Config& build,
              const SearchConfig& search,
              milvus::OpContext* context,
@@ -151,6 +140,9 @@ concept IndexContract =
         {
             I::Writer::Create(build)
         } noexcept -> std::same_as<Result<std::unique_ptr<typename I::Writer>>>;
+        {
+            std::move(writer).IntoIndex(context)
+        } noexcept -> std::same_as<Result<std::shared_ptr<I>>>;
         {
             index.CreateSearcher(context, search)
         } noexcept
@@ -168,6 +160,9 @@ concept IndexContract =
             request.SearchAsync(query, CountCollector{})
         } -> std::same_as<folly::coro::Task<Result<uint64_t>>>;
     } &&
+    (!requires(typename I::Writer& writer, milvus::OpContext* context) {
+        writer.IntoIndex(context);
+    }) &&
     (!requires(typename I::Searcher&& temporary,
                const typename I::Query& query,
                BitmapCollector bitmap) {

@@ -206,12 +206,19 @@ class InvertedIndex final
  * discard the writer and replay all batches with a new one.
  */
 template <ScalarKey Key>
-class InvertedIndexWriter : public IndexWriter<InvertedIndex<Key>> {
+class InvertedIndexWriter : public IndexWriterBase {
  public:
     using Config = InvertedBuildConfig;
 
     [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
     Create(const Config& config) noexcept;
+
+    /** @brief Transfer the finished build for immediate search.
+     * Cancellation before dispatch preserves the build. Dispatch consumes it
+     * even if opening the index fails.
+     */
+    [[nodiscard]] virtual Result<std::shared_ptr<InvertedIndex<Key>>>
+    IntoIndex(milvus::OpContext* context) && noexcept = 0;
 };
 
 }  // namespace avocet

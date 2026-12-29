@@ -8,7 +8,7 @@ public header. For usage and integration guidance, see the
 | --- | --- |
 | [Common types](#common-types) | [ScalarKey](#scalarkey), [Result](#result), [Status](#status), [Properties](#properties) |
 | [Configuration](#configuration) | [InvertedBuildConfig](#invertedbuildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
-| [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
+| [Index construction](#index-construction) | [IndexWriterBase](#indexwriterbase), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [InvertedQuery](#invertedquery), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
 | [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile), [Directories](#directories) |
@@ -132,14 +132,14 @@ Each family chooses its own `Writer::Config`. The inverted writer uses
 
 ## Index construction
 
-### IndexWriter
+### IndexWriterBase
 
-[`avocet/index.h`](../include/avocet/index.h) · `IndexWriter<I>`
+[`avocet/index.h`](../include/avocet/index.h) · `IndexWriterBase`
 
 Create a writer with [InvertedIndexWriter](#invertedindexwriter). It owns
-one batch build. Use one operation at a time. The writer inherits the
-batch and storage operations from `IndexWriterBase`. The template
-argument `I` is the index returned by `IntoIndex`, such as `InvertedIndex<Utf8>`.
+one batch build. Run one operation at a time. Pass `IndexWriterBase&` to
+batch and storage code. Keep `I::Writer` to call `IntoIndex`. This operation
+requires an rvalue writer and returns `Result<std::shared_ptr<I>>`.
 
 | Writer state | Available operations | `IsUsable()` |
 | --- | --- | --- |
@@ -225,13 +225,14 @@ attempt at a time and wait for it to return before calling [IntoIndex](#intoinde
 The [directory overload](#directories) writes named files. A finished
 inverted writer can use either overload on each attempt. Other families
 inherit an `Unsupported` result until they implement directory output.
-Rebuild C++ consumers after the addition of the virtual overload.
+Rebuild C++ consumers and replace references to `IndexWriter<I>` with
+`typename I::Writer` or, for input and storage only, `IndexWriterBase`.
 
 #### IntoIndex
 
 ```cpp
-[[nodiscard]] virtual Result<std::shared_ptr<I>>
-IntoIndex(milvus::OpContext* context) && noexcept = 0;
+[[nodiscard]] Result<std::shared_ptr<I>>
+IntoIndex(milvus::OpContext* context) && noexcept;
 ```
 
 Call `std::move(*writer).IntoIndex(context)` for immediate search without
@@ -275,7 +276,8 @@ and can run several queries in sequence. A [Milvus reader](milvus.md#5-execute-a
 can own this searcher and a storage pin.
 
 For a single predicate, this helper binds the query to the index family
-at compile time. `IndexContract<I>` checks both factories and the synchronous
+at compile time. `IndexContract<I>` checks both factories, the rvalue-only
+`IntoIndex` operation and the synchronous
 and asynchronous search methods for both collectors.
 
 ```cpp
@@ -358,7 +360,7 @@ pass through unchanged.
 
 ### InvertedIndexWriter
 
-[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndexWriter<Key>` derives from [IndexWriter](#indexwriter)
+[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndexWriter<Key>` derives from [IndexWriterBase](#indexwriterbase)
 
 #### Create
 

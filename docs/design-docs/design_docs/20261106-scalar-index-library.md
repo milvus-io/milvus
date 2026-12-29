@@ -23,9 +23,8 @@ Index
     └── backend index
 
 IndexWriterBase
-└── IndexWriter<InvertedIndex<Key>>
-    └── InvertedIndexWriter<Key>
-        └── inverted::Writer<Key>
+└── InvertedIndexWriter<Key>
+    └── inverted::Writer<Key>
 
 InvertedSearcher<Key>
 └── backend searcher
@@ -147,7 +146,8 @@ associates the following names with `InvertedIndex<Key>`.
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for every supported key. `IndexContract<I>` checks the
-writer factory with `I::Writer::Config`, the searcher factory, both
+writer factory with `I::Writer::Config`, the rvalue-only `IntoIndex` returning
+`Result<std::shared_ptr<I>>`, the searcher factory, both
 search methods with `I::Query` and each collector, and lvalue-only
 `SearchAsync` invocation. `LoadableIndex<I>` separately checks
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods take

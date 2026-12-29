@@ -15,7 +15,7 @@ using Family = InvertedIndex<int64_t>;
 TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     RecordingState state;
     auto concrete = MakeWriter<int64_t>({.row_count = 0}, state);
-    IndexWriter<Family>& writer = concrete;
+    Family::Writer& writer = concrete;
     milvus::MemoryOutputStream output;
 
     EXPECT_EQ(state.live_builders, 1);

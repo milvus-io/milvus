@@ -31,7 +31,7 @@ TEST(InvertedValidity, WritesOnlyWhenRequestedAndAllowsRetry) {
                                                   .store_validity = validity,
                                                   .options = kOptions})
                 .value();
-        IndexWriter<Family>& input = *concrete;
+        Family::Writer& input = *concrete;
         input.AddRows(*rows->Slice(0, 1), nullptr).value();
         const auto calls = state->calls;
         ExpectNativeCode(input.AddRows(*rows, nullptr),

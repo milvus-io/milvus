@@ -11,7 +11,7 @@ namespace avocet::test {
 // Inspect individual components without packaging them into an index file.
 template <ScalarKey Key>
 Result<void>
-EmitComponents(const IndexWriter<InvertedIndex<Key>>& source,
+EmitComponents(const InvertedIndexWriter<Key>& source,
                const inverted::ComponentSink& sink,
                milvus::OpContext* context) {
     return avocet::internal::Capture([&] {
@@ -23,7 +23,7 @@ EmitComponents(const IndexWriter<InvertedIndex<Key>>& source,
 
 template <ScalarKey Key>
 Result<Properties>
-DescribeBuild(const IndexWriter<InvertedIndex<Key>>& source) {
+DescribeBuild(const InvertedIndexWriter<Key>& source) {
     return avocet::internal::Capture([&] {
         inverted::BuildSerializer<Key> serializer(
             dynamic_cast<const inverted::Writer<Key>&>(source), nullptr);
