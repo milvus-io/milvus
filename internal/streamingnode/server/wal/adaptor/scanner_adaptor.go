@@ -391,7 +391,8 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) {
 		return
 	}
 	// otherwise add message into reorder buffer directly.
-	if err := s.reorderBuffer.Push(msg); err != nil {
+	pushResult, err := s.reorderBuffer.Push(msg)
+	if err != nil {
 		if errors.Is(err, utility.ErrTimeTickVoilation) {
 			s.metrics.ObserveTimeTickViolation(isTailing, msg.MessageType())
 		}
@@ -399,6 +400,18 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) {
 			mlog.FieldMessage(msg),
 			mlog.Bool("tailing", isTailing),
 			mlog.Err(err))
+	} else if pushResult.Dropped && pushResult.DropReason == utility.ReOrderByTimeTickBufferDropReasonDuplicateTimeTick {
+		s.metrics.ObservePhysicalDedupDrop(isTailing)
+		droppedID := pushResult.DroppedMessageID
+		if droppedID == nil {
+			droppedID = msg.MessageID()
+		}
+		s.logger.Warn(s.Context(), "dropped duplicated non-timetick message from reorder buffer",
+			mlog.FieldVChannel(msg.VChannel()),
+			mlog.String("msgID", droppedID.String()),
+			mlog.Uint64("timeTick", msg.TimeTick()),
+			mlog.Bool("tailing", isTailing),
+			mlog.String("dropReason", string(pushResult.DropReason)))
 	}
 	// Observe the filtered message.
 	s.metrics.UpdateTimeTickBufSize(s.reorderBuffer.Bytes())

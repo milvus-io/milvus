@@ -440,6 +440,11 @@ var (
 		Help: "Total of pass (not filtered) scanned message from wal",
 	}, WALChannelLabelName, WALMessageTypeLabelName, WALScannerModelLabelName)
 
+	WALIdempotencyReaderDedupDropTotal = newWALCounterVec(prometheus.CounterOpts{
+		Name: "idempotency_reader_physical_dedup_drop_total",
+		Help: "Total physically duplicated non-timetick messages dropped by reader reorder buffer",
+	}, WALChannelLabelName, WALScannerModelLabelName)
+
 	WALScanTimeTickViolationMessageTotal = newWALCounterVec(prometheus.CounterOpts{
 		Name: "scan_time_tick_violation_message_total",
 		Help: "Total of time tick violation message (dropped) from wal",
@@ -693,6 +698,7 @@ func registerWAL(registry *prometheus.Registry) {
 	registry.MustRegister(WALScanMessageTotal)
 	registry.MustRegister(WALScanPassMessageBytes)
 	registry.MustRegister(WALScanPassMessageTotal)
+	registry.MustRegister(WALIdempotencyReaderDedupDropTotal)
 	registry.MustRegister(WALScanTimeTickViolationMessageTotal)
 	registry.MustRegister(WALScanTxnTotal)
 	registry.MustRegister(WALScannerPendingQueueBytes)

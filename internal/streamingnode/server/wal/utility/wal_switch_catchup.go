@@ -356,9 +356,12 @@ func (r *walSwitchCatchUpReader) bufferMessage(msg message.ImmutableMessage, isA
 	if msg.VChannel() != "" && r.VChannel != "" && msg.VChannel() != r.VChannel {
 		return nil
 	}
-	err := r.ReorderBuffer.Push(msg)
+	pushResult, err := r.ReorderBuffer.Push(msg)
 	if errors.Is(err, ErrTimeTickVoilation) {
 		return errors.WithSecondaryError(status.NewUnrecoverableError("historical WAL violates confirmed message ordering"), err)
+	}
+	if pushResult.Dropped && pushResult.DropReason == ReOrderByTimeTickBufferDropReasonDuplicateTimeTick && r.Metrics != nil {
+		r.Metrics.ObservePhysicalDedupDrop(false)
 	}
 	// Other Push outcomes are physical message-ID/TimeTick duplicates, handled
 	// by the existing buffer. Only this reader's metrics contribution is updated.
