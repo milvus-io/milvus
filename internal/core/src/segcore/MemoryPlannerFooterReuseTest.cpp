@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
@@ -30,6 +32,7 @@
 #include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 
 namespace milvus::segcore {
@@ -175,10 +178,11 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
 const std::string kKey = "footer-reuse.parquet";
 
 arrow::Result<std::shared_ptr<arrow::Buffer>>
-MakePackedFile(int32_t base = 0) {
+MakePackedFile(int32_t base = 0, int group_count = 3) {
     RowGroupMetadataVector groups;
-    for (int i = 0; i < 3; ++i) {
-        groups.Add(RowGroupMetadata(8, 2, 2 * i));
+    const int rows = 6 / group_count;
+    for (int i = 0; i < group_count; ++i) {
+        groups.Add(RowGroupMetadata(sizeof(int32_t) * rows, rows, rows * i));
     }
     GroupFieldIDList fields(std::vector<std::vector<int>>{{100}});
     auto kv = arrow::key_value_metadata(
@@ -204,7 +208,7 @@ MakePackedFile(int32_t base = 0) {
         *table,
         arrow::default_memory_pool(),
         output,
-        2,
+        rows,
         props.build(),
         parquet::ArrowWriterProperties::Builder().store_schema()->build()));
     return output->Finish();
@@ -241,6 +245,70 @@ class MemoryPlannerFooterReuseTest : public ::testing::Test {
     std::shared_ptr<PreparedParquetFile> prepared_;
     int footer_reads_ = 0;
 };
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
+    using namespace std::chrono_literals;
+    const auto priority = proto::common::LoadPriority::HIGH;
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    auto fs = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    PreparedParquetFiles files;
+    for (const auto& key : keys) {
+        auto file =
+            PreparedParquetFile::Open(fs, key, storage::GetReaderProperties());
+        ASSERT_TRUE(file.ok()) << file.status();
+        files.push_back(std::move(file).ValueOrDie());
+    }
+    const auto footer_reads = fs->counts->footer_reads.load();
+    std::promise<void> second;
+    auto ready = second.get_future();
+    std::atomic<int> started{0};
+    std::vector<int> seen(files.size());
+    auto consume = [&](size_t index, const arrow::Table& table) {
+        EXPECT_EQ(table.num_rows(), 6);
+        ++seen[index];
+        const int n = ++started;
+        if (n == 1) {
+            EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+        } else if (n == 2) {
+            second.set_value();
+        }
+    };
+    ASSERT_TRUE(TryReadGrowingRowGroups(files, priority, nullptr, consume));
+    EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
+    EXPECT_EQ(fs->counts->footer_reads, footer_reads);
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    auto unexpected = [](size_t, const arrow::Table&) {
+        FAIL() << "unexpected row group";
+    };
+    EXPECT_FALSE(TryReadGrowingRowGroups(
+        {prepared_, prepared_}, priority, nullptr, unexpected));
+    EXPECT_EQ(fs_->counts->data_reads, 0);
+    auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
+    const auto capacity = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
+    budget.SetCapacityBytes(24);
+    fs->counts->fail_reads = true;
+    EXPECT_THROW(TryReadGrowingRowGroups(files, priority, nullptr, unexpected),
+                 SegcoreError);
+    EXPECT_EQ(fs->counts->handles, 0);
+    fs->counts->fail_reads = false;
+
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    auto stop = [&](size_t, const arrow::Table&) {
+        cancel.requestCancellation();
+    };
+    try {
+        TryReadGrowingRowGroups(files, priority, &ctx, stop);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_TRUE(TryReadGrowingRowGroups(files, priority, nullptr, consume));
+}
 
 TEST_F(MemoryPlannerFooterReuseTest,
        FactorySharesFooterAcrossConcurrentBatches) {
