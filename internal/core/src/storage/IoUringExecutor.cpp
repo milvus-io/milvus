@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <future>
 #include <latch>
+#include <new>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -301,13 +302,13 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
 
     // The event loop and file operations share the one kernel ring.
     void
-    Run(std::promise<int> ready) {
+    Run(std::promise<bool> ready) {
         std::unique_ptr<folly::EventBase> base;
         try {
             folly::setThreadName("MILVUS_URING");
             auto io = std::make_unique<FileIoBackend>();
             if (!io->InstallPolls()) {
-                ready.set_value(-EOPNOTSUPP);
+                ready.set_value(false);
                 return;
             }
             folly::EventBase::Options options;
@@ -320,30 +321,19 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             ready.set_exception(std::current_exception());
             return;
         }
-        ready.set_value(0);
+        ready.set_value(true);
         event_base->loopForever();
         // The loop may exit before terminateLoopSoon finishes using the base.
         stop_requested.wait();
         folly::EventBaseManager::get()->clearEventBase();
     }
 
-    int
-    Init() {
-        const int result = CheckKernelSupport();
-        if (result < 0)
-            return result;
-        try {
-            std::promise<int> ready;
-            auto started = ready.get_future();
-            worker = std::thread(&Impl::Run, this, std::move(ready));
-            return started.get();
-        } catch (const folly::IoUringBackend::NotAvailable&) {
-            return -EOPNOTSUPP;
-        } catch (const std::system_error& error) {
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Cannot start io_uring EventBase: {}",
-                      error.what());
-        }
+    bool
+    Start() {
+        std::promise<bool> ready;
+        auto started = ready.get_future();
+        worker = std::thread(&Impl::Run, this, std::move(ready));
+        return started.get();
     }
 
     // Resuming may immediately release the coroutine frame; never touch it afterward.
@@ -499,9 +489,32 @@ IoUringExecutor::IoUringExecutor() : impl_(std::make_unique<Impl>()) {
 }
 IoUringExecutor::~IoUringExecutor() = default;
 
-int
-IoUringExecutor::Init() {
-    return impl_->Init();
+std::unique_ptr<IoUringExecutor>
+IoUringExecutor::TryCreate() {
+    const int rc = CheckKernelSupport();
+    if (rc == -ENOSYS || rc == -EPERM || rc == -EACCES || rc == -EOPNOTSUPP)
+        return nullptr;
+    if (rc < 0)
+        ThrowInfo(rc == -ENOMEM ? ErrorCode::MemAllocateFailed
+                                : ErrorCode::FileWriteFailed,
+                  "Cannot initialize io_uring: {}",
+                  std::error_code(-rc, std::generic_category()).message());
+
+    try {
+        auto executor = std::unique_ptr<IoUringExecutor>(new IoUringExecutor());
+        if (!executor->impl_->Start())
+            return nullptr;
+        return executor;
+    } catch (const folly::IoUringBackend::NotAvailable&) {
+        return nullptr;
+    } catch (const std::bad_alloc&) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "Cannot allocate io_uring executor");
+    } catch (const std::exception& error) {
+        ThrowInfo(ErrorCode::FileWriteFailed,
+                  "Cannot start io_uring EventBase: {}",
+                  error.what());
+    }
 }
 
 void

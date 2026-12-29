@@ -14,7 +14,7 @@ entry and leave its SQE flags clear. The executor accepts openat, read,
 write, fsync, close, single-shot poll and nop. It rejects unsupported
 entries before enqueueing.
 
-Before starting the worker, the executor opens a temporary ring of the
+Before starting the worker, `TryCreate()` opens a temporary ring of the
 same size to check support for poll, open, read, write, sync and close.
 A no-op submission checks that the process is allowed to enter the ring.
 The probe checks space for the backend's socket pair and timer descriptor
@@ -22,10 +22,14 @@ alongside the ring. It releases all descriptors before starting Folly.
 The worker installs Folly's timer and signal polls before accepting file
 requests. If either submission fails, startup closes the ring without
 retrying a poll that could wait indefinitely for a timer or signal.
-Destroy the executor if initialization fails. After successful startup,
-drain all tasks before destroying it off the event thread.
-The executor has no dependency on a file writer or a
-local I/O pool.
+
+`TryCreate()` returns a ready executor on success. It returns `nullptr`
+when the kernel denies or lacks io_uring support, Folly reports its backend
+unavailable, or an internal poll cannot be installed. This can include
+temporary failures. Other setup failures throw a `SegcoreError`. The factory
+joins the worker if startup fails. After successful startup, drain all
+tasks before destroying the executor off the event thread.
+The executor has no dependency on a file writer or a local I/O pool.
 
 ## Request flow
 

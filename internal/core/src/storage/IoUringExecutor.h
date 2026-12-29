@@ -33,19 +33,17 @@ namespace milvus::storage {
  */
 class IoUringExecutor {
  public:
-    IoUringExecutor();
+    // Returns nullptr if the kernel, Folly backend or startup polls are
+    // unavailable. Other failures throw a SegcoreError.
+    [[nodiscard]] static std::unique_ptr<IoUringExecutor>
+    TryCreate();
+
     ~IoUringExecutor();
 
     // Each ring applies the shared limit independently on its next batch.
     // Existing requests drain normally. Values outside [1, 128] restore 64.
     static void
     SetMaxInflight(uint64_t limit) noexcept;
-
-    // Call once before Submit. The kernel probe returns negative errno.
-    // An unavailable Folly backend returns -EOPNOTSUPP. Other setup failures
-    // throw. Destroy the executor if initialization fails.
-    int
-    Init();
 
     struct Result {
         int value;
@@ -80,6 +78,8 @@ class IoUringExecutor {
     friend class IoUringExecutorTest;
     void
     SetPrepareHookForTest(std::function<void(io_uring_sqe&)> hook);
+
+    IoUringExecutor();
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
