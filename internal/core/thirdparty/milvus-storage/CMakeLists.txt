@@ -14,7 +14,7 @@
 # Update milvus-storage_VERSION for the first occurrence
 milvus_add_pkg_config("milvus-storage")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( milvus-storage_VERSION 60909c3c33c1ec9555b8d36d3981c1886f4a7f6e)
+set( milvus-storage_VERSION 7f72d3904ff83fe3c87032a1ce8cc390ff417aab)
 set( GIT_REPOSITORY  "https://github.com/milvus-io/milvus-storage.git")
 message(STATUS "milvus-storage repo: ${GIT_REPOSITORY}")
 message(STATUS "milvus-storage version: ${milvus-storage_VERSION}")
@@ -57,8 +57,6 @@ FetchContent_Declare(
         milvus-storage
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${milvus-storage_VERSION}
-        # Remove this refspec when the pin moves to the 3.0 merge of milvus-storage#953.
-        GIT_CONFIG      "remote.origin.fetch=+refs/pull/953/head:refs/remotes/origin/pr-953"
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-storage-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-storage-build
         SOURCE_SUBDIR   cpp
