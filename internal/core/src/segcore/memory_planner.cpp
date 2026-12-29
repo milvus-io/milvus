@@ -352,6 +352,58 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
     }
 }
 
+bool
+TryReadGrowingRowGroups(
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume) {
+    if (files.size() < 2) {
+        return false;
+    }
+    constexpr size_t kMaxConcurrentFiles = 4;
+    // Keep the existing block splitter for large, unknown or multi-group files.
+    for (const auto& file : files) {
+        const auto& groups = file->row_group_metadata();
+        if (groups.size() != 1 || groups.Get(0).memory_size() == 0 ||
+            groups.Get(0).memory_size() >
+                MAX_ROW_GROUP_BLOCK_MEMORY / kMaxConcurrentFiles) {
+            return false;
+        }
+    }
+
+    static const std::string operation = "TryReadGrowingRowGroups";
+    auto check_cancel = [&] { CheckCancellation(ctx, -1, operation); };
+    auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
+    std::array<std::future<void>, kMaxConcurrentFiles> pending;
+    // Workers borrow the prepared files and conversion callback.
+    auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+    for (size_t first = 0; first < files.size(); first += pending.size()) {
+        const auto count = std::min(pending.size(), files.size() - first);
+        for (size_t i = 0; i < count; ++i) {
+            check_cancel();
+            const auto index = first + i;
+            const auto bytes =
+                files[index]->row_group_metadata().Get(0).memory_size();
+            pending[i] = pool.Submit([&, index, bytes] {
+                check_cancel();
+                auto tables = ReadFileRowGroupBlock(files[index], 0, 1, bytes);
+                AssertInfo(tables.ok(),
+                           "[StorageV2] Failed to read growing file {}: {}",
+                           index,
+                           tables.status().ToString());
+                check_cancel();
+                consume(index, *tables.ValueOrDie().front());
+            });
+        }
+        for (size_t i = 0; i < count; ++i) {
+            pending[i].get();
+        }
+    }
+    check_cancel();
+    return true;
+}
+
 std::vector<CellLoadFuture>
 LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    std::vector<CellSpec> cell_specs,

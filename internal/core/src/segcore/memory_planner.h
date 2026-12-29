@@ -61,6 +61,16 @@ struct RowGroupBlock {
 
 const std::size_t MAX_ROW_GROUP_BLOCK_MEMORY = 16 << 20;
 
+// For small single-row-group files, consume each table in a load worker.
+// Calls may overlap. Each index has a single writer and the table is borrowed
+// only for the call. False selects the existing reader without issuing any I/O.
+bool
+TryReadGrowingRowGroups(
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume);
+
 // Strategy interface for row group splitting
 class RowGroupSplitStrategy {
  public:
