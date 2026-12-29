@@ -82,7 +82,8 @@ ReadFileRowGroupBlock(
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
         if (ctx) {
-            CheckCancellation(ctx, -1, "ReadFileRowGroupBlock");
+            static const std::string operation = "ReadFileRowGroupBlock";
+            CheckCancellation(ctx, -1, operation);
         }
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));

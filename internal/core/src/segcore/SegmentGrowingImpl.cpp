@@ -994,6 +994,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
 
+    const auto& fields = schema_->get_fields();
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
         CheckCancellation(
@@ -1018,6 +1019,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                                          id_,
                                                          column_group_id.get());
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
+        std::mutex scratch_mutex;
         auto convert = [&](const arrow::Table& table, auto&& append) {
             size_t batch_num_rows = table.num_rows();
             for (int i = 0; i < table.schema()->num_fields(); ++i) {
@@ -1033,7 +1035,6 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                    ->metadata()
                                    ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
                                    ->data());
-                const auto& fields = schema_->get_fields();
                 const auto it = fields.find(FieldId(field_id));
                 if (it == fields.end()) {
                     continue;
@@ -1050,35 +1051,58 @@ SegmentGrowingImpl::load_column_group_data_internal(
                         ? field.get_dim()
                         : 1,
                     batch_num_rows);
-                field_data->FillFieldData(table.column(i));
+                // Bound temporary decoded buffers to one column per group.
+                if (IsArrayDataType(data_type) ||
+                    IsGeometryDataType(data_type) ||
+                    IsSparseFloatVectorDataType(data_type) ||
+                    data_type == DataType::BOOL) {
+                    std::lock_guard lock(scratch_mutex);
+                    field_data->FillFieldData(table.column(i));
+                } else {
+                    field_data->FillFieldData(table.column(i));
+                }
                 append(it->first, std::move(field_data));
             }
         };
 
-        // Workers write disjoint slots. Publish fields only in sorted binlog order.
-        std::vector<std::vector<std::pair<FieldId, FieldDataPtr>>> by_file(
-            prepared_files.size());
-        auto consume = [&](size_t index, const arrow::Table& table) {
-            auto& values = by_file[index];
-            values.reserve(table.num_columns());
-            convert(table, [&](FieldId id, FieldDataPtr data) {
-                values.emplace_back(id, std::move(data));
-            });
-        };
         auto append = [&](FieldId id, FieldDataPtr data) {
             field_data_map[id].push_back(std::move(data));
         };
-        if (TryReadGrowingRowGroups(insert_files,
-                                    prepared_files,
-                                    infos.load_priority,
-                                    op_ctx,
-                                    consume)) {
-            for (auto& values : by_file) {
-                for (auto& [id, data] : values) {
+
+        // Keep only out-of-order results. Never wait for an earlier file under admission.
+        using Columns = std::vector<std::pair<FieldId, FieldDataPtr>>;
+        std::mutex merge_mutex;
+        size_t next = 0;
+        std::unordered_map<size_t, Columns> pending;
+        auto consume = [&](size_t index, const arrow::Table& table) {
+            Columns columns;
+            columns.reserve(table.num_columns());
+            convert(table, [&](FieldId id, FieldDataPtr data) {
+                columns.emplace_back(id, std::move(data));
+            });
+
+            std::lock_guard lock(merge_mutex);
+            if (index != next) {
+                pending.emplace(index, std::move(columns));
+                return;
+            }
+            for (;;) {
+                for (auto& [id, data] : columns) {
                     append(id, std::move(data));
                 }
+                auto it = pending.find(++next);
+                if (it == pending.end()) {
+                    break;
+                }
+                columns = std::move(it->second);
+                pending.erase(it);
             }
-        } else {
+        };
+        if (!TryReadGrowingRowGroups(insert_files,
+                                     prepared_files,
+                                     infos.load_priority,
+                                     op_ctx,
+                                     consume)) {
             auto column_group_info =
                 FieldDataInfo(column_group_id.get(), num_rows, "");
             column_group_info.arrow_reader_channel->set_capacity(
