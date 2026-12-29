@@ -20,14 +20,20 @@ import (
 	"context"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -488,4 +494,59 @@ func TestRetryableReaderCloseForwardsError(t *testing.T) {
 	defer patch.UnPatch()
 	reader := &retryableReader{FileReader: &customMockReader{}}
 	assert.ErrorIs(t, reader.Close(), io.ErrClosedPipe)
+}
+
+// responseHeaderTimeoutErr returns the error net/http produces when a server
+// accepts a request but does not send response headers in time. It matches
+// context.DeadlineExceeded through errors.Is although no context has ended.
+func responseHeaderTimeoutErr(t *testing.T) error {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
+	_, err := client.Get(srv.URL) //nolint:bodyclose // the request fails, there is no body
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, objectstorage.IsTransportTimeout(err))
+	return err
+}
+
+// A transport timeout on a read is not a termination of the caller's context:
+// the reader must reopen and continue.
+func TestRetryableReader_ReopenOnTransportTimeout(t *testing.T) {
+	ctx := context.Background()
+	path := "/test/path"
+	content := "data after retry"
+	openCount := 0
+	reopen := newReopenFunc(content, &openCount, nil)
+
+	reader := NewRetryableReaderWithReopen(ctx, path, newErrorMockReader(content, responseHeaderTimeoutErr(t), 1), reopen, newSizeFunc(int64(len(content))))
+	buf := make([]byte, len(content))
+	n, err := reader.Read(buf)
+
+	assert.NoError(t, err)
+	assert.Equal(t, len(content), n)
+	assert.Equal(t, content, string(buf))
+	assert.Equal(t, 1, openCount)
+}
+
+// RemoteChunkManager.ReadAt returns a transport timeout already classified by
+// ToMilvusIoError. SizingReaderAt must retry that range.
+func TestSizingReaderAt_RetriesTransportTimeout(t *testing.T) {
+	ctx := context.Background()
+	path := "/test/path"
+	content := []byte("range data")
+	classified := objectstorage.ToMilvusIoError(path, responseHeaderTimeoutErr(t))
+	assert.ErrorIs(t, classified, merr.ErrServiceUnavailable)
+
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().Size(mock.Anything, path).Return(int64(len(content)), nil).Once()
+	cm.EXPECT().ReadAt(mock.Anything, path, int64(0), int64(len(content))).Return(nil, classified).Twice()
+	cm.EXPECT().ReadAt(mock.Anything, path, int64(0), int64(len(content))).Return(content, nil).Once()
+
+	reader, err := NewSizingReaderAt(ctx, cm, path)
+	assert.NoError(t, err)
+	data, err := reader.ReadRange(ctx, 0, int64(len(content)))
+	assert.NoError(t, err)
+	assert.Equal(t, content, data)
 }

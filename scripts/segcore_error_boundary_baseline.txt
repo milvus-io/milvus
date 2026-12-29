@@ -156,6 +156,7 @@ arrow	internal/core/src/storage/artifact/FileSink.cpp
 arrow	internal/core/src/storage/artifact/FileSink.h
 arrow	internal/core/src/storage/KeyRetriever.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
+arrow	internal/core/src/storage/loon_ffi/ffi_segment_c.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_writer_c.cpp
 arrow	internal/core/src/storage/loon_ffi/util.cpp
 arrow	internal/core/src/storage/loon_ffi/util.h
@@ -229,6 +230,7 @@ milvus_storage	internal/core/src/storage/KeyRetriever.h
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.cpp
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.h
 milvus_storage	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
+milvus_storage	internal/core/src/storage/loon_ffi/ffi_segment_c.cpp
 milvus_storage	internal/core/src/storage/loon_ffi/loon_error_code.h
 milvus_storage	internal/core/src/storage/loon_ffi/milvus_table_c.cpp
 milvus_storage	internal/core/src/storage/loon_ffi/property_singleton.cpp

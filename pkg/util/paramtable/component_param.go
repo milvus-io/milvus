@@ -10367,13 +10367,14 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
-	PKIndexMemTableSize        ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+	PKIndexEnabled                 ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
+	PKIndexMemTableSize            ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10551,7 +10552,7 @@ If the operation exceeds this timeout, it will be canceled.`,
 	p.WALBalancerNodeLostGracePeriod = ParamItem{
 		Key:          "streaming.walBalancer.nodeLostGracePeriod",
 		Version:      "3.0.2",
-		Doc:          "Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.",
+		Doc:          "Minimum wait after losing the previous writer's session without a confirmed seal. Recovery overlaps this wait. Promotion skips it only for Pulsar exclusive or exclusiveWithFencing. Shared Pulsar, other backends and unknown targets retain the wait. Set to 0 to disable.",
 		DefaultValue: "5s",
 		Export:       true,
 	}
@@ -10871,6 +10872,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Export:       true,
 	}
 	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
+	p.PKIndexManifestRefreshInterval = ParamItem{
+		Key:          "streaming.pkindex.manifestRefreshInterval",
+		Version:      "3.0.0",
+		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
+		DefaultValue: "60s",
+		Export:       false,
+	}
+	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

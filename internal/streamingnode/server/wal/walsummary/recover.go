@@ -116,6 +116,14 @@ type QuerySnapshot struct {
 	chunks      []*streamingpb.PChannelSummaryChunkIndexEntry
 }
 
+// CoverageEndTimeTick is the inclusive end of durable summary coverage.
+func (s *QuerySnapshot) CoverageEndTimeTick() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.coverage.GetEndTimeTick()
+}
+
 // QuerySnapshots projects a validated read-only snapshot in one pass. Keep
 // whole immutable index entries for footer validation, even for mixed chunks.
 func (s *Snapshot) QuerySnapshots(store *Store, vchannels []string) map[string]*QuerySnapshot {

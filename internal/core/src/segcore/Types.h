@@ -61,6 +61,7 @@ struct LoadIndexInfo {
     std::string index_family;
     DataType index_value_type{DataType::NONE};
     index::ReaderCaps index_caps;
+    bool incompatible_json_projection_validity{false};
     bool skipped{false};
     std::string uri;
     // Missing historical metadata preserves the compatibility estimate.
@@ -113,6 +114,8 @@ struct LoadIndexInfo {
           index_family(other.index_family),
           index_value_type(other.index_value_type),
           index_caps(other.index_caps),
+          incompatible_json_projection_validity(
+              other.incompatible_json_projection_validity),
           skipped(other.skipped),
           uri(other.uri),
           encrypted(other.encrypted),
@@ -150,6 +153,8 @@ struct LoadIndexInfo {
             index_family = other.index_family;
             index_value_type = other.index_value_type;
             index_caps = other.index_caps;
+            incompatible_json_projection_validity =
+                other.incompatible_json_projection_validity;
             skipped = other.skipped;
             uri = other.uri;
             encrypted = other.encrypted;

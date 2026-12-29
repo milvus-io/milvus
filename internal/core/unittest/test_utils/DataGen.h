@@ -34,6 +34,7 @@
 #include "milvus_plan_parser.h"
 #include "nlohmann/json.hpp"
 #include "pb/plan.pb.h"
+#include "pb/segcore.pb.h"
 #include "segcore/Utils.h"
 #include "segcore/collection_c.h"
 #include "storage/Types.h"

@@ -552,13 +552,15 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		for id, assigned := range next.ChannelAssignment {
 			targets[id.Name] = assigned.Node.ServerID
 		}
+		pinned := make(map[string]bool, len(requested))
 		for id, route := range requested {
 			if eligible[route.Node.ServerID] == nil || nodeStatus[route.Node.ServerID] == nil {
 				return false, merr.WrapErrServiceUnavailable("requested WAL transfer destination left")
 			}
 			targets[id.Name] = route.Node.ServerID
+			pinned[id.Name] = true
 		}
-		err = b.controller.Plan(ctx, targets, eligible, live, reports)
+		err = b.controller.Plan(ctx, targets, pinned, eligible, live, reports)
 		b.publishDesiredWriters()
 		if err != nil {
 			return false, err
