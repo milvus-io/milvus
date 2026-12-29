@@ -27,6 +27,8 @@ package fips
 #include <openssl/rand.h>
 #include <string.h>
 
+#define MILVUS_OPENSSL_CONFIG "/milvus/configs/ssl/openssl-fips.cnf"
+
 static int randUsesFIPSProvider(EVP_RAND_CTX *ctx) {
 	EVP_RAND *rand = ctx != NULL ? EVP_RAND_CTX_get0_rand(ctx) : NULL;
 	const OSSL_PROVIDER *provider = rand != NULL ? EVP_RAND_get0_provider(rand) : NULL;
@@ -37,7 +39,7 @@ static int enableOpenSSLFIPS(void) {
 	OSSL_LIB_CTX *libctx = OSSL_LIB_CTX_get0_global_default();
 	unsigned char buf[1];
 
-	if (libctx == NULL || !OSSL_LIB_CTX_load_config(libctx, "/milvus/configs/ssl/openssl-fips.cnf")) {
+	if (libctx == NULL || !OSSL_LIB_CTX_load_config(libctx, MILVUS_OPENSSL_CONFIG)) {
 		return -1;  // config load failed
 	}
 	if (!EVP_default_properties_is_fips_enabled(libctx)) {
@@ -62,12 +64,37 @@ import "C"
 import (
 	"context"
 	"crypto/fips140"
+	"os"
 	"runtime/debug"
 	"sync"
+	"syscall"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+const (
+	opensslConfigEnv  = "OPENSSL_CONF"
+	opensslConfigPath = C.MILVUS_OPENSSL_CONFIG
+)
+
+// ReexecWithConfig restarts the process with OPENSSL_CONF set to the Milvus FIPS
+// config. The Azure SDK calls curl_global_init from a static constructor, where
+// libcurl loads that config and, since 8.23.0, draws random bytes. OpenSSL then
+// keeps those random generators, so a config loaded from Go comes too late.
+func ReexecWithConfig() error {
+	if os.Getenv(opensslConfigEnv) == opensslConfigPath {
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "locate the Milvus executable")
+	}
+	if err := os.Setenv(opensslConfigEnv, opensslConfigPath); err != nil {
+		return merr.WrapErrServiceInternalErr(err, "set "+opensslConfigEnv)
+	}
+	return merr.WrapErrServiceInternalErr(syscall.Exec(exe, os.Args, os.Environ()), "restart Milvus with its OpenSSL FIPS config") // #nosec G204 G702 -- Re-exec this binary.
+}
 
 var (
 	fipsOnce           sync.Once
@@ -90,7 +117,7 @@ func MaybeEnableOpenSSLFIPS() bool {
 		case -2:
 			mlog.Error(ctx, "OpenSSL FIPS random generation failed")
 		default:
-			mlog.Error(ctx, "Failed to load OpenSSL FIPS config /milvus/configs/ssl/openssl-fips.cnf")
+			mlog.Error(ctx, "Failed to load OpenSSL FIPS config "+opensslConfigPath)
 		}
 	})
 	return opensslFIPSEnabled

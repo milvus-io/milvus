@@ -36,10 +36,14 @@ builds can query the selector with
 `milvus_fips` tag. After loading the configuration, it checks the default
 `fips=yes` property and the provider backing the shared primary random generator
 and the startup thread's public and private generators. Both public and private
-random generation must succeed. Embedding hosts must configure FIPS before
-initializing the OpenSSL random generators, since OpenSSL retains generators
-across changes to default properties. `MaybeEnableOpenSSLFIPS` still drives
+random generation must succeed. Embedding hosts must set `OPENSSL_CONF` before
+loading the Milvus C++ libraries, since OpenSSL retains generators across changes
+to default properties. `MaybeEnableOpenSSLFIPS` still drives
 CRC32C for S3.
+
+libcurl draws random bytes in a static constructor, before `main`. The milvus
+binary therefore sets `OPENSSL_CONF` to `openssl-fips.cnf` and restarts itself
+first.
 
 **Startup.** `milvus run` calls `fips.Require` before starting service roles. In a `milvus_fips`
 build a failed check returns a startup error, and the CLI exits with status 1, when:
@@ -62,6 +66,9 @@ Stored hashes are unchanged; the RFC known-answer tests still pass.
 
 - **Startup is fail-closed.** A deployment whose OpenSSL FIPS configuration
   does not load now fails to start instead of running without it.
+- **Only the Milvus OpenSSL configuration applies.** The system `openssl.cnf`,
+  including any stricter crypto policy of the host image, and a deployment's own
+  `OPENSSL_CONF` are ignored. Add such settings to `openssl-fips.cnf` instead.
 - **Go TLS is restricted.** In FIPS mode `crypto/tls` negotiates only approved
   versions, cipher suites and key exchanges. Peers that offer only TLS 1.0 or
   1.1, only ChaCha20-Poly1305, or only X25519 key exchange fail the handshake,

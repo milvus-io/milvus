@@ -19,7 +19,9 @@
 package fips
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"runtime/debug"
 	"testing"
 
@@ -39,6 +41,25 @@ func TestRequireGoFIPS(t *testing.T) {
 	info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "GOFIPS140", Value: certifiedGoSnapshot}}}
 	require.ErrorContains(t, requireGoFIPS(info, false), "mode is off")
 	require.NoError(t, requireGoFIPS(info, true))
+}
+
+// The child reports whether it runs again with the Milvus config and its arguments.
+func TestReexecWithConfig(t *testing.T) {
+	const testEnv = "MILVUS_TEST_REEXEC"
+	if os.Getenv(testEnv) != "" {
+		if os.Getenv(opensslConfigEnv) == opensslConfigPath {
+			fmt.Printf("restarted with %d args\n", len(os.Args))
+			return
+		}
+		require.NoError(t, ReexecWithConfig())
+		fmt.Println("not restarted")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$") // #nosec G204 G702 -- Re-exec this test in a fresh process.
+	cmd.Env = append(os.Environ(), testEnv+"=1", opensslConfigEnv+"=/dev/null")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "restarted with 2 args\n")
 }
 
 // Runtime images install the provider and its integrity configuration together.
