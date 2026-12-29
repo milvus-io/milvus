@@ -40,10 +40,17 @@
 
 namespace milvus::storage {
 namespace {
-TEST(LoadCPUQoSTest, DisabledPreservesFactory) {
+TEST(LoadCPUQoSTest, DisabledPreservesWorkerNames) {
     auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
-    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Shared), factory);
-    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Foreground), factory);
+    for (auto role : {LoadWorker::Shared, LoadWorker::Foreground}) {
+        auto wrapped = WithLoadCPUQoS(factory, role);
+        EXPECT_EQ(wrapped->getNamePrefix(), factory->getNamePrefix());
+        auto thread = wrapped->newThread([] {
+            ScopedLoadTask task;
+            EXPECT_FALSE(LoadCPUQoSEnabled());
+        });
+        thread.join();
+    }
 }
 
 TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
@@ -153,6 +160,8 @@ TEST(LoadCPUQoSTest, Placement) {
     const std::string requested(mode);
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
+    ThreadPool pool(1, "qos", true);
+    EXPECT_EQ(pool.Submit(Membership).get(), parent);
     ASSERT_TRUE(InitLoadCPUQoS(mode));
     ASSERT_TRUE(LoadCPUQoSEnabled());
     EXPECT_EQ(Membership(), parent);
@@ -221,7 +230,6 @@ TEST(LoadCPUQoSTest, Placement) {
         EXPECT_EQ(value, requested == "cpu.idle=1" ? "1" : "0");
     }
 
-    ThreadPool pool(1, "qos", true);
     EXPECT_EQ(pool.Submit(Membership).get(), child);
     {
         OpContext ctx;

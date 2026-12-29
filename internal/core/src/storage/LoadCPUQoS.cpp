@@ -393,19 +393,23 @@ LoadCPUQoSEnabled() noexcept {
 std::shared_ptr<folly::ThreadFactory>
 WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 #ifdef __linux__
-    if (LoadCPUQoSEnabled()) {
-        return std::make_shared<folly::InitThreadFactory>(std::move(factory),
-                                                          [role] {
-                                                              worker = role;
-                                                              Place(false);
-                                                          });
-    }
-#endif
+    // A colocated component may start storage workers before QueryNode.
+    // Remember the role at creation and check activation again per task.
+    return std::make_shared<folly::InitThreadFactory>(std::move(factory),
+                                                      [role] {
+                                                          worker = role;
+                                                          Place(false);
+                                                      });
+#else
     return factory;
+#endif
 }
 
 ScopedLoadTask::ScopedLoadTask() {
 #ifdef __linux__
+    if (!LoadCPUQoSEnabled()) {
+        return;
+    }
     if (worker == LoadWorker::Shared) {
         // Retry placement on the next task after any transient failure.
         restore_ = CurrentLoadSchedulingKey().priority !=
