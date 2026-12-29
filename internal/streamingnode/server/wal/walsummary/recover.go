@@ -176,7 +176,9 @@ func (m *Manager) installSnapshot(snapshot *Snapshot) {
 	manifest := snapshot.manifest
 	m.mu.Lock()
 	m.manifest = manifest
+	m.durableTransforms = make(map[string][]*streamingpb.VChannelSummaryTransformIndex)
 	for _, chunk := range manifest.GetChunks() {
+		m.indexChunkTransformsLocked(chunk)
 		m.chunkIndex.chunks = append(m.chunkIndex.chunks, m.chunkIndex.newChunk(chunk, nil))
 	}
 	m.reopenedTerm = snapshot.published && snapshot.sourceTerm == m.cfg.Term
