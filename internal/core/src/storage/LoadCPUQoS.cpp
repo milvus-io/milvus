@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -76,8 +77,59 @@ Move(const fs::path& group) {
     return Write(group / "cgroup.threads", std::to_string(syscall(SYS_gettid)));
 }
 
+struct Policy {
+    std::string_view file;
+    int value;
+
+    bool
+    Apply(const fs::path& group) const {
+        const auto target = group / file;
+        const auto requested = std::to_string(value);
+        const auto idle = group / "cpu.idle";
+        if (file == "cpu.idle") {
+            return HasToken(idle, "1") ||
+                   (Write(idle, "1") && HasToken(idle, "1"));
+        }
+        // Older kernels may expose weight without cpu.idle. On restart
+        // leave idle mode before setting shares. Clearing idle resets them.
+        const bool was_idle = HasToken(idle, "1");
+        if (was_idle && !Write(idle, "0")) {
+            return false;
+        }
+        // Always write. The two weight interfaces round on read, so
+        // a matching read alone cannot establish the requested shares.
+        if (Write(target, requested) && HasToken(target, requested)) {
+            return true;
+        }
+        if (was_idle && !Write(idle, "1")) {
+            LOG_WARN("Could not restore idle mode on the unused load cgroup");
+        }
+        return false;
+    }
+};
+
 bool
-Prepare(Groups& groups) {
+ParsePolicy(std::string_view text, Policy& policy) {
+    const auto sep = text.find('=');
+    if (sep == std::string_view::npos) {
+        return false;
+    }
+    policy.file = text.substr(0, sep);
+    const auto raw = text.substr(sep + 1);
+    const auto end = raw.data() + raw.size();
+    const auto [ptr, ec] = std::from_chars(raw.data(), end, policy.value);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    return (policy.file == "cpu.idle" && policy.value == 1) ||
+           (policy.file == "cpu.weight" && policy.value >= 1 &&
+            policy.value <= 10000) ||
+           (policy.file == "cpu.weight.nice" && policy.value >= -20 &&
+            policy.value <= 19);
+}
+
+bool
+Prepare(Groups& groups, const Policy& policy) {
     std::ifstream membership("/proc/thread-self/cgroup");
     std::string line;
     while (std::getline(membership, line)) {
@@ -101,7 +153,6 @@ Prepare(Groups& groups) {
         !HasToken(root / "cgroup.controllers", "cpu")) {
         return false;
     }
-    // Reuse a delegated child only when its policy is already correct.
     bool created = false;
     bool enabled_cpu = false;
     const auto control = root / "cgroup.subtree_control";
@@ -130,12 +181,19 @@ Prepare(Groups& groups) {
                 return false;
             }
         }
-        if (!Write(groups.load / "cpu.idle", "1")) {
+    }
+    if (!HasToken(groups.load / "cgroup.type", "threaded")) {
+        return false;
+    }
+    // Only reuse a leaf without any existing workers.
+    for (const auto& entry : fs::directory_iterator(groups.load)) {
+        if (entry.is_directory()) {
             return false;
         }
     }
-    if (!HasToken(groups.load / "cgroup.type", "threaded") ||
-        !HasToken(groups.load / "cpu.idle", "1")) {
+    std::ifstream tasks(groups.load / "cgroup.threads");
+    if (!tasks || tasks.peek() != std::char_traits<char>::eof() ||
+        !tasks.eof() || tasks.bad()) {
         return false;
     }
     // Never migrate a Go runtime thread. Verify both directions before
@@ -149,10 +207,11 @@ Prepare(Groups& groups) {
         }
     });
     probe.join();
-    if (ok) {
-        rollback.dismiss();
+    if (!ok || !policy.Apply(groups.load)) {
+        return false;
     }
-    return ok;
+    rollback.dismiss();
+    return true;
 }
 
 bool
@@ -204,12 +263,16 @@ class PlacementFactory final : public folly::ThreadFactory {
 #endif
 
 bool
-EnableLoadCPUIdle() noexcept {
+EnableLoadCPUQoS(std::string_view policy) noexcept {
 #ifdef __linux__
     try {
-        static const bool ready = [] {
+        Policy parsed{};
+        if (!ParsePolicy(policy, parsed)) {
+            return false;
+        }
+        static const bool ready = [&parsed] {
             static folly::Indestructible<Groups> groups;
-            if (!Prepare(*groups)) {
+            if (!Prepare(*groups, parsed)) {
                 return false;
             }
             // Worker pools can outlive other static objects at shutdown.
@@ -226,7 +289,7 @@ EnableLoadCPUIdle() noexcept {
 }
 
 bool
-LoadCPUIdleEnabled() noexcept {
+LoadCPUQoSEnabled() noexcept {
 #ifdef __linux__
     return active.load(std::memory_order_acquire) != nullptr;
 #else
@@ -237,7 +300,7 @@ LoadCPUIdleEnabled() noexcept {
 std::shared_ptr<folly::ThreadFactory>
 WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, bool background) {
 #ifdef __linux__
-    if (LoadCPUIdleEnabled()) {
+    if (LoadCPUQoSEnabled()) {
         return std::make_shared<PlacementFactory>(std::move(factory),
                                                   background);
     }

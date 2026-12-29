@@ -62,11 +62,17 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
 		return err
 	}
-	if paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue() == "idle" {
-		if C.InitLoadCPUIdle() {
-			mlog.Info(ctx, "enabled idle CPU scheduling for background load workers")
+	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" {
+		if policy == "idle" {
+			policy = "cpu.idle=1"
+		}
+		cPolicy := C.CString(policy)
+		enabled := C.InitLoadCPUQoS(cPolicy)
+		C.free(unsafe.Pointer(cPolicy))
+		if enabled {
+			mlog.Info(ctx, "enabled load CPU QoS", mlog.String("policy", policy))
 		} else {
-			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and cpu.idle support")
+			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
 		}
 	}
 

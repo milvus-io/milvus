@@ -155,7 +155,7 @@ class ThreadPool {
                           queue_metric,
                           execute_metric,
                           completed_metric]() mutable {
-            storage::ScopedUrgentLoad scope(storage::LoadCPUIdleEnabled() &&
+            storage::ScopedUrgentLoad scope(storage::LoadCPUQoSEnabled() &&
                                             IsUrgentLoad());
             auto execute_start = std::chrono::steady_clock::now();
             if (queue_metric) {
