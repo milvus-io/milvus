@@ -25,6 +25,7 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type Item[T any] struct {
@@ -136,50 +137,16 @@ func (q *CompactionQueue) removeFromChannelIndexLocked(item *Item[ctask.Compacti
 }
 
 func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
-	_, err := q.enqueueWithFence(t, nil, nil)
-	return err
-}
-
-// enqueueWithFence acquires the queue write lock, checks shouldEnqueue (if non-nil),
-// pushes t when allowed and capacity permits, and invokes onEnqueued (if non-nil)
-// before releasing the lock.
-func (q *CompactionQueue) enqueueWithFence(
-	t ctask.CompactionTask,
-	shouldEnqueue func() bool,
-	onEnqueued func(),
-) (bool, error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if shouldEnqueue != nil && !shouldEnqueue() {
-		return false, nil
-	}
 	if q.capacity > 0 && len(q.pq) >= q.capacity {
-		return false, errFull
+		return errFull
 	}
 
 	item := &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)}
 	heap.Push(&q.pq, item)
 	q.addToChannelIndexLocked(item)
-	if onEnqueued != nil {
-		onEnqueued()
-	}
-	return true, nil
-}
-
-// requeueDeferredWithFence puts a previously removed deferred task back into
-// the queue without enforcing q.capacity, unless isDropped reports true while
-// holding q.lock. Checking isDropped under q.lock preserves the lock order
-// queueTasks.lock -> schedulePassMu and closes the removeByChannel / requeue race.
-func (q *CompactionQueue) requeueDeferredWithFence(t ctask.CompactionTask, isDropped func() bool) bool {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	if isDropped != nil && isDropped() {
-		return false
-	}
-	item := &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)}
-	heap.Push(&q.pq, item)
-	q.addToChannelIndexLocked(item)
-	return true
+	return nil
 }
 
 func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
@@ -195,40 +162,77 @@ func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
 	return item.value, nil
 }
 
-type scheduleDecision uint8
+// peekByChannels returns items currently queued on any channel in channels
+// matching predicate under a read lock, without removing them or releasing
+// queue capacity.
+func (q *CompactionQueue) peekByChannels(
+	channels typeutil.Set[string],
+	predicate func(ctask.CompactionTask) bool,
+) []*Item[ctask.CompactionTask] {
+	if channels.Len() == 0 {
+		return nil
+	}
+	q.lock.RLock()
+	defer q.lock.RUnlock()
 
-const (
-	scheduleKeep scheduleDecision = iota
-	scheduleSelect
-	scheduleDeferL0
-)
+	var matched []*Item[ctask.CompactionTask]
+	for ch := range channels {
+		for item := range q.itemsByChannel[ch] {
+			if predicate == nil || predicate(item.value) {
+				matched = append(matched, item)
+			}
+		}
+	}
+	return matched
+}
 
-// selectForSchedule scans the queue once in priority order under a single lock
-// acquisition. Selected items are removed from the queue and channel index.
-// Excluded and deferred-L0 items stay in the queue with their channel buckets
-// untouched, avoiding per-tick map delete/reallocation churn and preventing
-// excluded tasks from escaping queue visibility or racing against queue capacity.
+func (q *CompactionQueue) containsItem(target *Item[ctask.CompactionTask]) bool {
+	if target == nil {
+		return false
+	}
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return target.index >= 0 && target.index < len(q.pq) && q.pq[target.index] == target
+}
+
+func (q *CompactionQueue) removeItem(target *Item[ctask.CompactionTask]) bool {
+	if target == nil {
+		return false
+	}
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if target.index < 0 || target.index >= len(q.pq) || q.pq[target.index] != target {
+		return false
+	}
+	heap.Remove(&q.pq, target.index)
+	q.removeFromChannelIndexLocked(target)
+	return true
+}
+
+// selectForSchedule scans the queue once in priority order under a single lock.
+// Selected items are removed from the queue and channel index, and onSelected
+// (if non-nil) runs before q.lock is released so callers can publish popped
+// candidates into an active schedulePass with zero visibility gap.
+// Kept items stay in place so excluded tasks do not churn itemsByChannel.
 func (q *CompactionQueue) selectForSchedule(
-	decide func(ctask.CompactionTask) scheduleDecision,
-) (selected []ctask.CompactionTask, deferredL0 []*Item[ctask.CompactionTask]) {
+	shouldSelect func(ctask.CompactionTask) bool,
+	onSelected func([]ctask.CompactionTask),
+) []ctask.CompactionTask {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
 	if len(q.pq) == 0 {
-		return nil, nil
+		return nil
 	}
 
+	var selected []ctask.CompactionTask
 	kept := make([]*Item[ctask.CompactionTask], 0, len(q.pq))
 	for len(q.pq) > 0 {
 		item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
-		switch decide(item.value) {
-		case scheduleSelect:
+		if shouldSelect(item.value) {
 			q.removeFromChannelIndexLocked(item)
 			selected = append(selected, item.value)
-		case scheduleDeferL0:
-			kept = append(kept, item)
-			deferredL0 = append(deferredL0, item)
-		default:
+		} else {
 			kept = append(kept, item)
 		}
 	}
@@ -240,18 +244,10 @@ func (q *CompactionQueue) selectForSchedule(
 		}
 		heap.Init(&q.pq)
 	}
-	return selected, deferredL0
-}
-
-func (q *CompactionQueue) removeItem(target *Item[ctask.CompactionTask]) bool {
-	q.lock.Lock()
-	defer q.lock.Unlock()
-	if target == nil || target.index < 0 || target.index >= len(q.pq) || q.pq[target.index] != target {
-		return false
+	if onSelected != nil && len(selected) > 0 {
+		onSelected(selected)
 	}
-	heap.Remove(&q.pq, target.index)
-	q.removeFromChannelIndexLocked(target)
-	return true
+	return selected
 }
 
 // UpdatePrioritizer sets the prioritizer out of band, so the queue no longer
@@ -326,28 +322,15 @@ func (q *CompactionQueue) RemoveAll(predicate func(ctask.CompactionTask) bool) {
 }
 
 func (q *CompactionQueue) removeByChannel(channel string) []ctask.CompactionTask {
-	return q.removeByChannelWithFence(channel, nil)
-}
-
-// removeByChannelWithFence removes all queued tasks for channel and, when
-// onLocked is non-nil, invokes onLocked while still holding q.lock.
-// This guarantees atomic fencing against concurrent selectForSchedule and
-// requeueDeferredWithFence calls while preserving lock order q.lock -> schedulePassMu.
-func (q *CompactionQueue) removeByChannelWithFence(channel string, onLocked func()) []ctask.CompactionTask {
-	if onLocked == nil {
-		q.lock.RLock()
-		needWriteLock := len(q.itemsByChannel[channel]) > 0
-		q.lock.RUnlock()
-		if !needWriteLock {
-			return nil
-		}
+	q.lock.RLock()
+	needWriteLock := len(q.itemsByChannel[channel]) > 0
+	q.lock.RUnlock()
+	if !needWriteLock {
+		return nil
 	}
 
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if onLocked != nil {
-		defer onLocked()
-	}
 	items, ok := q.itemsByChannel[channel]
 	if !ok || len(items) == 0 {
 		return nil
@@ -384,6 +367,17 @@ func (q *CompactionQueue) ForEach(f func(ctask.CompactionTask)) {
 	lo.ForEach[*Item[ctask.CompactionTask]](q.pq, func(i *Item[ctask.CompactionTask], _ int) {
 		f(i.value)
 	})
+}
+
+// forEachUntil calls f on each item in the queue until f returns false.
+func (q *CompactionQueue) forEachUntil(f func(ctask.CompactionTask) bool) {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	for _, item := range q.pq {
+		if !f(item.value) {
+			return
+		}
+	}
 }
 
 func (q *CompactionQueue) Len() int {

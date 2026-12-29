@@ -19,13 +19,15 @@ package compaction
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/magiconair/properties/assert"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -47,7 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -732,67 +734,27 @@ func (s *CompactionPlanHandlerSuite) TestSchedule_BumpSchemaVersionBlocksCluster
 
 func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 	s.SetupTest()
-	ch1 := "ch1"
-	ch2 := "ch2"
+	ch := "ch1"
 
-	mockSched := s.handler.scheduler.(*task.MockGlobalScheduler)
-	mockSched.EXPECT().Enqueue(mock.Anything).Return().Times(2)
-	// Dispatched executing tasks (NodeID > 0) stay tracked in globalTaskScheduler
-	// until the worker finishes and DropTaskOnWorker cleans up the worker entry.
+	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Return()
 
-	t1Queued := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+	t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19530,
 		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch1,
-		NodeID:  meta.NullNodeID,
+		Channel: ch,
+		NodeID:  1,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	t2Exec := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+	t2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19531,
 		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch1,
-		State:   datapb.CompactionTaskState_executing,
+		Channel: ch,
 		NodeID:  1,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	t3OtherQueued := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-		PlanID:  19532,
-		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch2,
-		NodeID:  1,
-	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
-
-	t4OtherExec := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-		PlanID:  19533,
-		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch2,
-		NodeID:  1,
-	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
-
-	s.Require().NoError(s.handler.submitTask(t1Queued))
-	s.Require().NoError(s.handler.submitTask(t3OtherQueued))
-	s.handler.restoreTask(t2Exec)
-	s.handler.restoreTask(t4OtherExec)
-
-	// Removing a non-existent channel is a no-op and does not touch scheduler or existing tasks.
-	s.handler.RemoveTasksByChannel("ch-missing")
-	s.Equal(2, s.handler.queueTasks.Len())
-	s.Len(s.handler.executingTasks, 2)
-
-	// Removing ch1 deletes only ch1's queued and executing tasks and cleans its index key.
-	s.handler.RemoveTasksByChannel(ch1)
-	s.Equal(1, s.handler.queueTasks.Len())
-	s.Nil(s.handler.getCompactionTask(19530))
-	s.Nil(s.handler.getCompactionTask(19531))
-	s.NotNil(s.handler.getCompactionTask(19532))
-	s.NotNil(s.handler.getCompactionTask(19533))
-
-	s.handler.executingGuard.RLock()
-	_, hasCh1 := s.handler.executingTasksByChannel[ch1]
-	_, hasCh2 := s.handler.executingTasksByChannel[ch2]
-	s.handler.executingGuard.RUnlock()
-	s.False(hasCh1, "removed channel key must be deleted from executingTasksByChannel")
-	s.True(hasCh2)
+	s.handler.submitTask(t1)
+	s.handler.restoreTask(t2)
+	s.handler.RemoveTasksByChannel(ch)
 }
 
 func (s *CompactionPlanHandlerSuite) TestGetCompactionTask() {
@@ -1046,7 +1008,6 @@ func (s *CompactionPlanHandlerSuite) TestCheckCompaction() {
 	s.handler.schedule()
 	// time.Sleep(2 * time.Second)
 	s.handler.checkCompaction()
-	s.handler.cleanFailedTasks()
 
 	t := s.handler.getCompactionTask(1)
 	s.NotNil(t)
@@ -1136,8 +1097,8 @@ func (s *CompactionPlanHandlerSuite) TestProcessCompleteCompaction() {
 		}
 	})
 
-	// Segment locks are released strictly once during Clean() after Drop confirms.
-	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
+	// s.mockSessMgr.EXPECT().SyncSegments(mock.Anything, mock.Anything).Return(nil).Once()
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Twice()
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 100})
 	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
 	s.mockMeta.EXPECT().CompleteCompactionMutation(mock.Anything, mock.Anything, mock.Anything).Return(
@@ -1209,7 +1170,6 @@ func (s *CompactionPlanHandlerSuite) TestProcessCompleteCompaction() {
 	s.handler.schedule()
 	err := s.handler.checkCompaction()
 	s.NoError(err)
-	s.handler.cleanFailedTasks()
 }
 
 func (s *CompactionPlanHandlerSuite) TestCleanCompaction() {
@@ -1580,373 +1540,948 @@ func assertExecutingIndexConsistent(t *testing.T, inspector *Inspector) {
 	inspector.executingGuard.RLock()
 	defer inspector.executingGuard.RUnlock()
 
-	indexedTotal := 0
-	for ch, ids := range inspector.executingTasksByChannel {
-		require.NotEmpty(t, ids, "empty channel map leaked in executingTasksByChannel for %q", ch)
-		for planID := range ids {
-			tk, exists := inspector.executingTasks[planID]
-			require.True(t, exists, "planID %d in executingTasksByChannel[%q] missing from executingTasks", planID, ch)
-			require.Equal(t, ch, tk.GetTaskProto().GetChannel(), "channel mismatch for planID %d", planID)
-			indexedTotal++
+	indexed := 0
+	for ch, byPlan := range inspector.executingTasksByChannel {
+		require.NotEmpty(t, byPlan, "channel %s must not keep an empty executing bucket", ch)
+		indexed += len(byPlan)
+		for planID, tk := range byPlan {
+			cur, ok := inspector.executingTasks[planID]
+			require.True(t, ok, "executingTasksByChannel[%s][%d] missing from executingTasks", ch, planID)
+			require.Equal(t, cur, tk)
+			require.Equal(t, ch, tk.GetTaskProto().GetChannel())
 		}
 	}
-	require.Equal(t, len(inspector.executingTasks), indexedTotal, "executingTasksByChannel count must match executingTasks")
+	require.Equal(t, len(inspector.executingTasks), indexed)
 }
 
-func TestExecutingTasksSecondaryIndexLifecycle(t *testing.T) {
-	paramtable.Init()
+func TestInspector_RemoveTasksByChannel_SecondaryIndexAndConcurrency(t *testing.T) {
+	t.Run("removes only target channel, updates gauges, and never calls scheduler.RemoveTask", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
 
-	t.Run("schedule restore checkCompaction overwrite and empty channel", func(t *testing.T) {
-		mockMeta := ctask.NewMockCompactionMeta(t)
-		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
-		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
-		mockCatalog := mocks.NewGenericCatalog(t)
-		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
-		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
+		// MockGlobalScheduler only permits Enqueue (any unexpected RemoveTask call fails the test).
 		mockSched := task.NewMockGlobalScheduler(t)
-		mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
-		mockSched.EXPECT().RemoveTask(mock.Anything).Return().Maybe()
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Times(2)
 
-		inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, mockSched, mockSched, index.NewTestVersionManager())
+		inspector := NewCompactionInspector(mt, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
 
-		// 1. schedule() inserts into executingTasks and executingTasksByChannel
-		t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  101,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-a",
-			State:   datapb.CompactionTaskState_failed,
-			NodeID:  1,
-		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-		require.NoError(t, inspector.submitTask(t1))
-		scheduled := inspector.schedule()
-		require.Len(t, scheduled, 1)
-		assertExecutingIndexConsistent(t, inspector)
-
-		// 2. restoreTask() inserts another task including empty channel ""
-		tEmpty := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  102,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "",
-			State:   datapb.CompactionTaskState_executing,
-			NodeID:  1,
-		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-		inspector.restoreTask(tEmpty)
-		assertExecutingIndexConsistent(t, inspector)
-
-		// 3. Overwriting an existing planID with a different channel removes the old channel key
-		tOverwrite := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  102,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-moved",
-			State:   datapb.CompactionTaskState_executing,
-			NodeID:  1,
-		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-		inspector.restoreTask(tOverwrite)
-		assertExecutingIndexConsistent(t, inspector)
-		inspector.executingGuard.RLock()
-		_, hasEmpty := inspector.executingTasksByChannel[""]
-		inspector.executingGuard.RUnlock()
-		require.False(t, hasEmpty, "old empty channel key must be removed on planID channel overwrite")
-
-		// 4. checkCompaction() finishes t1 and removes ch-a cleanly
-		require.NoError(t, inspector.checkCompaction())
-		assertExecutingIndexConsistent(t, inspector)
-		inspector.executingGuard.RLock()
-		_, hasChA := inspector.executingTasksByChannel["ch-a"]
-		inspector.executingGuard.RUnlock()
-		require.False(t, hasChA, "finished channel key must be deleted from executingTasksByChannel")
-
-		// 5. Removing an already-absent planID returns false safely
-		inspector.executingGuard.Lock()
-		_, ok := inspector.removeExecutingTaskLocked(101)
-		inspector.executingGuard.Unlock()
-		require.False(t, ok)
-
-		// 6. RemoveTasksByChannel removes remaining ch-moved task
-		inspector.RemoveTasksByChannel("ch-moved")
-		assertExecutingIndexConsistent(t, inspector)
-		require.Empty(t, inspector.executingTasks)
-		require.Empty(t, inspector.executingTasksByChannel)
-	})
-}
-
-func TestRemoveTasksByChannel_RealGlobalScheduler(t *testing.T) {
-	paramtable.Init()
-
-	t.Run("removes pending task from real globalTaskScheduler without worker RPC", func(t *testing.T) {
-		mockCluster := session.NewMockCluster(t)
-		sched := task.NewGlobalTaskScheduler(context.Background(), mockCluster)
-		inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
-
-		t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  301,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-drop",
-			State:   datapb.CompactionTaskState_pipelining,
-			NodeID:  meta.NullNodeID,
-		}, nil, nil, nil, index.NewTestVersionManager())
-		t2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  302,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-keep",
-			State:   datapb.CompactionTaskState_pipelining,
-			NodeID:  meta.NullNodeID,
-		}, nil, nil, nil, index.NewTestVersionManager())
-
-		inspector.restoreTask(t1)
-		inspector.restoreTask(t2)
-		require.Equal(t, 2, sched.GetPendingTaskCount(taskcommon.Compaction))
-
-		inspector.RemoveTasksByChannel("ch-drop")
-		require.Equal(t, 1, sched.GetPendingTaskCount(taskcommon.Compaction))
-		require.False(t, inspector.HasCompactionTask(301))
-		require.True(t, inspector.HasCompactionTask(302))
-		assertExecutingIndexConsistent(t, inspector)
-
-		// Repeated call is idempotent.
-		inspector.RemoveTasksByChannel("ch-drop")
-		require.Equal(t, 1, sched.GetPendingTaskCount(taskcommon.Compaction))
-	})
-
-	t.Run("returns immediately without blocking on in-flight scheduler callback and keeps dispatched task tracked until DropCompaction", func(t *testing.T) {
-		paramtable.Get().Save(Params.DataCoordCfg.TaskScheduleInterval.Key, "10")
-		defer paramtable.Get().Reset(Params.DataCoordCfg.TaskScheduleInterval.Key)
-
-		mockCluster := session.NewMockCluster(t)
-		mockCluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{}).Maybe()
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		dropped := make(chan struct{})
-		mockCluster.EXPECT().QueryCompaction(int64(1), &datapb.CompactionStateRequest{PlanID: 401}).
-			RunAndReturn(func(int64, *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
-				close(entered)
-				<-release
-				return &datapb.CompactionPlanResult{
-					PlanID: 401,
-					State:  datapb.CompactionTaskState_executing,
-				}, nil
-			}).Once()
-		mockCluster.EXPECT().QueryCompaction(int64(1), &datapb.CompactionStateRequest{PlanID: 401}).
-			Return(&datapb.CompactionPlanResult{
-				PlanID: 401,
-				State:  datapb.CompactionTaskState_completed,
-			}, nil).Once()
-		mockCluster.EXPECT().DropCompaction(int64(1), int64(401)).
-			RunAndReturn(func(int64, int64) error {
-				close(dropped)
-				return nil
-			}).Once()
-
-		mockMeta := ctask.NewMockCompactionMeta(t)
-		mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
-		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Maybe()
-		mockCatalog := mocks.NewGenericCatalog(t)
-		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
-		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
-
-		sched := task.NewGlobalTaskScheduler(context.Background(), mockCluster)
-		inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
-
-		tRunning := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:        401,
-			Type:          datapb.CompactionType_MixCompaction,
-			Channel:       "ch-running",
-			State:         datapb.CompactionTaskState_executing,
-			NodeID:        1,
-			InputSegments: []int64{10},
-		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-		tOther := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  402,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-other",
-			State:   datapb.CompactionTaskState_pipelining,
-			NodeID:  meta.NullNodeID,
-		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-
-		inspector.restoreTask(tRunning)
-		inspector.restoreTask(tOther)
-
-		sched.Start()
-		defer sched.Stop()
-
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for globalTaskScheduler to invoke QueryCompaction")
+		makeMix := func(planID, nodeID int64, ch string) ctask.CompactionTask {
+			return ctask.NewMixCompactionTask(&datapb.CompactionTask{
+				PlanID:  planID,
+				Type:    datapb.CompactionType_MixCompaction,
+				Channel: ch,
+				NodeID:  nodeID,
+				State:   datapb.CompactionTaskState_pipelining,
+			}, nil, mt, plans, index.NewTestVersionManager())
 		}
 
-		// RemoveTasksByChannel must return immediately even while QueryCompaction is in flight.
+		pendingBefore := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_MixCompaction.String(), metrics.Pending))
+		execNode7Before := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			"7", datapb.CompactionType_MixCompaction.String(), metrics.Executing))
+		execNode8Before := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			"8", datapb.CompactionType_MixCompaction.String(), metrics.Executing))
+
+		require.NoError(t, inspector.submitTask(makeMix(101, meta.NullNodeID, "ch-drop")))
+		require.NoError(t, inspector.submitTask(makeMix(102, meta.NullNodeID, "ch-keep")))
+		inspector.restoreTask(makeMix(201, 7, "ch-drop"))
+		inspector.restoreTask(makeMix(202, 8, "ch-keep"))
+		assertExecutingIndexConsistent(t, inspector)
+
+		// Zero-hit fast path must leave everything untouched.
+		inspector.RemoveTasksByChannel("ch-nonexistent")
+		require.Equal(t, 2, inspector.queueTasks.Len())
+		require.Len(t, inspector.executingTasks, 2)
+		assertExecutingIndexConsistent(t, inspector)
+
+		// Target channel removal drops queued + executing tasks on ch-drop only.
+		inspector.RemoveTasksByChannel("ch-drop")
+		require.Equal(t, 1, inspector.queueTasks.Len())
+		require.Nil(t, inspector.getCompactionTask(101))
+		require.Nil(t, inspector.getCompactionTask(201))
+		require.NotNil(t, inspector.getCompactionTask(102))
+		require.NotNil(t, inspector.getCompactionTask(202))
+		assertExecutingIndexConsistent(t, inspector)
+
+		require.Equal(t, pendingBefore+1, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_MixCompaction.String(), metrics.Pending)))
+		require.Equal(t, execNode7Before, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			"7", datapb.CompactionType_MixCompaction.String(), metrics.Executing)))
+		require.Equal(t, execNode8Before+1, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			"8", datapb.CompactionType_MixCompaction.String(), metrics.Executing)))
+	})
+
+	t.Run("executingTasksByChannel stays consistent across schedule checkCompaction and AbortRestoreCompactions", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
+		mockSched.EXPECT().AbortAndRemoveTask(int64(302)).Return().Once()
+
+		inspector := NewCompactionInspector(mt, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+
+		// 1. schedule() moves queued task into executingTasks and executingTasksByChannel.
+		mixProto := &datapb.CompactionTask{
+			PlanID:  301,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-a",
+			State:   datapb.CompactionTaskState_completed,
+			NodeID:  1,
+		}
+		require.NoError(t, plans.SaveCompactionTask(ctx, mixProto))
+		require.NoError(t, inspector.submitTask(ctask.NewMixCompactionTask(mixProto, nil, mt, plans, index.NewTestVersionManager())))
+		require.Len(t, inspector.schedule(), 1)
+		assertExecutingIndexConsistent(t, inspector)
+
+		// 2. checkCompaction() detaches completed task from both maps.
+		require.NoError(t, inspector.checkCompaction())
+		require.Empty(t, inspector.executingTasks)
+		assertExecutingIndexConsistent(t, inspector)
+
+		// 3. AbortRestoreCompactions() detaches restore task from both maps.
+		restoreProto := &datapb.CompactionTask{
+			TriggerID:     77,
+			PlanID:        302,
+			Type:          datapb.CompactionType_RestoreLevel0DeleteCompaction,
+			Channel:       "ch-restore",
+			State:         datapb.CompactionTaskState_executing,
+			NodeID:        1,
+			InputSegments: []int64{9001},
+		}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9001, CollectionID: 100, State: commonpb.SegmentState_Flushed, InsertChannel: "ch-restore",
+		})))
+		mt.SetSegmentsCompacting(ctx, []int64{9001}, true)
+		require.NoError(t, plans.SaveCompactionTask(ctx, restoreProto))
+		inspector.restoreTask(ctask.NewL0CompactionTask(restoreProto, nil, mt, plans))
+		assertExecutingIndexConsistent(t, inspector)
+
+		require.NoError(t, inspector.AbortRestoreCompactions(ctx, 77))
+		require.Empty(t, inspector.executingTasks)
+		assertExecutingIndexConsistent(t, inspector)
+		require.False(t, mt.GetSegment(ctx, 9001).IsCompacting)
+	})
+
+	t.Run("concurrent RemoveTasksByChannel schedule and AbortRestoreCompactions under race", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
+		mockSched.EXPECT().AbortAndRemoveTask(mock.Anything).Return().Maybe()
+
+		inspector := NewCompactionInspector(mt, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(0, LevelPrioritizer)
+
+		for i := 0; i < 40; i++ {
+			plan := &datapb.CompactionTask{
+				TriggerID: 88,
+				PlanID:    int64(400 + i),
+				Type:      datapb.CompactionType_RestoreLevel0DeleteCompaction,
+				Channel:   fmt.Sprintf("ch-race-%d", i%4),
+				State:     datapb.CompactionTaskState_pipelining,
+				NodeID:    meta.NullNodeID,
+			}
+			require.NoError(t, plans.SaveCompactionTask(ctx, plan))
+			require.NoError(t, inspector.submitTask(ctask.NewL0CompactionTask(plan, nil, mt, plans)))
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				inspector.schedule()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				inspector.RemoveTasksByChannel(fmt.Sprintf("ch-race-%d", i%4))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_ = inspector.AbortRestoreCompactions(ctx, 88)
+			}
+		}()
+		wg.Wait()
+		assertExecutingIndexConsistent(t, inspector)
+		assertQueueInvariants(t, inspector.queueTasks)
+	})
+}
+
+func TestSchedule_DeferredL0AndVisibilityInvariants(t *testing.T) {
+	newL0 := func(triggerID, planID int64, ch string, mt meta.CompactionMeta, plans *ctask.CompactionTaskMeta) ctask.CompactionTask {
+		return ctask.NewL0CompactionTask(&datapb.CompactionTask{
+			TriggerID: triggerID,
+			PlanID:    planID,
+			Type:      datapb.CompactionType_Level0DeleteCompaction,
+			Channel:   ch,
+			State:     datapb.CompactionTaskState_pipelining,
+			NodeID:    meta.NullNodeID,
+		}, nil, mt, plans)
+	}
+
+	t.Run("manual trigger query visibility stays intact during blocked deferred L0 save and batch handoff", func(t *testing.T) {
+		ctx := t.Context()
+		const triggerID = int64(9001)
+
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet("ch-defer")).Maybe()
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Times(2)
+
+		inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+
+		require.NoError(t, inspector.submitTask(newL0(triggerID, 1, "ch-defer", mockMeta, plans)))
+		require.NoError(t, inspector.submitTask(newL0(triggerID, 2, "ch-ok-1", mockMeta, plans)))
+		require.NoError(t, inspector.submitTask(newL0(triggerID, 3, "ch-ok-2", mockMeta, plans)))
+
+		saveEntered := make(chan struct{})
+		saveRelease := make(chan struct{})
+		var origSave func(*ctask.CompactionTaskMeta, context.Context, *datapb.CompactionTask) error
+		savePatch := mockey.Mock((*ctask.CompactionTaskMeta).SaveCompactionTask).To(
+			func(m *ctask.CompactionTaskMeta, c context.Context, tk *datapb.CompactionTask) error {
+				if tk.GetPlanID() == 1 {
+					close(saveEntered)
+					<-saveRelease
+				}
+				return origSave(m, c, tk)
+			}).Origin(&origSave).Build()
+		defer savePatch.UnPatch()
+
+		handoffEntered := make(chan struct{})
+		handoffRelease := make(chan struct{})
+		var handoffOnce atomic.Bool
+		var origSelect func(*CompactionQueue, func(ctask.CompactionTask) bool, func([]ctask.CompactionTask)) []ctask.CompactionTask
+		selectPatch := mockey.Mock((*CompactionQueue).selectForSchedule).To(
+			func(q *CompactionQueue, shouldSelect func(ctask.CompactionTask) bool, onSelected func([]ctask.CompactionTask)) []ctask.CompactionTask {
+				res := origSelect(q, shouldSelect, onSelected)
+				if len(res) == 2 && handoffOnce.CompareAndSwap(false, true) {
+					close(handoffEntered)
+					<-handoffRelease
+				}
+				return res
+			}).Origin(&origSelect).Build()
+		defer selectPatch.UnPatch()
+
+		schedDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedDone <- inspector.schedule()
+		}()
+
+		// Barrier 1: Save(A) is blocked; schedulable tasks (and A) remain visible in queueTasks.
+		<-saveEntered
+		require.Equal(t, 3, inspector.GetCompactionTasksNumBySignalID(triggerID))
+		require.Equal(t, 3, inspector.getCompactionTasksNum(L0CompactionCompactionTaskFilter()))
+		require.True(t, inspector.HasCompactionTask(2))
+		require.True(t, inspector.HasCompactionTask(3))
+
+		// Release Save(A); freeze right after selectForSchedule popped [2, 3] before executingTasks commit.
+		close(saveRelease)
+		<-handoffEntered
+		require.Equal(t, 0, inspector.queueTasks.Len())
+		require.Equal(t, 2, inspector.GetCompactionTasksNumBySignalID(triggerID), "in-flight handoff tasks must stay visible with zero gap")
+		require.Equal(t, 2, inspector.getCompactionTasksNum(L0CompactionCompactionTaskFilter()))
+		require.True(t, inspector.HasCompactionTask(2))
+		require.True(t, inspector.HasCompactionTask(3))
+		maxTaskKey := Params.DataCoordCfg.CompactionMaxTaskNum.Key
+		require.NoError(t, paramtable.Get().Save(maxTaskKey, "2"))
+		require.True(t, inspector.isFull(), "isFull must include in-flight schedule handoff tasks")
+		paramtable.Get().Reset(maxTaskKey)
+
+		// Release handoff; tasks commit to executingTasks with no double-counting.
+		close(handoffRelease)
+		selected := <-schedDone
+		require.Len(t, selected, 2)
+		require.Equal(t, 2, inspector.GetCompactionTasksNumBySignalID(triggerID))
+		require.Equal(t, 2, inspector.getCompactionTasksNum(L0CompactionCompactionTaskFilter()))
+		assertExecutingIndexConsistent(t, inspector)
+	})
+
+	t.Run("deferred L0 dropped during blocked Save is never resurrected and Pending gauge is not double-decremented", func(t *testing.T) {
+		// Sub-case A: second deferred L0 is dropped while first deferred L0 Save is blocked.
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		var deferChannels atomic.Value
+		deferChannels.Store(typeutil.NewSet("ch-a", "ch-b"))
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).RunAndReturn(func([]int64) typeutil.Set[string] {
+			return deferChannels.Load().(typeutil.Set[string])
+		}).Maybe()
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+
+		pendingBefore := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending))
+
+		require.NoError(t, inspector.submitTask(newL0(1, 11, "ch-a", mockMeta, plans)))
+		require.NoError(t, inspector.submitTask(newL0(1, 12, "ch-b", mockMeta, plans)))
+
+		firstEntered := make(chan string, 1)
+		firstRelease := make(chan struct{})
+		var firstPicked atomic.Bool
+		var saveCalls atomic.Int32
+		var origSave func(*ctask.CompactionTaskMeta, context.Context, *datapb.CompactionTask) error
+		savePatch := mockey.Mock((*ctask.CompactionTaskMeta).SaveCompactionTask).To(
+			func(m *ctask.CompactionTaskMeta, c context.Context, tk *datapb.CompactionTask) error {
+				saveCalls.Add(1)
+				if firstPicked.CompareAndSwap(false, true) {
+					firstEntered <- tk.GetChannel()
+					<-firstRelease
+					return origSave(m, c, tk)
+				}
+				return merr.ErrServiceUnavailable
+			}).Origin(&origSave).Build()
+
+		schedDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedDone <- inspector.schedule()
+		}()
+
+		firstCh := <-firstEntered
+		otherCh := "ch-b"
+		if firstCh == "ch-b" {
+			otherCh = "ch-a"
+		}
+		inspector.RemoveTasksByChannel(otherCh)
+		close(firstRelease)
+		require.Empty(t, <-schedDone)
+		savePatch.UnPatch()
+
+		require.Equal(t, int32(1), saveCalls.Load(), "already-dropped deferred L0 must be skipped before Save")
+		require.Zero(t, inspector.queueTasks.Len(), "dropped deferred L0 must not resurrect into queueTasks")
+		assertQueueInvariants(t, inspector.queueTasks)
+
+		// Sub-case B: deferred L0 is dropped while its own Save is in-flight and Save fails.
+		deferChannels.Store(typeutil.NewSet("ch-c"))
+		require.NoError(t, inspector.submitTask(newL0(1, 13, "ch-c", mockMeta, plans)))
+
+		saveCEntered := make(chan struct{})
+		saveCRelease := make(chan struct{})
+		saveCPatch := mockey.Mock((*ctask.CompactionTaskMeta).SaveCompactionTask).To(
+			func(m *ctask.CompactionTaskMeta, c context.Context, tk *datapb.CompactionTask) error {
+				close(saveCEntered)
+				<-saveCRelease
+				return merr.ErrServiceUnavailable
+			}).Build()
+
+		schedCDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedCDone <- inspector.schedule()
+		}()
+
+		<-saveCEntered
+		inspector.RemoveTasksByChannel("ch-c")
+		close(saveCRelease)
+		require.Empty(t, <-schedCDone)
+		saveCPatch.UnPatch()
+
+		require.Zero(t, inspector.queueTasks.Len(), "failed Save on dropped deferred L0 must not re-enqueue it")
+		assertQueueInvariants(t, inspector.queueTasks)
+
+		// Lifting deferral must NOT schedule any dropped task (mockSched expects 0 Enqueue calls).
+		deferChannels.Store(typeutil.NewSet[string]())
+		require.Empty(t, inspector.schedule())
+		require.Zero(t, inspector.queueTasks.Len())
+		require.Empty(t, inspector.executingTasks)
+		require.Equal(t, pendingBefore, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending)),
+			"Pending gauge must return exactly to baseline without double-decrement")
+	})
+
+	t.Run("deferred L0 preserves full-queue capacity during blocked Save and never loses task on Save failure", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet("ch-cap-a", "ch-cap-b")).Maybe()
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Once()
+
+		inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(2, DefaultPrioritizer)
+
+		pendingBefore := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending))
+
+		require.NoError(t, inspector.submitTask(newL0(1, 21, "ch-cap-a", mockMeta, plans)))
+		require.NoError(t, inspector.submitTask(newL0(1, 22, "ch-cap-b", mockMeta, plans)))
+
+		saveFirstEntered := make(chan struct{})
+		saveFirstRelease := make(chan struct{})
+		var firstPlan atomic.Int64
+		var failSecond atomic.Bool
+		failSecond.Store(true)
+		var origSave func(*ctask.CompactionTaskMeta, context.Context, *datapb.CompactionTask) error
+		savePatch := mockey.Mock((*ctask.CompactionTaskMeta).SaveCompactionTask).To(
+			func(m *ctask.CompactionTaskMeta, c context.Context, tk *datapb.CompactionTask) error {
+				if firstPlan.CompareAndSwap(0, tk.GetPlanID()) {
+					close(saveFirstEntered)
+					<-saveFirstRelease
+					return origSave(m, c, tk)
+				}
+				if failSecond.Load() {
+					return merr.ErrServiceUnavailable
+				}
+				return origSave(m, c, tk)
+			}).Origin(&origSave).Build()
+		defer savePatch.UnPatch()
+
+		schedDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedDone <- inspector.schedule()
+		}()
+
+		// While the first deferred Save is blocked, capacity=2 must stay full so new enqueues fail with errFull.
+		<-saveFirstEntered
+		require.ErrorIs(t, inspector.submitTask(newL0(2, 23, "ch-other", mockMeta, plans)), errFull)
+		require.ErrorIs(t, inspector.submitTask(newL0(2, 24, "ch-other-2", mockMeta, plans)), errFull)
+		require.Equal(t, 2, inspector.queueTasks.Len())
+
+		// Let first Save succeed and second Save fail: second deferred L0 must stay queued without losing its slot.
+		close(saveFirstRelease)
+		require.Empty(t, <-schedDone)
+		require.Equal(t, 1, inspector.queueTasks.Len())
+		secondPlan := int64(21)
+		if firstPlan.Load() == 21 {
+			secondPlan = 22
+		}
+		require.True(t, inspector.HasCompactionTask(secondPlan), "failed-save deferred L0 must remain in queueTasks")
+		assertQueueInvariants(t, inspector.queueTasks)
+
+		// Even when a new schedulable task fills the freed slot, retrying schedule saves the remaining deferred L0
+		// cleanly and dispatches the new task without leaking Pending gauge.
+		require.NoError(t, inspector.submitTask(newL0(2, 23, "ch-other", mockMeta, plans)))
+		require.Equal(t, 2, inspector.queueTasks.Len())
+		failSecond.Store(false)
+		selected := inspector.schedule()
+		require.Len(t, selected, 1)
+		require.Equal(t, int64(23), selected[0].GetTaskProto().GetPlanID())
+		require.Zero(t, inspector.queueTasks.Len())
+		require.Equal(t, pendingBefore, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending)))
+	})
+
+	t.Run("deferred L0 Save succeeding after concurrent RemoveTasksByChannel still enters cleaningTasks and decrements Pending once", func(t *testing.T) {
+		ctx := t.Context()
+		const triggerID, planID, segID = int64(9002), int64(31), int64(3101)
+		const ch = "ch-defer-save-succeed-after-drop"
+
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: segID, CollectionID: 100, State: commonpb.SegmentState_Flushed, InsertChannel: ch,
+		})))
+		mt.SetSegmentsCompacting(ctx, []int64{segID}, true)
+
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet(ch)).Maybe()
+		var unlocked atomic.Int32
+		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{segID}, false).RunAndReturn(func(ctx context.Context, segs []int64, compacting bool) {
+			unlocked.Add(1)
+			mt.SetSegmentsCompacting(ctx, segs, compacting)
+		}).Once()
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+
+		pendingBefore := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending))
+
+		plan := &datapb.CompactionTask{
+			TriggerID:     triggerID,
+			PlanID:        planID,
+			Type:          datapb.CompactionType_Level0DeleteCompaction,
+			Channel:       ch,
+			State:         datapb.CompactionTaskState_pipelining,
+			NodeID:        meta.NullNodeID,
+			InputSegments: []int64{segID},
+		}
+		require.NoError(t, plans.SaveCompactionTask(ctx, plan))
+		require.NoError(t, inspector.submitTask(ctask.NewL0CompactionTask(plan, nil, mockMeta, plans)))
+
+		saveEntered := make(chan struct{})
+		saveRelease := make(chan struct{})
+		var blockedOnce atomic.Bool
+		var origSave func(*ctask.CompactionTaskMeta, context.Context, *datapb.CompactionTask) error
+		savePatch := mockey.Mock((*ctask.CompactionTaskMeta).SaveCompactionTask).To(
+			func(m *ctask.CompactionTaskMeta, c context.Context, tk *datapb.CompactionTask) error {
+				if tk.GetPlanID() == planID && tk.GetState() == datapb.CompactionTaskState_failed && blockedOnce.CompareAndSwap(false, true) {
+					close(saveEntered)
+					<-saveRelease
+				}
+				return origSave(m, c, tk)
+			}).Origin(&origSave).Build()
+		defer savePatch.UnPatch()
+
+		schedDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedDone <- inspector.schedule()
+		}()
+
+		<-saveEntered
+		// Concurrent channel drop removes item from queueTasks and decrements Pending once.
+		inspector.RemoveTasksByChannel(ch)
+		require.Zero(t, inspector.queueTasks.Len())
+		require.Equal(t, pendingBefore, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending)))
+
+		// Release Save() so it succeeds and persists State=failed.
+		close(saveRelease)
+		require.Empty(t, <-schedDone)
+
+		// Persisted failed task MUST still enter cleaningTasks, while Pending is NOT double-decremented.
+		require.Equal(t, pendingBefore, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending)),
+			"Pending gauge must not be double-decremented")
+		inspector.cleaningGuard.RLock()
+		_, inCleaning := inspector.cleaningTasks[planID]
+		inspector.cleaningGuard.RUnlock()
+		require.True(t, inCleaning, "persisted failed deferred L0 must enter cleaningTasks even when RemoveTasksByChannel won dequeue")
+
+		// cleanFailedTasks drives the persisted failed record to cleaned and unlocks segment once.
+		inspector.cleanFailedTasks()
+		require.Equal(t, int32(1), unlocked.Load())
+		require.False(t, mt.GetSegment(ctx, segID).IsCompacting)
+		persisted := plans.GetCompactionTasksByTriggerID(triggerID)
+		require.Len(t, persisted, 1)
+		require.Equal(t, datapb.CompactionTaskState_cleaned, persisted[0].GetState())
+		require.Equal(t, datapb.CompactionTaskState_failed, persisted[0].GetTerminalState())
+	})
+
+	t.Run("channel dropped during Enqueue of earlier batch task prevents Enqueue of later batch task", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
+
+		enqueueAEntered := make(chan struct{})
+		enqueueARelease := make(chan struct{})
+		var enqueuedIDs []int64
+		var enqueuedMu sync.Mutex
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).RunAndReturn(func(tk task.Task) {
+			id := tk.GetTaskID()
+			enqueuedMu.Lock()
+			enqueuedIDs = append(enqueuedIDs, id)
+			enqueuedMu.Unlock()
+			if id == 41 {
+				close(enqueueAEntered)
+				<-enqueueARelease
+			}
+		}).Once()
+
+		inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+		inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+
+		pendingBefore := testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending))
+
+		// Plan 41 (chA) has higher priority than Plan 42 (chB) under DefaultPrioritizer.
+		require.NoError(t, inspector.submitTask(newL0(1, 41, "ch-batch-a", mockMeta, plans)))
+		require.NoError(t, inspector.submitTask(newL0(1, 42, "ch-batch-b", mockMeta, plans)))
+
+		schedDone := make(chan []ctask.CompactionTask, 1)
+		go func() {
+			schedDone <- inspector.schedule()
+		}()
+
+		<-enqueueAEntered
+
+		// Run RemoveTasksByChannel(chB) concurrently while schedule() is blocked in Enqueue(41).
+		// Wait until chB is recorded in pass.dropped (WITHOUT waiting for RemoveTasksByChannel to finish).
 		removeDone := make(chan struct{})
 		go func() {
 			defer close(removeDone)
-			inspector.RemoveTasksByChannel("ch-running")
+			inspector.RemoveTasksByChannel("ch-batch-b")
 		}()
 
-		select {
-		case <-removeDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("RemoveTasksByChannel blocked on in-flight scheduler callback")
-		}
-
-		require.False(t, inspector.HasCompactionTask(401))
-		require.True(t, tRunning.IsCanceled())
-		remover, ok := sched.(task.PendingTaskRemover)
-		require.True(t, ok)
-		require.True(t, remover.HasTask(401), "dispatched task must remain tracked in scheduler until DropCompaction")
-		require.True(t, inspector.HasCompactionTask(402))
-		assertExecutingIndexConsistent(t, inspector)
-
-		// Unblock in-flight poll -> second poll sees completed -> skips commit -> marks failed -> DropCompaction.
-		close(release)
-		select {
-		case <-dropped:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for scheduler to call DropCompaction on canceled running task")
-		}
-
 		require.Eventually(t, func() bool {
-			return !remover.HasTask(401)
-		}, 5*time.Second, 5*time.Millisecond)
-		require.Equal(t, datapb.CompactionTaskState_failed, tRunning.GetTaskProto().GetState())
+			inspector.schedulePassMu.Lock()
+			defer inspector.schedulePassMu.Unlock()
+			for pass := range inspector.activeSchedulePasses {
+				if _, ok := pass.dropped["ch-batch-b"]; ok {
+					return true
+				}
+			}
+			return false
+		}, 5*time.Second, time.Millisecond, "ch-batch-b must be marked dropped in active schedulePass while Enqueue(A) is blocked")
 
-		inspector.checkCanceledTasks()
-		inspector.cleanFailedTasks()
-		require.Equal(t, datapb.CompactionTaskState_cleaned, tRunning.GetTaskProto().GetState())
+		close(enqueueARelease)
+		selected := <-schedDone
+		<-removeDone
+
+		require.Len(t, selected, 1)
+		require.Equal(t, int64(41), selected[0].GetTaskProto().GetPlanID())
+		enqueuedMu.Lock()
+		require.Equal(t, []int64{41}, enqueuedIDs, "dropped channel task B must never be enqueued")
+		enqueuedMu.Unlock()
+		require.False(t, inspector.HasCompactionTask(42))
+		require.True(t, inspector.HasCompactionTask(41))
+		assertExecutingIndexConsistent(t, inspector)
+		require.Equal(t, pendingBefore, testutil.ToFloat64(metrics.DataCoordCompactionTaskNum.WithLabelValues(
+			fmt.Sprintf("%d", meta.NullNodeID), datapb.CompactionType_Level0DeleteCompaction.String(), metrics.Pending)),
+			"Pending gauge for A and dropped B must each be decremented strictly once")
+	})
+
+	t.Run("isFull deduplicates tasks moving from queueTasks into activeSchedulePasses", func(t *testing.T) {
+		ctx := t.Context()
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
+
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Times(4)
+
+		maxTaskKey := Params.DataCoordCfg.CompactionMaxTaskNum.Key
+		require.NoError(t, paramtable.Get().Save(maxTaskKey, "3"))
+		defer paramtable.Get().Reset(maxTaskKey)
+
+		// Sub-case (a): Pause right after fast-path queueTasks.Len() read while
+		// schedule() registers a pass and pops both tasks into activeSchedulePasses.
+		// seq1 != seq2 must bypass the fast path and fall back to deduplication -> false (2 < 3).
+		{
+			inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+			inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+			require.NoError(t, inspector.submitTask(newL0(1, 51, "ch-full-fast-1", mockMeta, plans)))
+			require.NoError(t, inspector.submitTask(newL0(1, 52, "ch-full-fast-2", mockMeta, plans)))
+
+			afterQLen := make(chan struct{})
+			resumeFast := make(chan struct{})
+			var pausedLen atomic.Bool
+			var origLen func(*CompactionQueue) int
+			lenPatch := mockey.Mock((*CompactionQueue).Len).To(func(q *CompactionQueue) int {
+				n := origLen(q)
+				if q == inspector.queueTasks && pausedLen.CompareAndSwap(false, true) {
+					close(afterQLen)
+					<-resumeFast
+				}
+				return n
+			}).Origin(&origLen).Build()
+
+			inHandoff := make(chan struct{})
+			releaseSchedule := make(chan struct{})
+			var pausedSelect atomic.Bool
+			var origSelect func(*CompactionQueue, func(ctask.CompactionTask) bool, func([]ctask.CompactionTask)) []ctask.CompactionTask
+			selectPatch := mockey.Mock((*CompactionQueue).selectForSchedule).To(
+				func(q *CompactionQueue, shouldSelect func(ctask.CompactionTask) bool, onSelected func([]ctask.CompactionTask)) []ctask.CompactionTask {
+					res := origSelect(q, shouldSelect, onSelected)
+					if len(res) == 2 && pausedSelect.CompareAndSwap(false, true) {
+						close(inHandoff)
+						<-releaseSchedule
+					}
+					return res
+				}).Origin(&origSelect).Build()
+
+			isFullRes := make(chan bool, 1)
+			go func() {
+				isFullRes <- inspector.isFull()
+			}()
+			<-afterQLen
+
+			schedDone := make(chan []ctask.CompactionTask, 1)
+			go func() {
+				schedDone <- inspector.schedule()
+			}()
+			<-inHandoff
+
+			close(resumeFast)
+			require.False(t, <-isFullRes, "fast-path seq mismatch must fall back to deduplication and return false for 2 < 3")
+
+			close(releaseSchedule)
+			require.Len(t, <-schedDone, 2)
+			lenPatch.UnPatch()
+			selectPatch.UnPatch()
+		}
+
+		// Sub-case (b): Pause inside slow-path right after queueTasks scan while
+		// schedule() pops both tasks into activeSchedulePasses -> seen deduplication returns false (2 < 3).
+		{
+			inspector := NewCompactionInspector(mockMeta, plans, nil, nil, nil, nil, nil, nil, nil, mockSched, nil, index.NewTestVersionManager())
+			inspector.queueTasks = NewCompactionQueue(10, DefaultPrioritizer)
+			require.NoError(t, inspector.submitTask(newL0(1, 53, "ch-full-slow-1", mockMeta, plans)))
+			require.NoError(t, inspector.submitTask(newL0(1, 54, "ch-full-slow-2", mockMeta, plans)))
+
+			// Hold a dummy pass in activeSchedulePasses so isFull() takes the slow path directly.
+			dummyPass := &schedulePass{}
+			inspector.schedulePassMu.Lock()
+			inspector.activeSchedulePasses[dummyPass] = struct{}{}
+			inspector.schedulePassMu.Unlock()
+
+			afterQueueScan := make(chan struct{})
+			resumeIsFull := make(chan struct{})
+			var pausedCollect atomic.Bool
+			var origCollect func(*Inspector) []ctask.CompactionTask
+			collectPatch := mockey.Mock((*Inspector).collectInFlightScheduleTasks).To(
+				func(ins *Inspector) []ctask.CompactionTask {
+					if pausedCollect.CompareAndSwap(false, true) {
+						close(afterQueueScan)
+						<-resumeIsFull
+					}
+					return origCollect(ins)
+				}).Origin(&origCollect).Build()
+
+			inHandoff := make(chan struct{})
+			releaseSchedule := make(chan struct{})
+			var pausedSelect atomic.Bool
+			var origSelect func(*CompactionQueue, func(ctask.CompactionTask) bool, func([]ctask.CompactionTask)) []ctask.CompactionTask
+			selectPatch := mockey.Mock((*CompactionQueue).selectForSchedule).To(
+				func(q *CompactionQueue, shouldSelect func(ctask.CompactionTask) bool, onSelected func([]ctask.CompactionTask)) []ctask.CompactionTask {
+					res := origSelect(q, shouldSelect, onSelected)
+					if len(res) == 2 && pausedSelect.CompareAndSwap(false, true) {
+						close(inHandoff)
+						<-releaseSchedule
+					}
+					return res
+				}).Origin(&origSelect).Build()
+
+			isFullRes := make(chan bool, 1)
+			go func() {
+				isFullRes <- inspector.isFull()
+			}()
+			<-afterQueueScan
+
+			schedDone := make(chan []ctask.CompactionTask, 1)
+			go func() {
+				schedDone <- inspector.schedule()
+			}()
+			<-inHandoff
+
+			close(resumeIsFull)
+			require.False(t, <-isFullRes, "slow-path must not double-count tasks moving from queueTasks into activeSchedulePasses")
+
+			close(releaseSchedule)
+			require.Len(t, <-schedDone, 2)
+			collectPatch.UnPatch()
+			selectPatch.UnPatch()
+
+			inspector.schedulePassMu.Lock()
+			delete(inspector.activeSchedulePasses, dummyPass)
+			inspector.schedulePassMu.Unlock()
+
+			// Control case 1: 3 distinct tasks across executing (2) + queue (1) with maxTaskNum=3 -> true.
+			require.NoError(t, inspector.submitTask(newL0(1, 55, "ch-full-slow-3", mockMeta, plans)))
+			require.True(t, inspector.isFull(), "isFull must return true when distinct tasks across stages reach maxTaskNum")
+
+			// Control case 2: maxTaskNum <= 0 (unlimited) -> false while queue is below capacity.
+			require.NoError(t, paramtable.Get().Save(maxTaskKey, "0"))
+			require.False(t, inspector.isFull(), "isFull must return false when maxTaskNum <= 0 and queue is below capacity")
+		}
 	})
 }
 
-func TestRemoveTasksByChannel_LoggingBehavior(t *testing.T) {
-	paramtable.Init()
-	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
+func BenchmarkInspector_RemoveTasksByChannel(b *testing.B) {
+	b.Run("ZeroHit_10kQueued_1kExecuting", func(b *testing.B) {
+		inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		inspector.queueTasks = NewCompactionQueue(0, LevelPrioritizer)
+		for i := 0; i < 10000; i++ {
+			_ = inspector.queueTasks.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-q-%d", i%1000)))
+		}
+		for i := 0; i < 1000; i++ {
+			inspector.addExecutingTaskLocked(newTestQueueMixTask(int64(20000+i), fmt.Sprintf("ch-e-%d", i%500)))
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			inspector.RemoveTasksByChannel("ch-missing")
+		}
+		b.StopTimer()
+		if got := inspector.queueTasks.Len(); got != 10000 {
+			b.Fatalf("expected 10000 queued tasks remaining, got %d", got)
+		}
+		if got := len(inspector.executingTasks); got != 1000 {
+			b.Fatalf("expected 1000 executing tasks remaining, got %d", got)
+		}
+	})
 
-	mockSched := task.NewMockGlobalScheduler(t)
-	mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
-	mockSched.EXPECT().RemoveTask(mock.Anything).Return().Maybe()
+	b.Run("Sparse_10kQueued_1kExecuting", func(b *testing.B) {
+		inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		inspector.queueTasks = NewCompactionQueue(0, LevelPrioritizer)
+		for i := 0; i < 10000; i++ {
+			_ = inspector.queueTasks.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-q-%d", i%1000)))
+		}
+		for i := 0; i < 1000; i++ {
+			inspector.addExecutingTaskLocked(newTestQueueMixTask(int64(20000+i), fmt.Sprintf("ch-e-%d", i%500)))
+		}
+		qReinsert := []ctask.CompactionTask{
+			newTestQueueMixTask(90001, "ch-target"),
+			newTestQueueMixTask(90002, "ch-target"),
+		}
+		eReinsert := []ctask.CompactionTask{
+			newTestQueueMixTask(90003, "ch-target"),
+			newTestQueueMixTask(90004, "ch-target"),
+		}
+		for _, tk := range qReinsert {
+			_ = inspector.queueTasks.Enqueue(tk)
+		}
+		for _, tk := range eReinsert {
+			inspector.addExecutingTaskLocked(tk)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			inspector.RemoveTasksByChannel("ch-target")
+			b.StopTimer()
+			if got := inspector.queueTasks.Len(); got != 10000 {
+				b.Fatalf("expected 2 queued tasks removed (10000 left), got %d", got)
+			}
+			if got := len(inspector.executingTasks); got != 1000 {
+				b.Fatalf("expected 2 executing tasks removed (1000 left), got %d", got)
+			}
+			for _, tk := range qReinsert {
+				_ = inspector.queueTasks.Enqueue(tk)
+			}
+			for _, tk := range eReinsert {
+				inspector.addExecutingTaskLocked(tk)
+			}
+			b.StartTimer()
+		}
+	})
 
-	inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, mockSched, mockSched, index.NewTestVersionManager())
+	b.Run("ConcurrentSchedule_ZeroHit_10kBacklog", func(b *testing.B) {
+		mockMeta := ctask.NewMockCompactionMeta(b)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
 
-	for i := int64(1); i <= 5; i++ {
-		inspector.restoreTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  i,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-other",
-			NodeID:  1,
-		}, nil, nil, nil, index.NewTestVersionManager()))
-	}
-	for i := int64(6); i <= 8; i++ {
-		require.NoError(t, inspector.submitTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  i,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-other",
-			NodeID:  meta.NullNodeID,
-		}, nil, nil, nil, index.NewTestVersionManager())))
-	}
+		inspector := NewCompactionInspector(mockMeta, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		inspector.queueTasks = NewCompactionQueue(0, LevelPrioritizer)
+		// 500 executing L0 tasks exclude all 10k queued Mix tasks on every schedule() tick,
+		// reproducing heavy schedule contention on a large backlog.
+		for i := 0; i < 500; i++ {
+			l0 := &ctask.L0CompactionTask{}
+			l0.SetTask(&datapb.CompactionTask{
+				PlanID:  int64(20000 + i),
+				Type:    datapb.CompactionType_Level0DeleteCompaction,
+				Channel: fmt.Sprintf("ch-%d", i),
+				NodeID:  1,
+			})
+			inspector.addExecutingTaskLocked(l0)
+		}
+		for i := 0; i < 10000; i++ {
+			_ = inspector.queueTasks.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-%d", i%500)))
+		}
 
-	// Zero-match call must emit no INFO logs at all.
-	before := len(sink.String())
-	inspector.RemoveTasksByChannel("ch-nonexistent")
-	require.Empty(t, strings.TrimSpace(sink.String()[before:]), "zero-match RemoveTasksByChannel must not emit INFO logs")
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					inspector.schedule()
+				}
+			}
+		}()
 
-	// Matching call with 2 queued + 3 executing tasks must emit exactly one summary INFO log.
-	for i := int64(101); i <= 102; i++ {
-		require.NoError(t, inspector.submitTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  i,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-drop",
-			NodeID:  meta.NullNodeID,
-		}, nil, nil, nil, index.NewTestVersionManager())))
-	}
-	for i := int64(201); i <= 203; i++ {
-		inspector.restoreTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
-			PlanID:  i,
-			Type:    datapb.CompactionType_MixCompaction,
-			Channel: "ch-drop",
-			NodeID:  1,
-		}, nil, nil, nil, index.NewTestVersionManager()))
-	}
-
-	before = len(sink.String())
-	inspector.RemoveTasksByChannel("ch-drop")
-	delta := strings.TrimSpace(sink.String()[before:])
-	lines := strings.Split(delta, "\n")
-	require.Len(t, lines, 1, "expected a single summary INFO log, got: %s", delta)
-	require.Contains(t, lines[0], "compaction inspector removed tasks by channel")
-	require.Contains(t, lines[0], "vchannel=ch-drop")
-	require.Contains(t, lines[0], "queuedRemoved=2")
-	require.Contains(t, lines[0], "executingRemoved=3")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			inspector.RemoveTasksByChannel("ch-missing")
+		}
+		b.StopTimer()
+		close(stopCh)
+		<-doneCh
+		if got := inspector.queueTasks.Len(); got != 10000 {
+			b.Fatalf("expected 10000 queued tasks remaining, got %d", got)
+		}
+	})
 }
 
-func TestRemoveTasksByChannel_ConcurrentRace(t *testing.T) {
-	paramtable.Init()
-	mockMeta := ctask.NewMockCompactionMeta(t)
-	mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
-	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
-	mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
-	mockCatalog := mocks.NewGenericCatalog(t)
-	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
-	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
+func BenchmarkInspector_IsFullBurstAdmission(b *testing.B) {
+	runBurst := func(b *testing.B, n int, maxTaskNum int) {
+		maxTaskKey := Params.DataCoordCfg.CompactionMaxTaskNum.Key
+		if err := paramtable.Get().Save(maxTaskKey, fmt.Sprintf("%d", maxTaskNum)); err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { paramtable.Get().Reset(maxTaskKey) })
 
-	sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
-	inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
+		tasks := make([]ctask.CompactionTask, n)
+		for i := range tasks {
+			tk := &ctask.MixCompactionTask{}
+			tk.SetTask(&datapb.CompactionTask{
+				PlanID:  int64(i + 1),
+				Type:    datapb.CompactionType_SortCompaction,
+				Channel: "ch-burst",
+				NodeID:  meta.NullNodeID,
+			})
+			tasks[i] = tk
+		}
 
-	var wg sync.WaitGroup
-	wg.Add(4)
+		inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		inspector.queueTasks = NewCompactionQueue(n*2, LevelPrioritizer)
 
-	go func() {
-		defer wg.Done()
-		for i := int64(1); i <= 300; i++ {
-			state := datapb.CompactionTaskState_pipelining
-			if i%5 == 0 {
-				state = datapb.CompactionTaskState_failed
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for j := 0; j < n; j++ {
+				if inspector.isFull() {
+					b.Fatalf("unexpected isFull=true at j=%d (n=%d, maxTaskNum=%d)", j, n, maxTaskNum)
+				}
+				if err := inspector.queueTasks.Enqueue(tasks[j]); err != nil {
+					b.Fatal(err)
+				}
 			}
-			tk := ctask.NewMixCompactionTask(&datapb.CompactionTask{
-				PlanID:    i,
-				TriggerID: i % 10,
-				Type:      datapb.CompactionType_MixCompaction,
-				Channel:   fmt.Sprintf("ch-%d", i%8),
-				State:     state,
-				NodeID:    meta.NullNodeID,
-			}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
-			_ = inspector.submitTask(tk)
+			gotFull := inspector.isFull()
+			wantFull := maxTaskNum > 0 && n >= maxTaskNum
+			if gotFull != wantFull {
+				b.Fatalf("final isFull=%v, want %v (n=%d, maxTaskNum=%d)", gotFull, wantFull, n, maxTaskNum)
+			}
+			b.StopTimer()
+			inspector.queueTasks = NewCompactionQueue(n*2, LevelPrioritizer)
+			b.StartTimer()
 		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 150; i++ {
-			inspector.schedule()
-			_ = inspector.checkCompaction()
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
-			inspector.RemoveTasksByChannel(fmt.Sprintf("ch-%d", i%8))
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
-			_ = inspector.isFull()
-			_ = inspector.GetCompactionTasksNumBySignalID(int64(i % 10))
-			_ = inspector.HasCompactionTask(int64(i + 1))
-		}
-	}()
-
-	wg.Wait()
-	assertExecutingIndexConsistent(t, inspector)
-	assertQueueInvariants(t, inspector.queueTasks)
-
-	// Drain all remaining channels and verify scheduler pending tasks are fully cleared.
-	for i := 0; i < 8; i++ {
-		inspector.RemoveTasksByChannel(fmt.Sprintf("ch-%d", i))
 	}
-	assertExecutingIndexConsistent(t, inspector)
-	assertQueueInvariants(t, inspector.queueTasks)
-	require.Empty(t, inspector.executingTasks)
-	require.Empty(t, inspector.executingTasksByChannel)
-	require.Equal(t, 0, inspector.queueTasks.Len())
-	require.Equal(t, 0, sched.GetPendingTaskCount(taskcommon.Compaction))
+
+	b.Run("MaxTaskNum_1000", func(b *testing.B) {
+		runBurst(b, 1000, 1000)
+	})
+	b.Run("MaxTaskNum_2000", func(b *testing.B) {
+		runBurst(b, 2000, 2000)
+	})
+	b.Run("Unlimited_2000", func(b *testing.B) {
+		runBurst(b, 2000, 0)
+	})
 }

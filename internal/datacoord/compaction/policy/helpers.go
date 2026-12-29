@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -330,7 +329,7 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 		Channel:       task.GetChannel(),
 		Type:          commonpb.CompactionType(typ),
 		State:         commonpb.CompactionTaskState(task.GetState()),
-		FailureReason: ctask.SanitizeFailReason(task.GetFailReason()),
+		FailureReason: task.GetFailReason(),
 		Targets:       task.GetResultSegments(),
 	}
 }

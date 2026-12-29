@@ -68,18 +68,6 @@ type GlobalScheduler interface {
 	Stop()
 }
 
-// PendingTaskRemover allows callers to non-blockingly remove a task that has
-// not yet been dispatched to a worker, query whether a tracked task (including
-// any in-flight scheduler callback) has completely exited, and enqueue already
-// terminal DropConfirmable tasks directly for confirmed worker Drop.
-type PendingTaskRemover interface {
-	TryRemovePendingTask(taskID int64) bool
-	HasTask(taskID int64) bool
-	EnqueuePendingDrop(task Task)
-	CancelTask(taskID int64)
-	ClearPendingCancel(taskID int64)
-}
-
 // IndexRecoveryGate lets the index inspector pause capped dispatch until it
 // has restored all running builds. BeginIndexRecovery returns the release function.
 type IndexRecoveryGate interface {
@@ -87,9 +75,8 @@ type IndexRecoveryGate interface {
 }
 
 var (
-	_ GlobalScheduler    = (*globalTaskScheduler)(nil)
-	_ PendingTaskRemover = (*globalTaskScheduler)(nil)
-	_ IndexRecoveryGate  = (*globalTaskScheduler)(nil)
+	_ GlobalScheduler   = (*globalTaskScheduler)(nil)
+	_ IndexRecoveryGate = (*globalTaskScheduler)(nil)
 )
 
 type globalTaskScheduler struct {
@@ -100,12 +87,7 @@ type globalTaskScheduler struct {
 	stopped bool
 	checkWG sync.WaitGroup
 
-	mu *lock.KeyLock[int64]
-	// stateMu is a short leaf mutex serializing transitions across tasks,
-	// pendingTasks, runningTasks, localTasks, backoffs, and nextChecks.
-	// Lock order when nested: mu -> stateMu. stateMu MUST NEVER be held across
-	// worker RPCs, s.mu acquisitions, or arbitrary Task interface methods.
-	stateMu      sync.Mutex
+	mu           *lock.KeyLock[int64]
 	pendingTasks PriorityQueue
 	indexSlots   indexSlots
 	// Registration outlives Pop, fencing callbacks during the queue-to-pool handoff.
@@ -132,10 +114,6 @@ type globalTaskScheduler struct {
 	// per running task. Entries are cleared whenever the task leaves runningTasks.
 	nextChecks        *typeutil.ConcurrentMap[int64, time.Time]
 	queryPollInterval time.Duration
-	// pendingCancels records CancelTask calls that arrive before a task is
-	// enqueued (e.g. compactionInspector.LoadMeta runs before analyzeInspector.Start
-	// on DataCoord restart). Protected by stateMu.
-	pendingCancels map[int64]struct{}
 }
 
 // indexSlots counts reservations and accepted builds together. IDs are owned
@@ -202,18 +180,17 @@ type taskBackoff struct {
 	notBefore time.Time
 }
 
-// recordTaskFailureLocked schedules the next dispatch of a failed task with
+// recordTaskFailure schedules the next dispatch of a failed task with
 // exponential backoff: interval * 2^(failures-1), capped at maxInterval.
-// Caller must hold s.stateMu. Invokes ZERO methods on Task while holding stateMu.
-func (s *globalTaskScheduler) recordTaskFailureLocked(taskID int64) (int, time.Duration, bool) {
+func (s *globalTaskScheduler) recordTaskFailure(task Task) {
 	interval := paramtable.Get().DataCoordCfg.TaskRetryBackoffInterval.GetAsDuration(time.Second)
 	if interval <= 0 {
-		return 0, 0, false
+		return
 	}
 	maxInterval := paramtable.Get().DataCoordCfg.TaskRetryBackoffMaxInterval.GetAsDuration(time.Second)
 
 	failures := 1
-	if old, ok := s.backoffs.Get(taskID); ok {
+	if old, ok := s.backoffs.Get(task.GetTaskID()); ok {
 		failures = old.failures + 1
 	}
 	// cap the shift to keep the doubling far away from overflow
@@ -225,65 +202,22 @@ func (s *globalTaskScheduler) recordTaskFailureLocked(taskID int64) (int, time.D
 	if maxInterval > 0 && interval > maxInterval {
 		interval = maxInterval
 	}
-	s.backoffs.Insert(taskID, &taskBackoff{
+	s.backoffs.Insert(task.GetTaskID(), &taskBackoff{
 		failures:  failures,
 		notBefore: time.Now().Add(interval),
 	})
-	return failures, interval, true
-}
-
-func (s *globalTaskScheduler) logTaskFailure(task Task, failures int, backoff time.Duration) {
 	mlog.Info(s.ctx, "task failed on worker, backing off before retry",
-		WrapTaskLog(task, mlog.Int("failures", failures), mlog.Duration("backoff", backoff))...)
-}
-
-// recordTaskFailure schedules the next dispatch of a failed task with
-// exponential backoff: interval * 2^(failures-1), capped at maxInterval.
-func (s *globalTaskScheduler) recordTaskFailure(task Task) {
-	taskID := heapTaskID(task)
-	s.stateMu.Lock()
-	failures, backoff, recorded := s.recordTaskFailureLocked(taskID)
-	s.stateMu.Unlock()
-	if recorded {
-		s.logTaskFailure(task, failures, backoff)
-	}
-}
-
-// taskInBackoffLocked reports whether the task's next dispatch is still delayed.
-// Caller must hold s.stateMu. Invokes ZERO methods on Task while holding stateMu.
-func (s *globalTaskScheduler) taskInBackoffLocked(taskID int64) bool {
-	bo, ok := s.backoffs.Get(taskID)
-	return ok && time.Now().Before(bo.notBefore)
+		WrapTaskLog(task, mlog.Int("failures", failures), mlog.Duration("backoff", interval))...)
 }
 
 // taskInBackoff reports whether the task's next dispatch is still delayed.
 func (s *globalTaskScheduler) taskInBackoff(task Task) bool {
-	taskID := heapTaskID(task)
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return s.taskInBackoffLocked(taskID)
+	bo, ok := s.backoffs.Get(task.GetTaskID())
+	return ok && time.Now().Before(bo.notBefore)
 }
 
 // Each enqueue gets a distinct identity, even if a caller reuses its Task object.
-// taskID and taskType are cached at construction so stateMu critical sections
-// never invoke arbitrary Task interface methods.
-type scheduledTask struct {
-	Task
-	taskID   int64
-	taskType taskcommon.Type
-}
-
-func (st *scheduledTask) cachedID() int64 {
-	return st.taskID
-}
-
-func (st *scheduledTask) GetTaskID() int64 {
-	return st.taskID
-}
-
-func (st *scheduledTask) GetTaskType() taskcommon.Type {
-	return st.taskType
-}
+type scheduledTask struct{ Task }
 
 func unwrapScheduledTask(t Task) Task {
 	if wrapper, ok := t.(*scheduledTask); ok {
@@ -292,107 +226,46 @@ func unwrapScheduledTask(t Task) Task {
 	return t
 }
 
-func isTaskCanceled(t Task) bool {
-	if c, ok := unwrapScheduledTask(t).(Cancelable); ok {
-		return c.IsCanceled()
-	}
-	return false
-}
-
-func hasPendingWorkerDrop(t Task) bool {
-	if checker, ok := unwrapScheduledTask(t).(PendingWorkerDropChecker); ok {
-		return checker.HasPendingWorkerDrop()
-	}
-	return false
-}
-
-func (s *globalTaskScheduler) isActiveLocked(taskID int64, task Task) bool {
-	current, ok := s.tasks.Get(taskID)
-	return ok && current == task
-}
-
 func (s *globalTaskScheduler) Enqueue(task Task) {
-	taskID := task.GetTaskID()
 	// Repeated inspection must not wait behind an already registered task's RPC.
-	s.stateMu.Lock()
-	exists := s.tasks.Contain(taskID)
-	s.stateMu.Unlock()
-	if exists {
+	if s.tasks.Contain(task.GetTaskID()) {
 		return
 	}
-	s.mu.Lock(taskID)
-	defer s.mu.Unlock(taskID)
-	s.stateMu.Lock()
-	if s.tasks.Contain(taskID) {
-		s.stateMu.Unlock()
+	s.mu.Lock(task.GetTaskID())
+	defer s.mu.Unlock(task.GetTaskID())
+	if s.tasks.Contain(task.GetTaskID()) {
 		return
 	}
-	_, preCanceled := s.pendingCancels[taskID]
-	if preCanceled {
-		delete(s.pendingCancels, taskID)
-	}
-	s.stateMu.Unlock()
-	if preCanceled {
-		if c, ok := unwrapScheduledTask(task).(Cancelable); ok {
-			c.Cancel()
-		}
-	}
+	task = &scheduledTask{Task: task}
 	state := task.GetTaskState()
-	taskType := task.GetTaskType()
-	now := time.Now()
-	wrapped := &scheduledTask{
-		Task:     task,
-		taskID:   taskID,
-		taskType: taskType,
-	}
 	switch state {
 	case taskcommon.Init:
-		wrapped.SetTaskTime(taskcommon.TimeQueue, now)
+		task.SetTaskTime(taskcommon.TimeQueue, time.Now())
+		s.tasks.Insert(task.GetTaskID(), task)
+		s.pendingTasks.Push(task)
 	case taskcommon.InProgress, taskcommon.Retry:
-		if state == taskcommon.InProgress && taskType == taskcommon.Index {
-			s.indexSlots.reserve(taskID, true)
+		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
+			s.indexSlots.reserve(task.GetTaskID(), true)
 		}
-		wrapped.SetTaskTime(taskcommon.TimeStart, now)
+		task.SetTaskTime(taskcommon.TimeStart, time.Now())
+		s.tasks.Insert(task.GetTaskID(), task)
+		s.runningTasks.Insert(task.GetTaskID(), task)
 	}
-	s.stateMu.Lock()
-	_, lateCanceled := s.pendingCancels[taskID]
-	if lateCanceled {
-		delete(s.pendingCancels, taskID)
-	}
-	switch state {
-	case taskcommon.Init:
-		s.tasks.Insert(taskID, wrapped)
-		s.pendingTasks.Push(wrapped)
-	case taskcommon.InProgress, taskcommon.Retry:
-		// Retry tasks (including restart-recovered canceled JobStateRetry +
-		// NodeID > 0 tasks with pending worker drop) enter runningTasks directly
-		// so check() executes QueryTaskOnWorker -> idempotent Drop without
-		// consuming worker slots or re-dispatching CreateTaskOnWorker.
-		s.tasks.Insert(taskID, wrapped)
-		s.runningTasks.Insert(taskID, wrapped)
-	}
-	s.stateMu.Unlock()
-	if lateCanceled {
-		if c, ok := unwrapScheduledTask(task).(Cancelable); ok {
-			c.Cancel()
-		}
-	}
-	mlog.Info(s.ctx, "task enqueued", WrapTaskLog(wrapped)...)
+	mlog.Info(s.ctx, "task enqueued", WrapTaskLog(task)...)
 }
 
 func (s *globalTaskScheduler) GetPendingTaskCount(taskType taskcommon.Type) int {
 	return s.pendingTasks.TaskCountByType(taskType)
 }
 
-func (s *globalTaskScheduler) registeredByID(taskID int64, task Task) bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return s.isActiveLocked(taskID, task)
+func (s *globalTaskScheduler) registered(task Task) bool {
+	current, ok := s.tasks.Get(task.GetTaskID())
+	return ok && current == task
 }
 
-// removeTaskLocked clears all scheduler state for taskID.
-// Caller must hold s.stateMu.
-func (s *globalTaskScheduler) removeTaskLocked(taskID int64) {
+// External removal holds the per-task write lock. Scheduler callbacks may remove
+// their own registration while holding the read lock.
+func (s *globalTaskScheduler) removeTask(taskID int64) {
 	if task, ok := s.tasks.GetAndRemove(taskID); ok {
 		s.indexSlots.release(task)
 	}
@@ -403,147 +276,16 @@ func (s *globalTaskScheduler) removeTaskLocked(taskID int64) {
 	s.nextChecks.Remove(taskID)
 }
 
-func (s *globalTaskScheduler) removeIfActiveLocked(taskID int64, task Task) {
-	if s.isActiveLocked(taskID, task) {
-		s.removeTaskLocked(taskID)
-	}
-}
-
-func (s *globalTaskScheduler) removeTask(taskID int64) {
-	s.stateMu.Lock()
-	s.removeTaskLocked(taskID)
-	s.stateMu.Unlock()
-}
-
 func (s *globalTaskScheduler) RemoveTask(taskID int64) {
 	s.mu.Lock(taskID)
 	defer s.mu.Unlock(taskID)
 	s.removeTask(taskID)
 }
 
-// TryRemovePendingTask non-blockingly removes taskID if and only if no
-// scheduler callback holds s.mu for taskID and the task is not in runningTasks
-// or localTasks. Returns true if the task was removed before dispatch or had
-// already exited the scheduler; returns false if a callback is in flight or
-// the task is already dispatched/running.
-func (s *globalTaskScheduler) TryRemovePendingTask(taskID int64) bool {
-	if !s.mu.TryLock(taskID) {
-		return false
-	}
-	defer s.mu.Unlock(taskID)
-
-	s.stateMu.Lock()
-	if s.runningTasks.Contain(taskID) || s.localTasks.Contain(taskID) {
-		s.stateMu.Unlock()
-		return false
-	}
-	task, exists := s.tasks.Get(taskID)
-	s.stateMu.Unlock()
-	if !exists {
-		return true
-	}
-	// Never silently remove a task that still retains an unconfirmed worker
-	// assignment (e.g., AnalyzeTask whose CreateAnalyze/InProgress save failed
-	// and compensatory DropAnalyze timed out).
-	if hasPendingWorkerDrop(task) {
-		return false
-	}
-
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.runningTasks.Contain(taskID) || s.localTasks.Contain(taskID) {
-		return false
-	}
-	if !s.isActiveLocked(taskID, task) {
-		return !s.tasks.Contain(taskID)
-	}
-	s.removeTaskLocked(taskID)
-	return true
-}
-
-// HasTask reports whether taskID is still registered in the scheduler or has
-// an in-flight callback that has not yet released s.mu. When HasTask returns
-// false, no scheduler callback is accessing the task.
-// EnqueuePendingDrop registers a DropConfirmable task that has already reached
-// a post-result / terminal state (Finished or Failed) directly into runningTasks
-// so check() skips QueryTaskOnWorker and retries DropTaskOnWorkerWithError until
-// the worker confirms removal.
-func (s *globalTaskScheduler) EnqueuePendingDrop(task Task) {
-	taskID := task.GetTaskID()
-	taskType := task.GetTaskType()
-	s.stateMu.Lock()
-	exists := s.tasks.Contain(taskID)
-	s.stateMu.Unlock()
-	if exists {
-		return
-	}
-	s.mu.Lock(taskID)
-	defer s.mu.Unlock(taskID)
-	wrapped := &scheduledTask{
-		Task:     task,
-		taskID:   taskID,
-		taskType: taskType,
-	}
-	s.stateMu.Lock()
-	if s.tasks.Contain(taskID) {
-		s.stateMu.Unlock()
-		return
-	}
-	s.tasks.Insert(taskID, wrapped)
-	s.runningTasks.Insert(taskID, wrapped)
-	s.stateMu.Unlock()
-	mlog.Info(s.ctx, "task enqueued for pending worker drop", WrapTaskLog(wrapped)...)
-}
-
-func (s *globalTaskScheduler) CancelTask(taskID int64) {
-	s.stateMu.Lock()
-	t, ok := s.tasks.Get(taskID)
-	if !ok || t == nil {
-		if s.pendingCancels == nil {
-			s.pendingCancels = make(map[int64]struct{})
-		}
-		s.pendingCancels[taskID] = struct{}{}
-		s.stateMu.Unlock()
-		return
-	}
-	s.stateMu.Unlock()
-	if c, ok := unwrapScheduledTask(t).(Cancelable); ok {
-		c.Cancel()
-	}
-}
-
-func (s *globalTaskScheduler) ClearPendingCancel(taskID int64) {
-	s.stateMu.Lock()
-	delete(s.pendingCancels, taskID)
-	s.stateMu.Unlock()
-}
-
-func (s *globalTaskScheduler) HasTask(taskID int64) bool {
-	s.stateMu.Lock()
-	exists := s.tasks.Contain(taskID)
-	s.stateMu.Unlock()
-	if exists {
-		return true
-	}
-	if !s.mu.TryLock(taskID) {
-		return true
-	}
-	s.mu.Unlock(taskID)
-
-	s.stateMu.Lock()
-	exists = s.tasks.Contain(taskID)
-	s.stateMu.Unlock()
-	return exists
-}
-
 func (s *globalTaskScheduler) AbortAndRemoveTask(taskID int64) {
 	s.mu.Lock(taskID)
 	defer s.mu.Unlock(taskID)
-	s.stateMu.Lock()
-	task, ok := s.tasks.Get(taskID)
-	inLocal := s.localTasks.Contain(taskID)
-	s.stateMu.Unlock()
-	if ok && (!inLocal || hasPendingWorkerDrop(task)) {
+	if task, ok := s.tasks.Get(taskID); ok && !s.localTasks.Contain(taskID) {
 		task.DropTaskOnWorker(s.cluster)
 	}
 	s.removeTask(taskID)
@@ -724,79 +466,8 @@ func pickNodeFromHeap(slotHeap typeutil.Heap[*nodeSlotEntry], taskSlot int64) in
 	return entry.nodeID
 }
 
-func (s *globalTaskScheduler) finishCreate(taskID int64, task Task) {
-	state := task.GetTaskState()
-	if state == taskcommon.InProgress {
-		task.SetTaskTime(taskcommon.TimeStart, time.Now())
-	}
-	needsWorkerDrop := (state == taskcommon.Finished || state == taskcommon.Failed) && hasPendingWorkerDrop(task)
-	canceledRetry := state == taskcommon.Retry && isTaskCanceled(task)
-	retryWithPendingDrop := state == taskcommon.Retry && hasPendingWorkerDrop(task)
-	var (
-		failCount int
-		backoff   time.Duration
-		recorded  bool
-	)
-	s.stateMu.Lock()
-	if !s.isActiveLocked(taskID, task) {
-		s.stateMu.Unlock()
-		return
-	}
-	switch state {
-	case taskcommon.Init, taskcommon.Retry:
-		if canceledRetry || retryWithPendingDrop {
-			failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-			delay := s.queryPollInterval
-			if recorded && backoff > delay {
-				delay = backoff
-			}
-			if delay > 0 {
-				s.nextChecks.Insert(taskID, time.Now().Add(delay))
-			}
-			s.runningTasks.Insert(taskID, task)
-		} else {
-			s.indexSlots.release(task)
-			failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-			s.pendingTasks.Push(task)
-		}
-	case taskcommon.InProgress:
-		// The task was accepted by the worker and is now in flight.
-		// Any accumulated failure count is intentionally kept: reaching
-		// InProgress only means a slot happened to be free, not that the
-		// cause of earlier failures is gone. If the task fails again the
-		// backoff must keep escalating rather than restart from scratch.
-		// The entry is cleared only on a terminal state (here and in
-		// check()).
-		s.runningTasks.Insert(taskID, task)
-	case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-		if needsWorkerDrop {
-			// Safety valve: a task that reached terminal state while still
-			// holding an un-dropped worker assignment MUST go through
-			// runningTasks -> DropTaskOnWorkerWithError before unregistering.
-			s.backoffs.Remove(taskID)
-			s.nextChecks.Remove(taskID)
-			s.runningTasks.Insert(taskID, task)
-		} else {
-			// CreateTaskOnWorker can drive a task straight to a terminal
-			// state (e.g. missing meta, unhealthy segment, estimation
-			// failure). Such a task leaves the scheduler without ever
-			// entering runningTasks, so check()'s terminal-state cleanup
-			// never runs. Drop the backoff entry here; otherwise it would
-			// leak until datacoord restarts and grow without bound under
-			// the very failure storms this backoff exists to relieve.
-			s.removeTaskLocked(taskID)
-		}
-	}
-	s.stateMu.Unlock()
-	if recorded {
-		s.logTaskFailure(task, failCount, backoff)
-	}
-}
-
 func (s *globalTaskScheduler) schedule() {
-	s.stateMu.Lock()
 	pendingNum, indexes := s.pendingTasks.Counts()
-	s.stateMu.Unlock()
 	if pendingNum == 0 {
 		return
 	}
@@ -828,142 +499,31 @@ func (s *globalTaskScheduler) schedule() {
 		if task == nil {
 			break
 		}
-		taskID := heapTaskID(task)
+		taskID := task.GetTaskID()
 		s.mu.RLock(taskID)
-		if !s.registeredByID(taskID, task) {
-			s.mu.RUnlock(taskID)
+		if !s.registered(task) {
+			s.mu.RUnlock(task.GetTaskID())
 			continue
 		}
 		// Finalize removes registration before metadata cleanup. Also discard
 		// tasks that became terminal without an explicit scheduler removal.
-		state := task.GetTaskState()
-		switch state {
+		switch task.GetTaskState() {
 		case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-			needsDrop := (state == taskcommon.Finished || state == taskcommon.Failed) && hasPendingWorkerDrop(task)
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				if needsDrop {
-					s.backoffs.Remove(taskID)
-					s.nextChecks.Remove(taskID)
-					s.runningTasks.Insert(taskID, task)
-				} else {
-					s.removeTaskLocked(taskID)
-				}
-			}
-			s.stateMu.Unlock()
-			s.mu.RUnlock(taskID)
-			continue
-		}
-		// A canceled task in Retry (e.g., DataNode reported timeout while
-		// Cancel raced with QueryTaskOnWorker) still holds a worker-side result
-		// and MUST NOT be dropped without DropTaskOnWorker. Route it straight
-		// into runningTasks without consuming worker slots so check() confirms
-		// terminal state and calls DropTaskOnWorkerWithError.
-		if isTaskCanceled(task) && state == taskcommon.Retry {
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				s.backoffs.Remove(taskID)
-				s.nextChecks.Remove(taskID)
-				s.runningTasks.Insert(taskID, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.RUnlock(taskID)
+			s.removeTask(task.GetTaskID())
+			s.mu.RUnlock(task.GetTaskID())
 			continue
 		}
 		if s.taskInBackoff(task) {
 			delayed = append(delayed, task)
-			s.mu.RUnlock(taskID)
-			continue
-		}
-		// Any Retry task still retaining a pending worker drop (canceled or not)
-		// must bypass slot allocation and move straight into runningTasks so
-		// check() confirms worker Drop without stalling on 0 slots or charging
-		// nodePicker capacity.
-		if state == taskcommon.Retry && hasPendingWorkerDrop(task) {
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				s.nextChecks.Remove(taskID)
-				s.runningTasks.Insert(taskID, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.RUnlock(taskID)
-			continue
-		}
-		// Canceled Init tasks must not stall behind full worker slots; let
-		// CreateTaskOnWorker retire them (or restore runningTasks if a prior
-		// worker attempt still needs Query + Drop) without booking worker capacity.
-		if isTaskCanceled(task) && state == taskcommon.Init {
-			s.mu.RUnlock(taskID)
-			future := s.execPool.Submit(func() (struct{}, error) {
-				s.mu.RLock(taskID)
-				defer s.mu.RUnlock(taskID)
-				if !s.registeredByID(taskID, task) {
-					return struct{}{}, nil
-				}
-				switch st := task.GetTaskState(); st {
-				case taskcommon.Init:
-					task.CreateTaskOnWorker(NullNodeID, s.cluster, taskcommon.Resource{})
-					s.finishCreate(taskID, task)
-				case taskcommon.Retry:
-					s.stateMu.Lock()
-					if s.isActiveLocked(taskID, task) {
-						s.backoffs.Remove(taskID)
-						s.nextChecks.Remove(taskID)
-						s.runningTasks.Insert(taskID, task)
-					}
-					s.stateMu.Unlock()
-				default:
-					needsDrop := (st == taskcommon.Finished || st == taskcommon.Failed) && hasPendingWorkerDrop(task)
-					s.stateMu.Lock()
-					if s.isActiveLocked(taskID, task) {
-						if needsDrop {
-							s.backoffs.Remove(taskID)
-							s.nextChecks.Remove(taskID)
-							s.runningTasks.Insert(taskID, task)
-						} else {
-							s.removeTaskLocked(taskID)
-						}
-					}
-					s.stateMu.Unlock()
-				}
-				return struct{}{}, nil
-			})
-			futures = append(futures, future)
-			continue
-		}
-		if verifier, ok := unwrapScheduledTask(task).(PrevWorkerVerifier); ok && state == taskcommon.Init && verifier.HasPrevWorkerToVerify() {
-			// Verify/adopt any persisted prior worker assignment BEFORE
-			// charging nodePicker slots. Running/completed plans are adopted
-			// directly into runningTasks even under zero available slots.
-			s.stateMu.Lock()
-			launched := s.isActiveLocked(taskID, task)
-			if launched {
-				s.localTasks.Insert(taskID, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.RUnlock(taskID)
-			if launched {
-				future := s.execPool.Submit(func() (struct{}, error) {
-					s.runPrevWorkerVerify(taskID, task, verifier)
-					return struct{}{}, nil
-				})
-				futures = append(futures, future)
-			}
+			s.mu.RUnlock(task.GetTaskID())
 			continue
 		}
 		if local, ok := unwrapScheduledTask(task).(CoordinatorTask); ok && task.GetTaskState() == taskcommon.Init && local.CanCompleteOnCoordinator() {
 			// Keep ownership while completion runs, but do not await its metadata
 			// writes in this scheduling round or charge worker resources for it.
-			s.stateMu.Lock()
-			launched := s.isActiveLocked(taskID, task)
-			if launched {
-				s.localTasks.Insert(taskID, task)
-			}
-			s.stateMu.Unlock()
+			s.localTasks.Insert(taskID, task)
 			s.mu.RUnlock(taskID)
-			if launched {
-				s.completeOnCoordinator(task, local)
-			}
+			s.completeOnCoordinator(task, local)
 			continue
 		}
 		// Reserve before pricing or charging the picker. A queued Create already
@@ -978,11 +538,7 @@ func (s *globalTaskScheduler) schedule() {
 				remaining = min(remaining, 1+total-queuedIndexes)
 			}
 			if !reserved {
-				s.stateMu.Lock()
-				if s.isActiveLocked(taskID, task) {
-					s.pendingTasks.Push(task)
-				}
-				s.stateMu.Unlock()
+				s.pendingTasks.Push(task)
 				s.mu.RUnlock(taskID)
 				continue
 			}
@@ -1005,81 +561,71 @@ func (s *globalTaskScheduler) schedule() {
 		if nodeID == NullNodeID {
 			// Preserve task-ID order when capacity is insufficient. Later small
 			// tasks must not consume memory that this waiting task needs.
-			s.stateMu.Lock()
-			s.indexSlots.release(task)
-			pendingBehind := s.pendingTasks.TaskCount()
-			if s.isActiveLocked(taskID, task) {
-				s.pendingTasks.Push(task)
-			}
-			s.stateMu.Unlock()
 			mlog.RatedInfo(s.ctx, rate.Every(blockedRoundLogInterval),
 				"task does not fit any worker now, worker dispatch paused for this round",
 				WrapTaskLog(task,
 					mlog.Int64("taskSlot", taskSlot),
 					mlog.Stringer("resource", resource),
 					mlog.Float64("nodeMemoryShare", memoryShare),
-					mlog.Int("pendingBehind", pendingBehind),
+					mlog.Int("pendingBehind", s.pendingTasks.TaskCount()),
 					mlog.Any("resourceNodes", picker.remaining()))...)
+			s.indexSlots.release(task)
+			s.pendingTasks.Push(task)
 			s.mu.RUnlock(taskID)
 			blockedHead = taskID
 			indexBlocked = s.indexSlots.blocked()
 			break
 		}
-		s.mu.RUnlock(taskID)
+		s.mu.RUnlock(task.GetTaskID())
 		future := s.execPool.Submit(func() (struct{}, error) {
-			s.mu.RLock(taskID)
-			defer s.mu.RUnlock(taskID)
-			if !s.registeredByID(taskID, task) {
+			s.mu.RLock(task.GetTaskID())
+			defer s.mu.RUnlock(task.GetTaskID())
+			if !s.registered(task) {
 				return struct{}{}, nil
 			}
 			mlog.Info(s.ctx, "processing task...",
 				WrapTaskLog(task, mlog.Stringer("resource", chargedResource))...)
 			// A recovered Retry may still be running on the previous worker.
 			// Only a reset to Init authorizes a new assignment.
-			switch st := task.GetTaskState(); st {
-			case taskcommon.Init:
+			if task.GetTaskState() == taskcommon.Init {
 				task.CreateTaskOnWorker(nodeID, s.cluster, chargedResource)
-				s.finishCreate(taskID, task)
-			case taskcommon.Retry:
-				_, isDropConfirmable := unwrapScheduledTask(task).(DropConfirmable)
-				if isTaskCanceled(task) || isDropConfirmable {
-					s.stateMu.Lock()
-					if s.isActiveLocked(taskID, task) {
-						s.backoffs.Remove(taskID)
-						s.nextChecks.Remove(taskID)
-						s.runningTasks.Insert(taskID, task)
-					}
-					s.stateMu.Unlock()
-				} else {
-					s.stateMu.Lock()
-					s.removeIfActiveLocked(taskID, task)
-					s.stateMu.Unlock()
+				switch task.GetTaskState() {
+				case taskcommon.Init, taskcommon.Retry:
+					s.indexSlots.release(task)
+					s.recordTaskFailure(task)
+					s.pendingTasks.Push(task)
+				case taskcommon.InProgress:
+					// The task was accepted by the worker and is now in flight.
+					// Any accumulated failure count is intentionally kept: reaching
+					// InProgress only means a slot happened to be free, not that the
+					// cause of earlier failures is gone. If the task fails again the
+					// backoff must keep escalating rather than restart from scratch.
+					// The entry is cleared only on a terminal state (here and in
+					// check()).
+					task.SetTaskTime(taskcommon.TimeStart, time.Now())
+					s.runningTasks.Insert(task.GetTaskID(), task)
+				case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
+					// CreateTaskOnWorker can drive a task straight to a terminal
+					// state (e.g. missing meta, unhealthy segment, estimation
+					// failure). Such a task leaves the scheduler without ever
+					// entering runningTasks, so check()'s terminal-state cleanup
+					// never runs. Drop the backoff entry here; otherwise it would
+					// leak until datacoord restarts and grow without bound under
+					// the very failure storms this backoff exists to relieve.
+					s.removeTask(task.GetTaskID())
 				}
-			default:
-				needsDrop := (st == taskcommon.Finished || st == taskcommon.Failed) && hasPendingWorkerDrop(task)
-				s.stateMu.Lock()
-				if s.isActiveLocked(taskID, task) {
-					if needsDrop {
-						s.backoffs.Remove(taskID)
-						s.nextChecks.Remove(taskID)
-						s.runningTasks.Insert(taskID, task)
-					} else {
-						s.removeTaskLocked(taskID)
-					}
-				}
-				s.stateMu.Unlock()
+			} else {
+				s.removeTask(task.GetTaskID())
 			}
 			return struct{}{}, nil
 		})
 		if isIndex && future.Done() && !future.OK() {
 			// A closed pool rejects submission without invoking the callback.
 			s.mu.Lock(taskID)
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
+			if s.registered(task) {
 				s.indexSlots.release(task)
 				s.pendingTasks.Push(task)
 			}
-			s.stateMu.Unlock()
 			s.mu.Unlock(taskID)
 			break
 		}
@@ -1089,29 +635,16 @@ func (s *globalTaskScheduler) schedule() {
 		s.completeLocalTasksBehind(blockedHead, indexBlocked)
 	}
 	for _, task := range delayed {
-		taskID := heapTaskID(task)
-		s.mu.RLock(taskID)
-		if s.registeredByID(taskID, task) {
-			state := task.GetTaskState()
-			needsDrop := (state == taskcommon.Finished || state == taskcommon.Failed) && hasPendingWorkerDrop(task)
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				switch state {
-				case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-					if needsDrop {
-						s.backoffs.Remove(taskID)
-						s.nextChecks.Remove(taskID)
-						s.runningTasks.Insert(taskID, task)
-					} else {
-						s.removeTaskLocked(taskID)
-					}
-				default:
-					s.pendingTasks.Push(task)
-				}
+		s.mu.RLock(task.GetTaskID())
+		if s.registered(task) {
+			switch task.GetTaskState() {
+			case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
+				s.removeTask(task.GetTaskID())
+			default:
+				s.pendingTasks.Push(task)
 			}
-			s.stateMu.Unlock()
 		}
-		s.mu.RUnlock(taskID)
+		s.mu.RUnlock(task.GetTaskID())
 	}
 	_ = conc.AwaitAll(futures...)
 }
@@ -1138,287 +671,62 @@ func (s *globalTaskScheduler) completeLocalTasksBehind(headID int64, indexBlocke
 		} else {
 			s.mu.Lock(id)
 		}
-		s.stateMu.Lock()
 		task := s.pendingTasks.Get(id)
-		active := task != nil && s.isActiveLocked(id, task)
-		inBackoff := active && s.taskInBackoffLocked(id)
-		s.stateMu.Unlock()
-		if !active {
-			s.mu.Unlock(id)
-			continue
-		}
-		if indexBlocked && headID != 0 && task.GetTaskType() != taskcommon.Index && id <= headID {
+		if task == nil {
 			s.mu.Unlock(id)
 			continue
 		}
 		state := task.GetTaskState()
-		switch state {
-		case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-			// Terminal tasks behind a slot-blocked head must never be starved:
-			// route tasks with pending worker drops to runningTasks and
-			// unregister tasks without worker state immediately.
-			needsDrop := (state == taskcommon.Finished || state == taskcommon.Failed) && hasPendingWorkerDrop(task)
-			s.stateMu.Lock()
-			if s.isActiveLocked(id, task) {
-				s.pendingTasks.Remove(id)
-				if needsDrop {
-					s.backoffs.Remove(id)
-					s.nextChecks.Remove(id)
-					s.runningTasks.Insert(id, task)
-				} else {
-					s.removeTaskLocked(id)
-				}
-			}
-			s.stateMu.Unlock()
+		if indexBlocked && task.GetTaskType() == taskcommon.Index && (state == taskcommon.None || state == taskcommon.Finished || state == taskcommon.Failed) {
+			s.removeTask(id)
 			s.mu.Unlock(id)
-			continue
-		}
-		if isTaskCanceled(task) && state == taskcommon.Retry {
-			s.stateMu.Lock()
-			if s.isActiveLocked(id, task) {
-				s.pendingTasks.Remove(id)
-				s.backoffs.Remove(id)
-				s.nextChecks.Remove(id)
-				s.runningTasks.Insert(id, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.Unlock(id)
-			continue
-		}
-		if inBackoff {
-			s.mu.Unlock(id)
-			continue
-		}
-		if state == taskcommon.Retry && hasPendingWorkerDrop(task) {
-			s.stateMu.Lock()
-			if s.isActiveLocked(id, task) {
-				s.pendingTasks.Remove(id)
-				s.nextChecks.Remove(id)
-				s.runningTasks.Insert(id, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.Unlock(id)
-			continue
-		}
-		if isTaskCanceled(task) && state == taskcommon.Init {
-			s.stateMu.Lock()
-			launched := s.isActiveLocked(id, task)
-			if launched {
-				s.pendingTasks.Remove(id)
-			}
-			s.stateMu.Unlock()
-			s.mu.Unlock(id)
-			if launched {
-				s.retireCanceledPendingTask(id, task)
-			}
-			continue
-		}
-		if verifier, ok := unwrapScheduledTask(task).(PrevWorkerVerifier); ok && state == taskcommon.Init && verifier.HasPrevWorkerToVerify() {
-			s.stateMu.Lock()
-			launched := s.isActiveLocked(id, task)
-			if launched {
-				s.pendingTasks.Remove(id)
-				s.localTasks.Insert(id, task)
-			}
-			s.stateMu.Unlock()
-			s.mu.Unlock(id)
-			if launched {
-				s.localWG.Add(1)
-				s.execPool.Submit(func() (struct{}, error) {
-					defer s.localWG.Done()
-					s.runPrevWorkerVerify(id, task, verifier)
-					return struct{}{}, nil
-				})
-			}
 			continue
 		}
 		local, ok := unwrapScheduledTask(task).(CoordinatorTask)
-		if !ok || state != taskcommon.Init || !local.CanCompleteOnCoordinator() {
+		if !ok || state != taskcommon.Init || s.taskInBackoff(task) || !local.CanCompleteOnCoordinator() {
 			s.mu.Unlock(id)
 			continue
 		}
-		s.stateMu.Lock()
-		launched := s.isActiveLocked(id, task)
-		if launched {
-			s.pendingTasks.Remove(id)
-			s.localTasks.Insert(id, task)
-		}
-		s.stateMu.Unlock()
+		s.pendingTasks.Remove(id)
+		s.localTasks.Insert(id, task)
 		s.mu.Unlock(id)
-		if launched {
-			s.completeOnCoordinator(task, local)
-		}
+		s.completeOnCoordinator(task, local)
 	}
-}
-
-func (s *globalTaskScheduler) runPrevWorkerVerify(taskID int64, task Task, verifier PrevWorkerVerifier) {
-	s.mu.RLock(taskID)
-	defer s.mu.RUnlock(taskID)
-	s.stateMu.Lock()
-	curLocal, ok := s.localTasks.Get(taskID)
-	valid := ok && curLocal == task && s.isActiveLocked(taskID, task)
-	s.stateMu.Unlock()
-	if !valid {
-		return
-	}
-
-	var clearedReady bool
-	if task.GetTaskState() == taskcommon.Init {
-		if isTaskCanceled(task) {
-			task.CreateTaskOnWorker(NullNodeID, s.cluster, taskcommon.Resource{})
-		} else if verifier.HasPrevWorkerToVerify() {
-			clearedReady = !verifier.VerifyPrevWorker(s.cluster)
-		} else {
-			clearedReady = true
-		}
-	}
-
-	state := task.GetTaskState()
-	if state == taskcommon.InProgress {
-		task.SetTaskTime(taskcommon.TimeStart, time.Now())
-	}
-	needsWorkerDrop := (state == taskcommon.Finished || state == taskcommon.Failed) && hasPendingWorkerDrop(task)
-	canceledRetry := state == taskcommon.Retry && isTaskCanceled(task)
-	var (
-		failCount int
-		backoff   time.Duration
-		recorded  bool
-	)
-	s.stateMu.Lock()
-	if cur, exists := s.localTasks.Get(taskID); exists && cur == task {
-		s.localTasks.Remove(taskID)
-	}
-	if !s.isActiveLocked(taskID, task) {
-		s.stateMu.Unlock()
-		return
-	}
-	switch state {
-	case taskcommon.Init, taskcommon.Retry:
-		if canceledRetry {
-			s.backoffs.Remove(taskID)
-			s.nextChecks.Remove(taskID)
-			s.runningTasks.Insert(taskID, task)
-		} else {
-			if !clearedReady {
-				failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-			}
-			s.pendingTasks.Push(task)
-		}
-	case taskcommon.InProgress:
-		s.runningTasks.Insert(taskID, task)
-	case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-		if needsWorkerDrop {
-			s.backoffs.Remove(taskID)
-			s.nextChecks.Remove(taskID)
-			s.runningTasks.Insert(taskID, task)
-		} else {
-			s.removeTaskLocked(taskID)
-		}
-	}
-	s.stateMu.Unlock()
-	if recorded {
-		s.logTaskFailure(task, failCount, backoff)
-	}
-}
-
-func (s *globalTaskScheduler) retireCanceledPendingTask(taskID int64, task Task) {
-	s.localWG.Add(1)
-	s.execPool.Submit(func() (struct{}, error) {
-		defer s.localWG.Done()
-		s.mu.RLock(taskID)
-		defer s.mu.RUnlock(taskID)
-		if !s.registeredByID(taskID, task) {
-			return struct{}{}, nil
-		}
-		switch st := task.GetTaskState(); st {
-		case taskcommon.Init:
-			task.CreateTaskOnWorker(NullNodeID, s.cluster, taskcommon.Resource{})
-			s.finishCreate(taskID, task)
-		case taskcommon.Retry:
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				s.backoffs.Remove(taskID)
-				s.nextChecks.Remove(taskID)
-				s.runningTasks.Insert(taskID, task)
-			}
-			s.stateMu.Unlock()
-		default:
-			needsDrop := (st == taskcommon.Finished || st == taskcommon.Failed) && hasPendingWorkerDrop(task)
-			s.stateMu.Lock()
-			if s.isActiveLocked(taskID, task) {
-				if needsDrop {
-					s.backoffs.Remove(taskID)
-					s.nextChecks.Remove(taskID)
-					s.runningTasks.Insert(taskID, task)
-				} else {
-					s.removeTaskLocked(taskID)
-				}
-			}
-			s.stateMu.Unlock()
-		}
-		return struct{}{}, nil
-	})
 }
 
 // completeOnCoordinator owns the task until persistence finishes. Finalize and
 // AbortAndRemoveTask serialize with this callback through the per-task lock.
 func (s *globalTaskScheduler) completeOnCoordinator(task Task, local CoordinatorTask) {
-	taskID := heapTaskID(task)
 	s.localWG.Add(1)
 	s.execPool.Submit(func() (struct{}, error) {
 		defer s.localWG.Done()
+		taskID := task.GetTaskID()
 		s.mu.Lock(taskID)
 		defer s.mu.Unlock(taskID)
-		s.stateMu.Lock()
-		current, ok := s.localTasks.Get(taskID)
-		valid := ok && current == task && s.isActiveLocked(taskID, task)
-		s.stateMu.Unlock()
-		if !valid {
+		if current, ok := s.localTasks.Get(taskID); !ok || current != task {
 			return struct{}{}, nil
 		}
+		defer s.localTasks.Remove(taskID)
 		ctx, cancel := context.WithTimeout(s.ctx, paramtable.Get().DataCoordCfg.RequestTimeoutSeconds.GetAsDuration(time.Second))
 		defer cancel()
-		outcome := local.CompleteOnCoordinator(ctx, s.cluster)
-
-		var (
-			failCount int
-			backoff   time.Duration
-			recorded  bool
-		)
-		s.stateMu.Lock()
-		if curLocal, exists := s.localTasks.Get(taskID); exists && curLocal == task {
-			s.localTasks.Remove(taskID)
-		}
-		if !s.isActiveLocked(taskID, task) {
-			s.stateMu.Unlock()
-			return struct{}{}, nil
-		}
-		switch outcome {
+		switch local.CompleteOnCoordinator(ctx, s.cluster) {
 		case LocalCompleted:
-			s.removeTaskLocked(taskID)
+			s.removeTask(taskID)
 		case LocalRetry:
-			failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
+			s.recordTaskFailure(task)
 			s.pendingTasks.Push(task)
 		case LocalNeedsWorker:
 			s.pendingTasks.Push(task)
-		}
-		s.stateMu.Unlock()
-		if recorded {
-			s.logTaskFailure(task, failCount, backoff)
 		}
 		return struct{}{}, nil
 	})
 }
 
 func (s *globalTaskScheduler) check() {
-	s.stateMu.Lock()
 	if s.runningTasks.Len() <= 0 {
-		s.stateMu.Unlock()
 		return
 	}
-	tasks := s.runningTasks.Values()
-	s.stateMu.Unlock()
-	s.checkTasks(tasks)
+	s.checkTasks(s.runningTasks.Values())
 }
 
 func (s *globalTaskScheduler) checkTasks(tasks []Task) {
@@ -1430,9 +738,8 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 	now := time.Now()
 	start := 0
 	due := tasks[:0]
-	s.stateMu.Lock()
 	for _, task := range tasks {
-		id := heapTaskID(task)
+		id := task.GetTaskID()
 		if id == s.resumeCheckID {
 			start = len(due)
 		}
@@ -1441,7 +748,6 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 		}
 		due = append(due, task)
 	}
-	s.stateMu.Unlock()
 	if len(due) == 0 {
 		return
 	}
@@ -1463,7 +769,7 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 			default:
 				// A stable snapshot can otherwise let the same failing tasks
 				// monopolize every round. Still visit all other task families.
-				s.resumeCheckID = heapTaskID(task)
+				s.resumeCheckID = task.GetTaskID()
 				continue
 			}
 		}
@@ -1472,17 +778,13 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 				s.checkPublishingTask(task, publisher)
 				return struct{}{}, nil
 			}
-			taskID := heapTaskID(task)
-			s.mu.RLock(taskID)
-			defer s.mu.RUnlock(taskID)
-			if s.registeredByID(taskID, task) && !s.isStopped() {
-				state := task.GetTaskState()
-				_, canConfirmDrop := unwrapScheduledTask(task).(DropConfirmable)
-				// Terminal tasks retry worker cleanup without replaying result publication.
-				if !canConfirmDrop || (state != taskcommon.None && state != taskcommon.Finished && state != taskcommon.Failed) {
-					task.QueryTaskOnWorker(s.cluster)
-				}
-				// Stop waits for admitted queries to finish terminal cleanup.
+			s.mu.RLock(task.GetTaskID())
+			defer s.mu.RUnlock(task.GetTaskID())
+			if s.registered(task) && !s.isStopped() {
+				task.QueryTaskOnWorker(s.cluster)
+				// Already-admitted synchronous queries may have persisted a
+				// terminal state before Stop canceled the scheduler; finish
+				// terminal worker cleanup before Stop returns.
 				s.finishCheck(task)
 			}
 			return struct{}{}, nil
@@ -1493,7 +795,7 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 }
 
 func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher PublishingTask) {
-	id := heapTaskID(task)
+	id := task.GetTaskID()
 	// A previous round may still be publishing, even with a remover waiting
 	// for the same key. Neither may hold up a shared check worker.
 	if !s.mu.TryLock(id) {
@@ -1506,7 +808,7 @@ func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher Publishin
 	}
 	current, running := s.runningTasks.Get(id)
 	next, _ := s.nextChecks.Get(id)
-	if s.isStopped() || !running || current != task || !s.registeredByID(id, task) || time.Now().Before(next) {
+	if s.isStopped() || !running || current != task || !s.registered(task) || time.Now().Before(next) {
 		release()
 		return
 	}
@@ -1528,60 +830,34 @@ func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher Publishin
 }
 
 func (s *globalTaskScheduler) finishCheck(task Task) {
-	taskID := heapTaskID(task)
-	state := task.GetTaskState()
-	dropFailed := false
-	if state == taskcommon.Finished || state == taskcommon.Failed {
-		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
-		if dropConfirmable, ok := unwrapScheduledTask(task).(DropConfirmable); ok {
-			if err := dropConfirmable.DropTaskOnWorkerWithError(s.cluster); err != nil {
-				dropFailed = true
-				mlog.Warn(s.ctx, "failed to drop task on worker, keeping tracked for retry",
-					WrapTaskLog(task, mlog.Err(err))...)
-			}
-		} else {
-			task.DropTaskOnWorker(s.cluster)
+	switch state := task.GetTaskState(); state {
+	case taskcommon.None:
+		s.removeTask(task.GetTaskID())
+	case taskcommon.Init, taskcommon.Retry:
+		if s.isStopped() {
+			return
 		}
-	}
-
-	retryInRunning := state == taskcommon.Retry && (isTaskCanceled(task) || hasPendingWorkerDrop(task))
-	var (
-		failCount int
-		backoff   time.Duration
-		recorded  bool
-	)
-	s.stateMu.Lock()
-	if !s.isActiveLocked(taskID, task) {
-		s.stateMu.Unlock()
-		return
-	}
-	switch {
-	case dropFailed || retryInRunning:
-		failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-		delay := max(s.queryPollInterval, backoff)
-		if delay > 0 {
-			s.nextChecks.Insert(taskID, time.Now().Add(delay))
-		}
-	case state == taskcommon.None || state == taskcommon.Finished || state == taskcommon.Failed:
-		s.removeTaskLocked(taskID)
-	case (state == taskcommon.Init || state == taskcommon.Retry) && !s.isStopped():
+		s.recordTaskFailure(task)
 		s.indexSlots.release(task)
-		failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-		s.runningTasks.Remove(taskID)
-		s.nextChecks.Remove(taskID)
+		s.runningTasks.Remove(task.GetTaskID())
+		s.nextChecks.Remove(task.GetTaskID())
 		s.pendingTasks.Push(task)
+	case taskcommon.Finished, taskcommon.Failed:
+		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+		task.DropTaskOnWorker(s.cluster)
+		s.removeTask(task.GetTaskID())
 	default:
 		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
-			// A recovered index can resume InProgress while publication retries.
-			s.indexSlots.reserve(taskID, true)
+			// Align with the index recovery cap policy: a recovered Retry build
+			// that flips back to InProgress on a transient publication failure is
+			// counted unconditionally, allowing temporary overcommit if a
+			// concurrent schedule() already took the last slot; further index
+			// dispatches stay blocked until the tracked count falls below the cap.
+			s.indexSlots.reserve(task.GetTaskID(), true)
 		}
 		if s.queryPollInterval > 0 {
-			s.nextChecks.Insert(taskID, time.Now().Add(s.queryPollInterval))
+			s.nextChecks.Insert(task.GetTaskID(), time.Now().Add(s.queryPollInterval))
 		}
-	}
-	s.stateMu.Unlock()
-	if recorded {
-		s.logTaskFailure(task, failCount, backoff)
 	}
 }
 
@@ -1603,18 +879,13 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 	}
 
 	collectPendingMetricsFunc := func(taskID int64) {
-		s.stateMu.Lock()
 		task := s.pendingTasks.Get(taskID)
-		s.stateMu.Unlock()
 		if task == nil {
 			return
 		}
 
 		s.mu.Lock(taskID)
 		defer s.mu.Unlock(taskID)
-		if !s.registeredByID(taskID, task) {
-			return
-		}
 
 		taskType := task.GetTaskType()
 
@@ -1637,18 +908,14 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 	}
 
 	collectRunningMetricsFunc := func(task Task) {
-		taskID := heapTaskID(task)
-		s.mu.Lock(taskID)
-		defer s.mu.Unlock(taskID)
-		if !s.registeredByID(taskID, task) {
-			return
-		}
+		s.mu.Lock(task.GetTaskID())
+		defer s.mu.Unlock(task.GetTaskID())
 
 		taskType := task.GetTaskType()
 
 		runningTime := time.Since(task.GetTaskTime(taskcommon.TimeStart))
 		if runningTime > slowThreshold {
-			mlog.Warn(s.ctx, "task running time is too long", mlog.FieldTaskID(taskID),
+			mlog.Warn(s.ctx, "task running time is too long", mlog.FieldTaskID(task.GetTaskID()),
 				mlog.Int64("running time(ms)", runningTime.Milliseconds()))
 		}
 
@@ -1660,15 +927,13 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskNumByTypeAndState[taskType][task.GetTaskState().String()]++
 	}
 
-	s.stateMu.Lock()
 	taskIDs := s.pendingTasks.TaskIDs()
-	allRunningTasks := s.runningTasks.Values()
-	s.stateMu.Unlock()
 
 	for _, taskID := range taskIDs {
 		collectPendingMetricsFunc(taskID)
 	}
 
+	allRunningTasks := s.runningTasks.Values()
 	for _, task := range allRunningTasks {
 		collectRunningMetricsFunc(task)
 	}
@@ -1721,6 +986,5 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		backoffs:          typeutil.NewConcurrentMap[int64, *taskBackoff](),
 		nextChecks:        typeutil.NewConcurrentMap[int64, time.Time](),
 		queryPollInterval: taskQueryPollInterval,
-		pendingCancels:    make(map[int64]struct{}),
 	}
 }
