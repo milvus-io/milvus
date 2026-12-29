@@ -738,6 +738,9 @@ func TestTargetManager_SaveCurrentTarget_CancelAfterAcquiringSlot(t *testing.T) 
 }
 
 func TestTargetManager_SaveCurrentTarget_CancelWhileWritersBusy(t *testing.T) {
+	// Exercise the cap even when the test runner has few CPUs.
+	previous := runtime.GOMAXPROCS(24)
+	defer runtime.GOMAXPROCS(previous)
 	synctest.Test(t, func(t *testing.T) {
 		base, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -746,7 +749,7 @@ func TestTargetManager_SaveCurrentTarget_CancelWhileWritersBusy(t *testing.T) {
 			return base.Err()
 		}).Build()
 		defer check.UnPatch()
-		writers := runtime.GOMAXPROCS(0) * 2
+		const writers = 32
 		mgr := newManagerWithCurrentTargets((writers+2)*16 + 1)
 		release := make(chan struct{})
 		save := mockey.Mock((*fakeSaveTargetCatalog).SaveCollectionTargets).To(

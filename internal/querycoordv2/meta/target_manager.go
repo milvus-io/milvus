@@ -543,7 +543,9 @@ func (mgr *TargetManager) SaveCurrentTarget(ctx context.Context, catalog metasto
 
 	const batchSize = 16
 	type task = typeutil.Pair[int64, *querypb.CollectionTarget]
-	sem := make(chan struct{}, max(runtime.GOMAXPROCS(0)*2, 1))
+	// Allow KV writes to overlap compression, but bound the number of
+	// batches retained by writers even on high-core hosts.
+	sem := make(chan struct{}, min(runtime.GOMAXPROCS(0)*2, 32))
 	var wg sync.WaitGroup
 	submit := func(tasks []task) bool {
 		select {
