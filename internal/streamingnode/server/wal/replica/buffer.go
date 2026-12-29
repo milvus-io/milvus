@@ -64,6 +64,7 @@ type Buffer struct {
 	l1From                     uint64
 	maxBytes, memoryBytes      int64
 	tail                       []message.ImmutableMessage
+	tailClasses                []MessageClass // Parallel to tail, computed before taking mu.
 	closed                     bool
 	changed                    chan struct{}
 	floorChanged               chan struct{}
@@ -103,14 +104,16 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	b.writerMu.Lock()
 	defer b.writerMu.Unlock()
+	classes := classifyBatch(batch)
 	b.mu.Lock()
 	if b.closed || through <= b.through {
 		b.mu.Unlock()
 		return
 	}
-	for _, msg := range batch {
+	for i, msg := range batch {
 		if msg.TimeTick() > b.through {
 			b.tail = append(b.tail, msg)
+			b.tailClasses = append(b.tailClasses, classes[i])
 			b.memoryBytes += messageBytes(msg)
 		}
 	}
@@ -147,9 +150,10 @@ func (b *Buffer) spillLocked(limit uint64) {
 		size += messageBytes(b.tail[n])
 		n++
 	}
-	batch := spillBatch{after: b.l1From, messages: b.tail[:n], size: size}
+	batch := spillBatch{after: b.l1From, messages: b.tail[:n], classes: b.tailClassRangeLocked(0, n), size: size}
 	if d.queue != nil && len(d.flushing) < cap(d.queue) {
 		batch.messages = slices.Clone(batch.messages)
+		batch.classes = slices.Clone(batch.classes)
 		d.flushing = append(d.flushing, batch)
 		d.pending.Add(1)
 		d.queue <- batch
@@ -268,15 +272,25 @@ func (b *Buffer) truncateLocked() {
 	}
 }
 
+func (b *Buffer) tailClassRangeLocked(start, end int) []MessageClass {
+	if len(b.tailClasses) != len(b.tail) {
+		return nil
+	}
+	return b.tailClasses[start:end]
+}
+
 func (b *Buffer) releaseLocked(through uint64) {
 	b.l1From = max(b.l1From, through)
-	for len(b.tail) > 0 && b.tail[0].TimeTick() <= through {
-		b.memoryBytes -= messageBytes(b.tail[0])
-		b.tail[0] = nil
-		b.tail = b.tail[1:]
+	n := 0
+	for n < len(b.tail) && b.tail[n].TimeTick() <= through {
+		b.memoryBytes -= messageBytes(b.tail[n])
+		b.tail[n] = nil
+		n++
 	}
+	b.tailClasses = b.tailClassRangeLocked(n, len(b.tail))
+	b.tail = b.tail[n:]
 	if len(b.tail) == 0 {
-		b.tail = nil
+		b.tail, b.tailClasses = nil, nil
 	}
 }
 
@@ -325,7 +339,7 @@ func (b *Buffer) Close() {
 	for _, m := range b.tail {
 		b.memoryBytes -= messageBytes(m)
 	}
-	b.tail = nil
+	b.tail, b.tailClasses = nil, nil
 	b.pruneAndUnlock()
 	releasePins(pinned)
 	if b.disk.dir != "" {

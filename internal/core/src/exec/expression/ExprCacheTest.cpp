@@ -41,6 +41,7 @@
 #include "cachinglayer/Metrics.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/ValueOp.h"
 #include "exec/expression/CacheCompressor.h"
 #include "exec/expression/DiskSlotFile.h"

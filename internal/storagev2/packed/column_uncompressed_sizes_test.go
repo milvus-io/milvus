@@ -209,11 +209,15 @@ func TestLoadManifestColumnUncompressedSizesForSchemaEvolution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := manifestTestStorageConfig(t)
+			var props map[string]string
+			if tc.stats != "" {
+				props = map[string]string{columnUncompressedSizesProperty: tc.stats}
+			}
 			pointer, err := CommitManifestUpdates(MarshalManifestPath(filepath.Join(cfg.RootPath, "segment"), ManifestEarliest), cfg, &ManifestUpdates{
 				ColumnGroups: []ColumnGroupEntry{{
 					Columns: []string{"100", "105", "107", tc.extraColumn}, Format: "parquet",
 					Files: []ColumnGroupFileEntry{{
-						Path: "data", EndIndex: 3, Properties: map[string]string{columnUncompressedSizesProperty: tc.stats},
+						Path: "data", EndIndex: 3, Properties: props,
 					}},
 				}},
 			})
@@ -514,10 +518,11 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 	}}
 
 	for _, tc := range []struct {
-		name     string
-		lobs     []LobFileInfo
-		want     map[int64]uint64
-		complete bool
+		name          string
+		lobs          []LobFileInfo
+		want          map[int64]uint64
+		complete      bool
+		wantCommitErr string
 	}{
 		{
 			name:     "all inline text without lob files",
@@ -549,8 +554,9 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 				{Path: "lobs/101/_data/f1.vortex", FieldID: 101, TotalRows: 10, ValidRows: 10, FileSizeBytes: 4000, TotalBytes: 100000},
 				{Path: "lobs/101/_data/f1.vortex", FieldID: 101, TotalRows: 10, ValidRows: 10, FileSizeBytes: 4000, TotalBytes: 200000},
 			},
-			want:     map[int64]uint64{100: 24, 102: 48, 103: 0},
-			complete: true,
+			want:          map[int64]uint64{100: 24, 102: 48, 103: 0},
+			complete:      true,
+			wantCommitErr: "Conflicting LOB total_bytes",
 		},
 		{
 			name: "legacy lob entry fails closed for text field only",
@@ -583,6 +589,24 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 					lobs[i] = lob
 				}
 				pointer, err = AddLobFilesToTransaction(pointer, cfg, lobs)
+				if tc.wantCommitErr != "" {
+					require.ErrorContains(t, err, tc.wantCommitErr)
+					// Also verify read-side fail-closed handling for legacy manifests
+					// that already contain conflicting LOB entries.
+					groups := []ColumnGroupEntry{{
+						Columns: []string{"100", "101", "102"}, Format: "parquet",
+						Files: []ColumnGroupFileEntry{{
+							Path: "data.parquet", EndIndex: 3,
+							Properties: map[string]string{columnUncompressedSizesProperty: `{"100":24,"101":72,"102":48}`},
+						}},
+					}}
+					withSyntheticLoonManifest(groups, lobs, syntheticLobOptions{}, func(m *LoadManifest) {
+						sizes, complete := m.FieldUncompressedSizes(schema, 3)
+						require.Equal(t, tc.want, sizes)
+						require.Equal(t, tc.complete, complete)
+					})
+					return
+				}
 				require.NoError(t, err)
 			}
 			manifest, err := OpenLoadManifest(t.Context(), pointer, cfg)

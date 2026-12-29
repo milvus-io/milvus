@@ -4,6 +4,7 @@ use crate::error::{Result, TantivyBindingError};
 use once_cell::sync::Lazy;
 use serde_json as json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 static GLOBAL_OPTIONS: Lazy<RuntimeOption> = Lazy::new(RuntimeOption::new);
@@ -14,6 +15,10 @@ pub fn set_options(params: &String) -> Result<()> {
 
 pub fn get_options(key: &str) -> Option<json::Value> {
     GLOBAL_OPTIONS.get(key)
+}
+
+pub(crate) fn empty_on_error() -> bool {
+    GLOBAL_OPTIONS.empty_on_error.load(Ordering::Relaxed)
 }
 
 pub fn get_lindera_download_url(kind: &str) -> Option<Vec<String>> {
@@ -27,18 +32,25 @@ pub(super) fn get_global_resource_info() -> Arc<ResourceInfo> {
 // analyzer options
 struct RuntimeOption {
     inner: RwLock<RuntimeOptionInner>,
+    // Read once per input, including on existing indexing workers. The flag
+    // is independent of the dictionary and resource maps.
+    empty_on_error: AtomicBool,
 }
 
 impl RuntimeOption {
     fn new() -> Self {
         return RuntimeOption {
             inner: RwLock::new(RuntimeOptionInner::new()),
+            empty_on_error: AtomicBool::new(false),
         };
     }
 
     fn set_json(&self, json_params: &String) -> Result<()> {
         let mut w = self.inner.write().unwrap();
-        w.set_json(json_params)
+        if let Some(empty) = w.set_json(json_params)? {
+            self.empty_on_error.store(empty, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn get(&self, key: &str) -> Option<json::Value> {
@@ -67,7 +79,7 @@ impl RuntimeOptionInner {
         }
     }
 
-    fn set_json(&mut self, json_params: &String) -> Result<()> {
+    fn set_json(&mut self, json_params: &str) -> Result<Option<bool>> {
         let v = json::from_str::<json::Value>(json_params)
             .map_err(|e| TantivyBindingError::JsonError(e))?;
 
@@ -75,11 +87,27 @@ impl RuntimeOptionInner {
             "analyzer params should be json map".to_string(),
         ))?;
 
+        // Resource updates omit on_error. Publish a new policy only after
+        // validating the complete update, keeping the last good value on error.
+        let empty = match m.get("on_error") {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some("panic") => Some(false),
+                Some("empty") => Some(true),
+                _ => {
+                    return Err(TantivyBindingError::InvalidArgument(
+                        "function.analyzer.on_error must be panic or empty".into(),
+                    ))
+                }
+            },
+        };
         for (key, value) in m.to_owned() {
-            self.set(key, value)?;
+            if key != "on_error" {
+                self.set(key, value)?;
+            }
         }
 
-        return Ok(());
+        Ok(empty)
     }
 
     fn set(&mut self, key: String, value: json::Value) -> Result<()> {
@@ -118,5 +146,26 @@ impl RuntimeOptionInner {
 
         self.params.insert(key, value);
         return Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyzer_on_error_defaults_to_panic_and_survives_resource_updates() {
+        let runtime = RuntimeOption::new();
+        let empty = || runtime.empty_on_error.load(Ordering::Relaxed);
+        let update = |params: json::Value| runtime.set_json(&params.to_string());
+        assert!(!empty());
+        update(json::json!({"on_error":"empty"})).unwrap();
+        assert!(empty());
+        update(json::json!({"resource_map":{"terms":42}})).unwrap();
+        assert!(empty());
+        assert!(update(json::json!({"on_error":"panic","resource_map":null})).is_err());
+        assert!(empty());
+        update(json::json!({"on_error":"panic"})).unwrap();
+        assert!(!empty());
     }
 }

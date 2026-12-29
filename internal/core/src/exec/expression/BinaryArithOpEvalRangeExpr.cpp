@@ -36,6 +36,7 @@
 #include "fmt/core.h"
 
 #include "opentelemetry/trace/span.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 class SkipIndex;

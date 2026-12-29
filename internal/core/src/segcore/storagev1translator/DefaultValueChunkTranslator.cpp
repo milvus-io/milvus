@@ -27,6 +27,7 @@
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
 #include "folly/coro/BlockingWait.h"

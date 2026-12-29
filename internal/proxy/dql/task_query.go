@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -1734,74 +1733,7 @@ func queryChunkAppendBytes(chunk *internalpb.RetrieveResults, rowCount int) (uni
 			size += computedSize.RowSize(int64(row))
 		}
 	}
-	rows := int64(rowCount)
-	for _, fieldData := range chunk.GetFieldsData() {
-		switch fieldType := fieldData.GetField().(type) {
-		case *schemapb.FieldData_Scalars:
-			switch fieldType.Scalars.GetData().(type) {
-			case *schemapb.ScalarField_BoolData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(false))
-			case *schemapb.ScalarField_IntData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(int32(0)))
-			case *schemapb.ScalarField_LongData, *schemapb.ScalarField_TimestamptzData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(int64(0)))
-			case *schemapb.ScalarField_FloatData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(float32(0)))
-			case *schemapb.ScalarField_DoubleData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(float64(0)))
-			case *schemapb.ScalarField_StringData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof(""))
-			case *schemapb.ScalarField_ArrayData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
-			case *schemapb.ScalarField_JsonData, *schemapb.ScalarField_GeometryData, *schemapb.ScalarField_BytesData, *schemapb.ScalarField_MolData:
-				/* #nosec G103 */
-				size += rows * int64(unsafe.Sizeof([]byte(nil)))
-			}
-		case *schemapb.FieldData_Vectors:
-			valid := typeutil.GetFieldDataValidData(fieldData)
-			validRows := rows
-			if len(valid) > 0 {
-				validRows = 0
-				for i := 0; i < rowCount && i < len(valid); i++ {
-					if valid[i] {
-						validRows++
-					}
-				}
-			}
-			switch srcVector := fieldType.Vectors.GetData().(type) {
-			case *schemapb.VectorField_BinaryVector, *schemapb.VectorField_Float16Vector, *schemapb.VectorField_Bfloat16Vector, *schemapb.VectorField_Int8Vector:
-				/* #nosec G103 */
-				size += validRows * int64(unsafe.Sizeof([]byte(nil)))
-			case *schemapb.VectorField_FloatVector:
-				/* #nosec G103 */
-				size += validRows * int64(unsafe.Sizeof([]float32(nil)))
-			case *schemapb.VectorField_SparseFloatVector:
-				contents := srcVector.SparseFloatVector.GetContents()
-				if typeutil.IsCompactNullableVectorFieldData(fieldData) {
-					for _, row := range contents {
-						if typeutil.SparseFloatRowDim(row) > 0 {
-							size += int64(len(row))
-						}
-					}
-				} else {
-					for i := 0; i < rowCount && i < len(contents); i++ {
-						if len(valid) == 0 || (i < len(valid) && valid[i]) {
-							if typeutil.SparseFloatRowDim(contents[i]) > 0 {
-								size += int64(len(contents[i]))
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	size += typeutil.CalcFieldDataPayloadSize(chunk.GetFieldsData()...)
 	return units, size
 }
 

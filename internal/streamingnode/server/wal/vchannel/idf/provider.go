@@ -111,6 +111,7 @@ type Runtime struct {
 	cond                        *sync.Cond
 	refresh                     *schemaRefresh
 	fields                      map[fieldKey]*fieldResource
+	bindings                    map[bindingKey]*resolvedBinding
 	minDataVersion              qviews.DataVersion
 	minRequiredStreamingVersion int64
 	sealCoverageKnown           bool
@@ -145,6 +146,7 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	r.sealCoverageKnown = view.SyncShardAssignments != nil
 	r.appliedSealedVersion = view.RequiredStreamingVersion
 	r.fields = make(map[fieldKey]*fieldResource)
+	r.bindings = make(map[bindingKey]*resolvedBinding)
 	return nil
 }
 
@@ -281,6 +283,7 @@ func (r *Runtime) Close() {
 	}
 	fields := r.fields
 	r.fields = nil
+	r.bindings = nil
 	r.mu.Unlock()
 	for _, field := range fields {
 		if field.oracle != nil {

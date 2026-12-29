@@ -20,7 +20,7 @@
 #include <memory>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 #include "expr/ITypeExpr.h"
 

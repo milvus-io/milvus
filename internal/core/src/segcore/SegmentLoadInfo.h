@@ -29,7 +29,7 @@
 #include "NamedType/underlying_functionalities.hpp"
 #include "common/Schema.h"
 #include "common/LoadInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/protobuf_utils.h"
 #include "index/LoadResource.h"
 #include "index/Meta.h"

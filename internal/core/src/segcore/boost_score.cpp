@@ -30,6 +30,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Expr.h"
 #include "futures/Executor.h"

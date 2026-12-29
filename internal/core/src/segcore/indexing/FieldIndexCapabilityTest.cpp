@@ -165,6 +165,30 @@ TEST(IndexIdentityTest, IndexKeyIncludesKindAndField) {
     EXPECT_EQ(keys.size(), 3);
 }
 
+// Both eager and lazy entries must preserve the incompatibility flag without disabling predicate support.
+TEST(IndexInventoryTest,
+     PreservesJsonValidityIncompatibilityForEagerAndLazyEntries) {
+    IndexInventory inventory;
+    auto eager = TestEntry(FieldId(10), 1);
+    eager.incompatible_json_projection_validity = true;
+    inventory.Register(
+        std::make_shared<IndexInventory::Entry>(eager, TestSlot("eager-json")));
+    auto lazy = TestEntry(FieldId(10), 2);
+    inventory.Register(LazyEntry(lazy, [lazy](OpContext*) {
+        return IndexInventory::ResolvedData{lazy.family,
+                                            lazy.value_type,
+                                            lazy.caps,
+                                            TestSlot("lazy-json"),
+                                            true};
+    }));
+    const auto capability = inventory.ResolveCapability(nullptr, FieldId(10));
+    ASSERT_EQ(capability.entries().size(), 2);
+    for (const auto& entry : capability.entries()) {
+        EXPECT_TRUE(entry.incompatible_json_projection_validity);
+        EXPECT_TRUE(entry.caps.predicate);
+    }
+}
+
 TEST(IndexInventoryTest, LifecycleReadsDoNotResolveLazyEntry) {
     IndexInventory inventory;
     const auto entry = TestEntry();

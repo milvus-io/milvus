@@ -179,7 +179,7 @@ schema.
 |---|---|---|
 | `field_types` | MixCoord | collections with at least one user field of this `DataType`. Fields the server adds to every collection (RowID, Timestamp, the namespace field) are not counted, or every collection would report as an Int64 user |
 | `index_types` | MixCoord | collections with at least one index of this `index_type` (vector and scalar share the namespace, as in `model.Index`) |
-| `metric_types` | MixCoord | collections with at least one index of this `metric_type` |
+| `metric_types` | MixCoord | collections with at least one index of this `metric_type`; a value the code does not recognize counts as `_other` |
 | `functions` | MixCoord | collections with at least one `FunctionSchema` of this `FunctionType` |
 | `providers` | MixCoord | collections with at least one embedding or rerank function of this provider |
 | `declared` | MixCoord | collections for which a hand-written predicate holds (e.g. `is_partition_key`) |
@@ -234,7 +234,7 @@ Rules that apply across groups:
 | Port | Proxy management port (9091) |
 | Response | `FeatureUsageReport` serialized as JSON |
 | Registration | `internal/http` `Register(&Handler{...})`, alongside the other `/management/*` routes in `internal/http/router.go` |
-| Gate | `common.security.featureUsageEnabled`, default `false` |
+| Gate | `common.security.featureUsageEnabled`, default `true` |
 | Auth | HTTP Basic Auth as `root`, always: `internal/http.CheckRootAuth`, the root check of the management plane (#52580), with its cached root credential |
 
 The endpoint is registered on Proxy only, like the other `/management/*` routes. Every one of those routes
@@ -250,13 +250,14 @@ it goes through the root credential cache and the concurrency limits #52580 adde
 
 | Key | Default | Meaning |
 |---|---|---|
-| `common.security.featureUsageEnabled` | `false` | registers the HTTP endpoint |
+| `common.security.featureUsageEnabled` | `true` | registers the HTTP endpoint; `false` leaves the route unregistered (404) |
 | `common.featureUsage.countersEnabled` | `true` | enables the request counters on every role that has them (the Proxy request path, including the execution features it asks the QueryNodes to return, and DataCoord task creation). Read once at component start. When `false` the hooks return on their first line: no parameter scan, no expression walk and no JSON decode; the counters read back as zero and the node reports `counters_enabled=false` |
 
 The two keys are independent. `featureUsageEnabled` only decides whether the report can be read;
-`countersEnabled` decides whether the request path pays for counting. With the defaults the endpoint is
-off and the counters are on, so every deployment pays the request-path cost in "Cost summary" whether or
-not anyone reads the report.
+`countersEnabled` decides whether the request path pays for counting. Both default to on: every
+deployment pays the request-path cost in "Cost summary", and the report can be read with the root
+password without a restart. The endpoint was off by default until the collector needed it on every
+production instance (see D10).
 
 No metrics and no log lines are added.
 
@@ -315,13 +316,20 @@ added; the last two rest on lists kept in code.
 
 1. **Enum walk.** `field_types`, `functions`: iterate `schemapb.DataType` / `schemapb.FunctionType`,
    count collections per value. A new enum value is counted the day it lands.
-2. **Open-value count.** `index_types`, `metric_types`: count the values that actually occur in index
-   meta. These sets are validated on write (`indexparamcheck`), so only legal values reach the metadata
-   and the output stays inside a code-defined set. A new index type from a Knowhere upgrade appears
-   without any Milvus-side change.
+2. **Open-value count.** `index_types`: count the values that actually occur in index meta. The index
+   type of every index, vector or scalar, is resolved to a registered checker on write
+   (`indexparamcheck`), so only legal values reach the metadata and the output stays inside a
+   code-defined set. A new index type from a Knowhere upgrade appears without any Milvus-side change.
 3. **Counts against a fixed list.**
    - `properties`, `database_properties`, `field_params`, `index_params`: count the keys that occur, name
      them if they are on the official-key allowlist, fold the rest into `_custom`.
+   - `metric_types`: the `metric_type` of an index, named if it is one of the metric types the
+     create-index path accepts on a vector field (listed in `internal/featureusage/static.go`), else
+     folded into `_other`. A vector index has the value checked on write. A scalar index does not: the
+     key is stored with whatever value the request carried, so an unchecked value must not reach the
+     report. A new metric type appears as `_other` until it is added to the list;
+     `TestVectorMetricsAreKnownFeatureMetricTypes` in `internal/util/indexparamcheck` fails when the
+     create-index lists gain a value the report does not know.
    - `providers`: the provider of an embedding function, named if it is one of the 13 providers the code
      knows (listed in `internal/featureusage/static.go`), else folded into `_other`. The provider is a
      free string in the function params, so an unknown value must not reach the report; a new provider
@@ -593,7 +601,8 @@ sets defined in code.
 | Property values (`cipher.key`, `cipher.ezID`, TTL seconds, resource group names) | yes | never emitted; booleans are the only values reported, as `key=true` / `key=false` |
 | Embedding and rerank model names, endpoints, credentials in function params | yes | never emitted |
 | Property / type-param / index-param **keys** | partly — official keys are constants, users may set arbitrary keys | official keys emitted verbatim; others folded into `_custom` |
-| Index type, metric type | no — validated by `indexparamcheck` | emitted |
+| Index type | no — validated by `indexparamcheck` | emitted |
+| Metric type | partly — checked on a vector index, stored unchecked on a scalar index | named if on the code's metric type list, else folded into `_other` |
 | Embedding / rerank provider | partly — a string in the function params, validated for embedding functions on creation | named if on the code's provider list, else folded into `_other` |
 | Field type, function type, consistency level, highlight type | no — enums | emitted |
 | Expression feature names | no — fixed by the counter table | emitted |
@@ -779,7 +788,7 @@ mechanism handles both.
 | Entry | Group | Source | Note |
 |---|---|---|---|
 | every `index_type` that occurs | `index_types` | open value | vector (`HNSW`, `IVF_*`, `DISKANN`, `SCANN`, `SPARSE_*`, `GPU_*`, RaBitQ, MinHash LSH, ...) and scalar (`INVERTED`, `BITMAP`, `HYBRID`, `NGRAM`, `RTREE`, `TRIE`, `STL_SORT`) in one namespace, `AUTOINDEX` included |
-| every `metric_type` that occurs | `metric_types` | open value | 2.6 has 14 values incl. the `MAX_SIM_*` family; master adds `MAX_SIM_L2` |
+| every recognized `metric_type` that occurs, `_other` for the rest | `metric_types` | fixed list | 2.6 has 14 values incl. the `MAX_SIM_*` family; master adds `MAX_SIM_L2` |
 | every official key in `UserIndexParams` | `index_params` | fixed list | includes `refine`, `refine_type`, `sq_type`, `nbits`, `drop_ratio_build`, `inverted_index_algo`, `hybrid_low_cardinality_index_type`, `bitmap_cardinality_limit`, `json_cast_type`, `json_path`, `json_cast_function`, `mmap.enabled`, `index.nonEncoding`, `indexoffsetcache.enabled`, and the scalar index parameters `min_gram` / `max_gram` (NGRAM) and `fm_sa_sample_rate` / `fm_block_bytes` (FMINDEX). Keys that only exist as Knowhere parameters are still counted: they are keys, not values. A key the allowlist does not have is reported as `_custom`; the local verification run found the NGRAM parameters missing that way, and `TestScalarIndexParamsAreOfficialFeatureKeys` in `internal/util/indexparamcheck` now keeps the scalar index parameters defined there on the list. **Note:** with `AUTOINDEX`, `refine` / `sq_type` are chosen server-side and do not appear in user params |
 | `autoindex` | `declared` | predicate | `model.Index.IsAutoIndex`, which the Proxy sets for scalar fields, **or** `AUTOINDEX` as the user index type, which is how a vector field built with AUTOINDEX (or with no `index_type`) is stored while the resolved type goes to `IndexParams` |
 | `external_collection` | `declared` | predicate | `model.Collection.ExternalSource` is set; the source is stored outside the properties and is never named |
@@ -995,7 +1004,7 @@ for which of them were also exercised end to end.
 | `partition_names` | non-empty | no — broadly used, no information |
 | `limit` (search) | — | yes, as a distribution; see "Search shape" below |
 | `offset` / `round_decimal` | — | no — basic paging |
-| `query_aggregation=count` / `sum` / `min` / `max` / `avg` | the aggregation operators a query's output fields resolve to, once each | yes — `avg` reaches the Proxy as a sum and a count sharing the name `avg(x)`, so the operator is read back from that name and an `avg` does not also count as `sum` and `count` |
+| `query_aggregation=count` / `sum` / `min` / `max` / `avg` / `percentile` / `variance` / `stddev` | the aggregation operators a query's output fields resolve to, once each | yes — `avg` reaches the Proxy as a sum and a count sharing the name `avg(x)`, so the operator is read back from that name and an `avg` does not also count as `sum` and `count` |
 | `order_by` (query) | `order_by_fields` key present in the query params | yes |
 | `order_by_fields` (search) | `order_by_fields` key present in the search params | yes |
 | `search_aggregation` | `SearchRequest.search_aggregation` set | yes |
@@ -1071,6 +1080,7 @@ the two together with `index_types`.
 | `file_resource=add` | `AddFileResource` | yes |
 | `running_requests=list` / `running_requests=cancel` | `ListRunningRequests`, `CancelRequests` | yes |
 | `truncate_collection` | `TruncateCollection` | yes |
+| `execute_dql` | one `ExecuteDQL` batch, over gRPC or the RESTful API, however many operations it carries. Each Search in the batch also moves the search counters. Counted in `Proxy.RunExecuteDQL`, which both entries call after their own checks on the batch: a call the gRPC or RESTful entry rejects first (an empty batch, one over the size limit, an invalid `timeoutMs`, an operation other than Search, or the RESTful entry's queue-full `429`) is not counted | yes |
 | `schema_change=add_field` / `alter_schema` / `alter_function` | `AddCollectionField` and `AddCollectionStructField`; `AlterCollectionSchema`; `AlterCollectionFunction` | yes |
 
 Every other request counter names an option inside a request. These name a call, and they exist
@@ -1304,7 +1314,7 @@ request already parsed and allocates nothing. A task that does not count pays a 
 ## Rollout
 
 1. Land P0 with `common.security.featureUsageEnabled=false`: the endpoint does not exist and nothing can
-   read the report. The counters are a separate default, `common.featureUsage.countersEnabled=true`, so
+   read the report. (The default became `true` later, see D10.) The counters are a separate default, `common.featureUsage.countersEnabled=true`, so
    the request and execution hooks run in every deployment from this release on; their per-request cost
    is in "Cost summary" (under a microsecond per search, with no allocation unless the legacy
    `norm_score` key is present).
@@ -1379,8 +1389,8 @@ move only when `PreExecute` accepted it (see "Counting rules"), which one of the
   because it follows the `ARRAY_APPEND` upsert on the same key; its `field_ops` counter had moved anyway.)
 
 **Gate and auth**, on the management port: no credentials `401`; wrong root password `401`; root `200`.
-Restarted without `common.security.featureUsageEnabled`, the same request returns `404`: the route does not
-exist.
+Restarted without `common.security.featureUsageEnabled` (the default was `false` when this was run; it
+now takes an explicit `false`), the same request returns `404`: the route does not exist.
 
 **Report.** `build_version=feat-feature-usage-report-20261014-aae7ffe2f4` (the PR head), `deploy_mode=STANDALONE`, three nodes, all
 `reachable=true`. Non-zero entries:
@@ -1634,12 +1644,20 @@ parses `common.go` and fails when a dotted key constant (the shape every collect
 has) is missing from it. A new key that is not dotted, such as an index parameter, reports as `_custom`
 until it is added; that is the safe direction, since `_custom` never carries a user string.
 
-### D10. Off by default, root Basic Auth, Proxy only
+### D10. On by default, root Basic Auth, Proxy only
 
-The endpoint is gated twice: it is registered only when `common.security.featureUsageEnabled` is on, and
-it always requires root Basic Auth through `CheckRootAuth`, the management-plane root check from #52580,
-whether or not `common.security.adminAuthEnabled` gates the rest of the port. Default-on would need an assessment of whether root Basic Auth is sufficient exposure for a
-report that, while sanitized, describes an instance's shape.
+The endpoint is gated twice: it is registered unless `common.security.featureUsageEnabled` is set to
+`false`, and it always requires root Basic Auth through `CheckRootAuth`, the management-plane root check
+from #52580, whether or not `common.security.adminAuthEnabled` gates the rest of the port.
+
+It first shipped off by default. The default is now on because the report is meant to be collected from
+every production instance, and a default of off made that a per-instance configuration change and a
+restart. The exposure this adds is bounded by what was already true of the port: the other
+`/management/*` routes are served without any authentication unless `adminAuthEnabled` is on, and this
+one asks for the root password in every configuration. The report carries no user string (see
+"Sanitization"). One case is worth knowing: an instance that never changed the initial root password
+serves the report to anyone who can reach the management port and knows that password. An operator who
+does not want the route sets the key to `false`.
 
 ### D11. No per-collection breakdown
 

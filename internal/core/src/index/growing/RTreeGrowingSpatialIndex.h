@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/scalar/spatial/RTreeEngine.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"

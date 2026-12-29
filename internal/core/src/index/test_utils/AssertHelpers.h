@@ -98,7 +98,7 @@ ExpectedNulls(const ScalarTestData<T>& data) {
     TargetBitmap result(data.values.size(), false);
     if constexpr (std::is_same_v<T, JsonProjectedString>) {
         for (size_t i = 0; i < data.values.size(); ++i) {
-            if (data.values[i].state == JsonProjectedStringState::FieldNull) {
+            if (data.values[i].state != JsonProjectedStringState::Value) {
                 result.set(i);
             }
         }

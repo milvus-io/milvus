@@ -364,6 +364,46 @@ mod tests {
     }
 
     #[test]
+    fn test_phrase_match_pinyin_syllable_positions() {
+        let pinyin = r#"{"tokenizer": "standard",
+            "filter": [{"type": "pinyin", "keep_original": false}]}"#;
+        let dir = TempDir::new().unwrap();
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            dir.path().to_str().unwrap(),
+            "pinyin_positions",
+            pinyin,
+            "",
+            1,
+            50_000_000,
+            false,
+            false,
+            TantivyIndexVersion::default_version(),
+        )
+        .unwrap();
+        let texts = ["四十四", "四十", "哈哈哈", "哈哈", "六 八", "六七 八"];
+        for (row, text) in texts.iter().enumerate() {
+            writer.add(*text, Some(row as i64)).unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = writer.create_reader(set_bitset).unwrap();
+        for (phrase, expected) in [
+            ("四十四", vec![0]),
+            ("四十", vec![0, 1]),
+            ("哈哈哈", vec![2]),
+            ("哈哈", vec![2, 3]),
+            ("六 八", vec![4]),
+            ("六七 八", vec![5]),
+        ] {
+            let mut hits: HashSet<u32> = HashSet::new();
+            reader
+                .phrase_match_query(phrase, 0, &mut hits as *mut _ as *mut c_void)
+                .unwrap();
+            assert_eq!(hits, expected.into_iter().collect(), "{phrase}");
+        }
+    }
+
+    #[test]
     fn test_read() {
         let dir = TempDir::new().unwrap();
         let mut writer = IndexWriterWrapper::create_text_writer(

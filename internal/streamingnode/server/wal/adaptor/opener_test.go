@@ -59,6 +59,11 @@ func TestOpenerAdaptorFailure(t *testing.T) {
 	l, err := opener.Open(context.Background(), &wal.OpenOption{})
 	assert.ErrorIs(t, err, errExpected)
 	assert.Nil(t, l)
+
+	defer mockey.Mock((*openerAdaptorImpl).getOrCreateOpenerImpl).Return(nil, context.DeadlineExceeded).Build().UnPatch()
+	l, err = opener.Open(t.Context(), &wal.OpenOption{Channel: types.PChannelInfo{AccessMode: types.AccessModeRW}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, l)
 }
 
 func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testing.T) {
@@ -123,7 +128,7 @@ func TestOpenRWWALCleansRecoveredShardManagerOnReplicateRecoveryFailure(t *testi
 		idAllocator:  typeutil.NewIDAllocator(),
 		walInstances: typeutil.NewConcurrentMap[int64, wal.WAL](),
 	}
-	l, err := opener.openWriter(context.Background(), walImpls, &wal.OpenOption{Channel: channel, DisableFlusher: true}, nil, nil, nil)
+	l, err := opener.openWriter(context.Background(), walImpls, &wal.OpenOption{Channel: channel, DisableFlusher: true}, nil, nil, nil, nil)
 	require.ErrorIs(t, err, errExpected)
 	assert.Nil(t, l)
 
@@ -201,7 +206,7 @@ func TestWriterOpenRequiresClaimAndPublishedCheckpoint(t *testing.T) {
 				return rmq.NewRmqID(1), nil
 			})
 			opener := &openerAdaptorImpl{idAllocator: typeutil.NewIDAllocator(), walInstances: typeutil.NewConcurrentMap[int64, wal.WAL]()}
-			handle, err := opener.openWriter(t.Context(), physical, &wal.OpenOption{Channel: physical.Channel()}, nil, nil, nil)
+			handle, err := opener.openWriter(t.Context(), physical, &wal.OpenOption{Channel: physical.Channel()}, nil, nil, nil, nil)
 			require.Nil(t, handle)
 			require.ErrorIs(t, err, expected)
 			if stage != "publish" {

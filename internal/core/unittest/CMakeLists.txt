@@ -42,6 +42,7 @@ file(GLOB_RECURSE SOURCE_TEST_FILES
 # TODO: better to use ls/find pattern
 set(MILVUS_TEST_FILES
         ${SOURCE_TEST_FILES}
+        ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/TestArtifactIO.cpp
         init_gtest.cpp
         test_bloom_filter_expr.cpp
         test_roaring_filter_expr.cpp

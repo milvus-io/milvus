@@ -27,7 +27,7 @@
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
 #include "common/StructElementOffsets.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/protobuf_utils.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/dataset.h"

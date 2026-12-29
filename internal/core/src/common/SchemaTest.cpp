@@ -22,6 +22,7 @@
 #include "common/Consts.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "pb/common.pb.h"

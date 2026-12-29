@@ -307,6 +307,22 @@ var (
 		Help: "Primary key index failures that made the WAL unavailable, by error class",
 	}, "class")
 
+	StreamingNodePKIndexManifestRefreshTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_manifest_refresh_total",
+		Help: "Periodic primary key index manifest refresh outcomes on streaming node, by result",
+	}, pkIndexProbeResultLabelName)
+
+	StreamingNodePKIndexManifestRefreshDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_manifest_refresh_duration_seconds",
+		Help:    "Duration of one periodic primary key index manifest refresh pass in seconds",
+		Buckets: handoverDurationBuckets,
+	})
+
+	StreamingNodePKIndexLocalSSTRemovedTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_local_sst_removed_total",
+		Help: "Local obsolete primary key index SST files removed after manifest installation",
+	})
+
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
 		Name: "info",
@@ -806,6 +822,9 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
 	registry.MustRegister(StreamingNodePKIndexActiveBytes)
 	registry.MustRegister(StreamingNodePKIndexFatalTotal)
+	registry.MustRegister(StreamingNodePKIndexManifestRefreshTotal)
+	registry.MustRegister(StreamingNodePKIndexManifestRefreshDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexLocalSSTRemovedTotal)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)

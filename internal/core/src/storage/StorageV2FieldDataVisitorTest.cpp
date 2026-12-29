@@ -41,6 +41,7 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "storage/Util.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::storage::test {
 namespace {

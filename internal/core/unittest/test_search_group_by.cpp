@@ -31,6 +31,7 @@
 #include "common/Schema.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/Utils.h"
 #include "exec/Task.h"
 #include "exec/operator/SearchGroupByNode.h"

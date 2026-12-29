@@ -19,7 +19,7 @@
 
 #include "cachinglayer/CacheSlot.h"
 #include "common/Chunk.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "mmap/ColumnInterface.h"
 #include "common/Chunk.h"
 #include "cachinglayer/CacheSlot.h"

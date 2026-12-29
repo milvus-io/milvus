@@ -33,6 +33,7 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "test_utils/Constants.h"
+#include "common/FieldDataJson.h"
 
 using milvus::index::JsonKey;
 using milvus::index::JsonKeyStats;

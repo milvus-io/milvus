@@ -46,6 +46,7 @@
 #include "storage/artifact/LocalDirectory.h"
 #include "test_utils/Constants.h"
 #include "test_utils/ManifestTestUtil.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::indexbuilder {
 namespace {

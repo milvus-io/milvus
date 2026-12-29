@@ -31,7 +31,8 @@ IndexInventory::Entry::Entry(IndexCapabilityEntry meta,
       resolved_(ResolvedData{std::move(meta.family),
                              meta.value_type,
                              meta.caps,
-                             std::move(index)}),
+                             std::move(index),
+                             meta.incompatible_json_projection_validity}),
       ready_(true) {
     registration_.has_raw_data = has_raw_data;
     AssertInfo(resolved_->index != nullptr,
@@ -183,14 +184,16 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
         if (resolved.index == nullptr) {
             continue;
         }
-        entries.push_back(IndexCapabilityEntry{key,
-                                               registration.json_path,
-                                               registration.json_cast_type,
-                                               resolved.family,
-                                               resolved.value_type,
-                                               resolved.caps,
-                                               registration.pk_index_type,
-                                               registration.params});
+        entries.push_back(IndexCapabilityEntry{
+            key,
+            registration.json_path,
+            registration.json_cast_type,
+            resolved.family,
+            resolved.value_type,
+            resolved.caps,
+            registration.pk_index_type,
+            registration.params,
+            resolved.incompatible_json_projection_validity});
     }
     return FieldIndexCapability(field_id, std::move(entries));
 }

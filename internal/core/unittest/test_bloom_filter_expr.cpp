@@ -46,6 +46,7 @@
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "knowhere/comp/index_param.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"

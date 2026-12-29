@@ -52,6 +52,7 @@
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/protobuf_utils.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"

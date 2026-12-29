@@ -28,6 +28,7 @@
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "segcore/Utils.h"
+#include "common/GroupByTypes.h"
 
 namespace milvus::exec {
 template <typename T>

@@ -33,12 +33,16 @@ namespace milvus::index {
 // route; all other casts use the matching scalar registry type.
 class JsonProjectedIndexArtifact final : public storage::Artifact {
  public:
-    JsonProjectedIndexArtifact(storage::ArtifactPtr inner,
-                               std::string json_path,
-                               JsonCastType cast_type,
-                               int64_t row_count,
-                               std::vector<size_t> non_exist_offsets,
-                               bool emit_legacy_non_exist_sidecar);
+    enum class ValidityVersion { Unverified, V1 };
+
+    JsonProjectedIndexArtifact(
+        storage::ArtifactPtr inner,
+        std::string json_path,
+        JsonCastType cast_type,
+        int64_t row_count,
+        std::vector<size_t> non_exist_offsets,
+        bool emit_legacy_non_exist_sidecar,
+        ValidityVersion validity_version = ValidityVersion::Unverified);
 
     ~JsonProjectedIndexArtifact() override;
 
@@ -57,6 +61,7 @@ class JsonProjectedIndexArtifact final : public storage::Artifact {
     JsonProjectedIndexSpec spec_;
     std::vector<size_t> non_exist_offsets_;
     bool emit_legacy_non_exist_sidecar_{true};
+    ValidityVersion validity_version_;
 };
 
 }  // namespace milvus::index

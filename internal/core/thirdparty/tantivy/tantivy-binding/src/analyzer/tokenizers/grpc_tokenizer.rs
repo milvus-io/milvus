@@ -247,7 +247,8 @@ impl GrpcTokenizer {
                         tokens
                     }
                     Err(e) => {
-                        warn!("gRPC tokenizer request error: {}", e);
+                        // The server's error message can contain the input text.
+                        warn!("gRPC tokenizer request error: {:?}", e.code());
                         self.default_tokens.clone()
                     }
                 }
