@@ -1,7 +1,7 @@
 # Grep: QueryScan Execution and ripgrep Integration
 
 - **Created:** 2026-10-08
-- **Updated:** 2026-12-16
+- **Updated:** 2026-12-29
 - **Scope:** Current Grep implementation: matching engine, QueryScan execution,
   in-process Arrow transport and distributed computed results.
 - **Engine dependency:** ripgrep `15.2.0`, commit `e89fff89ac9af12e8d4ce9d5fd07beb408ca730f`
@@ -33,10 +33,9 @@ remains separate because it also serves other operators.
 
 The details result is now a JSON object containing `items`, as specified in
 [Section 14](#14-result-object-format-and-planned-parameter-extensions).
-Matching-line count (`-c`) and existence (`-l`) modes are implemented; other
-new option aliases in that section remain planned;
-the supported-option whitelist describes the implemented parser. There is no
-legacy-format switch or dual-format implementation.
+Grep supports matching-line count (`-c`) and existence (`-l`) modes and accepts
+`-n` / `--line-number` for compatibility. [Section 5.1](#51-argument-string-grammar-and-whitelist)
+lists all supported options. There is no legacy-format switch or dual-format implementation.
 
 - [Supported matching scope](#2-goals-and-scope)
 - [Build integration](#3-selected-dependency-and-build-integration)
@@ -86,7 +85,7 @@ input; values are never concatenated across records. C++ skips database NULLs
 and retains the mapping from batch positions to segment offsets.
 
 The request supplies an rg-style `arguments` string and a separate field name.
-Supported flags are repeated `-e`, `-F`, `-i`/`-s`, `-w`/`-x`, `-m`, `-A`/`-B`/`-C`, and `-c`/`-l`, including the
+Supported flags are repeated `-e`, `-F`, `-i`/`-s`, `-w`/`-x`, `-m`, `-A`/`-B`/`-C`, `-n`, and `-c`/`-l`, including the
 exact aliases in [the argument grammar](#51-argument-string-grammar-and-whitelist).
 Parsing and compilation happen on the execution node. The matcher performs no
 file traversal, external command execution, network access or terminal output.
@@ -741,6 +740,7 @@ produces the following logical spec (field identity is resolved by GrepOp on Que
 | `-A COUNT` | `--after-context COUNT` | Include COUNT following lines |
 | `-B COUNT` | `--before-context COUNT` | Include COUNT preceding lines |
 | `-C COUNT` | `--context COUNT` | Default both context sides to COUNT; explicit -A/-B take precedence |
+| `-n` | `--line-number` | No effect on output. Match and context items always include `line_number`. Count and existence results stay unchanged. |
 | `-c` | `--count` | Return matching-line count without line details |
 | `-l` | `--files-with-matches` | Return `{}` for each matching text; stop matching at its first matching line |
 
@@ -762,7 +762,7 @@ Do not support abbreviated long names or unlisted negated aliases.
 
 Repeated `-e` appends patterns, including empty ones; `-e ""` is valid. Patterns
 are compiled as one ordered OR expression, not searched independently. Repeated
-`-F`, `-w`, or `-x` is idempotent. For `-i`/`-s`, the last occurrence wins.
+`-F`, `-w`, `-x`, or `-n` is idempotent. For `-i`/`-s`, the last occurrence wins.
 For repeated `-m`/`--max-count`, the last occurrence wins. COUNT is a decimal
 uint64 (0 through 18446744073709551615), with one optional leading `+` as in rg
 (`-m +1`, `-m+1`, `--max-count=+1`). Negative, fractional, empty, overflowing,
@@ -778,8 +778,8 @@ pattern. Use `-e` for every pattern.
 Unknown flags and rg flags outside this whitelist fail
 at the execution node as typed request-input errors. The diagnostic names the offending
 option and reason; do not parse error messages for control flow. These Go
-parsing failures do not cross the Rust C API. There is no best-effort
-acceptance, ignored option, or fallback to ordinary Query. An unsupported flag
+parsing failures do not cross the Rust C API. Grep never ignores
+unlisted options or falls back to ordinary Query. An unsupported flag
 fails even if its value would disable its effect, such as `--max-columns 0`.
 
 | Actual argument string | First-phase outcome |
@@ -1732,7 +1732,7 @@ Cover:
 ## 14. Result Object Format and Planned Parameter Extensions
 
 **Status:** Details, matching-line count (`-c`) and existence (`-l`) modes are
-implemented. Other new aliases remain planned; verification requirements are listed below.
+implemented. All three accept `-n` / `--line-number`.
 **Related issue:** [#55532](https://github.com/milvus-io/milvus/issues/55532).
 
 ### 14.1 Scope and format selection
@@ -1879,16 +1879,16 @@ immediate cancellation of every distributed segment once one match is found.
 ### 14.5 Parameter behavior
 
 The existing argument grammar and lexical validation continue to apply.
-`-c/--count` and `-l/--files-with-matches` are supported. `-n`, `-S`, `-o`,
+`-n/--line-number`, `-c/--count` and `-l/--files-with-matches` are supported. `-S`, `-o`,
 `--count-matches` and their aliases remain planned and rejected by the parser.
 
-| Option | Planned effect on the result |
+| Option | Effect on the result |
 |---|---|
 | Default | Details object containing `items` |
 | `-A/-B/-C` and existing long aliases | Add context items in details mode |
-| `-n/--line-number` | Accept as no-op; item line numbers are always present |
-| `-S/--smart-case` | Change matching semantics, not the JSON shape |
-| `-o/--only-matching` | Accept as no-op for structured output; callers can extract byte ranges from original text |
+| `-n/--line-number` | No effect in any mode. Every details item already includes its line number. |
+| `-S/--smart-case` | Planned change to matching semantics with the same JSON shape |
+| `-o/--only-matching` | Planned no-op for structured output. Callers can extract byte ranges from original text. |
 | `-c/--count` | Matching-line count object (`count`) |
 | `-l/--files-with-matches` | Empty existence object |
 | `--count-matches` | Future count-object extension; remains unsupported initially |
