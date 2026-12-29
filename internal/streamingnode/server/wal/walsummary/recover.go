@@ -261,7 +261,7 @@ func (m *Manager) Manifest() *streamingpb.PChannelSummaryManifest {
 	return proto.Clone(m.manifest).(*streamingpb.PChannelSummaryManifest)
 }
 
-// RestoreTransformGCTimeTicks restores materialization backlog accounting.
+// RestoreTransformGCTimeTicks restores the durable L0 pin and backlog accounting.
 // VChannel recovery initializes DataView retention separately from its origin.
 func (m *Manager) RestoreTransformGCTimeTicks(vchannels map[string]*streamingpb.VChannelMeta) {
 	m.mu.Lock()
@@ -269,7 +269,7 @@ func (m *Manager) RestoreTransformGCTimeTicks(vchannels map[string]*streamingpb.
 	for vchannel, meta := range vchannels {
 		frontier := meta.GetTransformMaterializedTimeTick()
 		// Dropped/tombstoned metadata can precede L0 completion. Only its
-		// persisted M counts as completed work; final cleanup reports infinity.
+		// persisted M counts as completed work; final cleanup removes the pin.
 		if frontier > m.gcFrontiers[vchannel] {
 			m.gcFrontiers[vchannel] = frontier
 			m.materializedFrontiers[vchannel] = max(m.materializedFrontiers[vchannel], frontier)

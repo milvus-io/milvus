@@ -5,17 +5,12 @@
 - Independent Approver: @weiliu1031
 - Design Review: 2026-07-29
 
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained for future QueryView wiring; the two implementations are not run together.
-
 The agreed design separates shared storage, L0 materialization, and subscriptions:
 
 - [WALSummary](summary.md): sole record storage, bounded reads, readable
   coverage, durability, confirmation, and retention.
-- [WAL L0 Materializer](l0_materializer.md): current VChannel-owned consumer
-  retaining WAL Delete handles through L0 output. The
-  [Summary consumer](summary_l0_materializer.md) is retained for future wiring.
+- [L0 Materializer](summary_l0_materializer.md) reads bounded Delete batches
+  from Summary after earlier L1 final publication.
 - [TransformLog Subscription Adaptor](transform_log.md): implemented read-only
   Summary wrapper for local SN bounded Delete replay; no observation or
   materialization. Remote/QN consumer integration remains planned.
@@ -24,13 +19,13 @@ The agreed design separates shared storage, L0 materialization, and subscription
 RecoveryStorage -> WALSummary
                 -> PChannelRecoveryManager
                      -> VChannelRecoveryModule
-                          -> WALMaterializer -> retained WAL Delete batches
+                          -> L0Materializer -> bounded Summary reads
 
 GrowingRuntime bootstrap -> local TransformLog adaptor -> WALSummary reads
 ```
 
 The materializer's durable cursor is carried by VChannelMeta; it has no separate
-catalog. The current WAL consumer retains Delete and explicit Flush handles.
+catalog. The consumer retains only explicit completion handles.
 TransformLog subscriptions do not participate in message completion.
 RecoveryStorage combines Tracker completion with `WALSummary.LastAcked()` before
 publishing the global checkpoint.

@@ -360,3 +360,33 @@ func TestGCRefreshRechecksRetirementState(t *testing.T) {
 	m.OrphanGCOnce()
 	require.Nil(t, m.orphanGCTask)
 }
+
+func TestTransformRetirementRequiresBothDurablePins(t *testing.T) {
+	for _, viewFirst := range []bool{false, true} {
+		t.Run(map[bool]string{true: "view first", false: "catalog first"}[viewFirst], func(t *testing.T) {
+			m, _ := newTransformTestManagerWithStore(t)
+			ctx := t.Context()
+			m.InitLastAcked(5)
+			require.EqualValues(t, 5, m.InitialCoverageFloor())
+			m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 10, 1, 10))
+			require.NoError(t, persistSummary(ctx, m))
+			m.cfg.MaxRetentionBytes = 0
+			first, second := m.AdvanceGCTimeTick, m.SetDataViewRetention
+			if viewFirst {
+				first, second = second, first
+			}
+			first("v1", 10)
+			m.ReportMaterialized("v1", 10)
+			require.NoError(t, gcSummary(ctx, m))
+			require.Len(t, m.Manifest().Chunks, 1)
+			second("v1", 9)
+			require.NoError(t, gcSummary(ctx, m))
+			require.Len(t, m.Manifest().Chunks, 1)
+			second("v1", 10)
+			require.NoError(t, gcSummary(ctx, m))
+			require.Empty(t, m.Manifest().Chunks)
+			require.EqualValues(t, 5, m.InitialCoverageFloor())
+			require.EqualValues(t, 10, m.Manifest().TransformFastForwardTimeTick["v1"])
+		})
+	}
+}

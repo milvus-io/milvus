@@ -275,9 +275,9 @@ complete readable TransformLog lower bound <= required F
 
 WAL/WALSummary must retain the suffix needed by every View still eligible for
 serving, in-flight preparation, and future reload. Merely materializing Delete
-records into L0 does not authorize dropping that suffix. The active L0 consumer
-retains WAL handles until materialization finishes, independently of Summary;
-its durable M is not an additional Summary GC gate.
+records into L0 does not authorize dropping that suffix. The durable L0
+cursor M independently protects Deletes still needed for materialization.
+Summary GC checks both M and the DataView frontier for each Transform section.
 
 RecoveryStorage initializes `dataViewRetention[vchannel]` from the collection
 creation TimeTick. Every GC round pulls `GetDataViewRetention` from Coord: each
