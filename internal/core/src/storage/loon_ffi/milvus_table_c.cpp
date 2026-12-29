@@ -345,9 +345,17 @@ HasExternalSource(const char* external_source) {
 
 // milvus-storage reads a path without a URI scheme through this cluster's own
 // storage (the fs.* properties), and a URI only through the extfs.*
-// filesystems; see FilesystemCache::resolve_config. A path named by an
-// external source must never take the first route, and must not turn into
-// such a path in a later reader:
+// filesystems; see FilesystemCache::resolve_config. A string that
+// StorageUri::Parse rejects cannot be opened; it is not a URI either.
+bool
+IsExternalStorageUri(const std::string& path) {
+    auto parsed = milvus_storage::StorageUri::Parse(path);
+    return parsed.ok() && parsed.ValueOrDie().IsAbsoluteUri();
+}
+
+// A path named by an external source must never be read through this cluster's
+// own storage, and must not turn into a path without a scheme in a later
+// reader:
 // - a string that StorageUri::Parse rejects cannot be opened as it is, but a
 //   manifest reader joins a path it does not see as a URI under the manifest
 //   base path, and the joined path has no scheme;
@@ -371,15 +379,16 @@ IsLexicallyNormalPath(const std::string& path) {
                path;
 }
 
-// Reports whether path names a file directly under <base>/_data/, where base
-// is the base path of a segment manifest in this cluster's storage. Milvus
-// writes the files there for that segment only: column groups of function
-// output fields, which a refresh of a milvus-table collection wrote before
-// such fields were rejected, and column groups that a backfill commits. Both
-// strings must already be in lexical normal form, so that the prefix
-// comparison sees the exact path that milvus-storage opens; a path whose
-// meaning depends on how a filesystem resolves empty, "." or ".." segments is
-// rejected rather than normalized.
+// Reports whether path names a file under <base>/_data/, where base is the
+// base path of a segment manifest in this cluster's storage. Milvus writes the
+// files there for that segment only: column groups of function output fields,
+// which a refresh of a milvus-table collection wrote before such fields were
+// rejected, and column groups that a backfill commits. DataCoord accepts the
+// same paths from a backfill, subdirectories of _data/ included. Both strings
+// must already be in lexical normal form, so that the prefix comparison sees
+// the exact path that milvus-storage opens; a path whose meaning depends on
+// how a filesystem resolves empty, "." or ".." segments is rejected rather
+// than normalized.
 bool
 IsSegmentOwnDataFile(const std::string& path, const std::string& base) {
     if (!RoutesToClusterStorage(path) || !RoutesToClusterStorage(base) ||
@@ -387,12 +396,7 @@ IsSegmentOwnDataFile(const std::string& path, const std::string& base) {
         return false;
     }
     const std::string prefix = base + "/_data/";
-    if (path.compare(0, prefix.size(), prefix) != 0) {
-        return false;
-    }
-    const auto name = path.substr(prefix.size());
-    return !name.empty() && name.find('/') == std::string::npos &&
-           name != "." && name != "..";
+    return path.compare(0, prefix.size(), prefix) == 0 && path.back() != '/';
 }
 
 // A milvus-table source is a Milvus snapshot, whose column groups Milvus wrote
@@ -1146,8 +1150,20 @@ MilvusTablePathRoutesToClusterStorage(const char* path) {
     }
 }
 
-// Reports whether path names a file directly under the _data/ directory of
-// the segment whose manifest base path is base; see IsSegmentOwnDataFile.
+// Reports whether milvus-storage reads path through an external filesystem.
+// It differs from MilvusTablePathRoutesToClusterStorage in accepting a URI
+// whose key starts with '/': the caller must read path itself, by its URI.
+extern "C" int
+MilvusTablePathIsExternalStorageUri(const char* path) {
+    try {
+        return path != nullptr && IsExternalStorageUri(path) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Reports whether path names a file under the _data/ directory of the segment
+// whose manifest base path is base; see IsSegmentOwnDataFile.
 // QueryNode uses it to load such column groups of a milvus-table target from
 // this cluster's storage.
 extern "C" int
@@ -1166,7 +1182,11 @@ MilvusTablePathIsSegmentOwnDataFile(const char* path, const char* base) {
 // QueryNode uses it for targets imported before the import checked formats.
 extern "C" int
 MilvusTableSourceFormatSupported(const char* format) {
-    return format != nullptr && IsMilvusTableSourceFormat(format) ? 1 : 0;
+    try {
+        return format != nullptr && IsMilvusTableSourceFormat(format) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 // Resolves source column-group files as the target manifest records them, so

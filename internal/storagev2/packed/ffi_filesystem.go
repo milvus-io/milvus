@@ -143,7 +143,7 @@ func readFileWithExternalSpec(
 	// Only milvus-table snapshot metadata is read in source form. Classify the
 	// path with the native parser before milvus-storage picks a filesystem.
 	if pathForm == externalPathSource && extfs.Source != "" {
-		if err := checkMilvusTableExternalPath(filesystemPath, filePath); err != nil {
+		if err := checkMilvusTableMetadataPath(filesystemPath, filePath); err != nil {
 			return nil, err
 		}
 	}
