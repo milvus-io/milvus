@@ -29,6 +29,9 @@
 #include <arrow/io/memory.h>
 #include <parquet/arrow/writer.h>
 
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionMetrics.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
@@ -37,7 +40,6 @@
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
-#include "storage/LoadAdmissionController.h"
 
 namespace milvus::segcore {
 namespace {
@@ -345,8 +347,8 @@ class GrowingFooterTest : public ::testing::Test {
         admission.SetCapacitySlots(previous_slots);
     }
 
-    storage::LoadAdmissionController& admission =
-        storage::LoadAdmissionController::GetInstance();
+    cachinglayer::LoadAdmissionController& admission =
+        cachinglayer::LoadAdmissionController::GetInstance();
     const bool previous_mode = storage::LoadAsyncReadEnabled();
     const size_t previous_slots = admission.CapacitySlots();
     const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
@@ -393,8 +395,12 @@ TEST_F(GrowingFooterTest, OneSlotMakesProgressAndIsReturnedOnFailure) {
     admission.SetCapacitySlots(1);
     fs->counts->on_open = [&](const std::string&) {
         admission.UpdateMetrics();
-        EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 1);
-        EXPECT_EQ(monitor::internal_load_admission_reserved_bytes.Value(), 0);
+        EXPECT_EQ(cachinglayer::monitor::internal_load_admission_reserved_slots
+                      .Value(),
+                  1);
+        EXPECT_EQ(cachinglayer::monitor::internal_load_admission_reserved_bytes
+                      .Value(),
+                  0);
     };
     EXPECT_EQ(
         PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100).size(),
@@ -415,7 +421,9 @@ TEST_F(GrowingFooterTest, OneSlotMakesProgressAndIsReturnedOnFailure) {
     // After the first failure, cancelled siblings should skip rescheduling.
     EXPECT_LT(submitted.Value() - before, files.size());
     admission.UpdateMetrics();
-    EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 0);
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_slots.Value(),
+        0);
     EXPECT_EQ(fs->counts->handles, 0);
 }
 
@@ -423,10 +431,10 @@ TEST_F(GrowingFooterTest, CancelWhileWaitingForSlots) {
     using namespace std::chrono_literals;
     admission.SetCapacitySlots(1);
     auto lease = folly::coro::blockingWait(
-        admission.AcquireAsync({0, 1}, storage::LoadSchedulingPriority::High));
+        admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
     folly::CancellationSource cancel;
     OpContext ctx(cancel.getToken());
-    ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
+    ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto load = std::async(std::launch::async, [&] {
         return PrepareGrowingParquetFiles(keys, fs, priority, &ctx, 1, 100);
     });
@@ -435,7 +443,8 @@ TEST_F(GrowingFooterTest, CancelWhileWaitingForSlots) {
         lease.Release();
     });
 
-    const auto& pending = monitor::internal_load_admission_pending_requests_low;
+    const auto& pending =
+        cachinglayer::monitor::internal_load_admission_pending_requests_low;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     do {
         admission.UpdateMetrics();
@@ -475,7 +484,9 @@ TEST_F(GrowingFooterTest, CancelDuringOpenDrainsIssuedRead) {
     EXPECT_GT(fs->counts->footer_reads, 0);
     EXPECT_EQ(fs->counts->handles, 0);
     admission.UpdateMetrics();
-    EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 0);
+    EXPECT_EQ(
+        cachinglayer::monitor::internal_load_admission_reserved_slots.Value(),
+        0);
 }
 
 TEST_F(MemoryPlannerFooterReuseTest, LoadWithStrategyPreCancelled) {
