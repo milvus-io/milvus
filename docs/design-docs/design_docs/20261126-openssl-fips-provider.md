@@ -46,8 +46,8 @@ configuration together. Runtime images carry them into
 packages currently use different layouts and reject this build mode.
 
 The provider pin and the application-facing OpenSSL libraries have separate
-version requirements. This build uses the 3.1.2 provider with the current
-Conan libraries. An upgrade to OpenSSL 3.5 LTS can target the 3.5.9 provider
+version requirements. This build uses the 3.1.2 provider with the OpenSSL
+3.5.10 Conan libraries. A later provider upgrade can target the 3.5.9 provider
 covered by [CMVP certificate #5586](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5586).
 
 ### System OpenSSL on Linux
