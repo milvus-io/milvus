@@ -3,6 +3,7 @@
 import random
 import statistics
 import zlib
+from contextlib import ExitStack
 from datetime import UTC, datetime
 
 import pytest
@@ -85,32 +86,32 @@ def _dataset():
 class TestGroupedQueryOrder(TestMilvusClientV2Base):
     @pytest.fixture(scope="class")
     def ordered_collection(self):
-        client = self._client()
-        name = cf.gen_unique_str("grouped_order")
-        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
-        schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
-        schema.add_field("kind", DataType.VARCHAR, max_length=16)
-        for key in ("service", "region"):
-            schema.add_field(key, DataType.VARCHAR, max_length=16, nullable=True)
-        schema.add_field("latency", DataType.INT64, nullable=True)
-        schema.add_field("bucket", DataType.INT32, nullable=True)
-        schema.add_field("instant", DataType.TIMESTAMPTZ, nullable=True)
-        schema.add_field("vec", DataType.FLOAT_VECTOR, dim=2)
-        indexes = client.prepare_index_params()
-        indexes.add_index("vec", index_type="FLAT", metric_type="L2")
-        client.create_collection(name, schema=schema, index_params=indexes, num_shards=2, consistency_level="Strong")
-        try:
+        with ExitStack() as stack:
+            client = self._client()
+            stack.callback(client.close)
+            name = cf.gen_unique_str("grouped_order")
+            schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+            schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
+            schema.add_field("kind", DataType.VARCHAR, max_length=16)
+            for key in ("service", "region"):
+                schema.add_field(key, DataType.VARCHAR, max_length=16, nullable=True)
+            schema.add_field("latency", DataType.INT64, nullable=True)
+            schema.add_field("bucket", DataType.INT32, nullable=True)
+            schema.add_field("instant", DataType.TIMESTAMPTZ, nullable=True)
+            schema.add_field("vec", DataType.FLOAT_VECTOR, dim=2)
+            indexes = client.prepare_index_params()
+            indexes.add_index("vec", index_type="FLAT", metric_type="L2")
+            client.create_collection(name, schema=schema, num_shards=2, consistency_level="Strong")
+            stack.callback(client.drop_collection, name)
+            client.create_index(name, indexes)
+            client.load_collection(name)
+
             first, last = _dataset()
             client.insert(name, first)
             client.flush(name)
             client.insert(name, last)
 
             yield client, name
-        finally:
-            try:
-                client.drop_collection(name)
-            finally:
-                client.close()
 
     @pytest.fixture(scope="class")
     def ordered(self, ordered_collection):
@@ -243,7 +244,11 @@ class TestGroupedQueryOrder(TestMilvusClientV2Base):
             for index, col in enumerate(columns):
                 values = col.scalars.string_data.data if index == 1 else col.scalars.double_data.data
                 expected = ["B", "E"] if index == 1 else [200.0, 60.0]
-                assert list(values) == ([] if offset else expected)
+                if offset:
+                    expected = []
+                assert list(values) == expected
+                if col.valid_data:
+                    assert list(col.valid_data) == [True] * len(expected)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_nullable_group_keys(self, ordered):
@@ -400,6 +405,6 @@ class TestGroupedQueryOrder(TestMilvusClientV2Base):
             {"service": "E", COUNT: 4},
             {"service": "D", COUNT: 2},
         ]
-        assert {r["service"]: r[COUNT] for r in ordered(output=["service", COUNT])} == {
-            k: len(vs) for k, vs in LATENCIES.items()
-        }
+        rows = ordered(output=["service", COUNT])
+        assert len(rows) == len(LATENCIES)
+        assert {r["service"]: r[COUNT] for r in rows} == {k: len(vs) for k, vs in LATENCIES.items()}
