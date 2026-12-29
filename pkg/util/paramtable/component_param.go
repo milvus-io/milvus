@@ -1198,7 +1198,7 @@ Not settable through /management/config/alter. Watch milvus_admin_auth_total.`,
 	p.FeatureUsageEnabled = ParamItem{
 		Key:          "common.security.featureUsageEnabled",
 		Version:      "3.0.1",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc: `Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
 management port. The endpoint requires HTTP Basic Auth as root. See
 docs/design-docs/design_docs/20260902-feature-usage-reporting.md.`,
