@@ -17,29 +17,20 @@
 package etcd
 
 import (
-	"net/url"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/server/v3/embed"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd/internal/etcdtest"
 )
 
-// StartTestServer returns the live endpoints of a private, ready etcd member.
-// Use the network listener so interceptors and watches run over real gRPC.
+// StartTestServer starts a private single-member etcd. Use only the bound
+// client endpoint so the OS can allocate both ports without a bind race.
 func StartTestServer(t testing.TB) []string {
 	t.Helper()
-	cfg := embed.NewConfig()
-	cfg.Dir = t.TempDir()
-	cfg.LogLevel = "error"
-	cfg.ListenClientUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
-	cfg.ListenPeerUrls = cfg.ListenClientUrls
-	cfg.AdvertiseClientUrls = cfg.ListenClientUrls
-	cfg.AdvertisePeerUrls = cfg.ListenPeerUrls
-	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
-
-	server, err := startEmbeddedEtcd(cfg, 5*time.Second)
+	cfg := etcdtest.NewConfig(t.TempDir(), 0, 0)
+	server, err := startEmbeddedEtcd(cfg, etcdtest.ReadyTimeout)
 	require.NoError(t, err)
 	t.Cleanup(server.Close)
 	return GetEmbedEtcdEndpoints(server)

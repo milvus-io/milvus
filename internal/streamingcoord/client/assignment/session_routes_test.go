@@ -35,9 +35,9 @@ import (
 
 // Exercise the same list/watch and projection as the WAL client, with no Coord.
 func TestSessionRoutesFollowAdvertisements(t *testing.T) {
+	etcd := etcdutil.NewTestClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	etcd := etcdutil.NewTestClient(t)
 	const prefix = "/tests/wal-routes/"
 	lease, err := etcd.Grant(ctx, 30)
 	require.NoError(t, err)
