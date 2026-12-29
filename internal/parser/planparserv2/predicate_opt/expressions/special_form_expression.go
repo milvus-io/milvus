@@ -45,6 +45,8 @@ type SpecialFormExpression struct {
 	typ *semantics.Type
 	// Privately owned ordered operand slice.
 	arguments []Expression
+	// Placeholder bound to the complete IN list, not to individual candidates.
+	listTemplate string
 }
 
 var _ Expression = (*SpecialFormExpression)(nil)
@@ -72,6 +74,13 @@ func NewSpecialFormExpression(form SpecialForm, arguments []Expression) *Special
 		typ = typ.WithNullability(nullable)
 	}
 	return &SpecialFormExpression{form: form, typ: typ, arguments: append([]Expression(nil), arguments...)}
+}
+
+// Preserve the whole-list binding only on the original imported operands.
+func NewBoundInExpression(arguments []Expression, listTemplate string) *SpecialFormExpression {
+	e := NewSpecialFormExpression(In, arguments)
+	e.listTemplate = listTemplate
+	return e
 }
 
 // Returns the IN predicate or NULL-test discriminator.
@@ -134,7 +143,7 @@ func (e *SpecialFormExpression) WithChildren(children []Expression) (Expression,
 // Compares form, complete Type and ordered operands independently of native representation.
 func (e *SpecialFormExpression) Equal(other Expression) bool {
 	special, ok := other.(*SpecialFormExpression)
-	if !ok || e.form != special.form || !e.typ.Equal(special.typ) || len(e.arguments) != len(special.arguments) {
+	if !ok || e.form != special.form || e.listTemplate != special.listTemplate || !e.typ.Equal(special.typ) || len(e.arguments) != len(special.arguments) {
 		return false
 	}
 	for i, argument := range e.arguments {
@@ -204,7 +213,6 @@ func (e *SpecialFormExpression) exportIn(reference *ReferenceExpression) (*planp
 		return nil, unsupportedSpecialForm("IN target domain has no supported encoding")
 	}
 	values := make([]*planpb.GenericValue, len(e.arguments)-1)
-	templateVariableName := ""
 	for i, candidate := range e.arguments[1:] {
 		literal, ok := candidate.(*LiteralExpression)
 		if !ok {
@@ -214,14 +222,11 @@ func (e *SpecialFormExpression) exportIn(reference *ReferenceExpression) (*planp
 			return nil, unsupportedSpecialForm("NaN IN predicate literal is unsupported")
 		}
 		values[i] = literal.Value().GetGenericValue()
-		if i == 0 {
-			templateVariableName = literal.TemplateVariableName()
-		}
 	}
 	if reference.Type().IsUnion() {
-		return exportUnionIn(reference.ColumnInfo(), e.arguments[1:], values, templateVariableName), nil
+		return exportUnionIn(reference.ColumnInfo(), e.arguments[1:], values, e.listTemplate), nil
 	}
-	return exportInTerm(reference.ColumnInfo(), values, templateVariableName), nil
+	return exportInTerm(reference.ColumnInfo(), values, e.listTemplate), nil
 }
 
 // Groups concrete candidate types in first-seen order and joins homogeneous terms with OR.
@@ -234,6 +239,10 @@ func exportUnionIn(column *planpb.ColumnInfo, candidates []Expression, values []
 			kinds = append(kinds, kind)
 		}
 		groups[kind] = append(groups[kind], values[i])
+	}
+	// A subset of the original list cannot be rebound as the whole list.
+	if len(kinds) > 1 {
+		templateVariableName = ""
 	}
 	var result *planpb.Expr
 	for _, kind := range kinds {

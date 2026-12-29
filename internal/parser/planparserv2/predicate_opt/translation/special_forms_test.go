@@ -59,6 +59,8 @@ func TestTranslateBoundTemplateTerm(t *testing.T) {
 	require.Len(t, result.Children(), 3)
 	exported, err := result.ToExpr()
 	require.NoError(t, err)
+	require.Equal(t, "ids", exported.GetTermExpr().GetTemplateVariableName())
+	require.True(t, exported.GetIsTemplate())
 	for i, value := range source.GetTermExpr().Values {
 		require.Equal(t, value.GetInt64Val(), exported.GetTermExpr().Values[i].GetInt64Val())
 	}

@@ -31,8 +31,7 @@ func (t *Translator) translateTerm(context translatorContext, expectedType *sema
 		}
 		arguments = append(arguments, literal)
 	}
-	inPredicate := expressions.NewSpecialFormExpression(expressions.In, arguments)
-	return inPredicate, nil
+	return expressions.NewBoundInExpression(arguments, source.TemplateVariableName), nil
 }
 
 // Constructs a plain-column NULL test, representing IS NOT NULL as NOT(IS_NULL).

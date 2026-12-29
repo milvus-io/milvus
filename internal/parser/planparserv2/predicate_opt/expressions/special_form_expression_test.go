@@ -57,6 +57,49 @@ func TestSpecialFormIn(t *testing.T) {
 	require.Equal(t, IncompatibleChildren, failure.Category())
 }
 
+// Scalar placeholders do not identify a list binding, even when their names coincide.
+func TestInTemplateExport(t *testing.T) {
+	field := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64}, semantics.Int64Type, "age")
+	value := semantics.NewInteger(semantics.Int64Type, 18)
+	plain := NewLiteralExpression(value)
+	x := NewTemplateLiteralExpression(value, "x")
+	y := NewTemplateLiteralExpression(value, "y")
+	path := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_JSON, NestedPath: []string{"age"}}, semantics.JSONNumericDomain, "age")
+	fraction := NewTemplateLiteralExpression(semantics.NewFloat(semantics.Float64Type, 18.5), "y")
+
+	for name, args := range map[string][]Expression{
+		"plain first":    {field, plain, x},
+		"named first":    {field, x, plain},
+		"distinct names": {field, x, y},
+		"same scalar":    {field, x, x},
+	} {
+		t.Run(name, func(t *testing.T) {
+			native, err := NewSpecialFormExpression(In, args).ToExpr()
+			require.NoError(t, err)
+			require.Empty(t, native.GetTermExpr().GetTemplateVariableName())
+			require.False(t, native.GetIsTemplate())
+			require.Len(t, native.GetTermExpr().GetValues(), 2)
+		})
+	}
+
+	bound := NewBoundInExpression([]Expression{field, x, x}, "x")
+	rebuilt, err := bound.WithChildren([]Expression{field, x})
+	require.NoError(t, err)
+	native, err := rebuilt.ToExpr()
+	require.NoError(t, err)
+	require.Empty(t, native.GetTermExpr().GetTemplateVariableName())
+	require.False(t, native.GetIsTemplate())
+
+	union := NewBoundInExpression([]Expression{path, y, fraction}, "y")
+	split, err := union.ToExpr()
+	require.NoError(t, err)
+	for _, part := range []*planpb.Expr{split.GetBinaryExpr().GetLeft(), split.GetBinaryExpr().GetRight()} {
+		require.Len(t, part.GetTermExpr().GetValues(), 1)
+		require.Empty(t, part.GetTermExpr().GetTemplateVariableName())
+		require.False(t, part.GetIsTemplate())
+	}
+}
+
 // Verify NULL testing accepts any semantic Type while native export distinguishes columns from paths and constants.
 func TestSpecialFormIsNull(t *testing.T) {
 	column := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Int64, Nullable: true}
