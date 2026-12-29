@@ -365,7 +365,12 @@ func TestWALSessionLateCommit(t *testing.T) {
 			require.NoError(t, err)
 			defer cli.Close()
 			root := funcutil.RandomString(12)
-			defer cli.Delete(ctx, root+"/", clientv3.WithPrefix())
+			defer func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, err := cli.Delete(cleanupCtx, root+"/", clientv3.WithPrefix())
+				require.NoError(t, err)
+			}()
 			s := NewSessionWithEtcd(ctx, root, cli, WithResueNodeID(false))
 			require.NoError(t, s.Init(typeutil.StreamingNodeRole, "localhost:1234", false))
 
