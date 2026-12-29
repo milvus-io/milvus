@@ -29,6 +29,7 @@ import (
 	"github.com/shirou/gopsutil/v4/disk"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
@@ -165,6 +166,14 @@ func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.
 	if len(req.GetInputs()) == 0 || req.GetOutputIdEnd() <= req.GetOutputIdBegin() || req.GetTargetFileSize() <= 0 || req.GetSstBasePath() == "" {
 		return errors.Wrapf(errInvalidRequest, "task %d: %d inputs, output ids [%d, %d), target file size %d, base path %q",
 			req.GetTaskId(), len(req.GetInputs()), req.GetOutputIdBegin(), req.GetOutputIdEnd(), req.GetTargetFileSize(), req.GetSstBasePath())
+	}
+	for _, pid := range req.GetDroppedPartitionIds() {
+		if pid <= 0 || pid == common.AllPartitionsID {
+			return errors.Wrapf(errInvalidRequest, "task %d: invalid dropped_partition_id %d", req.GetTaskId(), pid)
+		}
+	}
+	if req.GetExpireBeforeUs() < 0 {
+		return errors.Wrapf(errInvalidRequest, "task %d: expire_before_us must not be negative, got %d", req.GetTaskId(), req.GetExpireBeforeUs())
 	}
 	if slot <= 0 {
 		slot = e.cfg.TaskSlot

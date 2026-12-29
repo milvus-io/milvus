@@ -74,9 +74,10 @@ func noopPKIndexRelease(error) {}
 // pkIndexAdapter bridges the WAL lock and shard interceptors with the per-vchannel
 // dedup.Decider resolved via InterceptorBuildParam.PKIndexLookup.
 type pkIndexAdapter struct {
-	lookup        interceptors.PKIndexLookup
-	replicateRole func() replicateutil.Role
-	metrics       *pkindexMetrics
+	lookup         interceptors.PKIndexLookup
+	replicateRole  func() replicateutil.Role
+	latestTimeTick func() uint64
+	metrics        *pkindexMetrics
 }
 
 func newPKIndexAdapter(param *interceptors.InterceptorBuildParam) *pkIndexAdapter {
@@ -87,11 +88,23 @@ func newPKIndexAdapter(param *interceptors.InterceptorBuildParam) *pkIndexAdapte
 	if param.ReplicateManager != nil {
 		roleFn = param.ReplicateManager.Role
 	}
-	return &pkIndexAdapter{
-		lookup:        param.PKIndexLookup,
-		replicateRole: roleFn,
-		metrics:       newPKIndexMetrics(),
+	var latestTTFn func() uint64
+	if param.WriteAheadBuffer != nil {
+		latestTTFn = param.WriteAheadBuffer.LatestTimeTick
 	}
+	return &pkIndexAdapter{
+		lookup:         param.PKIndexLookup,
+		replicateRole:  roleFn,
+		latestTimeTick: latestTTFn,
+		metrics:        newPKIndexMetrics(),
+	}
+}
+
+func (a *pkIndexAdapter) currentTimeTick() uint64 {
+	if a.latestTimeTick == nil {
+		return 0
+	}
+	return a.latestTimeTick()
 }
 
 // Acquire implements interceptors.WriteGuard. It runs inside the lock interceptor
@@ -165,12 +178,26 @@ func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.
 		)
 	}
 
+	var expirations []dedup.Expiration
+	if target.TTLField != nil && len(pks) > 0 {
+		ttlCol, err := message.ReadInsertOrUpsertColumn(ctx, msg, target.TTLField.FieldID)
+		if err != nil {
+			return ctx, nil, status.RowWriteDecodeError(ctx, err)
+		}
+		expirations, err = dedup.ExtractTTLFieldExpirations(ttlCol, *target.TTLField, len(pks))
+		if err != nil {
+			return ctx, nil, status.NewUnrecoverableError("invalid ttl_field column on vchannel %s: %v", msg.VChannel(), err)
+		}
+	}
+
 	start := time.Now()
 	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{
 		Kind:             dedup.KindPut,
 		PKs:              pks,
 		PartitionIDs:     partIDs,
 		RejectOnConflict: rejectOnConflict,
+		Expirations:      expirations,
+		NowTimeTick:      a.currentTimeTick(),
 	})
 	if err != nil {
 		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)
@@ -239,6 +266,7 @@ func (a *pkIndexAdapter) acquireDelete(ctx context.Context, msg message.MutableM
 		Kind:        dedup.KindDelete,
 		PKs:         uniquePKs,
 		PartitionID: body.GetPartitionID(),
+		NowTimeTick: a.currentTimeTick(),
 	})
 	if err != nil {
 		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)

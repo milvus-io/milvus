@@ -164,6 +164,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		TaskId: t.taskID, CollectionId: t.target.CollectionID, IndexId: t.target.IndexID, Vchannel: t.target.VChannel, SstBasePath: t.sstBasePath,
 		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
+		DroppedPartitionIds: t.droppedPartitionIDs, ExpireBeforeUs: t.expireBeforeUs,
 		StorageConfig: compaction.CreateStorageConfig(),
 	}
 	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot, resource); err != nil {
@@ -280,7 +281,12 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, commitTimeout)
 	defer cancel()
-	_, err := t.committer.CommitCompaction(ctx, t.target.CollectionID, t.target.IndexID, t.target.VChannel, manifest.Compaction{Inputs: inputs, Outputs: outputs})
+	_, err := t.committer.CommitCompaction(ctx, t.target.CollectionID, t.target.IndexID, t.target.VChannel, manifest.Compaction{
+		Inputs:                 inputs,
+		Outputs:                outputs,
+		PlanCheckpointTimeTick: t.planCheckpointTimeTick,
+		RetiredPartitions:      t.retiredPartitions,
+	})
 	switch {
 	case err == nil:
 		// With empty outputs the manager cannot distinguish our applied retry

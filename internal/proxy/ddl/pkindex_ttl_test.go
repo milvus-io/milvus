@@ -66,19 +66,11 @@ func TestCreateIndexTask_PKIndexTTLMutualExclusion(t *testing.T) {
 		}
 	}
 
-	t.Run("ttl > 0 rejected", func(t *testing.T) {
-		cit := newTaskWithProps([]*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}})
-		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
-	})
-
-	t.Run("non-empty ttl_field rejected", func(t *testing.T) {
-		cit := newTaskWithProps([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "expire_at"}})
-		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
-	})
-
-	t.Run("ttl 0, -1, and unset allowed", func(t *testing.T) {
+	t.Run("ttl > 0, ttl_field, ttl 0, -1, and unset all allowed", func(t *testing.T) {
 		for _, props := range [][]*commonpb.KeyValuePair{
 			nil,
+			{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+			{{Key: common.CollectionTTLFieldKey, Value: "expire_at"}},
 			{{Key: common.CollectionTTLConfigKey, Value: "0"}},
 			{{Key: common.CollectionTTLConfigKey, Value: "-1"}},
 		} {
@@ -88,22 +80,25 @@ func TestCreateIndexTask_PKIndexTTLMutualExclusion(t *testing.T) {
 	})
 }
 
-func TestAlterCollectionTask_PKIndexTTLMutualExclusion(t *testing.T) {
+func TestAlterCollectionTask_PKIndexTTLImmutability(t *testing.T) {
 	ctx := context.Background()
-	schema := &schemapb.CollectionSchema{
-		Name: "pk_alter_ttl_col",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
-			{FieldID: 101, Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
-		},
-	}
 
-	newAlterTask := func(t *testing.T, mixCoord *mocks.MockMixCoordClient, props []*commonpb.KeyValuePair, deleteKeys []string) *AlterCollectionTask {
+	newAlterTask := func(t *testing.T, mixCoord *mocks.MockMixCoordClient, existingProps, props []*commonpb.KeyValuePair, deleteKeys []string) *AlterCollectionTask {
 		t.Helper()
+		schema := &schemapb.CollectionSchema{
+			Name:       "pk_alter_ttl_col",
+			Properties: existingProps,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 101, Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+				{FieldID: 102, Name: "ttl2", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+			},
+		}
 		mockCache := NewMockCache(t)
 		mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(UniqueID(1), nil).Maybe()
 		mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{
-			Schema: mustNewSchemaInfo(schema),
+			Schema:     mustNewSchemaInfo(schema),
+			Properties: existingProps,
 		}, nil).Maybe()
 		return &AlterCollectionTask{
 			baseTask: baseTask{MetaCache: mockCache},
@@ -118,7 +113,7 @@ func TestAlterCollectionTask_PKIndexTTLMutualExclusion(t *testing.T) {
 		}
 	}
 
-	t.Run("KV(unique=true) rejects ttl > 0 and ttl_field but allows ttl=0/-1 without DescribeIndex", func(t *testing.T) {
+	kvUniqueCoord := func(t *testing.T) *mocks.MockMixCoordClient {
 		mc := mocks.NewMockMixCoordClient(t)
 		mc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
 			Status: merr.Success(),
@@ -129,30 +124,63 @@ func TestAlterCollectionTask_PKIndexTTLMutualExclusion(t *testing.T) {
 					{Key: common.IndexUniqueKey, Value: "true"},
 				},
 			}},
-		}, nil).Twice()
+		}, nil).Once()
+		return mc
+	}
 
-		taskTTL := newAlterTask(t, mc, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
+	t.Run("non-TTL collection with KV(unique=true): enable rejected; no-op 0/-1/delete allowed", func(t *testing.T) {
+		taskTTL := newAlterTask(t, kvUniqueCoord(t), nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
 		require.ErrorIs(t, taskTTL.PreExecute(ctx), merr.ErrParameterInvalid)
 
-		taskTTLField := newAlterTask(t, mc, []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}}, nil)
+		taskTTLField := newAlterTask(t, kvUniqueCoord(t), nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}}, nil)
 		require.ErrorIs(t, taskTTLField.PreExecute(ctx), merr.ErrParameterInvalid)
 
-		// ttl=0 and ttl=-1 must NOT be rejected (and must not even call DescribeIndex).
+		// No effective TTL change -> allowed without calling DescribeIndex.
 		mcNoCall := mocks.NewMockMixCoordClient(t)
 		for _, disabled := range []string{"0", "-1"} {
-			taskDisabled := newAlterTask(t, mcNoCall, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: disabled}}, nil)
+			taskDisabled := newAlterTask(t, mcNoCall, nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: disabled}}, nil)
 			require.NoError(t, taskDisabled.PreExecute(ctx))
 		}
-		taskDelete := newAlterTask(t, mcNoCall, nil, []string{common.CollectionTTLConfigKey})
+		taskDelete := newAlterTask(t, mcNoCall, nil, nil, []string{common.CollectionTTLConfigKey})
 		require.NoError(t, taskDelete.PreExecute(ctx))
 	})
 
-	t.Run("non-unique KV or ErrIndexNotFound allows enabling TTL", func(t *testing.T) {
+	t.Run("active collection.ttl.seconds with KV(unique=true): modify/disable/delete rejected; idempotent allowed", func(t *testing.T) {
+		existing := []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+
+		// Modify duration 60 -> 120 rejected
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "120"}}, nil).PreExecute(ctx), merr.ErrParameterInvalid)
+		// Disable via 0 or -1 rejected
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}}, nil).PreExecute(ctx), merr.ErrParameterInvalid)
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "-1"}}, nil).PreExecute(ctx), merr.ErrParameterInvalid)
+		// Delete key rejected
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, nil, []string{common.CollectionTTLConfigKey}).PreExecute(ctx), merr.ErrParameterInvalid)
+
+		// Idempotent same value and unrelated prop allowed without DescribeIndex
+		mcNoCall := mocks.NewMockMixCoordClient(t)
+		require.NoError(t, newAlterTask(t, mcNoCall, existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil).PreExecute(ctx))
+		require.NoError(t, newAlterTask(t, mcNoCall, existing, []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "ok"}}, nil).PreExecute(ctx))
+	})
+
+	t.Run("active ttl_field with KV(unique=true): switch/delete rejected; idempotent allowed", func(t *testing.T) {
+		existing := []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}}
+
+		// Switch ttl -> ttl2 rejected
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl2"}}, nil).PreExecute(ctx), merr.ErrParameterInvalid)
+		// Delete ttl_field rejected
+		require.ErrorIs(t, newAlterTask(t, kvUniqueCoord(t), existing, nil, []string{common.CollectionTTLFieldKey}).PreExecute(ctx), merr.ErrParameterInvalid)
+
+		// Idempotent same value allowed
+		mcNoCall := mocks.NewMockMixCoordClient(t)
+		require.NoError(t, newAlterTask(t, mcNoCall, existing, []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}}, nil).PreExecute(ctx))
+	})
+
+	t.Run("non-unique KV or ErrIndexNotFound allows TTL mutation", func(t *testing.T) {
 		mcNotFound := mocks.NewMockMixCoordClient(t)
 		mcNotFound.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
 			Status: merr.Status(merr.WrapErrIndexNotFound("")),
 		}, nil).Once()
-		task := newAlterTask(t, mcNotFound, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
+		task := newAlterTask(t, mcNotFound, nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
 		require.NoError(t, task.PreExecute(ctx))
 
 		mcNonUnique := mocks.NewMockMixCoordClient(t)
@@ -166,7 +194,7 @@ func TestAlterCollectionTask_PKIndexTTLMutualExclusion(t *testing.T) {
 				},
 			}},
 		}, nil).Once()
-		task2 := newAlterTask(t, mcNonUnique, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
+		task2 := newAlterTask(t, mcNonUnique, nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
 		require.NoError(t, task2.PreExecute(ctx))
 	})
 }

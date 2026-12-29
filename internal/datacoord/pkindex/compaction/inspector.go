@@ -37,6 +37,9 @@ const (
 	manifestLookupTimeout = 10 * time.Second
 )
 
+// TimestampAllocator allocates a current TSO timestamp and honors ctx cancellation.
+type TimestampAllocator func(ctx context.Context) (uint64, error)
+
 // Inspector plans compactions. It keeps a summary of every manifest it was
 // told of, scores the ones that changed on every inspection, and puts the
 // best plans into the scheduler, at most Config.MaxConcurrent in flight and
@@ -50,6 +53,7 @@ type Inspector struct {
 	wg         sync.WaitGroup
 	loadConfig func() Config
 	alloc      IDAllocator
+	allocTS    TimestampAllocator
 	committer  Committer
 	sched      task.GlobalScheduler
 
@@ -73,6 +77,10 @@ func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, commi
 }
 
 func (i *Inspector) config() Config { return i.loadConfig().normalized() }
+
+// SetTimestampAllocator configures the TSO allocator used to compute safe
+// expire_before_us watermarks for compaction plans. Call before Start.
+func (i *Inspector) SetTimestampAllocator(allocTS TimestampAllocator) { i.allocTS = allocTS }
 
 // Start runs one inspection every inspectInterval until Close.
 func (i *Inspector) Start() {
@@ -279,6 +287,14 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	if err != nil {
 		mlog.Warn(i.ctx, "pkindex compaction cannot allocate ids", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 		return false
+	}
+	if i.allocTS != nil {
+		nowTSO, err := i.allocTS(i.ctx)
+		if err != nil {
+			mlog.Warn(i.ctx, "pkindex compaction cannot allocate timestamp", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
+			return false
+		}
+		p.expireBeforeUs = safeExpireBeforeUs(m.GetCheckpointTimeTick(), nowTSO)
 	}
 	if i.ctx.Err() != nil {
 		return false

@@ -20,6 +20,7 @@ package pkindex
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/cockroachdb/errors"
 
@@ -44,6 +45,7 @@ type FakeManifest struct {
 func (m *FakeManifest) clone() *FakeManifest {
 	c := *m
 	c.View.SSTs = append([]sst.Info(nil), m.View.SSTs...)
+	c.View.DroppedPartitions = append([]DroppedPartition(nil), m.View.DroppedPartitions...)
 	return &c
 }
 
@@ -102,6 +104,31 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 		next.View.SSTs = append([]sst.Info(nil), args.AddSSTs...)
 	} else {
 		next.View.SSTs = append(append([]sst.Info(nil), args.AddSSTs...), cur.View.SSTs...)
+	}
+	if len(next.View.SSTs) == 0 {
+		next.View.DroppedPartitions = nil
+	} else {
+		merged := make(map[int64]uint64, len(cur.View.DroppedPartitions)+len(args.AddDroppedPartitions))
+		for _, dp := range cur.View.DroppedPartitions {
+			if dp.DropTimeTick > args.ResetTimeTick && dp.DropTimeTick > merged[dp.PartitionID] {
+				merged[dp.PartitionID] = dp.DropTimeTick
+			}
+		}
+		for _, dp := range args.AddDroppedPartitions {
+			if dp.DropTimeTick > args.ResetTimeTick && dp.DropTimeTick > merged[dp.PartitionID] {
+				merged[dp.PartitionID] = dp.DropTimeTick
+			}
+		}
+		if len(merged) == 0 {
+			next.View.DroppedPartitions = nil
+		} else {
+			out := make([]DroppedPartition, 0, len(merged))
+			for pid, tt := range merged {
+				out = append(out, DroppedPartition{PartitionID: pid, DropTimeTick: tt})
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i].PartitionID < out[j].PartitionID })
+			next.View.DroppedPartitions = out
+		}
 	}
 	return next, true, nil
 }

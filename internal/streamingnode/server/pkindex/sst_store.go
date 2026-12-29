@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -51,11 +53,16 @@ type sstStore struct {
 	downloads   *downloadPool
 	logger      *mlog.Logger
 
-	mu                sync.Mutex
-	installedVersion  int64
-	installedPaths    map[sst.ID]string
-	retainedDownloads map[sst.ID]string
-	resetEpoch        uint64
+	mu                  sync.Mutex
+	decider             dedup.Decider
+	installedVersion    int64
+	installedPaths      map[sst.ID]string
+	retainedDownloads   map[sst.ID]string
+	resetEpoch          uint64
+	localDropped        map[int64]uint64 // partitionID -> max observed dropTT not yet retired
+	installedCheckpoint uint64           // CheckpointTimeTick of installed manifest
+	installedDropped    map[int64]uint64 // DroppedPartitions in installed manifest
+	retiredTT           uint64           // highest covered TT whose frozen generations were durably retired
 }
 
 func newSSTStore(dir, sstBasePath string, remote pkroot.Store, downloads *downloadPool, logger *mlog.Logger) *sstStore {
@@ -66,6 +73,118 @@ func newSSTStore(dir, sstBasePath string, remote pkroot.Store, downloads *downlo
 		downloads:   downloads,
 		logger:      logger,
 	}
+}
+
+func (s *sstStore) setDecider(d dedup.Decider) {
+	s.mu.Lock()
+	s.decider = d
+	s.mu.Unlock()
+}
+
+func droppedMapOf(dps []DroppedPartition) map[int64]uint64 {
+	if len(dps) == 0 {
+		return nil
+	}
+	m := make(map[int64]uint64, len(dps))
+	for _, dp := range dps {
+		if dp.DropTimeTick > m[dp.PartitionID] {
+			m[dp.PartitionID] = dp.DropTimeTick
+		}
+	}
+	return m
+}
+
+// addDroppedLocked records a local DropPartition marker under s.mu.
+func (s *sstStore) addDroppedLocked(partitionID int64, tt uint64) {
+	if s.localDropped == nil {
+		s.localDropped = make(map[int64]uint64)
+	}
+	if tt > s.localDropped[partitionID] {
+		s.localDropped[partitionID] = tt
+	}
+}
+
+// snapshotDropsUpTo returns all local DropPartition markers with dropTT <= covered,
+// sorted ascending by PartitionID.
+func (s *sstStore) snapshotDropsUpTo(covered uint64) []DroppedPartition {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.localDropped) == 0 {
+		return nil
+	}
+	var out []DroppedPartition
+	for pid, tt := range s.localDropped {
+		if tt <= covered {
+			out = append(out, DroppedPartition{PartitionID: pid, DropTimeTick: tt})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PartitionID < out[j].PartitionID })
+	return out
+}
+
+// reconcileDroppedLocked retires every local DropPartition marker that satisfies
+// all three dual-watermark invariants:
+//  1. dropTT <= s.installedCheckpoint (manifest covers the drop),
+//  2. partitionID is no longer in s.installedDropped (compaction purged & retired it),
+//  3. dropTT <= s.retiredTT (frozen generations covering dropTT are durably retired).
+//
+// The caller holds s.mu.
+func (s *sstStore) reconcileDroppedLocked() {
+	if len(s.localDropped) == 0 {
+		return
+	}
+	for pid, dropTT := range s.localDropped {
+		if dropTT > s.installedCheckpoint || dropTT > s.retiredTT {
+			continue
+		}
+		if _, stillInManifest := s.installedDropped[pid]; stillInManifest {
+			continue
+		}
+		delete(s.localDropped, pid)
+	}
+	if len(s.localDropped) == 0 {
+		s.localDropped = nil
+	}
+}
+
+// effectiveDroppedSetLocked returns the union of localDropped and installedDropped
+// partition IDs, or nil when empty. The caller holds s.mu.
+func (s *sstStore) effectiveDroppedSetLocked() map[int64]struct{} {
+	if len(s.localDropped) == 0 && len(s.installedDropped) == 0 {
+		return nil
+	}
+	out := make(map[int64]struct{}, len(s.localDropped)+len(s.installedDropped))
+	for pid := range s.localDropped {
+		out[pid] = struct{}{}
+	}
+	for pid := range s.installedDropped {
+		out[pid] = struct{}{}
+	}
+	return out
+}
+
+// syncDeciderDroppedLocked publishes the effective dropped partition set to
+// Decider (lock-free atomic store). The caller holds s.mu.
+func (s *sstStore) syncDeciderDroppedLocked() {
+	if s.decider == nil {
+		return
+	}
+	s.decider.SetDroppedPartitions(s.effectiveDroppedSetLocked())
+}
+
+// advanceRetiredTT advances retiredTT after frozen generations up to covered
+// have been durably dropped, and reconciles localDropped.
+func (s *sstStore) advanceRetiredTT(covered uint64) {
+	s.mu.Lock()
+	if covered > s.retiredTT {
+		s.retiredTT = covered
+		s.reconcileDroppedLocked()
+		s.syncDeciderDroppedLocked()
+	}
+	s.mu.Unlock()
 }
 
 // sstPath returns the local SST file of table id under dir.
@@ -161,6 +280,10 @@ type installGuard struct {
 	keepDownloadsOnError bool
 	downloadTimeout      time.Duration
 	abortOnCancel        bool
+	// retireCoveredTT is the covered time tick whose frozen generations are
+	// durably retired by this install (p.covered for handover,
+	// view.CheckpointTimeTick for cold recovery, 0 for periodic refresh).
+	retireCoveredTT uint64
 }
 
 // installIfNewer installs the tables of m into eng when m is newer than the
@@ -225,7 +348,7 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 		return nil
 	}
 	if m.Version <= s.installedVersion {
-		err := s.retireCoveredLocked(ctx, eng, m, gens)
+		err := s.retireCoveredLocked(ctx, eng, m, gens, guard.retireCoveredTT)
 		obsolete := s.clearDownloadsLocked(local, downloaded)
 		s.mu.Unlock()
 		s.removeObsolete(ctx, obsolete)
@@ -255,6 +378,13 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	s.installedVersion = m.Version
 	s.installedPaths = paths
 	s.retainedDownloads = nil
+	s.installedCheckpoint = m.CheckpointTimeTick
+	s.installedDropped = droppedMapOf(m.DroppedPartitions)
+	if guard.retireCoveredTT > s.retiredTT {
+		s.retiredTT = guard.retireCoveredTT
+	}
+	s.reconcileDroppedLocked()
+	s.syncDeciderDroppedLocked()
 	s.mu.Unlock()
 	s.removeObsolete(ctx, obsolete)
 	return nil
@@ -333,11 +463,11 @@ func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m Mani
 		s.mu.Unlock()
 		return errResetDuringCommit
 	}
-	if len(gens) == 0 && len(local) == 0 && len(s.retainedDownloads) == 0 {
+	if len(gens) == 0 && len(local) == 0 && len(s.retainedDownloads) == 0 && guard.retireCoveredTT <= s.retiredTT {
 		s.mu.Unlock()
 		return nil
 	}
-	err := s.retireCoveredLocked(ctx, eng, m, gens)
+	err := s.retireCoveredLocked(ctx, eng, m, gens, guard.retireCoveredTT)
 	obsolete := s.clearDownloadsLocked(local)
 	s.mu.Unlock()
 	s.removeObsolete(ctx, obsolete)
@@ -348,8 +478,13 @@ func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m Mani
 // m. m covers gens, and a later version keeps covering what m covers, so the
 // installed tables hold the data of gens. Without the drop, gens stay frozen,
 // and the next handover sends their committed tables again. The caller holds mu.
-func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
+func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation, retireCoveredTT uint64) error {
 	if len(gens) == 0 {
+		if retireCoveredTT > s.retiredTT {
+			s.retiredTT = retireCoveredTT
+			s.reconcileDroppedLocked()
+			s.syncDeciderDroppedLocked()
+		}
 		return nil
 	}
 	// One call: the engine retires only the oldest frozen generations as a
@@ -357,6 +492,12 @@ func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, 
 	if err := eng.DropFrozen(ctx, gens...); err != nil {
 		s.logger.Warn(ctx, "failed to drop the frozen generations that a newer manifest covers",
 			mlog.Int("generations", len(gens)), mlog.Int64("manifestVersion", m.Version), mlog.Err(err))
+		return nil
+	}
+	if retireCoveredTT > s.retiredTT {
+		s.retiredTT = retireCoveredTT
+		s.reconcileDroppedLocked()
+		s.syncDeciderDroppedLocked()
 	}
 	return nil
 }

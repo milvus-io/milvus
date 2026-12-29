@@ -2387,23 +2387,6 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 		if hasTTLField && hasTTLProp(collSchema.GetProperties()...) {
 			return merr.WrapErrParameterInvalidMsg("collection TTL is already set, cannot be set ttl field")
 		}
-		if common.IsCollectionTTLEnabled(t.GetProperties()) {
-			indexResp, err := t.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
-				CollectionID: t.CollectionID,
-				IndexName:    "",
-			})
-			if err = merr.CheckRPCCall(indexResp, err); err != nil && !errors.Is(err, merr.ErrIndexNotFound) {
-				return merr.Wrap(err, "describe index failed")
-			}
-			for _, info := range indexResp.GetIndexInfos() {
-				if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
-					return merr.WrapErrParameterInvalidMsg(
-						"cannot enable TTL on collection %s with a %s(unique=true) primary key index",
-						t.CollectionName, common.KVIndexType,
-					)
-				}
-			}
-		}
 
 		// Validate warmup policy for all warmup keys
 		if hasWarmupProp(t.Properties...) {
@@ -2430,6 +2413,34 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 					return merr.WrapErrCollectionLoaded(t.CollectionName, "can not delete mmap properties if collection loaded")
 				}
 				return merr.WrapErrCollectionLoaded(t.CollectionName, "can not delete %s properties if collection loaded", key)
+			}
+		}
+	}
+
+	// Fast-fail any effective TTL mutation (enable, modify, disable, switch, or
+	// delete) while a KV(unique=true) primary key index exists on the collection.
+	// RootCoord re-checks authoritatively under the ExclusiveCollectionName lock.
+	oldProps := collSchema.GetProperties()
+	if len(oldProps) == 0 {
+		oldProps = collInfo.Properties
+	}
+	newProps := applyAlterPropsForTTLCheck(oldProps, t.GetProperties(), t.GetDeleteKeys())
+	oldTTLSecs, oldTTLField := common.EffectiveCollectionTTL(oldProps)
+	newTTLSecs, newTTLField := common.EffectiveCollectionTTL(newProps)
+	if oldTTLSecs != newTTLSecs || oldTTLField != newTTLField {
+		indexResp, err := t.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+			CollectionID: t.CollectionID,
+			IndexName:    "",
+		})
+		if err = merr.CheckRPCCall(indexResp, err); err != nil && !errors.Is(err, merr.ErrIndexNotFound) {
+			return merr.Wrap(err, "describe index failed")
+		}
+		for _, info := range indexResp.GetIndexInfos() {
+			if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
+				return merr.WrapErrParameterInvalidMsg(
+					"cannot modify TTL settings on collection %s while a %s(unique=true) primary key index exists; drop the index first",
+					t.CollectionName, common.KVIndexType,
+				)
 			}
 		}
 	}
@@ -2480,6 +2491,26 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// applyAlterPropsForTTLCheck returns the effective property list after applying
+// properties overrides or deleteKeys removals onto existing collection properties.
+func applyAlterPropsForTTLCheck(existing, updates []*commonpb.KeyValuePair, deleteKeys []string) []*commonpb.KeyValuePair {
+	merged := make(map[string]string, len(existing)+len(updates))
+	for _, kv := range existing {
+		merged[kv.GetKey()] = kv.GetValue()
+	}
+	for _, kv := range updates {
+		merged[kv.GetKey()] = kv.GetValue()
+	}
+	for _, k := range deleteKeys {
+		delete(merged, k)
+	}
+	out := make([]*commonpb.KeyValuePair, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, &commonpb.KeyValuePair{Key: k, Value: v})
+	}
+	return out
 }
 
 func (t *AlterCollectionTask) Execute(ctx context.Context) error {

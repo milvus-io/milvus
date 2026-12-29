@@ -148,6 +148,9 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 		func(ctx context.Context, n int64) (int64, int64, error) {
 			return allocator.AllocNWithContext(ctx, s.allocator, n)
 		}, mgr, s.globalScheduler)
+	if s.allocator != nil {
+		inspector.SetTimestampAllocator(s.allocator.AllocTimestamp)
+	}
 	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
 		Interval:         Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),

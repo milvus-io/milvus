@@ -34,23 +34,23 @@ func TestProbeKeepsTheOrderOfTheKeys(t *testing.T) {
 	d := New("v1", NewMemoryEngine(), Config{}).(*decider)
 	defer d.Close()
 
-	present, err := d.probePresent(ctx, []PK{Int64PK(1)})
+	present, err := d.probePresent(ctx, []PK{Int64PK(1)}, nil, 0, false)
 	require.NoError(t, err)
 	require.Empty(t, present)
 
 	require.NoError(t, writeRecords(ctx, d.eng, 100, int64PKs(1), nil))
 	require.NoError(t, writeRecords(ctx, d.eng, 200, int64PKs(2), nil))
-	present, err = d.probePresent(ctx, []PK{Int64PK(2), Int64PK(3), Int64PK(1)})
+	present, err = d.probePresent(ctx, []PK{Int64PK(2), Int64PK(3), Int64PK(1)}, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 2}, present)
 
 	// a tombstone makes the key absent
 	require.NoError(t, writeRecords(ctx, d.eng, 0, nil, int64PKs(1)))
-	present, err = d.probePresent(ctx, []PK{Int64PK(1)})
+	present, err = d.probePresent(ctx, []PK{Int64PK(1)}, nil, 0, false)
 	require.NoError(t, err)
 	require.Empty(t, present)
 
-	present, err = d.probePresent(ctx, nil)
+	present, err = d.probePresent(ctx, nil, nil, 0, false)
 	require.NoError(t, err)
 	require.Empty(t, present)
 }
@@ -61,7 +61,7 @@ func TestProbeDoesNotDecodeTheValue(t *testing.T) {
 	defer d.Close()
 	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{{Key: Int64PK(1).Encode(), Value: []byte{1, 2, 3}}}))
 
-	present, err := d.probePresent(ctx, []PK{Int64PK(1)})
+	present, err := d.probePresent(ctx, []PK{Int64PK(1)}, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, []int{0}, present)
 }
@@ -77,12 +77,12 @@ func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
 		{Key: Int64PK(3).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 10})},
 	}))
 
-	matched, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), 10)
+	matched, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), 10, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 2}, matched)
 
 	// AllPartitionsID matches every present key across partitions without decoding values.
-	matchedAll, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), common.AllPartitionsID)
+	matchedAll, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), common.AllPartitionsID, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 1, 2}, matchedAll)
 
@@ -91,11 +91,11 @@ func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
 	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{
 		{Key: Int64PK(5).Encode(), Value: []byte{1, 2, 3}},
 	}))
-	_, err = d.probeDeleteMatch(ctx, int64PKs(1, 5), 10)
+	_, err = d.probeDeleteMatch(ctx, int64PKs(1, 5), 10, nil, 0, false)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pkroot.ErrCorrupted))
 
-	matchedAllWithRaw, err := d.probeDeleteMatch(ctx, int64PKs(1, 5), common.AllPartitionsID)
+	matchedAllWithRaw, err := d.probeDeleteMatch(ctx, int64PKs(1, 5), common.AllPartitionsID, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 1}, matchedAllWithRaw)
 
@@ -109,7 +109,7 @@ func TestProbeAfterEngineClose(t *testing.T) {
 	d := New("v1", eng, Config{}).(*decider)
 	defer d.Close()
 	require.NoError(t, eng.Close())
-	_, err := d.probePresent(context.Background(), []PK{Int64PK(1)})
+	_, err := d.probePresent(context.Background(), []PK{Int64PK(1)}, nil, 0, false)
 	require.True(t, errors.Is(err, engine.ErrClosed))
 }
 
@@ -136,13 +136,13 @@ func TestProbeRejectsAWrongLength(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := New("v1", &fakeLengthEngine{returnLen: tc.returnLen}, Config{}).(*decider)
 			defer d.Close()
-			_, err := d.probePresent(ctx, []PK{Int64PK(1), Int64PK(2)})
+			_, err := d.probePresent(ctx, []PK{Int64PK(1), Int64PK(2)}, nil, 0, false)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
-			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, 10)
+			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, 10, nil, 0, false)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
-			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, common.AllPartitionsID)
+			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, common.AllPartitionsID, nil, 0, false)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
 		})

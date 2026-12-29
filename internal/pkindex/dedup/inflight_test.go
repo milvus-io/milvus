@@ -108,7 +108,7 @@ func TestCommitAndObserveOrder(t *testing.T) {
 	pks := int64PKs(1, 2)
 	t.Run("commit after observe passed its time tick", func(t *testing.T) {
 		var s inflightSet
-		w, _, err := s.enqueue(KindPut, pks, []int64{10})
+		w, _, err := s.enqueue(KindPut, pks, []int64{10}, nil)
 		require.NoError(t, err)
 		s.observe(10, pks)
 		require.Equal(t, 2, s.len(), "observe skips a write that is not committed")
@@ -118,7 +118,7 @@ func TestCommitAndObserveOrder(t *testing.T) {
 	})
 	t.Run("observe after the commit", func(t *testing.T) {
 		var s inflightSet
-		w, _, err := s.enqueue(KindPut, pks, []int64{10})
+		w, _, err := s.enqueue(KindPut, pks, []int64{10}, nil)
 		require.NoError(t, err)
 		s.commit(w, 10)
 		require.Equal(t, 2, s.len())
@@ -128,7 +128,7 @@ func TestCommitAndObserveOrder(t *testing.T) {
 	})
 	t.Run("commitSubset after observe passed its time tick cleans all original keys", func(t *testing.T) {
 		var s inflightSet
-		w, _, err := s.enqueue(KindDelete, pks, nil)
+		w, _, err := s.enqueue(KindDelete, pks, nil, nil)
 		require.NoError(t, err)
 		s.observe(10, int64PKs(1))
 		require.Equal(t, 2, s.len())
@@ -138,7 +138,7 @@ func TestCommitAndObserveOrder(t *testing.T) {
 	})
 	t.Run("observe after commitSubset", func(t *testing.T) {
 		var s inflightSet
-		w, _, err := s.enqueue(KindDelete, pks, nil)
+		w, _, err := s.enqueue(KindDelete, pks, nil, nil)
 		require.NoError(t, err)
 		s.commitSubset(w, []int{0}, 10)
 		require.Equal(t, 1, s.len())
@@ -150,7 +150,7 @@ func TestCommitAndObserveOrder(t *testing.T) {
 
 func TestEnqueueRejectsDuplicatePKs(t *testing.T) {
 	var s inflightSet
-	_, _, err := s.enqueue(KindPut, int64PKs(3, 1, 3, 2), []int64{10})
+	_, _, err := s.enqueue(KindPut, int64PKs(3, 1, 3, 2), []int64{10}, nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errDuplicatePK))
 	require.Equal(t, 0, s.len())
@@ -683,7 +683,7 @@ func BenchmarkInflightLockOnly(b *testing.B) {
 					partIDs := []int64{10}
 					for i := 0; next.Add(1) <= uint64(b.N); i++ {
 						pks := batches[i%len(batches)]
-						w, ahead, err := s.enqueue(KindPut, pks, partIDs)
+						w, ahead, err := s.enqueue(KindPut, pks, partIDs, nil)
 						if err != nil {
 							b.Error(err)
 							return
@@ -719,7 +719,7 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			pks := batches[i%len(batches)]
-			w, ahead, err := s.enqueue(KindPut, pks, partIDs)
+			w, ahead, err := s.enqueue(KindPut, pks, partIDs, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -734,7 +734,7 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		defer d.Close()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := d.probePresent(context.Background(), batches[i%len(batches)]); err != nil {
+			if _, err := d.probePresent(context.Background(), batches[i%len(batches)], nil, 0, false); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -763,13 +763,13 @@ func TestInflightHotKeyPrefixPopAndCompaction(t *testing.T) {
 	const total = 200
 
 	for i := 1; i <= total; i++ {
-		w, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{int64(i)})
+		w, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{int64(i)}, nil)
 		require.NoError(t, err)
 		require.Empty(t, ahead)
 		s.commit(w, uint64(i))
 	}
 	// Enqueue one pending writer at tail to verify compaction preserves pending cursor.
-	pendingW, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{999})
+	pendingW, ahead, err := s.enqueue(KindPut, []PK{pk}, []int64{999}, nil)
 	require.NoError(t, err)
 	require.Empty(t, ahead)
 	require.Equal(t, total+1, s.len())
@@ -788,7 +788,8 @@ func TestInflightHotKeyPrefixPopAndCompaction(t *testing.T) {
 	}
 	require.True(t, compacted, "hot-key queue must compact its discarded prefix before growing unbounded")
 	// statesAhead sees no committed predecessor now; commit + observe cleans up completely.
-	require.Nil(t, s.statesAhead(pendingW))
+	st, _ := s.statesAhead(pendingW, TTLModeNone, 0)
+	require.Nil(t, st)
 	s.commit(pendingW, total+1)
 	s.observe(total+1, []PK{pk})
 	s.mu.Lock()

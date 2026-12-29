@@ -118,13 +118,21 @@ func (t *task) run(ctx context.Context, store Store) ([]*pkindexpb.SSTRef, error
 		sources = append(sources, r)
 	}
 
+	var ops []Operator
+	if len(req.GetDroppedPartitionIds()) > 0 {
+		ops = append(ops, newDropPartitionOperator(req.GetDroppedPartitionIds()))
+	}
+	if req.GetExpireBeforeUs() > 0 {
+		ops = append(ops, newTTLPurgeOperator(req.GetExpireBeforeUs()))
+	}
+
 	// Stop useless uploads when the merge fails, without canceling the task
 	// context: Executor must still classify the original merge error.
 	uploadCtx, cancelUpload := context.WithCancel(ctx)
 	defer cancelUpload()
 	up := startUploader(uploadCtx, store, req.GetSstBasePath(), out)
 	o := &splitOutput{dir: out, nextID: req.GetOutputIdBegin(), endID: req.GetOutputIdEnd(), maxBytes: req.GetTargetFileSize(), onClose: up.enqueue}
-	if _, err := Merge(ctx, sources, nil, req.GetDropTombstones(), o, &t.processed); err != nil {
+	if _, err := Merge(ctx, sources, ops, req.GetDropTombstones(), o, &t.processed); err != nil {
 		cancelUpload()
 		o.Abort()
 		_ = up.finish()

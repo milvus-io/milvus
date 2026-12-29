@@ -169,9 +169,12 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 			}
 		}
 
-		// Mutually exclude enabling TTL with a live KV(unique=true) primary key index
+		// Reject any effective TTL mutation (enable, modify, disable, switch,
+		// or delete) while a live KV(unique=true) primary key index exists
 		// under the ExclusiveCollectionName broadcast lock.
-		if common.IsCollectionTTLEnabled(newPropsKeyValuePairs) {
+		oldTTLSecs, oldTTLField := common.EffectiveCollectionTTL(coll.Properties)
+		newTTLSecs, newTTLField := common.EffectiveCollectionTTL(newPropsKeyValuePairs)
+		if oldTTLSecs != newTTLSecs || oldTTLField != newTTLField {
 			if c.mixCoord == nil {
 				return merr.WrapErrServiceNotReadyMsg("mixcoord client is not ready")
 			}
@@ -181,13 +184,13 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 			})
 			if err := merr.CheckRPCCall(resp.GetStatus(), err); err != nil {
 				if !errors.Is(err, merr.ErrIndexNotFound) {
-					return merr.Wrap(err, "failed to describe indexes when enabling TTL")
+					return merr.Wrap(err, "failed to describe indexes when modifying TTL")
 				}
 			} else {
 				for _, info := range resp.GetIndexInfos() {
 					if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
 						return merr.WrapErrParameterInvalidMsg(
-							"cannot enable TTL on collection %s with a %s(unique=true) primary key index",
+							"cannot modify TTL settings on collection %s while a %s(unique=true) primary key index exists; drop the index first",
 							coll.Name, common.KVIndexType,
 						)
 					}

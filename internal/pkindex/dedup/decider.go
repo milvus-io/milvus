@@ -28,13 +28,15 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 var (
-	errValueCountMismatch     = errors.New("primary key index engine returned a wrong number of values")
-	errInvalidWriteKind       = errors.New("invalid primary key index write kind")
-	errPartitionCountMismatch = errors.New("primary key index partition count does not match key count")
-	errDuplicatePK            = errors.New("duplicate primary key in decide request")
+	errValueCountMismatch      = errors.New("primary key index engine returned a wrong number of values")
+	errInvalidWriteKind        = errors.New("invalid primary key index write kind")
+	errPartitionCountMismatch  = errors.New("primary key index partition count does not match key count")
+	errExpirationCountMismatch = errors.New("primary key index expiration count does not match key count")
+	errDuplicatePK             = errors.New("duplicate primary key in decide request")
 )
 
 // decider makes the write path decisions of one vchannel on top of its engine.
@@ -45,12 +47,17 @@ var (
 // writer of the engine, for the replay at WAL open and for the live messages
 // alike.
 type decider struct {
-	vchannel string
-	eng      engine.RW
+	vchannel   string
+	eng        engine.RW
+	ttlMode    TTLMode
+	ttlSeconds int64
 	// ready is Config.Ready: closed when the committed table set is installed.
 	ready    <-chan struct{}
 	closed   atomic.Bool
 	inflight inflightSet
+	// dropped holds an immutable snapshot of dropped partition IDs, nil when
+	// empty (restoring the zero-decode fast path when TTL is disabled).
+	dropped atomic.Pointer[map[int64]struct{}]
 	// waitUntil is the time tick before which the writes of this vchannel wait:
 	// while observe has not reached it, Decide returns a *WaitError. See WaitUntil.
 	waitUntil atomic.Uint64
@@ -63,11 +70,26 @@ type decider struct {
 // the engine: the caller closes it, after Close.
 func New(vchannel string, eng engine.RW, cfg Config) Decider {
 	return &decider{
-		vchannel: vchannel,
-		eng:      eng,
-		ready:    cfg.Ready,
-		stop:     make(chan struct{}),
+		vchannel:   vchannel,
+		eng:        eng,
+		ttlMode:    cfg.TTLMode,
+		ttlSeconds: cfg.TTLSeconds,
+		ready:      cfg.Ready,
+		inflight:   inflightSet{observed: cfg.InitialObservedTT},
+		stop:       make(chan struct{}),
 	}
+}
+
+func (d *decider) SetDroppedPartitions(dropped map[int64]struct{}) {
+	if len(dropped) == 0 {
+		d.dropped.Store(nil)
+		return
+	}
+	cp := make(map[int64]struct{}, len(dropped))
+	for pid := range dropped {
+		cp[pid] = struct{}{}
+	}
+	d.dropped.Store(&cp)
 }
 
 // WaitUntil makes the writes of the vchannel wait until observe reaches tt.
@@ -131,6 +153,9 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 		} else if len(req.PartitionIDs) != 1 && len(req.PartitionIDs) != len(req.PKs) {
 			return nil, errors.Wrapf(errPartitionCountMismatch, "%d partition ids for %d keys", len(req.PartitionIDs), len(req.PKs))
 		}
+		if len(req.Expirations) != 0 && len(req.Expirations) != len(req.PKs) {
+			return nil, errors.Wrapf(errExpirationCountMismatch, "%d expirations for %d keys", len(req.Expirations), len(req.PKs))
+		}
 	case KindDelete:
 	default:
 		return nil, errors.Wrapf(errInvalidWriteKind, "%d", req.Kind)
@@ -143,7 +168,7 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 	if err := d.waitError(); err != nil {
 		return nil, err
 	}
-	if err := intent.acquire(ctx, req.Kind, req.PKs, req.PartitionIDs); err != nil {
+	if err := intent.acquire(ctx, req.Kind, req.PKs, req.PartitionIDs, req.Expirations); err != nil {
 		return nil, err
 	}
 
@@ -166,7 +191,7 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 
 	switch req.Kind {
 	case KindPut:
-		presentIndices, err := d.decidePut(ctx, intent.write, req.PKs)
+		presentIndices, err := d.decidePut(ctx, intent.write, req.PKs, req.NowTimeTick)
 		if err != nil {
 			intent.abort()
 			return nil, err
@@ -189,7 +214,7 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 		return intent, nil
 
 	case KindDelete:
-		matched, err := d.decideDelete(ctx, intent.write, req.PKs, req.PartitionID)
+		matched, err := d.decideDelete(ctx, intent.write, req.PKs, req.PartitionID, req.NowTimeTick)
 		if err != nil {
 			intent.abort()
 			return nil, err
@@ -213,14 +238,37 @@ func errClosed(vchannel string) error {
 	return errors.Mark(errors.Wrapf(engine.ErrClosed, "primary key index of vchannel %s is closed", vchannel), pkroot.ErrUnavailable)
 }
 
+func safeNowUsFromObservedTT(observedTT uint64) (int64, bool) {
+	if observedTT == 0 {
+		return 0, false
+	}
+	physMs, _ := tsoutil.ParseHybridTs(observedTT)
+	return physMs * 1000, true
+}
+
+func isExpiredAt(hasExpireAt bool, expireAtUs int64, safeNowUs int64, hasClock bool) bool {
+	return hasClock && hasExpireAt && safeNowUs >= expireAtUs
+}
+
+func isDroppedPartition(dropped *map[int64]struct{}, partID int64) bool {
+	if dropped == nil {
+		return false
+	}
+	_, ok := (*dropped)[partID]
+	return ok
+}
+
 // decidePut returns the strictly ascending indices into pks that currently exist
-// (in any partition). Rule B: inflightSet first, then engine without value decoding.
-func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]int, error) {
-	states := d.inflight.statesAhead(w)
+// (in any non-dropped partition and not expired at the conservative WAL clock).
+// Rule B: inflightSet first, then engine.
+func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK, nowTimeTick uint64) ([]int, error) {
+	states, observedTT := d.inflight.statesAhead(w, d.ttlMode, d.ttlSeconds)
+	dropped := d.dropped.Load()
+	safeNowUs, hasClock := safeNowUsFromObservedTT(max(observedTT, nowTimeTick))
 	if len(states) == 0 {
 		// Common hot path: no key has a predecessor in inflightSet; engine
-		// answers alone with zero value decoding.
-		return d.probePresent(ctx, pks)
+		// answers alone (zero value decoding when dropped==nil && TTLModeNone).
+		return d.probePresent(ctx, pks, dropped, safeNowUs, hasClock)
 	}
 	var toProbe []PK
 	var toProbeIdx []int
@@ -230,7 +278,7 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 			toProbeIdx = append(toProbeIdx, i)
 		}
 	}
-	inEngine, err := d.probePresent(ctx, toProbe)
+	inEngine, err := d.probePresent(ctx, toProbe, dropped, safeNowUs, hasClock)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +286,9 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 	j := 0
 	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
-			if st.kind == KindPut {
+			if st.kind == KindPut &&
+				!isDroppedPartition(dropped, st.partID) &&
+				!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock) {
 				present = append(present, i)
 			}
 			continue
@@ -252,12 +302,14 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 }
 
 // decideDelete returns the strictly ascending indices into pks whose current
-// live row matches targetPartID (or exists in any partition when
-// targetPartID == common.AllPartitionsID). Rule B: inflightSet first, then
-// engine.
-func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64) ([]int, error) {
+// live (non-dropped, non-expired) row matches targetPartID (or exists in any
+// partition when targetPartID == common.AllPartitionsID). Rule B: inflightSet
+// first, then engine.
+func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64, nowTimeTick uint64) ([]int, error) {
 	allPartitions := targetPartID == common.AllPartitionsID
-	states := d.inflight.statesAhead(w)
+	states, observedTT := d.inflight.statesAhead(w, d.ttlMode, d.ttlSeconds)
+	dropped := d.dropped.Load()
+	safeNowUs, hasClock := safeNowUsFromObservedTT(max(observedTT, nowTimeTick))
 	var toProbe []PK
 	var toProbeIdx []int
 	if len(states) == 0 {
@@ -271,7 +323,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 		}
 	}
 
-	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID)
+	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID, dropped, safeNowUs, hasClock)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +335,10 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	ej := 0
 	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
-			if st.kind == KindPut && (allPartitions || st.partID == targetPartID) {
+			if st.kind == KindPut &&
+				(allPartitions || st.partID == targetPartID) &&
+				!isDroppedPartition(dropped, st.partID) &&
+				!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock) {
 				matched = append(matched, i)
 			}
 			continue
@@ -296,9 +351,10 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	return matched, nil
 }
 
-// probePresent returns the strictly ascending indices into pks that the engine
-// holds. Only the presence of a key matters, so the values are not decoded.
-func (d *decider) probePresent(ctx context.Context, pks []PK) ([]int, error) {
+// probePresent returns the strictly ascending indices into pks that are live in
+// the engine. When dropped == nil && d.ttlMode == TTLModeNone, only key
+// presence matters and values are not decoded.
+func (d *decider) probePresent(ctx context.Context, pks []PK, dropped *map[int64]struct{}, safeNowUs int64, hasClock bool) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -313,19 +369,32 @@ func (d *decider) probePresent(ctx context.Context, pks []PK) ([]int, error) {
 	if len(values) != len(keys) {
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
+	needDecode := dropped != nil || d.ttlMode != TTLModeNone
 	var present []int
-	for i := range pks {
-		if values[i] != nil {
-			present = append(present, i)
+	for i, val := range values {
+		if val == nil {
+			continue
 		}
+		if !needDecode {
+			present = append(present, i)
+			continue
+		}
+		entry, err := codec.DecodePKEntry(val)
+		if err != nil {
+			return nil, errors.Wrapf(err, "decode pk entry for vchannel %s", d.vchannel)
+		}
+		if isDroppedPartition(dropped, entry.PartitionID) || isExpiredAt(entry.HasExpireAt, entry.ExpireAtUs, safeNowUs, hasClock) {
+			continue
+		}
+		present = append(present, i)
 	}
 	return present, nil
 }
 
 // probeDeleteMatch returns the strictly ascending indices into pks whose
-// stored PKEntry in engine exists (when targetPartID == common.AllPartitionsID,
-// without decoding values) or has PartitionID == targetPartID.
-func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
+// stored PKEntry in engine is live (non-dropped, non-expired) and matches
+// targetPartID (or any partition when targetPartID == common.AllPartitionsID).
+func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64, dropped *map[int64]struct{}, safeNowUs int64, hasClock bool) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -341,12 +410,13 @@ func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID i
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
 	allPartitions := targetPartID == common.AllPartitionsID
+	needDecode := dropped != nil || d.ttlMode != TTLModeNone
 	var matched []int
 	for i, val := range values {
 		if val == nil {
 			continue
 		}
-		if allPartitions {
+		if allPartitions && !needDecode {
 			matched = append(matched, i)
 			continue
 		}
@@ -354,9 +424,13 @@ func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID i
 		if err != nil {
 			return nil, errors.Wrapf(err, "decode pk entry for vchannel %s", d.vchannel)
 		}
-		if entry.PartitionID == targetPartID {
-			matched = append(matched, i)
+		if !allPartitions && entry.PartitionID != targetPartID {
+			continue
 		}
+		if isDroppedPartition(dropped, entry.PartitionID) || isExpiredAt(entry.HasExpireAt, entry.ExpireAtUs, safeNowUs, hasClock) {
+			continue
+		}
+		matched = append(matched, i)
 	}
 	return matched, nil
 }
@@ -423,9 +497,9 @@ func (i *WriteIntent) resolve() {
 // the downstream append: observe may apply a write as soon as its append is
 // acknowledged, which can be before the append returns, so an entry enqueued
 // after the append could be left in the set forever.
-func (i *WriteIntent) acquire(ctx context.Context, kind WriteKind, pks []PK, partIDs []int64) error {
+func (i *WriteIntent) acquire(ctx context.Context, kind WriteKind, pks []PK, partIDs []int64, expirations []Expiration) error {
 	start := time.Now()
-	w, ahead, err := i.d.inflight.enqueue(kind, pks, partIDs)
+	w, ahead, err := i.d.inflight.enqueue(kind, pks, partIDs, expirations)
 	if err != nil {
 		return err
 	}

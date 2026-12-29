@@ -1,0 +1,439 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/tests/integration"
+)
+
+const dedupTTLField = "expire_at"
+
+// TestDropPartitionCleanupAndRecovery verifies end-to-end DropPartition
+// DropMarker semantics across flushed SSTs, active memtable, immediate
+// re-insert, Upsert pruning, and StreamingNode restart recovery.
+func (s *WriteDedupSuite) TestDropPartitionCleanupAndRecovery() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestPKIndexDropPart" + funcutil.GenRandomStr()
+	s.createAndLoadCollectionWithShards(ctx, collectionName, 2, []string{"p1", "p2"})
+
+	// Insert [0..9] (tag=1) into p1 and [10..19] (tag=2) into p2, then flush so
+	// p1 keys are committed in PKIndex SSTs.
+	s.insertToPartition(ctx, collectionName, "p1", 0, 10, 1)
+	s.insertToPartition(ctx, collectionName, "p2", 10, 10, 2)
+	s.flush(ctx, collectionName)
+	s.waitForManifest(ctx, collectionName)
+
+	// Insert additional unflushed keys [20..24] (tag=1) into p1 (live in memtable/WAL).
+	s.insertToPartition(ctx, collectionName, "p1", 20, 5, 1)
+	s.Equal(int64(25), s.queryCount(ctx, collectionName))
+
+	// Duplicate insert of 0 before DropPartition must fail.
+	dupResp, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{0}, 9)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Release p1 and drop p1.
+	relResp, err := s.Cluster.MilvusClient.ReleasePartitions(ctx, &milvuspb.ReleasePartitionsRequest{
+		CollectionName: collectionName,
+		PartitionNames: []string{"p1"},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(relResp), relResp.GetReason())
+
+	dropResp, err := s.Cluster.MilvusClient.DropPartition(ctx, &milvuspb.DropPartitionRequest{
+		CollectionName: collectionName,
+		PartitionName:  "p1",
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(dropResp), dropResp.GetReason())
+
+	// Immediate re-insert of dropped keys from both SST (0, 1) and memtable (20)
+	// into p2 must wait for the observe barrier and succeed without false duplicates.
+	insResp, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{0, 1, 20}, 9)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(insResp.GetStatus()), insResp.GetStatus().GetReason())
+
+	// Upsert of dropped keys [2, 21] into p2 must emit zero WAL delete rows.
+	delBefore := s.totalWALDeleteRows()
+	s.upsertPKs(ctx, collectionName, "p2", []int64{2, 21}, 8)
+	s.Equal(delBefore, s.totalWALDeleteRows(), "Upsert of dropped-partition PKs must emit zero WAL delete rows")
+
+	// Surviving key 10 in p2 must still reject duplicate Insert.
+	dupSurv, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{10}, 7)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupSurv.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Flush so DropPartition markers persist to the manifest, then restart StreamingNode.
+	s.flush(ctx, collectionName)
+	s.waitForManifest(ctx, collectionName)
+
+	for _, sn := range s.Cluster.GetAllStreamingNodes() {
+		_ = sn.Stop()
+	}
+	s.Cluster.AddStreamingNode()
+	s.waitUntilQueryable(ctx, collectionName)
+
+	// After restart: dropped key 3 (from p1, never re-inserted) succeeds on Insert into p2.
+	insAfterRestart, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{3}, 6)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(insAfterRestart.GetStatus()), insAfterRestart.GetStatus().GetReason())
+
+	// Re-inserted key 0 and surviving key 10 must still reject duplicate Insert.
+	for _, livePK := range []int64{0, 10} {
+		resp, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{livePK}, 5)
+		s.Require().NoError(err)
+		s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+	}
+
+	// Expected live rows: [10..19] (10) + [0, 1, 20] (3) + [2, 21] (2) + [3] (1) = 16.
+	s.Equal(int64(16), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{0: 9, 2: 8, 3: 6, 10: 2, 20: 9, 21: 8},
+		s.queryTags(ctx, collectionName, []int64{0, 2, 3, 4, 10, 20, 21, 22}))
+}
+
+// TestCollectionTTLSecondsExpiry verifies collection.ttl.seconds=2 on a
+// KV(unique=true) collection: duplicate Insert is rejected before expiry,
+// succeeds after expiry on an idle channel, and Upsert of expired keys emits
+// zero WAL delete rows.
+func (s *WriteDedupSuite) TestCollectionTTLSecondsExpiry() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestPKIndexCollTTL" + funcutil.GenRandomStr()
+	s.createPlainCollection(ctx, collectionName, []*commonpb.KeyValuePair{
+		{Key: common.CollectionTTLConfigKey, Value: "2"},
+	})
+	pkIdxResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: collectionName,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(pkIdxResp), pkIdxResp.GetReason())
+	s.WaitForIndexBuiltWithIndexName(ctx, collectionName, dedupPKField, dedupPKIndexName)
+
+	vecIdxResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: collectionName,
+		FieldName:      integration.FloatVecField,
+		IndexName:      "_default",
+		ExtraParams:    integration.ConstructIndexParam(dedupDim, integration.IndexFaissIvfFlat, metric.L2),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(vecIdxResp), vecIdxResp.GetReason())
+	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
+
+	loadResp, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
+		CollectionName: collectionName,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(loadResp), loadResp.GetReason())
+	s.WaitForLoad(ctx, collectionName)
+
+	// Insert [0..4] (tag=1).
+	s.insert(ctx, collectionName, 0, 5, 1)
+
+	// Immediately before TTL expires, duplicate Insert of 0 must fail.
+	dupResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0}, 9)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Wait on an IDLE channel until TTL expires and re-inserting [0, 1] succeeds.
+	s.Require().Eventually(func() bool {
+		resp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0, 1}, 2)
+		return err == nil && merr.Ok(resp.GetStatus())
+	}, 20*time.Second, 250*time.Millisecond, "expired keys must become re-insertable on an idle channel")
+
+	// Upsert of expired keys [2, 3] must emit zero WAL delete rows.
+	delBefore := s.totalWALDeleteRows()
+	s.upsertPKs(ctx, collectionName, "", []int64{2, 3}, 3)
+	s.Equal(delBefore, s.totalWALDeleteRows(), "Upsert of expired PKs must emit zero WAL delete rows")
+
+	s.Equal(map[int64]int64{0: 2, 1: 2, 2: 3, 3: 3}, s.queryTags(ctx, collectionName, []int64{0, 1, 2, 3, 4}))
+}
+
+// TestTTLFieldExpiryAndPartialUpdate verifies per-row TIMESTAMPTZ ttl_field
+// semantics end-to-end: future expiry, past/0/negative immediate expiry, NULL
+// never-expiring, Upsert toggling NULL <-> finite, partial-update Upsert
+// preserving ttl_field, and survival across StreamingNode restart.
+func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestPKIndexTTLField" + funcutil.GenRandomStr()
+	s.createTTLFieldCollection(ctx, collectionName, true)
+
+	now := time.Now().UTC()
+	future2s := now.Add(2 * time.Second).Format(time.RFC3339Nano)
+	farFuture := now.Add(10 * time.Minute).Format(time.RFC3339Nano)
+	past := now.Add(-30 * time.Second).Format(time.RFC3339Nano)
+	epochZero := "1970-01-01T00:00:00Z"
+	beforeEpoch := "1969-12-31T23:59:59Z"
+
+	// Insert:
+	//   pk=1: future2s (expires in 2s)
+	//   pk=2: NULL (never expires)
+	//   pk=3: past (already expired)
+	//   pk=4: epoch 0 (already expired)
+	//   pk=5: negative timestamp (already expired)
+	//   pk=6: farFuture (for partial-update Upsert test)
+	resp, err := s.rawInsertTTLField(ctx, collectionName,
+		[]int64{1, 2, 3, 4, 5, 6},
+		[]int64{1, 2, 3, 4, 5, 6},
+		[]string{future2s, past, epochZero, beforeEpoch, farFuture},
+		[]bool{true, false, true, true, true, true})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+
+	// Already-expired PKs (3, 4, 5) can be re-inserted immediately.
+	resp, err = s.rawInsertTTLField(ctx, collectionName,
+		[]int64{3, 4, 5},
+		[]int64{30, 40, 50},
+		[]string{farFuture, farFuture, farFuture},
+		[]bool{true, true, true})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+
+	// Live PKs (1, 2, 6) reject duplicate Insert.
+	for _, livePK := range []int64{1, 2, 6} {
+		dupResp, err := s.rawInsertTTLField(ctx, collectionName,
+			[]int64{livePK}, []int64{99}, []string{farFuture}, []bool{true})
+		s.Require().NoError(err)
+		s.ErrorIs(merr.Error(dupResp.GetStatus()), merr.ErrDuplicatePrimaryKey, "pk=%d must be live", livePK)
+	}
+
+	// Partial-update Upsert on pk=6 omitting expire_at preserves its farFuture TTL and updates tag=60.
+	partialResp, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+		CollectionName: collectionName,
+		PartialUpdate:  true,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupPKField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{6}}}},
+				},
+			},
+			integration.NewInt64SameFieldData(dedupTagField, 1, 60),
+		},
+		HashKeys: integration.GenerateHashKeys(1),
+		NumRows:  1,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(partialResp.GetStatus()), partialResp.GetStatus().GetReason())
+	s.Equal(map[int64]int64{6: 60}, s.queryTags(ctx, collectionName, []int64{6}))
+
+	// Wait on an IDLE channel until pk=1 expires and re-insert succeeds.
+	s.Require().Eventually(func() bool {
+		r, err := s.rawInsertTTLField(ctx, collectionName,
+			[]int64{1}, []int64{10}, []string{farFuture}, []bool{true})
+		return err == nil && merr.Ok(r.GetStatus())
+	}, 20*time.Second, 250*time.Millisecond, "pk=1 must expire and allow re-insert")
+
+	// pk=2 (NULL) must STILL reject duplicate Insert.
+	dupNull, err := s.rawInsertTTLField(ctx, collectionName,
+		[]int64{2}, []int64{99}, []string{farFuture}, []bool{true})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupNull.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Upsert pk=2 switching NULL -> past, then Insert pk=2 succeeds immediately.
+	s.upsertTTLField(ctx, collectionName, []int64{2}, []int64{20}, []string{past}, []bool{true})
+	reins2, err := s.rawInsertTTLField(ctx, collectionName,
+		[]int64{2}, []int64{21}, []string{farFuture}, []bool{true})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(reins2.GetStatus()), reins2.GetStatus().GetReason())
+
+	// Flush + StreamingNode restart: verify farFuture keys (1, 2, 6) stay live.
+	s.flush(ctx, collectionName)
+	s.waitForManifest(ctx, collectionName)
+	for _, sn := range s.Cluster.GetAllStreamingNodes() {
+		_ = sn.Stop()
+	}
+	s.Cluster.AddStreamingNode()
+	s.waitUntilQueryable(ctx, collectionName)
+
+	for _, livePK := range []int64{1, 2, 6} {
+		dupAfter, err := s.rawInsertTTLField(ctx, collectionName,
+			[]int64{livePK}, []int64{99}, []string{farFuture}, []bool{true})
+		s.Require().NoError(err)
+		s.ErrorIs(merr.Error(dupAfter.GetStatus()), merr.ErrDuplicatePrimaryKey)
+	}
+	s.Equal(map[int64]int64{1: 10, 2: 21, 3: 30, 4: 40, 5: 50, 6: 60},
+		s.queryTags(ctx, collectionName, []int64{1, 2, 3, 4, 5, 6}))
+}
+
+func (s *WriteDedupSuite) createTTLFieldCollection(ctx context.Context, collectionName string, load bool) {
+	schema := integration.ConstructSchema(collectionName, dedupDim, false,
+		&schemapb.FieldSchema{
+			FieldID:      100,
+			Name:         dedupPKField,
+			IsPrimaryKey: true,
+			DataType:     schemapb.DataType_Int64,
+		},
+		&schemapb.FieldSchema{
+			FieldID:  101,
+			Name:     integration.FloatVecField,
+			DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.DimKey, Value: strconv.Itoa(dedupDim)},
+			},
+		},
+		&schemapb.FieldSchema{
+			FieldID:  102,
+			Name:     dedupTagField,
+			DataType: schemapb.DataType_Int64,
+		},
+		&schemapb.FieldSchema{
+			FieldID:  103,
+			Name:     dedupTTLField,
+			DataType: schemapb.DataType_Timestamptz,
+			Nullable: true,
+		},
+	)
+	marshaledSchema, err := proto.Marshal(schema)
+	s.Require().NoError(err)
+
+	createResp, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+		CollectionName: collectionName,
+		Schema:         marshaledSchema,
+		ShardsNum:      1,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: dedupTTLField},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(createResp), createResp.GetReason())
+
+	pkIdxResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: collectionName,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(pkIdxResp), pkIdxResp.GetReason())
+	s.WaitForIndexBuiltWithIndexName(ctx, collectionName, dedupPKField, dedupPKIndexName)
+
+	if !load {
+		return
+	}
+	vecIdxResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: collectionName,
+		FieldName:      integration.FloatVecField,
+		IndexName:      "_default",
+		ExtraParams:    integration.ConstructIndexParam(dedupDim, integration.IndexFaissIvfFlat, metric.L2),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(vecIdxResp), vecIdxResp.GetReason())
+	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
+
+	loadResp, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
+		CollectionName: collectionName,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(loadResp), loadResp.GetReason())
+	s.WaitForLoad(ctx, collectionName)
+}
+
+func (s *WriteDedupSuite) rawInsertTTLField(ctx context.Context, collectionName string, pks, tags []int64, validStrings []string, validData []bool) (*milvuspb.MutationResult, error) {
+	return s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
+		CollectionName: collectionName,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupPKField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}}},
+				},
+			},
+			integration.NewFloatVectorFieldData(integration.FloatVecField, len(pks), dedupDim),
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupTagField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: tags}}},
+				},
+			},
+			{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: dedupTTLField,
+				ValidData: validData,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: validStrings}}},
+				},
+			},
+		},
+		HashKeys: integration.GenerateHashKeys(len(pks)),
+		NumRows:  uint32(len(pks)),
+	})
+}
+
+func (s *WriteDedupSuite) upsertTTLField(ctx context.Context, collectionName string, pks, tags []int64, validStrings []string, validData []bool) {
+	resp, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+		CollectionName: collectionName,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupPKField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}}},
+				},
+			},
+			integration.NewFloatVectorFieldData(integration.FloatVecField, len(pks), dedupDim),
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupTagField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: tags}}},
+				},
+			},
+			{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: dedupTTLField,
+				ValidData: validData,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: validStrings}}},
+				},
+			},
+		},
+		HashKeys: integration.GenerateHashKeys(len(pks)),
+		NumRows:  uint32(len(pks)),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+}

@@ -73,26 +73,25 @@ primary key field of a fixed type.
 Order preservation is what lets an SST's min/max key prune point lookups
 without decoding.
 
-A value starts with a kind byte that selects its layout: `0x00` is a tombstone
-and carries nothing else, `0x01` is a 9-byte PK entry carrying the 8-byte
-big-endian partition ID (`[0x01][PartitionID 8B BE]`).
+A value starts with a kind byte that selects its layout under `codec_version = 1`:
 
-Later optional fields, redundant field data and a custom timestamp, go into a
-protobuf message `PKEntryExt` appended after the fixed part, as a new kind
-`0x02` = `[PartitionID 8B BE][PKEntryExt]`. The message runs to the end of the
-value, so it needs no length prefix, and a node that does not know a field
-skips it instead of failing. PartitionID keeps the same offset as in `0x01`, so
-the hot path that only reads PartitionID never unmarshals protobuf; only a
-caller that wants the optional fields pays for decoding. This follows
-CockroachDB's `MVCCValue`, which likewise pairs a hand-encoded simple form
-with an extended one.
+- `0x00` (`valueKindTombstone`, 1 byte): `[0x00]` — PK is deleted.
+- `0x01` (`valueKindPKEntry`, 9 bytes): `[0x01][PartitionID 8B BE]` — live row
+  with no expiration (all non-TTL collections, and rows where `ttl_field IS NULL`).
+- `0x02` (`valueKindPKEntryTTL`, 17 bytes): `[0x02][PartitionID 8B BE][ExpireAtUs 8B BE]` —
+  live row with an active UTC microsecond expiration timestamp (`int64`, full
+  signed 64-bit range valid including `<= 0`).
 
-The key and value kinds `0x00` and `0x01` are hand-encoded. Protobuf cannot
-encode the key at all, because varints and field tags do not preserve order,
-and writing a protobuf definition that merely describes a format the code does
-not actually use would put a second, diverging source of truth next to the
-real one. The layouts live in the codec package's comments, and golden tests
-pin the exact bytes.
+`PartitionID` sits at `b[1:9]` in both `0x01` and `0x02`, so hot-path lookups
+decode fixed big-endian fields with zero protobuf overhead and zero heap
+allocations. All three value kinds are hand-encoded; golden tests in
+`internal/pkindex/codec/value_test.go` pin their exact bytes.
+
+`PKEntry.IsExpired(nowUs)` reports `HasExpireAt && nowUs >= ExpireAtUs`,
+matching QueryNode and DataNode TTL filtering (`alive iff ttl_field IS NULL OR
+ttl_field > physical_us`). For `collection.ttl.seconds`,
+`ExpireAtUsFromTimeTick(tt, ttlSeconds)` computes `physical_ms*1000 + ttlSeconds*1_000_000`
+and clamps overflow to `math.MaxInt64`.
 
 A delete is stored as the tombstone value, not as the storage engine's native
 tombstone. A delete on the writable side must mask an older entry in the

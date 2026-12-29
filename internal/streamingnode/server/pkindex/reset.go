@@ -56,7 +56,15 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 		return false, err
 	}
 	idx.resetTT.Store(tt)
+	idx.dropDirtyTT.Store(0)
 	idx.sstStore.resetEpoch++
+	idx.sstStore.localDropped = nil
+	idx.sstStore.installedDropped = nil
+	idx.sstStore.installedCheckpoint = 0
+	if tt > idx.sstStore.retiredTT {
+		idx.sstStore.retiredTT = tt
+	}
+	idx.sstStore.syncDeciderDroppedLocked()
 	oldInstalled := idx.sstStore.installedPaths
 	idx.sstStore.installedPaths = nil
 	oldRetained := idx.sstStore.retainedDownloads

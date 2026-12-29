@@ -83,26 +83,15 @@ func (s *Server) checkPKIndexCreateRequest(coll *meta.CollectionInfo, req *index
 }
 
 // checkPKIndexCreatePreconditions checks the dynamic preconditions for creating
-// a new KV index: the switch, TTL mutual exclusion, the streaming node versions,
-// and the precheck that the collection is empty. It runs AFTER PlanCreateIndex
-// under the collection lock of the broadcast, so an idempotent retry for an
-// already existing KV index succeeds even on a populated collection. Writes
-// still can race: each streaming node decides again at the position of the
-// CreateIndex.
-func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, coll *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
+// a new KV index: the switch, the streaming node versions, and the precheck
+// that the collection is empty. It runs AFTER PlanCreateIndex under the
+// collection lock of the broadcast, so an idempotent retry for an already
+// existing KV index succeeds even on a populated collection. Writes still can
+// race: each streaming node decides again at the position of the CreateIndex.
+func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, _ *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
 	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg("%s index is disabled, set %s to true to enable it",
 			common.KVIndexType, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
-	}
-	if coll != nil {
-		props := coll.Properties
-		if len(props) == 0 && coll.Schema != nil {
-			props = coll.Schema.GetProperties()
-		}
-		if common.IsCollectionTTLEnabled(props) {
-			return merr.WrapErrParameterInvalidMsg("%s index is not supported on a collection with TTL enabled",
-				common.KVIndexType)
-		}
 	}
 	if err := s.checkPKIndexStreamingNodeVersions(ctx); err != nil {
 		return err

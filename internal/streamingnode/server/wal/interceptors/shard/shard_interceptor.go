@@ -215,6 +215,9 @@ func (impl *shardInterceptor) handleDropPartition(ctx context.Context, msg messa
 		return msgID, err
 	}
 	impl.shardManager.DropPartition(message.MustAsImmutableDropPartitionMessageV1(msg.IntoImmutableMessage(msgID)))
+	if impl.pkIndex != nil {
+		impl.pkIndex.onObserveBarrier(dropPartitionMessage.VChannel(), msg.TimeTick())
+	}
 	return msgID, nil
 }
 

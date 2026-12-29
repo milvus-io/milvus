@@ -435,6 +435,32 @@ func (c *PChannelIndexManager) ResetIndex(ctx context.Context, vchannel string, 
 	return nil
 }
 
+// DropPartition records a DropPartition marker for partitionID at tt on the
+// Index of vchannel, pins LastAcked via trackDirty, and requests a flush so
+// even an idle vchannel persists the DropMarker to its manifest. A vchannel
+// without an Index is ignored, and so is an Index detached by a concurrent drop.
+func (c *PChannelIndexManager) DropPartition(ctx context.Context, vchannel string, partitionID int64, tt uint64) error {
+	idx := c.get(vchannel)
+	if idx == nil {
+		return nil
+	}
+	dirtied, err := idx.ObserveDropPartition(ctx, partitionID, tt)
+	if err != nil {
+		if errors.Is(err, engine.ErrClosed) && !c.attached(idx) {
+			return nil
+		}
+		return err
+	}
+	if dirtied {
+		c.trackDirty(idx)
+	}
+	c.requestFlush(idx, tt)
+	if c.wantsHandover() {
+		c.signal()
+	}
+	return nil
+}
+
 // WaitObserved waits until the observe advances observedTT (persisted or
 // volatile) strictly past tt, or (when vchannel != "") an Index with
 // EnableTimeTick >= tt is open on vchannel, or the manager closes, or ctx is

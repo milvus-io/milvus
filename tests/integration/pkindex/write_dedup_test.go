@@ -385,13 +385,21 @@ func (s *WriteDedupSuite) TestAllPartitionsDeleteImmediateReinsert() {
 	s.Equal(int64(9), s.queryCount(ctx, collectionName))
 }
 
-// TestTTLMutualExclusion verifies Phase-1 mutual exclusion between KV(unique=true)
-// primary key index and collection TTL (collection.ttl.seconds > 0 / ttl_field).
-func (s *WriteDedupSuite) TestTTLMutualExclusion() {
+// TestTTLDDLGuardrails verifies DDL rules for KV(unique=true) with TTL:
+//   - CreateIndex(KV, unique=true) succeeds on collections with
+//     collection.ttl.seconds > 0 or a TIMESTAMPTZ ttl_field.
+//   - While a live KV(unique=true) index exists, changing, enabling, disabling,
+//     or deleting effective TTL via AlterCollection, or dropping the active
+//     ttl_field via AlterCollectionSchema(DropField), is rejected with
+//     ErrParameterInvalid; no-op alters remain allowed.
+//   - After DropIndex removes KV(unique=true), altering TTL and dropping the
+//     ttl_field are allowed again.
+func (s *WriteDedupSuite) TestTTLDDLGuardrails() {
 	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
 	defer cancel()
 
-	// 1. Collection with collection.ttl.seconds > 0 rejects CreateIndex(KV, unique=true).
+	// 1. Collection with collection.ttl.seconds > 0 allows CreateIndex(KV, unique=true),
+	//    then enforces TTL immutability until DropIndex.
 	colTTL := "TestPKIndexTTLCol" + funcutil.GenRandomStr()
 	s.createPlainCollection(ctx, colTTL, []*commonpb.KeyValuePair{
 		{Key: common.CollectionTTLConfigKey, Value: "3600"},
@@ -406,30 +414,18 @@ func (s *WriteDedupSuite) TestTTLMutualExclusion() {
 		},
 	})
 	s.Require().NoError(err)
-	s.ErrorIs(merr.Error(idxResp), merr.ErrParameterInvalid)
+	s.Require().True(merr.Ok(idxResp), idxResp.GetReason())
+	s.WaitForIndexBuiltWithIndexName(ctx, colTTL, dedupPKField, dedupPKIndexName)
 
-	// Disabling TTL (setting 0) unlocks CreateIndex(KV, unique=true).
+	// No-op alter keeping collection.ttl.seconds=3600 is allowed.
 	alterResp, err := s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		CollectionName: colTTL,
-		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}},
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "3600"}},
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
 
-	idxResp, err = s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
-		CollectionName: colTTL,
-		FieldName:      dedupPKField,
-		IndexName:      dedupPKIndexName,
-		ExtraParams: []*commonpb.KeyValuePair{
-			{Key: common.IndexTypeKey, Value: common.KVIndexType},
-			{Key: common.IndexUniqueKey, Value: "true"},
-		},
-	})
-	s.Require().NoError(err)
-	s.Require().True(merr.Ok(idxResp), idxResp.GetReason())
-	s.WaitForIndexBuiltWithIndexName(ctx, colTTL, dedupPKField, dedupPKIndexName)
-
-	// 2. Enabling TTL on a collection with a live KV(unique=true) index is rejected.
+	// Modifying TTL value is rejected.
 	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		CollectionName: colTTL,
 		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "120"}},
@@ -437,15 +433,23 @@ func (s *WriteDedupSuite) TestTTLMutualExclusion() {
 	s.Require().NoError(err)
 	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
 
-	// Setting TTL to 0 remains allowed even while KV(unique=true) exists.
+	// Disabling TTL (setting 0) is rejected while KV(unique=true) is live.
 	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		CollectionName: colTTL,
 		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}},
 	})
 	s.Require().NoError(err)
-	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
 
-	// 3. After dropping KV(unique=true), enabling TTL succeeds.
+	// Deleting collection.ttl.seconds is rejected while KV(unique=true) is live.
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTL,
+		DeleteKeys:     []string{common.CollectionTTLConfigKey},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
+
+	// After dropping KV(unique=true), changing and disabling TTL succeeds.
 	dropResp, err := s.Cluster.MilvusClient.DropIndex(ctx, &milvuspb.DropIndexRequest{
 		CollectionName: colTTL,
 		FieldName:      dedupPKField,
@@ -460,6 +464,61 @@ func (s *WriteDedupSuite) TestTTLMutualExclusion() {
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+
+	// 2. Non-TTL collection with KV(unique=true) rejects enabling TTL, allows no-op 0.
+	colNoTTL := "TestPKIndexNoTTLCol" + funcutil.GenRandomStr()
+	s.createPlainCollection(ctx, colNoTTL, nil)
+	idxResp, err = s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: colNoTTL,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(idxResp), idxResp.GetReason())
+	s.WaitForIndexBuiltWithIndexName(ctx, colNoTTL, dedupPKField, dedupPKIndexName)
+
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colNoTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "120"}},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
+
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colNoTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+
+	// 3. Collection with TIMESTAMPTZ ttl_field allows CreateIndex(KV, unique=true),
+	//    rejects AlterCollection deleting/clearing ttl_field and rejects DropField on ttl_field.
+	colTTLField := "TestPKIndexTTLFieldDDL" + funcutil.GenRandomStr()
+	s.createTTLFieldCollection(ctx, colTTLField, false)
+
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTLField,
+		DeleteKeys:     []string{common.CollectionTTLFieldKey},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
+
+	dropFieldResp, err := s.Cluster.MilvusClient.AlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{
+		CollectionName: colTTLField,
+		Action: &milvuspb.AlterCollectionSchemaRequest_Action{
+			Op: &milvuspb.AlterCollectionSchemaRequest_Action_DropRequest{
+				DropRequest: &milvuspb.AlterCollectionSchemaRequest_DropRequest{
+					Identifier: &milvuspb.AlterCollectionSchemaRequest_DropRequest_FieldName{FieldName: "expire_at"},
+				},
+			},
+		},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dropFieldResp.GetAlterStatus()), merr.ErrParameterInvalid)
 }
 
 func (s *WriteDedupSuite) createPlainCollection(ctx context.Context, collectionName string, props []*commonpb.KeyValuePair) {
