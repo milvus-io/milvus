@@ -611,6 +611,8 @@ TEST(IndexLoadTest, MarisaMmapEstimateReservesLegacyCsrFallback) {
         (2 * static_cast<uint64_t>(kNumRows) + 1) * sizeof(uint32_t);
     constexpr uint64_t kLegacyCsrPeakBytes =
         (3 * static_cast<uint64_t>(kNumRows) + 1) * sizeof(uint32_t);
+    const uint64_t validity_bytes =
+        milvus::TargetBitmap(kNumRows).size_in_bytes();
 
     milvus::segcore::LoadIndexInfo loadIndexInfo{};
     loadIndexInfo.collection_id = 1;
@@ -642,11 +644,12 @@ TEST(IndexLoadTest, MarisaMmapEstimateReservesLegacyCsrFallback) {
             milvus::storage::MaxEntryStreamTaskBytes(), false));
 
     ASSERT_EQ(request.final_memory_cost,
-              kLegacyCsrResidentBytes + kScalarIndexFixedResidentBytes);
+              kLegacyCsrResidentBytes + validity_bytes +
+                  kScalarIndexFixedResidentBytes);
     ASSERT_EQ(request.final_disk_cost, kIndexSize);
     ASSERT_EQ(request.max_memory_cost,
-              kLegacyCsrPeakBytes + kScalarIndexFixedResidentBytes +
-                  stream_memory_overhead);
+              kLegacyCsrPeakBytes + validity_bytes +
+                  kScalarIndexFixedResidentBytes + stream_memory_overhead);
     ASSERT_EQ(request.max_disk_cost, kIndexSize);
     ASSERT_TRUE(request.has_raw_data);
 }

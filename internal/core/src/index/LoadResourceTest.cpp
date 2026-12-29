@@ -1306,6 +1306,31 @@ TEST(ScalarIndexV3ResourceTest, TantivyValidityCrossesWordBoundaryOnce) {
     }
 }
 
+TEST(ScalarIndexV3ResourceTest, MarisaReservesValidityBitmap) {
+    constexpr int64_t rows = 65;
+    constexpr uint64_t index_bytes = 1024;
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        const auto estimate = [&](int64_t count) {
+            return ScalarIndexLoadResource(DataType::VARCHAR,
+                                           0,
+                                           index_bytes,
+                                           V3Params(MARISA_TRIE),
+                                           mmap,
+                                           count);
+        };
+        const auto previous = estimate(rows - 1);
+        const auto actual = estimate(rows);
+        // Row 65 adds one bitmap word. In mmap mode it also adds a uint32 to
+        // each of the two resident (three peak) arrays of a rebuilt CSR.
+        EXPECT_EQ(actual.final_memory_cost - previous.final_memory_cost,
+                  sizeof(uint64_t) + (mmap ? 2 * sizeof(uint32_t) : 0));
+        EXPECT_EQ(actual.max_memory_cost - previous.max_memory_cost,
+                  sizeof(uint64_t) + (mmap ? 3 * sizeof(uint32_t) : 0));
+        EXPECT_EQ(actual.final_disk_cost, mmap ? index_bytes : 0);
+    }
+}
+
 TEST(ScalarIndexV3ResourceTest, BitmapFrozenScratchIsBoundedForRunPayloads) {
     milvus::test::ScopedLoadTransientBudget budget(1);
     constexpr uint64_t mib = 1024 * 1024;

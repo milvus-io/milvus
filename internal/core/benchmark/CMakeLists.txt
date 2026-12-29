@@ -90,3 +90,19 @@ if (LINUX)
     target_link_options(sorted_range_benchmark PRIVATE "LINKER:--allow-multiple-definition")
 endif ()
 install(TARGETS sorted_range_benchmark DESTINATION benchmark)
+
+# Trie filters by operator, distinct keys and null ratio, over heap layouts.
+# main() refuses to run unless built with NDEBUG (CMAKE_BUILD_TYPE=Release).
+add_executable(marisa_benchmark MarisaBenchmark.cpp)
+target_include_directories(marisa_benchmark PRIVATE
+    ${CMAKE_HOME_DIRECTORY}/src
+    ${CMAKE_HOME_DIRECTORY}/src/thirdparty
+    ${KNOWHERE_INCLUDE_DIR}
+    ${MILVUS_STORAGE_INCLUDE_DIR}
+    ${MILVUS_COMMON_INCLUDE_DIR})
+target_link_libraries(marisa_benchmark PRIVATE milvus_core milvus_conan_deps benchmark::benchmark)
+if (LINUX)
+    # Same XXH symbol collision as the unit-test binaries, see unittest/CMakeLists.txt.
+    target_link_options(marisa_benchmark PRIVATE "LINKER:--allow-multiple-definition")
+endif ()
+install(TARGETS marisa_benchmark DESTINATION benchmark)

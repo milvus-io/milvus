@@ -37,6 +37,9 @@ MarisaIndexStorage::Validate() const {
     AssertInfo(csr_index != nullptr, "marisa reader is missing CSR index");
     AssertInfo(csr_index[csr_num_keys] == 0 || csr_offsets != nullptr,
                "marisa reader is missing CSR offsets");
+    AssertInfo(GetValidityKind() != ValidityKind::Mixed ||
+                   (valid_bitmap && valid_bitmap->size() == str_ids_size),
+               "marisa reader is missing row validity");
     AssertInfo(value_type == DataType::STRING ||
                    value_type == DataType::VARCHAR ||
                    value_type == DataType::TEXT,
@@ -285,9 +288,36 @@ MarisaIndexReader::ValueType() const {
     return index_->Metadata().value_type;
 }
 
+ValidityKind
+MarisaIndexStorage::GetValidityKind() const {
+    const size_t valid_rows = csr_index[csr_num_keys];
+    if (valid_rows == str_ids_size) {
+        return ValidityKind::AllValid;
+    }
+    return valid_rows == 0 ? ValidityKind::AllNull : ValidityKind::Mixed;
+}
+
+void
+MarisaIndexStorage::CacheValidity() {
+    if (GetValidityKind() != ValidityKind::Mixed) {
+        return;
+    }
+    auto bitmap = std::make_shared<TargetBitmap>(str_ids_size);
+    for (size_t row = 0; row < str_ids_size; ++row) {
+        if (!IsNullKeyId(str_ids[row])) {
+            bitmap->set(row);
+        }
+    }
+    valid_bitmap = std::move(bitmap);
+}
+
 cachinglayer::ResourceUsage
 MarisaIndexStorage::CellByteSize() const {
     size_t bytes = sizeof(MarisaIndexStorage);
+    if (valid_bitmap) {
+        AddUsageBytes(bytes, sizeof(TargetBitmap));
+        AddUsageBytes(bytes, valid_bitmap->size_in_bytes());
+    }
     if (json_exists) {
         AddUsageBytes(bytes, sizeof(TargetBitmap));
         AddUsageBytes(bytes, json_exists->size_in_bytes());
@@ -334,10 +364,15 @@ MarisaIndexReader::NotIn(size_t n, const std::string_view* values) const {
             SetRowsForKey(*storage, key_id, false, result);
         }
     }
-    for (size_t row = 0; row < storage->str_ids_size; ++row) {
-        if (IsNullKeyId(storage->str_ids[row])) {
-            result.reset(row);
-        }
+    switch (storage->GetValidityKind()) {
+        case ValidityKind::AllValid:
+            break;
+        case ValidityKind::AllNull:
+            result.reset();
+            break;
+        case ValidityKind::Mixed:
+            result &= *storage->valid_bitmap;
+            break;
     }
     return result;
 }
@@ -531,25 +566,34 @@ MarisaIndexReader::PatternMatch(std::string_view pattern, PatternOp op) const {
 TargetBitmap
 MarisaIndexReader::IsNull() const {
     const auto& storage = GetStorage();
-    TargetBitmap result(storage->str_ids_size);
-    for (size_t row = 0; row < storage->str_ids_size; ++row) {
-        if (IsNullKeyId(storage->str_ids[row])) {
-            result.set(row);
-        }
+    const auto kind = storage->GetValidityKind();
+    if (kind != ValidityKind::Mixed) {
+        return TargetBitmap(storage->str_ids_size,
+                            kind == ValidityKind::AllNull);
     }
+    auto result = storage->valid_bitmap->clone();
+    result.flip();
     return result;
 }
 
 TargetBitmap
 MarisaIndexReader::IsNotNull() const {
     const auto& storage = GetStorage();
-    TargetBitmap result(storage->str_ids_size);
-    for (size_t row = 0; row < storage->str_ids_size; ++row) {
-        if (!IsNullKeyId(storage->str_ids[row])) {
-            result.set(row);
-        }
+    const auto kind = storage->GetValidityKind();
+    if (kind != ValidityKind::Mixed) {
+        return TargetBitmap(storage->str_ids_size,
+                            kind == ValidityKind::AllValid);
     }
-    return result;
+    return storage->valid_bitmap->clone();
+}
+
+std::optional<BitmapValidity>
+MarisaIndexReader::SharedValidity() const {
+    const auto& storage = GetStorage();
+    // Retain the exact cache pin, not only the bitmap.
+    return BitmapValidity::Share(storage->GetValidityKind(),
+                                 std::shared_ptr<const TargetBitmap>(
+                                     storage, storage->valid_bitmap.get()));
 }
 
 }  // namespace milvus::index

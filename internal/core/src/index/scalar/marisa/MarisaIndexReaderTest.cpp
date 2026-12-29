@@ -54,6 +54,7 @@ MakeStorage() {
     storage->csr_index = storage->csr_index_owner->data();
     storage->csr_offsets = storage->csr_offsets_owner->data();
     storage->csr_num_keys = 1;
+    storage->CacheValidity();
     storage->json_exists =
         JsonProjectedIndexSpec("/a", JsonCastType::FromString("VARCHAR"), 2)
             .MakeExists({1});
