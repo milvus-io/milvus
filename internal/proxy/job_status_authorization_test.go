@@ -54,16 +54,10 @@ type statusAuthzCoordinator struct {
 	*metadataPrivilegeCoordinator
 	collections map[int64]statusAuthzCollection
 
-	restoreJobs     map[int64]*datapb.RestoreSnapshotInfo
-	refreshJobs     []*datapb.ExternalCollectionRefreshJob
-	compactions     map[int64]*milvuspb.GetCompactionPlansResponse
-	planLookups     int
-	segments        map[int64]*datapb.SegmentInfo
-	segmentRequests [][]int64
-
-	// afterState runs after each GetCompactionState, to change what the
-	// next read sees.
-	afterState func(compactionID int64)
+	restoreJobs map[int64]*datapb.RestoreSnapshotInfo
+	refreshJobs []*datapb.ExternalCollectionRefreshJob
+	compactions map[int64]*milvuspb.GetCompactionPlansResponse
+	segments    map[int64]*datapb.SegmentInfo
 }
 
 func newStatusAuthzCoordinator(t *testing.T) *statusAuthzCoordinator {
@@ -198,37 +192,7 @@ func (c *statusAuthzCoordinator) compactionPlans(compactionID int64) *milvuspb.G
 	return &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_UndefiedState}
 }
 
-// GetCompactionState counts each task under its state, as DataCoord does.
-// DataCoord also counts a cleaned task by the state it ended in, which the
-// plans do not carry; the fixtures have no cleaned task.
-func (c *statusAuthzCoordinator) GetCompactionState(_ context.Context, req *milvuspb.GetCompactionStateRequest, _ ...grpc.CallOption) (*milvuspb.GetCompactionStateResponse, error) {
-	plans := c.compactionPlans(req.GetCompactionID())
-	resp := &milvuspb.GetCompactionStateResponse{Status: merr.Success(), State: plans.GetState()}
-	for _, info := range plans.GetMergeInfos() {
-		switch info.GetState() {
-		case commonpb.CompactionTaskState_CompactionTaskStateExecuting,
-			commonpb.CompactionTaskState_CompactionTaskStatePipelining,
-			commonpb.CompactionTaskState_CompactionTaskStateAnalyzing,
-			commonpb.CompactionTaskState_CompactionTaskStateIndexing,
-			commonpb.CompactionTaskState_CompactionTaskStateMetaSaved,
-			commonpb.CompactionTaskState_CompactionTaskStateStatistic:
-			resp.ExecutingPlanNo++
-		case commonpb.CompactionTaskState_CompactionTaskStateCompleted:
-			resp.CompletedPlanNo++
-		case commonpb.CompactionTaskState_CompactionTaskStateFailed:
-			resp.FailedPlanNo++
-		case commonpb.CompactionTaskState_CompactionTaskStateTimeout:
-			resp.TimeoutPlanNo++
-		}
-	}
-	if c.afterState != nil {
-		c.afterState(req.GetCompactionID())
-	}
-	return resp, nil
-}
-
 func (c *statusAuthzCoordinator) GetCompactionStateWithPlans(_ context.Context, req *milvuspb.GetCompactionPlansRequest, _ ...grpc.CallOption) (*milvuspb.GetCompactionPlansResponse, error) {
-	c.planLookups++
 	if req.GetCollectionId() == 0 {
 		return c.compactionPlans(req.GetCompactionID()), nil
 	}
@@ -246,7 +210,6 @@ func (c *statusAuthzCoordinator) GetCompactionStateWithPlans(_ context.Context, 
 
 // GetSegmentInfo stops at the first missing segment, as DataCoord does.
 func (c *statusAuthzCoordinator) GetSegmentInfo(_ context.Context, req *datapb.GetSegmentInfoRequest, _ ...grpc.CallOption) (*datapb.GetSegmentInfoResponse, error) {
-	c.segmentRequests = append(c.segmentRequests, req.GetSegmentIDs())
 	resp := &datapb.GetSegmentInfoResponse{Status: merr.Success()}
 	for _, id := range req.GetSegmentIDs() {
 		info, ok := c.segments[id]
@@ -581,98 +544,82 @@ func TestRefreshExternalCollectionJobAuthorization(t *testing.T) {
 	})
 }
 
-func TestCompactionStateAuthorization(t *testing.T) {
+func TestCompactionPlansAuthorization(t *testing.T) {
 	coord := newStatusAuthzCoordinator(t)
 	coord.compactions = map[int64]*milvuspb.GetCompactionPlansResponse{
 		// A manual compaction of tenant_b.records.
 		5: {Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
-			{PlanId: 501, TriggerId: 5, CollectionId: 41, Sources: []int64{1, 2}, Channel: "dml_0_41v0", State: commonpb.CompactionTaskState_CompactionTaskStateExecuting},
-			{PlanId: 502, TriggerId: 5, CollectionId: 41, Sources: []int64{3}, Channel: "dml_1_41v1", State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			{PlanId: 501, TriggerId: 5, CollectionId: 41, Sources: []int64{1, 2}, Channel: "dml_0_41v0"},
+			{PlanId: 502, TriggerId: 5, CollectionId: 41, Sources: []int64{3}, Channel: "dml_1_41v1"},
 		}},
 		// A manual compaction of tenant_c.other.
 		6: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-			{PlanId: 601, TriggerId: 6, CollectionId: 60, Sources: []int64{9}, FailureReason: "tenant_c detail", State: commonpb.CompactionTaskState_CompactionTaskStateFailed},
+			{PlanId: 601, TriggerId: 6, CollectionId: 60, Sources: []int64{9}, FailureReason: "tenant_c detail"},
 		}},
 		// A compaction of a collection dropped since.
 		7: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-			{PlanId: 701, TriggerId: 7, CollectionId: 70, Sources: []int64{11}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
+			{PlanId: 701, TriggerId: 7, CollectionId: 70, Sources: []int64{11}},
 		}},
-		// -1, which a manual compaction that planned nothing returns. Any
-		// other ID without tasks is unknown to DataCoord on this branch.
+		// A task that names no owner, as DataCoord before v3.0.2 reports it.
+		9: {Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
+			{PlanId: 901, TriggerId: 9},
+		}},
+		// A manual compaction without a collection plans every collection
+		// under one compaction ID.
+		10: {Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
+			{PlanId: 1001, TriggerId: 10, CollectionId: 41, Sources: []int64{21}},
+			{PlanId: 1002, TriggerId: 10, CollectionId: 60, Sources: []int64{22}},
+		}},
+		// What a manual compaction that planned nothing returns.
 		-1: {Status: merr.Success(), State: commonpb.CompactionState_Completed},
 	}
 	node := newStatusAuthzProxy(t, coord)
 	compact := commonpb.ObjectPrivilege_PrivilegeCompaction
-	state := func(user string, id int64) *milvuspb.GetCompactionStateResponse {
-		resp, err := node.GetCompactionState(userContext(user), &milvuspb.GetCompactionStateRequest{CompactionID: id})
-		require.NoError(t, err)
-		return resp
-	}
 	plans := func(user string, req *milvuspb.GetCompactionPlansRequest) *milvuspb.GetCompactionPlansResponse {
 		resp, err := node.GetCompactionStateWithPlans(userContext(user), req)
 		require.NoError(t, err)
 		return resp
 	}
+	byID := func(user string, id int64) *milvuspb.GetCompactionPlansResponse {
+		return plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: id})
+	}
 
-	t.Run("by_id_hidden_like_unknown", func(t *testing.T) {
+	t.Run("by_id", func(t *testing.T) {
 		for _, tc := range []struct {
-			user   string
-			grants []statusAuthzGrant
-			hidden []int64
+			user    string
+			grants  []statusAuthzGrant
+			allowed []int64
+			denied  []int64
 		}{
-			{"no_roles", nil, []int64{5, 6, 7}},
-			{"reader", []statusAuthzGrant{{"tenant_a", "records", compact}}, []int64{5, 6, 7}},
-			{"reader", []statusAuthzGrant{{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{5, 6, 7}},
-			{"reader", []statusAuthzGrant{{"tenant_b", "records", compact}}, []int64{6, 7}},
-			{"reader", []statusAuthzGrant{{"tenant_b", "*", compact}}, []int64{6, 7}},
-			{"reader", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{5, 6, 7}},
+			{"no_roles", nil, nil, []int64{5, 6, 7, 10}},
+			{"reader", []statusAuthzGrant{{"tenant_a", "records", compact}}, nil, []int64{5, 6, 7, 10}},
+			{"reader", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}, nil, []int64{5, 6, 7, 10}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "records", compact}}, []int64{5}, []int64{6, 7, 10}},
+			{"reader", builtinGroup("tenant_b", "records", util.CollectionReadWritePrivileges), []int64{5}, []int64{6, 7, 10}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "*", compact}}, []int64{5}, []int64{6, 7, 10}},
+			{"reader", []statusAuthzGrant{{"tenant_b", "records", compact}, {"tenant_c", "other", compact}}, []int64{5, 6, 10}, []int64{7}},
+			// Callers that are not checked per collection.
+			{"reader", []statusAuthzGrant{{"*", "*", compact}}, []int64{5, 6, 7, 9, 10}, nil},
+			{"operator", nil, []int64{5, 6, 7, 9, 10}, nil},
+			{util.UserRoot, nil, []int64{5, 6, 7, 9, 10}, nil},
 		} {
 			coord.grant(t, tc.grants...)
-			unknownState := state(tc.user, 404)
-			unknownPlans := plans(tc.user, &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
-			// An error, so that a client waiting for the compaction to complete
-			// stops: UndefiedState would keep it polling.
-			assert.ErrorIs(t, merr.Error(unknownState.GetStatus()), merr.ErrPrivilegeNotPermitted)
-			assert.ErrorIs(t, merr.Error(unknownPlans.GetStatus()), merr.ErrPrivilegeNotPermitted)
-			for _, id := range tc.hidden {
-				assert.True(t, proto.Equal(state(tc.user, id), unknownState), "%s: compaction %d", tc.user, id)
-				assert.True(t, proto.Equal(plans(tc.user, &milvuspb.GetCompactionPlansRequest{CompactionID: id}), unknownPlans), "%s: compaction %d", tc.user, id)
+			for _, id := range tc.allowed {
+				assert.True(t, proto.Equal(byID(tc.user, id), coord.compactions[id]), "%s %v: compaction %d", tc.user, tc.grants, id)
 			}
+			for _, id := range tc.denied {
+				got := byID(tc.user, id)
+				assert.ErrorIs(t, merr.Error(got.GetStatus()), merr.ErrPrivilegeNotPermitted, "%s %v: compaction %d", tc.user, tc.grants, id)
+				assert.Empty(t, got.GetMergeInfos())
+			}
+			// Nothing to authorize: DataCoord's answer is returned as is.
+			assert.Equal(t, commonpb.CompactionState_Completed, byID(tc.user, -1).GetState())
+			unknown := byID(tc.user, 404)
+			require.NoError(t, merr.Error(unknown.GetStatus()))
+			assert.Equal(t, commonpb.CompactionState_UndefiedState, unknown.GetState())
 		}
-	})
-
-	t.Run("by_id_owner", func(t *testing.T) {
-		coord.grant(t, builtinGroup("tenant_b", "records", util.CollectionReadWritePrivileges)...)
-		resp := state("reader", 5)
-		assert.Equal(t, commonpb.CompactionState_Executing, resp.GetState())
-		assert.Equal(t, int64(1), resp.GetExecutingPlanNo())
-		withPlans := plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 5})
-		assert.Len(t, withPlans.GetMergeInfos(), 2)
-	})
-
-	t.Run("by_id_lost_while_waiting", func(t *testing.T) {
-		// The caller that started compaction 5 polls it, and its collection is
-		// dropped, or renamed without its grants, before it completes.
-		defer func() { coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "records"} }()
-		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
-		for _, change := range []func(){
-			func() { delete(coord.collections, 41) },
-			func() { coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "renamed"} },
-		} {
-			coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "records"}
-			require.NoError(t, merr.Error(state("reader", 5).GetStatus()))
-			change()
-			assert.ErrorIs(t, merr.Error(state("reader", 5).GetStatus()), merr.ErrPrivilegeNotPermitted)
-			assert.ErrorIs(t, merr.Error(plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 5}).GetStatus()), merr.ErrPrivilegeNotPermitted)
-		}
-	})
-
-	t.Run("by_id_without_tasks", func(t *testing.T) {
-		// No task names an owner, so nothing is withheld; these IDs must keep
-		// working for the caller that started the compaction.
-		coord.grant(t)
-		assert.Equal(t, commonpb.CompactionState_Completed, state("no_roles", -1).GetState())
-		assert.Equal(t, commonpb.CompactionState_Completed, plans("no_roles", &milvuspb.GetCompactionPlansRequest{CompactionID: -1}).GetState())
+		coord.grant(t, statusAuthzGrant{"tenant_b", "*", compact})
+		assert.ErrorIs(t, merr.Error(byID("reader", 9).GetStatus()), merr.ErrServiceUnavailable)
 	})
 
 	t.Run("by_name", func(t *testing.T) {
@@ -684,259 +631,64 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		assert.True(t, proto.Equal(existing, absent), "existing and missing collections must look the same: %v / %v", existing, absent)
 
 		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
-		allowed := plans("reader", &milvuspb.GetCompactionPlansRequest{DbName: "tenant_b", CollectionName: "records"})
-		require.NoError(t, merr.Error(allowed.GetStatus()))
-		assert.Len(t, allowed.GetMergeInfos(), 2)
 		// The database comes from the connection when the request names none.
 		ctx := NewContextWithMetadata(context.Background(), "reader", "tenant_b")
 		resp, err := node.GetCompactionStateWithPlans(ctx, &milvuspb.GetCompactionPlansRequest{CollectionName: "records"})
 		require.NoError(t, err)
-		assert.Len(t, resp.GetMergeInfos(), 2)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		assert.NotEmpty(t, resp.GetMergeInfos())
 
 		// A collection without compactions is an empty answer, not a denial.
 		coord.grant(t, statusAuthzGrant{"tenant_b", "restored", compact})
 		none := plans("reader", &milvuspb.GetCompactionPlansRequest{DbName: "tenant_b", CollectionName: "restored"})
 		require.NoError(t, merr.Error(none.GetStatus()))
-		assert.Equal(t, commonpb.CompactionState_UndefiedState, none.GetState())
 		assert.Empty(t, none.GetMergeInfos())
 	})
 
-	t.Run("unrestricted_callers", func(t *testing.T) {
-		// The built-in admin role and a Compaction grant on every collection
-		// see every compaction, including one of a dropped collection, and
-		// GetCompactionState needs no task lookup for them.
-		// Compaction 6 has one failed task, compaction 7 one completed task.
-		counts := func(resp *milvuspb.GetCompactionStateResponse) [4]int64 {
-			return [4]int64{resp.GetExecutingPlanNo(), resp.GetCompletedPlanNo(), resp.GetFailedPlanNo(), resp.GetTimeoutPlanNo()}
-		}
-		want := map[int64][4]int64{6: {0, 0, 1, 0}, 7: {0, 1, 0, 0}}
-		check := func(user string) {
-			for _, id := range []int64{6, 7} {
-				assert.Len(t, plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: id}).GetMergeInfos(), 1, "%s: compaction %d", user, id)
-				before := coord.planLookups
-				assert.Equal(t, want[id], counts(state(user, id)), "%s: compaction %d", user, id)
-				assert.Equal(t, before, coord.planLookups, "%s: compaction %d", user, id)
-			}
-			// Such a caller learns nothing from absence and keeps DataCoord's answer.
-			require.NoError(t, merr.Error(state(user, 404).GetStatus()), user)
-			unknown := plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
-			require.NoError(t, merr.Error(unknown.GetStatus()), user)
-			assert.Equal(t, commonpb.CompactionState_UndefiedState, unknown.GetState(), user)
-		}
-		coord.grant(t)
-		check(util.UserRoot)
-		check("operator")
-		coord.grant(t, statusAuthzGrant{"*", "*", compact})
-		check("reader")
-		// Anyone else needs the lookup.
-		coord.grant(t, statusAuthzGrant{"tenant_c", "other", compact})
-		before := coord.planLookups
-		assert.Equal(t, want[6], counts(state("reader", 6)))
-		assert.Equal(t, before+1, coord.planLookups)
+	t.Run("authorization_disabled", func(t *testing.T) {
 		disableAuthorizationForTest(t)
-		check("no_roles")
-	})
-
-	t.Run("unknown_owner_fails_closed", func(t *testing.T) {
-		coord.grant(t)
-		coord.compactions[9] = &milvuspb.GetCompactionPlansResponse{
-			Status: merr.Success(), State: commonpb.CompactionState_Completed,
-			MergeInfos: []*milvuspb.CompactionMergeInfo{{PlanId: 901, TriggerId: 9, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted}},
-		}
-		resp := state("no_roles", 9)
-		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
-	})
-	t.Run("by_id_across_collections", func(t *testing.T) {
-		// A manual compaction without a collection plans every collection
-		// under one compaction ID, grouped by collection. The caller needs
-		// Compaction on each of them, wherever their tasks are listed.
-		coord.compactions[10] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
-			{PlanId: 1001, TriggerId: 10, CollectionId: 41, Sources: []int64{21}, State: commonpb.CompactionTaskState_CompactionTaskStateExecuting},
-			{PlanId: 1002, TriggerId: 10, CollectionId: 60, Sources: []int64{22}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-		}}
-		coord.compactions[11] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Executing, MergeInfos: []*milvuspb.CompactionMergeInfo{
-			{PlanId: 1101, TriggerId: 11, CollectionId: 60, Sources: []int64{23}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-			{PlanId: 1102, TriggerId: 11, CollectionId: 41, Sources: []int64{24}, State: commonpb.CompactionTaskState_CompactionTaskStateExecuting},
-		}}
-		t.Cleanup(func() {
-			delete(coord.compactions, 10)
-			delete(coord.compactions, 11)
-		})
-
-		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
-		unknownState := state("reader", 404)
-		unknownPlans := plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
-		for _, id := range []int64{10, 11} {
-			assert.True(t, proto.Equal(state("reader", id), unknownState), "compaction %d", id)
-			assert.True(t, proto.Equal(plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: id}), unknownPlans), "compaction %d", id)
-		}
-
-		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact}, statusAuthzGrant{"tenant_c", "other", compact})
-		for _, id := range []int64{10, 11} {
-			assert.Equal(t, int64(1), state("reader", id).GetExecutingPlanNo(), "compaction %d", id)
-			assert.Len(t, plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: id}).GetMergeInfos(), 2, "compaction %d", id)
-		}
-	})
-
-	t.Run("tasks_cleaned_between_reads", func(t *testing.T) {
-		// DataCoord cleans finished tasks up, so tasks that GetCompactionState
-		// counted can be gone when the plans are read; they were never checked.
-		install := func() {
-			// A compaction of tenant_c.other.
-			coord.compactions[12] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-				{PlanId: 1201, TriggerId: 12, CollectionId: 60, Sources: []int64{25}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-			}}
-			// A compaction of tenant_b.records and tenant_c.other.
-			coord.compactions[13] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-				{PlanId: 1301, TriggerId: 13, CollectionId: 41, Sources: []int64{26}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-				{PlanId: 1302, TriggerId: 13, CollectionId: 60, Sources: []int64{27}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-			}}
-			// A compaction of tenant_c.other whose task failed.
-			coord.compactions[14] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-				{PlanId: 1401, TriggerId: 14, CollectionId: 60, Sources: []int64{28}, State: commonpb.CompactionTaskState_CompactionTaskStateFailed},
-			}}
-			// A compaction of tenant_b.records and tenant_c.other, whose
-			// tenant_c task timed out.
-			coord.compactions[15] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-				{PlanId: 1501, TriggerId: 15, CollectionId: 41, Sources: []int64{29}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-				{PlanId: 1502, TriggerId: 15, CollectionId: 60, Sources: []int64{30}, State: commonpb.CompactionTaskState_CompactionTaskStateTimeout},
-			}}
-			// A compaction of tenant_c.other with a task that names no owner.
-			coord.compactions[16] = &milvuspb.GetCompactionPlansResponse{Status: merr.Success(), State: commonpb.CompactionState_Completed, MergeInfos: []*milvuspb.CompactionMergeInfo{
-				{PlanId: 1601, TriggerId: 16, Sources: []int64{31}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-				{PlanId: 1602, TriggerId: 16, CollectionId: 60, Sources: []int64{32}, State: commonpb.CompactionTaskState_CompactionTaskStateCompleted},
-			}}
-		}
-		// Between the two reads, every task of 12 and 14 and the tenant_c
-		// task of 13, 15 and 16 are cleaned up. What remains of 16 names no
-		// owner.
-		coord.afterState = func(id int64) {
-			switch id {
-			case 12, 14:
-				delete(coord.compactions, id)
-			case 13, 15, 16:
-				coord.compactions[id].MergeInfos = coord.compactions[id].MergeInfos[:1]
-			}
-		}
-		t.Cleanup(func() {
-			coord.afterState = nil
-			for _, id := range []int64{12, 13, 14, 15, 16} {
-				delete(coord.compactions, id)
-			}
-		})
-
-		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
-		noState := &milvuspb.GetCompactionStateResponse{Status: merr.Success(), State: commonpb.CompactionState_UndefiedState}
-		for _, tc := range []struct {
-			user    string
-			id      int64
-			err     error
-			settled bool // whether the next poll reports the tasks that remain
-		}{
-			{"no_roles", 12, merr.ErrPrivilegeNotPermitted, false},
-			{"no_roles", 13, merr.ErrPrivilegeNotPermitted, false},
-			{"no_roles", 14, merr.ErrPrivilegeNotPermitted, false},
-			{"no_roles", 15, merr.ErrPrivilegeNotPermitted, false},
-			{"no_roles", 16, merr.ErrServiceUnavailable, false},
-			{"reader", 12, merr.ErrPrivilegeNotPermitted, false},
-			{"reader", 14, merr.ErrPrivilegeNotPermitted, false},
-			{"reader", 16, merr.ErrServiceUnavailable, false},
-			// The caller may see what remains, so a client that waits for the
-			// compaction must go on rather than fail.
-			{"reader", 13, nil, true},
-			{"reader", 15, nil, true},
-		} {
-			install()
-			got := state(tc.user, tc.id)
-			if tc.err != nil {
-				assert.ErrorIs(t, merr.Error(got.GetStatus()), tc.err, "%s: compaction %d", tc.user, tc.id)
-				assert.Zero(t, got.GetCompletedPlanNo()+got.GetFailedPlanNo()+got.GetTimeoutPlanNo(), "%s: compaction %d", tc.user, tc.id)
-				continue
-			}
-			assert.True(t, proto.Equal(got, noState), "%s: compaction %d: %v", tc.user, tc.id, got)
-			if tc.settled {
-				next := state(tc.user, tc.id)
-				require.NoError(t, merr.Error(next.GetStatus()))
-				assert.Equal(t, commonpb.CompactionState_Completed, next.GetState())
-				assert.Equal(t, int64(1), next.GetCompletedPlanNo())
-			}
-		}
+		assert.True(t, proto.Equal(byID("no_roles", 6), coord.compactions[6]))
 	})
 }
 
 func TestSegmentsInfoAuthorization(t *testing.T) {
 	coord := newStatusAuthzCoordinator(t)
-	segments := map[int64]*datapb.SegmentInfo{
+	coord.segments = map[int64]*datapb.SegmentInfo{
 		1001: {ID: 1001, CollectionID: 41, InsertChannel: "dml_0_41v0", NumOfRows: 10},
 		1002: {ID: 1002, CollectionID: 60, InsertChannel: "dml_0_60v0", NumOfRows: 20},
 		// The collection of this segment was dropped.
 		1003: {ID: 1003, CollectionID: 70, InsertChannel: "dml_0_70v0", NumOfRows: 30},
 	}
 	node := newStatusAuthzProxy(t, coord)
-	get := func(user string, ids ...int64) *internalpb.GetSegmentsInfoResponse {
-		resp, err := node.GetSegmentsInfo(userContext(user), &internalpb.GetSegmentsInfoRequest{DbName: "tenant_b", CollectionID: 41, SegmentIDs: ids})
-		require.NoError(t, err)
-		return resp
-	}
-	// asMissing is what the caller would get if the segments it may not read
-	// did not exist at all.
-	asMissing := func(user string, hidden []int64, ids ...int64) *internalpb.GetSegmentsInfoResponse {
-		coord.segments = map[int64]*datapb.SegmentInfo{}
-		for id, info := range segments {
-			coord.segments[id] = info
-		}
-		for _, id := range hidden {
-			delete(coord.segments, id)
-		}
-		disableAuthorizationForTest(t)
-		defer Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "true")
-		return get(user, ids...)
-	}
-
-	coord.grant(t, statusAuthzGrant{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeGetStatistics})
-	for _, ids := range [][]int64{
-		{1002},
-		{1003},
-		{1002, 1001},
-		{1001, 1002},
-		{1002, 9999},       // DataCoord reports 9999; it must report 1002 as if absent.
-		{1001, 9999, 1002}, // DataCoord reports 9999, which is still the first absent one.
-		{9999, 1002},
+	stats := commonpb.ObjectPrivilege_PrivilegeGetStatistics
+	for _, tc := range []struct {
+		user   string
+		grants []statusAuthzGrant
+		ids    []int64
+		err    error
+	}{
+		{"no_roles", nil, []int64{1001}, merr.ErrPrivilegeNotPermitted},
+		{"reader", []statusAuthzGrant{{"tenant_b", "records", commonpb.ObjectPrivilege_PrivilegeQuery}}, []int64{1001}, merr.ErrPrivilegeNotPermitted},
+		{"reader", []statusAuthzGrant{{"tenant_b", "records", stats}}, []int64{1001}, nil},
+		// The request names tenant_b.records; the segments belong elsewhere.
+		{"reader", []statusAuthzGrant{{"tenant_b", "records", stats}}, []int64{1002}, merr.ErrPrivilegeNotPermitted},
+		{"reader", []statusAuthzGrant{{"tenant_b", "records", stats}}, []int64{1001, 1002}, merr.ErrPrivilegeNotPermitted},
+		{"reader", []statusAuthzGrant{{"tenant_b", "*", stats}}, []int64{1001, 1003}, merr.ErrPrivilegeNotPermitted},
+		{"reader", []statusAuthzGrant{{"tenant_b", "records", stats}}, []int64{1001, 9999}, merr.ErrSegmentNotFound},
+		// Callers that are not checked per collection.
+		{"reader", []statusAuthzGrant{{"*", "*", stats}}, []int64{1001, 1002, 1003}, nil},
+		{"operator", nil, []int64{1001, 1002, 1003}, nil},
+		{util.UserRoot, nil, []int64{1001, 1002, 1003}, nil},
 	} {
-		want := asMissing("reader", []int64{1002, 1003}, ids...)
-		coord.segments = segments
-		got := get("reader", ids...)
-		assert.ErrorIs(t, merr.Error(got.GetStatus()), merr.ErrSegmentNotFound, "%v", ids)
-		assert.True(t, proto.Equal(got, want), "%v: forbidden segments must look absent: %v / %v", ids, got, want)
+		coord.grant(t, tc.grants...)
+		resp, err := node.GetSegmentsInfo(userContext(tc.user), &internalpb.GetSegmentsInfoRequest{DbName: "tenant_b", CollectionID: 41, SegmentIDs: tc.ids})
+		require.NoError(t, err)
+		if tc.err != nil {
+			assert.ErrorIs(t, merr.Error(resp.GetStatus()), tc.err, "%s %v: %v", tc.user, tc.grants, tc.ids)
+			assert.Empty(t, resp.GetSegmentInfos())
+			continue
+		}
+		require.NoError(t, merr.Error(resp.GetStatus()), "%s %v: %v", tc.user, tc.grants, tc.ids)
+		assert.Len(t, resp.GetSegmentInfos(), len(tc.ids))
 	}
-
-	coord.segments = segments
-	resp := get("reader", 1001)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Len(t, resp.GetSegmentInfos(), 1)
-	assert.Equal(t, int64(41), resp.GetSegmentInfos()[0].GetCollectionID())
-
-	coord.grant(t)
-	want := asMissing("no_roles", []int64{1001, 1002, 1003}, 1001)
-	coord.segments = segments
-	assert.True(t, proto.Equal(get("no_roles", 1001), want))
-
-	resp = get(util.UserRoot, 1001, 1002, 1003)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	assert.Len(t, resp.GetSegmentInfos(), 3)
-	// The built-in admin role and a GetStatistics grant on every collection
-	// read every segment, including one of a dropped collection.
-	resp = get("operator", 1001, 1002, 1003)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	assert.Len(t, resp.GetSegmentInfos(), 3)
-	coord.grant(t, statusAuthzGrant{"*", "*", commonpb.ObjectPrivilege_PrivilegeGetStatistics})
-	resp = get("reader", 1001, 1002, 1003)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	assert.Len(t, resp.GetSegmentInfos(), 3)
-
-	// A database-wide grant reads the segments of existing collections only.
-	coord.grant(t, statusAuthzGrant{"tenant_b", "*", commonpb.ObjectPrivilege_PrivilegeGetStatistics})
-	want = asMissing("reader", []int64{1002, 1003}, 1001, 1003)
-	coord.segments = segments
-	assert.True(t, proto.Equal(get("reader", 1001, 1003), want))
 }

@@ -4114,11 +4114,6 @@ func (node *Proxy) GetSegmentsInfo(ctx context.Context, req *internalpb.GetSegme
 		metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	}()
 
-	authorizer, err := node.newSegmentInfoAuthorizer(ctx)
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
 	infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
 		SegmentIDs:       req.GetSegmentIDs(),
 		IncludeUnHealthy: true,
@@ -4129,8 +4124,12 @@ func (node *Proxy) GetSegmentsInfo(ctx context.Context, req *internalpb.GetSegme
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
-	err = authorizer.check(ctx, req.GetSegmentIDs(), infoResp.GetInfos(), merr.Error(infoResp.GetStatus()))
+	err = merr.Error(infoResp.GetStatus())
 	if err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+	if err := node.authorizeSegments(ctx, infoResp.GetInfos()); err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
@@ -4558,41 +4557,7 @@ func (node *Proxy) GetCompactionState(ctx context.Context, req *milvuspb.GetComp
 	mlog.Debug(context.TODO(), "received GetCompactionState response",
 		mlog.Any("resp", resp),
 		mlog.Err(err))
-	if err != nil || !merr.Ok(resp.GetStatus()) {
-		return resp, err
-	}
-	subject, err := compactionSubject(ctx)
-	if err != nil {
-		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
-	}
-	if subject.bypass {
-		return resp, nil
-	}
-	// The response does not say which collection the compaction belongs to;
-	// its tasks do. Read them after the state, so that tasks generated in
-	// between are authorized rather than counted unchecked.
-	plans, err := node.mixCoord.GetCompactionStateWithPlans(ctx, &milvuspb.GetCompactionPlansRequest{
-		CompactionID: req.GetCompactionID(),
-	})
-	if err := merr.CheckRPCCall(plans, err); err != nil {
-		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
-	}
-	if err := node.authorizeCompactionID(ctx, subject, plans); err != nil {
-		return &milvuspb.GetCompactionStateResponse{Status: merr.Status(err)}, nil
-	}
-	// Both reads summarize the same task list, in which every task the state
-	// counts is also a plan. Fewer plans than counted tasks mean that DataCoord
-	// cleaned tasks up between the two reads, so the state counts tasks that
-	// were not checked. Report no state this time; the next poll reads both
-	// without them.
-	counted := resp.GetExecutingPlanNo() + resp.GetCompletedPlanNo() + resp.GetFailedPlanNo() + resp.GetTimeoutPlanNo()
-	if int64(len(plans.GetMergeInfos())) < counted {
-		return &milvuspb.GetCompactionStateResponse{
-			Status: merr.Success(),
-			State:  commonpb.CompactionState_UndefiedState,
-		}, nil
-	}
-	return resp, nil
+	return resp, err
 }
 
 // ManualCompaction invokes compaction on specified collection
@@ -4700,15 +4665,7 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 	// Selected by compaction ID, the tasks can belong to any collection.
 	// Selected by name, they belong to the authorized collection unless it was
 	// renamed or recreated after the name was resolved; check them either way.
-	subject, err := compactionSubject(ctx)
-	if err != nil {
-		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
-	}
-	authorize := node.authorizeCompactionPlans
-	if req.GetCollectionId() == 0 {
-		authorize = node.authorizeCompactionID
-	}
-	if err := authorize(ctx, subject, resp); err != nil {
+	if err := node.authorizeCompactionPlans(ctx, resp); err != nil {
 		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
 	}
 	return resp, nil
