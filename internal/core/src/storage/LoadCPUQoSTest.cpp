@@ -82,7 +82,14 @@ TEST(LoadCPUQoSTest, Placement) {
     if (std::string_view(mode) == "timeout") {
         const auto root = "/sys/fs/cgroup" + parent.substr(3);
         const auto leaf = root + "/milvus-load";
-        ASSERT_FALSE(std::filesystem::exists(leaf));
+        const bool reused = std::filesystem::exists(leaf);
+        auto read_weight = [&] {
+            std::string value;
+            EXPECT_TRUE(std::ifstream(leaf + "/cpu.weight") >> value);
+            return value;
+        };
+        const auto previous = reused ? read_weight() : std::string{};
+        const auto requested = previous == "10" ? "11" : "10";
         auto controllers = [&] {
             std::ifstream file(root + "/cgroup.subtree_control");
             std::string line;
@@ -94,16 +101,15 @@ TEST(LoadCPUQoSTest, Placement) {
         ASSERT_GE(fd, 0);
         auto close_fd = folly::makeGuard([fd] { close(fd); });
         std::promise<void> resume;
-        EXPECT_FALSE(detail::EnableWithProbeGate("cpu.weight=10",
-                                                 resume.get_future().share()));
+        EXPECT_FALSE(
+            detail::EnableWithProbeGate(std::string("cpu.weight=") + requested,
+                                        resume.get_future().share()));
         EXPECT_FALSE(LoadCPUQoSEnabled());
         EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
         EXPECT_EQ(errno, EWOULDBLOCK);
         std::string tid;
         EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
-        std::string weight;
-        EXPECT_TRUE(std::ifstream(leaf + "/cpu.weight") >> weight);
-        EXPECT_NE(weight, "10");
+        EXPECT_NE(read_weight(), requested);
         resume.set_value();
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -112,7 +118,10 @@ TEST(LoadCPUQoSTest, Placement) {
             ASSERT_LT(std::chrono::steady_clock::now(), deadline);
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        EXPECT_FALSE(std::filesystem::exists(leaf));
+        EXPECT_EQ(std::filesystem::exists(leaf), reused);
+        if (reused) {
+            EXPECT_EQ(read_weight(), previous);
+        }
         EXPECT_EQ(controllers(), before);
         EXPECT_FALSE(LoadCPUQoSEnabled());
         return;
