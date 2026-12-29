@@ -25,21 +25,6 @@ FileOverhead(std::string_view format) {
                                "Unsupported Avocet file format");
 }
 
-uint64_t
-WriteFile(milvus::OutputStream&,
-          milvus::OpContext* context,
-          const FileKey*,
-          folly::FunctionRef<void(const ComponentSink&)>) {
-    MissingStorage(context);
-}
-
-Result<std::vector<WrittenFile>>
-WriteFiles(WriteDirectory&,
-           milvus::OpContext* context,
-           folly::FunctionRef<void(const ComponentSink&)>) {
-    MissingStorage(context);
-}
-
 Result<Components>
 ReadComponents(StorageSource, milvus::OpContext* context) {
     MissingStorage(context);

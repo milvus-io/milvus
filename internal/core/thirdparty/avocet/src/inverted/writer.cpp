@@ -11,7 +11,6 @@
 #include "capture.h"
 #include "common/EasyAssert.h"
 #include "arrow_input.h"
-#include "inverted/index_file.h"
 #include "inverted/index_impl.h"
 #include "row_validity.h"
 #include "scalar_key.h"
@@ -230,6 +229,21 @@ InvertedIndexWriter<Key>::MemoryUsage() const noexcept {
 
 template <ScalarKey Key>
 Properties
+InvertedIndexWriter<Key>::Impl::MakeMetadata(
+    std::span<const WrittenFile> files) const {
+    if (files.empty())
+        internal::InvalidState("Avocet wrote an empty directory");
+    // avocet.file describes the envelope shared by the entire publication.
+    const bool encrypted = files.front().encrypted;
+    for (const auto& file : files) {
+        if (file.encrypted != encrypted)
+            internal::InvalidState("Inconsistent Avocet file envelopes");
+    }
+    return MakeMetadata(encrypted);
+}
+
+template <ScalarKey Key>
+Properties
 InvertedIndexWriter<Key>::Impl::MakeMetadata(bool encrypted) const {
     const auto stats = built->Describe();
     const auto& info = stats.info;
@@ -276,53 +290,32 @@ InvertedIndexWriter<Key>::Impl::WriteComponents(
             context);
     }
     built->WritePayload(sink, context);
+    internal::CheckCancelled(context);
 }
 
+// The production formats are pending. Preserve preflight and never touch
+// host streams, directory handles or keys until the codec is available.
 template <ScalarKey Key>
 Result<WrittenIndex>
-InvertedIndexWriter<Key>::WriteTo(milvus::OutputStream& output,
+InvertedIndexWriter<Key>::WriteTo(milvus::OutputStream&,
                                   milvus::OpContext* context,
-                                  const FileKey* key) const noexcept {
-    try {
+                                  const FileKey*) const noexcept {
+    return internal::Capture([&]() -> WrittenIndex {
         auto guard = impl_->BeginWrite(context);
-        const auto bytes = inverted::WriteFile(
-            output, context, key, [&](const inverted::ComponentSink& sink) {
-                impl_->WriteComponents(sink, context);
-            });
-        // Numeric encoders only know their final sizes after serialization.
-        auto metadata = impl_->MakeMetadata(key != nullptr);
-        return WrittenIndex{bytes, key != nullptr, std::move(metadata)};
-    } catch (...) {
-        return avocet::internal::CurrentFailure();
-    }
+        throw milvus::SegcoreError(milvus::NotImplemented,
+                                   "Avocet file storage is not implemented");
+    });
 }
 
 template <ScalarKey Key>
 Result<WrittenDirectory>
-InvertedIndexWriter<Key>::WriteTo(WriteDirectory& directory,
+InvertedIndexWriter<Key>::WriteTo(WriteDirectory&,
                                   milvus::OpContext* context) const noexcept {
-    try {
+    return internal::Capture([&]() -> WrittenDirectory {
         auto guard = impl_->BeginWrite(context);
-        auto files = inverted::WriteFiles(
-            directory, context, [&](const inverted::ComponentSink& sink) {
-                impl_->WriteComponents(sink, context);
-            });
-        if (!files)
-            return folly::makeUnexpected(std::move(files).error());
-        internal::CheckCancelled(context);
-        if (files->empty())
-            internal::InvalidState("Avocet wrote an empty directory");
-        // avocet.file describes the envelope shared by this publication.
-        const bool encrypted = files->front().encrypted;
-        for (const auto& file : *files) {
-            if (file.encrypted != encrypted)
-                internal::InvalidState("Inconsistent Avocet file envelopes");
-        }
-        return WrittenDirectory{std::move(*files),
-                                impl_->MakeMetadata(encrypted)};
-    } catch (...) {
-        return internal::CurrentFailure();
-    }
+        throw milvus::SegcoreError(milvus::NotImplemented,
+                                   "Avocet file storage is not implemented");
+    });
 }
 
 template <ScalarKey Key>

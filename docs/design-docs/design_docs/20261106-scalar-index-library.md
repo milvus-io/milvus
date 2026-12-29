@@ -97,8 +97,10 @@ families and keys. Keep the typed handle for queries. When retrieving a
 base pointer, check the type once at the dispatch boundary, for example
 with `std::dynamic_pointer_cast<InvertedIndex<Utf8>>`.
 
-In this revision the file codec used by `WriteTo` and `Open` returns
-`NotImplemented`.
+In this revision `WriteTo` and `Open` report `NotImplemented` at the storage
+boundary. The [directory tests](../../../internal/core/thirdparty/avocet/tests/inverted/directory_test.cpp)
+feed the writer's components directly to recording sinks and use a test reader
+to open the resulting buffers. The public write path still needs a codec.
 
 ### Who owns the completed build?
 

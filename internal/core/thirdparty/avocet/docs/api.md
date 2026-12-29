@@ -596,9 +596,11 @@ stream. Keep physical paths and the choice of layout in the host.
   Close and commit all streams before publishing the complete set and
   properties together. On any failure discard the whole attempt.
 
-The production codec for both overloads is pending. A separate
-[test codec](../tests/inverted/directory_test.cpp) uses fixed payloads to
-exercise the API. Its filenames and byte layout are test fixtures.
+Both public write overloads return `NotImplemented` after preflight,
+before touching host outputs. The [directory tests](../tests/inverted/directory_test.cpp)
+pass recording sinks directly to the writer implementation and use a test
+reader for the resulting buffers. The filenames and byte ranges are fixtures.
+A public `WriteTo` to `Open` round trip requires the production codec.
 
 ### FileKey
 

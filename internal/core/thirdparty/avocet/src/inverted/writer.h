@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include <folly/ScopeGuard.h>
@@ -62,6 +63,8 @@ struct InvertedIndexWriter<Key>::Impl {
                     milvus::OpContext* context) const;
     Properties
     MakeMetadata(bool encrypted) const;
+    Properties
+    MakeMetadata(std::span<const WrittenFile> files) const;
 
     // Finish replaces the encoder with its payload. Both are null after
     // a backend failure or transfer to IntoIndex.

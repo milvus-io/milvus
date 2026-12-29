@@ -5,12 +5,10 @@
 
 #include <memory>
 #include <variant>
-#include <vector>
 
 #include "avocet/config.h"
 #include "avocet/directory.h"
 #include "avocet/inverted/component.h"
-#include "folly/Function.h"
 #include "folly/coro/Task.h"
 #include "row_validity.h"
 
@@ -22,17 +20,6 @@ namespace avocet::inverted {
 
 LoadingResourceUsage
 FileOverhead(std::string_view format);
-
-uint64_t
-WriteFile(milvus::OutputStream& output,
-          milvus::OpContext* context,
-          const FileKey* key,
-          folly::FunctionRef<void(const ComponentSink&)> write);
-
-Result<std::vector<WrittenFile>>
-WriteFiles(WriteDirectory& directory,
-           milvus::OpContext* context,
-           folly::FunctionRef<void(const ComponentSink&)> write);
 
 // The codec resolves both inputs into the same backend component ranges.
 // Directory callbacks can return a host Status with no native equivalent.

@@ -43,7 +43,7 @@ add_test(NAME avocet_internal_test COMMAND avocet_internal_test)
 # Bound the regression test for reentrant backend destruction.
 set_tests_properties(avocet_internal_test PROPERTIES TIMEOUT 60)
 
-# Substitute only the codec. The public archive keeps its storage stubs.
+# Substitute only the reader. Both public write overloads keep their stubs.
 add_executable(avocet_directory_test
     inverted/directory_test.cpp
     "${PROJECT_SOURCE_DIR}/src/inverted/backend_registration.cpp")

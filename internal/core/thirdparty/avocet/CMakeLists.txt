@@ -12,7 +12,7 @@ endif()
 if(NOT TARGET OpenSSL::Crypto)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 endif()
-# Reuse the framework with a recording file codec in the directory tests.
+# Reuse the framework with a read fixture in the directory tests.
 add_library(avocet_objects OBJECT
     src/arrow_input.cpp
     src/component.cpp

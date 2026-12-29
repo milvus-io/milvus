@@ -33,6 +33,7 @@ struct RecordingState : IndexState {
     bool fail_into = false;
     bool null_into = false;
     bool fail_write = false;
+    std::function<void()> on_describe;
     std::function<void(const inverted::ComponentSink&)> emit;
     std::function<void(const inverted::Components&)> inspect;
     bool supports = true;
@@ -55,6 +56,8 @@ class RecordingBuild final : public inverted::BuildResult<Key> {
 
     inverted::ComponentStats
     Describe() const override {
+        if (state_.on_describe)
+            state_.on_describe();
         return {{state_.documents,
                  {"test.dict", 1},
                  {"test.post", 1},

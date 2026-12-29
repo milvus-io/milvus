@@ -1,20 +1,23 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
-// Test codec: three fixed-size payloads. No production file format, keys,
-// checksums or storage adapter are needed to exercise the public entry points.
+// The read fixture resolves three fixed-size components. Recording sinks supply
+// their bytes independently of the pending WriteTo implementations.
 #include <array>
+#include <functional>
 #include <string_view>
+#include <vector>
 
 #include <folly/coro/BlockingWait.h>
 
 #include "common/OpContext.h"
-#include "avocet/cancellation.h"
+#include "common/EasyAssert.h"
 #include "filemanager/impl/MemoryInputStream.h"
 #include "filemanager/impl/MemoryOutputStream.h"
 #include "inverted/index_file.h"
 #include "recording_backend.h"
 #include "row_validity.h"
+#include "serialization.h"
 
 namespace avocet {
 namespace {
@@ -27,38 +30,6 @@ namespace inverted {
 LoadingResourceUsage
 FileOverhead(std::string_view) {
     return {};
-}
-
-uint64_t
-WriteFile(milvus::OutputStream& output,
-          milvus::OpContext*,
-          const FileKey*,
-          folly::FunctionRef<void(const ComponentSink&)> write) {
-    const auto start = output.Tell();
-    write([&](auto, const auto& produce) { produce(output); });
-    return output.Tell() - start;
-}
-
-Result<std::vector<WrittenFile>>
-WriteFiles(WriteDirectory& directory,
-           milvus::OpContext* context,
-           folly::FunctionRef<void(const ComponentSink&)> write) {
-    std::vector<WrittenFile> files;
-    try {
-        write([&](ComponentKind kind, const auto& produce) {
-            auto name = names.at(static_cast<size_t>(kind));
-            auto file = directory.CreateOutput(name, context);
-            if (!file)
-                throw std::move(file).error();
-            internal::CheckCancelled(context);
-            produce(file->output);
-            files.push_back(
-                {std::string(name), file->output.Tell(), file->key != nullptr});
-        });
-    } catch (Status& failure) {
-        return folly::makeUnexpected(std::move(failure));
-    }
-    return files;
 }
 
 Result<Components>
@@ -117,22 +88,30 @@ namespace {
 
 using Family = InvertedIndex<int64_t>;
 
-struct Outputs final : WriteDirectory {
+// Write a component to one shared stream or one stream per kind.
+struct RecordingSink {
     std::array<milvus::MemoryOutputStream, 3> streams;
-    size_t calls = 0;
+    std::vector<inverted::ComponentKind> kinds;
+    bool packed = false;
     bool fail_second = false;
-    std::shared_ptr<const FileKey> first_key;
 
+    void
+    operator()(inverted::ComponentKind kind,
+               const internal::ComponentProducer& produce) {
+        kinds.push_back(kind);
+        if (fail_second && kinds.size() == 2)
+            throw milvus::SegcoreError(milvus::StorageTransientError,
+                                       "injected sink failure");
+        produce(streams.at(packed ? 0 : static_cast<size_t>(kind)));
+    }
+};
+
+struct UnusedDirectory final : WriteDirectory {
     Result<OutputFile>
-    CreateOutput(std::string_view name, milvus::OpContext*) noexcept override {
-        const auto i = calls++;
-        if (i >= names.size() || names[i] != name)
-            return folly::makeUnexpected(
-                Status(ErrorCode::Unexpected, "unexpected output"));
-        if (fail_second && i == 1)
-            return folly::makeUnexpected(
-                Status(ErrorCode::TransientStorage, "retry me", 345));
-        return OutputFile{streams[i], i == 0 ? first_key : nullptr};
+    CreateOutput(std::string_view, milvus::OpContext*) noexcept override {
+        ADD_FAILURE()
+            << "WriteTo must not create any output before a codec exists";
+        return folly::makeUnexpected(Status(ErrorCode::Unexpected, "write"));
     }
 };
 
@@ -178,29 +157,22 @@ TEST(Directory, SameBuildAndBackendAcrossLayouts) {
     auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
     auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
-    const IndexWriterBase& base = writer;
     state->emit = EmitPayload;
-    Outputs partial;
-    partial.fail_second = true;
-    auto failure = base.WriteTo(partial, nullptr);
-    ASSERT_FALSE(failure);
-    EXPECT_EQ(failure.error().Code(), ErrorCode::TransientStorage);
-    EXPECT_EQ(failure.error().NativeCode(), 345);
-    EXPECT_EQ(partial.streams[0].Tell(), sizes[0]);
-    EXPECT_EQ(partial.calls, 2);
-    ASSERT_TRUE(base.IsUsable());
+    RecordingSink packed{.packed = true};
+    RecordingSink separate;
+    ASSERT_TRUE(EmitComponents(writer, std::ref(packed), nullptr));
+    ASSERT_TRUE(EmitComponents(writer, std::ref(separate), nullptr));
 
-    milvus::MemoryOutputStream packed;
-    auto one = base.WriteTo(packed, nullptr).value();
-    Outputs separate;
-    auto many = base.WriteTo(separate, nullptr).value();
-    ASSERT_EQ(many.files.size(), names.size());
-    EXPECT_EQ(one.metadata, many.metadata);
-    EXPECT_FALSE(many.metadata.contains("avocet.layout"));
+    using Kind = inverted::ComponentKind;
+    const std::vector<Kind> expected{
+        Kind::IndexDirectory, Kind::Dictionary, Kind::Postings};
+    EXPECT_EQ(packed.kinds, expected);
+    EXPECT_EQ(separate.kinds, expected);
+    EXPECT_EQ(packed.streams[0].Tell(), sizes[0] + sizes[1] + sizes[2]);
+    EXPECT_FALSE(DescribeBuild(writer).value().contains("avocet.layout"));
     auto dir = std::make_shared<Inputs>();
     for (size_t i = 0; i < names.size(); ++i) {
-        EXPECT_EQ(many.files[i].name, names[i]);
-        EXPECT_EQ(many.files[i].bytes, sizes[i]);
+        EXPECT_EQ(separate.streams[i].Tell(), sizes[i]);
         dir->files[i] = Input(separate.streams[i]);
     }
 
@@ -219,11 +191,11 @@ TEST(Directory, SameBuildAndBackendAcrossLayouts) {
         }
     };
     const LoadConfig config{.options = kOptions};
-    EXPECT_TRUE(Family::Open(Input(packed), config, nullptr));
+    EXPECT_TRUE(Family::Open(Input(packed.streams[0]), config, nullptr));
     EXPECT_TRUE(Family::Open(dir, config, nullptr));
 
     // Two logical files share a stream. Keep the task as the only directory owner.
-    auto shared = Input(packed);
+    auto shared = Input(packed.streams[0]);
     shared.length = sizes[0];
     dir->files[0] = shared;
     shared.offset = sizes[0];
@@ -238,37 +210,72 @@ TEST(Directory, SameBuildAndBackendAcrossLayouts) {
     EXPECT_TRUE(std::move(writer).IntoIndex(nullptr));
 }
 
-TEST(Directory, RejectsUnpublishableSetsAndProtectsTheFinishedBuild) {
-    auto state = StartRecording<int64_t>();
-    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
-    auto& writer = *writer_owner;
-    writer.Finish(nullptr).value();
-    Outputs empty;
-    ExpectNativeCode(writer.WriteTo(empty, nullptr), milvus::UnexpectedError);
+TEST(Directory, RejectsEmptyAndMixedFileMetadataBeforeDescribe) {
+    RecordingState state;
+    auto writer = MakeWriter<int64_t>({.row_count = 0}, state);
+    writer->Finish(nullptr).value();
+    int calls = 0;
+    state.on_describe = [&] {
+        ++calls;
+        UnusedDirectory output;
+        ExpectNativeCode(writer->WriteTo(output, nullptr),
+                         milvus::UnexpectedError);
+        ExpectNativeCode(std::move(*writer).IntoIndex(nullptr),
+                         milvus::UnexpectedError);
+    };
+    std::vector<WrittenFile> files;
+    ExpectNativeCode(DescribeBuild(*writer, files), milvus::UnexpectedError);
+    files = {{"index", 64, true}, {"dict", 128, false}, {"docs", 256, false}};
+    ExpectNativeCode(DescribeBuild(*writer, files), milvus::UnexpectedError);
+    EXPECT_EQ(calls, 0);
+    files[0].encrypted = false;
+    EXPECT_EQ(DescribeBuild(*writer, files).value(),
+              DescribeBuild(*writer).value());
+    for (auto& file : files) file.encrypted = true;
+    auto metadata = DescribeBuild(*writer, files).value();
+    EXPECT_EQ(metadata.at("avocet.file"), "encrypted.v1");
+    EXPECT_EQ(calls, 3);
+    EXPECT_TRUE(std::move(*writer).IntoIndex(nullptr));
+}
 
-    Outputs mixed;
-    mixed.first_key = FileKey::FromBytes(std::string(16, 'x')).value();
+TEST(Directory, FailedAndCancelledSinksPreserveTheFinishedBuild) {
+    auto state = StartRecording<int64_t>();
+    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    writer->Finish(nullptr).value();
     state->emit = EmitPayload;
-    ExpectNativeCode(writer.WriteTo(mixed, nullptr), milvus::UnexpectedError);
+
+    RecordingSink partial{.fail_second = true};
+    auto failure = EmitComponents(*writer, std::ref(partial), nullptr);
+    ASSERT_FALSE(failure);
+    EXPECT_EQ(failure.error().Code(), ErrorCode::TransientStorage);
+    EXPECT_EQ(failure.error().NativeCode(), milvus::StorageTransientError);
+    EXPECT_EQ(partial.streams[0].Tell(), sizes[0]);
+    EXPECT_EQ(partial.streams[1].Tell(), 0);
+    EXPECT_EQ(partial.kinds.size(), 2);
+    ASSERT_TRUE(writer->IsUsable());
 
     folly::CancellationSource stop;
     milvus::OpContext ctx;
     ctx.cancellation_token = stop.getToken();
-    Outputs cancelled;
+    RecordingSink cancelled;
+    UnusedDirectory directory;
     state->emit = [&](const inverted::ComponentSink& sink) {
-        ExpectNativeCode(writer.WriteTo(empty, nullptr),
+        ExpectNativeCode(writer->WriteTo(directory, nullptr),
                          milvus::UnexpectedError);
-        ExpectNativeCode(std::move(writer).IntoIndex(nullptr),
+        ExpectNativeCode(std::move(*writer).IntoIndex(nullptr),
                          milvus::UnexpectedError);
         EmitPayload(sink);
         stop.requestCancellation();
     };
-    ExpectNativeCode(writer.WriteTo(cancelled, &ctx), milvus::FollyCancel);
-    EXPECT_EQ(cancelled.calls, names.size());
-    EXPECT_EQ(empty.calls, 0);
+    ExpectNativeCode(EmitComponents(*writer, std::ref(cancelled), &ctx),
+                     milvus::FollyCancel);
+    EXPECT_EQ(cancelled.kinds.size(), names.size());
+
     state->emit = EmitPayload;
-    EXPECT_TRUE(writer.WriteTo(empty, nullptr));
-    EXPECT_TRUE(writer.IsUsable());
+    RecordingSink retry;
+    ASSERT_TRUE(EmitComponents(*writer, std::ref(retry), nullptr));
+    EXPECT_EQ(retry.kinds.size(), names.size());
+    EXPECT_TRUE(std::move(*writer).IntoIndex(nullptr));
 }
 
 TEST(Directory, PreflightAndLookupFailures) {
@@ -293,13 +300,13 @@ TEST(Directory, PreflightAndLookupFailures) {
     ExpectNativeCode(
         folly::coro::blockingWait(Family::OpenAsync(dir, config, &ctx)),
         milvus::FollyCancel);
-    Outputs output;
+    UnusedDirectory output;
     auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
     auto& writer = *writer_owner;
-    EXPECT_FALSE(writer.WriteTo(output, nullptr));
+    ExpectNativeCode(writer.WriteTo(output, nullptr), milvus::UnexpectedError);
     writer.Finish(nullptr).value();
     ExpectNativeCode(writer.WriteTo(output, &ctx), milvus::FollyCancel);
-    EXPECT_EQ(output.calls, 0);
+    ExpectNativeCode(writer.WriteTo(output, nullptr), milvus::NotImplemented);
     EXPECT_TRUE(writer.IsUsable());
 }
 

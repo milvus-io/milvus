@@ -66,9 +66,10 @@ check the SDK and internal headers separately.
   encoding/decoding, internal file-key access and bounded writes. The [inverted tests](tests/inverted) cover
   Arrow input, the writer, validity, load metadata, backend selection, mixed index
   ownership and query validation/dispatch.
-- `avocet_directory_test` links the framework with a test codec. It
-  exercises shared and separate input streams, directory ownership,
-  failed writes and retries without a production file format.
+- `avocet_directory_test` sends components to recording sinks and opens the
+  resulting buffers through a test reader. It covers shared and separate
+  streams, directory ownership, sink failures, retries and metadata checks.
+  Both public `WriteTo` overloads still report `NotImplemented` after preflight.
 - [`avocet_module_dependencies`](tests/check_dependencies.cmake) checks
   direct includes. Shared code must stay independent of the inverted
   family, and storage must stay independent of the component contract.

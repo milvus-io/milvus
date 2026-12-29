@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <optional>
+#include <span>
+
 #include "capture.h"
 #include "inverted/writer.h"
 
@@ -23,11 +26,13 @@ EmitComponents(const InvertedIndexWriter<Key>& source,
 
 template <ScalarKey Key>
 Result<Properties>
-DescribeBuild(const InvertedIndexWriter<Key>& source) {
+DescribeBuild(
+    const InvertedIndexWriter<Key>& source,
+    std::optional<std::span<const WrittenFile>> files = std::nullopt) {
     return avocet::internal::Capture([&] {
         const auto& impl = InvertedIndexWriter<Key>::Impl::Get(source);
         auto guard = impl.BeginWrite(nullptr);
-        return impl.MakeMetadata(false);
+        return files ? impl.MakeMetadata(*files) : impl.MakeMetadata(false);
     });
 }
 
