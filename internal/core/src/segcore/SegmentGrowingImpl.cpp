@@ -1019,10 +1019,14 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                                          id_,
                                                          column_group_id.get());
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
+        static const std::string operation =
+            "SegmentGrowingImpl::load_column_group_data_internal()";
         std::mutex scratch_mutex;
         auto convert = [&](const arrow::Table& table, auto&& append) {
             size_t batch_num_rows = table.num_rows();
             for (int i = 0; i < table.schema()->num_fields(); ++i) {
+                CheckCancellation(
+                    op_ctx, id_, column_group_id.get(), operation);
                 AssertInfo(
                     table.schema()->field(i)->metadata()->Contains(
                         milvus_storage::ARROW_FIELD_ID_KEY),
@@ -1053,10 +1057,11 @@ SegmentGrowingImpl::load_column_group_data_internal(
                     batch_num_rows);
                 // Bound temporary decoded buffers to one column per group.
                 if (IsArrayDataType(data_type) ||
-                    IsGeometryDataType(data_type) ||
                     IsSparseFloatVectorDataType(data_type) ||
                     data_type == DataType::BOOL) {
                     std::lock_guard lock(scratch_mutex);
+                    CheckCancellation(
+                        op_ctx, id_, column_group_id.get(), operation);
                     field_data->FillFieldData(table.column(i));
                 } else {
                     field_data->FillFieldData(table.column(i));
@@ -1082,6 +1087,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
             });
 
             std::lock_guard lock(merge_mutex);
+            CheckCancellation(op_ctx, id_, column_group_id.get(), operation);
             if (index != next) {
                 pending.emplace(index, std::move(columns));
                 return;
@@ -1165,10 +1171,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
 
             while (column_group_info.arrow_reader_channel->pop(r)) {
                 CheckCancellation(
-                    op_ctx,
-                    id_,
-                    column_group_id.get(),
-                    "SegmentGrowingImpl::load_column_group_data_internal()");
+                    op_ctx, id_, column_group_id.get(), operation);
                 for (const auto& table_info : r->arrow_tables) {
                     convert(*table_info.table, append);
                 }
