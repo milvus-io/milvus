@@ -22,8 +22,15 @@
 
 #include "log/Log.h"
 #include "storage/LoadScheduling.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus {
+
+bool
+ThreadPool::IsUrgentLoad() {
+    return storage::CurrentLoadSchedulingKey().priority ==
+           LoadSchedulingPriority::Urgent;
+}
 
 int CPU_NUM = DEFAULT_CPU_NUM;
 std::atomic<int> THREAD_POOL_MAX_THREADS_SIZE(
@@ -98,7 +105,8 @@ ThreadPool::ThreadPool(float thread_core_coefficient,
     auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
     executor_ =
         order_loads_by_sequence
-            ? storage::MakeLoadPriorityExecutor(threads, std::move(factory))
+            ? storage::MakeLoadPriorityExecutor(
+                  threads, storage::WithLoadCPUQoS(std::move(factory), true))
             : std::make_unique<folly::CPUThreadPoolExecutor>(
                   threads, std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used

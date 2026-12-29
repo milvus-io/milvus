@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/storage_c.h"
+#include "storage/LoadCPUQoS.h"
 
 #include <exception>
 #include <memory>
@@ -217,6 +218,11 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+bool
+InitLoadCPUIdle(void) {
+    return milvus::storage::EnableLoadCPUIdle();
 }
 
 CStatus

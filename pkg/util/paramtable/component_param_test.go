@@ -2041,3 +2041,21 @@ func TestTieredLazyIndexSlotConfig(t *testing.T) {
 	assert.NoError(t, params.Save(item.Key, "true"))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestQueryNodeLoadCPUQoS(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("LOCAL_STORAGE_SIZE", "100"))
+	pt := &ComponentParam{}
+	pt.Init(base)
+	item := &pt.QueryNodeCfg.LoadCPUQoS
+	assert.Equal(t, "queryNode.segcore.load.cpuQoS", item.Key)
+	assert.False(t, item.Export)
+	assert.Equal(t, "off", item.GetValue())
+	for _, tc := range []struct{ input, want string }{
+		{" IDLE ", "idle"}, {"weight:10", "off"}, {"idle", "idle"}, {"OFF", "off"},
+	} {
+		require.NoError(t, pt.Save(item.Key, tc.input))
+		assert.Equal(t, tc.want, item.GetValue())
+	}
+}

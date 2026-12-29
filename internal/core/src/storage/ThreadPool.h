@@ -35,6 +35,7 @@
 #include <prometheus/histogram.h>
 
 #include "log/Log.h"
+#include "storage/LoadCPUQoS.h"
 
 namespace milvus {
 namespace storage {
@@ -128,6 +129,9 @@ class ThreadPool {
     }
 
  private:
+    static bool
+    IsUrgentLoad();
+
     template <bool PropagateError, typename F, typename... Args>
     auto
     SubmitImpl(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
@@ -151,6 +155,8 @@ class ThreadPool {
                           queue_metric,
                           execute_metric,
                           completed_metric]() mutable {
+            storage::ScopedUrgentLoad scope(storage::LoadCPUIdleEnabled() &&
+                                            IsUrgentLoad());
             auto execute_start = std::chrono::steady_clock::now();
             if (queue_metric) {
                 queue_metric->Observe(
