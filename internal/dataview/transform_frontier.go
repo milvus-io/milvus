@@ -160,8 +160,12 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 				}
 				successors[shard.GetVchannel()] = shard
 			}
-			entry.view = restored
-			populateVersionIndexes(entry)
+			// A retry for a legacy version can run while readers hold other,
+			// already validated versions. Keep those entries immutable.
+			if !transformFrontiersReady(entry.view) {
+				entry.view = restored
+				populateVersionIndexes(entry)
+			}
 		}
 		for _, shard := range entry.view.GetShards() {
 			if bounds != nil {
@@ -187,7 +191,7 @@ func (m *dataViewManager) acquireReadyRefLocked(ctx context.Context, state *coll
 		}
 		m.publishDataViewLocked(state)
 	}
-	return acquireRefLocked(state, entry), nil
+	return acquireRefLocked(entry), nil
 }
 
 func transformFrontiersReady(view *viewpb.DataViewOfCollection) bool {

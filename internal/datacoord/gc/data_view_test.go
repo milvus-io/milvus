@@ -76,6 +76,55 @@ func pinGCView(t *testing.T, mt *meta.Meta, segmentID, version int64) dataview.D
 	return ref
 }
 
+func TestDataViewGCIndependentSchedule(t *testing.T) {
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, VChannelNames: []string{gcChannel}})
+	installGCViews(t, mt, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pinned, err := mt.DataViewManager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	held := []dataview.DataViewRef{pinned}
+	for id := int64(1); id <= 3; id++ {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: gcChannel, State: commonpb.SegmentState_Flushed,
+		})))
+		ref := pinGCView(t, mt, id, 1)
+		if id == 1 {
+			held = append(held, ref)
+		} else {
+			ref.Deref()
+		}
+	}
+	count := func() int {
+		views, err := mt.Catalog.List(ctx, metastore.DataViewType, nil, metastore.ListOptions{})
+		if err != nil {
+			return -1
+		}
+		return len(views.Values)
+	}
+	require.Equal(t, 4, count())
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{
+		Enabled: true, Cli: storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
+		CheckInterval: time.Hour, ScanInterval: time.Hour,
+		DataViewInterval: 10 * time.Millisecond, DataViewGC: mt.DataViewManager,
+	}))
+	defer gc.Close()
+	gc.Start()
+	// Only the two pinned versions and the latest survive the first sweep.
+	require.Eventually(t, func() bool { return count() == 3 }, 5*time.Second, 5*time.Millisecond)
+	// Release one version during each kind of physical GC pause.
+	for i, collectionID := range []int64{1, 0} {
+		require.NoError(t, gc.Pause(ctx, collectionID, "test", time.Hour))
+		held[i].Deref()
+		require.Eventually(t, func() bool { return count() == 2-i }, 5*time.Second, 5*time.Millisecond)
+		require.True(t, gc.IsPaused(1))
+		require.NoError(t, gc.Resume(ctx, collectionID, "test"))
+	}
+}
+
 func TestManifestIndexGCConvergesWithPinnedQueryViewAfterRestart(t *testing.T) {
 	ctx := t.Context()
 	mt, catalog, store, kv := index.PublishedBackfillFixture(t)

@@ -57,10 +57,14 @@ func (s *Server) missingDataViewError(ctx context.Context, collectionID int64) e
 
 // BroadcastDataViews uses the same manager for synchronous pins and exact recovery.
 func (s *Server) BroadcastDataViews() broadcaster.DataViewSource {
-	return broadcaster.DataViewSource{
+	source := broadcaster.DataViewSource{
 		DataViewRefProvider: s.dataViewManager,
 		Refresh:             s.refreshBroadcastDataView,
 	}
+	if s.garbageCollector != nil {
+		source.StopVersionGC = s.garbageCollector.StopDataViewGC
+	}
+	return source
 }
 
 func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {

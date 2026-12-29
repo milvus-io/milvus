@@ -116,7 +116,7 @@ func (b *broadcastTask) holdDataViewRef(channel string, ref qviews.DataViewRef) 
 	b.dataViewRefs[channel] = ref
 }
 
-// Detach under the task lock. Deref may wait on the collection mutation lock.
+// Detach under the task lock and release the references outside it.
 func (b *broadcastTask) releaseDataViewRefs() {
 	b.mu.Lock()
 	refs := b.dataViewRefs

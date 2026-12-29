@@ -2668,6 +2668,28 @@ func TestComponentParam(t *testing.T) {
 	})
 }
 
+func TestDataCoordDataViewGCInterval(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var cfg dataCoordConfig
+	cfg.init(base)
+
+	interval := &cfg.DataViewGCInterval
+	require.Equal(t, "dataCoord.gc.dataViewInterval", interval.Key)
+	field, ok := reflect.TypeFor[dataCoordConfig]().FieldByName("DataViewGCInterval")
+	require.True(t, ok)
+	assert.Equal(t, "false", field.Tag.Get("refreshable"))
+	assert.Equal(t, time.Minute, interval.GetAsDuration(time.Second))
+	require.NoError(t, base.Save(interval.Key, "15"))
+	assert.Equal(t, 15*time.Second, interval.GetAsDuration(time.Second))
+	assert.Equal(t, time.Hour, cfg.GCInterval.GetAsDuration(time.Second))
+
+	for _, invalid := range []string{"0", "-1", "invalid", "9223372037"} {
+		require.NoError(t, base.Save(interval.Key, invalid))
+		assert.Equal(t, time.Minute, interval.GetAsDuration(time.Second), invalid)
+	}
+}
+
 func TestDataCoordCompactionTargetConfig(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true))
 	var params ComponentParam

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type fakeDataViewCatalog struct {
@@ -704,6 +705,91 @@ func TestManagerGCRespectsLatestRetainedAndRefs(t *testing.T) {
 	require.Len(t, catalog.views, 1)
 }
 
+func TestManagerGCProgressDuringFlush(t *testing.T) {
+	manager, catalog := newTestManager()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	pin, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, pin)
+
+	prepare := func(id int64) func() {
+		t.Helper()
+		view, commit, abort, err := manager.PrepareFlush(ctx, FlushDataViewEvent{
+			CollectionID: 1, Segments: []LoadableSegment{segment(id, "ch-1", 10)},
+		})
+		require.NoError(t, err)
+		t.Cleanup(abort)
+		return func() {
+			require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(view)))
+			commit()
+		}
+	}
+
+	// Hold the collection lock while GC tries to select versions.
+	commit := prepare(1)
+	started := make(chan struct{})
+	deleting := make(chan struct{})
+	resume := make(chan struct{})
+	catalog.dropHook = func() {
+		close(deleting)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		pin.Deref()
+		pin.Deref()
+		close(started)
+		done <- manager.GarbageCollect(ctx, 1, 1)
+	}()
+	checkWaiting := func() {
+		t.Helper()
+		select {
+		case err := <-done:
+			t.Fatalf("GC skipped a busy collection: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Zero(t, manager.getState(1).latest.refs.Load())
+	checkWaiting()
+	commit()
+
+	// While GC deletes V1, a second flush takes the lock. GC must still
+	// retire V1 from memory in this sweep, leaving V2 and V3 for readers.
+	select {
+	case <-deleting:
+	case err := <-done:
+		t.Fatalf("GC skipped selection: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	commit = prepare(2)
+	close(resume)
+	checkWaiting()
+	commit()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	state := manager.getState(1)
+	require.Len(t, catalog.views, 2)
+	require.Len(t, state.versions, 2)
+	requireVersion(t, state.oldest.view.GetDataVersion(), 2, 0)
+	requireVersion(t, state.latest.view.GetDataVersion(), 3, 0)
+}
+
 func TestManagerGCTombstoneWindowRefusesGet(t *testing.T) {
 	ctx := context.Background()
 	manager, catalog := newTestManager()
@@ -739,7 +825,7 @@ func TestManagerGCTombstoneWindowRefusesGet(t *testing.T) {
 	require.Len(t, catalog.views, 1)
 }
 
-func TestManagerGCErrorKeepsCollectableVersionsServed(t *testing.T) {
+func TestManagerGCErrorKeepsTombstonesUntilRetry(t *testing.T) {
 	ctx := context.Background()
 	manager, catalog := newTestManager()
 	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch-1"}})
@@ -747,15 +833,110 @@ func TestManagerGCErrorKeepsCollectableVersionsServed(t *testing.T) {
 	oldest := flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(1, "ch-1", 10)}})
 	_ = flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(2, "ch-1", 10)}})
 
-	// A failed drop must not leave the version permanently refused: its etcd
-	// key is still in place, so Get keeps serving it until a later GC retry.
+	// Even a pre-commit failure looks like a lost reply to the manager.
 	catalog.dropErr = errors.New("drop failed")
 	require.Error(t, manager.GarbageCollect(ctx, 1, 1))
 	require.Len(t, catalog.views, 3)
 	ref, err := manager.Get(ctx, 1, oldest)
 	require.NoError(t, err)
-	require.NotNil(t, ref)
-	ref.Deref()
+	require.Nil(t, ref)
+	catalog.dropErr = nil
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, catalog.views, 1)
+	require.Len(t, manager.getState(1).versions, 1)
+}
+
+type batchDropCatalog struct {
+	*fakeDataViewCatalog
+	batches []int
+}
+
+func (c *batchDropCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	c.batches = append(c.batches, len(actions))
+	if err := c.fakeDataViewCatalog.UpdateAtomic(ctx, actions...); err != nil {
+		return err
+	}
+	if len(c.batches) == 2 {
+		// The store committed the deletes, but its reply never arrived.
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func newBatchDropCatalog(t *testing.T) *batchDropCatalog {
+	t.Helper()
+	params := paramtable.Get()
+	limit := &params.MetaStoreCfg.MaxEtcdTxnNum
+	original := limit.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(limit.Key, original)) })
+	require.NoError(t, params.Save(limit.Key, "2"))
+	return &batchDropCatalog{fakeDataViewCatalog: &fakeDataViewCatalog{}}
+}
+
+func TestManagerGCPartialSweepsAdvanceOldestVersion(t *testing.T) {
+	ctx := t.Context()
+	catalog := newBatchDropCatalog(t)
+	manager := NewManager(catalog, nil).(*dataViewManager)
+	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	// Each sweep confirms two deletes and loses the second batch's reply.
+	// Two new flushes arrive before the next sweep.
+	id := int64(1)
+	for _, latest := range []int64{6, 8, 10} {
+		for ; id < latest; id++ {
+			flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(id, "ch-1", 10)}})
+		}
+		catalog.batches = nil
+		require.ErrorIs(t, manager.GarbageCollect(ctx, 1, 2), context.DeadlineExceeded)
+		require.Equal(t, []int{2, 2}, catalog.batches)
+		// The first unconfirmed version (V3, V5, V7) still protects physical data.
+		requireVersion(t, manager.getState(1).oldest.view.GetDataVersion(), latest-3, 0)
+		ref, err := manager.Get(ctx, 1, version(latest-1, 0))
+		require.NoError(t, err)
+		require.NotNil(t, ref)
+		ref.Deref()
+	}
+}
+
+func TestManagerGCRetriesUnconfirmedBatchAfterLostReply(t *testing.T) {
+	ctx := t.Context()
+	catalog := newBatchDropCatalog(t)
+	manager := NewManager(catalog, nil).(*dataViewManager)
+	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	pinned, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	defer pinned.Deref()
+	for id := int64(1); id <= 6; id++ {
+		flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(id, "ch-1", 10)}})
+	}
+
+	// V1 is pinned and V7 is latest. V2/V3 are confirmed, V4/V5 lost
+	// their reply, and V6 has not been attempted. Only V1 and V7 may be pinned.
+	require.ErrorIs(t, manager.GarbageCollect(ctx, 1, 1), context.DeadlineExceeded)
+	require.Equal(t, []int{2, 2}, catalog.batches)
+	require.Len(t, catalog.views, 3)
+	require.Len(t, manager.getState(1).versions, 5)
+	for v := int64(1); v <= 7; v++ {
+		ref, err := manager.Get(ctx, 1, version(v, 0))
+		require.NoError(t, err)
+		if v != 1 && v != 7 {
+			require.Nil(t, ref)
+			continue
+		}
+		require.NotNil(t, ref)
+		ref.Deref()
+	}
+
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Equal(t, []int{2, 2, 2, 1}, catalog.batches)
+	require.Len(t, catalog.views, 2)
+	require.Len(t, manager.getState(1).versions, 2)
+	pinned.Deref()
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, catalog.views, 1)
+	requireVersion(t, catalog.views[0].GetDataVersion(), 7, 0)
 }
 
 func TestManagerRecoveryAndDrop(t *testing.T) {
@@ -906,7 +1087,7 @@ func TestManagerConflictingSnapshotRejected(t *testing.T) {
 	conflict := proto.Clone(latestViewState(manager, 1)).(*viewpb.DataViewOfCollection)
 	conflict.GetShards()[0].GetPartitions()[0].SegmentIds = []int64{999}
 	require.Error(t, manager.persistMemoryLockedWithStats(
-		manager.getState(1), conflict, map[int64]SegmentStats{999: {RowNum: 1}}))
+		manager.getState(1), conflict, segmentStatsSnapshot{base: map[int64]SegmentStats{999: {RowNum: 1}}}))
 	// The catalog-backed publish path rejects the same conflict.
 	require.Error(t, manager.persistLockedWithStats(
 		ctx, manager.getState(1), conflict, map[int64]SegmentStats{999: {RowNum: 1}}))
@@ -1477,15 +1658,19 @@ func TestManagerEntryCarriesRowStats(t *testing.T) {
 	require.NotNil(t, state)
 	entry := state.versions[protoVersionToStruct(state.latest.view.GetDataVersion())]
 	require.NotNil(t, entry)
-	require.Equal(t, int64(42), entry.stats[10].RowNum)
+	stat, ok := entry.stats.get(10)
+	require.True(t, ok)
+	require.Equal(t, int64(42), stat.RowNum)
 
 	// A recompute rebuild replaces stats from the freshest projection.
 	_, err = manager.RecomputeNow(ctx, 1, projectSegments(segmentWithRows(20, "ch-1", 100, 7)))
 	require.NoError(t, err)
 	entry = state.versions[protoVersionToStruct(state.latest.view.GetDataVersion())]
 	require.NotNil(t, entry)
-	require.Equal(t, int64(7), entry.stats[20].RowNum)
-	_, ok := entry.stats[10]
+	stat, ok = entry.stats.get(20)
+	require.True(t, ok)
+	require.Equal(t, int64(7), stat.RowNum)
+	_, ok = entry.stats.get(10)
 	require.False(t, ok)
 }
 
@@ -1660,4 +1845,97 @@ func TestShardPublicationVersionsSurviveReplayAndRecovery(t *testing.T) {
 	defer ref.Deref()
 	check(ref.DataView(), 2, 3)
 	require.Positive(t, ref.Version().CompactVersion)
+}
+
+func TestFlushStatsSurviveVersionGC(t *testing.T) {
+	ctx := t.Context()
+	manager, catalog := newTestManager()
+	initial := make([]LoadableSegment, 32)
+	for i := range initial {
+		initial[i] = segmentWithRows(int64(i+1), "ch-1", 100, int64(i+1))
+	}
+	_, err := manager.OnBootstrapCollection(ctx, BootstrapCollectionDataViewEvent{
+		CollectionID: 1, VChannels: []string{"ch-1"}, Segments: initial,
+	})
+	require.NoError(t, err)
+	flush := func(id int64) *viewpb.DataVersion {
+		t.Helper()
+		return flushAndCommit(t, manager, FlushDataViewEvent{
+			CollectionID: 1, Segments: []LoadableSegment{segmentWithRows(id, "ch-1", 100, id)},
+		})
+	}
+	first := flush(33)
+	pinned, err := manager.Get(ctx, 1, first)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	second := flush(34)
+	state := manager.getState(1)
+	require.Len(t, state.latest.stats.base, len(initial))
+	require.Len(t, state.latest.stats.changes, 2)
+	_, ok := pinned.Stats(34)
+	require.False(t, ok)
+
+	catalog.dropErr = errors.New("drop failed")
+	require.Error(t, manager.GarbageCollect(ctx, 1, 1))
+	catalog.dropErr = nil
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, state.versions, 2)
+	for _, id := range []int64{1, 33} {
+		stat, found := pinned.Stats(id)
+		require.True(t, found)
+		require.Equal(t, id, stat.RowNum)
+	}
+	pinned.Deref()
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, state.versions, 1)
+	ref, err := manager.Get(ctx, 1, second)
+	require.NoError(t, err)
+	require.NotNil(t, ref)
+	defer ref.Deref()
+	for id := int64(1); id <= 34; id++ {
+		stat, found := ref.Stats(id)
+		require.True(t, found)
+		require.Equal(t, id, stat.RowNum)
+	}
+
+	// Compaction must see both the base and the changes when removing parents.
+	_, commit, abort, err := manager.PublishChange(ctx, ChangeGroupDataViewEvent{
+		CollectionID: 1, SupersededSegmentIDs: []int64{1, 33},
+		NewSegments: []LoadableSegment{segmentWithRows(35, "ch-1", 100, 34)},
+	})
+	require.NoError(t, err)
+	defer abort()
+	commit()
+	current, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	defer current.Deref()
+	for _, id := range []int64{1, 33} {
+		_, found := current.Stats(id)
+		require.False(t, found)
+		_, found = ref.Stats(id)
+		require.True(t, found)
+	}
+	stat, found := current.Stats(34)
+	require.True(t, found)
+	require.Equal(t, int64(34), stat.RowNum)
+}
+
+func TestReplayDoesNotExposePublishedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	m, _ := newTestManager()
+	_, err := m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"ch"}})
+	require.NoError(t, err)
+	event := FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segmentWithManifestVersion(1, "ch", 100, 1)}}
+	flushAndCommit(t, m, event)
+	replay, commit, _, err := m.PrepareFlush(ctx, event)
+	require.NoError(t, err)
+	commit()
+	change, commit, _, err := m.PublishChange(ctx, ChangeGroupDataViewEvent{CollectionID: 1, NewSegments: event.Segments})
+	require.NoError(t, err)
+	commit()
+	for _, result := range []*viewpb.DataViewOfCollection{replay, change} {
+		result.Shards[0].Partitions[0].SegmentIds[0] = 999
+	}
+	require.Equal(t, []int64{1}, m.getState(1).latest.view.Shards[0].Partitions[0].SegmentIds)
 }

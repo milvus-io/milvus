@@ -293,10 +293,10 @@ func summarizeRecoveredStates(t *testing.T, m *dataViewManager) map[int64]recove
 			summary.Latest = dataVersionKey(state.latest.view.GetDataVersion())
 		}
 		for key, entry := range state.versions {
-			require.Zero(t, entry.refs.count)
+			require.Zero(t, entry.refs.Load())
 			require.False(t, entry.isTombstone)
 			summary.Versions[key.String()] = marshalDeterministic(t, entry.view)
-			summary.Stats[key.String()] = entry.stats
+			summary.Stats[key.String()] = entry.stats.materialize()
 		}
 		state.mu.Unlock()
 		out[id] = summary

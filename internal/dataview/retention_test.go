@@ -73,10 +73,12 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 	m.states[3] = newCollectionState(3)
 	check(30)
 	// Live QV references preserve the old snapshot even during version GC.
-	old.refs.count = 1
+	pin, err := m.Get(t.Context(), 1, old.view.GetDataVersion())
+	require.NoError(t, err)
+	require.NotNil(t, pin)
 	require.NoError(t, m.GarbageCollect(t.Context(), 1, 1))
 	check(30)
-	old.refs.count = 0
+	pin.Deref()
 	// Inspect the actual mark-before-delete window, then fail the catalog I/O.
 	catalog.dropHook = func() {
 		require.True(t, old.isTombstone)
@@ -84,7 +86,7 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 	}
 	catalog.dropErr = merr.WrapErrServiceUnavailableMsg("catalog unavailable")
 	require.Error(t, m.GarbageCollect(t.Context(), 1, 1))
-	require.False(t, old.isTombstone)
+	require.True(t, old.isTombstone)
 	check(30)
 	catalog.dropErr = nil
 	require.NoError(t, m.GarbageCollect(t.Context(), 1, 1))

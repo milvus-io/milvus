@@ -62,7 +62,8 @@ import (
 type GcOption struct {
 	Cli              storage.ChunkManager // client
 	Enabled          bool                 // enable switch
-	CheckInterval    time.Duration        // each interval
+	CheckInterval    time.Duration        // metadata and file cleanup
+	DataViewInterval time.Duration        // unreferenced DataView versions
 	MissingTolerance time.Duration        // key missing in meta tolerance time
 	DropTolerance    time.Duration        // dropped segment related key tolerance time
 	ScanInterval     time.Duration        // interval for scan residue for interupted log wrttien
@@ -92,6 +93,11 @@ type DataViewGarbageCollector interface {
 type GarbageCollector struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// Version GC must drain before shutdown releases durable broadcast pins.
+	dataViewCtx      context.Context
+	cancelDataViewGC context.CancelFunc
+	dataViewWorker   *typeutil.Lifetime
 
 	Option  GcOption
 	Meta    *meta.Meta
@@ -270,14 +276,19 @@ func newSystemMetricsListener(opt *GcOption) *hardware.SystemMetricsListener {
 
 // newGarbageCollector create garbage collector with meta and option
 func NewGarbageCollector(mt *meta.Meta, handler meta.Handler, opt GcOption) *GarbageCollector {
+	if opt.DataViewInterval <= 0 {
+		opt.DataViewInterval = time.Minute
+	}
 	mlog.Info(context.TODO(), "GC with option",
 		mlog.Bool("enabled", opt.Enabled),
 		mlog.Duration("interval", opt.CheckInterval),
+		mlog.Duration("dataViewInterval", opt.DataViewInterval),
 		mlog.Duration("scanInterval", opt.ScanInterval),
 		mlog.Duration("missingTolerance", opt.MissingTolerance),
 		mlog.Duration("dropTolerance", opt.DropTolerance))
 	opt.RemoveObjectPool = conc.NewPool[struct{}](Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt(), conc.WithExpiryDuration(time.Minute))
 	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- close() invokes the retained cancel function.
+	dataViewCtx, cancelDataViewGC := context.WithCancel(ctx)
 	metaSignal := make(chan gcCmd)
 	orphanSignal := make(chan gcCmd)
 	lobSignal := make(chan gcCmd)
@@ -289,6 +300,9 @@ func NewGarbageCollector(mt *meta.Meta, handler meta.Handler, opt GcOption) *Gar
 	return &GarbageCollector{
 		ctx:                   ctx,
 		cancel:                cancel,
+		dataViewCtx:           dataViewCtx,
+		cancelDataViewGC:      cancelDataViewGC,
+		dataViewWorker:        typeutil.NewLifetime(),
 		Meta:                  mt,
 		handler:               handler,
 		Option:                opt,
@@ -392,11 +406,26 @@ func (gc *GarbageCollector) Resume(ctx context.Context, collectionID int64, tick
 func (gc *GarbageCollector) work(ctx context.Context) {
 	// TODO: fast cancel for gc when closing.
 	// Run gc tasks in parallel.
+	// Live references protect DataView versions independently of physical GC pauses.
+	if gc.Option.DataViewGC != nil && gc.dataViewWorker.Add(typeutil.LifetimeStateWorking) {
+		go func() {
+			defer gc.dataViewWorker.Done()
+			ticker := time.NewTicker(gc.Option.DataViewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-gc.dataViewCtx.Done():
+					return
+				case <-ticker.C:
+					gc.recycleDataViews(gc.dataViewCtx)
+				}
+			}
+		}()
+	}
 	gc.wg.Add(5)
 	go func() {
 		defer gc.wg.Done()
 		gc.runRecycleTaskWithPauser(ctx, "meta", gc.Option.CheckInterval, func(ctx context.Context, signal <-chan gcCmd) {
-			gc.recycleDataViews(ctx, signal)
 			gc.RecycleDroppedSegments(ctx, signal)
 			gc.RecycleChannelCPMeta(ctx, signal)
 			gc.recycleUnusedIndexes(ctx, signal)
@@ -635,10 +664,19 @@ func (gc *GarbageCollector) collectionGCPaused(collectionID int64) bool {
 	return has && now.Before(collPauseUntil.PauseUntil())
 }
 
-// close stop the garbage collector.
+// StopDataViewGC prevents a late Start during activation and waits for any
+// in-flight sweep. Other GC workers keep their normal DataCoord lifetime.
+func (gc *GarbageCollector) StopDataViewGC() {
+	gc.dataViewWorker.SetState(typeutil.LifetimeStateStopped)
+	gc.cancelDataViewGC()
+	gc.dataViewWorker.Wait()
+}
+
+// Close stops the garbage collector.
 func (gc *GarbageCollector) Close() {
 	gc.stopOnce.Do(func() {
 		gc.cancel()
+		gc.StopDataViewGC()
 		gc.wg.Wait()
 		if gc.Option.RemoveObjectPool != nil {
 			gc.Option.RemoveObjectPool.Release()
@@ -1028,7 +1066,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 		Observe(float64(cost.Milliseconds()))
 }
 
-func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan gcCmd) {
+func (gc *GarbageCollector) recycleDataViews(ctx context.Context) {
 	if gc.Meta == nil || gc.Option.DataViewGC == nil {
 		return
 	}
@@ -1037,19 +1075,14 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 	logger.Info(ctx, "start recycleDataViews")
 	defer func() { logger.Info(ctx, "recycleDataViews done", mlog.Duration("timeCost", time.Since(start))) }()
 
-	for _, collection := range gc.Meta.GetAllCollections() {
+	for _, collectionID := range gc.Meta.ListCollections() {
 		if ctx.Err() != nil {
 			return
 		}
-		gc.ackSignal(signal)
-
-		collectionID := collection.ID
-		if gc.collectionGCPaused(collectionID) {
-			logger.Info(ctx, "skip DataView GC since collection is paused", mlog.FieldCollectionID(collectionID))
-			continue
-		}
-
 		if err := gc.Option.DataViewGC.GarbageCollect(ctx, collectionID, 1); err != nil {
+			if errors.Is(err, ctx.Err()) {
+				return
+			}
 			logger.Warn(ctx, "DataView GC failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		}
 	}

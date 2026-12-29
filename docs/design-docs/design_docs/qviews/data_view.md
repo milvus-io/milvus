@@ -427,12 +427,12 @@ enters terminal cleanup. MixCoord initializes DataCoord, then QueryCoord with
 this provider, and only starts their background workers after both recoveries
 complete. Thus exact references are restored before DataView GC can run.
 
-Both `Get` and `Deref` can wait on the per-Collection mutation lock, which may
-be held across persistence. QueryView consumers must call them without holding
-a shard-manager lock. AddPreparing revalidates manager lifecycle and version
-ordering after acquiring the reference; removal detaches reference ownership
-under the manager lock and dereferences after unlocking. The DataView mutation
-and GC serialization contract is unchanged.
+`Get` and GC marking serialize on the per-Collection mutation lock, which a
+flush can hold across persistence. `Deref` decrements the shared reference
+count atomically, once per acquired reference. It never waits for a flush or
+deletes a version. QueryView consumers still call both operations outside
+the shard-manager lock. AddPreparing revalidates manager lifecycle and version
+ordering after acquiring the reference.
 
 ### View consumer interfaces
 
@@ -581,21 +581,41 @@ A snapshot is retained if it is latest, among the newest `retainLatest`
 versions, or protected by a live `DataViewRef`. Physical Segment deletion is a
 separate concern.
 
-`retainLatest` is normalized to at least one. The current DataCoord metadata GC
-invokes this operation for live Collections with `retainLatest = 1`.
+`retainLatest` is normalized to at least one. DataCoord runs version GC with
+`retainLatest = 1` every `dataCoord.gc.dataViewInterval` (60 seconds by default).
+Global and collection-level GC pauses protect physical data. They neither
+stop version GC nor wait for an ongoing version sweep. Readers that need a
+historical snapshot must hold a `DataViewRef`.
 
-A DataViewRef directly protects its immutable snapshot. Dropped-segment GC also
-calls `ReferencedSegments` and protects every member of every retained
-non-tombstone snapshot, including an unreferenced version that remains
-acquirable. `dataViewCompactionProtection` extends this set along parent-to-child
-lineage to retain the successor metadata needed to relate current leaves to
-retained bases. Version GC removes eligible old snapshots before that sweep.
+Version GC waits for the collection lock so continuous flushes cannot cause
+it to skip every sweep. Under the lock, GC marks selected versions with
+in-memory tombstones so `Get` cannot acquire new references. GC then releases
+the lock and deletes the oldest eligible versions first. After catalog I/O,
+GC waits for the lock again to remove confirmed batches from memory and
+advance the retention floor.
+
+A catalog error may mean that the store committed a delete but the reply was
+lost. GC stops deleting batches for that collection and keeps unconfirmed
+candidates tombstoned until a later sweep confirms their deletion. On restart
+the manager recovers the versions present in the catalog.
+
+Dropped-segment GC uses `ReferencedSegmentsNonBlocking` to protect members of
+retained snapshots, including tombstoned versions whose keys may still exist.
+It defers cleanup for busy collections. `dataViewCompactionProtection` extends
+this set along parent-to-child lineage to retain the successor metadata needed
+to relate current leaves to retained bases.
 
 Coordinator initialization restores DataCoord/DataViews, then QueryCoord/View
 references, before starting their background workers. The dropped-segment sweep
 must not run ahead of that recovery ordering. This integration protects segment
 membership and lineage; it is not a complete retention protocol for every
 historical index build, Manifest revision, schema or Summary object.
+
+During shutdown the broadcaster stops version GC and waits for any running
+sweep before releasing its remaining DataView references. Unfinished BARRIER
+tasks still need the exact versions recorded in their durable ACKs on restart.
+A stalled flush can delay the rest of the sweep and graceful shutdown while
+version GC waits for the collection lock.
 
 Dropped-segment GC snapshots each relevant PChannel's durable checkpoint from
 StreamingNode catalog once at the start of each sweep. All segments and

@@ -23,6 +23,7 @@ func TestQueryViewBalanceProviderUsesPublishedStats(t *testing.T) {
 	mockey.PatchConvey("balance snapshots preserve published membership and stats", t, func() {
 		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build()
 		mockey.Mock((*catalogkv.Catalog).Update).Return(nil).Build()
+		mockey.Mock((*catalogkv.Catalog).UpdateAtomic).Return(nil).Build()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)

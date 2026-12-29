@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
@@ -932,6 +933,22 @@ func TestSnapshotShardRetirementOrder(t *testing.T) {
 	}
 }
 
+// Hold a sweep across shutdown. An in-flight operation may finish even after
+// cancellation, so the broadcaster must keep its references until it returns.
+type shutdownDataViewSweep struct {
+	manager  dataview.Manager
+	started  chan struct{}
+	finished chan error
+}
+
+func (s *shutdownDataViewSweep) GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error {
+	close(s.started)
+	<-ctx.Done()
+	err := s.manager.GarbageCollect(context.WithoutCancel(ctx), collectionID, retainLatest)
+	s.finished <- err
+	return err
+}
+
 func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	h, _ := anchorFixture(t)
 	ctx, m := t.Context(), h.s.meta
@@ -986,10 +1003,15 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	closeBC := sync.OnceFunc(bc.Close)
 	t.Cleanup(closeBC)
 	require.True(t, bc.HasPendingBroadcast(1, message.MessageTypeCreateSnapshot))
-	manager, err := dataview.RecoverManager(ctx, m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {channel}})
-	require.NoError(t, err)
-	h.s.dataViewManager = manager
-	m.DataViewManager = manager
+	recoverViews := func() dataview.Manager {
+		t.Helper()
+		manager, err := dataview.RecoverManager(ctx, m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {channel}})
+		require.NoError(t, err)
+		h.s.dataViewManager = manager
+		m.DataViewManager = manager
+		return manager
+	}
+	manager := recoverViews()
 	sm, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
 	require.NoError(t, err)
 	t.Cleanup(sm.Close)
@@ -998,6 +1020,12 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	err = bc.AttachDataViews(ctx, h.s.BroadcastDataViews())
 	missing.UnPatch()
 	require.ErrorIs(t, err, merr.ErrDataIntegrity, "uncommitted snapshot requires its original version")
+	sweep := &shutdownDataViewSweep{manager: manager, started: make(chan struct{}), finished: make(chan error, 1)}
+	h.s.garbageCollector = gc.NewGarbageCollector(m, nil, gc.GcOption{
+		Enabled: true, Cli: m.ChunkManager, CheckInterval: time.Hour, ScanInterval: time.Hour,
+		DataViewInterval: 10 * time.Millisecond, DataViewGC: sweep,
+	})
+	defer h.s.garbageCollector.Close()
 	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	attached, err := manager.Get(ctx, 1, version)
@@ -1042,7 +1070,22 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, pinned)
 	pinned.Deref()
+	h.s.garbageCollector.Start()
+	pauseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	require.NoError(t, h.s.garbageCollector.Pause(pauseCtx, 1, "shutdown", time.Hour))
+	select {
+	case <-sweep.started:
+	case <-pauseCtx.Done():
+		t.Fatal(pauseCtx.Err())
+	}
 	closeBC()
+	select {
+	case err := <-sweep.finished:
+		require.NoError(t, err)
+	default:
+		t.Fatal("broadcaster closed before the DataView sweep finished")
+	}
 	unpatch()
 	require.True(t, sm.IsSegmentGCBlocked(1, 1))
 
@@ -1051,6 +1094,8 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, rows[0].State)
 	require.Equal(t, []byte{1, 1}, rows[0].AckedVchannelBitmap)
+	// Rebuild the registry from the catalog, just as a fresh MixCoord would.
+	manager = recoverViews()
 	reloaded, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
 	require.NoError(t, err)
 	defer reloaded.Close()
