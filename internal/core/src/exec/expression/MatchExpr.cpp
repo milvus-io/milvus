@@ -29,6 +29,9 @@
 #include "common/TypesPlanPb.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/GISFunctionFilterExpr.h"
+#include "exec/expression/RawExprCacheAdapter.h"
+#include "exec/expression/UnaryExpr.h"
 #include "exec/expression/Utils.h"
 #include "folly/FBVector.h"
 
@@ -429,6 +432,62 @@ MaskUndeterminedGrowingRows(MatchType match_type,
     }
 }
 
+namespace {
+
+// True when evaluating `expr` can observe `EvalCtx::get_bitmap_input()` (or
+// is a non-all-at-once leaf such as RawData / custom test leaf that benefits
+// from empty-candidate batch skipping). Exact ScalarIndex / PkIndex /
+// TextIndex / JsonStats / AlwaysTrue subtrees ignore `bitmap_input`, so
+// per-batch `CopyRowElementStarts` + `RowBitsetToElementBitset` is wasted work
+// for them.
+bool
+SubtreeConsumesBitmapInput(const ExprPtr& expr) {
+    if (!expr) {
+        return false;
+    }
+    if (auto adapter = std::dynamic_pointer_cast<RawExprCacheAdapter>(expr)) {
+        return SubtreeConsumesBitmapInput(adapter->wrapped_expr());
+    }
+    if (!expr->IsSource()) {
+        const auto& inputs = expr->GetInputsRef();
+        if (inputs.empty()) {
+            return !expr->CanExecuteAllAtOnce();
+        }
+        for (const auto& child : inputs) {
+            if (SubtreeConsumesBitmapInput(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!expr->CanExecuteAllAtOnce()) {
+        return true;
+    }
+    if (auto unary = std::dynamic_pointer_cast<PhyUnaryRangeFilterExpr>(expr)) {
+        if (IsPatternMatchOpType(unary->GetLogicalExpr()->op_type_)) {
+            return true;
+        }
+    }
+    if (std::dynamic_pointer_cast<PhyGISFunctionFilterExpr>(expr) != nullptr) {
+        return true;
+    }
+    for (const auto& child : expr->GetInputsRef()) {
+        if (SubtreeConsumesBitmapInput(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool
+PhyMatchFilterExpr::CanExecuteAllAtOnce() const {
+    return !inputs_.empty() && inputs_[0] != nullptr &&
+           inputs_[0]->CanExecuteAllAtOnce() &&
+           !SubtreeConsumesBitmapInput(inputs_[0]);
+}
+
 void
 PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     tracer::AutoSpan span("PhyMatchFilterExpr::Eval", tracer::GetRootSpan());
@@ -494,19 +553,43 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         auto rows = std::make_shared<ColumnVector>(
             std::move(hits), TargetBitmap(batch_rows, true));
-        ApplyStructRowValidity(
-            rows.get(), field_meta.get_id(), input, batch_rows);
+        ApplyStructRowValidity(rows.get(),
+                               field_meta.get_id(),
+                               field_meta.is_nullable(),
+                               input,
+                               batch_rows);
         result = std::move(rows);
         if (!input) {
             current_pos_ += batch_rows;
         }
         return;
     }
+    if (has_candidates && !has_offset_input_ && candidates.none()) {
+        // Every row in this sequential batch was excluded by an earlier clause;
+        // advance the child cursor without inspecting element offsets or waking
+        // index readers.
+        inputs_[0]->MoveCursor();
+        auto empty_result = std::make_shared<ColumnVector>(
+            TargetBitmap(batch_rows, false), TargetBitmap(batch_rows, true));
+        ApplyStructRowValidity(empty_result.get(),
+                               field_meta.get_id(),
+                               field_meta.is_nullable(),
+                               input,
+                               batch_rows);
+        result = std::move(empty_result);
+        current_pos_ += batch_rows;
+        return;
+    }
+    const bool can_use_offsets = has_candidates && !has_offset_input_ &&
+                                 inputs_[0]->CanUseOffsetsForSequentialBatch();
+    const bool consumes_bitmap =
+        has_candidates && !has_offset_input_ &&
+        (can_use_offsets || SubtreeConsumesBitmapInput(inputs_[0]));
     bool sparse_batch = false;
     MatchBatchOffsets batch_offsets;
     auto& starts = batch_offsets.starts;
     int64_t selected_elements = 0;
-    if (has_candidates && !has_offset_input_) {
+    if (consumes_bitmap) {
         int64_t selected_row_count = 0;
         starts.resize(batch_rows + 1);
         struct_element_offsets->CopyRowElementStarts(
@@ -528,8 +611,11 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             }
             auto empty_result = std::make_shared<ColumnVector>(
                 std::move(hits), TargetBitmap(batch_rows, true));
-            ApplyStructRowValidity(
-                empty_result.get(), field_meta.get_id(), input, batch_rows);
+            ApplyStructRowValidity(empty_result.get(),
+                                   field_meta.get_id(),
+                                   field_meta.is_nullable(),
+                                   input,
+                                   batch_rows);
             result = std::move(empty_result);
             current_pos_ += batch_rows;
             return;
@@ -540,7 +626,7 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         // can select few elements while still requiring nearly every row.
         if (total_elements > 0 && selected_elements <= total_elements / 20 &&
             selected_row_count <= batch_rows / 20) {
-            sparse_batch = inputs_[0]->CanUseOffsetsForSequentialBatch();
+            sparse_batch = can_use_offsets;
         }
     }
     const bool use_offsets = has_offset_input_ || sparse_batch;
@@ -617,7 +703,7 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                          elem_start;
         }
         eval_ctx.set_input_batch_size(elem_count);
-        if (has_candidates) {
+        if (consumes_bitmap) {
             // Keep index/dense execution sequential and expose candidates in
             // the same element coordinates as this batch's result.
             eval_ctx.set_bitmap_input(
@@ -662,8 +748,11 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                 bitset_view.set();
             }
         }
-        ApplyStructRowValidity(
-            col_vec.get(), field_meta.get_id(), input, batch_rows);
+        ApplyStructRowValidity(col_vec.get(),
+                               field_meta.get_id(),
+                               field_meta.is_nullable(),
+                               input,
+                               batch_rows);
         if (!has_offset_input_) {
             current_pos_ += batch_rows;
         }
@@ -771,8 +860,11 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         dispatch.template operator()<false>();
     }
 
-    ApplyStructRowValidity(
-        col_vec.get(), field_meta.get_id(), input, batch_rows);
+    ApplyStructRowValidity(col_vec.get(),
+                           field_meta.get_id(),
+                           field_meta.is_nullable(),
+                           input,
+                           batch_rows);
     if (segment_->type() == SegmentType::Growing && !all_valid) {
         const auto covered = inputs_[0]->GrowingTextCoveredRowEnd();
         if (covered < active_count_) {
@@ -807,8 +899,12 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 void
 PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
                                            FieldId field_id,
+                                           bool is_field_nullable,
                                            const OffsetVector* input,
                                            int64_t batch_rows) {
+    if (!is_field_nullable) {
+        return;
+    }
     TargetBitmapView value_view(col_vec->GetRawData(), col_vec->size());
     TargetBitmapView valid_view(col_vec->GetValidRawData(), col_vec->size());
     if (input != nullptr) {
@@ -820,6 +916,16 @@ PhyMatchFilterExpr::ApplyStructRowValidity(ColumnVector* col_vec,
     auto offsets = snapshot_ ? snapshot_->GetStructElementOffsets(field_id)
                              : segment_->GetStructElementOffsets(field_id);
     if (offsets && offsets->HasRowValidity()) {
+        // On Sealed segments, NULL struct rows have 0 elements in
+        // StructElementOffsetsSealed, so any quantifier where 0 hits out of
+        // 0 elements is FALSE (MatchAny, MatchLeast(k>=1), MatchExact(k>=1))
+        // already leaves value_view[i] == false. A null-rejecting consumer
+        // folds UNKNOWN into FALSE and never observes valid_view distinguishing
+        // UNKNOWN from FALSE, so skip the per-row validity loop in O(1).
+        if (null_rejecting_ &&
+            !MatchHitCount(expr_->get_match_type(), expr_->get_count(), 0, 0)) {
+            return;
+        }
         for (int64_t i = 0; i < batch_rows; ++i) {
             const auto row_id = input ? (*input)[i] : current_pos_ + i;
             if (!offsets->IsRowValid(row_id)) {
