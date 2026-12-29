@@ -738,6 +738,27 @@ TEST_F(FileWriterTest, ExistingFileWithDirectIO) {
     EXPECT_EQ(content, new_data);
 }
 
+TEST_F(FileWriterTest, InvalidSizeDoesNotTruncateExistingFile) {
+    const auto path = (test_dir_ / "existing").string();
+    std::ofstream(path) << "keep";
+    EXPECT_THROW(PositionedFileWriter(path, std::numeric_limits<size_t>::max()),
+                 std::exception);
+    EXPECT_THROW(SequentialFileWriter(path, io::Priority::MIDDLE, 1),
+                 std::exception);
+    EXPECT_EQ(ReadFile(path), "keep");
+}
+
+TEST_F(FileWriterTest, FinishingTwiceDoesNotSyncAClosedDescriptor) {
+    SequentialFileWriter writer((test_dir_ / "sync_once").string());
+    writer.SetFdatasyncOnFinish();
+    int calls = 0;
+    FileWriterTestAccessor::SetSyncFileDataHook(writer, [&] { ++calls; });
+    writer.Write("abc", 3);
+    EXPECT_EQ(writer.Finish(), 3);
+    EXPECT_EQ(writer.Finish(), 3);
+    EXPECT_EQ(calls, 1);
+}
+
 TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
     FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
 

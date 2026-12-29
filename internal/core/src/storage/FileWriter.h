@@ -22,6 +22,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -221,24 +223,43 @@ class WriteRateLimiter {
 
 }  // namespace io
 
-/**
- * FileWriter is a class that sequentially writes data to new files, designed
- * specifically for saving temporary data downloaded from remote storage. It
- * supports both buffered and direct I/O. All methods execute synchronously on
- * the calling thread. FileWriter is not thread-safe, so you should take care of
- * the thread safety when using the same FileWriter object in multiple threads.
- * For now, only QueryNode uses FileWriter to write data to files. If you want
- * to use it in DataNode, you need to add it to the configuration.
- *
- * The basic usage is:
- *
- * auto file_writer = FileWriter("path/to/file", io::Priority::MIDDLE);
- * file_writer.Write(data, size);
- * ...
- * file_writer.Write(data, size);
- * file_writer.Finish();
- */
-class FileWriter {
+class SequentialFileWriter;
+class PositionedFileWriter;
+
+namespace detail {
+
+// Only the two writers own a descriptor. Closing detaches it even on error.
+class FileHandle {
+    friend class storage::SequentialFileWriter;
+    friend class storage::PositionedFileWriter;
+    friend class storage::FileWriterTestAccessor;
+
+    FileHandle(std::string filename, io::Priority priority, bool direct);
+    ~FileHandle();
+    FileHandle(const FileHandle&) = delete;
+    FileHandle&
+    operator=(const FileHandle&) = delete;
+
+    void
+    WriteAt(size_t offset, const void* data, size_t size) const;
+    void
+    Truncate(size_t size);
+    void
+    Close();
+    void
+    Cleanup() noexcept;
+
+    const std::string filename_;
+    const io::Priority priority_;
+    const bool direct_;
+    int fd_{-1};
+};
+
+}  // namespace detail
+
+// Appends are serialized by the caller. The final block stays buffered
+// until the next append or Finish().
+class SequentialFileWriter {
  public:
     enum class WriteMode : uint8_t { BUFFERED = 0, DIRECT = 1 };
 
@@ -252,14 +273,11 @@ class FileWriter {
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
     // Deferred loads can reserve a capacity before the global defaults change.
-    explicit FileWriter(
+    explicit SequentialFileWriter(
         std::string filename,
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<size_t> reserved_buffer_size = std::nullopt);
 
-    ~FileWriter();
-
-    // Synchronously appends bytes on the calling thread.
     void
     SetFdatasyncOnFinish();
 
@@ -283,99 +301,62 @@ class FileWriter {
  private:
     friend class FileWriterTestAccessor;
 
-    void
-    WriteInternal(const void* data, size_t nbyte);
-
-    void
-    SyncFileData();
-
-    void
-    FlushWithDirectIO();
-
-    void
-    FlushWithBufferedIO();
+    struct Settings {
+        WriteMode mode;
+        size_t capacity;
+    };
+    static Settings
+    GetSettings(std::optional<size_t> reserved_buffer_size);
+    SequentialFileWriter(std::string filename,
+                         io::Priority priority,
+                         Settings settings);
 
     bool
-    PositionedWrite(const void* data, size_t nbyte, size_t file_offset);
-
+    TryBuffer(const void* data, size_t size);
     void
-    PositionedWriteWithCheck(const void* data,
-                             size_t nbyte,
-                             size_t file_offset);
-
+    WriteBlocks(const void* data, size_t size);
     void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
-    size_t file_size_{0};
-
-    // for direct io
-    bool use_direct_io_{false};
-    void* aligned_buf_{nullptr};
-    size_t capacity_{0};
-    size_t offset_{0};
-    bool fdatasync_on_finish_{false};
-    // set when a write, truncate or sync failed: the file's contents are no
-    // longer what the caller wrote, so Finish() must not report success
-    bool write_failed_{false};
-    // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<int()> sync_file_data_hook_for_test_;
-
+    AppendBlock(const void* data, size_t size);
+    void
+    SyncFileData();
     static size_t
     NormalizeBufferSize(size_t buffer_size);
 
     static std::mutex config_mutex_;
-    static WriteMode
-        mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
+    static WriteMode mode_;
     static size_t buffer_size_;
 
-    // for rate limiter
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
+    const size_t capacity_;
+    std::unique_ptr<void, decltype(&std::free)> buffer_;
+    detail::FileHandle file_;
+    size_t file_size_{0};
+    size_t buffered_{0};
+    bool fdatasync_on_finish_{false};
+    bool write_failed_{false};
+    std::function<int()> sync_file_data_hook_for_test_;
 };
 
+// Existing synchronous callers also use FileWriter for configuration.
+using FileWriter = SequentialFileWriter;
+
+// Concurrent writes must target disjoint ranges. Finish only after all
+// writes have completed. Unwritten ranges remain holes.
 class PositionedFileWriter {
  public:
-    // A specified mode is pinned for this file. Otherwise retain the existing
-    // priority/global policy (HIGH is buffered; other priorities use GetMode()).
     explicit PositionedFileWriter(
         std::string filename,
         size_t file_size,
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
-    ~PositionedFileWriter();
-
-    PositionedFileWriter(const PositionedFileWriter&) = delete;
-    PositionedFileWriter&
-    operator=(const PositionedFileWriter&) = delete;
-
     void
     WriteAt(size_t file_offset, const void* data, size_t size);
-
     size_t
     Finish();
 
  private:
-    void
-    WriteBufferedAt(size_t file_offset, const void* data, size_t size);
-
-    void
-    WriteDirectAlignedAt(size_t file_offset, const void* data, size_t size);
-
-    void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
-    size_t file_size_{0};
-    FileWriter::WriteMode mode_{FileWriter::WriteMode::BUFFERED};
-    bool use_direct_io_{false};
-    bool finished_{false};
-
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
+    const size_t file_size_;
+    detail::FileHandle file_;
 };
 
 }  // namespace milvus::storage

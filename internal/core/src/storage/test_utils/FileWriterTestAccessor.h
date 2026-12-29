@@ -34,7 +34,7 @@ class FileWriterTestAccessor {
 
     static bool
     ShouldFdatasyncOnFinish(const FileWriter& writer) {
-        return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
+        return writer.fdatasync_on_finish_ && !writer.file_.direct_;
     }
 
     static void
@@ -52,8 +52,8 @@ class FileWriterTestAccessor {
 
     static void
     InvalidateFd(FileWriter& writer, int invalid_fd = -1) {
-        close(writer.fd_);
-        writer.fd_ = invalid_fd;
+        close(writer.file_.fd_);
+        writer.file_.fd_ = invalid_fd;
     }
 };
 
