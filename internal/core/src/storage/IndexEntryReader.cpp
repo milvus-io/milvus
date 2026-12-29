@@ -914,10 +914,6 @@ IndexEntryReader::PrepareEntryStreamDownload(const std::string& name,
         state.writer = std::make_unique<PositionedFileWriter>(
             local_path, meta.plaintext_size, write_priority);
     }
-    state.write = [writer = state.writer.get()](
-                      size_t offset, const uint8_t* data, size_t bytes) {
-        writer->WriteAt(offset, data, bytes);
-    };
     return state;
 }
 
@@ -961,6 +957,12 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
         cancellation_token_, failure.cancellation.getToken(), caller_token);
+    if (state.writer) {
+        state.write = [writer = state.writer.get(), cancellation_token](
+                          size_t offset, const uint8_t* data, size_t bytes) {
+            writer->WriteAt(offset, data, bytes, cancellation_token);
+        };
+    }
     futures.reserve(futures.size() + StreamDownloadTaskCount(meta));
 
     if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
@@ -1264,7 +1266,7 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     try {
         co_await ReadEntryStreamAtAsync(
             name, [&](size_t offset, const uint8_t* data, size_t len) {
-                writer.WriteAt(offset, data, len);
+                writer.WriteAt(offset, data, len, token);
             });
         writer.Finish();
     } catch (...) {

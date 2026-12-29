@@ -1471,6 +1471,58 @@ TEST_F(AsyncIndexEntryReaderTest,
     EXPECT_FALSE(std::filesystem::exists(staging_path));
 }
 
+TEST_F(AsyncIndexEntryReaderTest, CancellationInterruptsStagingRateWait) {
+    milvus::test::ScopedLoadTransientBudget budget(0);
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    auto restore = folly::makeGuard([&] { pool.Configure(0); });
+    const auto path = kV3FilePath + "_rate_cancel";
+    const auto data = GeneratePattern(64 * kStreamSliceAlignment);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    milvus::test::ControlledDirectReadFile* direct = nullptr;
+    auto reader = milvus::test::OpenDirectIndexEntryReader(
+        ReadLocalFileBytes(GetRootPath() + "/" + path), &direct);
+    const auto local = GetRootPath() + "/rate_cancel";
+    auto staging = std::make_shared<IndexFileTarget>(local, data.size(), false);
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    limiter.Configure(100000, 40960, 40960, 1, 1, 1);
+    folly::CancellationSource cancel;
+    auto load = std::async(std::launch::async, [&] {
+        return folly::coro::blockingWait(ReadEntriesForTest(
+            *reader,
+            {{"data", FileEntryTarget{staging, 0, data.size()}}},
+            milvus::proto::common::LoadPriority::LOW,
+            cancel.getToken()));
+    });
+    auto reset = folly::makeGuard([&] {
+        cancel.requestCancellation();
+        limiter.Configure(100000, 40960, 40960, -1, -1, -1);
+    });
+    // Wait for actual disk progress so the request is past the pre-write check.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((!std::filesystem::exists(local) ||
+            !std::filesystem::file_size(local)) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_TRUE(std::filesystem::exists(local));
+    ASSERT_GT(std::filesystem::file_size(local), 0);
+    cancel.requestCancellation();
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    try {
+        load.get();
+        FAIL() << "expected cancelled staging write";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+    }
+    EXPECT_FALSE(std::filesystem::exists(local));
+}
+
 TEST_F(AsyncIndexEntryReaderTest, ReadEntriesCancelsQueuedMmapPreparation) {
     milvus::test::ScopedLoadTransientBudget budget(/*capacity_bytes=*/0);
     auto& pool = LocalFileIOPool::GetInstance();

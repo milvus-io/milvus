@@ -51,9 +51,12 @@ IndexFileTarget::Prepare(io::Priority priority) {
 }
 
 void
-IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
+IndexFileTarget::WriteAt(size_t offset,
+                         const void* data,
+                         size_t bytes,
+                         const folly::CancellationToken& token) {
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->WriteAt(offset, data, bytes);
+    writer_->WriteAt(offset, data, bytes, token);
 }
 
 void

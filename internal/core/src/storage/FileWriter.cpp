@@ -553,7 +553,9 @@ PositionedFileWriter::ValidateWrite(size_t file_offset,
 void
 PositionedFileWriter::WriteAt(size_t file_offset,
                               const void* data,
-                              size_t size) {
+                              size_t size,
+                              const folly::CancellationToken& token) {
+    CheckCancelled(token);
     ValidateWrite(file_offset, data, size);
     const bool needs_copy =
         file_.direct_ &&
@@ -561,8 +563,8 @@ PositionedFileWriter::WriteAt(size_t file_offset,
          (size & FileWriter::ALIGNMENT_MASK));
     if (needs_copy ||
         io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_))
-        return folly::coro::blockingWait(
-            file_.WriteAt(file_offset, data, size));
+        return folly::coro::blockingWait(folly::coro::co_withCancellation(
+            token, file_.WriteAt(file_offset, data, size)));
     file_.WriteAll(file_offset, data, size);
 }
 

@@ -140,14 +140,17 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             const auto prefix =
                                 size & ~storage::FileWriter::ALIGNMENT_MASK;
                             if (prefix != 0) {
-                                file.staging->WriteAt(absolute, bytes, prefix);
+                                file.staging->WriteAt(
+                                    absolute, bytes, prefix, token);
                             }
                             std::vector<uint8_t> tail(size - prefix + padding,
                                                       0);
                             std::memcpy(
                                 tail.data(), bytes + prefix, size - prefix);
-                            file.staging->WriteAt(
-                                absolute + prefix, tail.data(), tail.size());
+                            file.staging->WriteAt(absolute + prefix,
+                                                  tail.data(),
+                                                  tail.size(),
+                                                  token);
                             return;
                         }
                         auto* padded = static_cast<uint8_t*>(std::aligned_alloc(
@@ -161,9 +164,10 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             folly::makeGuard([&] { std::free(padded); });
                         std::memcpy(padded, bytes, size);
                         std::memset(padded + size, 0, padding);
-                        file.staging->WriteAt(absolute, padded, size + padding);
+                        file.staging->WriteAt(
+                            absolute, padded, size + padding, token);
                     } else {
-                        file.staging->WriteAt(absolute, bytes, size);
+                        file.staging->WriteAt(absolute, bytes, size, token);
                     }
                 }
             };

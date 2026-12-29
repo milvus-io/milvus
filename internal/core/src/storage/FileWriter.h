@@ -386,7 +386,10 @@ class PositionedFileWriter {
               std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
     void
-    WriteAt(size_t file_offset, const void* data, size_t size);
+    WriteAt(size_t file_offset,
+            const void* data,
+            size_t size,
+            const folly::CancellationToken& token = {});
     // Borrow the writer and input until the task completes, including cancellation.
     [[nodiscard]] folly::coro::Task<void>
     WriteAtAsync(size_t file_offset, const void* data, size_t size);
