@@ -681,9 +681,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 func mergeGCSegmentIDs(existing, manifestIDs []int64) []int64 {
 	gcSegmentIDs := typeutil.NewUniqueSet(existing...)
 	gcSegmentIDs.Insert(manifestIDs...)
-	ids := gcSegmentIDs.Collect()
-	slices.Sort(ids)
-	return ids
+	return gcSegmentIDs.Collect()
 }
 
 // Close stops the background RefIndex loader goroutine.
@@ -979,6 +977,9 @@ func (sm *SnapshotMeta) forgetSnapshot(id int64) {
 	sm.SnapshotID2Info.Remove(id)
 	sm.SnapshotID2RefIndex.Remove(id)
 	sm.pinMu.Unlock()
+	if sm.store != nil {
+		sm.store.clearRefScan(id)
+	}
 	sm.pinLocks.Remove(id)
 	sm.RebuildAllSegmentProtection()
 }

@@ -2696,6 +2696,8 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm := CreateTestSnapshotMeta(t)
 		sm.catalog = cat
 		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
 		sm.reader = snapshotstorage.NewSnapshotReader(cm)
 		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
 		defer sm.Close()
@@ -2832,6 +2834,8 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm := CreateTestSnapshotMeta(t)
 		sm.catalog = cat
 		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
 		sm.reader = snapshotstorage.NewSnapshotReader(cm)
 		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
 		defer sm.Close()
@@ -2967,6 +2971,8 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm := CreateTestSnapshotMeta(t)
 		sm.catalog = cat
 		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
 		sm.reader = snapshotstorage.NewSnapshotReader(cm)
 		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
 		defer sm.Close()
@@ -3074,6 +3080,8 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm := CreateTestSnapshotMeta(t)
 		sm.catalog = cat
 		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
 		sm.reader = snapshotstorage.NewSnapshotReader(cm)
 		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
 		defer sm.Close()
@@ -3115,6 +3123,136 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		_, leaked := sm2.getStore().refScans[86]
 		sm2.getStore().refScanMu.Unlock()
 		require.False(t, leaked, "stale refScans entry must be cleaned when snapshot drops mid-load")
+	})
+
+	t.Run("background GC cleanup clears refScans registered before DropSnapshotCAS completes", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(316, 87, "deleting_pin_gc")
+		data.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      8701,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/delta_log/316/1/8711/1"}},
+			}},
+		}}
+		data.GCSegmentIDs = []int64{8701, 8711}
+		require.NoError(t, sm.SaveSnapshot(ctx, data))
+
+		// Pin the snapshot and retire it to DELETING while the pin is active.
+		_, _, err := sm.PinSnapshotWithID(ctx, 316, 87, "deleting_pin_gc", 60, 9001)
+		require.NoError(t, err)
+		require.NoError(t, sm.DropSnapshot(ctx, 316, "deleting_pin_gc"))
+
+		// Capture real metadata before GC removes S3 files so the loader can
+		// simulate having read metadata.json prior to S3 deletion.
+		deletingInfo, ok := sm.SnapshotID2Info.Get(87)
+		require.True(t, ok)
+		require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, deletingInfo.GetState())
+		capturedMeta, err := sm.reader.ReadSnapshot(ctx, deletingInfo.GetS3Location(), false)
+		require.NoError(t, err)
+		require.NotEmpty(t, capturedMeta.ManifestPaths)
+
+		// Restart with a fresh SnapshotMeta: pinned DELETING snapshot gets an unloaded RefIndex.
+		sm2 := CreateTestSnapshotMeta(t)
+		sm2.catalog = cat
+		sm2.chunkManager = cm
+		sm2.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm2.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
+		sm2.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm2.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm2.Close()
+		require.NoError(t, sm2.reload(ctx))
+		sm2.RebuildAllSegmentProtection()
+		require.True(t, sm2.IsSegmentGCBlocked(316, 8701))
+		require.True(t, sm2.IsSegmentGCBlocked(316, 8999))
+
+		// Release the last pin so background GC can clean up the DELETING snapshot.
+		_, _, activePins, err := sm2.UnpinSnapshot(ctx, 9001)
+		require.NoError(t, err)
+		require.Zero(t, activePins)
+		unpinnedDeleting, ok := sm2.SnapshotID2Info.Get(87)
+		require.True(t, ok)
+
+		// Pause CleanupDeletingSnapshot inside DropSnapshotCAS (after S3 deletion
+		// and deleteRecords's initial clearRefScan, before forgetSnapshot runs).
+		inCAS := make(chan struct{})
+		releaseCAS := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCAS := func() { releaseOnce.Do(func() { close(releaseCAS) }) }
+		type cleanupRes struct {
+			cleaned bool
+			err     error
+		}
+		done := make(chan cleanupRes, 1)
+		var originDropCAS func(*memSnapshotCatalog, context.Context, *datapb.SnapshotInfo) error
+		func() {
+			patchCAS := mockey.Mock((*memSnapshotCatalog).DropSnapshotCAS).Origin(&originDropCAS).To(
+				func(c *memSnapshotCatalog, callCtx context.Context, expected *datapb.SnapshotInfo) error {
+					close(inCAS)
+					<-releaseCAS
+					return originDropCAS(c, callCtx, expected)
+				}).Build()
+			defer patchCAS.UnPatch()
+			defer unlockCAS()
+
+			go func() {
+				cleaned, cleanupErr := sm2.CleanupDeletingSnapshot(ctx, unpinnedDeleting, func(c context.Context) error {
+					return sm2.writer.Drop(c, unpinnedDeleting.GetS3Location())
+				})
+				done <- cleanupRes{cleaned: cleaned, err: cleanupErr}
+			}()
+
+			<-inCAS
+
+			// While CAS is blocked, loader uses the pre-deletion metadata to register
+			// progress into refScans, fails reading the already-deleted Avro, and
+			// executes its callback while the original RefIndex is still installed.
+			func() {
+				patchMeta := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(capturedMeta, nil).Build()
+				defer patchMeta.UnPatch()
+				require.True(t, sm2.loadUnloadedRefIndexes())
+			}()
+
+			ref, stillInstalled := sm2.SnapshotID2RefIndex.Get(87)
+			require.True(t, stillInstalled)
+			require.True(t, ref.IsFailed())
+			sm2.getStore().refScanMu.Lock()
+			_, registeredDuringCAS := sm2.getStore().refScans[87]
+			sm2.getStore().refScanMu.Unlock()
+			require.True(t, registeredDuringCAS, "loader must have registered refScans before CAS completed")
+
+			unlockCAS()
+			res := <-done
+			require.NoError(t, res.err)
+			require.True(t, res.cleaned)
+		}()
+
+		_, refStillPresent := sm2.SnapshotID2RefIndex.Get(87)
+		require.False(t, refStillPresent, "forgetSnapshot must remove RefIndex")
+		_, infoStillPresent := sm2.SnapshotID2Info.Get(87)
+		require.False(t, infoStillPresent, "forgetSnapshot must remove SnapshotInfo")
+		sm2.getStore().refScanMu.Lock()
+		_, leaked := sm2.getStore().refScans[87]
+		sm2.getStore().refScanMu.Unlock()
+		require.False(t, leaked, "forgetSnapshot must clear refScans registered before DropSnapshotCAS completed")
+		require.False(t, sm2.IsSegmentGCBlocked(316, 8701))
+		require.False(t, sm2.IsSegmentGCBlocked(316, 8711))
+		require.False(t, sm2.IsSegmentGCBlocked(316, 8999))
 	})
 
 	t.Run("ambiguous save and retry adoption preserve committed deltalog owners", func(t *testing.T) {
