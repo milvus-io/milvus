@@ -40,6 +40,10 @@ using ProbeGate = std::function<void(SetupStage)>;
 bool
 EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept;
 
+// Retry on each sample if the creator could not return to the parent.
+void
+EnsureSamplerPlacement() noexcept;
+
 // Pool construction starts long-lived sampler threads that inherit the
 // creator's cgroup. Only the first lookup needs this scope.
 class ScopedPoolInitialization {

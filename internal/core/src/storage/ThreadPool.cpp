@@ -185,6 +185,7 @@ ThreadPool::SetMetrics(prometheus::Gauge* capacity,
 void
 ThreadPool::MetricsSamplerLoop() {
     while (!metrics_sampler_stop_.load(std::memory_order_relaxed)) {
+        storage::detail::EnsureSamplerPlacement();
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (metrics_sampler_stop_.load(std::memory_order_relaxed) ||
             !executor_) {
