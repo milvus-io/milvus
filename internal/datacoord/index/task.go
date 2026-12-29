@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -477,6 +479,11 @@ func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.F
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
 	if !exists {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
+			// Older manifests can have group membership without null counts.
+			// A missing count alone cannot establish that all rows are null.
+			if manifestContainsField(segment.SegmentInfo, field.GetFieldID()) {
+				return rows, false
+			}
 			return 0, false
 		}
 		return rows, true
@@ -564,10 +571,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 						mlog.Int32("collectionSchemaVersion", collectionInfo.Schema.GetVersion()))
 				}
 				if estimate.manifestBacked {
-					// Recovered StorageV3 segment: the element count can't be derived
-					// from the empty in-memory binlog arrays. Skip the element-count
-					// threshold so DataCoord doesn't fake-finish/block a build that the
-					// manifest-aware worker can complete.
+					// Skip only the unknown element threshold for a legacy manifest.
 					skipVectorArrayThreshold = true
 					log.Info(ctx, "vector array element count unknown for manifest-backed segment, skipping element-count threshold",
 						mlog.FieldFieldID(f.GetFieldID()),
@@ -702,26 +706,23 @@ func isEmbeddingListMetric(indexParams []*commonpb.KeyValuePair) bool {
 	}
 }
 
-// exactVectorArrayValidElementCount returns the valid element count of an
-// element-nullable VectorArray field recorded in the segment Statistics. The
-// byte-size estimate counts the offset/validity overhead of null elements as
-// vectors, so the recorded count replaces it whenever it exists. Segments
-// written before the count was recorded have no entry and keep the estimate.
+// A V3 manifest segment uses recorded element counts regardless of nullability.
+// On older layouts only nullable elements need an override to the byte estimate,
+// which includes offset and validity overhead for null elements.
 func exactVectorArrayValidElementCount(segment *meta.SegmentInfo, field *schemapb.FieldSchema) (int64, bool) {
-	if segment == nil || !typeutil.IsVectorArrayType(field.GetDataType()) || !field.GetElementNullable() {
+	if segment == nil || !typeutil.IsVectorArrayType(field.GetDataType()) ||
+		(!field.GetElementNullable() && segment.GetManifestPath() == "") {
 		return 0, false
 	}
 	count, ok := segment.EnsureStats().GetValidElementCounts()[field.GetFieldID()]
-	return count, ok
+	return count, ok && count >= 0
 }
 
 type vectorArrayElementCountEstimate struct {
 	vectorCount        int64
 	emptyOnStaleSchema bool
-	// manifestBacked is set for a recovered StorageV3 segment whose in-memory
-	// binlog arrays are empty: the element count can't be derived here, but the
-	// manifest-aware worker build can, so the pre-check must not fail or
-	// fake-finish — it lets the build proceed.
+	// No reliable element count is available locally. The worker can still
+	// read the field from the manifest.
 	manifestBacked bool
 }
 
@@ -736,10 +737,8 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 		return vectorArrayElementCountEstimate{emptyOnStaleSchema: true}, nil
 	}
 	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
-		// A recovered StorageV3 segment reloads with empty in-memory binlog arrays
-		// (per-field KVs are not persisted), so the element count is unknowable
-		// here — but the manifest is authoritative and the worker build reads it.
-		// Don't fail the pre-check; let the manifest-aware build proceed.
+		// Group sizes can include other columns or compressed bytes. They do
+		// not establish a VectorArray element count for a legacy manifest.
 		return vectorArrayElementCountEstimate{manifestBacked: true}, nil
 	}
 	return vectorArrayElementCountEstimate{}, err
@@ -788,13 +787,35 @@ func estimateVectorArrayElementCount(segment *datapb.SegmentInfo, field *schemap
 	return totalPayloadBytes / elementSize, nil
 }
 
+// A schema change may be unrelated to this field. Without the file list,
+// use the statistics retained across coordinator restarts to detect it.
+func manifestContainsField(segment *datapb.SegmentInfo, fieldID int64) bool {
+	if segment.GetManifestPath() == "" {
+		return false
+	}
+	stats := segment.GetStats()
+	if _, ok := stats.GetNullCounts()[fieldID]; ok {
+		return true
+	}
+	if _, ok := stats.GetValidElementCounts()[fieldID]; ok {
+		return true
+	}
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		fields := group.GetFieldIds()
+		if (len(fields) == 0 && group.GetGroupId() == fieldID) || slices.Contains(fields, fieldID) {
+			return true
+		}
+	}
+	return false
+}
+
 func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
 	if !errors.Is(err, errVectorArrayFieldBinlogNotFound) || segment == nil || schema == nil || field == nil || segment.GetSchemaVersion() >= schema.GetVersion() {
 		return false
 	}
 	// External Struct bindings can be refreshed in place, and V3 recovery
 	// clears fake binlogs. Only the manifest can establish field presence.
-	if typeutil.IsExternalCollection(schema) {
+	if typeutil.IsExternalCollection(schema) || manifestContainsField(segment, field.GetFieldID()) {
 		return false
 	}
 	for _, structField := range schema.GetStructArrayFields() {
@@ -952,6 +973,19 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
+	insertLogs := segment.GetBinlogs()
+	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector && isDiskANNIndex(indexType) &&
+		segment.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(segment.GetManifestPath()) {
+		// Older workers size DISKANN exclusively from InsertLogs. This hint
+		// belongs only to the job request. The manifest supplies all files.
+		size := readBasis
+		if size <= 0 {
+			size = fieldSize
+		}
+		if size > 0 {
+			insertLogs = []*datapb.FieldBinlog{{FieldID: fieldID, Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
+		}
+	}
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -979,7 +1013,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		StorageVersion:            segment.GetStorageVersion(),
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
-		InsertLogs:                segment.GetBinlogs(),
+		InsertLogs:                insertLogs,
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),

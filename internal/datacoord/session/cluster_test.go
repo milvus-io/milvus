@@ -2062,3 +2062,26 @@ func TestCopyAttemptQueryPayload(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrNodeNotFound)
 	})
 }
+
+func TestQueryCompactionAdvertisesManifestSupport(t *testing.T) {
+	nm := NewMockNodeManager(t)
+	client := mocks.NewMockDataNodeClient(t)
+	nm.EXPECT().GetClient(int64(1)).Return(client, nil)
+	cluster := NewCluster(nm)
+	delta := &datapb.SegmentManifestDelta{DeltaLogs: []*datapb.ManifestDeltaLog{{Path: "a/_delta/10", NumEntries: 42}}}
+	result := &datapb.CompactionPlanResult{
+		PlanID: 123, State: datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{{SegmentID: 456, ManifestDelta: delta}},
+	}
+	wire, err := proto.Marshal(&datapb.CompactionStateResponse{Results: []*datapb.CompactionPlanResult{result}})
+	require.NoError(t, err)
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendTaskState(taskcommon.Finished)
+	client.EXPECT().QueryTask(mock.Anything, mock.MatchedBy(func(req *workerpb.QueryTaskRequest) bool {
+		return req.Properties[taskcommon.AcceptManifestDeltaLogsKey] == "true" &&
+			req.Properties[taskcommon.OmitManifestBinlogsKey] == "true"
+	})).Return(&workerpb.QueryTaskResponse{Status: merr.Success(), Payload: wire, Properties: properties}, nil)
+	got, err := cluster.QueryCompaction(1, &datapb.CompactionStateRequest{PlanID: 123, AcceptManifestDeltaLogs: true})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(result, got))
+}

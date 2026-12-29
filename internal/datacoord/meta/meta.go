@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -1144,45 +1145,20 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 		return false
 	}
 
-	// Drop deltalogs already present on the segment before merging or
-	// accumulating. The same L0 compaction output can reach here twice — a retry
-	// after the meta_saved task-state write failed and saveSegmentMeta re-ran, or
-	// a restart between the etcd write and the task-state transition. The
-	// committedV3Manifests cache only makes the manifest re-commit idempotent; the
-	// delta Stats accumulation below is now durable for V3 (its per-field deltalog
-	// KVs are skipped), so a blind re-add would permanently over-count deletes and
-	// inflate hasTooManyDeletions / GetResidualSegmentSize. Dedup by (fieldID,
-	// logID) keeps both the Deltalogs array and the delta Stats idempotent.
+	// Legacy segments persist their deltalog records and deduplicate by ID.
+	// V3 manifest commits account only for paths added to the pinned revision.
 	deltalogs = FilterDuplicateFieldBinlogs(segment.GetDeltalogs(), deltalogs)
 	if len(deltalogs) == 0 {
 		return false
 	}
 
 	segment.Deltalogs = MergeFieldBinlogs(segment.GetDeltalogs(), deltalogs)
-	// Accumulate the incoming deltalogs onto the existing delta Stats instead
-	// of recomputing from segment.GetDeltalogs(). For V3 segments AlterSegments
-	// skips persisting per-FieldBinlog KVs, so after a DataCoord restart the
-	// in-memory Deltalogs array is empty and the cumulative deltas live only in
-	// the persisted Stats. A full recompute over the (post-restart empty array
-	// + new batch) would overwrite e.g. DeleteNumRows=1000 with just the new
-	// batch and permanently undercount deletes — feeding hasTooManyDeletions,
-	// GetResidualSegmentSize, view counts and getSegmentSize. Incremental
-	// addition is correct both within a process lifetime and across restart;
-	// the L0 compaction commit applies each batch exactly once.
 	if segment.Stats == nil {
 		segment.Stats = &datapb.Statistics{}
 	}
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			segment.Stats.DeltaBinlogSize += l.GetMemorySize()
-			segment.Stats.DeleteNumRows += l.GetEntriesNum()
-			segment.Stats.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && (segment.Stats.DeltaTimestampFrom == 0 || from < segment.Stats.DeltaTimestampFrom) {
-				segment.Stats.DeltaTimestampFrom = from
-			}
-			if to := l.GetTimestampTo(); to > segment.Stats.DeltaTimestampTo {
-				segment.Stats.DeltaTimestampTo = to
-			}
+	for _, field := range deltalogs {
+		for _, log := range field.GetBinlogs() {
+			addDeltaFileStats(segment.Stats, log.GetEntriesNum(), log.GetMemorySize(), log.GetTimestampFrom(), log.GetTimestampTo())
 		}
 	}
 	modPack.Increments[segmentID] = metastore.BinlogsIncrement{
@@ -1195,6 +1171,42 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 		},
 	}
 	return true
+}
+
+// accumulateDeltaStats preserves totals from earlier revisions, including
+// recovered segments with no in-memory deltalog array. The manifest records
+// paths and row counts only. Fill missing historical counters, preserving the
+// catalog's size and time measurements and any nonzero counters it already has.
+func accumulateDeltaStats(segment *SegmentInfo, deltalogs []*datapb.ManifestDeltaLog, replay *packed.DeltaLogReplay) {
+	if segment.Stats == nil {
+		segment.Stats = &datapb.Statistics{}
+	}
+	var skipped []bool
+	if replay != nil {
+		if segment.Stats.DeltaBinlogCount == 0 {
+			segment.Stats.DeltaBinlogCount = replay.BaseFiles
+		}
+		if segment.Stats.DeleteNumRows == 0 {
+			segment.Stats.DeleteNumRows = replay.BaseRows
+		}
+		skipped = replay.Skipped
+	}
+	for i, log := range deltalogs {
+		if skipped != nil && skipped[i] {
+			continue
+		}
+		addDeltaFileStats(segment.Stats, log.GetNumEntries(), log.GetMemorySize(), log.GetTimestampFrom(), log.GetTimestampTo())
+	}
+}
+
+func addDeltaFileStats(stats *datapb.Statistics, rows, size int64, from, to uint64) {
+	stats.DeltaBinlogSize += size
+	stats.DeleteNumRows += rows
+	stats.DeltaBinlogCount++
+	if from > 0 && (stats.DeltaTimestampFrom == 0 || from < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = from
+	}
+	stats.DeltaTimestampTo = max(stats.DeltaTimestampTo, to)
 }
 
 func clearBinlogPaths(fieldBinlogs []*datapb.FieldBinlog) {
@@ -1357,32 +1369,38 @@ func (u *L0ManifestUpdate) apply(modPack *UpdateSegmentPack) bool {
 		if err := updateManifestPathIfNewer(u.Segment, u.ManifestPath); err != nil {
 			return modPack.Fail(err)
 		}
+		clearBinlogPaths(u.deltalogs)
 	}
-	return applyL0Deltalogs(modPack, u.SegmentID, u.Segment, u.deltalogs)
+	// A duplicate legacy file is a no-op for this target only. Returning
+	// false here would discard other V3 publications and cursors in the pack.
+	addDeltalogsToSegment(modPack, u.SegmentID, u.Segment, u.deltalogs)
+	return true
 }
 
-// applyL0Deltalogs is the catalog half of an L0 result. Both the legacy L0
-// manifest writer and the segment-manifest commit adapter use it, so merging,
-// statistics accumulation, retry deduplication, and path elision are shared.
-func applyL0Deltalogs(modPack *UpdateSegmentPack, segmentID int64, segment *SegmentInfo, deltalogs []*datapb.FieldBinlog) bool {
-	if segment.GetManifestPath() != "" {
-		clearBinlogPaths(deltalogs)
+// NewL0V3ManifestCommit pairs the ordered update entries with their source
+// measurements. The transaction determines which entries are new. The catalog
+// applies only those measurements and never retains the worker's file list.
+func NewL0V3ManifestCommit(segmentID int64, storageConfig *indexpb.StorageConfig, deltalogs []*datapb.ManifestDeltaLog) (*SegmentManifestCommit, error) {
+	if len(deltalogs) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("L0 manifest update has no delta logs for segment %d", segmentID)
 	}
-	return addDeltalogsToSegment(modPack, segmentID, segment, deltalogs)
-}
-
-// AddL0DeltalogsOperator applies an L0 result after its manifest pointer has
-// been published separately. It deliberately does not perform manifest I/O.
-func AddL0DeltalogsOperator(segmentID int64, deltalogs []*datapb.FieldBinlog) UpdateOperator {
-	return func(modPack *UpdateSegmentPack) bool {
-		segment := modPack.Get(segmentID)
-		if segment == nil {
-			mlog.Warn(modPack.Meta.Ctx, "meta update: add L0 deltalog failed - segment not found",
-				mlog.Int64("segmentID", segmentID))
-			return false
+	entries := make([]packed.DeltaLogEntry, len(deltalogs))
+	for i, log := range deltalogs {
+		if log.GetPath() == "" || log.GetNumEntries() <= 0 || log.GetMemorySize() < 0 || log.GetLogSize() < 0 ||
+			(log.GetTimestampTo() != 0 && log.GetTimestampFrom() > log.GetTimestampTo()) {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid L0 manifest delta at position %d for segment %d", i, segmentID)
 		}
-		return applyL0Deltalogs(modPack, segmentID, segment, deltalogs)
+		entries[i] = packed.DeltaLogEntry{Path: log.GetPath(), NumEntries: log.GetNumEntries()}
 	}
+	return &SegmentManifestCommit{
+		SegmentID:     segmentID,
+		StorageConfig: storageConfig,
+		Mutation: ManifestMutation{
+			Type:    ManifestMutationCommitUpdates,
+			Updates: &packed.ManifestUpdates{DeltaLogs: entries, DeduplicateDeltaLogs: true},
+		},
+		CatalogMutation: SegmentCatalogMutation{l0Deltalogs: deltalogs},
+	}, nil
 }
 
 func AddL0DeltalogsAndUpdateManifestOperator(
@@ -1574,22 +1592,10 @@ func UpdateSegmentColumnGroupsOperator(segmentID int64, groups map[int64]*datapb
 	}
 }
 
-// UpdateBumpSchemaVersionMaterializationOperator applies the catalog half of an
-// in-place schema-bump materialization to a segment clone. It is the operator
-// counterpart of the pre-CommitSegmentManifest completeBumpSchemaVersionCompactionMutation
-// in-place branch, minus the manifest CAS and pointer write, which
-// CommitSegmentManifest now owns. It:
-//   - upserts the freshly written column groups onto SegmentInfo.Binlogs
-//     (mergeSegmentColumnGroups, idempotent by FieldID) so the materialized
-//     field becomes indexable — this is load-bearing, see buildNewInsertLogsV3;
-//   - advances the schema version (never regresses it);
-//   - folds the reported footprint INCREMENT into Stats.
-//
-// It must NOT set ManifestPath: CommitSegmentManifest sets it from the revision
-// it commits. Replay idempotency is enforced by the caller
-// (commitBumpV3Materialization short-circuits once the persisted schema version
-// has reached the target), and the column-group merge is itself idempotent by
-// FieldID, so this operator is a straight apply.
+// UpdateBumpSchemaVersionMaterializationOperator adds column statistics
+// under the manifest lock. The caller fences replay by schema version and
+// publishes the new revision with this update. Older workers also return
+// InsertLogs, which can supply a missing group projection.
 func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *schemapb.CollectionSchema, result *datapb.CompactionSegment) UpdateOperator {
 	newSchemaVersion := schema.GetVersion()
 	return func(modPack *UpdateSegmentPack) bool {
@@ -1601,7 +1607,7 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		before := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
 
 		if newGroups := result.GetInsertLogs(); len(newGroups) > 0 {
-			merged, droppedFieldIDs := mergeSegmentColumnGroups(segment.Binlogs,
+			merged, droppedFieldIDs := mergeSegmentColumnGroups(materializationGroups(segment),
 				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 			segment.Binlogs = merged
 			if len(droppedFieldIDs) > 0 {
@@ -1612,6 +1618,21 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 				modPack.err = merr.WrapErrServiceInternalMsg("schema bump materialization dropped column groups %v for segment %d", droppedFieldIDs, segmentID)
 				return false
 			}
+		} else if len(result.GetManifestDelta().GetColumnGroups()) > 0 {
+			// Reject an additive result that claims fields already present on
+			// the segment, even after recovery has discarded all file arrays.
+			existing := typeutil.NewSet[int64]()
+			for _, group := range segment.GetStats().GetLoadResource().GetColumnGroups() {
+				existing.Insert(group.GetFieldIds()...)
+			}
+			for _, group := range result.GetStats().GetLoadResource().GetColumnGroups() {
+				for _, field := range group.GetFieldIds() {
+					if existing.Contain(field) {
+						return modPack.Fail(merr.WrapErrDataIntegrityMsg("schema materialization repeats field %d for segment %d", field, segmentID))
+					}
+					existing.Insert(field)
+				}
+			}
 		}
 
 		if newSchemaVersion > segment.GetSchemaVersion() {
@@ -1621,9 +1642,8 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result, schema)
 		bindFieldLogicalSizes(segment.SegmentInfo)
 
-		// Bump DataVersion so querynodes with the segment loaded Reopen and pick
-		// up the new column group. Materialization always changes Binlogs, so this
-		// fires; guard on equality anyway to stay a no-op on an empty apply.
+		// Reopen loaded segments after the layout changes. An empty apply
+		// does not advance DataVersion.
 		if !proto.Equal(before, segment.SegmentInfo) {
 			segment.DataVersion++
 		}
@@ -1722,25 +1742,16 @@ func UpdateCheckPointOperator(segmentID int64, checkpoints []*datapb.CheckPoint,
 			segment.DmlPosition = cp.GetPosition()
 		}
 
-		// update segments num rows
-		count := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo)
-		// V3 segments carry the authoritative cumulative row count on the
-		// checkpoint (FlushedRows + batchRows maintained on the writer). Their
-		// in-memory binlog arrays are a pass-through cache that may be empty
-		// (V3 recovery) or contain only an incremental update, so the
-		// array-derived count must never override the checkpoint.
+		// A V3 checkpoint covers the full persisted prefix. File descriptors
+		// may be absent or cover only the latest batch. A seal with no new
+		// checkpoint keeps the previously published row count.
 		if segment.GetStorageVersion() == storage.StorageV3 {
 			if cpNumRows > 0 {
-				if cpNumRows != count && count > 0 {
-					mlog.Info(modPack.Meta.Ctx, "check point reported row count inconsistent with binlog row count",
-						mlog.Int64("segmentID", segmentID),
-						mlog.Int64("binlog reported (wrong)", cpNumRows),
-						mlog.Int64("segment binlog row count (correct)", count))
-				}
 				segment.NumOfRows = cpNumRows
 			}
-			// no valid checkpoint: keep the current NumOfRows
-		} else if count > 0 {
+			return true
+		}
+		if count := segmentutil.CalcRowCountFromBinLog(segment.SegmentInfo); count > 0 {
 			if cpNumRows != count {
 				mlog.Info(modPack.Meta.Ctx, "check point reported row count inconsistent with binlog row count",
 					mlog.Int64("segmentID", segmentID),
@@ -1851,6 +1862,7 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)
 		// This external V3 pointer advance contains no changed-column list.
 		ClearFieldLogicalSizes(segment.SegmentInfo)
+		markSegmentFormatsUnknown(segment)
 		return true
 	}
 }
@@ -2604,14 +2616,24 @@ func GetMaxPosition(positions []*msgpb.MsgPosition) *msgpb.MsgPosition {
 	return maxPos
 }
 
-// recalculateSegmentPosition recalculates StartPosition and DmlPosition from
-// actual binlog timestamps on the compaction result segment. This makes compaction
-// self-healing: wrong positions from import or prior compaction are corrected.
-// Also fixes the DmlPosition bug where getMinPosition was used instead of max.
-// Falls back to the provided fallback positions if binlog timestamps are unavailable
-// (e.g., legacy segments without TimestampFrom/TimestampTo populated).
-func RecalculateSegmentPosition(binlogs []*datapb.FieldBinlog, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (startPos, dmlPos *msgpb.MsgPosition) {
-	stats := storage.BuildStatsFromFieldBinlogs(binlogs, nil, nil, nil)
+// A committed V3 output's statistics cover all emitted rows after import
+// timestamp normalization. An attached file list may describe just one
+// batch. Only derive the range from logs when the summary is unavailable.
+func compactionOutputPositions(output *datapb.CompactionSegment, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
+	stats := output.GetStats()
+	if output.GetStorageVersion() == storage.StorageV3 && stats.GetTimestampFrom() > 0 &&
+		stats.GetTimestampTo() >= stats.GetTimestampFrom() && storagev2.HasCommittedManifestPath(output.GetManifest()) {
+		return positionsFromStats(stats, channel, fallbackStart, fallbackDml)
+	}
+	return RecalculateSegmentPosition(output.GetInsertLogs(), channel, fallbackStart, fallbackDml)
+}
+
+// RecalculateSegmentPosition uses output logs to correct stale input positions.
+func RecalculateSegmentPosition(binlogs []*datapb.FieldBinlog, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
+	return positionsFromStats(storage.BuildStatsFromFieldBinlogs(binlogs, nil, nil, nil), channel, fallbackStart, fallbackDml)
+}
+
+func positionsFromStats(stats *datapb.Statistics, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
 	minTs, maxTs := stats.GetTimestampFrom(), stats.GetTimestampTo()
 	if minTs > 0 && maxTs > 0 {
 		return &msgpb.MsgPosition{ChannelName: channel, Timestamp: minTs},
@@ -2734,7 +2756,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
 		}
-		startPos, dmlPos := RecalculateSegmentPosition(seg.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
+		startPos, dmlPos := compactionOutputPositions(seg, t.GetChannel(), fallbackStart, fallbackDml)
 		segmentInfo := &datapb.SegmentInfo{
 			ID:                          seg.GetSegmentID(),
 			CollectionID:                compactFromSegInfos[0].CollectionID,
@@ -2843,7 +2865,7 @@ func (m *Meta) completeMixCompactionMutation(
 
 	compactToSegments := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
-		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
+		startPos, dmlPos := compactionOutputPositions(compactToSegment, t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
 			CollectionID:                compactFromSegInfos[0].CollectionID,
@@ -3374,10 +3396,10 @@ func (m *Meta) CompleteSortCompactionMutation(
 
 	// Compaction normalizes import segments: row timestamps in the output
 	// binlogs are already rewritten to commit_ts by the compactor, so
-	// recalculateSegmentPosition picks up commit_ts from output binlogs.
+	// compactionOutputPositions picks up commit_ts from the output.
 	// The fallback is also normalized to commit_ts for safety.
 	commitTs := oldSegment.GetCommitTimestamp()
-	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(),
+	startPos, dmlPos := compactionOutputPositions(resultSegment, oldSegment.GetInsertChannel(),
 		normalizePositionTimestamp(oldSegment.GetStartPosition(), commitTs),
 		normalizePositionTimestamp(oldSegment.GetDmlPosition(), commitTs))
 
@@ -3558,26 +3580,11 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	// Clone the segment for update
 	cloned := oldSegment.Clone()
 
-	// SegmentInfo.Binlogs is where a field's data becomes visible: this array's
-	// ChildFields carry the real field IDs of a StorageV2/V3 column group, and a
-	// function-output field with no data here has nothing to index.
-	// Materialization exists precisely to make such a field indexable, and
-	// compaction_task_bump_schema_version enqueues the segment for index
-	// building right after this mutation — so the column groups this run wrote
-	// must land here, or the index on the materialized field is never built.
-	//
-	// This is an upsert, not an assignment: the compactor ships only the groups
-	// it just wrote, so overwriting would drop the segment's other groups. Same
-	// semantics as the backfill path's UpdateSegmentColumnGroupsOperator, shared
-	// through mergeSegmentColumnGroups. The merge is idempotent (groups are
-	// upserted by FieldID and the result is FieldID-sorted), so unlike the
-	// additive Stats increment below it needs no manifest gate: re-applying a
-	// replayed result cannot double-count. Index eligibility is gated by the
-	// schema-version update below, while Binlogs retains the materialized column
-	// group metadata on the live SegmentInfo.
+	// Rebuilding just the delta on replay would incorrectly advance
+	// DataVersion after cache pruning or a DataCoord restart.
 	var droppedBinlogFieldIDs []int64
-	if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
-		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(cloned.GetBinlogs(),
+	if newGroups := resultSegment.GetInsertLogs(); !replay && len(newGroups) > 0 {
+		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(materializationGroups(cloned),
 			lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 	}
 
@@ -3661,7 +3668,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	dropped.Compacted = true
 	UpdateSegState(dropped, commonpb.SegmentState_Dropped)
 
-	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())
+	startPos, dmlPos := compactionOutputPositions(resultSegment, oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())
 	segmentInfo := &datapb.SegmentInfo{
 		ID:                          resultSegment.GetSegmentID(),
 		CollectionID:                oldSegment.GetCollectionID(),

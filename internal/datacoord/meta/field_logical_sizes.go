@@ -18,7 +18,7 @@ package meta
 
 import (
 	"bytes"
-	"strings"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -26,14 +26,14 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Only a committed revision identifies immutable insert data. Legacy opaque
 // paths, the earliest revision (0), and a latest-version selector do not.
 func committedFieldSizeManifest(path string) bool {
-	base, version, err := packed.UnmarshalManifestPath(path)
-	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
+	return storagev2.HasCommittedManifestPath(path)
 }
 
 // CheckFieldLogicalSizes validates an absolute v1 report against its committed
@@ -307,8 +307,21 @@ func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 		if reported.GetVersion() == storage.FieldLogicalSizeVersion && (req.GetManifestPath() == "" || (!provedRows && !knownManifest)) {
 			return pack.Fail(merr.WrapErrDataIntegrityMsg("field logical sizes for segment %d have no matching checkpoint or manifest", id))
 		}
+		// A legacy seal can omit both statistics and file arrays. Only
+		// reuse the installed totals when the exact revision and rows agree.
+		// An empty cache cannot distinguish no files from a recovered V3.
+		if sameManifest && rows == current.GetNumOfRows() && req.GetStats() == nil && current.GetStats() != nil &&
+			len(req.GetField2BinlogPaths())+len(req.GetField2StatslogPaths())+len(req.GetField2Bm25LogPaths())+len(req.GetDeltalogs()) == 0 &&
+			storagev2.HasCommittedManifestPath(req.GetManifestPath()) {
+			segment.Stats = copyStatistics(current.GetStats())
+			segment.FieldLogicalSizesManifest = current.GetFieldLogicalSizesManifest()
+			return true
+		}
 		if !UpdateSegmentStats(id, req.GetStats())(pack) {
 			return false
+		}
+		if req.GetWithFullBinlogs() && req.GetStats() != nil && len(segment.GetBinlogs()) != 0 {
+			fillMissingGroupStats(segment)
 		}
 		// A growing segment only appends inserts. Equal authoritative counts
 		// identify an unchanged insert prefix; an unanchored manifest advance
@@ -342,4 +355,59 @@ func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 		}
 		return true
 	}
+}
+
+// Older writers may send cumulative counters without layout/format data.
+// Fill only missing summaries from a full report covering the same rows.
+func fillMissingGroupStats(seg *SegmentInfo) {
+	stats := seg.GetStats()
+	if stats == nil || seg.GetNumOfRows() <= 0 ||
+		(len(stats.GetLoadResource().GetColumnGroups()) > 0 && len(stats.GetFormats()) > 0) {
+		return
+	}
+	for _, group := range seg.GetBinlogs() {
+		var rows int64
+		for _, log := range group.GetBinlogs() {
+			rows += log.GetEntriesNum()
+		}
+		if rows != seg.GetNumOfRows() {
+			return
+		}
+	}
+	rebuilt := storage.BuildStatsFromFieldBinlogs(seg.GetBinlogs(), nil, nil, nil)
+	if len(stats.GetLoadResource().GetColumnGroups()) == 0 {
+		stats.LoadResource = rebuilt.LoadResource
+	}
+	if len(stats.GetFormats()) == 0 {
+		stats.Formats = rebuilt.Formats
+	}
+}
+
+// MarkFormatsUnknown invalidates a format summary when a writer replaces
+// columns without reporting their physical formats.
+func MarkFormatsUnknown(segmentID int64) UpdateOperator {
+	return func(pack *UpdateSegmentPack) bool {
+		return markSegmentFormatsUnknown(pack.Get(segmentID))
+	}
+}
+
+// MarkReplacedManifestFormatsUnknown preserves a proven summary on replay.
+func MarkReplacedManifestFormatsUnknown(segmentID int64, manifest string) UpdateOperator {
+	return func(pack *UpdateSegmentPack) bool {
+		seg := pack.Get(segmentID)
+		return seg != nil && !packed.SameManifestPath(seg.GetManifestPath(), manifest) && markSegmentFormatsUnknown(seg)
+	}
+}
+
+func markSegmentFormatsUnknown(seg *SegmentInfo) bool {
+	if seg == nil || seg.GetStorageVersion() != storage.StorageV3 {
+		return false
+	}
+	formats := seg.GetStats().GetFormats()
+	if len(formats) == 0 || slices.Contains(formats, storage.FormatUnknown) {
+		return false
+	}
+	seg.Stats.Formats = append(formats, storage.FormatUnknown)
+	slices.Sort(seg.Stats.Formats)
+	return true
 }

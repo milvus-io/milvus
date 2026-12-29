@@ -168,7 +168,7 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifes
 	initcore.InitLocalArrowFileSystem(rootPath)
 	s.task.compactionParams = compaction.GenParams()
 
-	fBinlogs, _, _, _, manifest, _, _, err := s.initStorageV3Segments(10240, segmentID)
+	_, _, _, _, manifest, _, _, err := s.initStorageV3Segments(10240, segmentID)
 	s.Require().NoError(err)
 	s.Require().NotEmpty(manifest)
 
@@ -177,7 +177,6 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifes
 			CollectionID:   CollectionID,
 			PartitionID:    PartitionID,
 			SegmentID:      segmentID,
-			FieldBinlogs:   storage.SortFieldBinlogs(fBinlogs),
 			StorageVersion: storage.StorageV3,
 			Manifest:       manifest,
 			InsertChannel:  fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", CollectionID),
@@ -215,6 +214,12 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifes
 		s.Equal(1, len(segment.GetField2StatslogPaths()))
 	}
 	s.EqualValues(10239, totalRows)
+	projected := ProjectManifestBinlogs([]*datapb.CompactionPlanResult{compactionResult})[0]
+	for _, output := range projected.GetSegments() {
+		s.Empty(output.GetInsertLogs())
+		s.Empty(output.GetField2StatslogPaths())
+		s.NotEmpty(output.GetStats().GetLoadResource().GetColumnGroups())
+	}
 }
 
 func (s *ClusteringCompactionTaskStorageV3Suite) initStorageV3Segments(rows int, segmentID int64) (
@@ -346,6 +351,9 @@ func (s *MixCompactionTaskStorageV3Suite) TestCompactV3ManifestSegments() {
 		})
 	}
 
+	// A worker can receive legacy and manifest-only inputs together.
+	s.task.plan.SegmentBinlogs[1].FieldBinlogs = nil
+	s.task.plan.TotalRows = 2
 	result, err := s.task.Compact()
 	s.Require().NoError(err)
 	s.Require().NotNil(result)
@@ -360,6 +368,11 @@ func (s *MixCompactionTaskStorageV3Suite) TestCompactV3ManifestSegments() {
 	s.NotEmpty(segment.GetInsertLogs())
 	s.Equal(1, len(segment.GetField2StatslogPaths()))
 	s.Empty(segment.GetDeltalogs())
+	projected := ProjectManifestBinlogs([]*datapb.CompactionPlanResult{result})[0].GetSegments()[0]
+	s.Empty(projected.GetInsertLogs())
+	s.Empty(projected.GetField2StatslogPaths())
+	s.True(proto.Equal(segment.GetStats(), projected.GetStats()))
+	s.NotEmpty(segment.GetInsertLogs(), "legacy poll must retain measurements")
 }
 
 func (s *MixCompactionTaskStorageV3Suite) TestMergeSortPreservesTextLobFiles() {

@@ -43,6 +43,11 @@ const (
 	DatabaseIDKey     = "database_id"
 	DatabaseNameKey   = "database_name"
 
+	// A coordinator can be rolled back while a compaction is in flight.
+	// Negotiate the result shape with the poller, even for an existing plan.
+	AcceptManifestDeltaLogsKey = "accept_manifest_delta_logs"
+	OmitManifestBinlogsKey     = "omit_manifest_binlogs"
+
 	// result
 	StateKey      = "task_state"
 	ReasonKey     = "task_reason"

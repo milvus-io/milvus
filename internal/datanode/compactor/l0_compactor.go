@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -180,12 +181,14 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 }
 
 type l0Output struct {
-	writer  storage.RecordWriter
-	log     *datapb.Binlog
-	publish bool
+	writer        storage.RecordWriter
+	log           *datapb.ManifestDeltaLog
+	publish       bool
+	manifestDelta bool
 }
 
-func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, budget int64) (*l0Output, error) {
+func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, target *l0Target, pkType schemapb.DataType, budget int64) (*l0Output, error) {
+	segment := target.input
 	logID, err := t.allocator.AllocOne()
 	if err != nil {
 		return nil, err
@@ -199,11 +202,16 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 			return nil, err
 		}
 		path = metautil.BuildDeltaLogPathV3(basePath, logID)
+		target.packedPath = path
 	} else {
 		path = metautil.BuildDeltaLogPath(t.compactionParams.StorageConfig.GetRootPath(),
 			segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), logID)
 	}
-	out := &l0Output{log: &datapb.Binlog{LogID: logID, LogPath: path, TimestampFrom: math.MaxUint64}}
+	out := &l0Output{
+		log: &datapb.ManifestDeltaLog{LogId: logID, Path: path, TimestampFrom: math.MaxUint64},
+		manifestDelta: t.plan.GetEnableManifestDeltaLogs() && segment.GetStorageVersion() == storage.StorageV3 &&
+			storagev2.HasCommittedManifestPath(segment.GetManifest()),
+	}
 	// Legacy Close calls the uploader even during error cleanup.
 	upload := func(_ context.Context, kvs map[string][]byte) error {
 		if !out.publish {
@@ -225,15 +233,18 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 
 // Each nonempty target owns one deltalog across all input batches.
 type l0Target struct {
-	input   *datapb.CompactionSegmentBinlogs
-	result  *datapb.CompactionSegment
-	out     *l0Output
-	buffer  storage.OutputBuffer
-	commits storage.OutputCommits[struct{}]
+	input  *datapb.CompactionSegmentBinlogs
+	result *datapb.CompactionSegment
+	out    *l0Output
+	// Keep the path through Close, including a failed Close. Cleanup cannot
+	// depend on a result that is populated only after a successful write.
+	packedPath string
+	buffer     storage.OutputBuffer
+	commits    storage.OutputCommits[struct{}]
 }
 
 func (out *l0Output) add(rows int64, from, to uint64) {
-	out.log.EntriesNum += rows
+	out.log.NumEntries += rows
 	out.log.TimestampFrom = min(out.log.TimestampFrom, from)
 	out.log.TimestampTo = max(out.log.TimestampTo, to)
 }
@@ -245,7 +256,7 @@ func (target *l0Target) finish() error {
 	if err := out.writer.Close(); err != nil {
 		return err
 	}
-	target.result.NumOfRows = out.log.EntriesNum
+	target.result.NumOfRows = out.log.NumEntries
 	out.log.MemorySize = int64(out.writer.GetWrittenUncompressed())
 	// Packed deltalogs have one column group. Close records its file size.
 	if packed, ok := out.writer.(interface {
@@ -253,7 +264,36 @@ func (target *l0Target) finish() error {
 	}); ok {
 		out.log.LogSize = int64(packed.GetColumnGroupWrittenCompressed(0))
 	}
+	if out.manifestDelta {
+		target.result.ManifestDelta = &datapb.SegmentManifestDelta{DeltaLogs: []*datapb.ManifestDeltaLog{out.log}}
+	} else {
+		target.result.Deltalogs = LegacyL0Deltalogs([]*datapb.ManifestDeltaLog{out.log})
+	}
+	target.result.Stats = &datapb.Statistics{
+		DeltaBinlogCount:   1,
+		DeleteNumRows:      out.log.NumEntries,
+		DeltaBinlogSize:    out.log.MemorySize,
+		DeltaTimestampFrom: out.log.TimestampFrom,
+		DeltaTimestampTo:   out.log.TimestampTo,
+	}
 	return nil
+}
+
+// LegacyL0Deltalogs projects a completed L0 append into the wire format
+// expected by older coordinators. Do not retain aliases to a cached result.
+func LegacyL0Deltalogs(logs []*datapb.ManifestDeltaLog) []*datapb.FieldBinlog {
+	if len(logs) == 0 {
+		return nil
+	}
+	field := &datapb.FieldBinlog{Binlogs: make([]*datapb.Binlog, len(logs))}
+	for i, log := range logs {
+		field.Binlogs[i] = &datapb.Binlog{
+			LogID: log.GetLogId(), LogPath: log.GetPath(), EntriesNum: log.GetNumEntries(),
+			LogSize: log.GetLogSize(), MemorySize: log.GetMemorySize(),
+			TimestampFrom: log.GetTimestampFrom(), TimestampTo: log.GetTimestampTo(),
+		}
+	}
+	return []*datapb.FieldBinlog{field}
 }
 
 // Packed Close can publish a file even after a failed scan. Drain all writers
@@ -265,13 +305,8 @@ func (t *LevelZeroCompactionTask) discardOutputs(ctx context.Context, outputs []
 		_, _ = target.commits.Wait()
 		target.buffer.Release()
 		target.discardWriter()
-		if target.input.GetManifest() == "" {
-			continue
-		}
-		for _, field := range target.result.GetDeltalogs() {
-			for _, binlog := range field.GetBinlogs() {
-				paths = append(paths, binlog.GetLogPath())
-			}
+		if target.packedPath != "" {
+			paths = append(paths, target.packedPath)
 		}
 	}
 	if len(paths) == 0 {
@@ -339,7 +374,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 			}
 			if target.result == nil {
 				target.result = &datapb.CompactionSegment{
-					SegmentID: id, Channel: t.plan.GetChannel(), Deltalogs: []*datapb.FieldBinlog{{}},
+					SegmentID: id, Channel: t.plan.GetChannel(),
 				}
 			}
 			if plan.Stage {
@@ -414,9 +449,6 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	if err != nil {
 		return nil, err
 	}
-	for _, segment := range results {
-		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil, 0)
-	}
 	completed = true
 	return results, nil
 }
@@ -450,14 +482,11 @@ func (t *LevelZeroCompactionTask) ensureOutput(ctx context.Context, target *l0Ta
 	if target.out != nil {
 		return nil
 	}
-	out, err := t.openOutput(ctx, target.input, pkType, share)
+	out, err := t.openOutput(ctx, target, pkType, share)
 	if err != nil {
 		return err
 	}
 	target.out = out
-	// Track the path before the first write so rollback also covers partial files.
-	field := target.result.Deltalogs[0]
-	field.Binlogs = append(field.Binlogs, out.log)
 	return nil
 }
 

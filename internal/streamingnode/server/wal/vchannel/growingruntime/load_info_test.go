@@ -392,3 +392,26 @@ func TestGrowingRecoveryMetersTextLobTotalBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedSizes[100], usage.GetDataBytes())
 }
+
+func TestManifestCheckpointWithLegacyAppend(t *testing.T) {
+	// A pre-upgrade SN resumes the prefix by appending the next batch. Its
+	// persistedRowCount must still cover all files in the manifest.
+	visible := walview.VisibleSegment{
+		Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			ManifestPath: packed.MarshalManifestPath("segment", 4),
+			Binlogs: []*streamingpb.L1SegmentBinLogs{
+				{FieldBinlog: []*datapb.FieldBinlog{
+					{FieldID: 1, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{EntriesNum: 30}}},
+					{FieldID: 2, ChildFields: []int64{101}},
+				}},
+				{FieldBinlog: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{EntriesNum: 5, LogPath: "tail"}}}}},
+			},
+		}},
+	}
+	info := loadInfoFromVisibleSegment(visible)
+	require.EqualValues(t, 35, info.GetNumOfRows())
+	require.Empty(t, info.GetBinlogPaths())
+	require.NotEmpty(t, info.GetManifestPath())
+	visible.Data.PersistedStorage.ManifestPath = ""
+	require.Len(t, loadInfoFromVisibleSegment(visible).GetBinlogPaths(), 3)
+}

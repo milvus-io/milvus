@@ -22,9 +22,88 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// Only a replacement segment carries absolute statistics. A schema bump
+// can also be a metadata-only change or a materialization with incremental
+// statistics. L0 and split results have their own adoption protocols.
+func manifestReplacement(result *datapb.CompactionPlanResult, segment *datapb.CompactionSegment) bool {
+	switch result.GetType() {
+	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
+		datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+	default:
+		return false
+	}
+	if segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestDelta() != nil ||
+		segment.GetBaseManifest() != "" || len(segment.GetFieldLogicalSizeUpdateIds()) > 0 || segment.GetSplitTargetVchannel() != "" {
+		return false
+	}
+	stats := segment.GetStats()
+	return stats.GetInsertBinlogCount() > 0 && len(stats.GetLoadResource().GetColumnGroups()) > 0 &&
+		stats.GetTimestampFrom() > 0 && stats.GetTimestampTo() >= stats.GetTimestampFrom() &&
+		(len(segment.GetDeltalogs()) == 0 || stats.GetDeltaBinlogCount() > 0) &&
+		storagev2.HasCommittedManifestPath(segment.GetManifest())
+}
+
+// An additive materialization carries its files in ColumnGroups and the
+// measurements for those columns in the statistics increment. Old workers
+// can omit the group projection, so they still need their InsertLogs.
+func manifestMaterialization(result *datapb.CompactionPlanResult, seg *datapb.CompactionSegment) bool {
+	if result.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction ||
+		seg.GetStorageVersion() != storage.StorageV3 || seg.GetManifest() != "" ||
+		len(seg.GetDeltalogs()) != 0 || len(seg.GetField2StatslogPaths()) != 0 || len(seg.GetBm25Logs()) != 0 {
+		return false
+	}
+	delta := seg.GetManifestDelta()
+	groups := seg.GetStats().GetLoadResource().GetColumnGroups()
+	if len(groups) == 0 || len(groups) != len(delta.GetColumnGroups()) || len(delta.GetDeltaLogs()) != 0 ||
+		seg.GetStats().GetInsertBinlogCount() <= 0 || !storagev2.HasCommittedManifestPath(seg.GetBaseManifest()) {
+		return false
+	}
+	for _, group := range groups {
+		if len(group.GetFieldIds()) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ProjectManifestBinlogs returns a read-only response for a manifest-aware
+// poller. A subsequent poll can come from an older coordinator. Do not modify
+// the cached result or clone the file lists that are being elided.
+func ProjectManifestBinlogs(results []*datapb.CompactionPlanResult) []*datapb.CompactionPlanResult {
+	var projected []*datapb.CompactionPlanResult
+	for i, result := range results {
+		if result.GetState() != datapb.CompactionTaskState_completed {
+			continue
+		}
+		var response *datapb.CompactionPlanResult
+		for j, segment := range result.GetSegments() {
+			if !manifestReplacement(result, segment) && !manifestMaterialization(result, segment) {
+				continue
+			}
+			if projected == nil {
+				projected = slices.Clone(results)
+			}
+			if response == nil {
+				response = shallowcopy.Message(result)
+				response.Segments = slices.Clone(result.GetSegments())
+				projected[i] = response
+			}
+			trimmed := shallowcopy.Message(segment)
+			trimmed.InsertLogs, trimmed.Field2StatslogPaths, trimmed.Bm25Logs, trimmed.Deltalogs = nil, nil, nil, nil
+			response.Segments[j] = trimmed
+		}
+	}
+	if projected != nil {
+		return projected
+	}
+	return results
+}
 
 // buildCompactionOutputStats produces the Statistics that ships on a
 // CompactionSegment. The receiver (DataCoord) copies this verbatim onto

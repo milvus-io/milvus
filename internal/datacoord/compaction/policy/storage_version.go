@@ -76,9 +76,21 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 		return true
 	}
 
+	// Formats covers the whole segment, even when the coordinator has no
+	// file list or only the last flush. Unknown coverage still needs a rewrite.
+	if formats := segment.GetStats().GetFormats(); len(formats) != 0 {
+		for _, format := range formats {
+			if format == storage.FormatUnknown || format != targetFormat {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Older writers may only report the format on FieldBinlog.
 	binlogs := segment.GetBinlogs()
 	if len(binlogs) == 0 {
-		mlog.Warn(context.TODO(), "unexpected empty binlogs for V3 segment during storage format compaction",
+		mlog.Warn(context.TODO(), "missing V3 column group formats during storage format compaction",
 			mlog.Int64("segmentID", segment.GetID()),
 			mlog.Int64("collectionID", segment.GetCollectionID()),
 			mlog.String("targetFormat", targetFormat))

@@ -734,6 +734,37 @@ func (s *indexTaskSuite) TestEstimateVectorArrayElementCountForIndexBuild_Manife
 	s.False(estimate.emptyOnStaleSchema)
 }
 
+func (s *indexTaskSuite) TestManifestVectorArrayFieldAfterUnrelatedSchemaChange() {
+	field := &schemapb.FieldSchema{
+		FieldID: s.fieldID, DataType: schemapb.DataType_ArrayOfVector, Nullable: true,
+		ElementType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+	}
+	schema := &schemapb.CollectionSchema{Version: 2, Fields: []*schemapb.FieldSchema{field}}
+	seg := &datapb.SegmentInfo{
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 4),
+		SchemaVersion: 1, NumOfRows: 2048,
+	}
+	for _, stats := range []*datapb.Statistics{
+		{NullCounts: map[int64]int64{s.fieldID: 0}},
+		{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+			{GroupId: 1, FieldIds: []int64{s.fieldID}, MemorySize: 100},
+		}}},
+	} {
+		seg.Stats = stats
+		estimate, err := estimateVectorArrayElementCountForIndexBuild(seg, schema, field)
+		s.Require().NoError(err)
+		s.True(estimate.manifestBacked)
+		s.False(estimate.emptyOnStaleSchema)
+		rows, _ := effectiveIndexRows(&meta.SegmentInfo{SegmentInfo: seg}, seg.NumOfRows, field, schema)
+		s.Equal(seg.NumOfRows, rows)
+	}
+	// A physical group ID is not a member when the writer listed other fields.
+	seg.Stats.LoadResource.ColumnGroups[0] = &datapb.ColumnGroupStatistics{GroupId: s.fieldID, FieldIds: []int64{s.fieldID + 1}}
+	estimate, err := estimateVectorArrayElementCountForIndexBuild(seg, schema, field)
+	s.Require().NoError(err)
+	s.True(estimate.emptyOnStaleSchema)
+}
+
 func (s *indexTaskSuite) TestFieldSchemaForIndexBuildFollowsStructNullability() {
 	for _, parentNullable := range []bool{false, true} {
 		child := &schemapb.FieldSchema{
@@ -1634,6 +1665,17 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 			stats: &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 10}},
 		},
 		{
+			name:          "V3 non nullable elements honor an exact zero",
+			binlogVectors: -1, manifest: true,
+			stats: &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 0}},
+		},
+		{
+			name:          "V3 non nullable elements honor the recorded count",
+			binlogVectors: -1, manifest: true,
+			stats:             &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 4096}},
+			expectCreateIndex: true,
+		},
+		{
 			name:            "non element-nullable field keeps the estimate",
 			elementNullable: false, binlogVectors: 4096,
 			stats:             &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 10}},
@@ -1792,6 +1834,67 @@ func checkEmptyPKLookup(t *testing.T, transient bool) {
 	require.True(t, failed)
 	require.Contains(t, reason, "no artifact")
 	require.Empty(t, UnindexedSegmentsForTest(t.Context(), mt, dm.IndexMeta))
+}
+
+func (s *indexTaskSuite) TestPrepareJobRequestManifestArrayOfVectorDiskANN() {
+	im := createIndexMetaWithSegment(catalogmocks.NewGenericCatalog(s.T()), s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+	segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+	s.Require().True(ok)
+	field := &schemapb.FieldSchema{
+		Name: "vec", FieldID: s.fieldID, DataType: schemapb.DataType_ArrayOfVector,
+		ElementType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+	}
+	collection := &meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}}
+	store := metacache.NewMetaStore(nil)
+	store.PutCollection(collection)
+	handler := meta.NewNMockHandler(s.T())
+	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(collection, nil)
+	cm := mocks.NewChunkManager(s.T())
+	cm.EXPECT().RootPath().Return("root")
+	it := NewIndexBuildTask(segIndex, 1, &meta.Meta{IndexCatalog: im, MetaStore: store}, im, handler, cm, NewIndexEngineVersionManager())
+	logs := []*datapb.FieldBinlog{
+		{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{LogID: 11, MemorySize: 4096, EntriesNum: 1000}}},
+		{FieldID: s.fieldID + 1, Binlogs: []*datapb.Binlog{{LogID: 12, MemorySize: 8192, EntriesNum: 1000}}},
+	}
+	for _, tc := range []struct {
+		indexType string
+		version   int64
+		wantHint  bool
+	}{
+		{"DISKANN", 7, true},
+		{"DISKANN", 0, false},
+		{"HNSW", 7, false},
+	} {
+		input := &datapb.SegmentInfo{
+			ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: 1000, StorageVersion: storage.StorageV3,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", tc.version),
+			Stats:        storage.BuildStatsFromFieldBinlogs(logs, nil, nil, nil),
+		}
+		if tc.version > 0 {
+			input.Binlogs = logs
+		}
+		store.PutSegment(input)
+		cached, ok := store.GetSegment(s.segID)
+		s.Require().True(ok)
+		seg := &meta.SegmentInfo{SegmentInfo: cached}
+		params := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: tc.indexType}}
+		req, err := it.prepareJobRequest(context.Background(), seg, segIndex, params, tc.indexType)
+		s.Require().NoError(err)
+		s.Equal(seg.ManifestPath, req.GetManifest())
+		s.Empty(seg.GetBinlogs())
+		s.Empty(req.GetDataIds())
+		if tc.wantHint {
+			s.Require().Len(req.GetInsertLogs(), 1)
+			hint := req.GetInsertLogs()[0]
+			s.Equal(s.fieldID, hint.GetFieldID())
+			s.Require().Len(hint.GetBinlogs(), 1)
+			s.Equal(int64(4096), hint.GetBinlogs()[0].GetMemorySize())
+			s.Empty(hint.GetBinlogs()[0].GetLogPath())
+			s.Zero(hint.GetBinlogs()[0].GetLogID())
+		} else {
+			s.Empty(req.GetInsertLogs())
+		}
+	}
 }
 
 func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {

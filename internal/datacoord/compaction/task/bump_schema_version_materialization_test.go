@@ -304,3 +304,33 @@ func TestUpdateBumpSchemaVersionMaterializationOperatorRejectsDroppedGroups(t *t
 	require.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
 }
+
+func TestManifestMaterializationWithoutInsertLogs(t *testing.T) {
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	stats := func(fieldID int64) *datapb.Statistics {
+		return &datapb.Statistics{
+			InsertBinlogCount: 1, InsertBinlogSize: 30,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: fieldID, FieldIds: []int64{fieldID}, MemorySize: 30},
+			}},
+		}
+	}
+	addMaterializationSegment(t, mt, packed.MarshalManifestPath("files/insert_log/1/10/500", 5), 3, func(info *datapb.SegmentInfo) {
+		info.Stats = stats(100)
+	})
+	update := func(id int64) error {
+		result := materializationResult(stats(id)).Segments[0]
+		result.InsertLogs = nil
+		return mt.UpdateSegmentsInfo(t.Context(), meta.UpdateBumpSchemaVersionMaterializationOperator(
+			materializationSegmentID, &schemapb.CollectionSchema{Version: 7}, result))
+	}
+	require.ErrorIs(t, update(100), merr.ErrDataIntegrity)
+	require.NoError(t, update(materializationOutputFID))
+	got := mt.GetSegment(t.Context(), materializationSegmentID)
+	require.Empty(t, got.GetBinlogs())
+	require.EqualValues(t, 7, got.GetSchemaVersion())
+	require.EqualValues(t, 60, got.GetStats().GetInsertBinlogSize())
+	require.Len(t, got.GetStats().GetLoadResource().GetColumnGroups(), 2)
+	require.EqualValues(t, 1, got.GetDataVersion())
+}

@@ -340,7 +340,13 @@ func (e *executor) executeTask(task Compactor) {
 	var deleteCount int64
 	lo.ForEach(result.GetSegments(), func(seg *datapb.CompactionSegment, _ int) {
 		entityCount += seg.GetNumOfRows()
-		deleteCount += getDataCount(seg.GetDeltalogs())
+		if logs := seg.GetManifestDelta().GetDeltaLogs(); len(logs) > 0 {
+			for _, log := range logs {
+				deleteCount += log.GetNumEntries()
+			}
+		} else {
+			deleteCount += getDataCount(seg.GetDeltalogs())
+		}
 	})
 	metrics.DataNodeWriteDataCount.WithLabelValues(
 		paramtable.GetStringNodeID(),

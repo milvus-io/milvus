@@ -305,7 +305,7 @@ func newGrowingSegmentMetaCache(meta *streamingpb.SegmentAssignmentMeta, schema 
 
 func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.SegmentInfo {
 	persistedStorage := meta.GetPersistedStorage()
-	return &datapb.SegmentInfo{
+	info := &datapb.SegmentInfo{
 		ID:             meta.GetSegmentId(),
 		CollectionID:   meta.GetCollectionId(),
 		PartitionID:    meta.GetPartitionId(),
@@ -314,15 +314,20 @@ func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.Segm
 		State:          commonpb.SegmentState_Growing,
 		Level:          meta.GetStat().GetLevel(),
 		StorageVersion: meta.GetStorageVersion(),
-		Binlogs:        persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetFieldBinlog() }),
-		Statslogs:      persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetStatsBinlog() }),
-		Bm25Statslogs:  persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetBm25Binlog() }),
-		Deltalogs:      persistedStorage.GetDeltaBinlog(),
 		Stats:          persistedStorage.GetStatistics(),
 		ManifestPath:   manifestPathForGrowingPack(meta),
 		StartPosition:  &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetStat().GetCreateSegmentTimeTick()},
 		DmlPosition:    &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetCheckpointTimeTick()},
 	}
+	// Layout was resolved by currentSplitForGrowingPack. Never treat the
+	// compatibility row count as a real file or fold it into Statistics.
+	if !syncmgr.CanPublishManifestOnly(info.StorageVersion, info.Level, info.ManifestPath, info.Stats, len(persistedStorage.GetDeltaBinlog()) > 0) {
+		info.Binlogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetFieldBinlog() })
+		info.Statslogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetStatsBinlog() })
+		info.Bm25Statslogs = persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetBm25Binlog() })
+		info.Deltalogs = persistedStorage.GetDeltaBinlog()
+	}
+	return info
 }
 
 func persistedFieldBinlogs(

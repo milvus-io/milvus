@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/failpoint"
@@ -335,10 +336,46 @@ func (node *DataNode) GetCompactionState(ctx context.Context, req *datapb.Compac
 	}
 
 	results := node.compactionExecutor.GetResults(req.GetPlanID())
+	if req.GetOmitManifestBinlogs() {
+		results = compactor.ProjectManifestBinlogs(results)
+	}
+	if !req.GetAcceptManifestDeltaLogs() {
+		results = legacyCompactionResults(results)
+	}
 	return &datapb.CompactionStateResponse{
 		Status:  merr.Success(),
 		Results: results,
 	}, nil
+}
+
+// A pre-upgrade coordinator only understands Deltalogs. Without this
+// projection an older poller would retire L0 inputs as if no deletes matched.
+// Executor results are shared between polls. Clone only affected results.
+func legacyCompactionResults(results []*datapb.CompactionPlanResult) []*datapb.CompactionPlanResult {
+	var projected []*datapb.CompactionPlanResult
+	for i, result := range results {
+		var copyResult *datapb.CompactionPlanResult
+		for j, segment := range result.GetSegments() {
+			logs := segment.GetManifestDelta().GetDeltaLogs()
+			if len(logs) == 0 {
+				continue
+			}
+			if projected == nil {
+				projected = slices.Clone(results)
+			}
+			if copyResult == nil {
+				copyResult = proto.CloneOf(result)
+				projected[i] = copyResult
+			}
+			dst := copyResult.Segments[j]
+			dst.Deltalogs = compactor.LegacyL0Deltalogs(logs)
+			dst.ManifestDelta = nil
+		}
+	}
+	if projected != nil {
+		return projected
+	}
+	return results
 }
 
 // SyncSegments called by DataCoord, sync the compacted segments' meta between DC and DN
@@ -1113,7 +1150,11 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 	case taskcommon.ImportV3:
 		return node.queryImportV3WorkerTask(ctx, taskID, reqProperties.GetTaskVersion(), taskcommon.ImportV3)
 	case taskcommon.Compaction:
-		resp, err := node.GetCompactionState(ctx, &datapb.CompactionStateRequest{PlanID: taskID})
+		resp, err := node.GetCompactionState(ctx, &datapb.CompactionStateRequest{
+			PlanID:                  taskID,
+			AcceptManifestDeltaLogs: reqProperties[taskcommon.AcceptManifestDeltaLogsKey] == "true",
+			OmitManifestBinlogs:     reqProperties[taskcommon.OmitManifestBinlogsKey] == "true",
+		})
 		if err != nil {
 			return nil, err
 		}

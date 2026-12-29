@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
@@ -350,9 +351,16 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 		}, nil
 	}
 
-	seg = seg.Clone()
-
-	err := binlog.DecompressBinLog(storage.InsertBinlog, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), seg.GetBinlogs())
+	var binlogs []*datapb.FieldBinlog
+	var err error
+	if seg.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(seg.GetManifestPath()) &&
+		seg.GetLastExternalRefreshJobId() == 0 && !s.meta.GetCollection(seg.GetCollectionID()).IsExternal() {
+		binlogs, err = packed.ManifestInsertPaths(ctx, seg.GetManifestPath(), seg.GetStats(), meta.CreateStorageConfig())
+	} else {
+		// Legacy segments without a committed revision and external sources.
+		binlogs = seg.Clone().GetBinlogs()
+		err = binlog.DecompressBinLog(storage.InsertBinlog, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), binlogs)
+	}
 	if err != nil {
 		return &datapb.GetInsertBinlogPathsResponse{
 			Status: merr.Status(err),
@@ -361,7 +369,6 @@ func (s *Server) GetInsertBinlogPaths(ctx context.Context, req *datapb.GetInsert
 	resp := &datapb.GetInsertBinlogPathsResponse{
 		Status: merr.Success(),
 	}
-	binlogs := seg.GetBinlogs()
 	fids := make([]UniqueID, 0, len(binlogs))
 	paths := make([]*internalpb.StringList, 0, len(binlogs))
 	for _, field := range binlogs {

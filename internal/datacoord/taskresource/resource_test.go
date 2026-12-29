@@ -946,6 +946,22 @@ func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 		{GroupId: 102, MemorySize: 2000},
 	}}}
 	check(3000)
+	// An incremental V3 file list describes just the last flush.
+	segment.Binlogs = []*datapb.FieldBinlog{{
+		FieldID: 0, ChildFields: []int64{100, 101}, Binlogs: []*datapb.Binlog{{MemorySize: 50}},
+	}}
+	check(3000)
+	segment.Binlogs = nil
+	// Historical group IDs may change between batches. Coalesce an alias
+	// before capping the two fields. Partial overlap has no safe group cap.
+	groups := segment.Stats.LoadResource.ColumnGroups
+	segment.Stats.LoadResource.ColumnGroups = append(groups, &datapb.ColumnGroupStatistics{
+		GroupId: 11, FieldIds: []int64{101, 100}, MemorySize: 300,
+	})
+	check(3300)
+	segment.Stats.LoadResource.ColumnGroups[2].FieldIds = []int64{101, 102}
+	check(1000 + 1300 + 2300)
+	segment.Stats.LoadResource.ColumnGroups = groups
 	// Unknown group sizes leave field-level estimation in charge.
 	segment.Stats.LoadResource.ColumnGroups[0].MemorySize = 0
 	segment.Stats.InsertBinlogSize = 5000

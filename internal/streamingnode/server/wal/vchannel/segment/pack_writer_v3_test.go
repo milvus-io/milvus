@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -360,9 +361,28 @@ func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T)
 	view = newSegmentViewFromMeta(&recovered, schema, config)
 	require.False(t, observe(view, 10))
 	require.True(t, observe(view, 20))
+	// The checkpoint retains the physical layout, including group IDs and
+	// formats, so resuming an append does not open the manifest again.
+	restore := mockey.Mock(packed.RestoreColumnGroupsFromManifest).Return(nil, packed.ErrLoonPermanent).Build()
+	defer restore.UnPatch()
 	require.NoError(t, flush(view))
+	require.Zero(t, restore.MockTimes())
 	final := view.ConsumeDirtyAndGetSnapshot()
-	sizes := buildCommitL1SegmentRequest(1, final).GetStats().GetFieldLogicalSizes()
+	require.Len(t, final.PersistedStorage.Binlogs, 1)
+	prefix := final.PersistedStorage.Binlogs[0]
+	require.NotEmpty(t, prefix.FieldBinlog)
+	require.Len(t, prefix.FieldBinlog[0].Binlogs, 1)
+	rowCount := prefix.FieldBinlog[0].Binlogs[0]
+	require.EqualValues(t, 2, rowCount.GetEntriesNum())
+	require.Empty(t, rowCount.GetLogPath())
+	require.Zero(t, rowCount.GetLogID())
+	require.NoError(t, binlog.CompressFieldBinlogs(prefix.GetFieldBinlog()), "an older SN may send this after rollback")
+	require.Empty(t, newGrowingSegmentInfo(final).GetBinlogs())
+	require.Empty(t, buildSaveBinlogPathsRequest(1, final).GetField2BinlogPaths())
+	commit := buildCommitL1SegmentRequest(1, final)
+	require.Empty(t, commit.GetField2BinlogPaths())
+	require.NotEmpty(t, commit.GetManifestPath())
+	sizes := commit.GetStats().GetFieldLogicalSizes()
 	require.EqualValues(t, 2, final.GetStat().GetModifiedRows())
 	require.EqualValues(t, 2, sizes.GetRowCount())
 	require.EqualValues(t, 16, sizes.GetFields()[100].GetPayloadBytes())

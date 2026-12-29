@@ -24,12 +24,14 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 )
 
 // Fold disjoint contributions from real output rows. Source 0 has an external
@@ -170,4 +172,92 @@ func TestBuildMaterializationStatsDeltaValidElementCounts(t *testing.T) {
 
 	got = buildMaterializationStatsDelta(columnGroups, map[int64]int{}, map[int64]int64{}, nil, 0, nil)
 	assert.Nil(t, got.GetValidElementCounts())
+}
+
+func TestProjectManifestBinlogs(t *testing.T) {
+	logs := []*datapb.FieldBinlog{{
+		FieldID: 10, ChildFields: []int64{100, 101}, Format: "vortex",
+		Binlogs: []*datapb.Binlog{{EntriesNum: 3, MemorySize: 40, TimestampFrom: 11, TimestampTo: 33}},
+	}}
+	segment := &datapb.CompactionSegment{
+		SegmentID: 42, NumOfRows: 3, StorageVersion: storage.StorageV3,
+		Manifest:   storagev2.MarshalManifestPath("files/insert_log/1/2/42", 5),
+		InsertLogs: logs, Field2StatslogPaths: logs, Bm25Logs: logs, Deltalogs: logs,
+		Stats:          storage.BuildStatsFromFieldBinlogs(logs, logs, logs, logs),
+		TextStatsLogs:  map[int64]*datapb.TextIndexStats{101: {BuildID: 9}},
+		ExpirQuantiles: []int64{91, 92}, IsSorted: true,
+	}
+	segment.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	for _, kind := range []datapb.CompactionType{
+		datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
+		datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_BumpSchemaVersionCompaction,
+	} {
+		t.Run(kind.String(), func(t *testing.T) {
+			v2 := proto.CloneOf(segment)
+			v2.StorageVersion, v2.Manifest = storage.StorageV2, ""
+			result := &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_completed, Type: kind, Segments: []*datapb.CompactionSegment{v2, segment}}
+			original := proto.CloneOf(result)
+			want := proto.CloneOf(result)
+			out := want.Segments[1]
+			out.InsertLogs, out.Field2StatslogPaths, out.Bm25Logs, out.Deltalogs = nil, nil, nil, nil
+			got := ProjectManifestBinlogs([]*datapb.CompactionPlanResult{result})[0]
+			require.True(t, proto.Equal(want, got))
+			require.Same(t, segment.GetStats(), got.Segments[1].GetStats())
+			require.True(t, proto.Equal(original, result), "a legacy poller still needs the original result")
+		})
+	}
+	for name, change := range map[string]func(*datapb.CompactionPlanResult, *datapb.CompactionSegment){
+		"L0": func(r *datapb.CompactionPlanResult, _ *datapb.CompactionSegment) {
+			r.Type = datapb.CompactionType_Level0DeleteCompaction
+		},
+		"split": func(r *datapb.CompactionPlanResult, _ *datapb.CompactionSegment) {
+			r.Type = datapb.CompactionType_HashSplitCompaction
+		},
+		"in place": func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) { s.BaseManifest = s.Manifest },
+		"increment": func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) {
+			s.ManifestDelta = &datapb.SegmentManifestDelta{}
+		},
+		"placeholder": func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) {
+			s.Manifest = storagev2.MarshalManifestPath("files", 0)
+		},
+		"no stats":           func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) { s.Stats = nil },
+		"no group layout":    func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) { s.Stats.LoadResource = nil },
+		"no timestamps":      func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) { s.Stats.TimestampFrom = 0 },
+		"no delete counters": func(_ *datapb.CompactionPlanResult, s *datapb.CompactionSegment) { s.Stats.DeltaBinlogCount = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			seg := proto.CloneOf(segment)
+			result := &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_completed, Type: datapb.CompactionType_BumpSchemaVersionCompaction, Segments: []*datapb.CompactionSegment{seg}}
+			change(result, seg)
+			require.Same(t, result, ProjectManifestBinlogs([]*datapb.CompactionPlanResult{result})[0])
+		})
+	}
+}
+
+func TestProjectManifestMaterialization(t *testing.T) {
+	addition := &datapb.CompactionSegment{
+		StorageVersion: storage.StorageV3,
+		BaseManifest:   storagev2.MarshalManifestPath("files/insert_log/1/1/10", 7),
+		InsertLogs:     []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 9001}}}},
+		ManifestDelta: &datapb.SegmentManifestDelta{ColumnGroups: []*datapb.ManifestColumnGroup{{
+			Columns: []string{"102"}, Files: []*datapb.ManifestColumnGroupFile{{Path: "cg/9001"}},
+		}}},
+		Stats: &datapb.Statistics{
+			InsertBinlogCount: 1,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 102, FieldIds: []int64{102}, MemorySize: 100},
+			}},
+		},
+	}
+	cached := []*datapb.CompactionPlanResult{{
+		Type: datapb.CompactionType_BumpSchemaVersionCompaction, State: datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{addition},
+	}}
+	got := ProjectManifestBinlogs(cached)[0].Segments[0]
+	require.Empty(t, got.GetInsertLogs())
+	require.True(t, proto.Equal(addition.GetManifestDelta(), got.GetManifestDelta()))
+	require.True(t, proto.Equal(addition.GetStats(), got.GetStats()))
+	require.Len(t, addition.GetInsertLogs(), 1)
+	addition.Stats.LoadResource = nil
+	require.Same(t, addition, ProjectManifestBinlogs(cached)[0].Segments[0])
 }

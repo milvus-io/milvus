@@ -682,3 +682,35 @@ func TestCompactionAttemptLatency(t *testing.T) {
 	require.Zero(t, compactionHistogramCount(t, run.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
 	require.Zero(t, e.Slots())
 }
+
+func TestL0CompactionDeleteMetrics(t *testing.T) {
+	paramtable.Init()
+	task := NewMockCompactor(t)
+	task.EXPECT().GetPlanID().Return(int64(7))
+	task.EXPECT().GetSlotUsage().Return(int64(1))
+	task.EXPECT().GetCollection().Return(int64(2))
+	task.EXPECT().GetChannelName().Return("c")
+	task.EXPECT().GetCompactionType().Return(datapb.CompactionType_Level0DeleteCompaction)
+	task.EXPECT().Compact().Return(&datapb.CompactionPlanResult{
+		State: datapb.CompactionTaskState_completed, Type: datapb.CompactionType_Level0DeleteCompaction,
+		Segments: []*datapb.CompactionSegment{
+			{SegmentID: 1, ManifestDelta: &datapb.SegmentManifestDelta{DeltaLogs: []*datapb.ManifestDeltaLog{{NumEntries: 2}, {NumEntries: 3}}}},
+			{SegmentID: 2, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 4}}}}},
+			{SegmentID: 3},
+		},
+	}, nil).Once()
+	task.EXPECT().Complete().Return().Once()
+	count := func() float64 {
+		v := &dto.Metric{}
+		require.NoError(t, metrics.DataNodeWriteDataCount.WithLabelValues(
+			paramtable.GetStringNodeID(), metrics.CompactionDataSourceLabel, metrics.DeleteLabel, "2").Write(v))
+		return v.GetCounter().GetValue()
+	}
+	before := count()
+	e := NewExecutor()
+	ok, err := e.Enqueue(task, taskcommon.Resource{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	e.executeTask(<-e.taskCh)
+	require.EqualValues(t, 9, count()-before)
+}

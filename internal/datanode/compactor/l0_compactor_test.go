@@ -18,6 +18,7 @@ package compactor
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -40,8 +42,10 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -527,11 +531,12 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	oldManifest := packed.MarshalManifestPath(basePath, 7)
 
 	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{{
-		SegmentID:    100,
-		CollectionID: 1,
-		PartitionID:  10,
-		Level:        datapb.SegmentLevel_L1,
-		Manifest:     oldManifest,
+		SegmentID:      100,
+		CollectionID:   1,
+		PartitionID:    10,
+		Level:          datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		Manifest:       oldManifest,
 	}}
 
 	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
@@ -557,6 +562,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	s.NoError(err)
 	s.Require().Len(segments, 1)
 	s.Empty(segments[0].GetManifest())
+	s.Nil(segments[0].GetManifestDelta(), "an older coordinator did not opt in")
 	s.Require().Len(segments[0].GetDeltalogs(), 1)
 	s.Require().Len(segments[0].GetDeltalogs()[0].GetBinlogs(), 1)
 	s.NotZero(segments[0].GetDeltalogs()[0].GetBinlogs()[0].GetLogID())
@@ -574,7 +580,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 func (s *LevelZeroCompactionTaskSuite) TestDirectDeletesKeepOneLegacyLogAcrossBuffers() {
 	target := &l0Target{
 		input:  &datapb.CompactionSegmentBinlogs{SegmentID: 100},
-		result: &datapb.CompactionSegment{Deltalogs: []*datapb.FieldBinlog{{}}},
+		result: &datapb.CompactionSegment{},
 	}
 	s.task.allocator = allocator.NewLocalAllocator(200, 201)
 	batch := &storage.DeleteBatch{Pks: s.dData.Pks, Tss: s.dData.Tss}
@@ -670,7 +676,8 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteDiscardsSealedOutputsOnC
 	ctx, cancel := context.WithCancel(s.T().Context())
 	defer cancel()
 	basePath := s.T().TempDir()
-	targets := []*datapb.CompactionSegmentBinlogs{{SegmentID: 100, Manifest: packed.MarshalManifestPath(basePath, 1)}}
+	s.task.plan.EnableManifestDeltaLogs = true
+	targets := []*datapb.CompactionSegmentBinlogs{{SegmentID: 100, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(basePath, 1)}}
 	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
 	bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1}})
 	writer := &l0TestRecordWriter{onClose: cancel}
@@ -1031,4 +1038,146 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 		s.Len(bfs, 1)
 		s.Contains(bfs, int64(304))
 	})
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestManifestDeltaMixedTargets() {
+	base := s.T().TempDir()
+	s.task.plan.EnableManifestDeltaLogs = true
+	targets := []*datapb.CompactionSegmentBinlogs{
+		{SegmentID: 100, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(path.Join(base, "100"), 2)},
+		{SegmentID: 101, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(path.Join(base, "101"), 4)},
+		{SegmentID: 102, StorageVersion: storage.StorageV2},
+		{SegmentID: 103, StorageVersion: storage.StorageV1},
+		{SegmentID: 104, StorageVersion: storage.StorageV3},
+		{SegmentID: 105, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(path.Join(base, "105"), packed.ManifestEarliest)},
+	}
+	filters := make(map[int64]*pkoracle.BloomFilterSet)
+	for _, target := range targets {
+		bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+		s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}}))
+		filters[target.GetSegmentID()] = bf
+	}
+	patch := mockey.Mock(storage.NewDeltalogWriter).To(func(context.Context, int64, int64, int64, int64, schemapb.DataType, string, ...storage.RwOption) (storage.RecordWriter, error) {
+		return &l0TestRecordWriter{}, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	// Both direct writers and spill replay retain one file per target.
+	for _, basis := range []int64{384, 512 << 20} {
+		budget := taskcost.NewBudget(basis)
+		s.Require().Equal(basis == 384, budget.Writers(len(targets), false).Stage)
+		results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes, filters, budget, targets)
+		s.Require().NoError(err)
+		s.Require().Len(results, len(targets))
+		for i, result := range results {
+			s.Equal(targets[i].GetSegmentID(), result.GetSegmentID())
+			s.EqualValues(2, result.GetNumOfRows())
+			s.EqualValues(2, result.GetStats().GetDeleteNumRows())
+			s.EqualValues(1, result.GetStats().GetDeltaBinlogCount())
+			s.EqualValues(128, result.GetStats().GetDeltaBinlogSize())
+			s.EqualValues(20000, result.GetStats().GetDeltaTimestampFrom())
+			s.EqualValues(20002, result.GetStats().GetDeltaTimestampTo())
+			if i >= 2 {
+				s.Nil(result.GetManifestDelta())
+				s.Require().Len(result.GetDeltalogs(), 1)
+				continue
+			}
+			s.Empty(result.GetManifest())
+			s.Nil(result.GetDeltalogs())
+			s.Require().Len(result.GetManifestDelta().GetDeltaLogs(), 1)
+			file := result.GetManifestDelta().GetDeltaLogs()[0]
+			s.Positive(file.GetLogId())
+			s.Equal(path.Join(base, fmt.Sprint(targets[i].SegmentID), "_delta", fmt.Sprint(file.GetLogId())), file.GetPath())
+			s.EqualValues(72, file.GetLogSize())
+			s.EqualValues(128, file.GetMemorySize())
+			s.EqualValues(2, file.GetNumEntries())
+			s.EqualValues(20000, file.GetTimestampFrom())
+			s.EqualValues(20002, file.GetTimestampTo())
+			legacy := LegacyL0Deltalogs(result.GetManifestDelta().GetDeltaLogs())
+			s.True(proto.Equal(result.Stats, buildCompactionOutputStats(nil, legacy, nil, 0)))
+			s.Equal(file.GetLogId(), legacy[0].Binlogs[0].GetLogID())
+			s.Equal(file.GetPath(), legacy[0].Binlogs[0].GetLogPath())
+			s.Equal(file.GetLogSize(), legacy[0].Binlogs[0].GetLogSize())
+		}
+	}
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestManifestDeltaDiscardsPartialBatch() {
+	base := s.T().TempDir()
+	s.task.plan.EnableManifestDeltaLogs = true
+	targets := []*datapb.CompactionSegmentBinlogs{
+		{SegmentID: 100, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(path.Join(base, "100"), 2)},
+		{SegmentID: 101, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath(path.Join(base, "101"), 4)},
+	}
+	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1}}))
+	first := &l0TestRecordWriter{}
+	second := &l0TestRecordWriter{closeErr: errors.New("second close failed")}
+	patch := mockey.Mock(storage.NewDeltalogWriter).To(func(_ context.Context, _, _, id, _ int64, _ schemapb.DataType, _ string, _ ...storage.RwOption) (storage.RecordWriter, error) {
+		if id == 100 {
+			return first, nil
+		}
+		return second, nil
+	}).Build()
+	defer patch.UnPatch()
+	cm := mocks.NewChunkManager(s.T())
+	cm.EXPECT().MultiRemove(mock.MatchedBy(func(ctx context.Context) bool {
+		return ctx.Err() == nil && first.closes == 1 && second.closes == 1
+	}), []string{path.Join(base, "100/_delta/200"), path.Join(base, "101/_delta/201")}).Return(nil).Once()
+	s.task.cm = cm
+	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes,
+		map[int64]*pkoracle.BloomFilterSet{100: bf, 101: bf}, taskcost.NewBudget(128), targets)
+	s.ErrorIs(err, second.closeErr)
+	s.Empty(results)
+}
+
+func (s *LevelZeroCompactionTaskSuite) TestManifestDeltaFileRoundTrip() {
+	ctx := s.T().Context()
+	root := s.T().TempDir()
+	initcore.CleanArrowFileSystem()
+	s.Require().NoError(initcore.InitLocalArrowFileSystem(root))
+	defer initcore.CleanArrowFileSystem()
+	s.task.cm = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	s.task.compactionParams.StorageConfig = cfg
+	s.task.plan.EnableManifestDeltaLogs = true
+	base := path.Join(root, "insert_log/1/10/100")
+	initial, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg,
+		&packed.ManifestUpdates{DeltaLogs: []packed.DeltaLogEntry{{Path: path.Join(base, "_delta/marker"), NumEntries: 0}}})
+	s.Require().NoError(err)
+	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
+	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 3}}))
+	results, err := s.task.splitAndWrite(ctx, s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64<<20),
+		[]*datapb.CompactionSegmentBinlogs{{
+			CollectionID: 1, PartitionID: 10, SegmentID: 100,
+			StorageVersion: storage.StorageV3, Manifest: initial,
+		}})
+	s.Require().NoError(err)
+	s.Require().Len(results, 1)
+	s.Nil(results[0].GetDeltalogs())
+	files := results[0].GetManifestDelta().GetDeltaLogs()
+	s.Require().Len(files, 1)
+	s.Equal(path.Join(base, "_delta/200"), files[0].GetPath())
+	s.FileExists(files[0].GetPath())
+	s.Positive(files[0].GetMemorySize())
+	s.EqualValues(2, files[0].GetNumEntries())
+	// Only the coordinator publishes the new path. Reopen that revision via
+	// the same manifest-only input path used by the next compaction.
+	committed, err := packed.CommitManifestUpdates(initial, cfg, &packed.ManifestUpdates{DeltaLogs: []packed.DeltaLogEntry{{
+		Path: files[0].GetPath(), NumEntries: files[0].GetNumEntries(),
+	}}})
+	s.Require().NoError(err)
+	var keys []int64
+	var times []uint64
+	err = compaction.VisitDeleteBatches(ctx, schemapb.DataType_Int64,
+		[]*datapb.CompactionSegmentBinlogs{{Manifest: committed}}, func(batch *storage.DeleteBatch) error {
+			for i, pk := range batch.Pks {
+				keys = append(keys, pk.GetValue().(int64))
+				times = append(times, batch.Tss[i])
+			}
+			return nil
+		}, storage.WithStorageConfig(cfg))
+	s.Require().NoError(err)
+	s.Equal([]int64{1, 3}, keys)
+	s.Equal([]uint64{20000, 20002}, times)
 }

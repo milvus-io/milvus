@@ -766,7 +766,10 @@ func (st *StatsTask) SetJobInfo(ctx context.Context, result *workerpb.StatsResul
 			var catalogMutation meta.SegmentCatalogMutation
 			if st.GetSubJobType() == indexpb.StatsSubJob_Sort {
 				// A legacy sort rewrites insert files and filters deletes and TTL.
-				catalogMutation.Operators = []meta.UpdateOperator{meta.InvalidateReplacedManifestFieldSizes(segID, manifest)}
+				catalogMutation.Operators = []meta.UpdateOperator{
+					meta.InvalidateReplacedManifestFieldSizes(segID, manifest),
+					meta.MarkReplacedManifestFormatsUnknown(segID, manifest),
+				}
 			}
 			updateErr = classifyStatsManifestCommitError(st.Meta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
 				SegmentID:        segID,

@@ -2989,3 +2989,100 @@ func (s *DataNodeServicesSuite) TestCopySegmentAttemptInvalidRPC() {
 	s.NoError(merr.CheckRPCCall(status, err))
 	s.Nil(manager.Get(803))
 }
+
+// The executor holds its response between polls, including across coordinator
+// handoff. Exercise both readers against the same stored result.
+type manifestResultExecutor struct {
+	compactor.Executor
+	results []*datapb.CompactionPlanResult
+}
+
+func (e *manifestResultExecutor) GetResults(int64) []*datapb.CompactionPlanResult {
+	return e.results
+}
+
+func TestQueryCompactionManifestDeltaRollback(t *testing.T) {
+	log := &datapb.ManifestDeltaLog{
+		Path: "files/insert_log/1/2/3/_delta/42", NumEntries: 10, LogId: 42,
+		MemorySize: 512, LogSize: 300, TimestampFrom: 91, TimestampTo: 99,
+	}
+	result := &datapb.CompactionPlanResult{
+		PlanID: 7, State: datapb.CompactionTaskState_completed, Type: datapb.CompactionType_Level0DeleteCompaction,
+		Segments: []*datapb.CompactionSegment{
+			{SegmentID: 3, ManifestDelta: &datapb.SegmentManifestDelta{DeltaLogs: []*datapb.ManifestDeltaLog{log}}},
+			{SegmentID: 4, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 43, EntriesNum: 2}}}}},
+			{SegmentID: 5},
+		},
+	}
+	original := proto.CloneOf(result)
+	executor := &manifestResultExecutor{results: []*datapb.CompactionPlanResult{result}}
+	node := &DataNode{lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy), compactionExecutor: executor}
+	for _, upgraded := range []bool{true, false, true} {
+		props := taskcommon.NewProperties(nil)
+		props.AppendType(taskcommon.Compaction)
+		props.AppendTaskID(7)
+		props.AppendClusterID("test")
+		if upgraded {
+			props[taskcommon.AcceptManifestDeltaLogsKey] = "true"
+			props[taskcommon.OmitManifestBinlogsKey] = "true"
+		}
+		wire, err := node.QueryTask(t.Context(), &workerpb.QueryTaskRequest{Properties: props})
+		require.NoError(t, merr.CheckRPCCall(wire, err))
+		payload := &datapb.CompactionStateResponse{}
+		require.NoError(t, proto.Unmarshal(wire.GetPayload(), payload))
+		require.Len(t, payload.Results, 1)
+		got := payload.Results[0]
+		require.Len(t, got.Segments, 3)
+		if upgraded {
+			require.True(t, proto.Equal(original, got))
+		} else {
+			require.Nil(t, got.Segments[0].ManifestDelta)
+			require.Len(t, got.Segments[0].Deltalogs, 1)
+			require.Len(t, got.Segments[0].Deltalogs[0].Binlogs, 1)
+			require.True(t, proto.Equal(&datapb.Binlog{
+				LogID: 42, LogPath: log.Path, EntriesNum: 10, MemorySize: 512,
+				LogSize: 300, TimestampFrom: 91, TimestampTo: 99,
+			}, got.Segments[0].Deltalogs[0].Binlogs[0]))
+			require.True(t, proto.Equal(original.Segments[1], got.Segments[1]))
+			require.True(t, proto.Equal(original.Segments[2], got.Segments[2]))
+		}
+		require.True(t, proto.Equal(original, executor.results[0]))
+	}
+}
+
+func TestQueryCompactionManifestRewriteRollback(t *testing.T) {
+	logs := []*datapb.FieldBinlog{{FieldID: 9, Binlogs: []*datapb.Binlog{{EntriesNum: 3, TimestampFrom: 4, TimestampTo: 7}}}}
+	output := &datapb.CompactionSegment{
+		SegmentID: 8, StorageVersion: 3, NumOfRows: 3, Manifest: `{"base_path":"seg","ver":2}`,
+		InsertLogs: logs, Field2StatslogPaths: logs, Deltalogs: logs, Bm25Logs: logs,
+		Stats: &datapb.Statistics{
+			TimestampFrom: 4, TimestampTo: 7, InsertBinlogCount: 1, DeltaBinlogCount: 1,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 9, FieldIds: []int64{100}}}},
+		},
+	}
+	result := &datapb.CompactionPlanResult{
+		PlanID: 17, State: datapb.CompactionTaskState_completed, Type: datapb.CompactionType_MixCompaction,
+		Segments: []*datapb.CompactionSegment{output},
+	}
+	executor := &manifestResultExecutor{results: []*datapb.CompactionPlanResult{result}}
+	node := &DataNode{lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy), compactionExecutor: executor}
+	for _, upgraded := range []bool{true, false} {
+		props := taskcommon.NewProperties(nil)
+		props.AppendType(taskcommon.Compaction)
+		props.AppendTaskID(17)
+		props.AppendClusterID("test")
+		want := proto.CloneOf(output)
+		if upgraded {
+			props[taskcommon.OmitManifestBinlogsKey] = "true"
+			want.InsertLogs, want.Field2StatslogPaths, want.Deltalogs, want.Bm25Logs = nil, nil, nil, nil
+		}
+		resp, err := node.QueryTask(t.Context(), &workerpb.QueryTaskRequest{Properties: props})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		wire := &datapb.CompactionStateResponse{}
+		require.NoError(t, proto.Unmarshal(resp.GetPayload(), wire))
+		require.Len(t, wire.Results, 1)
+		require.Len(t, wire.Results[0].Segments, 1)
+		require.True(t, proto.Equal(want, wire.Results[0].Segments[0]))
+		require.Len(t, output.InsertLogs, 1)
+	}
+}

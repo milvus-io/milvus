@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -455,6 +456,11 @@ func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.Segment
 	if segment.Assignment != nil {
 		loadInfo.CollectionID = segment.Assignment.GetCollectionId()
 		loadInfo.InsertChannel = segment.Assignment.GetVchannel()
+	}
+	// With a pinned manifest the local checkpoint may contain only layout
+	// and a compatibility row count. It is not an inventory of load files.
+	if storagev2.HasCommittedManifestPath(persisted.GetManifestPath()) {
+		return loadInfo
 	}
 	for _, binlogs := range persisted.GetBinlogs() {
 		loadInfo.BinlogPaths = append(loadInfo.BinlogPaths, binlogs.GetFieldBinlog()...)

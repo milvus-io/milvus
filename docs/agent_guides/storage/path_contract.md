@@ -52,6 +52,22 @@ Explore is a separate layout: local temporary manifests live under
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
 
+## Storage V3 segment file inventories
+
+A committed Storage V3 manifest identifies the insert files, delete logs and
+statistics files at that revision. The coordinator can drop the four repeated
+FieldBinlog arrays once it has published the corresponding cumulative statistics.
+A missing array never proves that a manifest-backed segment is empty. Use the
+checkpoint row count for growing segments and the recorded statistics for
+planning. Resolve physical files from the pinned revision when required.
+Uncommitted descriptors, older writers, external sampling and import replay
+can still require explicit arrays.
+
+An L0 retry compares full paths against the base revision of the publication
+transaction. A later revision left behind by a failed catalog save does not
+prove that a delete is visible. Only newly appended logs advance the counters.
+See the [manifest metadata design](../../design-docs/design_docs/20261229-storage-v3-manifest-metadata.md).
+
 ## Ordinary import source overrides
 
 Ordinary imports with `storage.*` options use an independent S3-compatible

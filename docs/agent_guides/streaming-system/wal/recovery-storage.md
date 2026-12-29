@@ -10,6 +10,13 @@ Persists WAL consumer state to the catalog (etcd) and object storage. The author
 - **Segment data** (object storage): SegmentView writes L1 binlogs and statistics; [L0Materializer](../../../design-docs/design_docs/wal/l0_materializer.md) owns Delete-to-L0 materialization. Index building is outside RecoveryStorage.
 - **WALSummary** (object storage): PChannel-scoped immutable chunks and term manifests, storing keyed-write summaries and Delete records independently of source-message handles.
 
+For a committed V3 growing segment with complete cumulative statistics, the
+checkpoint keeps the column layout and one durable prefix count to support
+an older StreamingNode resuming the segment. These descriptors have no file
+paths. Recover the files from the pinned manifest. The first start position,
+checkpoint rows and final seal still pass through DataCoord. See the
+[storage path contract](../../storage/path_contract.md).
+
 ## Recovery Flow
 
 Magic 2 identifies a confirmed global recovery checkpoint. Each migrated VChannel and segment assignment also carries its own recovery version.

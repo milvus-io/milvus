@@ -264,8 +264,7 @@ func TestGetFieldBinlogSizeFromLoadResource(t *testing.T) {
 }
 
 func TestGetFieldBinlogSizePrefersBinlogArrays(t *testing.T) {
-	// When both sources exist (V2 and V3 flushed segments), the FieldBinlog
-	// arrays stay authoritative.
+	// V2 persists the array, while V3 may have only a partial update.
 	segment := NewSegmentInfo(&datapb.SegmentInfo{
 		Binlogs: []*datapb.FieldBinlog{
 			{
@@ -286,6 +285,11 @@ func TestGetFieldBinlogSizePrefersBinlogArrays(t *testing.T) {
 		},
 	})
 
+	assert.Equal(t, int64(11), segment.GetFieldBinlogSize(102))
+	segment.StorageVersion = storage.StorageV3
+	segment.ManifestPath = `{"base_path":"segment","ver":3}`
+	assert.Equal(t, int64(555), segment.GetFieldBinlogSize(102))
+	segment.Stats.LoadResource = nil
 	assert.Equal(t, int64(11), segment.GetFieldBinlogSize(102))
 }
 

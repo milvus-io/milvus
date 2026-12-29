@@ -19,8 +19,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -83,6 +85,49 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 		return b.GetSegmentID()
 	})
 	s.ElementsMatch([]int64{200, 201}, segIDs)
+}
+
+func (s *MixCompactionTaskSuite) TestManifestCompactionInput() {
+	logs := []*datapb.FieldBinlog{{FieldID: 101, ChildFields: []int64{101}, Binlogs: []*datapb.Binlog{
+		{MemorySize: 64, LogID: 301, TimestampFrom: 90, TimestampTo: 100, EntriesNum: 4},
+	}}}
+	schema := &schemapb.CollectionSchema{}
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 101, CollectionID: 1, PartitionID: 2, CommitTimestamp: 1234, IsSorted: true,
+		StorageVersion: storage.StorageV3, ManifestPath: storagev2.MarshalManifestPath("files/insert_log/1/2/101", 3),
+		Binlogs: logs, Deltalogs: logs, Statslogs: logs, Stats: storage.BuildStatsFromFieldBinlogs(logs, logs, nil, logs),
+	}}
+	input := compactionInput(segment.ID, segment, schema)
+	s.Equal(segment.ManifestPath, input.GetManifest())
+	s.Equal(segment.CommitTimestamp, input.GetCommitTimestamp())
+	s.True(input.GetIsSorted())
+	s.Empty(input.GetFieldBinlogs())
+	s.Empty(input.GetDeltalogs())
+	s.Empty(input.GetField2StatslogPaths())
+	s.NotEmpty(segment.GetBinlogs())
+	s.EqualValues(192, getCompactedSegmentSize(&datapb.CompactionSegment{
+		StorageVersion: storage.StorageV3, Manifest: segment.ManifestPath, Stats: segment.Stats,
+	}))
+
+	checkLegacy := func() {
+		input := compactionInput(segment.ID, segment, schema)
+		s.NotEmpty(input.GetFieldBinlogs())
+		s.NotEmpty(input.GetDeltalogs())
+		s.NotEmpty(input.GetField2StatslogPaths())
+	}
+	segment.IsImporting = true
+	checkLegacy()
+	segment.IsImporting = false
+	segment.Stats.DeltaBinlogCount = 0
+	checkLegacy()
+	segment.Stats.DeltaBinlogCount = 1
+	segment.ManifestPath = storagev2.MarshalManifestPath("files/insert_log/1/2/101", 0)
+	checkLegacy()
+	segment.StorageVersion, segment.ManifestPath = storage.StorageV2, ""
+	checkLegacy()
+	s.EqualValues(192, getCompactedSegmentSize(&datapb.CompactionSegment{
+		StorageVersion: storage.StorageV2, InsertLogs: logs, Field2StatslogPaths: logs, Deltalogs: logs,
+	}))
 }
 
 func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {

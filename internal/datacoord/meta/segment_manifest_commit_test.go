@@ -109,28 +109,18 @@ func TestCommitSegmentManifestPublishesOnlyAfterCatalogSuccess(t *testing.T) {
 	).Build()
 	defer commit.UnPatch()
 
-	err = meta.CommitSegmentManifest(context.Background(), SegmentManifestCommit{
-		SegmentID:     200,
-		StorageConfig: &indexpb.StorageConfig{},
-		Mutation: ManifestMutation{
-			Type: ManifestMutationCommitUpdates,
-			Updates: &packed.ManifestUpdates{DeltaLogs: []packed.DeltaLogEntry{{
-				Path:       basePath + "/_delta/9001",
-				NumEntries: 3,
-			}}},
-		},
-		CatalogMutation: SegmentCatalogMutation{Operators: []UpdateOperator{AddL0DeltalogsOperator(200, []*datapb.FieldBinlog{{
-			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: basePath + "/_delta/9001", EntriesNum: 3, MemorySize: 128}},
-		}})}},
-	})
+	mutation, err := NewL0V3ManifestCommit(200, &indexpb.StorageConfig{}, []*datapb.ManifestDeltaLog{{
+		LogId: 9001, Path: basePath + "/_delta/9001", NumEntries: 3, MemorySize: 128,
+	}})
 	require.NoError(t, err)
+	require.NoError(t, meta.CommitSegmentManifest(context.Background(), *mutation))
 
 	updated := meta.GetSegment(context.Background(), 200)
 	require.Equal(t, newManifest, updated.GetManifestPath())
 	require.Equal(t, newManifest, updated.GetFieldLogicalSizesManifest())
 	require.NotNil(t, SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()[101])
 	require.EqualValues(t, 3, updated.GetStats().GetDeleteNumRows())
-	require.Empty(t, updated.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
+	require.Empty(t, updated.GetDeltalogs())
 	manifest9 := packed.MarshalManifestPath(basePath, 9)
 	require.NoError(t, meta.CommitSegmentManifest(context.Background(), SegmentManifestCommit{
 		SegmentID:        200,
@@ -778,6 +768,52 @@ func TestBackfillBatchRejectsMixedOrUnmatchedMutations(t *testing.T) {
 			}
 			_, err = validateSegmentIndexMutations(commit)
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestL0CompactionRecoversMissingDeltaCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		stats            *datapb.Statistics
+		wantBytes        int64
+		wantFrom, wantTo uint64
+	}{
+		{name: "no statistics", wantBytes: 80, wantFrom: 20, wantTo: 30},
+		{
+			name: "only measurements", stats: &datapb.Statistics{DeltaBinlogSize: 1024, DeltaTimestampFrom: 10, DeltaTimestampTo: 40},
+			wantBytes: 1104, wantFrom: 10, wantTo: 40,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			base := cfg.RootPath + "/insert_log/1/10/200"
+			old := &datapb.ManifestDeltaLog{LogId: 1, Path: base + "/_delta/1", NumEntries: 1000}
+			next := &datapb.ManifestDeltaLog{LogId: 2, Path: base + "/_delta/2", NumEntries: 10, MemorySize: 80, TimestampFrom: 20, TimestampTo: 30}
+			initial, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg,
+				&packed.ManifestUpdates{DeltaLogs: []packed.DeltaLogEntry{
+					{Path: old.Path, NumEntries: 1000}, {Path: base + "/_delta/marker", NumEntries: 0},
+				}})
+			require.NoError(t, err)
+			mt, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			require.NoError(t, mt.AddSegment(t.Context(), NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 200, CollectionID: 1, PartitionID: 10, State: commonpb.SegmentState_Flushed,
+				StorageVersion: storage.StorageV3, ManifestPath: initial, Stats: tc.stats,
+			})))
+			mutation, err := NewL0V3ManifestCommit(200, cfg, []*datapb.ManifestDeltaLog{old, next})
+			require.NoError(t, err)
+			for range 2 {
+				require.NoError(t, mt.CommitSegmentManifest(t.Context(), *mutation))
+				published := mt.GetSegment(t.Context(), 200)
+				require.Empty(t, published.GetDeltalogs())
+				stats := published.GetStats()
+				require.EqualValues(t, 1010, stats.GetDeleteNumRows())
+				require.EqualValues(t, 2, stats.GetDeltaBinlogCount())
+				require.Equal(t, tc.wantBytes, stats.GetDeltaBinlogSize())
+				require.Equal(t, tc.wantFrom, stats.GetDeltaTimestampFrom())
+				require.Equal(t, tc.wantTo, stats.GetDeltaTimestampTo())
+			}
 		})
 	}
 }

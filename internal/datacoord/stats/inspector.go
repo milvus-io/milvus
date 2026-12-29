@@ -625,13 +625,12 @@ func statsTaskFieldIDs(schema *schemapb.CollectionSchema, subJobType indexpb.Sta
 // for external segments, which report one synthetic column group holding all
 // of them. StorageV2 and any other stats task read conservatively as the whole
 // segment. The segment size is also kept whenever estimation is not possible,
-// including for V3 segments recovered after a restart, whose FieldBinlog
-// arrays are not persisted (see isV3Segment in the datacoord catalog).
+// including older V3 segments without column group statistics.
 func (si *Inspector) estimateStatsTaskSize(coll *meta.CollectionInfo, segment *meta.SegmentInfo, subJobType indexpb.StatsSubJob) int64 {
 	segmentSize := segment.GetSegmentSize()
 
 	readSize := segmentSize
-	if coll != nil && meta.SupportsFieldProjection(segment) && len(segment.GetBinlogs()) > 0 {
+	if coll != nil && meta.CanEstimateFieldsReadSize(segment) {
 		if fieldIDs := statsTaskFieldIDs(coll.Schema, subJobType); len(fieldIDs) > 0 {
 			fieldsSize, err := meta.EstimateFieldsReadSize(coll.Schema, segment, fieldIDs)
 			if err != nil {

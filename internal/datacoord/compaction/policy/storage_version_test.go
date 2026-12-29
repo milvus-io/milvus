@@ -404,6 +404,12 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshOnly() {
 		102: newStorageVersionPolicyTestSegment(collID, 102, storage.StorageV3, "vortex"),
 		103: newStorageVersionPolicyTestSegment(collID, 103, storage.StorageV2, "parquet"),
 	}
+	// Recovered V3 segments carry formats in the record, without file lists.
+	for _, id := range []int64{101, 102} {
+		segment := segments[id]
+		segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), nil, nil, nil)
+		segment.Binlogs = nil
+	}
 	s.setPolicyMeta(collID, coll, segments)
 
 	views, err := s.policy.TriggerOneCollection(ctx, collID, 10)
@@ -518,6 +524,15 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		s.True(strings.Contains(logs.String(), substr), logs.String())
 	}
 
+	// A partial cache must not hide mixed or incomplete format coverage.
+	segment := newStorageVersionPolicyTestSegment(collID, 100, storage.StorageV3, "vortex")
+	for _, formats := range [][]string{{"vortex", "parquet"}, {"vortex", storage.FormatUnknown}, {"vortex", ""}} {
+		segment.Stats = &datapb.Statistics{Formats: formats}
+		s.False(segmentColumnGroupFormatsAllEqual(segment, "vortex"))
+	}
+	segment.Stats = &datapb.Statistics{}
+	s.True(segmentColumnGroupFormatsAllEqual(segment, "vortex"))
+
 	s.True(segmentColumnGroupFormatsAllEqual(
 		newStorageVersionPolicyTestSegment(collID, 101, storage.StorageV3, "vortex"),
 		"vortex",
@@ -544,7 +559,7 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		},
 		"vortex",
 	))
-	assertLogContains("unexpected empty binlogs for V3 segment during storage format compaction")
+	assertLogContains("missing V3 column group formats during storage format compaction")
 	assertLogContains("segmentID=105")
 	assertLogContains("targetFormat=vortex")
 	s.False(segmentColumnGroupFormatsAllEqual(

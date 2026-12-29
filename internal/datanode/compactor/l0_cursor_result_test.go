@@ -58,6 +58,8 @@ func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
 	require.NotEmpty(t, byID[20].GetDeltalogs())
 	require.Empty(t, byID[21].GetDeltalogs())
 	require.Empty(t, byID[22].GetDeltalogs())
+	require.Nil(t, byID[21].GetManifestDelta())
+	require.Nil(t, byID[22].GetManifestDelta())
 	write.UnPatch()
 	failure := merr.WrapErrServiceUnavailableMsg("injected delta write failure")
 	failed := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).Return(nil, failure).Build()

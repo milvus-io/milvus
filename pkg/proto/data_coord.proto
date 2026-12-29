@@ -538,9 +538,9 @@ message SegmentIndexSummary {
 // the LOON manifest. Populated by the flush path (DataNode side) and by
 // compaction; backfilled on load for segments persisted before this proto
 // existed. V2 segments derive every field from their FieldBinlog arrays;
-// V3 segments derive insert/delta fields from the cumulative arrays the
-// metawriter still ships, and stats_binlog_size from the manifest the
-// writer just committed.
+// V3 writers accumulate the current batch measurements into Statistics
+// and publish them alongside the committed manifest revision. A receiver
+// must not infer coverage from the presence or length of the log arrays.
 message Statistics {
   // Insert/stats/delta sizes are summed over the cumulative FieldBinlog
   // arrays. Insert row count is intentionally absent — SegmentInfo.num_of_rows
@@ -890,6 +890,10 @@ enum CompactionType {
 message CompactionStateRequest {
   common.MsgBase base = 1;
   int64 planID = 2;
+  // The poller can differ from the submitter after a coordinator rollback.
+  bool accept_manifest_delta_logs = 3;
+  // A committed V3 rewrite with cumulative statistics can omit file arrays.
+  bool omit_manifest_binlogs = 4;
 }
 
 message SyncSegmentInfo {
@@ -991,6 +995,8 @@ message CompactionPlan {
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
+  // L0 workers can return new V3 deletes in manifest_delta.delta_logs.
+  bool enable_manifest_delta_logs = 35;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1029,6 +1035,9 @@ message ManifestStatEntry {
 message SegmentManifestDelta {
   repeated ManifestColumnGroup column_groups = 1;
   repeated ManifestStatEntry stats = 2;
+  // L0 publishes just the new files. The coordinator resolves replays
+  // against the target revision it holds under the manifest lock.
+  repeated ManifestDeltaLog delta_logs = 3;
 }
 
 message CompactionSegment {
@@ -1059,12 +1068,8 @@ message CompactionSegment {
   //   - receiver updates an EXISTING SegmentInfo in place (schema-bump
   //     materialization) -> an INCREMENT, added onto that segment's current
   //     Stats via addStatsDelta.
-  //   - L0 compaction also adopts in place, onto the existing L1
-  //     SegmentInfo(s) it targets, but today the receiver
-  //     (addDeltalogsToSegment in internal/datacoord/meta.go) does not read
-  //     this field at all: it derives its own delta Stats directly from the
-  //     deltalogs array. L0 is therefore neither of the two buckets above in
-  //     practice; do not assume this field is consumed on that path.
+  //   - L0 updates apply only the measurements of newly registered files
+  //     from manifest_delta.delta_logs or a legacy deltalogs response.
   // nil always means "no change". A producer that writes only part of a
   // segment must ship an increment: it cannot compute an absolute value,
   // because the input's FieldBinlog arrays are empty for StorageV3 segments
@@ -1073,7 +1078,7 @@ message CompactionSegment {
   // authoritative source for stats_binlog_size.
   Statistics stats = 16;
   // manifest_delta carries the serializable input to the StorageV3 manifest
-  // transaction for an in-place schema-bump materialization. When set,
+  // transaction for schema materialization or an L0 delete append. When set,
   // `manifest` is left empty and DataCoord runs the transaction itself
   // (ManifestMutationCommitUpdates), rebasing the column-group / stats adds
   // onto the segment's current manifest instead of a datanode-pinned base.
@@ -2722,4 +2727,16 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// One new delete file, with the measurements needed for a partial replay.
+// The full path is its identity. log_id supports older result consumers.
+message ManifestDeltaLog {
+  string path = 1;
+  int64 num_entries = 2;
+  int64 memory_size = 3;
+  int64 log_size = 4;
+  uint64 timestamp_from = 5;
+  uint64 timestamp_to = 6;
+  int64 log_id = 7;
 }

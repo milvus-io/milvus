@@ -108,6 +108,11 @@ type SegmentCatalogMutation struct {
 	// manifestHasIndex is framework-owned. A verified presence/emptiness result
 	// is installed atomically with the new pointer; nil preserves the marker.
 	manifestHasIndex *bool
+
+	// NewL0V3ManifestCommit supplies the worker's measurements. The replay
+	// mask comes from the exact manifest transaction that produced the pointer.
+	l0Deltalogs []*datapb.ManifestDeltaLog
+	deltaReplay *packed.DeltaLogReplay
 }
 
 // SegmentIndexMutationType selects which change a SegmentIndexMutation makes
@@ -442,6 +447,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 	}
 
 	manifestPath := result.ManifestPath
+	commit.CatalogMutation.deltaReplay = result.DeltaReplay
 	if result.HasIndexes != nil {
 		commit.CatalogMutation.manifestHasIndex = result.HasIndexes
 	}
@@ -1029,6 +1035,20 @@ func validateManifestUpdate(baseManifest string, commit SegmentManifestCommit) e
 	if commit.Mutation.Updates == nil {
 		return merr.WrapErrServiceInternalMsg("manifest updates are nil for segmentID=%d", commit.SegmentID)
 	}
+	if logs := commit.CatalogMutation.l0Deltalogs; len(logs) > 0 {
+		// Check ownership under the manifest lock. A concurrent publication
+		// can advance the revision but must never redirect a delta to another base.
+		base, _, err := packed.UnmarshalManifestPath(baseManifest)
+		if err != nil || base == "" {
+			return merr.WrapErrDataIntegrityMsg("invalid L0 target manifest for segment %d", commit.SegmentID)
+		}
+		for _, log := range logs {
+			// Old workers can supply a complete path without a separate log ID.
+			if log.GetLogId() > 0 && log.GetPath() != metautil.BuildDeltaLogPathV3(base, log.GetLogId()) {
+				return merr.WrapErrDataIntegrityMsg("L0 delta path does not match segment %d and log %d", commit.SegmentID, log.GetLogId())
+			}
+		}
+	}
 	return nil
 }
 
@@ -1209,6 +1229,9 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 	}
 	if mutation.IsImporting != nil {
 		segment.IsImporting = *mutation.IsImporting
+	}
+	if len(mutation.l0Deltalogs) != 0 {
+		accumulateDeltaStats(segment, mutation.l0Deltalogs, mutation.deltaReplay)
 	}
 	if mutation.manifestHasIndex != nil {
 		segment.ManifestHasIndex = *mutation.manifestHasIndex
@@ -1541,6 +1564,7 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 	}
 	return m.submitManifestMutation(ctx, io, snapshot.GetManifestPath(), commit, func(result packed.ManifestUpdateResult, err error) {
 		commit.CatalogMutation.manifestHasIndex = result.HasIndexes
+		commit.CatalogMutation.deltaReplay = result.DeltaReplay
 		complete(&preparedSegmentManifest{
 			commit:       commit,
 			manifestPath: result.ManifestPath,

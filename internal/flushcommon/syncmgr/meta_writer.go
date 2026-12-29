@@ -9,9 +9,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
-	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -36,6 +37,15 @@ func BrokerMetaWriter(broker broker.Broker, serverID int64, opts ...retry.Option
 	}
 }
 
+// CanPublishManifestOnly reports whether a growing insert segment can publish
+// its committed file inventory by reference. Keep the legacy representation for
+// L0, initial/opaque descriptors and writers without cumulative insert statistics.
+func CanPublishManifestOnly(version int64, level datapb.SegmentLevel, manifest string, stats *datapb.Statistics, hasDeltas bool) bool {
+	return version == storage.StorageV3 && level != datapb.SegmentLevel_L0 &&
+		stats.GetInsertBinlogCount() > 0 && len(stats.GetLoadResource().GetColumnGroups()) > 0 &&
+		(!hasDeltas || stats.GetDeltaBinlogCount() > 0) && storagev2.HasCommittedManifestPath(manifest)
+}
+
 func (b *brokerMetaWriter) UpdateSync(ctx context.Context, pack *SyncTask) error {
 	checkPoints := []*datapb.CheckPoint{}
 	// only current segment checkpoint info
@@ -44,17 +54,16 @@ func (b *brokerMetaWriter) UpdateSync(ctx context.Context, pack *SyncTask) error
 		return merr.WrapErrSegmentNotFound(pack.segmentID)
 	}
 
-	insertFieldBinlogs := append(segment.Binlogs(), storage.SortFieldBinlogs(pack.insertBinlogs)...)
-	statsFieldBinlogs := append(segment.Statslogs(), lo.MapToSlice(pack.statsBinlogs, func(_ int64, fieldBinlog *datapb.FieldBinlog) *datapb.FieldBinlog { return fieldBinlog })...)
-
-	deltaFieldBinlogs := segment.Deltalogs()
-	if pack.deltaBinlog != nil && len(pack.deltaBinlog.Binlogs) > 0 {
-		deltaFieldBinlogs = append(deltaFieldBinlogs, pack.deltaBinlog)
-	}
-
-	deltaBm25StatsBinlogs := segment.Bm25logs()
-	if len(pack.bm25Binlogs) > 0 {
-		deltaBm25StatsBinlogs = append(segment.Bm25logs(), lo.MapToSlice(pack.bm25Binlogs, func(_ int64, fieldBinlog *datapb.FieldBinlog) *datapb.FieldBinlog { return fieldBinlog })...)
+	var insertFieldBinlogs, statsFieldBinlogs, deltaFieldBinlogs, deltaBm25StatsBinlogs []*datapb.FieldBinlog
+	hasDeltas := len(segment.Deltalogs()) > 0 || len(pack.deltaBinlog.GetBinlogs()) > 0
+	if !CanPublishManifestOnly(segment.GetStorageVersion(), segment.Level(), pack.manifestPath, pack.stats, hasDeltas) {
+		insertFieldBinlogs = append(segment.Binlogs(), storage.SortFieldBinlogs(pack.insertBinlogs)...)
+		statsFieldBinlogs = append(segment.Statslogs(), lo.Values(pack.statsBinlogs)...)
+		deltaFieldBinlogs = segment.Deltalogs()
+		if len(pack.deltaBinlog.GetBinlogs()) > 0 {
+			deltaFieldBinlogs = append(deltaFieldBinlogs, pack.deltaBinlog)
+		}
+		deltaBm25StatsBinlogs = append(segment.Bm25logs(), lo.Values(pack.bm25Binlogs)...)
 	}
 
 	checkPoints = append(checkPoints, &datapb.CheckPoint{

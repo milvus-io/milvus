@@ -312,7 +312,18 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
 		fieldDataSize = dim * numRows * 2
 	case schemapb.DataType_ArrayOfVector:
-		fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
+		// A manifest names the data files, so an ArrayOfVector build can
+		// have no insert logs. The read basis is specific to this field.
+		if it.req.GetManifest() != "" {
+			if size := it.req.GetReadBasisBytes(); size > 0 {
+				fieldDataSize = uint64(size)
+			} else if size := it.req.GetFieldSize(); size > 0 {
+				fieldDataSize = uint64(size)
+			}
+		}
+		if fieldDataSize == 0 {
+			fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
+		}
 	}
 	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
 		if err := indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(fieldDataSize)); err != nil {
@@ -403,12 +414,15 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		StorageVersion:            it.req.GetStorageVersion(),
 	}
 	if buildIndexParams.StorageVersion == storage.StorageV2 || buildIndexParams.StorageVersion == storage.StorageV3 {
-		buildIndexParams.SegmentInsertFiles = util.GetSegmentInsertFiles(
-			it.req.GetInsertLogs(),
-			it.req.GetStorageConfig(),
-			it.req.GetCollectionID(),
-			it.req.GetPartitionID(),
-			it.req.GetSegmentID())
+		// Match the native reader: never expand a size-only hint into a path.
+		if it.req.GetManifest() == "" {
+			buildIndexParams.SegmentInsertFiles = util.GetSegmentInsertFiles(
+				it.req.GetInsertLogs(),
+				it.req.GetStorageConfig(),
+				it.req.GetCollectionID(),
+				it.req.GetPartitionID(),
+				it.req.GetSegmentID())
+		}
 		buildIndexParams.Manifest = it.req.GetManifest()
 		buildIndexParams.ExternalSource = it.req.GetExternalSource()
 		buildIndexParams.ExternalSpec = it.req.GetExternalSpec()

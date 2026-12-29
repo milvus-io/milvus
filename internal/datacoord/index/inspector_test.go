@@ -1378,6 +1378,26 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 		assert.Equal(t, int64(128*4)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField))
 	})
 
+	t.Run("V3 projects columns from persisted groups without a file list", func(t *testing.T) {
+		segment := externalSegment.Clone()
+		segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), nil, nil, nil)
+		segment.Binlogs = nil
+		collection := &meta.CollectionInfo{ID: collID, Schema: externalSchema}
+		want := int64(128*4+meta.NullableFixedWidthPadPerRow) * numRows
+		assert.Equal(t, want, inspector.estimateIndexFieldSize(ctx, collection, segment, vecField))
+		// A restart changed the group ID and member order. The last
+		// contribution alone is much smaller than the projected vector.
+		segment.Stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{
+			{GroupId: 1, FieldIds: []int64{100, vecField}, MemorySize: groupSize - 64},
+			{GroupId: 9, FieldIds: []int64{vecField, 100}, MemorySize: 64},
+		}
+		assert.Equal(t, want, inspector.estimateIndexFieldSize(ctx, collection, segment, vecField))
+		segment.Stats.LoadResource.ColumnGroups[1].FieldIds = []int64{vecField}
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, collection, segment, vecField))
+		segment.Stats.LoadResource = nil
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, collection, segment, vecField))
+	})
+
 	t.Run("single field column group keeps the measured size", func(t *testing.T) {
 		m.AddCollection(&meta.CollectionInfo{ID: collID, Schema: externalSchema})
 		segment := &meta.SegmentInfo{

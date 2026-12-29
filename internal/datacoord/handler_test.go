@@ -2685,7 +2685,7 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 
 func TestGenSnapshotDependencyErrors(t *testing.T) {
 	type snapshotBroker struct{ broker.Broker }
-	for _, stage := range []string{"collection_missing", "empty_positions", "empty_channel", "decompress", "compact_delta", "index_files", "success"} {
+	for _, stage := range []string{"collection_missing", "empty_positions", "empty_channel", "decompress", "compact_delta", "manifest_delta", "index_files", "success"} {
 		t.Run(stage, func(t *testing.T) {
 			wantErr := merr.ErrServiceNotReady
 			if stage == "collection_missing" {
@@ -2727,7 +2727,11 @@ func TestGenSnapshotDependencyErrors(t *testing.T) {
 			defer current.UnPatch()
 			decompress := mockey.Mock(binlog.DecompressMultiBinLogs).Return(errFor("decompress")).Build()
 			defer decompress.UnPatch()
-			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), errFor("compact_delta")).Build()
+			deltaErr := errFor("compact_delta")
+			if stage == "manifest_delta" {
+				deltaErr = &snapshotManifestDeltaError{err: wantErr}
+			}
+			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), deltaErr).Build()
 			defer deltas.UnPatch()
 			indexFiles := mockey.Mock(collectSnapshotIndexSummaries).Return([]*indexpb.IndexFilePathInfo(nil), []int64(nil), errFor("index_files")).Build()
 			defer indexFiles.UnPatch()
@@ -3366,4 +3370,23 @@ func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
 			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
 		})
 	}
+}
+
+func TestSnapshotChildDeletesPinnedManifest(t *testing.T) {
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("seg", 9),
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 77, EntriesNum: 1}}}},
+	})
+	expected := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "seg/_delta/41", EntriesNum: 12}}}}
+	read := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(expected, nil).Build()
+	got, err := snapshotChildDeletes(seg)
+	read.UnPatch()
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+	read = mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return([]*datapb.FieldBinlog(nil), merr.ErrServiceNotReady).Build()
+	defer read.UnPatch()
+	got, err = snapshotChildDeletes(seg)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, got)
+	require.EqualValues(t, 77, seg.Deltalogs[0].Binlogs[0].LogID)
 }
