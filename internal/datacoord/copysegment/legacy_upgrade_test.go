@@ -256,6 +256,60 @@ func TestLegacyUpgradeTaskRejectsDispatchLateSyncAndWorkerLoss(t *testing.T) {
 	require.False(t, gotLost.GetCleanupRequired())
 }
 
+func TestCompletedLegacyJobKeepsL0ProvenanceUntilCompaction(t *testing.T) {
+	ctx, m, copies, _ := newLegacyUpgradeTestEnv(t)
+	deltas := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 9001, EntriesNum: 1}}}}
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 301, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 100,
+	})))
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 302, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, Deltalogs: deltas,
+	})))
+	job := &Job{CopySegmentJob: &datapb.CopySegmentJob{
+		JobId: 300, CollectionId: 200, State: datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		CleanupTs: tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+		IdMappings: []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 1, TargetSegmentId: 301, PartitionId: 10},
+			{SourceSegmentId: 2, TargetSegmentId: 302, PartitionId: 10},
+		},
+	}}
+	require.NoError(t, copies.AddJob(ctx, job))
+	task := &Task{Ctx: ctx, CopyMeta: copies, Meta: m, Tr: timerecord.NewTimeRecorder("completed"), Times: taskcommon.NewTimes()}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId: 3001, JobId: 300, CollectionId: 200, NodeId: meta.NullNodeID,
+		State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, IdMappings: job.GetIdMappings(),
+	})
+	require.NoError(t, copies.AddTask(ctx, task))
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copies).(*Checker)
+	defer checker.Close()
+	checker.checkGC(job)
+
+	// The expired worker task is gone. The job alone identifies the L0 on restart.
+	reloaded, err := NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, reloaded.GetTask(ctx, 3001))
+	require.NotNil(t, reloaded.GetJob(ctx, 300))
+	targets := SnapshotLegacyCopyL0s(ctx, m, reloaded, 200)
+	has, err := targets.HasDeletesFor(m.GetSegment(ctx, 301))
+	require.NoError(t, err)
+	require.True(t, has)
+	has, err = targets.HasDeletesFor(m.GetSegment(ctx, 302))
+	require.NoError(t, err)
+	require.False(t, has)
+
+	require.NoError(t, m.UpdateSegmentsInfo(ctx,
+		meta.AddBinlogsOperator(301, nil, nil, deltas, nil),
+		meta.UpdateStatusOperator(302, commonpb.SegmentState_Dropped)))
+	require.Empty(t, SnapshotLegacyCopyL0s(ctx, m, reloaded, 200))
+	restarted := NewCopySegmentChecker(ctx, m, nil, nil, reloaded).(*Checker)
+	defer restarted.Close()
+	restarted.checkGC(reloaded.GetJob(ctx, 300))
+	require.Nil(t, reloaded.GetJob(ctx, 300))
+	require.NotNil(t, m.GetSegment(ctx, 301))
+}
+
 func TestLegacyUpgradeInspectorDropsSegmentsReleasesWorkersAndUnblocksGC(t *testing.T) {
 	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
 	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{

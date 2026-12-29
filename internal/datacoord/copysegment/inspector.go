@@ -468,6 +468,60 @@ func hasCopiedL0Deletes(seg *meta.SegmentInfo) (bool, error) {
 	return meta.HasCommittedManifest(seg)
 }
 
+func liveCopiedL0Deletes(seg *meta.SegmentInfo, collectionID int64) (bool, error) {
+	if seg == nil || seg.GetCollectionID() != collectionID || !meta.IsFlushState(seg.GetState()) ||
+		seg.GetIsImporting() || seg.GetIsInvisible() {
+		return false, nil
+	}
+	return hasCopiedL0Deletes(seg)
+}
+
+type legacyCopyL0 struct {
+	segment *meta.SegmentInfo
+	err     error
+}
+
+// LegacyCopyL0s is a snapshot of visible L0 targets from legacy restores.
+// Their source deletes are absent from the target channel's TransformLog,
+// regardless of how their timestamps compare to a data segment's replay cursor.
+type LegacyCopyL0s []legacyCopyL0
+
+// SnapshotLegacyCopyL0s follows job mappings, excluding ordinary WAL-backed L0s.
+func SnapshotLegacyCopyL0s(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, collectionID int64) LegacyCopyL0s {
+	if copyMeta == nil {
+		return nil
+	}
+	var targets LegacyCopyL0s
+	for _, job := range copyMeta.GetJobBy(ctx, WithCopyJobCollectionID(collectionID), isLegacyUpgradeCopyJob) {
+		for _, mapping := range job.GetIdMappings() {
+			seg := mt.GetSegment(ctx, mapping.GetTargetSegmentId())
+			if has, err := liveCopiedL0Deletes(seg, collectionID); err != nil || has {
+				targets = append(targets, legacyCopyL0{segment: seg, err: err})
+			}
+		}
+	}
+	return targets
+}
+
+// HasDeletesFor uses the same partition and payload rules as upgrade recovery.
+func (targets LegacyCopyL0s) HasDeletesFor(segment *meta.SegmentInfo) (bool, error) {
+	if segment.GetLevel() == datapb.SegmentLevel_L0 {
+		return false, nil
+	}
+	hasDeletes := false
+	for _, l0 := range targets {
+		if !l0AppliesToSegment(l0.segment, segment) {
+			continue
+		}
+		// A pending compaction must not mask a malformed manifest.
+		if l0.err != nil {
+			return false, l0.err
+		}
+		hasDeletes = true
+	}
+	return hasDeletes, nil
+}
+
 func isLiveVisibleFlushedNonL0(seg *meta.SegmentInfo) bool {
 	return seg != nil &&
 		seg.GetLevel() != datapb.SegmentLevel_L0 &&

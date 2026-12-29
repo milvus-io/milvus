@@ -1112,18 +1112,22 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			log.Info(c.Ctx, "copy segment task removed", WrapCopySegmentTaskLog(task)...)
 		}
 
-		if c.Meta != nil && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && isLegacyUpgradeCopyJob(job) {
-			for _, mapping := range job.GetIdMappings() {
-				if c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId()) != nil {
-					shouldRemoveJob = false
-					break
-				}
-			}
-		}
-
-		// Remove job only if all tasks removed
+		// Remove the job only after all tasks have been removed.
 		if !shouldRemoveJob {
 			return
+		}
+		if c.Meta != nil && isLegacyUpgradeCopyJob(job) {
+			for _, mapping := range job.GetIdMappings() {
+				seg := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())
+				if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && seg != nil {
+					return
+				}
+				// 3.0.8 could complete before L0 compaction. Keep the job's
+				// provenance until QueryView no longer needs it after restart.
+				if has, err := liveCopiedL0Deletes(seg, job.GetCollectionId()); err != nil || has {
+					return
+				}
+			}
 		}
 
 		err := c.CopyMeta.RemoveJob(c.Ctx, job.GetJobId())

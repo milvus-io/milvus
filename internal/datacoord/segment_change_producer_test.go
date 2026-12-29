@@ -1219,18 +1219,19 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 
 		// QueryView must refuse to load L1 1040 while either the matching-partition
 		// L0 (1041) or all-partitions L0 (1042) still holds unmaterialized deletes.
-		idxMeta := index.CreateTestIndexMeta(t, 10, nil)
+		idxMeta := index.CreateTestIndexMeta(t, 10, nil, reloadedMeta.Catalog)
 		reloadedMeta.IndexCatalog = idxMeta
 		qvServer := &Server{
-			ctx:  t.Context(),
-			meta: reloadedMeta,
+			ctx:             t.Context(),
+			meta:            reloadedMeta,
+			copySegmentMeta: reloadedCopyMeta,
 			domainMetas: domainMetas{
 				indexMeta:          idxMeta,
 				partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
 			},
 		}
 		qvServer.UpdateStateCode(commonpb.StateCode_Healthy)
-		for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexMetadataOnly, types.QueryViewIndexFull} {
+		for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexFull, types.QueryViewIndexResolveLocally} {
 			loadResults, _, loadErr := qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, mode)
 			require.NoError(t, loadErr)
 			require.Len(t, loadResults, 1)
@@ -1238,6 +1239,12 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 				"QueryView must refuse loading L1 before standalone L0 deletes are materialized")
 			require.Nil(t, loadResults[0].GetLoadInfo())
 		}
+		// GetSegmentInfo only describes existing placements. It cannot load data.
+		diagnostics, _, err := qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, types.QueryViewIndexMetadataOnly)
+		require.NoError(t, err)
+		require.Len(t, diagnostics, 1)
+		require.NoError(t, merr.Error(diagnostics[0].GetStatus()))
+		require.EqualValues(t, 1040, diagnostics[0].GetLoadInfo().GetSegmentID())
 
 		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
 		defer unindexedPatch.UnPatch()
@@ -1257,11 +1264,26 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 		require.ErrorIs(t, merr.Error(loadResults[0].GetStatus()), merr.ErrServiceNotReady,
 			"QueryView must still refuse loading L1 while an all-partitions L0 remains unmaterialized")
 
-		// Once all standalone L0 deletes are materialized onto L1 1040 and L0 1042
-		// is retired, QueryView loads L1 1040 with the materialized Deltalogs.
-		require.NoError(t, reloadedMeta.UpdateSegmentsInfo(t.Context(),
-			meta.UpdateBinlogsOperator(1040, insertLogs, nil, deltaLogs, nil),
-			meta.UpdateStatusOperator(1042, commonpb.SegmentState_Dropped)))
+		// Publish compaction after the batch has captured the old L1. Observing
+		// the retired L0 with that old snapshot would lose the deletes.
+		func() {
+			defer mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
+				func(_ *index.IndexMeta, _ int64, ids []int64, capture func(int64, func())) ([]*model.Index, map[int64]map[int64]*model.SegmentIndex) {
+					capture(ids[0], func() {})
+					require.NoError(t, reloadedMeta.UpdateSegmentsInfo(t.Context(),
+						meta.UpdateBinlogsOperator(1040, insertLogs, nil, deltaLogs, nil),
+						meta.UpdateStatusOperator(1042, commonpb.SegmentState_Dropped)))
+					return nil, nil
+				},
+			).Build().UnPatch()
+			results, _, err := qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, types.QueryViewIndexFull)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.ErrorIs(t, merr.Error(results[0].GetStatus()), merr.ErrServiceNotReady)
+			require.Nil(t, results[0].GetLoadInfo())
+		}()
+
+		// A fresh batch sees the materialized Deltalogs.
 		loadResults, _, loadErr = qvServer.GetQueryViewSegmentLoadInfos(t.Context(), 10, []int64{1040}, types.QueryViewIndexFull)
 		require.NoError(t, loadErr)
 		require.Len(t, loadResults, 1)
