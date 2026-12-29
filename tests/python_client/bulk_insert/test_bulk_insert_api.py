@@ -392,6 +392,12 @@ class TestBulkInsert(TestcaseBaseBulkInsert):
         self.utility_wrap.wait_for_loading_complete(c_name, timeout=300)
 
         def _assert_queries():
+            arrays, _ = self.collection_wrap.query(
+                expr="pk in [5, 6]", output_fields=["pk", "reviews"], consistency_level="Strong"
+            )
+            assert len(arrays) == 2, (ext, arrays)
+            assert {row["pk"]: row["reviews"] for row in arrays} == {5: [], 6: None}, (ext, arrays)
+
             expected_cases = [
                 ('MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', [1, 2, 3]),
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', [1]),
