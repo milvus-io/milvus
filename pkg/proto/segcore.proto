@@ -140,7 +140,7 @@ message SegmentLoadInfo {
   map<int64, JsonKeyStats> jsonKeyStatsLogs = 19;
   common.LoadPriority priority = 20;
   string manifest_path = 21;
-  bool use_take_for_output = 22;  // when true, use take() API for output field retrieval instead of bulk_subscript
+  bool use_take_for_output = 22;  // Internal scalar output or all eligible external output.
   int64 estimated_bytes_per_row = 23;  // sampled avg memory bytes per row (from Take API); used as fallback when format metadata lacks size stats
   // commit_timestamp is the transaction timestamp for import/CDC segments.
   // When non-zero, segcore overwrites the in-memory timestamp column so all
@@ -153,4 +153,6 @@ message SegmentLoadInfo {
   // Size and field membership for manifest-only sealed segments. These
   // descriptors are for estimation only and never identify files to load.
   repeated FieldBinlog estimate_column_groups = 28;
+  // Allow take() for internal vector output independently of scalar output.
+  bool use_take_for_output_vector = 29;
 }

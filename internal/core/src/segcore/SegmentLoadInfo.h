@@ -748,6 +748,11 @@ class SegmentLoadInfo {
         return info_.use_take_for_output();
     }
 
+    [[nodiscard]] bool
+    GetUseTakeForOutputVector() const {
+        return info_.use_take_for_output_vector();
+    }
+
     // Field IDs of the segment's row columns (binlogs and column groups of
     // the manifest), including fields that are no longer in the schema.
     // Unlike CollectDataFields it leaves out fields that only an index with
@@ -1294,6 +1299,8 @@ class SegmentLoadInfo {
         compact.set_priority(info_.priority());
         compact.set_manifest_path(info_.manifest_path());
         compact.set_use_take_for_output(info_.use_take_for_output());
+        compact.set_use_take_for_output_vector(
+            info_.use_take_for_output_vector());
         compact.set_estimated_bytes_per_row(info_.estimated_bytes_per_row());
         compact.set_commit_timestamp(info_.commit_timestamp());
         info_.Swap(&compact);

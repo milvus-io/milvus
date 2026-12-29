@@ -1079,30 +1079,31 @@ CreateExternalSegment(SegmentSealedUPtr& holder,
     return dynamic_cast<ChunkedSegmentSealedImpl*>(holder.get());
 }
 
-std::shared_ptr<ChunkStorage>
-BuildExternalTextColumn(const FieldMeta& field_meta) {
-    arrow::BinaryBuilder builder;
-    EXPECT_TRUE(builder.Append("external text 0").ok());
-    EXPECT_TRUE(builder.AppendNull().ok());
-    EXPECT_TRUE(builder.Append("external text 2").ok());
-    auto array = builder.Finish().ValueOrDie();
-
-    std::vector<std::unique_ptr<Chunk>> chunks;
-    chunks.push_back(
-        create_chunk(field_meta, arrow::ArrayVector{std::move(array)}));
-
-    auto translator = std::make_unique<TestChunkTranslator>(
-        std::vector<int64_t>{3}, "", std::move(chunks));
-    auto slot =
-        cachinglayer::Manager::GetInstance().CreateCacheSlot<milvus::Chunk>(
-            std::move(translator), nullptr);
-    return MakeChunkedColumnBase(DataType::TEXT, std::move(slot), field_meta);
+void
+SetInternalTake(ChunkedSegmentSealedImpl* segment, bool scalars, bool vectors) {
+    proto::segcore::SegmentLoadInfo info;
+    info.set_use_take_for_output(scalars);
+    info.set_use_take_for_output_vector(vectors);
+    segment->SetLoadInfo(std::move(info));
 }
 
 void
-LoadExternalTextColumnForTesting(ChunkedSegmentSealedImpl* segment,
-                                 const SchemaPtr& schema,
-                                 FieldId field_id) {
+LoadColumnForTesting(ChunkedSegmentSealedImpl* segment,
+                     const SchemaPtr& schema,
+                     FieldId field_id,
+                     const std::shared_ptr<arrow::Array>& array) {
+    const auto& field_meta = (*schema)[field_id];
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.push_back(create_chunk(field_meta, arrow::ArrayVector{array}));
+
+    auto translator = std::make_unique<TestChunkTranslator>(
+        std::vector<int64_t>{array->length()}, "", std::move(chunks));
+    auto slot =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<milvus::Chunk>(
+            std::move(translator), nullptr);
+    auto column = MakeChunkedColumnBase(
+        field_meta.get_data_type(), std::move(slot), field_meta);
+
     auto current = segment->TestGetPublishedStateSnapshot();
     auto runtime = segment->TestCloneMutableRuntimeResourceState();
 
@@ -1118,11 +1119,10 @@ LoadExternalTextColumnForTesting(ChunkedSegmentSealedImpl* segment,
     final_delta.load_info = current->load_info;
     final_delta.commit_ts = current->commit_ts;
 
-    auto column = BuildExternalTextColumn(schema->operator[](field_id));
     segment->TestStageLoadFieldDataThenPublish(field_id,
                                                column,
-                                               3,
-                                               DataType::TEXT,
+                                               array->length(),
+                                               field_meta.get_data_type(),
                                                schema,
                                                runtime,
                                                staged.get(),
@@ -2182,13 +2182,253 @@ TEST(ExternalTakeTest, FillTargetEntry_DelegatesToTake) {
     EXPECT_EQ(str_arr->scalars().string_data().data(1), "row_3");
 }
 
+TEST(InternalTakeTest, VectorOnlyRequiresOptInAndRequestPermission) {
+    auto info = BuildInternalSchemaForTake();
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    auto reader =
+        std::make_unique<MockTakeReader>(BuildInternalTakeArrowTable(info));
+    auto* mock = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    segment->SetUseTakeForOutputForTesting(true);
+
+    const int64_t offset = 1;
+    query::RetrievePlan retrieve(info.schema);
+    retrieve.field_ids_ = {info.vec_id};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    query::Plan search(info.schema);
+    search.target_entries_ = {info.vec_id};
+    SearchResult searched;
+    auto check = [&](bool expected) {
+        EXPECT_EQ(segment->TryTakeForRetrieve(
+                      &retrieve, result, &offset, 1, false, false),
+                  expected);
+        EXPECT_EQ(segment->TestTryTakeForSearch(&search, &offset, 1, searched),
+                  expected);
+        EXPECT_EQ(mock->take_calls(), expected ? 2 : 0);
+    };
+    check(false);
+    SetInternalTake(segment, false, true);
+    retrieve.take_for_output_allowed_ = search.take_for_output_allowed_ = false;
+    check(false);
+    retrieve.take_for_output_allowed_ = search.take_for_output_allowed_ = true;
+    {
+        ScopedRejectRemoteVectorOutput reject(true);
+        check(false);
+    }
+    check(true);
+}
+
+TEST(InternalTakeTest, TakeStageUsesOneReaderForAnyProjection) {
+    auto info = BuildInternalSchemaForTake();
+    auto table = BuildInternalTakeArrowTable(info);
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    auto load_reader = std::make_unique<MockTakeReader>(table);
+    auto take_reader = std::make_unique<MockTakeReader>(table);
+    auto* load = load_reader.get();
+    auto* take = take_reader.get();
+    segment->SetReaderForTesting(std::move(load_reader),
+                                 std::move(take_reader));
+    SetInternalTake(segment, true, true);
+
+    const std::vector<int64_t> offsets{3, 1, 3};
+    int64_t calls = 0;
+    for (const auto& fields :
+         {std::vector<FieldId>{info.int64_id},
+          std::vector<FieldId>{info.vec_id},
+          std::vector<FieldId>{info.int64_id, info.vec_id, info.int32_id}}) {
+        query::RetrievePlan retrieve(info.schema);
+        retrieve.field_ids_ = fields;
+        auto result = std::make_unique<proto::segcore::RetrieveResults>();
+        ASSERT_TRUE(segment->TryTakeForRetrieve(
+            &retrieve, result, offsets.data(), offsets.size(), false, false));
+        ASSERT_EQ(result->fields_data_size(), fields.size());
+        EXPECT_EQ(take->take_calls(), ++calls);
+        query::Plan search(info.schema);
+        search.target_entries_ = fields;
+        SearchResult searched;
+        ASSERT_TRUE(segment->TestTryTakeForSearch(
+            &search, offsets.data(), offsets.size(), searched));
+        ASSERT_EQ(searched.output_fields_data_.size(), fields.size());
+        EXPECT_EQ(take->take_calls(), ++calls);
+        EXPECT_EQ(load->take_calls(), 0);
+    }
+}
+
+void
+CheckMixedTake(ChunkedSegmentSealedImpl* segment,
+               const query::RetrievePlan& retrieve,
+               const std::vector<int64_t>& offsets,
+               const std::unique_ptr<proto::segcore::RetrieveResults>& result) {
+    ASSERT_TRUE(segment->TryTakeForRetrieve(
+        &retrieve, result, offsets.data(), offsets.size(), false, true));
+    ASSERT_EQ(result->fields_data_size(), retrieve.field_ids_.size());
+    ASSERT_EQ(result->ids().int_id().data_size(), offsets.size());
+
+    query::Plan search(retrieve.schema_);
+    search.target_entries_ = retrieve.field_ids_;
+    SearchResult searched;
+    searched.seg_offsets_ = offsets;
+    searched.distances_.resize(offsets.size());
+    segment->TestFillTargetEntry(&search, searched);
+    ASSERT_EQ(searched.output_fields_data_.size(), retrieve.field_ids_.size());
+    for (size_t i = 0; i < retrieve.field_ids_.size(); ++i) {
+        const auto id = retrieve.field_ids_[i];
+        const auto& field = result->fields_data(i);
+        EXPECT_EQ(field.field_id(), id.get());
+        EXPECT_EQ(searched.output_fields_data_.at(id)->SerializeAsString(),
+                  field.SerializeAsString());
+    }
+}
+
+TEST(InternalTakeTest, MixedOutputTakesVectorAndReadsLocalScalars) {
+    auto info = BuildInternalSchemaForTake();
+    auto table = BuildInternalTakeArrowTable(info);
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    // The reader has no scalars, including the primary key. A scalar
+    // projection in take() would force fallback and fail this test.
+    for (auto id : {info.int64_id, info.int32_id}) {
+        auto col = table->GetColumnByName(std::to_string(id.get()));
+        LoadColumnForTesting(segment, info.schema, id, col->chunk(0));
+    }
+    const auto vec_index =
+        table->schema()->GetFieldIndex(std::to_string(info.vec_id.get()));
+    auto reader = std::make_unique<MockTakeReader>(
+        table->SelectColumns({vec_index}).ValueOrDie());
+    auto* mock = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    SetInternalTake(segment, false, true);
+
+    std::vector<int64_t> offsets{3, 1, 0, 3};
+    query::RetrievePlan retrieve(info.schema);
+    retrieve.field_ids_ = {info.int64_id, info.int32_id};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    EXPECT_FALSE(segment->TryTakeForRetrieve(
+        &retrieve, result, offsets.data(), offsets.size(), false, true));
+    query::Plan search(info.schema);
+    search.target_entries_ = retrieve.field_ids_;
+    SearchResult searched;
+    EXPECT_FALSE(segment->TestTryTakeForSearch(
+        &search, offsets.data(), offsets.size(), searched));
+    retrieve.field_ids_ = {info.int64_id, info.vec_id, info.int32_id};
+    EXPECT_FALSE(segment->TryTakeForRetrieve(
+        &retrieve, result, offsets.data(), offsets.size(), true, true));
+    EXPECT_EQ(mock->take_calls(), 0);
+
+    ASSERT_NO_FATAL_FAILURE(CheckMixedTake(segment, retrieve, offsets, result));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(result->ids().int_id().data(i), offsets[i] * 10000);
+        EXPECT_EQ(result->fields_data(0).scalars().long_data().data(i),
+                  offsets[i] * 10000);
+        EXPECT_FLOAT_EQ(
+            result->fields_data(1).vectors().float_vector().data(i * kVecDim),
+            offsets[i] * kVecDim);
+        EXPECT_EQ(result->fields_data(2).scalars().int_data().data(i),
+                  offsets[i] * 1000);
+    }
+    EXPECT_EQ(mock->take_calls(), 2);
+}
+
+void
+LoadLocalVector(ChunkedSegmentSealedImpl* segment,
+                const ExternalSchemaInfo& info) {
+    arrow::BinaryBuilder vectors;
+    for (int i = 0; i < kTestRows; ++i) {
+        if (i == 1) {
+            ASSERT_TRUE(vectors.AppendNull().ok());
+        } else {
+            const float v[kVecDim] = {static_cast<float>(i)};
+            ASSERT_TRUE(
+                vectors.Append(reinterpret_cast<const uint8_t*>(v), sizeof(v))
+                    .ok());
+        }
+    }
+    LoadColumnForTesting(
+        segment, info.schema, info.vec_id, vectors.Finish().ValueOrDie());
+}
+
+TEST(InternalTakeTest, MixedOutputTakesScalarsAndReadsLocalVector) {
+    auto info = BuildInternalSchemaForTake();
+    auto table = BuildInternalTakeArrowTable(info);
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    // Only the local column has vectors. Only the reader has scalars.
+    ASSERT_NO_FATAL_FAILURE(LoadLocalVector(segment, info));
+    const auto vec_index =
+        table->schema()->GetFieldIndex(std::to_string(info.vec_id.get()));
+    auto reader = std::make_unique<MockTakeReader>(
+        table->RemoveColumn(vec_index).ValueOrDie());
+    auto* mock = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    SetInternalTake(segment, true, false);
+
+    std::vector<int64_t> offsets{3, 1, 0, 3};
+    query::RetrievePlan retrieve(info.schema);
+    retrieve.field_ids_ = {info.int64_id, info.vec_id, info.varchar_id};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    ASSERT_NO_FATAL_FAILURE(CheckMixedTake(segment, retrieve, offsets, result));
+    EXPECT_EQ(result->ids().int_id().data(3), 30000);
+    EXPECT_EQ(result->fields_data(2).scalars().string_data().data(1), "row_1");
+    const auto& vector = result->fields_data(1).vectors().float_vector();
+    const auto& valid = GetFieldDataRowValidData(result->fields_data(1));
+    ASSERT_EQ(valid.size(), offsets.size());
+    EXPECT_FALSE(valid[1]);
+    ASSERT_EQ(vector.data_size(), 3 * kVecDim);
+    EXPECT_FLOAT_EQ(vector.data(0), 3.0f);
+    EXPECT_FLOAT_EQ(vector.data(kVecDim), 0.0f);
+    EXPECT_FLOAT_EQ(vector.data(2 * kVecDim), 3.0f);
+
+    EXPECT_EQ(mock->take_calls(), 2);
+}
+
+TEST(InternalTakeTest, MixedRetrieveFallsBackAfterPartialTake) {
+    auto info = BuildInternalSchemaForTake();
+    auto table = BuildInternalTakeArrowTable(info);
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    ASSERT_NO_FATAL_FAILURE(LoadLocalVector(segment, info));
+    for (auto id : {info.int64_id, info.int32_id}) {
+        auto col = table->GetColumnByName(std::to_string(id.get()));
+        LoadColumnForTesting(segment, info.schema, id, col->chunk(0));
+    }
+
+    // The reader returns the PK but omits the second requested scalar.
+    const auto pk_index =
+        table->schema()->GetFieldIndex(std::to_string(info.int64_id.get()));
+    auto reader = std::make_unique<MockTakeReader>(
+        table->SelectColumns({pk_index}).ValueOrDie());
+    auto* mock = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    SetInternalTake(segment, true, false);
+
+    query::RetrievePlan plan(info.schema);
+    plan.field_ids_ = {info.int64_id, info.vec_id, info.int32_id};
+    std::vector<int64_t> offsets{3, 0, 3};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    static_cast<SegmentInternalInterface*>(segment)->FillTargetEntry(
+        nullptr, &plan, result, offsets.data(), offsets.size(), false, true);
+    ASSERT_EQ(mock->take_calls(), 1);
+    ASSERT_EQ(result->fields_data_size(), plan.field_ids_.size());
+    ASSERT_EQ(result->ids().int_id().data_size(), offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(result->ids().int_id().data(i), offsets[i] * 10000);
+        EXPECT_FLOAT_EQ(
+            result->fields_data(1).vectors().float_vector().data(i * kVecDim),
+            offsets[i]);
+        EXPECT_EQ(result->fields_data(2).scalars().int_data().data(i),
+                  offsets[i] * 1000);
+    }
+}
+
 TEST(InternalTakeTest, TryTakeForRetrieve_UsesFieldIdColumns) {
     auto info = BuildInternalSchemaForTake();
     auto table = BuildInternalTakeArrowTable(info);
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, info.schema);
     segment->SetReaderForTesting(std::make_unique<MockTakeReader>(table));
-    segment->SetUseTakeForOutputForTesting(true);
+    SetInternalTake(segment, true, true);
 
     auto plan = std::make_unique<query::RetrievePlan>(info.schema);
     plan->field_ids_ = {info.int64_id, info.varchar_id, info.vec_id};
@@ -2230,17 +2470,19 @@ TEST(InternalTakeTest, TryTakeForSearch_UsesFieldIdColumns) {
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, info.schema);
     segment->SetReaderForTesting(std::make_unique<MockTakeReader>(table));
-    segment->SetUseTakeForOutputForTesting(true);
+    SetInternalTake(segment, true, true);
 
     auto plan = std::make_unique<query::Plan>(info.schema);
-    plan->target_entries_ = {info.int64_id, info.varchar_id};
+    plan->target_entries_ = {info.int64_id, info.varchar_id, info.vec_id};
 
     SearchResult results;
     std::vector<int64_t> offsets = {4, 0};
     bool ok = segment->TestTryTakeForSearch(
         plan.get(), offsets.data(), offsets.size(), results);
     ASSERT_TRUE(ok);
-    ASSERT_EQ(results.output_fields_data_.size(), 2u);
+    ASSERT_EQ(results.output_fields_data_.size(), 3u);
+    const auto& vec = results.output_fields_data_.at(info.vec_id)->vectors();
+    EXPECT_FLOAT_EQ(vec.float_vector().data(0), 16.0f);
 
     auto& int64_data = results.output_fields_data_.at(info.int64_id);
     ASSERT_EQ(int64_data->scalars().long_data().data_size(), 2);
@@ -2403,7 +2645,7 @@ TEST(InternalTakeTest, TryTakeForRetrieve_VectorArraySetsElementTypeAndDim) {
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, schema);
     segment->SetReaderForTesting(std::make_unique<MockTakeReader>(table));
-    segment->SetUseTakeForOutputForTesting(true);
+    SetInternalTake(segment, true, true);
 
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->field_ids_ = {pk_id, dense_id, element_nullable_id};
@@ -2638,6 +2880,7 @@ TEST(ExternalTakeTest, TryTakeForRetrieve_ColumnNotFound) {
     auto* segment = CreateExternalSegment(holder, schema);
     segment->SetReaderForTesting(
         std::make_unique<MockTakeReader>(partial_table));
+    segment->SetUseTakeForOutputForTesting(true);
 
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->field_ids_ = {int64_id, varchar_id};  // varchar_col not in table
@@ -2647,6 +2890,7 @@ TEST(ExternalTakeTest, TryTakeForRetrieve_ColumnNotFound) {
     bool ok = segment->TryTakeForRetrieve(
         plan.get(), results, &offset, 1, false, false);
     EXPECT_FALSE(ok);
+    EXPECT_EQ(results->fields_data_size(), 0);
 }
 
 // size == 0 → early return false
@@ -3119,7 +3363,12 @@ TEST(ExternalTakeAccessMode, RequestGateDisabledFallsBackForExternalText) {
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, info.schema);
     segment->SetUseTakeForOutputForTesting(true);
-    LoadExternalTextColumnForTesting(segment, info.schema, text_id);
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append("external text 0").ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append("external text 2").ok());
+    LoadColumnForTesting(
+        segment, info.schema, text_id, builder.Finish().ValueOrDie());
 
     auto retrieve_plan = std::make_unique<query::RetrievePlan>(info.schema);
     retrieve_plan->field_ids_ = {text_id};

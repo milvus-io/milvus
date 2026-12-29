@@ -3116,6 +3116,48 @@ TEST_P(TestLazyManifest, LazyManifestReopenInvalidatesExpressionCache) {
     }
 }
 
+TEST_P(TestLazyManifest, TakeReaderFollowsManifestWithoutColumnReload) {
+    const auto path = UniqueManifestTestPath("take_reopen");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(schema_,
+                                         1,
+                                         64,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema_));
+    auto info = MakeV3ManifestLoadInfo(data, 3193);
+    info.set_use_take_for_output_vector(true);
+    auto segment = CreateSegmentByLoadInfo(info, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const auto old = sealed->TestGetPublishedStateSnapshot();
+    const auto old_reader = old->runtime->TakeReader();
+    ASSERT_NE(old_reader, nullptr);
+
+    OpContext ctx;
+    sealed->Reopen(&ctx, info);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot()->runtime->TakeReader(),
+              old_reader);
+
+    // Supply a new revision with the same files. No column needs loading,
+    // but the reader must bind the new groups without mutating the old view.
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>(
+        *old->load_info->GetColumnGroups());
+    info.set_manifest_path(fmt::format(
+        R"({{"base_path":"{}","ver":{}}})", path, data.Version() + 1));
+    sealed->Reopen(&ctx, info, old->fields, {groups, nullptr});
+    const auto current = sealed->TestGetPublishedStateSnapshot();
+    const auto reader = current->runtime->TakeReader();
+    ASSERT_NE(reader, nullptr);
+    EXPECT_NE(reader, old_reader);
+    EXPECT_EQ(reader->get_column_groups(), groups);
+    EXPECT_EQ(old_reader->get_column_groups(),
+              old->load_info->GetColumnGroups());
+    EXPECT_EQ(current->runtime->fields.at(fields.at("int64")),
+              old->runtime->fields.at(fields.at("int64")));
+}
+
 TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     LazyColumnGroupGuard lazy_group_guard(true);
     auto warmup_policies =

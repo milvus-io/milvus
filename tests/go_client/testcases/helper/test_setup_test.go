@@ -198,7 +198,7 @@ func TestManagementBaseURL(t *testing.T) {
 }
 
 func TestGetServerConfig(t *testing.T) {
-	configKey := "queryNode.internalCollection.useTakeForOutput"
+	configKey := "queryNode.internalCollection.useTakeForOutputScalar"
 
 	t.Run("success", func(t *testing.T) {
 		withTestAddr(t, "http://milvus.example:19530")
@@ -265,7 +265,7 @@ func TestGetServerConfig(t *testing.T) {
 }
 
 func TestAlterServerConfig(t *testing.T) {
-	configKey := "queryNode.internalCollection.useTakeForOutput"
+	configKey := "queryNode.internalCollection.useTakeForOutputScalar"
 
 	t.Run("success returns previous value", func(t *testing.T) {
 		var postSeen bool

@@ -114,6 +114,7 @@ struct IndexMeta {
 
 inline constexpr uint32_t kTalonStageLoadOpen = 1U << 0;
 inline constexpr uint32_t kTalonStageManifest = 1U << 1;
+inline constexpr uint32_t kTalonStageTake = 1U << 2;
 inline constexpr uint32_t kTalonStagesAll = UINT32_MAX;
 
 // Routing policy stays in Milvus; connection settings remain in FS properties.
