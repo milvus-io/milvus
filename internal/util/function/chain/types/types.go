@@ -149,6 +149,8 @@ type FunctionArgValidator interface {
 type SearchRuntimeInfo struct {
 	MetricTypes     []string
 	ScoresRewritten []bool
+	// ResolveMMRSimilarity selects and validates the stored vector metric.
+	ResolveMMRSimilarity func(field, override string) (string, error)
 }
 
 // QueryScanBuildContext binds one segment to its own chain and operators.
@@ -179,6 +181,8 @@ type FunctionBuildContext struct {
 	ModelExtraInfo *models.ModelExtraInfo
 	QueryScan      *QueryScanBuildContext
 	Search         *SearchRuntimeInfo
+	// ScoreDescending is set by preceding L2 operators that produce $score.
+	ScoreDescending *bool
 }
 
 // FunctionConfig contains the public function expression configuration from FunctionChain proto.

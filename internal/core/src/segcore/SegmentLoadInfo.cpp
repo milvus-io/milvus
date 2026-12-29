@@ -629,45 +629,62 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             //       files changed (e.g. compaction rewrote the segment), or
             //   (c) the field previously relied on index raw data and no longer
             //       does (index dropped, replaced by non-raw, or joined by a
-            //       second index).
+            //       second index), or a BM25 index now takes over search and
+            //       the TF column can be rebound to a cold reader.
             bool group_mapping_differs =
                 iter == current_fields.end() ||
                 iter->second != new_field_binlog.fieldid();
             const bool skipped_before =
-                IndexSkipsRawFieldData(child_field_id, old_fields);
+                IndexSkipsEagerFieldData(child_field_id, old_fields);
+            const bool indexed_bm25 =
+                new_info.HasIndexedBM25Output(child_field_id, fields);
             const bool skips_now =
-                new_info.IndexSkipsRawFieldData(child_field_id, fields);
+                indexed_bm25 || new_info.FieldIndexHasRawData(child_field_id);
             can_drop_vector_group = can_drop_vector_group && skips_now &&
                                     (*fields)[child_field_id].is_vector();
             gained_skippable_index |=
                 iter != current_fields.end() && !skipped_before && skips_now;
             const bool restore_raw =
                 !prefer_field_data && skipped_before && !skips_now;
+            const bool defer_bm25 = !prefer_field_data && indexed_bm25;
+            const bool gained_bm25 =
+                defer_bm25 && iter != current_fields.end() &&
+                !HasIndexedBM25Output(child_field_id, old_fields);
             if (!group_mapping_differs && !group_files_changed &&
-                !restore_raw) {
+                !restore_raw && !gained_bm25) {
                 continue;
             }
             // Pre-existing children go to replace (to evict stale cached
             // columns); genuinely new children go to load.
-            if (current_fields.find(child_id) != current_fields.end() ||
-                fields_filled_with_default_.count(child_field_id) > 0 ||
-                restore_raw) {
-                ids_to_replace.emplace_back(child_id);
+            const bool replace =
+                iter != current_fields.end() ||
+                fields_filled_with_default_.contains(child_field_id) ||
+                restore_raw;
+            if (defer_bm25 && child_fields.size() > 1) {
+                // V2 normally stores vectors individually. Isolate TF from a
+                // legacy sibling's warmup without changing its projection.
+                auto& actions =
+                    replace ? diff.binlogs_to_replace : diff.binlogs_to_load;
+                actions.emplace_back(std::vector<FieldId>{child_field_id},
+                                     new_field_binlog);
             } else {
-                ids_to_load.emplace_back(child_id);
+                (replace ? ids_to_replace : ids_to_load)
+                    .push_back(child_field_id);
             }
         }
         if (!ids_to_load.empty()) {
-            diff.binlogs_to_load.emplace_back(ids_to_load, new_field_binlog);
+            diff.binlogs_to_load.emplace_back(std::move(ids_to_load),
+                                              new_field_binlog);
         }
         if (!ids_to_replace.empty()) {
-            diff.binlogs_to_replace.emplace_back(ids_to_replace,
+            diff.binlogs_to_replace.emplace_back(std::move(ids_to_replace),
                                                  new_field_binlog);
         }
         // Release resident columns only when the whole vector group can go.
         if (can_drop_vector_group && gained_skippable_index) {
             for (auto child_id : child_fields) {
-                if (current_fields.contains(child_id)) {
+                if (current_fields.contains(child_id) &&
+                    !new_info.HasIndexedBM25Output(FieldId(child_id), fields)) {
                     diff.field_data_to_drop.emplace(child_id);
                 }
             }
@@ -683,7 +700,7 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
         }
         if (new_binlog_fields.find(field_id) == new_binlog_fields.end()) {
             if (prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                new_info.IndexSkipsEagerFieldData(fid, fields)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -848,8 +865,9 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             bool was_default_filled =
                 fields_filled_with_default_.count(fid) > 0;
             const bool restore_raw =
-                !prefer_field_data && IndexSkipsRawFieldData(fid, old_fields) &&
-                !new_info.IndexSkipsRawFieldData(fid, fields);
+                !prefer_field_data &&
+                IndexSkipsEagerFieldData(fid, old_fields) &&
+                !new_info.IndexSkipsEagerFieldData(fid, fields);
             const bool is_new_field =
                 !retained && !was_default_filled && !restore_raw;
             bool files_changed = false;
@@ -864,17 +882,20 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 }
                 files_changed = changed;
             }
-            const bool is_replace_field =
-                was_default_filled || files_changed || restore_raw;
+            const bool defer_bm25 =
+                !prefer_field_data && retained &&
+                new_info.HasIndexedBM25Output(fid, fields) &&
+                !HasIndexedBM25Output(fid, old_fields);
+            const bool is_replace_field = was_default_filled || files_changed ||
+                                          restore_raw || defer_bm25;
             bool is_vector_field =
                 IsVectorDataType(fields->operator[](fid).get_data_type());
-            // Indexed BM25 outputs and vectors retrievable from the index
-            // can omit the raw column. Scalar consumers still use the column.
+            // Only an index that can supply the actual vectors replaces the
+            // column. Indexed BM25 outputs still need a lazy TF projection.
             if (field_id >= START_USER_FIELDID && is_vector_field &&
-                !prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                !prefer_field_data && new_info.FieldIndexHasRawData(fid)) {
                 // Drop the old raw column when the new index makes it redundant.
-                if (retained && !IndexSkipsRawFieldData(fid, old_fields)) {
+                if (retained && !FieldIndexHasRawData(fid)) {
                     diff.field_data_to_drop.emplace(field_id);
                 }
                 continue;
@@ -929,7 +950,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
         }
         if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
             if (prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                new_info.IndexSkipsEagerFieldData(fid, fields)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -1515,9 +1536,9 @@ SegmentLoadInfo::ComputeDiffFromState(SegmentLoadInfo& new_info,
                 for (const auto field_id : fields->get_field_ids()) {
                     if (new_info.HasFieldInSchema(field_id) &&
                         (!HasFieldInSchema(field_id) ||
-                         (IndexSkipsRawFieldData(field_id, old_fields) &&
-                          !new_info.IndexSkipsRawFieldData(field_id,
-                                                           fields)))) {
+                         (IndexSkipsEagerFieldData(field_id, old_fields) &&
+                          !new_info.IndexSkipsEagerFieldData(field_id,
+                                                             fields)))) {
                         diff.load_external_manifest = true;
                         break;
                     }

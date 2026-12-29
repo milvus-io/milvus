@@ -63,7 +63,10 @@ func materializeEmptyPlannedColumns(
 			return merr.Wrapf(err, "function chain input %q", input.LogicalName)
 		}
 		builder.SetFieldNullable(input.LogicalName, nullable)
-		if input.DataType != schemapb.DataType_JSON {
+		switch {
+		case input.VectorField != nil:
+			builder.SetFieldSchema(input.LogicalName, input.VectorField)
+		case input.DataType != schemapb.DataType_JSON:
 			builder.SetFieldSchema(input.LogicalName, &schemapb.FieldSchema{
 				Name: input.LogicalName, FieldID: input.SourceFieldID, DataType: dataType, Nullable: nullable,
 			})
@@ -80,7 +83,7 @@ func buildTypedEmptyChunks(
 	numChunks int,
 	alloc memory.Allocator,
 ) ([]arrow.Array, error) {
-	arrowType, err := ToArrowType(dataType)
+	arrowType, err := searchInputArrowType(dataType)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +160,16 @@ func importPlannedFieldData(
 				return merr.WrapErrServiceInternalMsg(
 					"physical scalar field id %d resolves to %d chain inputs", group.SourceFieldID, len(group.Inputs))
 			}
-			if err := importFieldDataWithName(builder, fieldData, first.LogicalName, offsets, alloc); err != nil {
+			if first.VectorField != nil {
+				chunks, err := importVectorFieldData(fieldData, first.VectorField, offsets, alloc)
+				if err != nil {
+					return err
+				}
+				builder.SetFieldSchema(first.LogicalName, first.VectorField)
+				if err := builder.AddColumnFromChunks(first.LogicalName, chunks); err != nil {
+					return err
+				}
+			} else if err := importFieldDataWithName(builder, fieldData, first.LogicalName, offsets, alloc); err != nil {
 				return err
 			}
 		}

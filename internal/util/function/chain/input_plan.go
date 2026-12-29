@@ -58,6 +58,10 @@ type ResolvedChainInput struct {
 	// DataTypeHint controls the projected JSON-path column type. It is required
 	// for JSON paths and unused for ordinary scalar fields.
 	DataTypeHint schemapb.DataType
+	// VectorField is the collection schema of a vector input. Vector columns
+	// take dim and element type from it, so an input that returned no rows or
+	// only null vectors still has complete metadata.
+	VectorField *schemapb.FieldSchema
 }
 
 // DataFrameInputPlan contains the schema-resolved inputs needed to materialize
@@ -155,8 +159,18 @@ func CompileDataFrameInputPlanWithSchemaHelper(
 			return nil, merr.Wrapf(err, "op[%d]", opIdx)
 		}
 
+		isMMR := op.Type == types.OpTypeMMR
+		if isMMR {
+			if err := ValidateMMRFieldNames(op.Inputs); err != nil {
+				return nil, merr.Wrapf(err, "op[%d]", opIdx)
+			}
+		}
 		for inputIdx, name := range op.Inputs {
-			if _, ok := produced[name]; ok {
+			_, computed := produced[name]
+			if isMMR && (computed || isRuntimeFunctionChainInput(name)) {
+				return nil, merr.WrapErrParameterInvalidMsg("op[%d]: mmr requires a stored vector field, got %q", opIdx, name)
+			}
+			if computed {
 				continue
 			}
 			hint := op.InputDataTypes[inputIdx]
@@ -172,6 +186,18 @@ func CompileDataFrameInputPlanWithSchemaHelper(
 			resolved, err := resolveSchemaChainInput(schemaHelper, name, hint)
 			if err != nil {
 				return nil, merr.Wrapf(err, "op[%d] input %q", opIdx, name)
+			}
+			if isMMR {
+				if resolved.VectorField == nil {
+					return nil, merr.WrapErrParameterInvalidMsg("op[%d]: mmr input %q is not a vector field", opIdx, name)
+				}
+				if err := ValidateMMRInputField(schemaHelper, resolved.VectorField); err != nil {
+					return nil, merr.Wrapf(err, "op[%d]", opIdx)
+				}
+			} else if resolved.VectorField != nil {
+				return nil, merr.WrapErrParameterInvalidMsg(
+					"op[%d]: function chain input %q has unsupported field type %s",
+					opIdx, name, resolved.DataType.String())
 			}
 			input := *resolved
 			key := resolvedInputIdentity(input)
@@ -317,13 +343,13 @@ func resolveSchemaChainInput(
 		return nil, err
 	}
 	if field.GetDataType() != schemapb.DataType_JSON {
-		if _, err := ToArrowType(field.GetDataType()); err != nil {
+		if _, err := searchInputArrowType(field.GetDataType()); err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg(
 				"function chain input %q has unsupported field type %s", name, field.GetDataType().String())
 		}
 	}
 
-	return &ResolvedChainInput{
+	input := &ResolvedChainInput{
 		LogicalName:   name,
 		SourceFieldID: field.GetFieldID(),
 		FieldName:     field.GetName(),
@@ -331,11 +357,24 @@ func resolveSchemaChainInput(
 		Nullable:      field.GetNullable(),
 		NestedPath:    append([]string(nil), nestedPath...),
 		DataTypeHint:  hint,
-	}, nil
+	}
+	if typeutil.IsVectorType(field.GetDataType()) {
+		input.VectorField = field
+	}
+	return input, nil
 }
 
 func isExplicitMetaInput(name string) bool {
 	return name == common.MetaFieldName || strings.HasPrefix(name, common.MetaFieldName+"[")
+}
+
+// Opaque vectors are inputs to MMR only. Retrieve/PostProcess and computed
+// output columns keep the scalar-only contract of ToArrowType.
+func searchInputArrowType(t schemapb.DataType) (arrow.DataType, error) {
+	if typeutil.IsVectorType(t) {
+		return arrow.BinaryTypes.Binary, nil
+	}
+	return ToArrowType(t)
 }
 
 func validateResolvedInputHint(fieldType schemapb.DataType, nestedPath []string, hint schemapb.DataType) error {
@@ -343,9 +382,11 @@ func validateResolvedInputHint(fieldType schemapb.DataType, nestedPath []string,
 		if hint == schemapb.DataType_None {
 			return nil
 		}
-		fieldArrowType, fieldErr := ToArrowType(fieldType)
-		hintArrowType, hintErr := ToArrowType(hint)
-		if fieldErr != nil || hintErr != nil || !arrow.TypeEqual(fieldArrowType, hintArrowType) {
+		fieldArrowType, fieldErr := searchInputArrowType(fieldType)
+		hintArrowType, hintErr := searchInputArrowType(hint)
+		// Vector types share an Arrow binary representation but have distinct encodings.
+		if fieldErr != nil || hintErr != nil || !arrow.TypeEqual(fieldArrowType, hintArrowType) ||
+			(typeutil.IsVectorType(fieldType) && fieldType != hint) {
 			return merr.WrapErrParameterInvalidMsg(
 				"data type hint %s is incompatible with schema field type %s", hint.String(), fieldType.String())
 		}
@@ -403,7 +444,7 @@ func ValidateMaterializedInput(df *DataFrame, input ResolvedChainInput) error {
 	if input.DataType == schemapb.DataType_JSON {
 		expectedType = input.DataTypeHint
 	}
-	expectedArrowType, err := ToArrowType(expectedType)
+	expectedArrowType, err := searchInputArrowType(expectedType)
 	if err != nil {
 		return merr.Wrapf(err, "materialized input %q", name)
 	}

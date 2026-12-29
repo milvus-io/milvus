@@ -4042,7 +4042,7 @@ func getHybridSearchTask(collName string, data [][]string, outputFields []string
 		},
 	}
 	funcScoreSchema := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{functionSchema}}
-	rerankMeta, err := newRerankMeta(schema, funcScoreSchema)
+	rerankMeta, err := newRerankMeta(mustNewSchemaInfo(schema), funcScoreSchema)
 	if err != nil {
 		panic(err)
 	}

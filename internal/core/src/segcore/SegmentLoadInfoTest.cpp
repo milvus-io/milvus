@@ -4649,7 +4649,12 @@ TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
     }
 }
 
-TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
+TEST_F(SegmentLoadInfoTest, IndexedBM25KeepsOnlyItsTFProjectionCold) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto reset = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
     const auto ordinary =
         schema_->AddDebugField("ordinary_sparse",
                                DataType::VECTOR_SPARSE_U32_F32,
@@ -4667,8 +4672,8 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     function->add_output_field_ids(sparse.get());
     schema_ = Schema::ParseFrom(collection);
     const auto fields = LoadFieldsFor(schema_);
-    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}},
-                                         {{ordinary.get()}, {"/cg/ordinary"}}});
+    const auto group =
+        MakeColumnGroups({{{sparse.get(), ordinary.get()}, {"/cg/mixed"}}});
     auto proto = MakeManifestProto("/manifest/new");
     auto* index = proto.add_index_infos();
     index->set_fieldid(sparse.get());
@@ -4699,11 +4704,28 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     auto with_index = empty.ComputeDiff(indexed, fields);
     EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
                                          sparse.get()));
-    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_lazyload,
-                                         sparse.get()));
-
+    ASSERT_EQ(with_index.column_groups_to_lazyload.size(), 1);
+    EXPECT_EQ(with_index.column_groups_to_lazyload.front().field_ids,
+              std::vector<FieldId>{sparse});
     EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
                                         ordinary.get()));
+
+    const auto built = unbuilt.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(ColumnGroupFieldPresent(built.column_groups_to_lazyreplace,
+                                        sparse.get()));
+    EXPECT_FALSE(built.field_data_to_drop.contains(sparse));
+    EXPECT_FALSE(indexed.ComputeDiff(indexed, fields).HasColumnGroupActions());
+
+    const auto selected = std::make_shared<const SealedFieldLayout>(
+        schema_, LoadScope({ordinary.get()}, {ordinary.get()}));
+    SegmentLoadInfo partial(proto, selected);
+    partial.SetColumnGroupsForTesting(group);
+    const auto restricted = indexed.ComputeDiff(partial, selected);
+    EXPECT_TRUE(restricted.field_data_to_drop.contains(sparse));
+    EXPECT_FALSE(partial.HasPersistedIndex(sparse));
+    EXPECT_TRUE(ColumnGroupFieldPresent(
+        partial.ComputeDiff(indexed, fields).column_groups_to_lazyload,
+        sparse.get()));
 
     // Prepared diffs must keep the source function identity across schema changes.
     auto ordinary_schema = collection;
@@ -4742,8 +4764,21 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
         built_proto.mutable_index_infos(0)->add_index_file_paths("/idx/sparse");
         SegmentLoadInfo built(built_proto, fields);
         const auto diff = raw.ComputeDiff(built, fields);
-        EXPECT_EQ(diff.field_data_to_drop.contains(sparse), !shared);
+        EXPECT_FALSE(diff.field_data_to_drop.contains(sparse));
         EXPECT_FALSE(diff.field_data_to_drop.contains(ordinary));
+        ASSERT_EQ(diff.binlogs_to_replace.size(), 1);
+        EXPECT_EQ(diff.binlogs_to_replace.front().first,
+                  std::vector<FieldId>{sparse});
+        const auto removed = built.ComputeDiff(raw, fields);
+        ASSERT_EQ(removed.binlogs_to_replace.size(), 1);
+        EXPECT_EQ(removed.binlogs_to_replace.front().first,
+                  std::vector<FieldId>{sparse});
+        const auto initial = built.GetLoadDiff(fields);
+        EXPECT_EQ(initial.binlogs_to_load.size(), shared ? 2 : 1);
+        for (const auto& [ids, log] : initial.binlogs_to_load) {
+            EXPECT_EQ(ids.size(), 1);
+            EXPECT_EQ(log.fieldid(), 7);
+        }
     }
 }
 

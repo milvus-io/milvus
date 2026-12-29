@@ -40,6 +40,15 @@ func (m *functionChainRerankMeta) GetInputPlan() *chain.DataFrameInputPlan {
 	return m.inputPlan
 }
 
+func (m *functionChainRerankMeta) hasExplicitLimit() bool {
+	for i := range m.repr.Operators {
+		if m.repr.Operators[i].Type == chaintypes.OpTypeLimit {
+			return true
+		}
+	}
+	return false
+}
+
 func hasFunctionRerank(request *milvuspb.SearchRequest) bool {
 	return request.GetFunctionScore() != nil || len(request.GetFunctionChains()) > 0
 }
@@ -70,7 +79,7 @@ func selectHybridRerankMeta(request *milvuspb.SearchRequest, schema *schemaInfo)
 					"function_score cannot be used with function_chains in sub-search[%d]", index)
 			}
 		}
-		return newRerankMeta(schema.CollectionSchema, request.GetFunctionScore())
+		return newRerankMeta(schema, request.GetFunctionScore())
 	}
 	return newRerankMetaFromLegacy(request.GetSearchParams()), nil
 }
@@ -201,7 +210,7 @@ func parseL2FunctionChain(chains []*schemapb.FunctionChain) (*schemapb.FunctionC
 		if err != nil {
 			return nil, nil, merr.Wrapf(err, "function chain[%d]", i)
 		}
-		if err := validateL2RerankSystemOutputs(r); err != nil {
+		if err := validateL2RerankOperators(r); err != nil {
 			return nil, nil, merr.Wrapf(err, "function chain[%d]", i)
 		}
 		chainPB = pb
@@ -257,11 +266,21 @@ func planL2FunctionChainInputs(repr *chain.ChainRepr, schema *schemaInfo) (*chai
 	return chain.CompileDataFrameInputPlan(repr, schema.CollectionSchema)
 }
 
-func validateL2RerankSystemOutputs(repr *chain.ChainRepr) error {
+func validateL2RerankOperators(repr *chain.ChainRepr) error {
 	if repr == nil {
 		return merr.WrapErrParameterInvalidMsg("function chain repr is nil")
 	}
+	var hasMMR, hasGroupBy bool
 	for opIdx, op := range repr.Operators {
+		switch op.Type {
+		case chaintypes.OpTypeMMR:
+			if hasMMR {
+				return merr.WrapErrParameterInvalidMsg("mmr may appear only once in a rerank chain")
+			}
+			hasMMR = true
+		case chaintypes.OpTypeGroupBy:
+			hasGroupBy = true
+		}
 		for _, output := range op.Outputs {
 			if !chain.IsFunctionChainSystemName(output) {
 				continue
@@ -270,6 +289,9 @@ func validateL2RerankSystemOutputs(repr *chain.ChainRepr) error {
 				return merr.Wrapf(err, "op[%d] output %q", opIdx, output)
 			}
 		}
+	}
+	if hasMMR && hasGroupBy {
+		return merr.WrapErrParameterInvalidMsg("mmr: cannot be combined with group_by")
 	}
 	return nil
 }

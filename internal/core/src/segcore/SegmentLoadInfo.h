@@ -775,6 +775,14 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    // An inverted BM25 index cannot reconstruct a document's term frequencies.
+    // Keep the stored sparse rows as a cold projection for physical hit reads.
+    [[nodiscard]] bool
+    HasIndexedBM25Output(FieldId id, const SealedFieldLayoutPtr& fields) const {
+        return HasPersistedIndex(id) && fields->IsBM25FunctionOutput(id) &&
+               !FieldIndexHasRawData(id);
+    }
+
     [[nodiscard]] bool
     ShouldEagerLoadManifestField(FieldId field_id,
                                  const SealedFieldLayoutPtr& fields,
@@ -782,7 +790,7 @@ class SegmentLoadInfo {
         return field_id.get() < START_USER_FIELDID ||
                (fields->ShouldLoadField(field_id) &&
                 (prefer_field_data ||
-                 !IndexSkipsRawFieldData(field_id, fields)));
+                 !IndexSkipsEagerFieldData(field_id, fields)));
     }
 
     [[nodiscard]] bool
@@ -1409,11 +1417,10 @@ class SegmentLoadInfo {
     BuildCache(const SealedFieldLayoutPtr& fields);
 
     bool
-    IndexSkipsRawFieldData(FieldId field_id,
-                           const SealedFieldLayoutPtr& fields) const {
+    IndexSkipsEagerFieldData(FieldId field_id,
+                             const SealedFieldLayoutPtr& fields) const {
         return FieldIndexHasRawData(field_id) ||
-               (field_index_id_cache_.count(field_id) != 0 &&
-                fields->IsBM25FunctionOutput(field_id));
+               HasIndexedBM25Output(field_id, fields);
     }
 
     void

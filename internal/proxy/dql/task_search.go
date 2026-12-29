@@ -148,6 +148,8 @@ type SearchTask struct {
 	// Rerank configuration metadata (nil means no rerank)
 	rerankMeta rerankMeta
 	rankParams *rankParams
+	// mmrPage is set for an ordinary search whose rerank chain contains MMR.
+	mmrPage *mmrPage
 
 	// Order by fields for sorting results
 	orderByFields []OrderByField
@@ -763,9 +765,17 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsTextType(field.GetDataType())
 	})
 
-	if t.rankParams, err = parseRankParams(t.request.GetSearchParams(), t.schema.CollectionSchema, t.largeTopKEnabled); err != nil {
+	if t.rankParams, err = parseRankParams(t.request.GetSearchParams(), t.schema.CollectionSchema, t.largeTopKEnabled, t.rerankMeta); err != nil {
 		log.Error(ctx, "parseRankParams failed", mlog.Err(err))
 		return err
+	}
+	hybridMMR := t.rankParams.mmrWindow > 0
+	if hybridMMR {
+		if len(t.rankParams.GetGroupByFieldIds()) > 0 {
+			return merr.WrapErrParameterInvalidMsg("mmr: cannot be combined with group_by")
+		}
+		// The ANN routes must see a fixed candidate count on every page.
+		t.SearchRequest.IsTopkReduce = false
 	}
 
 	// Parse order_by_fields from main search params
@@ -793,6 +803,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	}
 	t.needRequery = t.needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
 
+	rerankInputFieldIDs := queryNodeRerankFields(t.rerankMeta)
 	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
 	t.queryInfos = make([]*planpb.QueryInfo, len(t.request.GetSubReqs()))
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
@@ -835,10 +846,13 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			subReq.GetExprTemplateValues(),
 			membershipPreflightBudget,
 			planFunctionScore,
-			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
+			hybridMMR || planFunctionScore != nil || len(querynodeFunctionChains) > 0,
 		)
 		if err != nil {
 			return err
+		}
+		if hybridMMR && subIsIterator {
+			return merr.WrapErrParameterInvalidMsg("mmr is not supported with search iterator")
 		}
 		if queryInfo.GetSearchIteratorV2Info() != nil {
 			return merr.WrapErrParameterInvalid("", "",
@@ -955,10 +969,6 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			internalSubReq.PartitionIDs = t.GetPartitionIDs()
 		}
 
-		var rerankInputFieldIDs []int64
-		if t.rerankMeta != nil {
-			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
-		}
 		if t.needRequery {
 			plan.OutputFieldIds = rerankInputFieldIDs
 		} else {
@@ -1087,6 +1097,9 @@ func (t *SearchTask) validateHybridArrayOfVectorGroupBy() error {
 
 func (t *SearchTask) fillResult() {
 	limit := t.GetTopk() - t.GetOffset()
+	if t.mmrPage != nil {
+		limit = t.mmrPage.expectedRows()
+	}
 	resultSizeInsufficient := false
 	if t.aggCtx == nil {
 		for _, topk := range t.result.Results.Topks {
@@ -1216,7 +1229,8 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg("L1 function chain is not supported with search_aggregation")
 		}
 	} else if t.request.FunctionScore != nil {
-		t.rerankMeta, err = newRerankMeta(t.schema.CollectionSchema, t.request.FunctionScore)
+		score := withDefaultMMRInput(t.request.FunctionScore, t.schema.CollectionSchema, queryInfo.GetQueryFieldId())
+		t.rerankMeta, err = newRerankMeta(t.schema, score)
 		if err != nil {
 			return err
 		}
@@ -1240,6 +1254,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 
 	t.isIterator = isIterator
 	t.Offset = offset
+	if err := t.initMMRPage(queryInfo, offset); err != nil {
+		return err
+	}
 	if t.aggCtx != nil {
 		if t.isIterator {
 			return merr.WrapErrParameterInvalidMsg("search iterator is not supported with search_aggregation")
@@ -1285,8 +1302,8 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 
 	if t.aggCtx != nil {
 		t.needRequery = false
-	} else if t.usesOrderByPipeline() {
-		// ORDER BY reads sort keys for all candidates before applying offset.
+	} else if t.mmrPage != nil || t.usesOrderByPipeline() {
+		// Reranking and ordering need the physical locations of the winning hits.
 		t.needRequery = true
 	} else {
 		allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
@@ -1308,10 +1325,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
 		}
 	}
-	var rerankInputFieldIDs []int64
-	if t.rerankMeta != nil {
-		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
-	}
+	rerankInputFieldIDs := queryNodeRerankFields(t.rerankMeta)
 	if t.needRequery {
 		plan.OutputFieldIds = rerankInputFieldIDs
 	} else {
@@ -1529,7 +1543,8 @@ func (t *SearchTask) tryGeneratePlan(
 		}
 		annsFieldName = vecFields[0].Name
 	}
-	searchInfo, err := parseSearchInfo(params, t.schema.CollectionSchema, t.rankParams, t.largeTopKEnabled)
+	fixedWindow := t.rankParams == nil && hasMMRRerank(t.request)
+	searchInfo, err := parseSearchInfoWithPaging(params, t.schema.CollectionSchema, t.rankParams, t.largeTopKEnabled, fixedWindow)
 	if err != nil {
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
 	}

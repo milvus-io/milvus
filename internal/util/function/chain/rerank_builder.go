@@ -21,6 +21,7 @@ package chain
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // =============================================================================
@@ -45,6 +47,7 @@ const (
 	ModelRerankerName    = "model"
 	RRFRerankerName      = "rrf"
 	WeightedRerankerName = "weighted"
+	MMRRerankerName      = "mmr"
 
 	// Parameter keys
 	rerankerKey  = "reranker"
@@ -83,6 +86,19 @@ type SearchParams struct {
 	RoundDecimal int64
 
 	ScoresRewritten []bool
+
+	// A boost on the only hybrid route changes the score scale while
+	// preserving the metric direction. It is absent from the top-level score.
+	SubSearchBoosted bool
+
+	// AnnsFields are the vector fields of the ANN searches, in the same order
+	// as the search metrics. MMR uses them to resolve the default similarity.
+	AnnsFields []string
+	// PreparedMMR holds the options validated before ANN retrieval.
+	PreparedMMR *MMRConfig
+	// MMRIndexMetric resolves the input field's index metric when no ANN
+	// result supplies it.
+	MMRIndexMetric func(*schemapb.FieldSchema) (string, error)
 
 	// Grouping parameters
 	GroupByField string      // Field to group by (empty means no grouping)
@@ -130,6 +146,30 @@ func (sp *SearchParams) HasGrouping() bool {
 // BuildRerankChain
 // =============================================================================
 
+// SplitRerankFunctions identifies the proxy stages for both input planning and
+// execution. Boost runs on QueryNode, independently of where it appears.
+func SplitRerankFunctions(score *schemapb.FunctionScore) (upstream, mmr *schemapb.FunctionSchema, err error) {
+	for _, f := range score.GetFunctions() {
+		name := rerank.GetRerankName(f)
+		if name == rerank.BoostName {
+			continue
+		}
+		if mmr != nil {
+			return nil, nil, merr.WrapErrParameterInvalidMsg(
+				"rerank_builder: mmr must be the last rerank function and may appear only once")
+		}
+		switch {
+		case name == MMRRerankerName:
+			mmr = f
+		case upstream != nil:
+			return nil, nil, merr.WrapErrParameterInvalidMsg("rerank_builder: currently only supports one rerank function")
+		default:
+			upstream = f
+		}
+	}
+	return upstream, mmr, nil
+}
+
 // BuildRerankChain builds a FuncChain for reranking from FunctionScore schema.
 func BuildRerankChain(
 	collSchema *schemapb.CollectionSchema,
@@ -142,25 +182,21 @@ func BuildRerankChain(
 		return nil, merr.WrapErrParameterInvalidMsg("rerank_builder: no rerank functions specified")
 	}
 
-	// Filter out boost functions — boost is pushed down to QueryNode, proxy doesn't handle it
-	var proxyFunctions []*schemapb.FunctionSchema
-	for _, f := range funcScoreSchema.Functions {
-		if rerank.GetRerankName(f) != rerank.BoostName {
-			proxyFunctions = append(proxyFunctions, f)
+	upstream, mmr, err := SplitRerankFunctions(funcScoreSchema)
+	if err != nil || (upstream == nil && mmr == nil) {
+		return nil, err
+	}
+	if mmr != nil {
+		// Only a standalone MMR receives raw ANN scores. A QueryNode boost
+		// can move scores outside the metric range, even with one ANN route.
+		rawMetric := ""
+		if len(funcScoreSchema.Functions) == 1 && len(searchMetrics) == 1 &&
+			!searchParams.SubSearchBoosted && !isScoreRewritten(searchParams.ScoresRewritten, 0) {
+			rawMetric = searchMetrics[0]
 		}
+		return buildMMRRerankChain(collSchema, upstream, mmr, searchMetrics, rawMetric, searchParams, alloc)
 	}
-
-	// All functions are boost, proxy has nothing to rerank
-	if len(proxyFunctions) == 0 {
-		return nil, nil
-	}
-
-	// Currently only support single proxy rerank function
-	if len(proxyFunctions) > 1 {
-		return nil, merr.WrapErrParameterInvalidMsg("rerank_builder: currently only supports one rerank function")
-	}
-
-	return buildRerankChainInternal(collSchema, proxyFunctions[0], searchMetrics, searchParams, alloc)
+	return buildRerankChainInternal(collSchema, upstream, searchMetrics, searchParams, alloc)
 }
 
 // BuildRerankChainWithLegacy builds a FuncChain from legacy rank parameters.
@@ -279,9 +315,25 @@ func buildRerankChainInternal(
 	searchParams *SearchParams,
 	alloc memory.Allocator,
 ) (*FuncChain, error) {
+	fc, sortDescending, err := buildRerankBody(collSchema, funcSchema, searchMetrics, searchParams, alloc)
+	if err != nil {
+		return nil, err
+	}
+	return appendRerankTail(fc, sortDescending, searchParams)
+}
+
+// buildRerankBody builds the reranker-specific part of the chain (merge and
+// scoring) and returns the direction of the resulting $score.
+func buildRerankBody(
+	collSchema *schemapb.CollectionSchema,
+	funcSchema *schemapb.FunctionSchema,
+	searchMetrics []string,
+	searchParams *SearchParams,
+	alloc memory.Allocator,
+) (*FuncChain, bool, error) {
 	rerankerName := rerank.GetRerankName(funcSchema)
 	if rerankerName == "" {
-		return nil, merr.WrapErrParameterMissingMsg("rerank_builder: reranker name not specified")
+		return nil, false, merr.WrapErrParameterMissingMsg("rerank_builder: reranker name not specified")
 	}
 
 	if alloc == nil {
@@ -297,30 +349,34 @@ func buildRerankChainInternal(
 	switch rerankerName {
 	case RRFRerankerName:
 		if err := buildRRFChain(fc, funcSchema, searchMetrics); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 	case WeightedRerankerName:
 		var err error
 		sortDescending, err = buildWeightedChain(fc, funcSchema, searchMetrics, searchParams.ScoresRewritten)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 	case DecayRerankerName:
 		if err := buildDecayChain(fc, collSchema, funcSchema, searchMetrics); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 	case ModelRerankerName:
 		if err := buildModelChain(fc, collSchema, funcSchema, searchMetrics, searchParams); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 	default:
-		return nil, merr.WrapErrParameterInvalidMsg("rerank_builder: unsupported reranker %s", rerankerName)
+		return nil, false, merr.WrapErrParameterInvalidMsg("rerank_builder: unsupported reranker %s", rerankerName)
 	}
+	return fc, sortDescending, nil
+}
 
+// appendRerankTail adds the shared grouping or sort+limit tail and rounding.
+func appendRerankTail(fc *FuncChain, sortDescending bool, searchParams *SearchParams) (*FuncChain, error) {
 	// Add grouping or sort+limit
 	if searchParams.HasGrouping() {
 		// Use GroupBy for grouping search
@@ -348,7 +404,11 @@ func buildRerankChainInternal(
 		}
 	}
 
-	// Apply score rounding after sort/limit (rounding should not affect ordering)
+	return appendRounding(fc, searchParams)
+}
+
+// appendRounding rounds $score after ordering (rounding must not affect order).
+func appendRounding(fc *FuncChain, searchParams *SearchParams) (*FuncChain, error) {
 	if searchParams.RoundDecimal >= 0 {
 		roundExpr, err := expr.NewRoundDecimalExpr(searchParams.RoundDecimal)
 		if err != nil {
@@ -358,7 +418,6 @@ func buildRerankChainInternal(
 			[]string{types.ScoreFieldName},
 			[]string{types.ScoreFieldName})
 	}
-
 	return fc, nil
 }
 
@@ -397,7 +456,7 @@ func parseRRFK(funcSchema *schemapb.FunctionSchema) (float64, error) {
 			if err != nil {
 				return 0, merr.WrapErrParameterInvalidMsg("%s is not a number", param.Value)
 			}
-			if k <= 0 || k >= 16384 {
+			if !isFiniteFloat64(k) || k <= 0 || k >= 16384 {
 				return 0, merr.WrapErrParameterInvalidMsg("The rank params k should be in range (0, %d)", 16384)
 			}
 			return k, nil
@@ -409,12 +468,17 @@ func parseRRFK(funcSchema *schemapb.FunctionSchema) (float64, error) {
 func parseRRFWeights(funcSchema *schemapb.FunctionSchema) ([]float64, bool, error) {
 	for _, param := range funcSchema.Params {
 		if strings.ToLower(param.Key) == weightsKey {
-			weights, err := parseRRFWeightArray(param.Value)
+			weights, err := parseWeightArray(param.Value)
 			if err != nil {
 				return nil, false, err
 			}
 			if len(weights) == 0 {
 				return nil, false, merr.WrapErrParameterInvalidMsg("rerank_builder: rrf weights parameter must be a non-empty array")
+			}
+			for _, weight := range weights {
+				if weight < 0 || weight > 1 {
+					return nil, false, merr.WrapErrParameterInvalidMsg("rank param weight should be in range [0, 1]")
+				}
 			}
 			return weights, true, nil
 		}
@@ -488,26 +552,19 @@ func parseWeights(value string) ([]float64, error) {
 	return weights, nil
 }
 
-// parseRRFWeightArray preserves the existing weighted-score parser while
-// enforcing that every optional RRF weight is an actual JSON number. In
-// particular, encoding/json otherwise decodes a null array element as zero.
-func parseRRFWeightArray(value string) ([]float64, error) {
-	var rawWeights []json.RawMessage
-	if err := json.Unmarshal([]byte(value), &rawWeights); err != nil {
+// RRF and MMR both require actual numbers. Decoding straight into []float64
+// would silently turn a null entry into a zero weight.
+func parseWeightArray(value string) ([]float64, error) {
+	var values []*float64
+	if err := json.Unmarshal([]byte(value), &values); err != nil {
 		return nil, merr.WrapErrParameterInvalidMsg("failed to parse weights: %v", err)
 	}
-	weights := make([]float64, len(rawWeights))
-	for index, rawWeight := range rawWeights {
-		if string(rawWeight) == "null" {
-			return nil, merr.WrapErrParameterInvalidMsg("failed to parse weights: weight at index %d must be a number", index)
+	weights := make([]float64, len(values))
+	for i, v := range values {
+		if v == nil {
+			return nil, merr.WrapErrParameterInvalidMsg("failed to parse weights: weight at index %d must be a number", i)
 		}
-		if err := json.Unmarshal(rawWeight, &weights[index]); err != nil {
-			return nil, merr.WrapErrParameterInvalidMsg("failed to parse weights: weight at index %d must be a number", index)
-		}
-		weight := weights[index]
-		if weight < 0 || weight > 1 {
-			return nil, merr.WrapErrParameterInvalidMsg("rank param weight should be in range [0, 1]")
-		}
+		weights[i] = *v
 	}
 	return weights, nil
 }
@@ -745,30 +802,21 @@ func validateVarcharInputField(collSchema *schemapb.CollectionSchema, fieldName 
 	return merr.WrapErrParameterInvalidMsg("rerank_builder: input field %s not found in collection schema", fieldName)
 }
 
-// GetInputFieldNamesFromFuncScore returns input field names from a FunctionScore schema.
-// RRF/Weighted have no input fields; Decay has input fields from InputFieldNames.
+// GetInputFieldNamesFromFuncScore returns the inputs of both proxy stages.
 func GetInputFieldNamesFromFuncScore(funcScore *schemapb.FunctionScore) []string {
-	if funcScore == nil || len(funcScore.Functions) == 0 {
+	upstream, mmr, err := SplitRerankFunctions(funcScore)
+	if err != nil {
 		return nil
 	}
-	funcSchema := funcScore.Functions[0]
-	return funcSchema.GetInputFieldNames()
+	return slices.Concat(upstream.GetInputFieldNames(), mmr.GetInputFieldNames())
 }
 
-// GetInputFieldIDsFromSchema resolves input field IDs from the collection schema using the function score's input field names.
+// GetInputFieldIDsFromSchema resolves the input fields, including struct subfields.
 func GetInputFieldIDsFromSchema(collSchema *schemapb.CollectionSchema, funcScore *schemapb.FunctionScore) []int64 {
-	names := GetInputFieldNamesFromFuncScore(funcScore)
-	if len(names) == 0 {
-		return nil
-	}
-	nameToID := make(map[string]int64, len(collSchema.GetFields()))
-	for _, field := range collSchema.GetFields() {
-		nameToID[field.GetName()] = field.GetFieldID()
-	}
-	ids := make([]int64, 0, len(names))
-	for _, name := range names {
-		if id, ok := nameToID[name]; ok {
-			ids = append(ids, id)
+	var ids []int64
+	for _, name := range GetInputFieldNamesFromFuncScore(funcScore) {
+		if field := typeutil.GetFieldByName(collSchema, name); field != nil {
+			ids = append(ids, field.GetFieldID())
 		}
 	}
 	return ids

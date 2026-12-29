@@ -11,6 +11,7 @@
 
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -211,10 +212,17 @@ ChunkTranslator::get_cells_async(
             if (!use_mmap_) {
                 chunk = create_chunk(field_meta_, arrays);
             } else {
-                const auto filepath =
-                    std::filesystem::path(mmap_dir_path_) /
-                    fmt::format(
-                        "seg_{}_fid_{}_{}", segment_id_, field_id_, cid);
+                // A previous load of this cell may still be mapped by a
+                // pinned snapshot. Give each writer its own backing file.
+                static std::atomic<uint64_t> mmap_generation{0};
+                const auto gen =
+                    mmap_generation.fetch_add(1, std::memory_order_relaxed);
+                const auto filepath = std::filesystem::path(mmap_dir_path_) /
+                                      fmt::format("seg_{}_fid_{}_{}_{}",
+                                                  segment_id_,
+                                                  field_id_,
+                                                  cid,
+                                                  gen);
                 std::filesystem::create_directories(
                     std::filesystem::path(mmap_dir_path_));
                 LOG_INFO("segment {} mmaping field {} chunk {} to path {}",
