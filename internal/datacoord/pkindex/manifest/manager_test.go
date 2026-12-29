@@ -173,8 +173,8 @@ func TestFirstFlushCreatesVersion1(t *testing.T) {
 }
 
 func TestManifestCodecVersionSetOnFlushAndPreservedAcrossCompaction(t *testing.T) {
-	// Legacy manifest with CodecVersion=0 upgrades to CurrentVersion on flush.
-	legacy := &pkindexpb.Manifest{
+	// Unversioned manifest with CodecVersion=0 is rejected rather than upgraded in place.
+	unversioned := &pkindexpb.Manifest{
 		CollectionId:       1,
 		IndexId:            testIndexID,
 		Vchannel:           vch,
@@ -184,7 +184,17 @@ func TestManifestCodecVersionSetOnFlushAndPreservedAcrossCompaction(t *testing.T
 		SstBasePath:        "files/pk_index/1/2/p_1v0/sst",
 		Ssts:               []*pkindexpb.SSTRef{{Id: 1}},
 	}
-	flushed, err := applyFlush(legacy, flush(1, 20, 2), legacy.GetSstBasePath(), 0)
+	_, err := applyFlush(unversioned, flush(1, 20, 2), unversioned.GetSstBasePath(), 0)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrUnsupportedCodecVersion), "got %v", err)
+
+	// First flush on nil manifest sets CodecVersion=CurrentVersion, and subsequent flushes preserve it.
+	created, err := applyFlush(nil, flush(1, 10, 1), "files/pk_index/1/2/p_1v0/sst", 0)
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	assert.Equal(t, codec.CurrentVersion, created.GetCodecVersion())
+
+	flushed, err := applyFlush(created, flush(1, 20, 2), created.GetSstBasePath(), 0)
 	require.NoError(t, err)
 	require.NotNil(t, flushed)
 	assert.Equal(t, codec.CurrentVersion, flushed.GetCodecVersion())
@@ -207,43 +217,53 @@ func TestManifestCodecVersionSetOnFlushAndPreservedAcrossCompaction(t *testing.T
 }
 
 func TestCommitFlushRejectsUnsupportedCodecVersionWithoutMutatingStore(t *testing.T) {
-	ctx := context.Background()
-	m, p, s := assigned(t, 1)
+	for _, tc := range []struct {
+		name         string
+		codecVersion uint32
+	}{
+		{name: "unversioned_zero", codecVersion: 0},
+		{name: "future_version", codecVersion: codec.CurrentVersion + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			m, p, s := assigned(t, 1)
 
-	// Seed a manifest whose codec_version is newer than this binary supports.
-	future := &pkindexpb.Manifest{
-		CollectionId:       1,
-		IndexId:            testIndexID,
-		Vchannel:           vch,
-		Version:            1,
-		LastFlushTerm:      1,
-		CheckpointTimeTick: 10,
-		SstBasePath:        pkindex.SSTBasePath(testRoot, 1, testIndexID, vch),
-		Ssts:               []*pkindexpb.SSTRef{{Id: 1}},
-		CodecVersion:       codec.CurrentVersion + 1,
+			// Seed a manifest whose codec_version is unsupported by this binary.
+			unsupported := &pkindexpb.Manifest{
+				CollectionId:       1,
+				IndexId:            testIndexID,
+				Vchannel:           vch,
+				Version:            1,
+				LastFlushTerm:      1,
+				CheckpointTimeTick: 10,
+				SstBasePath:        pkindex.SSTBasePath(testRoot, 1, testIndexID, vch),
+				Ssts:               []*pkindexpb.SSTRef{{Id: 1}},
+				CodecVersion:       tc.codecVersion,
+			}
+			bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), 1, "x")
+			rawBody, err := marshal.Marshal(unsupported)
+			require.NoError(t, err)
+			require.NoError(t, s.Write(ctx, bodyKey, rawBody))
+			ptrRaw, err := marshal.Marshal(&pkindexpb.ManifestPointer{
+				Version: 1,
+				BodyKey: bodyKey,
+			})
+			require.NoError(t, err)
+			require.NoError(t, p.Save(ctx, map[string]string{PointerKey(1, testIndexID, vch): string(ptrRaw)}))
+
+			_, err = m.CommitFlush(ctx, flush(1, 20, 2))
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrUnsupportedCodecVersion), "got %v", err)
+
+			// Verify etcd pointer and manifest were not mutated.
+			got, found, err := get(ctx, m, 1, vch)
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, int64(1), got.GetVersion())
+			assert.Equal(t, tc.codecVersion, got.GetCodecVersion())
+			assert.Equal(t, []int64{1}, sstIDs(got))
+		})
 	}
-	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), 1, "x")
-	rawBody, err := marshal.Marshal(future)
-	require.NoError(t, err)
-	require.NoError(t, s.Write(ctx, bodyKey, rawBody))
-	ptrRaw, err := marshal.Marshal(&pkindexpb.ManifestPointer{
-		Version: 1,
-		BodyKey: bodyKey,
-	})
-	require.NoError(t, err)
-	require.NoError(t, p.Save(ctx, map[string]string{PointerKey(1, testIndexID, vch): string(ptrRaw)}))
-
-	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrUnsupportedCodecVersion), "got %v", err)
-
-	// Verify etcd pointer and manifest were not mutated.
-	got, found, err := get(ctx, m, 1, vch)
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, int64(1), got.GetVersion())
-	assert.Equal(t, codec.CurrentVersion+1, got.GetCodecVersion())
-	assert.Equal(t, []int64{1}, sstIDs(got))
 }
 
 func TestFlushTermRules(t *testing.T) {
@@ -1223,7 +1243,7 @@ func TestStoreFailureClassification(t *testing.T) {
 }
 
 func TestFlushReclaimedSST(t *testing.T) {
-	base := &pkindexpb.Manifest{Version: 2, CheckpointTimeTick: 10, LastFlushTerm: 1, Ssts: ssts(3)}
+	base := &pkindexpb.Manifest{Version: 2, CheckpointTimeTick: 10, LastFlushTerm: 1, CodecVersion: codec.CurrentVersion, Ssts: ssts(3)}
 
 	_, err := applyFlush(base, editFlush(1, 20, 9, 5), "b", 5)
 	assert.True(t, errors.Is(err, ErrSSTReclaimed), "%v", err)

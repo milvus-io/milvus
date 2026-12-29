@@ -31,14 +31,15 @@ import (
 //   - valueKindTombstone (0x00): [0x00]
 //   - valueKindPKEntry   (0x01): [0x01][PartitionID 8B BE] (9 bytes)
 //
-// Version 0 (proto3 default / unspecified) is accepted as version 1 when
-// reading pre-versioning manifests.
+// Version 0 (proto3 default / unversioned pre-release manifest) is unsupported
+// and rejected by IsSupportedVersion.
 const CurrentVersion uint32 = 1
 
 // IsSupportedVersion reports whether a Manifest.codec_version value can be
-// decoded by this binary. Version 0 (unspecified/legacy) is accepted as v1.
+// decoded by this binary. Valid manifests carry version in [1, CurrentVersion];
+// version 0 (unversioned) and future versions (> CurrentVersion) are rejected.
 func IsSupportedVersion(v uint32) bool {
-	return v <= CurrentVersion
+	return v >= 1 && v <= CurrentVersion
 }
 
 // valueKind is the first byte of a stored value and selects its layout:

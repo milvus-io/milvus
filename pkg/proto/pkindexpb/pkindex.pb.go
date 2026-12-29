@@ -120,9 +120,9 @@ type Manifest struct {
 	// The ID of the primary key index.
 	IndexId int64 `protobuf:"varint,8,opt,name=index_id,json=indexId,proto3" json:"index_id,omitempty"`
 	// Format version of the key/value encoding stored in the SSTs of this
-	// manifest. 0 means legacy/unspecified (treated as v1 when reading
-	// pre-versioning manifests). Newly created and flushed manifests set
-	// codec_version = 1 (valueKindPKEntry = [0x01][PartitionID 8B BE]).
+	// manifest. Valid manifests carry codec_version >= 1; 0 (unversioned) and
+	// versions newer than this binary supports are rejected.
+	// codec_version = 1 encodes valueKindPKEntry as [0x01][PartitionID 8B BE].
 	CodecVersion uint32 `protobuf:"varint,9,opt,name=codec_version,json=codecVersion,proto3" json:"codec_version,omitempty"`
 }
 

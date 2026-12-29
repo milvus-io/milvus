@@ -2338,6 +2338,7 @@ func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
 				Version:            2,
 				SSTBasePath:        basePath,
 				CheckpointTimeTick: 1,
+				CodecVersion:       codec.CurrentVersion,
 				SSTs:               []sst.Info{sstLocal},
 			},
 			LastFlushTerm: ch.info.Term,
@@ -2435,29 +2436,39 @@ func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
 }
 
 func TestManifestRefreshSkipsUnsupportedCodecVersion(t *testing.T) {
-	ctx := context.Background()
-	env := newTestEnv(t, syncScheduler{})
-	ch := env.channel(0)
-	idx := env.add(ch, "v0")
+	for _, tc := range []struct {
+		name         string
+		codecVersion uint32
+	}{
+		{name: "unversioned_zero", codecVersion: 0},
+		{name: "future_version", codecVersion: codec.CurrentVersion + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newTestEnv(t, syncScheduler{})
+			ch := env.channel(0)
+			idx := env.add(ch, "v0")
 
-	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
-	ch.ObserveTimeTick(1, WALTailSnapshot{})
-	ch.step(farFuture)
-	require.EqualValues(t, 1, idx.sstStore.version())
+			require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+			ch.ObserveTimeTick(1, WALTailSnapshot{})
+			ch.step(farFuture)
+			require.EqualValues(t, 1, idx.sstStore.version())
 
-	v1 := env.client.manifest("v0")
-	env.client.SetManifest("v0", &FakeManifest{
-		View: ManifestView{
-			Version:            2,
-			SSTBasePath:        v1.SSTBasePath,
-			CheckpointTimeTick: v1.CheckpointTimeTick,
-			CodecVersion:       codec.CurrentVersion + 1,
-			SSTs:               v1.SSTs,
-		},
-		LastFlushTerm: 1,
-	})
+			v1 := env.client.manifest("v0")
+			env.client.SetRawManifest("v0", &FakeManifest{
+				View: ManifestView{
+					Version:            2,
+					SSTBasePath:        v1.SSTBasePath,
+					CheckpointTimeTick: v1.CheckpointTimeTick,
+					CodecVersion:       tc.codecVersion,
+					SSTs:               v1.SSTs,
+				},
+				LastFlushTerm: 1,
+			})
 
-	ch.refreshManifests(ctx)
-	assert.EqualValues(t, 1, idx.sstStore.version(), "unsupported codec version must not be installed")
-	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+			ch.refreshManifests(ctx)
+			assert.EqualValues(t, 1, idx.sstStore.version(), "unsupported codec version must not be installed")
+			assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+		})
+	}
 }

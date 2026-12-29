@@ -81,7 +81,7 @@ func TestValueGoldenBytes(t *testing.T) {
 
 func TestCodecVersionSupport(t *testing.T) {
 	assert.Equal(t, uint32(1), CurrentVersion)
-	assert.True(t, IsSupportedVersion(0), "legacy/unspecified version 0 is accepted as v1")
+	assert.False(t, IsSupportedVersion(0), "unversioned/zero codec version must be rejected")
 	assert.True(t, IsSupportedVersion(CurrentVersion))
 	assert.False(t, IsSupportedVersion(CurrentVersion+1))
 }

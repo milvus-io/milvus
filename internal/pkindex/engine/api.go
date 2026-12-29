@@ -249,6 +249,9 @@ type Stats struct {
 	// FrozenL0Bytes is the on-disk byte size of L0 SST files across all frozen
 	// generations.
 	FrozenL0Bytes uint64
+	// StagedBytes is the on-disk byte size of staged SST files across all
+	// frozen generations (under staged-N/ directories awaiting commit).
+	StagedBytes uint64
 	// CommittedTables is the number of installed committed SSTs.
 	CommittedTables int
 	// CommittedRuns is the number of non-overlapping committed sorted runs.

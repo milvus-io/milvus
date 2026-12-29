@@ -293,7 +293,7 @@ A generation's directory disappears when it retires, so `StageFrozen` writes
 the generation out into a staging directory of its own. It flushes the
 memtable, then merges all entries of the generation in key order into one
 table. Each key keeps only its newest value, and tombstones are kept. Above a
-size cap (128 MiB) the output is split into several tables with disjoint key
+size cap (32 MiB) the output is split into several tables with disjoint key
 ranges. Each table is named by the ID allocated for it, and the order is
 recorded in a list, `STAGED`, written last. Each table file is synced before it
 is renamed into place, and the directory is synced before the list is written,

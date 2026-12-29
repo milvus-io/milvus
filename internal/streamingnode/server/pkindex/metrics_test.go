@@ -57,10 +57,12 @@ func TestHandoverMetricsOnSuccessAndFailure(t *testing.T) {
 	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverUploadedSSTsTotal.WithLabelValues(nodeID)), beforeUploads)
 	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverUploadedBytesTotal.WithLabelValues(nodeID)), beforeBytes)
 
-	// Gauges reflect dirty index, pending handover, and frozen generation.
+	// Gauges reflect dirty index, pending handover, frozen generation, and staged disk bytes.
 	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexDirtyIndexes.WithLabelValues(nodeID, ch.info.Name)))
 	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexPendingHandovers.WithLabelValues(nodeID, ch.info.Name)))
 	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexFrozenGenerations.WithLabelValues(nodeID, ch.info.Name)))
+	require.Positive(t, idx.eng.Stats().StagedBytes, "failed commit leaves staged SSTs on disk")
+	assert.GreaterOrEqual(t, testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name)), float64(idx.eng.Stats().StagedBytes))
 	// Before the first commit (lastAcked == 0), checkpoint lag must stay 0 rather than reporting a 1970 epoch delta.
 	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexCheckpointLagSeconds.WithLabelValues(nodeID, ch.info.Name)))
 
@@ -269,4 +271,45 @@ func TestPKIndexCacheMetricsConcurrentClose(t *testing.T) {
 	ch.updateMetrics()
 	mgr.updateCacheMetrics()
 	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID)))
+}
+
+func TestColdRecoveryUpdatesMetricsOnIdleChannel(t *testing.T) {
+	nodeID := paramtable.GetStringNodeID()
+
+	// Use an async scheduler so the recovery barrier returns BEFORE install finishes,
+	// reproducing an idle channel whose install completes after recovery with no
+	// further writes, persisted ticks, or manifest refreshes.
+	env := newTestEnv(t, asyncScheduler{})
+	ch := env.recoveredChannel(0, "v0")
+	idx := ch.get("v0")
+	require.NotNil(t, idx)
+
+	sstInfo := buildAndUploadCompactedSST(t, env.store, idx.sstStore.sstBasePath, 501, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}, {2, 20}})
+	idx.setCommitted(ManifestView{
+		Version:            1,
+		SSTBasePath:        idx.sstStore.sstBasePath,
+		CheckpointTimeTick: 100,
+		CodecVersion:       1,
+		SSTs:               []sst.Info{sstInfo},
+	})
+
+	// Before install completes, metrics are 0 (as published at recovery barrier).
+	ch.updateMetrics()
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name)))
+
+	// Run async installTask without injecting any subsequent write or ObserveTimeTick.
+	ch.Start()
+	env.mgr.cfg.Sched.Submit(&installTask{
+		idx:     idx,
+		onFatal: env.onFatal,
+		logger:  idx.logger,
+	})
+	waitReady(t, idx)
+
+	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+	assert.GreaterOrEqual(t, testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name)), float64(sstInfo.Size))
 }

@@ -310,7 +310,7 @@ var (
 
 	StreamingNodePKIndexLocalDiskBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
 		Name: "pkindex_local_disk_bytes",
-		Help: "Total local SST disk bytes (active, frozen, and committed) across vchannel primary key indexes on a pchannel",
+		Help: "Total local SST disk bytes (active, frozen, staged, and committed) across vchannel primary key indexes on a pchannel",
 	}, WALChannelLabelName)
 
 	StreamingNodePKIndexBlockCacheHitsTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{

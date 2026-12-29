@@ -99,7 +99,7 @@ var (
 	// collection may have deleted that SST. The edit did not take effect.
 	ErrSSTReclaimed = errors.New("sst ID is not above the reclaimed sst ID")
 	// ErrUnsupportedCodecVersion reports a manifest whose codec_version is
-	// newer than this binary supports.
+	// missing (0) or newer than this binary supports.
 	ErrUnsupportedCodecVersion = errors.New("unsupported primary key index codec version")
 )
 
@@ -634,8 +634,9 @@ type Compaction struct {
 // takes the collection and vchannel from the flush, sstBasePath, and
 // codec.CurrentVersion. It returns a new version when the checkpoint moves
 // forward: the new SSTs go in front of the SST list, the checkpoint is raised,
-// the flush term becomes the last flush term, and CodecVersion is populated
-// with codec.CurrentVersion when unset (0). A flush with no SSTs only moves the
+// and the flush term becomes the last flush term. Existing manifests with an
+// unsupported codec_version (including 0) are rejected with
+// ErrUnsupportedCodecVersion before mutating etcd. A flush with no SSTs only moves the
 // checkpoint. When the checkpoint does not move forward and the flush term
 // equals the last flush term, the flush is an applied retry and applyFlush
 // returns nil; it does not look at the SSTs of the flush. It returns
@@ -657,7 +658,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 		}
 	}
 	if !codec.IsSupportedVersion(base.GetCodecVersion()) {
-		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (max supported %d)",
+		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (supported 1..%d)",
 			base.GetVchannel(), base.GetCodecVersion(), codec.CurrentVersion)
 	}
 	if req.GetCheckpointTimeTick() <= base.GetCheckpointTimeTick() {
@@ -682,9 +683,6 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	next := nextVersion(base)
 	next.LastFlushTerm = req.GetPchannelTerm()
 	next.CheckpointTimeTick = req.GetCheckpointTimeTick()
-	if next.CodecVersion == 0 {
-		next.CodecVersion = codec.CurrentVersion
-	}
 	added := cloneSSTs(req.GetAddSsts())
 	for _, s := range added {
 		s.SortedRunId = 0 // a flush always creates L0 tables

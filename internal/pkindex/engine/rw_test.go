@@ -183,7 +183,7 @@ func TestCommittedPruneTreatsNilBoundsAsEmptyKey(t *testing.T) {
 
 	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{emptyTable, emptyKeyTable}))
 
-	c := e.cfg.Shared.cache
+	c := e.cfg.Shared.blockCache
 	before := c.Metrics()
 	assert.Nil(t, getOne(t, e, codec.EncodeVarcharPK("a")), "no table holds it")
 	after := c.Metrics()
@@ -203,7 +203,7 @@ func TestCommittedReadersShareNodeCache(t *testing.T) {
 	table := buildCommitted(t, t.TempDir(), 1, map[int64][]byte{1: entry(10), 2: entry(20)})
 	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{table}))
 
-	c := e.cfg.Shared.cache
+	c := e.cfg.Shared.blockCache
 	before := c.Metrics()
 	requireSegment(t, e, pk(1), 10)
 	requireSegment(t, e, pk(1), 10)
@@ -585,6 +585,27 @@ func TestMultiGetConcurrentCorruptedTableError(t *testing.T) {
 
 	// Close fails if any worker leaked an open PointProbe iterator.
 	require.NoError(t, e.Close())
+}
+
+func TestEngineCloseReturnsErrorOnLeakedPointProbe(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	table := buildCommitted(t, t.TempDir(), 1, map[int64][]byte{1: entry(10)})
+	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{table}))
+
+	// Hold a PointProbe open on the installed reader so Close must detect the leak.
+	require.Len(t, e.committed, 1)
+	reader := e.committed[0].reader
+	probe, err := reader.NewPointProbe()
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, probe.Close())
+		assert.NoError(t, reader.Close())
+	}()
+
+	err = e.Close()
+	require.Error(t, err, "Engine.Close must propagate sst.Reader.Close error on open iterators")
+	assert.Contains(t, err.Error(), "iterators are still open")
 }
 
 func TestMultiGetContextCanceled(t *testing.T) {

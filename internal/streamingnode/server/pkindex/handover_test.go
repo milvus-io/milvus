@@ -292,7 +292,11 @@ func TestHandoverRejectsAManifestThatWentBack(t *testing.T) {
 			m.SSTBasePath = "other/sst"
 			return m
 		}},
-		"unsupported codec version": {rewrite: func(m ManifestView) ManifestView {
+		"unversioned codec version 0": {rewrite: func(m ManifestView) ManifestView {
+			m.CodecVersion = 0
+			return m
+		}},
+		"unsupported future codec version": {rewrite: func(m ManifestView) ManifestView {
 			m.CodecVersion = codec.CurrentVersion + 1
 			return m
 		}},
@@ -509,7 +513,10 @@ func (ti *testIndex) reclaimAt(id sst.ID) {
 		cur := c.manifests[testVChannel]
 		if cur == nil {
 			cur = &fakeManifest{
-				View: ManifestView{SSTBasePath: ti.sstStore.sstBasePath},
+				View: ManifestView{
+					SSTBasePath:  ti.sstStore.sstBasePath,
+					CodecVersion: codec.CurrentVersion,
+				},
 			}
 			c.manifests[testVChannel] = cur
 		}

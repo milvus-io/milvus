@@ -160,7 +160,7 @@ corrections changes:
 | `sizeRatio` | Below 1 | 1 |
 | `spaceAmpRatio` | 0 or below | 1 |
 | `maxInputBytes` | 0 or below | No cap |
-| `targetFileSize` | 0 or below | 128 MiB |
+| `targetFileSize` | 0 or below | 32 MiB |
 | `maxConcurrent` | Below 1 | 1 |
 | `dataCoord.slot.pkindexCompactionUsage` | Below 1 | 1 |
 
@@ -303,7 +303,7 @@ The cost is the work of the tasks that were in flight, at most
 Each dispatch reserves a fresh output ID range of
 `ceil(inputBytes / targetFileSize) × 2 + 4` IDs (`outputIDCount` in
 `plan.go`). Positive targets below 1 MiB are raised to 1 MiB with a correction
-log; non-positive targets retain the 128 MiB default. If the reservation still
+log; non-positive targets retain the 32 MiB default. If the reservation still
 exceeds the allocator's `MaxUint32` batch limit, the task fails before allocation.
 Its Inspector slot is released through the normal terminal callback, and after
 the cooldown a new plan reads the current configuration. Transient allocation
@@ -634,7 +634,7 @@ A failed task never deletes its outputs. The GC is the only delete path.
 | `dataCoord.pkindex.compaction.maxInputBytes` | 8 GiB | Input cap of the flushed-table and merge rules |
 | `dataCoord.pkindex.compaction.maxInputTables` | 64 | Flushed tables in one compaction, at most |
 | `dataCoord.pkindex.compaction.maxConcurrent` | 16 | Tasks in flight across all vchannels |
-| `dataCoord.pkindex.compaction.targetFileSize` | 128 MiB | Size at which an output table closes; positive values below 1 MiB are clamped to 1 MiB |
+| `dataCoord.pkindex.compaction.targetFileSize` | 32 MiB | Size at which an output table closes; positive values below 1 MiB are clamped to 1 MiB |
 | `dataCoord.slot.pkindexCompactionUsage` | 4 | Slots of one task |
 | `dataNode.pkindex.compaction.terminalTaskTTL` | 600 s | Time a finished or failed task waits for a query before the node deletes it. A value of 0 or below gives 1 minute |
 | `dataNode.pkindex.compaction.parallelism` | 4 | Tasks that run at once on one node |

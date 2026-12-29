@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -46,6 +47,8 @@ type generation struct {
 	// so Stats() never calls db.Metrics().
 	l0Files atomic.Int64
 	l0Bytes atomic.Uint64
+	// stagedBytes counts the on-disk bytes of staged SST files under stagedDir.
+	stagedBytes atomic.Uint64
 }
 
 // retire closes the generation and deletes both its own directory and the
@@ -114,8 +117,8 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 	// L0 is bounded by external compaction on datanode and by rotation, not by
 	// stalling writers: a stall here would block the WAL append path.
 	opts.L0StopWritesThreshold = 1 << 20
-	opts.Cache = cfg.Shared.cache
-	opts.TableCache = cfg.Shared.tableCache
+	opts.Cache = cfg.Shared.generation.cache
+	opts.TableCache = cfg.Shared.generation.tableCache
 	if cfg.MemTableSize > 0 {
 		opts.MemTableSize = cfg.MemTableSize
 	}
@@ -161,7 +164,29 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 	if m.Levels[0].Size > 0 {
 		g.l0Bytes.Store(uint64(m.Levels[0].Size))
 	}
+	// Seed pre-existing staged SST bytes on warm restart (0 when not staged).
+	if staged := sumStagedDirBytes(g.stagedDir); staged > 0 {
+		g.stagedBytes.Store(staged)
+	}
 	return g, nil
+}
+
+// sumStagedDirBytes returns the total on-disk bytes of SST files currently in dir.
+func sumStagedDirBytes(dir string) uint64 {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total uint64
+	for _, ent := range ents {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), sst.Extension) {
+			continue
+		}
+		if fi, err := ent.Info(); err == nil && fi.Size() > 0 {
+			total += uint64(fi.Size())
+		}
+	}
+	return total
 }
 
 // write applies muts to this generation as one batch and, once the batch is
@@ -196,6 +221,9 @@ func (g *generation) l0FileCount() int { return int(g.l0Files.Load()) }
 
 // l0ByteCount returns the total on-disk bytes of L0 SST files flushed in this generation.
 func (g *generation) l0ByteCount() uint64 { return g.l0Bytes.Load() }
+
+// stagedByteCount returns the total on-disk bytes of staged SST files for this generation.
+func (g *generation) stagedByteCount() uint64 { return g.stagedBytes.Load() }
 
 // get reads key from this generation. found is true once the generation
 // holds the key, as a value or as a tombstone; a tombstone resolves to a nil

@@ -71,6 +71,7 @@ func (e *Engine) stage(ctx context.Context, g *generation) ([]sst.ID, error) {
 	if err := os.RemoveAll(g.stagedDir); err != nil {
 		return nil, pkindex.MarkIO(err, "clear staged tables %s", g.stagedDir)
 	}
+	g.stagedBytes.Store(0)
 	if err := os.MkdirAll(g.stagedDir, 0o755); err != nil {
 		return nil, pkindex.MarkIO(err, "create staged tables %s", g.stagedDir)
 	}

@@ -69,10 +69,19 @@ var (
 )
 
 // SharedResources are the node-level pebble resources every engine instance on
-// the node attaches to: one block cache and one table (file handle) cache.
+// the node attaches to:
+//   - blockCache serves read-only committed SST readers exclusively, so
+//     generation memtable reservations (pebble's Cache.Reserve) can never
+//     evict committed Bloom filter or index blocks;
+//   - generation.cache and generation.tableCache serve active/frozen
+//     generation Pebble DBs (absorbing memtable reservations, transient L0
+//     blocks, and open L0 file handles).
 type SharedResources struct {
-	cache      *pebble.Cache
-	tableCache *pebble.TableCache
+	blockCache *pebble.Cache
+	generation struct {
+		cache      *pebble.Cache
+		tableCache *pebble.TableCache
+	}
 }
 
 // DefaultMaxOpenFiles is the table cache size used when SharedConfig leaves
@@ -83,6 +92,11 @@ const DefaultMaxOpenFiles = 4096
 // CacheBytes at zero. It is pebble's own default; a zero-byte pebble cache
 // retains nothing, so every lookup would fault the index and the filter in.
 const DefaultCacheBytes = 8 << 20
+
+const (
+	minGenerationCacheBytes int64 = 64 << 20
+	maxGenerationCacheBytes int64 = 256 << 20
+)
 
 // SharedConfig sizes the node-level caches. A zero field takes its default.
 type SharedConfig struct {
@@ -124,30 +138,47 @@ func (cfg SharedConfig) tableCacheSize() (maxOpenFiles, shards int) {
 	return maxOpenFiles, shards
 }
 
+// generationCacheBytes returns the lazy cache budget for active/frozen
+// generation Pebble DBs, clamped to [64 MiB, 256 MiB] at 25% of blockCache.
+func (cfg SharedConfig) generationCacheBytes() int64 {
+	size := cfg.cacheBytes() / 4
+	if size < minGenerationCacheBytes {
+		return minGenerationCacheBytes
+	}
+	if size > maxGenerationCacheBytes {
+		return maxGenerationCacheBytes
+	}
+	return size
+}
+
 // NewSharedResources creates the node-level caches.
 func NewSharedResources(cfg SharedConfig) *SharedResources {
 	maxOpenFiles, shards := cfg.tableCacheSize()
-	c := pebble.NewCache(cfg.cacheBytes())
-	return &SharedResources{
-		cache:      c,
-		tableCache: pebble.NewTableCache(c, shards, maxOpenFiles),
+	blockCache := pebble.NewCache(cfg.cacheBytes())
+	genCache := pebble.NewCache(cfg.generationCacheBytes())
+	res := &SharedResources{
+		blockCache: blockCache,
 	}
+	res.generation.cache = genCache
+	res.generation.tableCache = pebble.NewTableCache(genCache, shards, maxOpenFiles)
+	return res
 }
 
 // Release drops the references held by SharedResources; call it after every
 // engine using it is closed.
 func (s *SharedResources) Release() {
-	s.tableCache.Unref()
-	s.cache.Unref()
+	s.generation.tableCache.Unref()
+	s.generation.cache.Unref()
+	s.blockCache.Unref()
 }
 
-// CacheStats returns a point-in-time snapshot of the node-level shared block
-// cache's size and hit/miss counters.
+// CacheStats returns a point-in-time snapshot of the node-level committed SST
+// block cache's size and hit/miss counters.
 func (s *SharedResources) CacheStats() CacheStats {
-	if s == nil || s.cache == nil {
+	if s == nil || s.blockCache == nil {
 		return CacheStats{}
 	}
-	m := s.cache.Metrics()
+	m := s.blockCache.Metrics()
 	return CacheStats{
 		Bytes:  m.Size,
 		Count:  m.Count,
@@ -355,6 +386,7 @@ func (e *Engine) Stats() Stats {
 		s.FrozenGenerations = len(e.frozen)
 		for _, g := range e.frozen {
 			s.FrozenL0Bytes += g.l0ByteCount()
+			s.StagedBytes += g.stagedByteCount()
 		}
 	}
 	e.commitMu.RLock()
@@ -376,10 +408,10 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.closed = true
 	e.mu.Unlock()
-	err := e.active.db.Close()
+	dbErr := e.active.db.Close()
 	for _, g := range e.frozen {
-		if cerr := g.db.Close(); cerr != nil && err == nil {
-			err = cerr
+		if cerr := g.db.Close(); cerr != nil && dbErr == nil {
+			dbErr = cerr
 		}
 	}
 	e.commitMu.Lock()
@@ -388,11 +420,17 @@ func (e *Engine) Close() error {
 	e.committedRuns = nil
 	e.committedBytes = 0
 	e.commitMu.Unlock()
+	var readerErr error
 	for _, cr := range old {
-		cr.reader.Close()
+		if cerr := cr.reader.Close(); cerr != nil && readerErr == nil {
+			readerErr = cerr
+		}
 	}
-	if err != nil {
-		return sst.MarkPebbleErr(errors.Wrapf(err, "close engine %s", e.cfg.Dir))
+	if dbErr != nil {
+		return sst.MarkPebbleErr(errors.Wrapf(dbErr, "close engine %s", e.cfg.Dir))
+	}
+	if readerErr != nil {
+		return errors.Wrapf(readerErr, "close engine %s", e.cfg.Dir)
 	}
 	return nil
 }

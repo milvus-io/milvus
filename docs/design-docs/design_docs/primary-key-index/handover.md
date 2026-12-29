@@ -712,7 +712,7 @@ Metrics:
 | Key | Default | Refreshable | Meaning |
 |---|---|---|---|
 | `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Gates creating new `KV` (`unique=true`) primary key indexes on Proxy/DataCoord; existing indexes always recover on streaming nodes. |
-| `streaming.pkindex.blockCacheSize` | `512m` | No, forbidden at runtime | Block cache that all indexes on one streaming node share. |
+| `streaming.pkindex.blockCacheSize` | `0` (auto 8% cgroup RAM, 64 MiB floor) | No, forbidden at runtime | Committed SST block cache that all indexes on one streaming node share; explicit positive values override auto-sizing. |
 | `streaming.pkindex.maxOpenFiles` | `4096` | No, forbidden at runtime | Table cache size that all indexes on one streaming node share. |
 | `streaming.pkindex.handover.activeBytes` | `64m` | Yes, at the next observed TimeTick | Size trigger. |
 | `streaming.pkindex.handover.maxActiveL0Files` | `12` | Yes, at the next observed TimeTick | Active-layer L0 SST file count trigger (`0` disables). |
@@ -757,7 +757,7 @@ while `streaming.pkindex.enabled` gates creating new primary key indexes.
 - **Post-compaction view sync, `sorted_run_id` propagation, and local `sst/` cleanup.**
   Compaction is now on master (#54363). Once a `Committer` is wired,
   `CommitFlush` may return a compacted manifest whose outputs (up to
-  `targetFileSize`, 128 MiB) are downloaded synchronously in `installIfNewer`.
+  `targetFileSize`, 32 MiB) are downloaded in `installIfNewer` via the node-level `downloadPool`.
   Periodic manifest sync between handovers, carrying `SSTRef.sorted_run_id`
   through the adapter/install path, and deleting obsolete local files in `sst/`
   after tables leave the installed set remain follow-up work.

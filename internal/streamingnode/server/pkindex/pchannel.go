@@ -560,7 +560,7 @@ func (c *PChannelIndexManager) updateMetrics() {
 		activeBytes += stats.ActiveBytes
 		activeL0Files += stats.ActiveL0Files
 		committedRuns += stats.CommittedRuns
-		localDiskBytes += stats.ActiveL0Bytes + stats.FrozenL0Bytes + stats.CommittedBytes
+		localDiskBytes += stats.ActiveL0Bytes + stats.FrozenL0Bytes + stats.StagedBytes + stats.CommittedBytes
 	}
 	stallSec := c.stalledFor().Seconds()
 	lagSec := c.checkpointLag().Seconds()

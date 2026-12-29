@@ -29,6 +29,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -92,7 +93,9 @@ func NewFakeCommitter() *FakeCommitter {
 	}
 }
 
-// SetManifest gives a vchannel a manifest, nil removes it.
+// SetManifest gives a vchannel a manifest, nil removes it. When m.View.CodecVersion
+// is 0, SetManifest populates codec.CurrentVersion on a clone so existing test
+// fixtures do not need to repeat it; use SetRawManifest to test CodecVersion=0.
 func (c *FakeCommitter) SetManifest(vchannel string, m *FakeManifest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -100,7 +103,22 @@ func (c *FakeCommitter) SetManifest(vchannel string, m *FakeManifest) {
 		delete(c.manifests, vchannel)
 		return
 	}
-	c.store(vchannel, m, true)
+	stored := m.clone()
+	if stored.View.CodecVersion == 0 {
+		stored.View.CodecVersion = codec.CurrentVersion
+	}
+	c.store(vchannel, stored, true)
+}
+
+// SetRawManifest stores m verbatim without defaulting CodecVersion.
+func (c *FakeCommitter) SetRawManifest(vchannel string, m *FakeManifest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m == nil {
+		delete(c.manifests, vchannel)
+		return
+	}
+	c.store(vchannel, m.clone(), true)
 }
 
 // errFakeTransient is the transient failure that SetLookupFailures injects.

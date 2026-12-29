@@ -18,6 +18,7 @@ package pkindex
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,6 +36,7 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
+	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -231,22 +233,50 @@ func TestRecoverRejectsAManifestBodyWithAnotherVersion(t *testing.T) {
 }
 
 func TestRecoverRejectsAManifestWithUnsupportedCodecVersion(t *testing.T) {
-	ctx := context.Background()
-	env := NewFakeEnv(t, t.TempDir())
-	m := &FakeManifest{View: ManifestView{
-		Version:            2,
-		CheckpointTimeTick: 100,
-		SSTBasePath:        "root/1/v1",
-		CodecVersion:       codec.CurrentVersion + 1,
-	}}
-	env.Committer.SetManifest("v1", m)
-	_, err := Recover(ctx, env.Manager, RecoveryParam{
-		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 3}},
-		Metas:          map[string]*streamingpb.VChannelMeta{"v1": testMeta("v1", 1, schemapb.DataType_Int64, false)},
-		Sched:          env.Manager.cfg.Sched,
-	})
-	require.ErrorIs(t, err, ErrRejected)
-	assert.Nil(t, env.Manager.GetForTest("p"))
+	for _, tc := range []struct {
+		name         string
+		codecVersion uint32
+	}{
+		{name: "unversioned_zero_with_17B_sst", codecVersion: 0},
+		{name: "future_version", codecVersion: codec.CurrentVersion + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := NewFakeEnv(t, t.TempDir())
+			basePath := pkroot.SSTBasePath(fakeStorageRoot, 1, testIndexID, "v1")
+
+			// Upload a real legacy 17-byte PKEntry SST ([0x01][SegmentID 8B][PartitionID 8B])
+			// to verify unversioned manifests are rejected during recovery before
+			// any SST install or partition-scoped delete can hit DecodePKEntry.
+			sstDir := t.TempDir()
+			w, err := sst.NewWriter(sstDir, 77)
+			require.NoError(t, err)
+			legacy17 := make([]byte, 17)
+			legacy17[0] = 0x01
+			binary.BigEndian.PutUint64(legacy17[1:9], 1001)
+			binary.BigEndian.PutUint64(legacy17[9:17], 10)
+			require.NoError(t, w.Add(codec.EncodeInt64PK(1), legacy17))
+			info, err := w.Close()
+			require.NoError(t, err)
+			require.NoError(t, env.Manager.cfg.Store.UploadFile(ctx, pkroot.SSTKey(basePath, int64(info.ID)), filepath.Join(sstDir, sst.FileName(info.ID))))
+
+			m := &FakeManifest{View: ManifestView{
+				Version:            2,
+				CheckpointTimeTick: 100,
+				SSTBasePath:        basePath,
+				CodecVersion:       tc.codecVersion,
+				SSTs:               []sst.Info{info},
+			}}
+			env.Committer.SetRawManifest("v1", m)
+			_, err = Recover(ctx, env.Manager, RecoveryParam{
+				PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 3}},
+				Metas:          map[string]*streamingpb.VChannelMeta{"v1": testMeta("v1", 1, schemapb.DataType_Int64, false)},
+				Sched:          env.Manager.cfg.Sched,
+			})
+			require.ErrorIs(t, err, ErrRejected)
+			assert.Nil(t, env.Manager.GetForTest("p"))
+		})
+	}
 }
 
 func TestRecoverAFatalManifestReadStopsTheOtherReads(t *testing.T) {

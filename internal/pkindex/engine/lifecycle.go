@@ -79,7 +79,18 @@ func (e *Engine) StageFrozen(ctx context.Context, gen Generation) ([]StagedTable
 			return nil, err
 		}
 	}
-	return e.describeStaged(ctx, g, ids)
+	tables, err := e.describeStaged(ctx, g, ids)
+	if err != nil {
+		return nil, err
+	}
+	var stagedBytes uint64
+	for _, t := range tables {
+		if t.Info.Size > 0 {
+			stagedBytes += uint64(t.Info.Size)
+		}
+	}
+	g.stagedBytes.Store(stagedBytes)
+	return tables, nil
 }
 
 func (e *Engine) FrozenGenerations() []Generation {
@@ -130,7 +141,7 @@ func (e *Engine) InstallCommitted(ctx context.Context, tables []CommittedTable, 
 			readers = append(readers, installedTable{info: t.Info, reader: r})
 			continue
 		}
-		r, err := sst.OpenReader(t.Path, e.cfg.Shared.cache, sst.ExpectSize(t.Info.Size))
+		r, err := sst.OpenReader(t.Path, e.cfg.Shared.blockCache, sst.ExpectSize(t.Info.Size))
 		if err != nil {
 			closeAll(opened)
 			return err
