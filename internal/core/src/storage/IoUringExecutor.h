@@ -22,7 +22,6 @@
 #include <memory>
 #include "storage/LoadScheduling.h"
 #include <liburing.h>
-#include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
 
 namespace milvus::storage {
@@ -64,15 +63,13 @@ class IoUringExecutor {
      * Start with a zero-initialized SQE. Leave flags clear and user_data to
      * the executor. Unsupported entries return {-EINVAL, false} before
      * enqueueing. Referenced buffers and fds remain caller-owned
-     * and must survive until completion. Cancellation observed through batch
-     * admission returns {-ECANCELED, false}. After admission Folly owns submission.
-     * The task waits for its CQE even after cancellation. There is no
-     * executor-level submission timeout.
+     * and must survive until completion. The task inherits the caller's
+     * cancellation token. Cancellation through admission returns
+     * {-ECANCELED, false}. After admission the task waits for its CQE
+     * even if cancelled. There is no executor-level submission timeout.
      */
     folly::coro::Task<Result>
-    Submit(io_uring_sqe sqe,
-           folly::CancellationToken token,
-           LoadOrder order = {});
+    Submit(io_uring_sqe sqe, LoadOrder order = {});
 
  private:
     friend class IoUringExecutorTest;

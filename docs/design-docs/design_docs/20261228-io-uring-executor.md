@@ -90,6 +90,11 @@ executor to run continuations off the ring thread. If an inline continuation
 waits synchronously for another result from the same ring, the thread
 cannot deliver that result.
 
+`Submit()` inherits the current coroutine's cancellation token. Callers
+with another cancellation source can merge the tokens once and pass the
+result with `co_withCancellation`. For cleanup that must run after
+cancellation, use `co_withCancellation(folly::CancellationToken{}, task)`.
+
 Cancellation removes waiting requests even when the ring is full. The last
 cancellation check happens at admission, before charging scheduling quota.
 After admission, Folly owns submission and the task waits for its completion

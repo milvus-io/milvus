@@ -34,6 +34,7 @@
 
 #include "common/EasyAssert.h"
 #include <boost/intrusive/set.hpp>
+#include "folly/CancellationToken.h"
 #include "folly/File.h"
 #include "folly/ScopeGuard.h"
 #include "folly/io/async/EventBase.h"
@@ -220,7 +221,7 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             callback(cqe);
         }
 
-        // Submit owns both parameters until the request completes.
+        // The SQE and token live in the suspended Submit coroutine.
         const io_uring_sqe& sqe;
         const folly::CancellationToken& token;
         LoadOrder order;
@@ -524,11 +525,8 @@ IoUringExecutor::SetPrepareHookForTest(
 }
 
 folly::coro::Task<IoUringExecutor::Result>
-IoUringExecutor::Submit(io_uring_sqe sqe,
-                        folly::CancellationToken token,
-                        LoadOrder order) {
-    token = folly::cancellation_token_merge(
-        std::move(token), co_await folly::coro::co_current_cancellation_token);
+IoUringExecutor::Submit(io_uring_sqe sqe, LoadOrder order) {
+    const auto& token = co_await folly::coro::co_current_cancellation_token;
     if (token.isCancellationRequested())
         co_return Result{-ECANCELED, false};
     if (!SupportsEntry(sqe))
