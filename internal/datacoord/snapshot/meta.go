@@ -1703,6 +1703,14 @@ func (sm *SnapshotMeta) ClearSnapshotPending(collectionID int64) {
 		mlog.Int64("collectionID", collectionID))
 }
 
+// HasSnapshotPending reports whether any collection currently has a pending
+// snapshot creation.
+func (sm *SnapshotMeta) HasSnapshotPending() bool {
+	sm.SegmentProtectionMu.RLock()
+	defer sm.SegmentProtectionMu.RUnlock()
+	return sm.SnapshotPendingCollections.Len() > 0
+}
+
 // isProtectionActive returns true if the given expiry timestamp represents
 // active (non-zero and not yet expired) compaction protection.
 func isProtectionActive(protectionUntil uint64, now uint64) bool {
@@ -1733,11 +1741,11 @@ func (sm *SnapshotMeta) IsSegmentCompactionProtected(segmentID int64) bool {
 // references, without requiring a separate "is loaded" check by the caller.
 //
 // Fail-closed semantics, layered from coarse to precise:
-//  1. If collectionID is non-negative and that collection is in gcBlockedCollections
-//     (some snapshot's RefIndex has not been loaded from S3 yet), return true — we
+//  1. If collectionID is non-negative and that collection has a pending snapshot
+//     or an unloaded RefIndex, return true — we
 //     cannot know the precise referenced set, so we keep the segment.
 //  2. If collectionID is negative (orphan file walk with no collection context), any
-//     unloaded RefIndex in any collection triggers a fail-closed return.
+//     pending snapshot or unloaded RefIndex triggers a fail-closed return.
 //  3. Otherwise, return whether the segment is in segmentReferencedByGC.
 //
 // collectionID == 0 takes the non-negative branch (same as any positive ID). Since
@@ -1754,10 +1762,10 @@ func (sm *SnapshotMeta) IsSegmentGCBlocked(collectionID, segmentID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
 	if collectionID < 0 {
-		if sm.gcBlockedCollections.Len() > 0 {
+		if sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
 			return true
 		}
-	} else if sm.gcBlockedCollections.Contain(collectionID) {
+	} else if sm.gcBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
 		return true
 	}
 	return sm.segmentReferencedByGC.Contain(segmentID)
@@ -1779,10 +1787,10 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
 	if collectionID < 0 {
-		if sm.gcBlockedCollections.Len() > 0 {
+		if sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
 			return true
 		}
-	} else if sm.gcBlockedCollections.Contain(collectionID) {
+	} else if sm.gcBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
 		return true
 	}
 	return sm.buildIDReferencedByGC.Contain(buildID)

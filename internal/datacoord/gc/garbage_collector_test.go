@@ -5320,3 +5320,833 @@ func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
 		require.Equal(t, keep, ok, state.String())
 	}
 }
+
+func TestGarbageCollector_CollectionIDFromGCPathAndLiveJSONStats(t *testing.T) {
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/insert_log/100/10/1000/101/1"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files/", "files/stats_log/100/10/1000/101/2"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/bm25_stats/100/10/1000/101/3"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/delta_log/100/10/1000/4"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/text_log/5000/1/100/10/1000/101/file"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/json_key_index_log/5001/1/100/10/1000/101/file"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("files", "files/json_stats/2/5002/1/100/10/1000/101/file"))
+	assert.Equal(t, int64(100), collectionIDFromGCPath("", "/delta_log/100/10/1000/4"))
+	assert.Equal(t, int64(-1), collectionIDFromGCPath("files", "other/delta_log/100/10/1000/4"))
+	assert.Equal(t, int64(-1), collectionIDFromGCPath("files", "files/unknown/100/10/1000/4"))
+	assert.Equal(t, int64(-1), collectionIDFromGCPath("files", "files/json_stats/2/5002/1"))
+	assert.Equal(t, int64(-1), collectionIDFromGCPath("files", "files/delta_log/0/10/1000/4"))
+	assert.Equal(t, int64(-1), collectionIDFromGCPath("files", "files/delta_log/bad/10/1000/4"))
+
+	// Nil PausedCollection must fail open instead of panicking.
+	bareGC := &GarbageCollector{}
+	assert.False(t, bareGC.collectionGCPaused(100))
+
+	fullPath := "files/json_stats/2/5002/1/100/10/1000/102/meta.json"
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1000, CollectionID: 100, PartitionID: 10,
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			100: {FieldID: 100, BuildID: 5000, Version: 1, JsonKeyStatsDataFormat: 0, Files: []string{"legacy"}},
+			101: {FieldID: 101, BuildID: 5001, Version: 1, JsonKeyStatsDataFormat: 1, Files: []string{"fmt1_file"}},
+			102: {FieldID: 102, BuildID: 5002, Version: 1, JsonKeyStatsDataFormat: 2, Files: []string{fullPath}},
+		},
+	})
+	assert.True(t, isLiveJSONStatsFile(seg, "files", "files/json_stats/1/5001/1/100/10/1000/101/fmt1_file"))
+	assert.True(t, isLiveJSONStatsFile(seg, "files", fullPath))
+	assert.False(t, isLiveJSONStatsFile(seg, "files", "files/json_stats/1/5001/1/100/10/1000/101/other"))
+}
+
+func TestGarbageCollector_SnapshotImportGCProtection(t *testing.T) {
+	ctx := t.Context()
+	pauseCollection := func(t *testing.T, gc *GarbageCollector, collID int64) {
+		t.Helper()
+		records := NewGCPauseRecords()
+		_, err := records.Insert("snapshot-test", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		gc.PausedCollection.Insert(collID, records)
+	}
+
+	// 1. All 7 RecycleUnusedBinlogFiles scanners must retain files for
+	// Importing segments (via either IsImporting flag or SegmentState_Importing),
+	// paused collections, and pending snapshots, then reclaim once cleared.
+	for _, tc := range []struct {
+		name      string
+		state     commonpb.SegmentState
+		importing bool
+		pending   bool
+		paused    bool
+	}{
+		{name: "importing flag", state: commonpb.SegmentState_Flushed, importing: true},
+		{name: "importing state", state: commonpb.SegmentState_Importing},
+		{name: "pending snapshot", state: commonpb.SegmentState_Flushed, pending: true},
+		{name: "paused collection", state: commonpb.SegmentState_Flushed, paused: true},
+	} {
+		t.Run("binlogs/"+tc.name, func(t *testing.T) {
+			mt, dm, err := newMemoryMetaWithSnapshot(t)
+			require.NoError(t, err)
+			t.Cleanup(dm.SnapshotMeta.Close)
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 1000, CollectionID: 100, PartitionID: 10,
+				State: tc.state, IsImporting: tc.importing,
+				JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+					109: {FieldID: 109, BuildID: 5009, Version: 1, JsonKeyStatsDataFormat: 1, Files: []string{"meta.json"}},
+				},
+			})))
+			gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+			t.Cleanup(gc.Close)
+			files := []string{
+				"insert_log/100/10/1000/101/1",
+				"stats_log/100/10/1000/101/2",
+				"bm25_stats/100/10/1000/101/3",
+				"delta_log/100/10/1000/4",
+				"text_log/5000/1/100/10/1000/101/file",
+				"json_key_index_log/5001/1/100/10/1000/101/file",
+				"json_stats/2/5002/1/100/10/1000/101/file",
+			}
+			for i, key := range files {
+				files[i] = path.Join(cm.RootPath(), key)
+				require.NoError(t, cm.Write(ctx, files[i], []byte("data")))
+				old := time.Now().Add(-2 * time.Hour)
+				require.NoError(t, os.Chtimes(files[i], old, old))
+			}
+			if tc.pending {
+				dm.SnapshotMeta.SetSnapshotPending(100)
+			}
+			if tc.paused {
+				pauseCollection(t, gc, 100)
+			}
+			// Also include a live registered format-1 json_stats file on the same
+			// segment to confirm JSONStatsPath retains live format-1 objects
+			// while unreferenced files are reclaimed once protection ends.
+			liveFmt1 := path.Join(metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 1, 5009, 1, 100, 10, 1000, 109), "meta.json")
+			require.NoError(t, cm.Write(ctx, liveFmt1, []byte("live-fmt1")))
+			old := time.Now().Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(liveFmt1, old, old))
+
+			gc.RecycleUnusedBinlogFiles(ctx)
+			for _, file := range append(files, liveFmt1) {
+				assert.FileExists(t, file, "%s must retain %s", tc.name, file)
+			}
+
+			dm.SnapshotMeta.ClearSnapshotPending(100)
+			gc.PausedCollection.Remove(100)
+			require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+				meta.UpdateIsImporting(1000, false),
+				meta.UpdateStatusOperator(1000, commonpb.SegmentState_Flushed)))
+			gc.RecycleUnusedBinlogFiles(ctx)
+			assert.FileExists(t, files[0], "live segment insert_log remains valid")
+			assert.FileExists(t, liveFmt1, "live format-1 json_stats file must remain valid")
+			for _, file := range files[1:] {
+				assert.NoFileExists(t, file, "unreferenced file should be reclaimed after %s ends", tc.name)
+			}
+		})
+	}
+
+	// 2. Global older-format JSON stats sweep must protect snapshot references,
+	// pending snapshots, paused collections, importing segments, live format-1
+	// and format-2 inventories, fresh orphans, unparsable paths, and prefix
+	// boundaries (format 1 vs format 10) across both non-zero and zero tolerance.
+	for _, tc := range []struct {
+		name        string
+		registerSeg bool
+		pending     bool
+		pinned      bool
+		paused      bool
+		importing   bool
+		impState    bool
+		live        bool
+		fresh       bool
+		tolerance   time.Duration
+		format      int64
+		keep        bool
+	}{
+		{name: "snapshot reference format 2", registerSeg: true, pinned: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "snapshot reference format 1", registerSeg: true, pinned: true, format: 1, tolerance: time.Hour, keep: true},
+		{name: "pending snapshot", registerSeg: true, pending: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "paused collection", registerSeg: true, paused: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "importing flag", registerSeg: true, importing: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "importing state", registerSeg: true, impState: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "live format 2", registerSeg: true, live: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "live format 1", registerSeg: true, live: true, format: 1, tolerance: time.Hour, keep: true},
+		{name: "fresh orphan", registerSeg: true, fresh: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "old orphan default tolerance", registerSeg: true, format: 2, tolerance: time.Hour},
+		{name: "orphan zero tolerance", registerSeg: true, format: 2, tolerance: 0},
+		{name: "prefix boundary format 10", registerSeg: true, format: 10, tolerance: time.Hour, keep: true},
+		{name: "unregistered orphan paused collection", paused: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "unregistered orphan pending snapshot", pending: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "unregistered orphan pinned snapshot", pinned: true, format: 2, tolerance: time.Hour, keep: true},
+		{name: "unregistered orphan expired", format: 2, tolerance: time.Hour},
+	} {
+		t.Run("json_stats_global/"+tc.name, func(t *testing.T) {
+			mt, dm, err := newMemoryMetaWithSnapshot(t)
+			require.NoError(t, err)
+			t.Cleanup(dm.SnapshotMeta.Close)
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			if tc.registerSeg {
+				stats := map[int64]*datapb.JsonKeyStats(nil)
+				if tc.live {
+					stats = map[int64]*datapb.JsonKeyStats{101: {
+						FieldID: 101, BuildID: 5000, Version: 1, JsonKeyStatsDataFormat: tc.format, Files: []string{"file"},
+					}}
+				}
+				state := commonpb.SegmentState_Flushed
+				if tc.impState {
+					state = commonpb.SegmentState_Importing
+				}
+				require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 1000, CollectionID: 100, PartitionID: 10, State: state,
+					IsImporting: tc.importing, JsonKeyStats: stats,
+				})))
+			}
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 2000, CollectionID: 200, PartitionID: 20, State: commonpb.SegmentState_Flushed,
+				JsonKeyStats: map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 6000, Version: 1, JsonKeyStatsDataFormat: 3}},
+			})))
+			gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: tc.tolerance}))
+			t.Cleanup(gc.Close)
+			file := path.Join(metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), tc.format, 5000, 1, 100, 10, 1000, 101), "file")
+			require.NoError(t, cm.Write(ctx, file, []byte("data")))
+			if !tc.fresh {
+				old := time.Now().Add(-2 * time.Hour)
+				require.NoError(t, os.Chtimes(file, old, old))
+			}
+			if tc.pending {
+				dm.SnapshotMeta.SetSnapshotPending(100)
+			}
+			if tc.pinned {
+				dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, []int64{5000})
+			}
+			if tc.paused {
+				pauseCollection(t, gc, 100)
+			}
+			gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+			if tc.keep {
+				assert.FileExists(t, file, tc.name)
+			} else {
+				assert.NoFileExists(t, file, tc.name)
+			}
+		})
+	}
+
+	type midflightGuardAction int
+	const (
+		midflightNone midflightGuardAction = iota
+		midflightPause
+		midflightPending
+		midflightPin
+	)
+	applyMidflightAction := func(t *testing.T, gc *GarbageCollector, sm *snapshot.SnapshotMeta, action midflightGuardAction, pinnedBuilds []int64) {
+		switch action {
+		case midflightPause:
+			pauseCollection(t, gc, 100)
+		case midflightPending:
+			sm.SetSnapshotPending(100)
+		case midflightPin:
+			sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, pinnedBuilds)
+		}
+	}
+
+	t.Run("json_stats_global/unparsable_path", func(t *testing.T) {
+		mt, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		t.Cleanup(dm.SnapshotMeta.Close)
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 2000, CollectionID: 200, PartitionID: 20, State: commonpb.SegmentState_Flushed,
+			JsonKeyStats: map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 6000, Version: 1, JsonKeyStatsDataFormat: 3}},
+		})))
+		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: 0}))
+		t.Cleanup(gc.Close)
+
+		malformed := path.Join(cm.RootPath(), common.JSONStatsPath, "2/bad/path")
+		require.NoError(t, cm.Write(ctx, malformed, []byte("bad")))
+		unknownColl := path.Join(cm.RootPath(), common.JSONStatsPath, "2/5000/1/bad/10/1000/101/file")
+		require.NoError(t, cm.Write(ctx, unknownColl, []byte("unknown-coll")))
+		old := time.Now().Add(-2 * time.Hour)
+		require.NoError(t, os.Chtimes(unknownColl, old, old))
+		gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+		assert.FileExists(t, malformed, "unparsable json_stats path must fail closed")
+		assert.FileExists(t, unknownColl, "unregistered json_stats path with unknown collectionID must fail closed")
+	})
+
+	t.Run("json_stats_global/unregistered_orphan_midflight_and_reclaim", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			action midflightGuardAction
+		}{
+			{name: "paused_midflight", action: midflightPause},
+			{name: "pending_midflight", action: midflightPending},
+			{name: "pinned_midflight", action: midflightPin},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mt, dm, err := newMemoryMetaWithSnapshot(t)
+				require.NoError(t, err)
+				t.Cleanup(dm.SnapshotMeta.Close)
+				cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				// Segment 1000 is intentionally absent so removeStatsPrefix takes the
+				// seg == nil orphan path and resolves collection 100 from the key.
+				require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 2000, CollectionID: 200, PartitionID: 20, State: commonpb.SegmentState_Flushed,
+					JsonKeyStats: map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 6000, Version: 1, JsonKeyStatsDataFormat: 3}},
+				})))
+				gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+				t.Cleanup(gc.Close)
+
+				file := path.Join(metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 2, 5000, 1, 100, 10, 1000, 101), "file")
+				require.NoError(t, cm.Write(ctx, file, []byte("data")))
+				old := time.Now().Add(-2 * time.Hour)
+				require.NoError(t, os.Chtimes(file, old, old))
+
+				var guardHits atomic.Int32
+				var guardOrigin func(*snapshot.SnapshotMeta, int64) (func(), bool)
+				patch := mockey.Mock((*snapshot.SnapshotMeta).TryGuardIndexGC).Origin(&guardOrigin).To(
+					func(sm *snapshot.SnapshotMeta, collID int64) (func(), bool) {
+						guardHits.Inc()
+						applyMidflightAction(t, gc, sm, tc.action, []int64{5000})
+						return guardOrigin(sm, collID)
+					}).Build()
+				unpatchGuard := sync.OnceFunc(func() { patch.UnPatch() })
+				defer unpatchGuard()
+
+				gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+				unpatchGuard()
+				require.Equal(t, int32(1), guardHits.Load(), "unregistered json_stats orphan must reach worker-time TryGuardIndexGC")
+				assert.FileExists(t, file, "midflight guard must protect unregistered json_stats orphan")
+
+				// Once protection clears, the same expired orphan must be reclaimed.
+				gc.PausedCollection.Remove(100)
+				dm.SnapshotMeta.ClearSnapshotPending(100)
+				dm.SnapshotMeta.RebuildAllSegmentProtection()
+				gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+				assert.NoFileExists(t, file, "unprotected expired json_stats orphan must be reclaimed after pause/snapshot clears")
+			})
+		}
+	})
+
+	// 3. Per-segment lower-version auxiliary cleaners (text, json_stats, json_index)
+	// must honor Importing, MissingTolerance, paused collection, and snapshot guards.
+	t.Run("aux_index_cleaners_protection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			state         commonpb.SegmentState
+			fresh         bool
+			midflight     midflightGuardAction
+			wantGuardHits int32
+			wantRemoved   bool
+		}{
+			{name: "importing", state: commonpb.SegmentState_Importing},
+			{name: "fresh", state: commonpb.SegmentState_Flushed, fresh: true},
+			{name: "paused_midflight", state: commonpb.SegmentState_Flushed, midflight: midflightPause, wantGuardHits: 3},
+			{name: "pending_midflight", state: commonpb.SegmentState_Flushed, midflight: midflightPending, wantGuardHits: 3},
+			{name: "pinned_midflight", state: commonpb.SegmentState_Flushed, midflight: midflightPin, wantGuardHits: 3},
+			{name: "reclaim", state: commonpb.SegmentState_Flushed, wantRemoved: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mt, dm, err := newMemoryMetaWithSnapshot(t)
+				require.NoError(t, err)
+				t.Cleanup(dm.SnapshotMeta.Close)
+				cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 1000, CollectionID: 100, PartitionID: 10, State: tc.state,
+					TextStatsLogs: map[int64]*datapb.TextIndexStats{
+						101: {FieldID: 101, BuildID: 5000, Version: 2, Files: []string{"v2"}},
+					},
+					JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+						102: {FieldID: 102, BuildID: 5001, Version: 2, JsonKeyStatsDataFormat: 2, Files: []string{"v2"}},
+					},
+				})))
+				gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm, MissingTolerance: time.Hour}))
+				t.Cleanup(gc.Close)
+
+				textOld := path.Join(metautil.BuildTextIndexPrefix(cm.RootPath(), 5000, 1, 100, 10, 1000, 101), "old")
+				jsonStatsOld := path.Join(metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 2, 5001, 1, 100, 10, 1000, 102), "old")
+				jsonIndexOld := path.Join(cm.RootPath(), common.JSONIndexPath, "5001/1/100/10/1000/102/old")
+				files := []string{textOld, jsonStatsOld, jsonIndexOld}
+				for _, file := range files {
+					require.NoError(t, cm.Write(ctx, file, []byte("data")))
+					if !tc.fresh {
+						old := time.Now().Add(-2 * time.Hour)
+						require.NoError(t, os.Chtimes(file, old, old))
+					}
+				}
+
+				var guardHits atomic.Int32
+				if tc.midflight != midflightNone {
+					var guardOrigin func(*snapshot.SnapshotMeta, int64) (func(), bool)
+					patch := mockey.Mock((*snapshot.SnapshotMeta).TryGuardIndexGC).Origin(&guardOrigin).To(
+						func(sm *snapshot.SnapshotMeta, collID int64) (func(), bool) {
+							guardHits.Inc()
+							applyMidflightAction(t, gc, sm, tc.midflight, []int64{5000})
+							return guardOrigin(sm, collID)
+						}).Build()
+					defer patch.UnPatch()
+				}
+
+				resetMidflight := func() {
+					gc.PausedCollection.Remove(100)
+					dm.SnapshotMeta.ClearSnapshotPending(100)
+					dm.SnapshotMeta.RebuildAllSegmentProtection()
+				}
+				gc.RecycleUnusedTextIndexFiles(ctx, nil)
+				resetMidflight()
+				gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+				resetMidflight()
+				gc.RecycleUnusedJSONIndexFiles(ctx, nil)
+
+				if tc.wantGuardHits > 0 {
+					require.Equal(t, tc.wantGuardHits, guardHits.Load(), "each auxiliary cleaner must exercise worker-time guard")
+				}
+				for _, file := range files {
+					if tc.wantRemoved {
+						assert.NoFileExists(t, file)
+					} else {
+						assert.FileExists(t, file)
+					}
+				}
+			})
+		}
+	})
+
+	// 4. Legacy V0 (existing build) & V1 & V2 (_index) recyclers must honor
+	// collectionGCPaused and guardIndexGC even when segment summaries are disabled.
+	t.Run("index_recyclers_pause_and_pending_fence", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			pauseBefore      bool
+			midflight        midflightGuardAction
+			wantV0GuardHits  int32
+			wantV0OrphanKept bool
+		}{
+			{name: "paused", pauseBefore: true},
+			{name: "paused_midflight", midflight: midflightPause, wantV0GuardHits: 2},
+			{name: "pending_midflight", midflight: midflightPending, wantV0GuardHits: 1, wantV0OrphanKept: true},
+			{name: "pinned_midflight", midflight: midflightPin, wantV0GuardHits: 2, wantV0OrphanKept: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mt, dm, err := newMemoryMetaWithSnapshot(t)
+				require.NoError(t, err)
+				t.Cleanup(dm.SnapshotMeta.Close)
+				cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				// Use an IndexMeta without segment summaries to verify legacy mode
+				// still runs guardIndexGC and snapshot/pause rechecks.
+				legacyIM := &index.IndexMeta{
+					Catalog:          mt.Catalog,
+					SegmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+					Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
+					SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
+					KeyLock:          lock.NewKeyLock[UniqueID](),
+				}
+				require.False(t, legacyIM.UsesSegmentSummaries())
+				legacyIM.SegmentBuildInfo.Add(&model.SegmentIndex{
+					BuildID: 2000, CollectionID: 100, PartitionID: 10, SegmentID: 1000,
+					IndexVersion: 2, IndexStorePathVersion: 0, IndexState: commonpb.IndexState_Finished,
+					IndexFileKeys: []string{"live"},
+				})
+				gc := NewGarbageCollector(mt, nil, GcOption{
+					Cli: cm, IndexMeta: legacyIM, SnapshotMeta: dm.SnapshotMeta, MissingTolerance: 0,
+				})
+				t.Cleanup(gc.Close)
+
+				v0Old := path.Join(cm.RootPath(), common.SegmentIndexV0Path, "2000/1/10/1000/old")
+				v0Orphan := path.Join(cm.RootPath(), common.SegmentIndexV0Path, "9999/1/10/1000/orphan")
+				v1Orphan := path.Join(cm.RootPath(), common.SegmentIndexV1Path, "100/10/1000/3000/1/orphan")
+				v2Orphan := path.Join(cm.RootPath(), common.SegmentInsertLogPath, "100/10/1000/_index/4000/1/orphan")
+				binlogOrphan := path.Join(cm.RootPath(), common.SegmentDeltaLogPath, "100/10/1000/7001")
+				files := []string{v0Old, v1Orphan, v2Orphan, binlogOrphan}
+				for _, file := range append(files, v0Orphan) {
+					require.NoError(t, cm.Write(ctx, file, []byte("data")))
+					old := time.Now().Add(-2 * time.Hour)
+					require.NoError(t, os.Chtimes(file, old, old))
+				}
+
+				var guardHits atomic.Int32
+				if tc.pauseBefore {
+					pauseCollection(t, gc, 100)
+				}
+				if tc.midflight != midflightNone {
+					var guardOrigin func(*snapshot.SnapshotMeta, int64) (func(), bool)
+					patch := mockey.Mock((*snapshot.SnapshotMeta).TryGuardIndexGC).Origin(&guardOrigin).To(
+						func(sm *snapshot.SnapshotMeta, collID int64) (func(), bool) {
+							guardHits.Inc()
+							applyMidflightAction(t, gc, sm, tc.midflight, []int64{2000, 3000, 4000, 9999})
+							return guardOrigin(sm, collID)
+						}).Build()
+					defer patch.UnPatch()
+				}
+
+				resetMidflight := func() {
+					if tc.midflight == midflightNone {
+						return
+					}
+					gc.PausedCollection.Remove(100)
+					dm.SnapshotMeta.ClearSnapshotPending(100)
+					dm.SnapshotMeta.RebuildAllSegmentProtection()
+				}
+				assertHits := func(step string, want int32, fn func()) {
+					before := guardHits.Load()
+					fn()
+					if tc.midflight != midflightNone {
+						require.Equal(t, before+want, guardHits.Load(), "%s must reach worker-time TryGuardIndexGC", step)
+					}
+				}
+				assertHits("v0", tc.wantV0GuardHits, func() { gc.RecycleUnusedIndexFilesV0(ctx) })
+				resetMidflight()
+				assertHits("v1", 1, func() { gc.recycleUnusedIndexFilesV1(ctx) })
+				resetMidflight()
+				if tc.midflight == midflightNone {
+					gc.RecycleUnusedBinlogFiles(ctx)
+				} else {
+					// Run V2 _index and ordinary delta_log in isolated passes so
+					// insert_log midflight state cannot short-circuit delta_log
+					// before it reaches the deletion worker's guard/recheck.
+					assertHits("v2_index", 1, func() {
+						gc.recycleUnusedBinLogWithChecker(ctx, retainedSegments{},
+							path.Join(cm.RootPath(), common.SegmentInsertLogPath),
+							metrics.InsertFileLabel,
+							storage.ParseSegmentIDByBinlog,
+							func(_ *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool { return segment != nil })
+					})
+					resetMidflight()
+					assertHits("delta_log", 1, func() {
+						gc.recycleUnusedBinLogWithChecker(ctx, retainedSegments{},
+							path.Join(cm.RootPath(), common.SegmentDeltaLogPath),
+							metrics.DeleteFileLabel,
+							storage.ParseSegmentIDByBinlog,
+							func(_ *storage.ChunkObjectInfo, _ *meta.SegmentInfo) bool { return false })
+					})
+				}
+
+				for _, file := range files {
+					assert.FileExists(t, file, "%s must retain %s", tc.name, file)
+				}
+				if tc.wantV0OrphanKept {
+					assert.FileExists(t, v0Orphan, "%s must retain orphan V0 build in legacy mode", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestGarbageCollector_PendingSnapshotProtectsDroppedL0Segment(t *testing.T) {
+	ctx := t.Context()
+	for _, useSummaries := range []bool{false, true} {
+		for _, tc := range []struct {
+			name          string
+			dropTolerance time.Duration
+			droppedAge    time.Duration
+			wantReclaimed bool
+		}{
+			{name: "zero_tolerance", dropTolerance: 0, droppedAge: time.Second, wantReclaimed: true},
+			{name: "nonzero_not_expired", dropTolerance: time.Hour, droppedAge: time.Second, wantReclaimed: false},
+			{name: "nonzero_expired", dropTolerance: time.Hour, droppedAge: 2 * time.Hour, wantReclaimed: true},
+		} {
+			name := fmt.Sprintf("summaries=%t/%s", useSummaries, tc.name)
+			t.Run(name, func(t *testing.T) {
+				mt, dm, err := newMemoryMetaWithSnapshot(t)
+				require.NoError(t, err)
+				t.Cleanup(dm.SnapshotMeta.Close)
+				root := t.TempDir()
+				cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+				rootPatch := mockey.Mock(binlog.GetRootPath).Return(root).Build()
+				defer rootPatch.UnPatch()
+				checkpointCatalog := MockCheckpointCatalog(t, 1000)
+
+				im := dm.IndexMeta
+				if !useSummaries {
+					im = &index.IndexMeta{
+						Catalog:          mt.Catalog,
+						SegmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+						Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
+						SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
+						KeyLock:          lock.NewKeyLock[UniqueID](),
+					}
+				}
+				require.Equal(t, useSummaries, im.UsesSegmentSummaries())
+
+				const collID, partID, segID, logID = int64(100), int64(10), int64(2001), int64(7001)
+				deltaPath := metautil.BuildDeltaLogPath(cm.RootPath(), collID, partID, segID, logID)
+				require.NoError(t, cm.Write(ctx, deltaPath, []byte("l0-delta")))
+
+				// Simulate L0 segment retired by Level0DeleteCompaction right after
+				// GenSnapshot captured it, while SnapshotPending is still active.
+				require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID:            segID,
+					CollectionID:  collID,
+					PartitionID:   partID,
+					InsertChannel: "by-dev-rootcoord-dml_0_100v0",
+					State:         commonpb.SegmentState_Dropped,
+					Level:         datapb.SegmentLevel_L0,
+					Compacted:     true,
+					DroppedAt:     uint64(time.Now().Add(-tc.droppedAge).UnixNano()),
+					DmlPosition:   &msgpb.MsgPosition{Timestamp: 500},
+					Deltalogs: []*datapb.FieldBinlog{{
+						FieldID: 0,
+						Binlogs: []*datapb.Binlog{{LogID: logID}},
+					}},
+				})))
+
+				gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcOption{
+					StreamingNodeCatalog: checkpointCatalog,
+					Cli:                  cm,
+					IndexMeta:            im,
+					SnapshotMeta:         dm.SnapshotMeta,
+					DropTolerance:        tc.dropTolerance,
+					MissingTolerance:     0,
+				})
+				t.Cleanup(gc.Close)
+
+				dm.SnapshotMeta.SetSnapshotPending(collID)
+				gc.RecycleDroppedSegments(ctx, nil)
+				io := packed.NewManifestIOContext(1)
+				gc.RecycleDroppedSegment(ctx, io, segID)
+				io.Close()
+				assert.FileExists(t, deltaPath, "pending snapshot must protect dropped L0 deltalog even with dropTolerance=%s", tc.dropTolerance)
+				assert.NotNil(t, mt.GetSegment(ctx, segID))
+
+				// Once snapshot commits durable protection and clears pending,
+				// the pinned L0 segment must still survive GC.
+				dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: collID}, []int64{segID}, nil)
+				dm.SnapshotMeta.ClearSnapshotPending(collID)
+				gc.RecycleDroppedSegments(ctx, nil)
+				io = packed.NewManifestIOContext(1)
+				gc.RecycleDroppedSegment(ctx, io, segID)
+				io.Close()
+				assert.FileExists(t, deltaPath, "committed snapshot pin must protect dropped L0 deltalog")
+				assert.NotNil(t, mt.GetSegment(ctx, segID))
+
+				// Pause check inside RecycleDroppedSegment direct path.
+				records := NewGCPauseRecords()
+				_, err = records.Insert("pause-test", time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				gc.PausedCollection.Insert(collID, records)
+				dm.SnapshotMeta.RebuildAllSegmentProtection()
+				io = packed.NewManifestIOContext(1)
+				gc.RecycleDroppedSegment(ctx, io, segID)
+				io.Close()
+				assert.FileExists(t, deltaPath, "paused collection must protect dropped L0 segment")
+				gc.PausedCollection.Remove(collID)
+
+				// After unpin + unpause, GC obeys DropTolerance.
+				gc.RecycleDroppedSegments(ctx, nil)
+				if tc.wantReclaimed {
+					assert.NoFileExists(t, deltaPath, "unpinned L0 deltalog must be reclaimed once dropTolerance elapses")
+					assert.Nil(t, mt.GetSegment(ctx, segID))
+				} else {
+					assert.FileExists(t, deltaPath, "non-expired dropTolerance must retain dropped L0 deltalog")
+					assert.NotNil(t, mt.GetSegment(ctx, segID))
+				}
+			})
+		}
+	}
+}
+
+func TestGarbageCollector_SnapshotWaitsForBinlogDeletion(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	t.Cleanup(dm.SnapshotMeta.Close)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	file := path.Join(cm.RootPath(), "delta_log/100/10/1000/4")
+	require.NoError(t, cm.Write(ctx, file, []byte("data")))
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+	defer gc.Close()
+	entered, proceed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(proceed) })
+	var remove func(*storage.LocalChunkManager, context.Context, string) error
+	patch := mockey.Mock((*storage.LocalChunkManager).Remove).Origin(&remove).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, key string) error {
+			if key == file {
+				close(entered)
+				<-proceed
+			}
+			return remove(cm, ctx, key)
+		}).Build()
+	go func() {
+		defer close(done)
+		gc.RecycleUnusedBinlogFiles(ctx)
+	}()
+	finish := sync.OnceFunc(func() {
+		unblock()
+		<-done
+		patch.UnPatch()
+	})
+	defer finish()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("GC exited before reaching deletion")
+	case <-time.After(10 * time.Second):
+		t.Fatal("GC did not reach deletion")
+	}
+	collectionGC, orphanGC := dm.SnapshotMeta.SetSnapshotPending(100)
+	assert.NotNil(t, collectionGC, "snapshot selection must wait for the admitted binlog deletion")
+	assert.Nil(t, orphanGC)
+	select {
+	case <-collectionGC:
+		t.Error("GC admission was released before deletion finished")
+	default:
+	}
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("GC did not finish")
+	}
+	finish()
+	if collectionGC != nil {
+		select {
+		case <-collectionGC:
+		case <-time.After(time.Second):
+			t.Fatal("snapshot did not observe the finished deletion")
+		}
+	}
+}
+
+func TestGarbageCollector_V0OrphansYieldOnMidBatchSnapshotPending(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	t.Cleanup(dm.SnapshotMeta.Close)
+	require.True(t, dm.IndexMeta.UsesSegmentSummaries())
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	totalBuilds := v0OrphanRemoveBatchSize + 6
+	summaries := make([]*datapb.SegmentIndexSummary, 0, totalBuilds)
+	staleByBuild := make(map[int64]string, totalBuilds)
+	liveByBuild := make(map[int64]string, totalBuilds)
+	old := time.Now().Add(-2 * time.Hour)
+	for i := 0; i < totalBuilds; i++ {
+		buildID := int64(9001 + i)
+		summaries = append(summaries, &datapb.SegmentIndexSummary{
+			IndexId:      int64(101 + i),
+			BuildId:      buildID,
+			HasArtifact:  true,
+			IndexVersion: 2,
+		})
+		stale := path.Join(cm.RootPath(), common.SegmentIndexV0Path, strconv.FormatInt(buildID, 10), "1/10/1000/stale")
+		live := path.Join(cm.RootPath(), common.SegmentIndexV0Path, strconv.FormatInt(buildID, 10), "2/10/1000/live")
+		require.NoError(t, cm.Write(ctx, stale, []byte("stale")))
+		require.NoError(t, cm.Write(ctx, live, []byte("live")))
+		require.NoError(t, os.Chtimes(stale, old, old))
+		require.NoError(t, os.Chtimes(live, old, old))
+		staleByBuild[buildID] = stale
+		liveByBuild[buildID] = live
+	}
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1000,
+		CollectionID:   100,
+		PartitionID:    10,
+		State:          commonpb.SegmentState_Flushed,
+		IndexSummaries: summaries,
+	})))
+
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{
+		Cli:              cm,
+		MissingTolerance: 0,
+	}))
+	defer gc.Close()
+
+	entered, proceed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(proceed) })
+
+	var recursiveWalks atomic.Int32
+	var removeCalls atomic.Int32
+	var firstRemovedPath atomic.String
+
+	var walkOrigin func(*storage.LocalChunkManager, context.Context, string, bool, storage.ChunkObjectWalkFunc) error
+	walkPatch := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).Origin(&walkOrigin).To(
+		func(lcm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, walkFunc storage.ChunkObjectWalkFunc) error {
+			if recursive {
+				recursiveWalks.Inc()
+			}
+			return walkOrigin(lcm, ctx, prefix, recursive, walkFunc)
+		}).Build()
+
+	var multiRemoveOrigin func(*storage.LocalChunkManager, context.Context, []string) error
+	removePatch := mockey.Mock((*storage.LocalChunkManager).MultiRemove).Origin(&multiRemoveOrigin).To(
+		func(lcm *storage.LocalChunkManager, ctx context.Context, filePaths []string) error {
+			if removeCalls.Inc() == 1 {
+				if len(filePaths) > 0 {
+					firstRemovedPath.Store(filePaths[0])
+				}
+				close(entered)
+				<-proceed
+			}
+			return multiRemoveOrigin(lcm, ctx, filePaths)
+		}).Build()
+
+	go func() {
+		defer close(done)
+		gc.RecycleUnusedIndexFilesV0(ctx)
+	}()
+	finish := sync.OnceFunc(func() {
+		unblock()
+		<-done
+		removePatch.UnPatch()
+		walkPatch.UnPatch()
+	})
+	defer finish()
+
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("V0 orphan GC exited before reaching first MultiRemove")
+	case <-time.After(10 * time.Second):
+		t.Fatal("V0 orphan GC did not reach first MultiRemove")
+	}
+
+	// Mark a snapshot pending while the first admitted deletion is in flight.
+	collectionGC, orphanGC := dm.SnapshotMeta.SetSnapshotPending(200)
+	assert.Nil(t, collectionGC)
+	require.NotNil(t, orphanGC, "snapshot must observe active orphan V0 guard")
+	select {
+	case <-orphanGC:
+		t.Fatal("orphan V0 guard was released before in-flight deletion finished")
+	default:
+	}
+
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("V0 orphan GC did not yield promptly after snapshot became pending")
+	}
+	finish()
+	select {
+	case <-orphanGC:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot did not observe released orphan V0 guard")
+	}
+
+	assert.Equal(t, int32(1), removeCalls.Load(), "pending snapshot must stop further V0 deletions in the batch")
+	assert.Equal(t, int32(1), recursiveWalks.Load(), "pending snapshot must stop recursive LISTing of remaining V0 directories")
+
+	// Find a remaining un-deleted build to verify individual build pins still
+	// skip only the pinned build once pending clears.
+	var pinnedBuild int64
+	removedPath := firstRemovedPath.Load()
+	for buildID, stale := range staleByBuild {
+		if stale == removedPath {
+			assert.NoFileExists(t, stale)
+		} else {
+			assert.FileExists(t, stale)
+			if pinnedBuild == 0 {
+				pinnedBuild = buildID
+			}
+		}
+		assert.FileExists(t, liveByBuild[buildID])
+	}
+	require.NotZero(t, pinnedBuild)
+
+	dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, []int64{pinnedBuild})
+	dm.SnapshotMeta.ClearSnapshotPending(200)
+
+	gc.RecycleUnusedIndexFilesV0(ctx)
+	for buildID, stale := range staleByBuild {
+		if buildID == pinnedBuild {
+			assert.FileExists(t, stale, "pinned V0 build must be skipped while other builds are reclaimed")
+		} else {
+			assert.NoFileExists(t, stale, "unpinned V0 build stale file must be reclaimed")
+		}
+		assert.FileExists(t, liveByBuild[buildID], "published version must remain intact")
+	}
+}

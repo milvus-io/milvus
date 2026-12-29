@@ -411,7 +411,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 	go func() {
 		defer gc.wg.Done()
 		gc.runRecycleTaskWithPauser(ctx, "orphan", gc.Option.ScanInterval, func(ctx context.Context, signal <-chan gcCmd) {
-			// orphan file not controlled by collection level pause for now
+			// Orphan scans skip paused collections whenever a file's collection ID can be resolved.
 			gc.RecycleUnusedBinlogFiles(ctx)
 			gc.RecycleUnusedIndexFilesV0(ctx)
 			gc.recycleUnusedIndexFilesV1(ctx)
@@ -614,6 +614,9 @@ func (gc *GarbageCollector) IsPaused(collectionID int64) bool {
 }
 
 func (gc *GarbageCollector) collectionGCPaused(collectionID int64) bool {
+	if gc.PausedCollection == nil {
+		return false
+	}
 	collPauseUntil, has := gc.PausedCollection.Get(collectionID)
 	return has && time.Now().Before(collPauseUntil.PauseUntil())
 }
@@ -659,14 +662,6 @@ func (gc *GarbageCollector) RecycleUnusedBinlogFiles(ctx context.Context) {
 			checker: func(objectInfo *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool {
 				if segment == nil {
 					return false
-				}
-				// Import V3 pre-registers the segment as Importing but persists
-				// Statslogs only at acceptance; the PK stats file already sits
-				// under stats_log/ while the task retries. Keep it until the
-				// segment leaves Importing, or acceptance would persist a log
-				// ID whose file was already recycled.
-				if segment.GetIsImporting() {
-					return true
 				}
 				logID, err := binlog.GetLogIDFromBingLogPath(objectInfo.FilePath)
 				if err != nil {
@@ -735,8 +730,7 @@ func (gc *GarbageCollector) RecycleUnusedBinlogFiles(ctx context.Context) {
 				if segment == nil {
 					return false
 				}
-				_, ok := getJSONKeyLogs(segment, gc)[objectInfo.FilePath]
-				return ok
+				return isLiveJSONStatsFile(segment, gc.Option.Cli.RootPath(), objectInfo.FilePath)
 			},
 			segmentIDFromPath: parseSegmentIDFromJSONStatsPath,
 			label:             common.JSONStatsPath,
@@ -831,6 +825,71 @@ func (gc *GarbageCollector) recycleUnusedImportV3Prefixes(ctx context.Context) {
 	}
 }
 
+// collectionIDFromGCPath resolves ownership before a deletion is admitted. A
+// negative result keeps unknown paths subject to global snapshot protection.
+func collectionIDFromGCPath(root, file string) int64 {
+	var rel string
+	if root == "" {
+		rel = strings.TrimPrefix(file, "/")
+	} else {
+		var ok bool
+		rel, ok = strings.CutPrefix(file, strings.TrimSuffix(root, "/")+"/")
+		if !ok {
+			return -1
+		}
+	}
+	parts := strings.Split(rel, "/")
+	pos := 1
+	switch parts[0] {
+	case common.SegmentInsertLogPath, common.SegmentStatslogPath, common.SegmentBm25LogPath, common.SegmentDeltaLogPath:
+	case common.TextIndexPath, common.JSONIndexPath:
+		pos = 3
+	case common.JSONStatsPath:
+		pos = 4
+	default:
+		return -1
+	}
+	if len(parts) <= pos {
+		return -1
+	}
+	id, err := strconv.ParseInt(parts[pos], 10, 64)
+	if err != nil || id <= 0 {
+		return -1
+	}
+	return id
+}
+
+// isLiveJSONStatsFile reports whether file matches a live json_stats object
+// recorded on sinfo, including legacy format-1 paths under json_stats/1/....
+func isLiveJSONStatsFile(sinfo *meta.SegmentInfo, rootPath, file string) bool {
+	for _, flog := range sinfo.GetJsonKeyStats() {
+		dataFormat := flog.GetJsonKeyStatsDataFormat()
+		if dataFormat <= 0 {
+			continue
+		}
+		prefix := metautil.BuildJSONKeyStatsPrefix(
+			rootPath,
+			dataFormat,
+			flog.GetBuildID(),
+			flog.GetVersion(),
+			sinfo.GetCollectionID(),
+			sinfo.GetPartitionID(),
+			sinfo.GetID(),
+			flog.GetFieldID(),
+		)
+		for _, f := range flog.GetFiles() {
+			expected := f
+			if !metautil.IsJSONKeyStatsFullPath(f) {
+				expected = path.Join(prefix, f)
+			}
+			if expected == file {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // recycleUnusedBinLogWithChecker scans the prefix and checks the path with checker.
 // GC the file if checker returns false.
 func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, referenced retainedSegments, prefix string, label string, segmentIDFromPath func(rootPath, filePath string) (int64, error), checker func(objectInfo *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool) {
@@ -872,7 +931,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				return true
 			}
 			ownerID, ownerSegmentID, indexBuildID = collectionID, segmentID, buildID
-			if !canReclaimIndex(chunkInfo.FilePath, collectionID, segmentID, buildID) {
+			if gc.collectionGCPaused(collectionID) || !canReclaimIndex(chunkInfo.FilePath, collectionID, segmentID, buildID) {
 				valid++
 				return true
 			}
@@ -913,8 +972,10 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 
 			segment := gc.Meta.GetSegment(ctx, segmentID)
 
-			// Skip V3 segments — orphan files managed by loon
-			if segment != nil && segment.GetStorageVersion() == storage.StorageV3 {
+			// Imports publish their inventory only after copying every file.
+			// Read this flag before consulting the inventory.
+			if segment != nil && (segment.GetIsImporting() || segment.GetState() == commonpb.SegmentState_Importing ||
+				segment.GetStorageVersion() == storage.StorageV3) {
 				valid++
 				return true
 			}
@@ -926,11 +987,18 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			}
 
 			// Check if segment is referenced by any snapshot before deleting its binlog.
-			collectionID := int64(-1)
+			collectionID := collectionIDFromGCPath(rootPath, chunkInfo.FilePath)
 			if segment != nil {
 				collectionID = segment.GetCollectionID()
 			}
 			ownerID, ownerSegmentID = collectionID, segmentID
+			if gc.collectionGCPaused(collectionID) {
+				logger.RatedInfo(ctx, 1.0, "skip GC binlog files since collection is paused",
+					mlog.FieldCollectionID(collectionID),
+					mlog.FieldSegmentID(segmentID))
+				valid++
+				return true
+			}
 			if gc.blocksSegment(collectionID, segmentID, &referenced) {
 				logger.Info(ctx, "skip GC binlog files since segment is protected by snapshot",
 					mlog.Int64("segmentID", segmentID))
@@ -948,6 +1016,9 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				return struct{}{}, nil
 			}
 			defer release()
+			if gc.collectionGCPaused(ownerID) {
+				return struct{}{}, nil
+			}
 			if indexBuildID != 0 {
 				if gc.blocksBuild(ctx, ownerID, ownerSegmentID, indexBuildID) {
 					return struct{}{}, nil
@@ -1278,7 +1349,9 @@ func (gc *GarbageCollector) recycleDroppedSegment(ctx context.Context, io *packe
 	}
 	defer release()
 	canRemove := func() bool {
-		return !gc.blocksSegment(segment.GetCollectionID(), segmentID, nil) && !gc.dataViewRetainsL0(segment)
+		return !gc.collectionGCPaused(segment.GetCollectionID()) &&
+			!gc.blocksSegment(segment.GetCollectionID(), segmentID, nil) &&
+			!gc.dataViewRetainsL0(segment)
 	}
 	if !canRemove() {
 		return
@@ -2391,7 +2464,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 
-		if gc.blocksBuild(ctx, segIdx.CollectionID, segIdx.SegmentID, buildID) {
+		if gc.collectionGCPaused(segIdx.CollectionID) || gc.blocksBuild(ctx, segIdx.CollectionID, segIdx.SegmentID, buildID) {
 			return true
 		}
 
@@ -2412,7 +2485,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 						return struct{}{}, nil
 					}
 					defer release()
-					if gc.blocksBuild(ctx, segIdx.CollectionID, segIdx.SegmentID, buildID) {
+					if gc.collectionGCPaused(segIdx.CollectionID) || gc.blocksBuild(ctx, segIdx.CollectionID, segIdx.SegmentID, buildID) {
 						return struct{}{}, nil
 					}
 					logger := logger.With(mlog.String("file", file))
@@ -2494,6 +2567,9 @@ func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix str
 
 	for prefix, buildID := range candidates {
 		if ctx.Err() != nil {
+			return
+		}
+		if sm := gc.Option.SnapshotMeta; sm != nil && sm.HasSnapshotPending() {
 			return
 		}
 		version, published := publishedVersions[buildID]
@@ -2718,7 +2794,7 @@ func (gc *GarbageCollector) recycleUnusedIndexFilesV1(ctx context.Context) {
 			log.Warn(ctx, "recycleUnusedIndexFiles skip unparsable index file", mlog.String("file", file), mlog.Err(err))
 			return true
 		}
-		if !canReclaim(file, collectionID, segmentID, buildID) {
+		if gc.collectionGCPaused(collectionID) || !canReclaim(file, collectionID, segmentID, buildID) {
 			valid++
 			return true
 		}
@@ -2728,7 +2804,7 @@ func (gc *GarbageCollector) recycleUnusedIndexFilesV1(ctx context.Context) {
 				return struct{}{}, nil
 			}
 			defer release()
-			if gc.blocksBuild(ctx, collectionID, segmentID, buildID) {
+			if gc.collectionGCPaused(collectionID) || gc.blocksBuild(ctx, collectionID, segmentID, buildID) {
 				return struct{}{}, nil
 			}
 			if err := gc.Option.Cli.Remove(ctx, file); err != nil {
@@ -2901,7 +2977,8 @@ func (gc *GarbageCollector) recycleStatsFiles(ctx context.Context, signal <-chan
 		if ctx.Err() != nil {
 			return
 		}
-		if gc.collectionGCPaused(seg.GetCollectionID()) || gc.blocksStats(ctx, seg) {
+		if seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing ||
+			gc.collectionGCPaused(seg.GetCollectionID()) || gc.blocksStats(ctx, seg) {
 			continue
 		}
 		gc.ackSignal(signal)
@@ -2938,18 +3015,14 @@ func (gc *GarbageCollector) recycleStatsFiles(ctx context.Context, signal <-chan
 	}
 	// Older JSON formats share a prefix across collections. Resolve each
 	// object's owner, including collections skipped by the loop above.
-	var referenced retainedSegments
-	if maxFormat > 1 {
-		referenced = gc.referencedSegments()
-	}
 	for format := int64(1); format < maxFormat; format++ {
 		if ctx.Err() != nil {
 			return
 		}
 		gc.ackSignal(signal)
-		prefix := path.Join(root, common.JSONStatsPath, strconv.FormatInt(format, 10))
+		prefix := path.Join(root, common.JSONStatsPath, strconv.FormatInt(format, 10)) + "/"
 		if !gc.removeStatsPrefix(ctx, prefix, statsGCTarget{
-			obsoleteFormat: format, referenced: &referenced, walkFailure: "json stats lower data format files recycle failed when walk with prefix",
+			obsoleteFormat: format, walkFailure: "json stats lower data format files recycle failed when walk with prefix",
 		}) {
 			return
 		}
@@ -2958,7 +3031,6 @@ func (gc *GarbageCollector) recycleStatsFiles(ctx context.Context, signal <-chan
 }
 
 type statsGCTarget struct {
-	referenced     *retainedSegments
 	segment        *meta.SegmentInfo
 	fieldID        int64
 	obsoleteFormat int64 // positive only for a shared JSON format prefix
@@ -2966,24 +3038,35 @@ type statsGCTarget struct {
 }
 
 func (gc *GarbageCollector) removeStatsPrefix(ctx context.Context, prefix string, target statsGCTarget) bool {
+	root := gc.Option.Cli.RootPath()
 	var futures []*conc.Future[struct{}]
 	err := gc.Option.Cli.WalkWithPrefix(ctx, prefix, true, func(obj *storage.ChunkObjectInfo) bool {
 		file := obj.FilePath
+		if gc.Option.MissingTolerance > 0 && time.Since(obj.ModifyTime) <= gc.Option.MissingTolerance {
+			return true
+		}
 		seg := target.segment
+		collectionID := int64(-1)
+		if seg != nil {
+			collectionID = seg.GetCollectionID()
+		}
 		var orphanID int64
 		if target.obsoleteFormat > 0 {
-			id, err := parseSegmentIDFromJSONStatsPath(gc.Option.Cli.RootPath(), file)
-			if err != nil || !strings.HasPrefix(file, prefix+"/") {
+			id, err := parseSegmentIDFromJSONStatsPath(root, file)
+			if err != nil || !strings.HasPrefix(file, prefix) {
 				return true
 			}
+			collectionID = collectionIDFromGCPath(root, file)
 			seg = gc.Meta.GetSegment(ctx, id)
 			if seg == nil {
 				orphanID = id
-				if gc.blocksSegment(-1, id, target.referenced) {
+				if collectionID < 0 || gc.collectionGCPaused(collectionID) || gc.blocksSegment(collectionID, id, nil) {
 					return true
 				}
 			} else {
-				if gc.collectionGCPaused(seg.GetCollectionID()) || gc.blocksStats(ctx, seg) {
+				collectionID = seg.GetCollectionID()
+				if seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing ||
+					gc.collectionGCPaused(collectionID) || gc.blocksStats(ctx, seg) {
 					return true
 				}
 				for _, stats := range seg.GetJsonKeyStats() {
@@ -2994,17 +3077,16 @@ func (gc *GarbageCollector) removeStatsPrefix(ctx context.Context, prefix string
 			}
 		}
 		futures = append(futures, gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			collectionID := int64(-1)
-			if seg != nil {
-				collectionID = seg.GetCollectionID()
-			}
 			release, ok := gc.guardIndexGC(collectionID)
 			if !ok {
 				return struct{}{}, nil
 			}
 			defer release()
+			if gc.collectionGCPaused(collectionID) {
+				return struct{}{}, nil
+			}
 			if seg == nil {
-				if gc.blocksSegment(collectionID, orphanID, target.referenced) || gc.Meta.GetSegment(ctx, orphanID) != nil {
+				if gc.blocksSegment(collectionID, orphanID, nil) || gc.Meta.GetSegment(ctx, orphanID) != nil {
 					return struct{}{}, nil
 				}
 			} else if gc.blocksStats(ctx, seg) {
