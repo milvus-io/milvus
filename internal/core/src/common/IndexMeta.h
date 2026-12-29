@@ -21,7 +21,7 @@
 #include <memory>
 #include <string>
 
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/utils.h"
 

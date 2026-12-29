@@ -25,6 +25,7 @@
 #include "common/Utils.h"
 #include "knowhere/emb_list_utils.h"
 #include "knowhere/index/index_factory.h"
+#include "common/TypesKnowhere.h"
 
 namespace milvus::index {
 

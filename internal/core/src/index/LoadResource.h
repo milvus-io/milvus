@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "storage/artifact/FileSink.h"
 #include "storage/artifact/LoadOptions.h"
 #include "common/resource_c.h"

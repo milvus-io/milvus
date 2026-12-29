@@ -27,6 +27,8 @@
 
 #include <array>
 #include <numeric>
+#include "common/TypesPlanPb.h"
+#include "common/FieldDataJson.h"
 
 namespace {
 

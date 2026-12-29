@@ -38,6 +38,7 @@
 #include "common/Json.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/IndexPathSelection.h"
 #include "exec/expression/ValueLookupSource.h"

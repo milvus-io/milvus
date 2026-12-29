@@ -29,7 +29,8 @@
 #include "gtest/gtest.h"
 #include "common/QueryInfo.h"
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/GroupByTypes.h"
 #include "common/type_c.h"
 #include "common/VectorTrait.h"
 #include "pb/plan.pb.h"

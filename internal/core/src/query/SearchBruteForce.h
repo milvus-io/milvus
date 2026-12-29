@@ -20,7 +20,7 @@
 #include "common/IndexMeta.h"
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/expected.h"
 #include "knowhere/index/index_node.h"
 #include "query/SubSearchResult.h"

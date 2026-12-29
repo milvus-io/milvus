@@ -21,6 +21,7 @@
 #include <string>
 
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 

@@ -65,6 +65,7 @@
 #include "common/Utils.h"
 #include "common/Span.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/VectorArray.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"

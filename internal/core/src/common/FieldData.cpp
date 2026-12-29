@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/FastMem.h"
 
 #include <simdjson.h>
@@ -41,6 +42,7 @@
 #include "common/Json.h"
 #include "pb/schema.pb.h"
 #include "simdjson/padded_string.h"
+#include "common/TypesArrow.h"
 
 namespace milvus {
 

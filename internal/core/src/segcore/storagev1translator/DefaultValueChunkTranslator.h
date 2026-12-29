@@ -24,7 +24,7 @@
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
 #include "common/StructElementOffsets.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
 #include "mmap/Types.h"

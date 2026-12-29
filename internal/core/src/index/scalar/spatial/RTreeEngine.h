@@ -29,6 +29,7 @@
 #include <boost/geometry/geometries/point.hpp>
 #include <boost/geometry/index/rtree.hpp>
 #include <geos_c.h>
+#include "common/Geometry.h"
 
 // Boost geometry engine, composed by the spatial builder and reader. Separate
 // build/query types keep disjoint operations off the wrong lifecycle interface.

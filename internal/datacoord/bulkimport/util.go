@@ -1558,6 +1558,9 @@ func createSortCompactionTask(ctx context.Context,
 	alloc allocator.Allocator,
 ) (*datapb.CompactionTask, error) {
 	log := mlog.With(WrapTaskLog(t)...)
+	// CheckImportingJob drops the segments a task left unused before the job
+	// reaches Sorting. This covers jobs that were already Sorting when a
+	// DataCoord without that step handed them over.
 	if originSegment.GetNumOfRows() == 0 {
 		operator := meta.UpdateStatusOperator(originSegment.GetID(), commonpb.SegmentState_Dropped)
 		err := mt.UpdateSegmentsInfo(ctx, operator)

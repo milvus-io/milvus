@@ -26,9 +26,14 @@
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/TypesSchemaPb.h"
+#include "common/Types_fwd.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/schema.pb.h"
+
+namespace arrow {
+class DataType;
+}  // namespace arrow
 
 namespace milvus {
 using TypeParams = std::map<std::string, std::string>;

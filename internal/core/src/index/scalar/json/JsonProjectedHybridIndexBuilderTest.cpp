@@ -29,6 +29,7 @@
 
 #include "common/Consts.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "index/contracts/query/INullReader.h"
 #include "common/JsonCastType.h"
 #include "index/Families.h"

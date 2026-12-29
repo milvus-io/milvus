@@ -24,6 +24,7 @@
 
 #include "common/Consts.h"
 #include "common/Schema.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"

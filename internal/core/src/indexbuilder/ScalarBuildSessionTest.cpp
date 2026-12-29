@@ -30,6 +30,7 @@
 #include "common/Array.h"
 #include "common/Consts.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
 #include "index/Families.h"

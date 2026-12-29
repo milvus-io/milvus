@@ -31,6 +31,7 @@
 #include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "test_utils/GenExprProto.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::query;

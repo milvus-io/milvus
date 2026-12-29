@@ -55,6 +55,7 @@
 #include "segcore/SegcoreConfig.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/Utils.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace exec {
