@@ -43,6 +43,20 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities = 2);
 
+// HIGH and LOW retain their FIFO queues.
+[[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
+                     std::shared_ptr<folly::ThreadFactory> thread_factory);
+
+bool
+CurrentLoadIsUrgent();
+
+// Preserve the runtime priority on direct HIGH/LOW submissions. Leave
+// the raw queue and its submission behavior unchanged when QoS is off.
+[[nodiscard]] folly::Executor::KeepAlive<>
+BindLoadWorker(folly::CPUThreadPoolExecutor& pool,
+               LoadSchedulingPriority priority);
+
 // For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
 // Callers serialize resizes and handle disabling the pool separately.
 void

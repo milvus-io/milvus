@@ -123,14 +123,18 @@ OpenIndexSource(const IndexLoadRequest& request,
                 std::move(source))}};
     }
     const auto pool_priority = milvus::PriorityForLoad(priority);
-    auto open =
-        folly::via(&milvus::ThreadPools::GetExecutor(pool_priority), [&] {
-            auto input =
-                manager.OpenInputStream(files.paths.front(), is_index_file);
-            AssertInfo(input != nullptr, "Failed to open packed index");
-            auto size = input->Size();
-            return std::pair{std::move(input), size};
-        }).semi();
+    auto open = folly::via(storage::BindLoadWorker(
+                               milvus::ThreadPools::GetExecutor(pool_priority),
+                               *operation.ctx.runtime_load_priority),
+                           [&] {
+                               auto input = manager.OpenInputStream(
+                                   files.paths.front(), is_index_file);
+                               AssertInfo(input != nullptr,
+                                          "Failed to open packed index");
+                               auto size = input->Size();
+                               return std::pair{std::move(input), size};
+                           })
+                    .semi();
     auto [input, size] = co_await folly::coro::co_withCancellation(
         folly::CancellationToken{}, std::move(open));
     storage::ThrowIfCancelled(token, "open packed index");
@@ -139,7 +143,8 @@ OpenIndexSource(const IndexLoadRequest& request,
         size,
         files.context.fieldDataMeta.collection_id,
         pool_priority,
-        token);
+        token,
+        operation.ctx.runtime_load_priority);
 
     co_return OpenedIndexSource{PackedIndexSource{
         std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};

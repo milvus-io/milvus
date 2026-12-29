@@ -60,11 +60,13 @@ class IndexEntryReader {
     // Await admission and HIGH/LOW work; all issued work drains before return.
     // The reader, input and referenced arguments must outlive each task.
     static folly::coro::Task<std::unique_ptr<IndexEntryReader>>
-    OpenAsync(std::shared_ptr<milvus::InputStream> input,
-              int64_t file_size,
-              int64_t collection_id = 0,
-              ThreadPoolPriority priority = ThreadPoolPriority::HIGH,
-              folly::CancellationToken token = {});
+    OpenAsync(
+        std::shared_ptr<milvus::InputStream> input,
+        int64_t file_size,
+        int64_t collection_id = 0,
+        ThreadPoolPriority priority = ThreadPoolPriority::HIGH,
+        folly::CancellationToken token = {},
+        std::optional<LoadSchedulingPriority> runtime_priority = std::nullopt);
 
     folly::coro::Task<Entry>
     ReadEntryAsync(const std::string& name);

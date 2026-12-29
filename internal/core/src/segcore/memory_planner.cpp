@@ -48,7 +48,6 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadCPUQoS.h"
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
@@ -287,6 +286,10 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         auto& pool =
             ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
 
+        auto worker = storage::BindLoadWorker(
+            pool,
+            cachinglayer::LoadAdmissionController::ResolvePriority(
+                op_ctx, ToLoadSchedulingPriority(priority)));
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
@@ -326,7 +329,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 futures.emplace_back(
                     folly::via(
-                        &pool,
+                        worker.copy(),
                         [block,
                          prepared,
                          file,
@@ -334,9 +337,6 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                          schema,
                          reader_memory_limit,
                          op_ctx]() {
-                            storage::ScopedUrgentLoad scope(
-                                op_ctx && op_ctx->runtime_load_priority ==
-                                              LoadSchedulingPriority::Urgent);
                             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                             auto result = prepared->MakeReader(
                                 schema,
@@ -566,6 +566,7 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     // Only the worker pool is limited to two classes.
     auto& pool =
         ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
+    auto worker = storage::BindLoadWorker(pool, budget_priority);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());
@@ -586,17 +587,14 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             const auto submitted = milvus::monitor::QueryStageClock::now();
             futures.emplace_back(
                 folly::via(
-                    &pool,
+                    worker.copy(),
                     [batch = std::move(batch),
                      submitted,
                      &reader_factory,
                      &finalize_cell,
                      reader_memory_limit,
-                     budget_priority,
                      token,
                      lease = std::move(lease)]() mutable {
-                        storage::ScopedUrgentLoad scope(
-                            budget_priority == LoadSchedulingPriority::Urgent);
                         const auto started =
                             milvus::monitor::QueryStageClock::now();
                         // Release before promise completion, after ReadCellBatch's

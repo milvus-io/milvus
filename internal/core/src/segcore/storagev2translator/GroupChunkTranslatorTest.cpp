@@ -308,14 +308,15 @@ TEST_P(GroupChunkTranslatorTest,
 
 TEST_P(GroupChunkTranslatorTest,
        AsyncPreparationYieldsAndPreservesRequestedOrder) {
-    for (const auto priority : {proto::common::LoadPriority::HIGH,
-                                proto::common::LoadPriority::LOW}) {
+    for (const auto priority : {LoadSchedulingPriority::High,
+                                LoadSchedulingPriority::Low,
+                                LoadSchedulingPriority::Urgent}) {
         SCOPED_TRACE(static_cast<int>(priority));
         auto fs = std::make_shared<test::CountedFileSystem>(fs_);
         std::vector<std::string> files;
         auto translator = MakeFooterReuseTranslator(fs, files);
         OpContext ctx;
-        ctx.runtime_load_priority = ToLoadSchedulingPriority(priority);
+        ctx.runtime_load_priority = priority;
         folly::CPUThreadPoolExecutor executor(1);
         std::promise<std::string> opened;
         auto opened_future = opened.get_future();
@@ -341,7 +342,7 @@ TEST_P(GroupChunkTranslatorTest,
         auto unblock = folly::makeGuard([&] { release.set_value(); });
         ASSERT_EQ(opened_future.wait_for(std::chrono::seconds(3)),
                   std::future_status::ready);
-        const auto prefix = priority == proto::common::LoadPriority::HIGH
+        const auto prefix = priority != LoadSchedulingPriority::Low
                                 ? "HIGH_SEGC_POOL"
                                 : "LOW_SEGC_POOL";
         EXPECT_TRUE(opened_future.get().starts_with(prefix));

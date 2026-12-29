@@ -19,6 +19,7 @@
 #include "log/Log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <mutex>
 #include "common/EasyAssert.h"
@@ -50,6 +51,11 @@ struct DefaultExecutorState {
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
+    const size_t query_threads =
+        static_cast<size_t>(std::max(1, milvus::CPU_NUM));
+    // Pools are never replaced. Rebinding does not need the resize lock.
+    std::atomic<folly::Executor*> background_id{nullptr};
+    std::atomic<folly::Executor*> query_id{nullptr};
 };
 
 DefaultExecutorState&
@@ -74,7 +80,10 @@ GetDefaultAsyncLoadExecutor() {
              FLAGS_dynamic_cputhreadpoolexecutor
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
-            WithLoadCPUQoS(MakeAsyncLoadThreadFactory(), true));
+            WithLoadCPUQoS(MakeAsyncLoadThreadFactory(),
+                           LoadWorker::Background));
+        state.background_id.store(state.executor.get(),
+                                  std::memory_order_release);
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);
@@ -86,27 +95,37 @@ SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
     if (!LoadCPUQoSEnabled()) {
         return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
     }
-    // Rebinding may change priority. Only redirect our own async pools,
-    // never caller-provided executors such as MIDDLE or local file IO.
     auto& state = GetDefaultExecutorState();
-    {
-        std::lock_guard lock(state.executor_mutex);
-        if (executor && executor.get() != state.executor.get() &&
-            executor.get() != state.query_load.get()) {
+    if (!is_query_load) {
+        if (executor &&
+            executor.get() != state.query_id.load(std::memory_order_acquire)) {
             return executor;
         }
-        if (is_query_load) {
-            if (!state.query_load) {
-                state.query_load = MakeLoadPriorityExecutor(
-                    {static_cast<size_t>(std::max(1, milvus::CPU_NUM)), 1},
-                    WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>(
-                                       "SEGC_QALOAD_"),
-                                   false));
-            }
-            return folly::getKeepAliveToken(state.query_load.get());
-        }
+        return GetDefaultAsyncLoadExecutor();
     }
-    return GetDefaultAsyncLoadExecutor();
+    if (executor &&
+        executor.get() != state.background_id.load(std::memory_order_acquire)) {
+        return executor;
+    }
+    static auto& query = []() -> folly::CPUThreadPoolExecutor& {
+        auto& owner = GetDefaultExecutorState();
+        std::lock_guard lock(owner.executor_mutex);
+        owner.query_load = MakeLoadPriorityExecutor(
+            {owner.query_threads, 1},
+            WithLoadCPUQoS(
+                std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"),
+                LoadWorker::Foreground));
+        owner.query_id.store(owner.query_load.get(), std::memory_order_release);
+        return *owner.query_load;
+    }();
+    return folly::getKeepAliveToken(&query);
+}
+
+size_t
+GetAsyncLoadWorkerLimit() {
+    const auto background = static_cast<size_t>(GetAsyncLoadThreadPoolSize());
+    return background +
+           (LoadCPUQoSEnabled() ? GetDefaultExecutorState().query_threads : 0);
 }
 
 void

@@ -59,6 +59,7 @@
 #include "storage/Util.h"
 #include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus::segcore::storagev2translator {
 
@@ -417,27 +418,32 @@ GroupChunkTranslator::get_cells_async(
     // Batch tasks share the contexts, but the translator never retains them.
     auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
     auto prepare =
-        folly::via(&pool, [this, ctx, &cell_specs] {
-            PreparedParquetFiles prepared_files(insert_files_.size());
-            for (const auto& spec : cell_specs) {
-                if (prepared_files[spec.file_idx]) {
-                    continue;
+        folly::via(
+            storage::BindLoadWorker(pool, *ctx->runtime_load_priority),
+            [this, ctx, &cell_specs] {
+                PreparedParquetFiles prepared_files(insert_files_.size());
+                for (const auto& spec : cell_specs) {
+                    if (prepared_files[spec.file_idx]) {
+                        continue;
+                    }
+                    CheckCancellation(
+                        ctx, segment_id_, "GroupChunkTranslator::prepare");
+                    const auto& path = insert_files_[spec.file_idx];
+                    auto result = milvus_storage::PreparedParquetFile::Open(
+                        fs_, path, storage::GetReaderProperties());
+                    if (!result.ok()) {
+                        ThrowInfo(
+                            storage::ArrowStatusToErrorCode(result.status()),
+                            "[StorageV2] Failed to prepare file {}: {}",
+                            path,
+                            result.status().ToString());
+                    }
+                    prepared_files[spec.file_idx] =
+                        std::move(result).ValueOrDie();
                 }
-                CheckCancellation(
-                    ctx, segment_id_, "GroupChunkTranslator::prepare");
-                const auto& path = insert_files_[spec.file_idx];
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs_, path, storage::GetReaderProperties());
-                if (!result.ok()) {
-                    ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
-                              "[StorageV2] Failed to prepare file {}: {}",
-                              path,
-                              result.status().ToString());
-                }
-                prepared_files[spec.file_idx] = std::move(result).ValueOrDie();
-            }
-            return prepared_files;
-        }).semi();
+                return prepared_files;
+            })
+            .semi();
     // Issued blocking I/O must finish before the borrowed context/specs unwind.
     auto prepared_files = co_await folly::coro::co_withCancellation(
         folly::CancellationToken{}, std::move(prepare));

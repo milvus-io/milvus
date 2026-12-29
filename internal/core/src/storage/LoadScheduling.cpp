@@ -54,14 +54,16 @@ struct LoadTaskGroup;
 class LoadSequenceData final : public folly::RequestData {
  public:
     explicit LoadSequenceData(uint64_t sequence,
+                              bool urgent,
                               const std::shared_ptr<LoadTaskGroup>& group = {})
-        : sequence(sequence), group(group) {
+        : sequence(sequence), urgent(urgent), group(group) {
     }
     bool
     hasCallback() override {
         return false;
     }
     const uint64_t sequence;
+    const bool urgent;
     const std::weak_ptr<LoadTaskGroup> group;
 };
 
@@ -80,11 +82,7 @@ class LoadExecutor final : public folly::Executor {
         // Coroutine continuations may use this executor after their caller returns.
         auto keep_alive = folly::Executor::getKeepAliveToken(this);
         auto task = [keep_alive = std::move(keep_alive),
-                     urgent = load_priority_ == LoadSchedulingPriority::Urgent,
-                     func = std::move(func)]() mutable {
-            ScopedUrgentLoad scope(urgent);
-            func();
-        };
+                     func = std::move(func)]() mutable { func(); };
         auto enqueue = [&]() {
             if (supports_priorities_) {
                 executor_->addWithPriority(std::move(task), priority_);
@@ -92,9 +90,11 @@ class LoadExecutor final : public folly::Executor {
                 executor_->add(std::move(task));
             }
         };
+        const bool urgent = load_priority_ == LoadSchedulingPriority::Urgent;
         const auto* existing = dynamic_cast<const LoadSequenceData*>(
             folly::RequestContext::get()->getContextData(kLoadSequenceToken));
         if (existing != nullptr && existing->sequence == sequence_ &&
+            existing->urgent == urgent &&
             !existing->group.owner_before(group_) &&
             !group_.owner_before(existing->group)) {
             enqueue();
@@ -102,7 +102,7 @@ class LoadExecutor final : public folly::Executor {
         }
         folly::ShallowCopyRequestContextScopeGuard context(
             kLoadSequenceToken,
-            std::make_unique<LoadSequenceData>(sequence_, group_));
+            std::make_unique<LoadSequenceData>(sequence_, urgent, group_));
         enqueue();
     }
 
@@ -474,7 +474,7 @@ class LoadTaskQueue final
 };
 
 // Each pool fixes its queue implementation at construction.
-class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
+class PriorityThreadPoolExecutor : public folly::CPUThreadPoolExecutor {
  public:
     PriorityThreadPoolExecutor(std::pair<size_t, size_t> threads,
                                std::array<size_t, 3> weights,
@@ -586,7 +586,76 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
     return folly::Executor::MID_PRI;
 }
 
+// Folly invokes TaskObserver::taskDequeued before restoring RequestContext.
+// Wrap the callable instead so raw submissions and priority-bound tasks both
+// see the submitter's runtime priority. Both add overloads funnel through here.
+template <typename Base>
+class PlacedExecutor final : public Base {
+ public:
+    using Base::add;
+    using Base::Base;
+
+    void
+    add(folly::Func fn,
+        std::chrono::milliseconds expiration,
+        folly::Func expired) override {
+        Base::add(Wrap(std::move(fn)), expiration, std::move(expired));
+    }
+
+    void
+    add(folly::Func fn,
+        int8_t priority,
+        std::chrono::milliseconds expiration,
+        folly::Func expired) override {
+        Base::add(
+            Wrap(std::move(fn)), priority, expiration, std::move(expired));
+    }
+
+ private:
+    static folly::Func
+    Wrap(folly::Func fn) {
+        return [fn = std::move(fn)]() mutable {
+            ScopedLoadTask placement;
+            fn();
+        };
+    }
+};
+
+template <typename Base, typename... Args>
+std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeExecutor(Args&&... args) {
+    if (LoadCPUQoSEnabled()) {
+        return std::make_unique<PlacedExecutor<Base>>(
+            std::forward<Args>(args)...);
+    }
+    return std::make_unique<Base>(std::forward<Args>(args)...);
+}
+
 }  // namespace
+
+folly::Executor::KeepAlive<>
+BindLoadWorker(folly::CPUThreadPoolExecutor& pool,
+               LoadSchedulingPriority priority) {
+    folly::Executor::KeepAlive<> executor = folly::getKeepAliveToken(&pool);
+    if (!LoadCPUQoSEnabled()) {
+        return executor;
+    }
+    return ResolveLoadExecutor(std::move(executor), priority);
+}
+
+bool
+CurrentLoadIsUrgent() {
+    const auto* data = dynamic_cast<const LoadSequenceData*>(
+        folly::RequestContext::get()->getContextData(kLoadSequenceToken));
+    return data && data->urgent;
+}
+
+std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
+                     std::shared_ptr<folly::ThreadFactory> thread_factory) {
+    return MakeExecutor<folly::CPUThreadPoolExecutor>(
+        threads, std::move(thread_factory));
+}
 
 void
 SetLoadSequenceQueueEnabled(bool enabled) {
@@ -607,12 +676,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
     }
-    return std::make_unique<PriorityThreadPoolExecutor>(
-        threads,
-        weights,
-        std::move(thread_factory),
-        use_sequence_queue,
-        default_num_priorities);
+    return MakeExecutor<PriorityThreadPoolExecutor>(threads,
+                                                    weights,
+                                                    std::move(thread_factory),
+                                                    use_sequence_queue,
+                                                    default_num_priorities);
 }
 
 void

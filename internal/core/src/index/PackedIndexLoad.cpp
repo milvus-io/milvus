@@ -38,6 +38,7 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                          storage::ArtifactStorageNamespace storage_namespace,
                          bool use_async_load,
                          proto::common::LoadPriority priority,
+                         LoadSchedulingPriority runtime_priority,
                          folly::CancellationToken token) {
     storage::ThrowIfCancelled(token, "inspect packed index metadata");
     AssertInfo(files.size() == 1 && context.Valid(),
@@ -56,17 +57,19 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                 folly::CancellationToken{},
                 manager.OpenInputStreamAsync(files.front(), is_index_file)));
     } else {
-        auto open = folly::via(&milvus::ThreadPools::GetExecutor(
-                                   milvus::PriorityForLoad(priority)),
-                               [&] {
-                                   auto input = manager.OpenInputStream(
-                                       files.front(), is_index_file);
-                                   AssertInfo(input != nullptr,
-                                              "Failed to open packed index");
-                                   sync_size = input->Size();
-                                   return input;
-                               })
-                        .semi();
+        auto open =
+            folly::via(
+                storage::BindLoadWorker(milvus::ThreadPools::GetExecutor(
+                                            milvus::PriorityForLoad(priority)),
+                                        runtime_priority),
+                [&] {
+                    auto input =
+                        manager.OpenInputStream(files.front(), is_index_file);
+                    AssertInfo(input != nullptr, "Failed to open packed index");
+                    sync_size = input->Size();
+                    return input;
+                })
+                .semi();
         opened =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(open)));
@@ -80,7 +83,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
             sync_size,
             context.fieldDataMeta.collection_id,
             milvus::PriorityForLoad(priority),
-            token);
+            token,
+            runtime_priority);
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }
@@ -106,6 +110,7 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
         storage_namespace,
         use_async,
         priority,
+        cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx),
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
     return use_async
                ? folly::coro::blockingWait(folly::coro::co_withExecutor(

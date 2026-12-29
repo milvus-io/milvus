@@ -31,13 +31,17 @@ folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load);
 
-// Configures workers without creating an unused executor. Positive values only.
+// Scratch and writer estimates must include the lazy, fixed-limit query pool.
+[[nodiscard]] size_t
+GetAsyncLoadWorkerLimit();
+
+// Configures background workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
 // shrinking may wait for running workers. Existing tasks and keep-alives survive.
 void
 SetAsyncLoadThreadPoolSize(int threads);
 
-// Returns the configured worker limit, including before first executor use.
+// Returns the configured background worker limit, including before first executor use.
 [[nodiscard]] int
 GetAsyncLoadThreadPoolSize();
 

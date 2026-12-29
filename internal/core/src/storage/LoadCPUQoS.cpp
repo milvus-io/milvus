@@ -19,13 +19,16 @@
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -34,6 +37,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/Indestructible.h>
 #include "log/Log.h"
+#include "storage/LoadScheduling.h"
 #endif
 
 namespace milvus::storage {
@@ -46,9 +50,14 @@ namespace fs = std::filesystem;
 struct Groups {
     fs::path parent;
     fs::path load;
+    // Keep the advisory lock through lazy pool creation and idle periods.
+    int owner_fd = -1;
 };
 std::atomic<const Groups*> active{nullptr};
-thread_local bool in_load = false;
+enum class Placement { Unknown, Parent, Child };
+thread_local Placement current = Placement::Unknown;
+thread_local LoadWorker worker = LoadWorker::Foreground;
+thread_local bool managed = false;
 
 bool
 HasToken(const fs::path& path, const std::string& value) {
@@ -74,7 +83,8 @@ Write(const fs::path& path, const std::string& value) {
 
 bool
 Move(const fs::path& group) {
-    return Write(group / "cgroup.threads", std::to_string(syscall(SYS_gettid)));
+    // Zero selects the calling thread without a cross-thread migration.
+    return Write(group / "cgroup.threads", "0");
 }
 
 struct Policy {
@@ -153,6 +163,15 @@ Prepare(Groups& groups, const Policy& policy) {
         !HasToken(root / "cgroup.controllers", "cpu")) {
         return false;
     }
+    // All instances under the same delegated parent share one child name.
+    const int fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    auto unlock = folly::makeGuard([fd] { close(fd); });
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        return false;
+    }
     bool created = false;
     bool enabled_cpu = false;
     const auto control = root / "cgroup.subtree_control";
@@ -164,25 +183,24 @@ Prepare(Groups& groups, const Policy& policy) {
             Write(control, "-cpu");
         }
     });
-    if (!fs::exists(groups.load)) {
-        // Do not change the topology or CPU policy of other children.
+    const bool enable_cpu = !HasToken(control, "cpu");
+    const bool create = !fs::exists(groups.load);
+    if (create || enable_cpu) {
+        // Enabling a controller also affects siblings.
         for (const auto& entry : fs::directory_iterator(root)) {
-            if (entry.is_directory()) {
-                return false;
-            }
-        }
-        created = fs::create_directory(groups.load);
-        if (!created || !Write(groups.load / "cgroup.type", "threaded")) {
-            return false;
-        }
-        if (!HasToken(root / "cgroup.subtree_control", "cpu")) {
-            enabled_cpu = Write(root / "cgroup.subtree_control", "+cpu");
-            if (!enabled_cpu) {
+            if (entry.is_directory() && entry.path() != groups.load) {
                 return false;
             }
         }
     }
-    if (!HasToken(groups.load / "cgroup.type", "threaded")) {
+    if (create) {
+        created = fs::create_directory(groups.load);
+        if (!created || !Write(groups.load / "cgroup.type", "threaded")) {
+            return false;
+        }
+    }
+    if (!HasToken(groups.load / "cgroup.type", "threaded") ||
+        HasToken(groups.load / "cgroup.freeze", "1")) {
         return false;
     }
     // Only reuse a leaf without any existing workers.
@@ -196,33 +214,47 @@ Prepare(Groups& groups, const Policy& policy) {
         !tasks.eof() || tasks.bad()) {
         return false;
     }
-    // Never migrate a Go runtime thread. Verify both directions before
-    // publishing the policy to the worker factories.
-    bool ok = false;
-    std::thread probe([&] {
-        try {
-            ok = Move(groups.load) && Move(groups.parent);
-        } catch (...) {
-            ok = false;
+    // A previous startup may have exited just after creating the leaf.
+    if (enable_cpu) {
+        enabled_cpu = Write(control, "+cpu");
+        if (!enabled_cpu) {
+            return false;
         }
+    }
+    // A concurrent freeze must not block QueryNode startup. The probe
+    // owns its paths and never touches startup state after a timeout.
+    std::packaged_task<bool()> check([load = groups.load, parent = root] {
+        return Move(load) && Move(parent);
     });
-    probe.join();
-    if (!ok || !policy.Apply(groups.load)) {
+    auto result = check.get_future();
+    std::thread probe(std::move(check));
+    if (result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        probe.detach();
         return false;
     }
+    probe.join();
+    if (!result.get() || !policy.Apply(groups.load)) {
+        return false;
+    }
+    groups.owner_fd = fd;
+    unlock.dismiss();
     rollback.dismiss();
     return true;
 }
 
 bool
 Place(bool background) noexcept {
+    const auto target = background ? Placement::Child : Placement::Parent;
+    if (current == target) {
+        return true;
+    }
     const auto* groups = active.load(std::memory_order_acquire);
     if (!groups) {
         return false;
     }
     try {
         if (Move(background ? groups->load : groups->parent)) {
-            in_load = background;
+            current = target;
             return true;
         }
     } catch (...) {
@@ -237,8 +269,8 @@ Place(bool background) noexcept {
 class PlacementFactory final : public folly::ThreadFactory {
  public:
     PlacementFactory(std::shared_ptr<folly::ThreadFactory> inner,
-                     bool background)
-        : inner_(std::move(inner)), background_(background) {
+                     LoadWorker role)
+        : inner_(std::move(inner)), role_(role) {
     }
 
     const std::string&
@@ -248,16 +280,17 @@ class PlacementFactory final : public folly::ThreadFactory {
 
     std::thread
     newThread(folly::Func&& fn) override {
-        return inner_->newThread(
-            [background = background_, fn = std::move(fn)]() mutable {
-                Place(background);
-                fn();
-            });
+        return inner_->newThread([role = role_, fn = std::move(fn)]() mutable {
+            worker = role;
+            managed = true;
+            Place(role == LoadWorker::Background);
+            fn();
+        });
     }
 
  private:
     std::shared_ptr<folly::ThreadFactory> inner_;
-    bool background_;
+    LoadWorker role_;
 };
 }  // namespace
 #endif
@@ -298,26 +331,34 @@ LoadCPUQoSEnabled() noexcept {
 }
 
 std::shared_ptr<folly::ThreadFactory>
-WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, bool background) {
+WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 #ifdef __linux__
     if (LoadCPUQoSEnabled()) {
-        return std::make_shared<PlacementFactory>(std::move(factory),
-                                                  background);
+        return std::make_shared<PlacementFactory>(std::move(factory), role);
     }
 #endif
     return factory;
 }
 
-ScopedUrgentLoad::ScopedUrgentLoad(bool urgent) noexcept : restore_(false) {
+ScopedLoadTask::ScopedLoadTask() {
 #ifdef __linux__
-    restore_ = urgent && in_load && Place(false);
+    if (!managed) {
+        return;
+    }
+    // Retry placement on the next task after any transient failure.
+    if (worker == LoadWorker::Shared) {
+        restore_ = !CurrentLoadIsUrgent();
+        Place(restore_);
+    } else {
+        Place(worker == LoadWorker::Background);
+    }
 #endif
 }
 
-ScopedUrgentLoad::~ScopedUrgentLoad() {
+ScopedLoadTask::~ScopedLoadTask() {
 #ifdef __linux__
     if (restore_) {
-        Place(true);
+        Place(false);
     }
 #endif
 }

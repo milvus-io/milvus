@@ -15,7 +15,6 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
-#include "storage/LoadCPUQoS.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "cachinglayer/LoadAdmissionController.h"
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
@@ -4757,11 +4756,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                     // The root coroutine can outlive this callback's bound executor.
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::SelectAsyncLoadExecutor(
-                                {},
-                                storage::ResolveLoadSchedulingPriority(
-                                    async_pool.get(), load_priority) ==
-                                    LoadSchedulingPriority::Urgent),
+                            storage::GetDefaultAsyncLoadExecutor(),
                             std::move(task)));
                 })
                 .semi();
@@ -5055,52 +5050,41 @@ SegmentGrowingImpl::LoadColumnGroup(
                           id_);
             }
             futures.emplace_back(
-                folly::via(
-                    &pool,
-                    [&,
-                     i,
-                     admission_priority,
-                     lease = std::move(lease)]() mutable {
-                        storage::ScopedUrgentLoad scope(
-                            admission_priority ==
-                            LoadSchedulingPriority::Urgent);
-                        // Release at task completion, even if its future stays alive.
-                        auto active_lease = std::move(lease);
+                folly::via(&pool, [&, i, lease = std::move(lease)]() mutable {
+                    // Release at task completion, even if its future stays alive.
+                    auto active_lease = std::move(lease);
+                    CheckCancellation(
+                        op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
+                    const auto& read_batch = read_batches[i];
+                    std::vector<int64_t> chunk_indices(read_batch.rg_count);
+                    std::iota(chunk_indices.begin(),
+                              chunk_indices.end(),
+                              read_batch.rg_offset);
+                    auto batches_result = chunk_reader->get_chunks(
+                        chunk_indices, /*parallelism=*/1);
+                    if (!batches_result.ok()) {
+                        throw milvus_storage::ToSegcoreError(
+                            batches_result.status());
+                    }
+                    auto batches = std::move(batches_result).ValueOrDie();
+                    AssertInfo(
+                        batches.size() == chunk_indices.size(),
+                        "growing chunk reader returned unexpected batch count");
+                    for (const auto& cell : read_batch.cells) {
                         CheckCancellation(
                             op_ctx,
                             id_,
                             "SegmentGrowingImpl::LoadColumnGroup()");
-                        const auto& read_batch = read_batches[i];
-                        std::vector<int64_t> chunk_indices(read_batch.rg_count);
-                        std::iota(chunk_indices.begin(),
-                                  chunk_indices.end(),
-                                  read_batch.rg_offset);
-                        auto batches_result = chunk_reader->get_chunks(
-                            chunk_indices, /*parallelism=*/1);
-                        if (!batches_result.ok()) {
-                            throw milvus_storage::ToSegcoreError(
-                                batches_result.status());
+                        const auto offset =
+                            cell.local_rg_offset - read_batch.rg_offset;
+                        auto cell_batches =
+                            std::span(batches).subspan(offset, cell.rg_count);
+                        consume_cell(cell_batches, cell, cell.cid);
+                        for (auto& batch : cell_batches) {
+                            batch.reset();
                         }
-                        auto batches = std::move(batches_result).ValueOrDie();
-                        AssertInfo(batches.size() == chunk_indices.size(),
-                                   "growing chunk reader returned unexpected "
-                                   "batch count");
-                        for (const auto& cell : read_batch.cells) {
-                            CheckCancellation(
-                                op_ctx,
-                                id_,
-                                "SegmentGrowingImpl::LoadColumnGroup()");
-                            const auto offset =
-                                cell.local_rg_offset - read_batch.rg_offset;
-                            auto cell_batches = std::span(batches).subspan(
-                                offset, cell.rg_count);
-                            consume_cell(cell_batches, cell, cell.cid);
-                            for (auto& batch : cell_batches) {
-                                batch.reset();
-                            }
-                        }
-                    })
-                    .semi());
+                    }
+                }).semi());
         }
         for (auto& future : futures) {
             std::move(future).get();

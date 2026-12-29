@@ -76,7 +76,7 @@ LocalFileIOPool::Configure(const int worker_count) {
                  static_cast<size_t>(effective_worker_count)},
                 milvus::storage::WithLoadCPUQoS(
                     std::make_shared<folly::NamedThreadFactory>("SEGC_IO_"),
-                    false));
+                    LoadWorker::Foreground));
             executor_ = std::shared_ptr<Executor>(std::move(new_executor));
         } else {
             executor_to_resize = executor_;

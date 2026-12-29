@@ -239,11 +239,12 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
     auto factory = milvus::storage::WithLoadCPUQoS(
-        std::make_shared<folly::NamedThreadFactory>(name), true);
+        std::make_shared<folly::NamedThreadFactory>(name),
+        storage::LoadWorker::Shared);
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()
-            : new folly::CPUThreadPoolExecutor(threads, factory),
+            : storage::MakeLoadFIFOExecutor(threads, factory).release(),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);

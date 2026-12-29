@@ -85,6 +85,7 @@ var threadNameGroupRules = []struct {
 	{prefix: "EvntLoopCleanup", group: "aws_crt_cleanup"},
 	{prefix: "MILVUS_FL_WR", group: "file_write"},
 	{prefix: "SEGC_IO_", legacyPrefix: "MILVUS_LF_IO", group: "local_file_io"},
+	{prefix: "SEGC_QALOAD_", group: "query_async_load"},
 	{prefix: "SEGC_ALOAD_", legacyPrefix: "MILVUS_ASYNC_LO", group: "async_load"},
 	{prefix: "SEGC_LOAD_", legacyPrefix: "MILVUS_LOAD", group: "milvus_load"},
 	{prefix: "SEGC_PFETCH_", legacyPrefix: "MILVUS_PREFETCH", group: "prefetch"},
