@@ -59,6 +59,83 @@ type CreateCSegmentRequest struct {
 	LoadFields        []int64 // independent sealed load scope; never mutates CCollection
 	FieldHints        []int64 // explicit preloads within the bound scope; empty means none
 	ExplicitLoadScope bool    // QN scope distinguishes empty from legacy all-fields
+	Prepared          *PreparedSegmentCreate
+}
+
+// PreparedSegmentCreate holds the converted and marshaled segment load info
+// prepared outside Collection.mu.RLock so native segment creation stays in-memory.
+type PreparedSegmentCreate struct {
+	loadInfoBlob          []byte
+	manifest              *packed.LoadManifest
+	ownedManifest         *packed.LoadManifest
+	growingManifest       bool
+	manifestSizesComplete bool
+}
+
+// Close releases any manifest opened by PrepareSegmentCreate.
+func (p *PreparedSegmentCreate) Close() {
+	if p == nil || p.ownedManifest == nil {
+		return
+	}
+	p.ownedManifest.Close()
+	p.ownedManifest = nil
+}
+
+// PrepareSegmentCreate resolves segment manifest stats and marshals the segcore
+// load info without touching the native CCollection pointer.
+func PrepareSegmentCreate(ctx context.Context, req *CreateCSegmentRequest, schema *schemapb.CollectionSchema) (*PreparedSegmentCreate, error) {
+	if req == nil || req.LoadInfo == nil {
+		return nil, nil
+	}
+	path := req.LoadInfo.GetManifestPath()
+	manifest := req.LoadManifest
+	var ownedManifest *packed.LoadManifest
+	growingManifest := req.SegmentType == SegmentTypeGrowing && req.LoadInfo.GetStorageVersion() == storage.StorageV3 && path != ""
+	if growingManifest && !manifest.Matches(path) {
+		manifest = packed.LoadManifestFromContext(ctx, path)
+		if manifest == nil {
+			var err error
+			manifest, err = packed.OpenLoadManifest(ctx, path, packed.CreateStorageConfig())
+			if err != nil {
+				return nil, merr.Wrapf(err, "open manifest for growing segment %d", req.SegmentID)
+			}
+			ownedManifest = manifest
+		}
+	}
+	prepared := &PreparedSegmentCreate{
+		manifest:        manifest,
+		ownedManifest:   ownedManifest,
+		growingManifest: growingManifest,
+	}
+	success := false
+	defer func() {
+		if !success {
+			prepared.Close()
+		}
+	}()
+
+	convertTimer := segmentConvert.Begin()
+	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadCreate)
+	convertTimer.End(err)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to convert segment load info")
+	}
+	segLoadInfo.FieldHints = req.FieldHints
+	if req.SegmentType == SegmentTypeSealed {
+		setEstimateColumnGroups(segLoadInfo, schema, req.LoadInfo)
+	}
+	if growingManifest {
+		segLoadInfo.FieldUncompressedSizes, prepared.manifestSizesComplete = manifest.FieldUncompressedSizes(schema, req.LoadInfo.GetNumOfRows())
+	}
+	marshalTimer := segmentMarshal.Begin()
+	loadInfoBlob, err := proto.Marshal(segLoadInfo)
+	marshalTimer.End(err)
+	if err != nil {
+		return nil, err
+	}
+	prepared.loadInfoBlob = loadInfoBlob
+	success = true
+	return prepared, nil
 }
 
 func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
@@ -85,56 +162,41 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 	var status C.CStatus
 	var createTimer stage.Timer
 	if req.LoadInfo != nil {
-		path := req.LoadInfo.GetManifestPath()
-		manifest := req.LoadManifest
-		growingManifest := req.SegmentType == SegmentTypeGrowing && req.LoadInfo.GetStorageVersion() == storage.StorageV3 && path != ""
-		if growingManifest && !manifest.Matches(path) {
-			manifest = packed.LoadManifestFromContext(ctx, path)
-			if manifest == nil {
-				var err error
-				manifest, err = packed.OpenLoadManifest(ctx, path, packed.CreateStorageConfig())
-				if err != nil {
-					return nil, merr.Wrapf(err, "open manifest for growing segment %d", req.SegmentID)
-				}
-				defer manifest.Close()
+		prepared := req.Prepared
+		if prepared == nil {
+			var err error
+			prepared, err = PrepareSegmentCreate(ctx, req, req.Collection.Schema())
+			if err != nil {
+				return nil, err
 			}
+			defer prepared.Close()
 		}
-		schema := req.Collection.Schema()
-		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadCreate)
-		convertTimer.End(err)
-		if err != nil {
-			return nil, merr.Wrap(err, "failed to convert segment load info")
-		}
-		segLoadInfo.FieldHints = req.FieldHints
-		if req.SegmentType == SegmentTypeSealed {
-			setEstimateColumnGroups(segLoadInfo, schema, req.LoadInfo)
-		}
-		var manifestSizesComplete bool
-		if growingManifest {
-			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(schema, req.LoadInfo.GetNumOfRows())
-		}
-		marshalTimer := segmentMarshal.Begin()
-		loadInfoBlob, err := proto.Marshal(segLoadInfo)
-		marshalTimer.End(err)
-		if err != nil {
-			return nil, err
-		}
+		loadInfoBlob := prepared.loadInfoBlob
+		manifest := prepared.manifest
+		growingManifest := prepared.growingManifest
+		manifestSizesComplete := prepared.manifestSizesComplete
 
 		var fields *C.int64_t
 		if len(req.LoadFields) > 0 {
 			fields = (*C.int64_t)(unsafe.Pointer(&req.LoadFields[0]))
 		}
+		var loadInfoPtr *C.uint8_t
+		if len(loadInfoBlob) > 0 {
+			loadInfoPtr = (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0]))
+		}
 		createTimer = segmentCgoCreate.Begin()
 		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
-			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
+			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), loadInfoPtr, C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
 		} else if growingManifest {
-			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native(), C.bool(manifestSizesComplete))
+			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, loadInfoPtr, C.int64_t(len(loadInfoBlob)), manifest.Native(), C.bool(manifestSizesComplete))
 		} else {
 			// Legacy load fields control preloading; they are not an immutable
 			// QueryView field selection. Preserve lazy loading and schema evolution.
-			status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)))
+			status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), loadInfoPtr, C.int64_t(len(loadInfoBlob)))
 		}
+		runtime.KeepAlive(prepared)
+		runtime.KeepAlive(req.LoadFields)
+		runtime.KeepAlive(req.LoadManifest)
 	} else {
 		createTimer = segmentCgoCreate.Begin()
 		status = C.NewSegment(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted))

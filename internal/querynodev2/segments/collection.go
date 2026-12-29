@@ -370,6 +370,19 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 }
 
 func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+	createReq := *req
+	createReq.LoadFields = c.loadFields.Collect()
+	createReq.FieldHints = c.fieldHints
+	createReq.ExplicitLoadScope = c.schemaOwner != nil
+	if createReq.LoadInfo != nil && createReq.Prepared == nil {
+		prepared, err := segcore.PrepareSegmentCreate(ctx, &createReq, c.Schema())
+		if err != nil {
+			return nil, err
+		}
+		defer prepared.Close()
+		createReq.Prepared = prepared
+	}
+
 	lockTimer := createCollectionLock.Begin()
 	c.mu.RLock()
 	lockTimer.End(nil)
@@ -380,11 +393,8 @@ func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSeg
 	if c.ccollection == nil {
 		return nil, merr.WrapErrServiceInternal("create segment on released collection")
 	}
-	req.Collection = c.ccollection
-	req.LoadFields = c.loadFields.Collect()
-	req.FieldHints = c.fieldHints
-	req.ExplicitLoadScope = c.schemaOwner != nil
-	return segcore.CreateCSegmentWithContext(ctx, req)
+	createReq.Collection = c.ccollection
+	return segcore.CreateCSegmentWithContext(ctx, &createReq)
 }
 
 func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta) error {
@@ -404,25 +414,29 @@ func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta) error 
 	return c.ccollection.UpdateIndexMeta(meta)
 }
 
+func (c *Collection) isIndexMetaUnchanged(meta *segcorepb.CollectionIndexMeta) (bool, error) {
+	if meta == nil {
+		return true, nil
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.ccollection == nil {
+		return false, merr.WrapErrServiceInternal("update index meta on released collection")
+	}
+	return proto.Equal(c.ccollection.IndexMeta(), meta), nil
+}
+
 // UpdateIndexMeta updates the native collection index metadata while keeping
 // it in the same transition epoch as schema changes.
 func (c *Collection) UpdateIndexMeta(meta *segcorepb.CollectionIndexMeta) error {
 	if c.schemaOwner != nil {
 		return c.schemaOwner.updateScopedIndexMeta(meta, c.loadFields)
 	}
-	if meta == nil {
-		return nil
-	}
-
-	c.mu.RLock()
-	if c.ccollection == nil {
-		c.mu.RUnlock()
-		return merr.WrapErrServiceInternal("update index meta on released collection")
-	}
-	unchanged := proto.Equal(c.ccollection.IndexMeta(), meta)
-	c.mu.RUnlock()
-	if unchanged {
-		return nil
+	unchanged, err := c.isIndexMetaUnchanged(meta)
+	if err != nil || unchanged {
+		return err
 	}
 
 	c.lockSchemaTransitionForUpdate()
@@ -474,6 +488,17 @@ func (c *Collection) updateSchema(schema *schemapb.CollectionSchema, version uin
 }
 
 func (c *Collection) applyLoadUpdate(schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool, error) {
+	if _, shouldUpdate := prepareCollectionSchemaUpdate(c, logicalSchemaVersion, schemaBarrierTs); !shouldUpdate {
+		unchanged, err := c.isIndexMetaUnchanged(meta)
+		if err != nil {
+			return collectionSchemaUpdatePlan{}, false, err
+		}
+		if unchanged {
+			c.Ref(1)
+			return collectionSchemaUpdatePlan{}, false, nil
+		}
+	}
+
 	c.lockSchemaTransitionForUpdate()
 	defer c.unlockSchemaTransitionForUpdate()
 

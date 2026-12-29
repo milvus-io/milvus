@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
@@ -449,6 +450,219 @@ func (s *CollectionManagerSuite) TestPutOrRefUpdateIndexMetaWaitsForCollectionNa
 	coll.mu.Unlock()
 	s.Require().NoError(<-done)
 	s.cm.Unref(1, 1)
+}
+
+func (s *CollectionManagerSuite) TestApplyLoadUpdate_NoOpFastPathBypassesWriteLocks() {
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+
+	schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
+	indexMeta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	loadMeta := &querypb.LoadMetaInfo{LoadType: querypb.LoadType_LoadCollection}
+
+	for _, tc := range []struct {
+		name string
+		meta *segcorepb.CollectionIndexMeta
+	}{
+		{name: "unchanged_index_meta", meta: indexMeta},
+		{name: "nil_index_meta", meta: nil},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange: hold both schemaTransitionMu.RLock and mu.RLock to simulate concurrent readers/CreateCSegment.
+			releaseTransition := holdSchemaTransitionReader(s.T(), coll)
+			defer releaseTransition()
+			coll.mu.RLock()
+			defer coll.mu.RUnlock()
+
+			beforeRefs := coll.refCount.Load()
+
+			// Act: no-op PutOrRef must complete without waiting on either write lock.
+			done := make(chan error, 1)
+			go func() {
+				done <- s.cm.PutOrRef(1, schema, tc.meta, loadMeta)
+			}()
+
+			// Assert: completes promptly and does not block subsequent RLock callers.
+			select {
+			case err := <-done:
+				s.Require().NoError(err)
+			case <-time.After(time.Second):
+				s.T().Fatal("no-op PutOrRef blocked on schemaTransitionMu or collection mu write lock")
+			}
+			s.True(coll.mu.TryRLock(), "no-op PutOrRef must not queue a writer on collection mu")
+			coll.mu.RUnlock()
+			s.Equal(beforeRefs+1, coll.refCount.Load())
+			s.cm.Unref(1, 1)
+		})
+	}
+}
+
+func (s *CollectionManagerSuite) TestApplyLoadUpdate_ReleasedCollectionWithIndexMetaReturnsError() {
+	// Arrange
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+	schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
+	indexMeta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	beforeRefs := coll.refCount.Load()
+	DeleteCollection(coll)
+
+	// Act
+	_, updated, err := coll.applyLoadUpdate(schema, indexMeta, coll.SchemaVersion(), 0)
+
+	// Assert
+	s.Error(err)
+	s.False(updated)
+	s.Equal(beforeRefs, coll.refCount.Load())
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_PreparesOutsideCollectionLock() {
+	// Arrange
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+
+	prepareStarted := make(chan struct{})
+	releasePrepare := make(chan struct{})
+	var (
+		capturedLoadFields []int64
+		capturedFieldHints []int64
+		capturedScope      bool
+		closeCalls         atomic.Int32
+		createSawPrepared  atomic.Bool
+	)
+
+	var originPrepare func(context.Context, *segcore.CreateCSegmentRequest, *schemapb.CollectionSchema) (*segcore.PreparedSegmentCreate, error)
+	preparePatch := mockey.Mock(segcore.PrepareSegmentCreate).
+		Origin(&originPrepare).
+		To(func(ctx context.Context, req *segcore.CreateCSegmentRequest, schema *schemapb.CollectionSchema) (*segcore.PreparedSegmentCreate, error) {
+			capturedLoadFields = append([]int64(nil), req.LoadFields...)
+			capturedFieldHints = append([]int64(nil), req.FieldHints...)
+			capturedScope = req.ExplicitLoadScope
+			close(prepareStarted)
+			<-releasePrepare
+			return originPrepare(ctx, req, schema)
+		}).Build()
+	defer preparePatch.UnPatch()
+
+	var originClose func(*segcore.PreparedSegmentCreate)
+	closePatch := mockey.Mock((*segcore.PreparedSegmentCreate).Close).
+		Origin(&originClose).
+		To(func(p *segcore.PreparedSegmentCreate) {
+			closeCalls.Add(1)
+			originClose(p)
+		}).Build()
+	defer closePatch.UnPatch()
+
+	var originCreate func(context.Context, *segcore.CreateCSegmentRequest) (segcore.CSegment, error)
+	createPatch := mockey.Mock(segcore.CreateCSegmentWithContext).
+		Origin(&originCreate).
+		To(func(ctx context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+			createSawPrepared.Store(req.Prepared != nil)
+			return originCreate(ctx, req)
+		}).Build()
+	defer createPatch.UnPatch()
+
+	req := &segcore.CreateCSegmentRequest{
+		SegmentID:   42,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo: &querypb.SegmentLoadInfo{
+			SegmentID:    42,
+			CollectionID: coll.ID(),
+			PartitionID:  1,
+			NumOfRows:    10,
+		},
+	}
+
+	// Act
+	type createResult struct {
+		seg segcore.CSegment
+		err error
+	}
+	done := make(chan createResult, 1)
+	go func() {
+		seg, err := coll.CreateCSegment(s.T().Context(), req)
+		done <- createResult{seg: seg, err: err}
+	}()
+
+	select {
+	case <-prepareStarted:
+	case <-time.After(time.Second):
+		s.T().Fatal("PrepareSegmentCreate was not called")
+	}
+
+	// Assert: collection write lock is acquirable while PrepareSegmentCreate is blocked.
+	s.True(coll.mu.TryLock(), "CreateCSegment held collection mu.RLock during PrepareSegmentCreate")
+	coll.mu.Unlock()
+
+	close(releasePrepare)
+	res := <-done
+	s.Require().NoError(res.err)
+	s.Require().NotNil(res.seg)
+	defer res.seg.Release()
+
+	s.True(createSawPrepared.Load())
+	s.Nil(req.Prepared, "caller request must not retain closed prepared state")
+	s.Equal(int32(1), closeCalls.Load())
+	s.ElementsMatch(coll.loadFields.Collect(), capturedLoadFields)
+	s.Equal(coll.fieldHints, capturedFieldHints)
+	s.False(capturedScope)
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_PrepareErrorDoesNotAcquireCollectionLock() {
+	// Arrange
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+	wantErr := errors.New("manifest prepare failed")
+	patch := mockey.Mock(segcore.PrepareSegmentCreate).Return(nil, wantErr).Build()
+	defer patch.UnPatch()
+
+	coll.mu.Lock()
+	defer coll.mu.Unlock()
+
+	// Act
+	done := make(chan error, 1)
+	go func() {
+		_, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
+			SegmentID:   43,
+			SegmentType: SegmentTypeSealed,
+			LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 43},
+		})
+		done <- err
+	}()
+
+	// Assert
+	select {
+	case err := <-done:
+		s.ErrorIs(err, wantErr)
+	case <-time.After(time.Second):
+		s.T().Fatal("CreateCSegment blocked on collection mu even though PrepareSegmentCreate failed")
+	}
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_ReleasedCollectionClosesPrepared() {
+	// Arrange
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+	var closeCalls atomic.Int32
+	preparePatch := mockey.Mock(segcore.PrepareSegmentCreate).Return(&segcore.PreparedSegmentCreate{}, nil).Build()
+	defer preparePatch.UnPatch()
+	closePatch := mockey.Mock((*segcore.PreparedSegmentCreate).Close).To(func(*segcore.PreparedSegmentCreate) {
+		closeCalls.Add(1)
+	}).Build()
+	defer closePatch.UnPatch()
+
+	DeleteCollection(coll)
+
+	// Act
+	seg, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
+		SegmentID:   44,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 44},
+	})
+
+	// Assert
+	s.Error(err)
+	s.Nil(seg)
+	s.Equal(int32(1), closeCalls.Load())
 }
 
 func holdSchemaTransitionReader(t *testing.T, collection *Collection) func() {
