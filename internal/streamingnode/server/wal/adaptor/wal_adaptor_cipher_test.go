@@ -196,7 +196,7 @@ func decryptFramedDeleteRecord(t *testing.T, box adaptorTestAESBox, rec message.
 	return got
 }
 
-func TestWALAdaptorAssemblesEncryptedFrameAndSeedsWABPlaintextCache(t *testing.T) {
+func TestWALAdaptorWritesEncryptedFrameAndKeepsPlaintextInWAB(t *testing.T) {
 	box := adaptorTestAESBox{key: bytes.Repeat([]byte{0x33}, 32)}
 	tc := &adaptorTestCipher{box: box}
 	useAdaptorTestCipher(t, tc)
@@ -237,27 +237,19 @@ func TestWALAdaptorAssemblesEncryptedFrameAndSeedsWABPlaintextCache(t *testing.T
 	require.EqualValues(t, 19, tc.lastEzID.Load())
 	require.EqualValues(t, 300, tc.lastCollectionID.Load())
 
-	// WAB copy is built from the encrypted outbound message recorded in ExtraAppendResult,
-	// with plaintext seeded into globalBodyCache so local hot reads skip decryption while
-	// wire export (replica spill / DumpMessages) stays encrypted with _ch.
-	outbound := utility.TakeAppendResultMessage(ctx)
-	require.NotNil(t, outbound)
-	plaintext := utility.TakeAppendResultPlaintextPayload(ctx)
-	require.Equal(t, plainBytes, plaintext)
+	// Encrypted outbound is discarded after physical WAL write; ExtraAppendResult.Message
+	// is NOT overwritten with encrypted outbound, and caller msg / WAB stays plaintext.
+	require.Nil(t, utility.TakeAppendResultMessage(ctx), "wal_adaptor must not replace ExtraAppendResult.Message with encrypted outbound")
+	require.False(t, message.HasCipherHeader(msg), "caller msg must remain plaintext without _ch")
+	require.Equal(t, plainBytes, msg.Payload(), "caller msg payload must remain plaintext")
 
-	wabMsg := outbound.IntoImmutableMessage(msgID)
-	message.CacheDecryptedPayload(wabMsg, plaintext)
-	require.True(t, message.HasCipherHeader(wabMsg))
+	wabMsg := msg.IntoImmutableMessage(msgID)
+	require.False(t, message.HasCipherHeader(wabMsg))
 
 	wabBody, err := message.MustAsImmutableDeleteMessageV1(wabMsg).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(reqBody, wabBody))
-	require.Zero(t, tc.getDecryptorCnt.Load(), "seeded WAB hot read must not call GetDecryptor")
-
-	// Wire export from WAB stays encrypted even after Body() decoded the plaintext.
-	wabWire := wabMsg.IntoImmutableMessageProto()
-	require.Contains(t, wabWire.Properties, "_ch")
-	require.NotContains(t, string(wabWire.Payload), string(plainBytes), "WAB wire bytes must stay encrypted for spill/dump")
+	require.Zero(t, tc.getDecryptorCnt.Load(), "plaintext WAB hot read must not call GetDecryptor")
 
 	// Cold-read catchup record decrypts back to the exact original body.
 	coldBody := decryptFramedDeleteRecord(t, box, persisted[0], 19, 300)
@@ -282,6 +274,7 @@ func TestWALAdaptorAssemblesEncryptedFrameWithChunking(t *testing.T) {
 		BuildMutable()
 	require.NoError(t, err)
 	msg = msg.WithTimeTick(456).WithLastConfirmedUseMessageID()
+	plainBytes := append([]byte(nil), msg.Payload()...)
 
 	pre, err := message.EncryptBodyForWAL(msg, 21, 400)
 	require.NoError(t, err)
@@ -304,12 +297,23 @@ func TestWALAdaptorAssemblesEncryptedFrameWithChunking(t *testing.T) {
 		params.Reset(params.PulsarCfg.MessageReserveSize.Key)
 	})
 
-	_, err = w.appendWithOptionalChunking(utility.WithWALCipherEncrypted(t.Context(), pre), msg)
+	extra := &utility.ExtraAppendResult{}
+	ctx := utility.WithExtraAppendResult(utility.WithWALCipherEncrypted(t.Context(), pre), extra)
+	msgID, err := w.appendWithOptionalChunking(ctx, msg)
 	require.NoError(t, err)
 	require.Greater(t, len(physical), 1)
 	require.EqualValues(t, 1, tc.getEncryptorCnt.Load(), "logical message must encrypt once before chunking")
 	require.EqualValues(t, 21, tc.lastEzID.Load())
 	require.EqualValues(t, 400, tc.lastCollectionID.Load())
+
+	// Caller msg / WAB remains plaintext and ExtraAppendResult.Message is untouched.
+	require.Nil(t, utility.TakeAppendResultMessage(ctx))
+	require.False(t, message.HasCipherHeader(msg))
+	require.Equal(t, plainBytes, msg.Payload())
+	wabBody, err := message.MustAsImmutableDeleteMessageV1(msg.IntoImmutableMessage(msgID)).Body(t.Context())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(reqBody, wabBody))
+	require.Zero(t, tc.getDecryptorCnt.Load())
 
 	// Reassemble chunks and verify the decrypted body matches the original request.
 	var asm message.ChunkAssembler

@@ -456,59 +456,6 @@ type immutableMessageImpl struct {
 	bodyCache *bodyCacheSlot
 }
 
-func (m *immutableMessageImpl) immutableMessage() *immutableMessageImpl {
-	return m
-}
-
-func (m *immutableMessageImpl) decryptedPayloadSlot() *bodyCacheSlot {
-	cache := globalBodyCache()
-	shard := &cache.shards[m.bodyCache.shard]
-	shard.mu.Lock()
-	if m.bodyCache.decryptedPayloadCache == nil {
-		m.bodyCache.decryptedPayloadCache = &bodyCacheSlot{shard: m.bodyCache.shard}
-	}
-	slot := m.bodyCache.decryptedPayloadCache
-	shard.mu.Unlock()
-	return slot
-}
-
-// Payload returns the logical plaintext payload of this immutable message.
-// For encrypted immutable messages, decrypted plaintext is cached in the bounded
-// globalBodyCache while the immutable message retains its original encrypted
-// wire bytes and _ch property.
-func (m *immutableMessageImpl) Payload() []byte {
-	payload, err := m.decodePayload(context.Background())
-	if err != nil {
-		panic(fmt.Sprintf("can not decode message payload: %s", err))
-	}
-	return payload
-}
-
-func (m *immutableMessageImpl) decodePayload(ctx context.Context) ([]byte, error) {
-	if !m.properties.Exist(messageCipherHeader) || IsChunkedPayload(m) {
-		return m.messageImpl.decodePayload(ctx)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateMessageFrame(m); err != nil {
-		return nil, err
-	}
-	ch, err := m.decodeCipherHeader()
-	if err != nil {
-		return nil, err
-	}
-	if ch == nil {
-		return m.bodyBytes, nil
-	}
-	return globalBodyCache().getPayload(ctx, m.decryptedPayloadSlot(), func() ([]byte, error) {
-		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
-	})
-}
-
 // WALName returns the name of message related wal.
 func (m *immutableMessageImpl) WALName() WALName {
 	return m.id.WALName()

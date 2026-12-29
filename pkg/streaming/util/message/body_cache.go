@@ -33,10 +33,8 @@ func newBodyCacheSlot() *bodyCacheSlot {
 // shard's mutex. Transaction clones share the slot, even if their TimeTick changes.
 type bodyCacheSlot struct {
 	insertOrUpsertProjectionCache *bodyCacheSlot
-	decryptedPayloadCache         *bodyCacheSlot
 	shard                         uint32
 	body                          proto.Message
-	payload                       []byte
 	loading                       *bodyCacheAttempt
 	element                       *list.Element
 	lastAccess                    time.Time
@@ -46,7 +44,6 @@ type bodyCacheSlot struct {
 type bodyCacheAttempt struct {
 	done     chan struct{}
 	body     proto.Message
-	payload  []byte
 	err      error
 	canceled bool
 }
@@ -114,33 +111,11 @@ func (m *bodyCacheManager) get(ctx context.Context, slot *bodyCacheSlot, decode 
 	slot.loading = attempt
 	shard.mu.Unlock()
 
-	var (
-		body         proto.Message
-		payloadBytes int
-		err          error
-		size         int64
-		reserved     bool
-		completed    bool
-	)
-	defer func() {
-		if completed {
-			return
-		}
-		// Unblock waiters and refund any unpublished reservation if decode panics.
-		shard.mu.Lock()
-		if reserved {
-			m.bytes.Add(-size)
-		}
-		attempt.canceled = true
-		slot.loading = nil
-		close(attempt.done)
-		shard.mu.Unlock()
-	}()
-
-	body, payloadBytes, err = decode()
+	body, payloadBytes, err := decode()
 	// Use the decoder's retained-size estimate without traversing columns again.
 	// Compact RowID readers include their expanded storage in this estimate.
-	size = int64(bodyCacheEntryOverhead) + 2*int64(payloadBytes)
+	size := int64(bodyCacheEntryOverhead) + 2*int64(payloadBytes)
+	reserved := false
 	if err == nil {
 		reserved = m.reserve(ctx, size, int(slot.shard))
 	} else {
@@ -159,159 +134,8 @@ func (m *bodyCacheManager) get(ctx context.Context, slot *bodyCacheSlot, decode 
 	attempt.canceled = err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err())
 	slot.loading = nil
 	close(attempt.done)
-	completed = true
 	shard.mu.Unlock()
 	return body, err
-}
-
-func (m *bodyCacheManager) getPayload(ctx context.Context, slot *bodyCacheSlot, decrypt func() ([]byte, error)) ([]byte, error) {
-	shard := &m.shards[slot.shard]
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		shard.mu.Lock()
-		if slot.element != nil {
-			payload := slot.payload
-			slot.lastAccess = time.Now()
-			shard.entries.MoveToBack(slot.element)
-			shard.mu.Unlock()
-			return payload, nil
-		}
-		attempt := slot.loading
-		if attempt == nil {
-			// Keep the lock to install this caller's decryption attempt.
-			break
-		}
-		shard.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-attempt.done:
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if attempt.canceled {
-				// The loader's cancellation must not cancel independent callers.
-				continue
-			}
-			return attempt.payload, attempt.err
-		}
-	}
-	attempt := &bodyCacheAttempt{done: make(chan struct{})}
-	slot.loading = attempt
-	shard.mu.Unlock()
-
-	var (
-		payload   []byte
-		err       error
-		size      int64
-		reserved  bool
-		completed bool
-	)
-	defer func() {
-		if completed {
-			return
-		}
-		// Unblock waiters and refund any unpublished reservation if decrypt panics.
-		shard.mu.Lock()
-		if reserved {
-			m.bytes.Add(-size)
-		}
-		attempt.canceled = true
-		slot.loading = nil
-		close(attempt.done)
-		shard.mu.Unlock()
-	}()
-
-	payload, err = decrypt()
-	size = int64(bodyCacheEntryOverhead) + int64(len(payload))
-	if err == nil {
-		reserved = m.reserve(ctx, size, int(slot.shard))
-	} else {
-		payload = nil
-	}
-	shard.mu.Lock()
-	if reserved {
-		if m.closed.Load() || slot.element != nil {
-			m.bytes.Add(-size)
-			if slot.element != nil {
-				payload = slot.payload
-				slot.lastAccess = time.Now()
-				shard.entries.MoveToBack(slot.element)
-			}
-		} else {
-			slot.payload, slot.bytes, slot.lastAccess = payload, size, time.Now()
-			slot.element = shard.entries.PushBack(slot)
-		}
-	} else if err == nil && slot.element != nil {
-		payload = slot.payload
-		slot.lastAccess = time.Now()
-		shard.entries.MoveToBack(slot.element)
-	}
-	attempt.payload, attempt.err = payload, err
-	attempt.canceled = err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err())
-	slot.loading = nil
-	close(attempt.done)
-	completed = true
-	shard.mu.Unlock()
-	return payload, err
-}
-
-func (m *bodyCacheManager) peekPayload(slot *bodyCacheSlot) ([]byte, bool) {
-	shard := &m.shards[slot.shard]
-	shard.mu.Lock()
-	if slot.element != nil {
-		payload := slot.payload
-		slot.lastAccess = time.Now()
-		shard.entries.MoveToBack(slot.element)
-		shard.mu.Unlock()
-		return payload, true
-	}
-	shard.mu.Unlock()
-	return nil, false
-}
-
-func (m *bodyCacheManager) putPayload(slot *bodyCacheSlot, payload []byte) {
-	if m.closed.Load() {
-		return
-	}
-	size := int64(bodyCacheEntryOverhead) + int64(len(payload))
-	if size > m.budget {
-		return
-	}
-	shard := &m.shards[slot.shard]
-	shard.mu.Lock()
-	if slot.element != nil {
-		slot.lastAccess = time.Now()
-		shard.entries.MoveToBack(slot.element)
-		shard.mu.Unlock()
-		return
-	}
-	shard.mu.Unlock()
-
-	if !m.reserve(context.Background(), size, int(slot.shard)) {
-		return
-	}
-	copied := make([]byte, len(payload))
-	copy(copied, payload)
-
-	shard.mu.Lock()
-	if m.closed.Load() || slot.element != nil {
-		m.bytes.Add(-size)
-		if slot.element != nil {
-			slot.lastAccess = time.Now()
-			shard.entries.MoveToBack(slot.element)
-		}
-		shard.mu.Unlock()
-		return
-	}
-	slot.payload, slot.bytes, slot.lastAccess = copied, size, time.Now()
-	slot.element = shard.entries.PushBack(slot)
-	shard.mu.Unlock()
 }
 
 func (m *bodyCacheManager) run(interval time.Duration) {
@@ -411,7 +235,7 @@ func (m *bodyCacheManager) recycleBatch(shard *bodyCacheShard, now time.Time) bo
 func (m *bodyCacheManager) remove(shard *bodyCacheShard, slot *bodyCacheSlot) {
 	shard.entries.Remove(slot.element)
 	m.bytes.Add(-slot.bytes)
-	slot.body, slot.payload, slot.element, slot.bytes = nil, nil, nil, 0
+	slot.body, slot.element, slot.bytes = nil, nil, 0
 }
 
 func (m *bodyCacheManager) close() {

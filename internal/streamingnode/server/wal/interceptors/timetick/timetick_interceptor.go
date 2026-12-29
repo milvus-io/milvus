@@ -248,7 +248,6 @@ func (impl *timeTickAppendInterceptor) appendMsg(
 ) (message.MutableMessage, message.ImmutableMessage, error) {
 	msgID, err := append(ctx, msg)
 	rewritten := utility.TakeAppendResultMessage(ctx)
-	plaintextPayload := utility.TakeAppendResultPlaintextPayload(ctx)
 	if err != nil {
 		return msg, nil, err
 	}
@@ -259,9 +258,6 @@ func (impl *timeTickAppendInterceptor) appendMsg(
 		}
 	}
 	immutableMsg := msg.IntoImmutableMessage(msgID)
-	if len(plaintextPayload) > 0 {
-		message.CacheDecryptedPayload(immutableMsg, plaintextPayload)
-	}
 	utility.ReplaceAppendResultTimeTick(ctx, immutableMsg.TimeTick())
 	utility.ReplaceAppendResultLastConfirmedMessageID(ctx, immutableMsg.LastConfirmedMessageID())
 	utility.ReplaceAppendResultTxnContext(ctx, immutableMsg.TxnContext())

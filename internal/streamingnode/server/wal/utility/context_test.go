@@ -113,23 +113,6 @@ func TestSetAndTakeAppendResultMessage(t *testing.T) {
 	assert.Nil(t, TakeAppendResultMessage(ctx))
 }
 
-func TestSetAndTakeAppendResultPlaintextPayload(t *testing.T) {
-	emptyCtx := context.Background()
-	payload := []byte("plaintext-body")
-	SetAppendResultPlaintextPayload(emptyCtx, payload)
-	assert.Nil(t, TakeAppendResultPlaintextPayload(emptyCtx))
-
-	result := &ExtraAppendResult{}
-	ctx := WithExtraAppendResult(context.Background(), result)
-	assert.Nil(t, TakeAppendResultPlaintextPayload(ctx))
-
-	SetAppendResultPlaintextPayload(ctx, payload)
-	assert.Equal(t, payload, result.PlaintextPayload)
-	assert.Equal(t, payload, TakeAppendResultPlaintextPayload(ctx))
-	assert.Nil(t, result.PlaintextPayload)
-	assert.Nil(t, TakeAppendResultPlaintextPayload(ctx))
-}
-
 func TestGetAppendMetrics(t *testing.T) {
 	assert.Nil(t, GetAppendMetrics(context.Background()))
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -234,7 +235,40 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextWithAppendImplSpan(t *t
 	assert.Equal(t, appendImpl.SpanContext.SpanID(), msgSC.SpanID())
 }
 
-func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *testing.T) {
+type encryptedRewriteResultTestInterceptor struct {
+	ezID         int64
+	collID       int64
+	rewrittenMsg message.MutableMessage
+	takenResult  message.MutableMessage
+	postAppendTC trace.SpanContext
+}
+
+func (i *encryptedRewriteResultTestInterceptor) DoAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	appendOp interceptors.Append,
+) (message.MessageID, error) {
+	if i.rewrittenMsg != nil {
+		msg = i.rewrittenMsg
+		utility.SetAppendResultMessage(ctx, msg)
+	}
+	pre, err := message.EncryptBodyForWAL(msg, i.ezID, i.collID)
+	if err != nil {
+		return nil, err
+	}
+	ctx = utility.WithWALCipherEncrypted(ctx, pre)
+	id, err := appendOp(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	i.takenResult = utility.TakeAppendResultMessage(ctx)
+	i.postAppendTC = trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), msg))
+	return id, nil
+}
+
+func (i *encryptedRewriteResultTestInterceptor) Close() {}
+
+func TestAppendWithOptionalChunkingPropagatesTraceContextFromEncryptedOutbound(t *testing.T) {
 	box := adaptorTestAESBox{key: bytes.Repeat([]byte{0x42}, 32)}
 	useAdaptorTestCipher(t, &adaptorTestCipher{box: box})
 
@@ -258,11 +292,14 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	require.NoError(t, err)
 	msg = msg.WithTimeTick(100).WithLastConfirmedUseMessageID()
 	message.InjectTraceContext(sourceCtx, msg)
+	plainBytes := append([]byte(nil), msg.Payload()...)
 
 	var capturedCtx context.Context
+	var capturedOutbound message.MutableMessage
 	w := &walAdaptorImpl{
-		rwWALImpls: autowalimpls.New(newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		rwWALImpls: autowalimpls.New(newFirstTimeTickWALImpls(func(ctx context.Context, outbound message.MutableMessage) (message.MessageID, error) {
 			capturedCtx = ctx
+			capturedOutbound = outbound
 			return walimplstest.NewTestMessageID(1), nil
 		}), nil),
 	}
@@ -282,17 +319,70 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	assert.Equal(t, appendImpl.SpanContext.TraceID(), capturedSC.TraceID())
 	assert.Equal(t, appendImpl.SpanContext.SpanID(), capturedSC.SpanID())
 
-	// Encrypted outbound handed back for WAB must carry both _ch and the wal.appendimpl trace context.
-	outbound := utility.TakeAppendResultMessage(ctx)
-	require.NotNil(t, outbound)
-	require.True(t, message.HasCipherHeader(outbound))
+	// Physical outbound written to wal_impl carries _ch and wal.appendimpl _tc.
+	require.NotNil(t, capturedOutbound)
+	require.True(t, message.HasCipherHeader(capturedOutbound))
+	outboundSC := trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), capturedOutbound))
+	assert.Equal(t, appendImpl.SpanContext.TraceID(), outboundSC.TraceID())
+	assert.Equal(t, appendImpl.SpanContext.SpanID(), outboundSC.SpanID())
 
-	wabMsg := outbound.IntoImmutableMessage(msgID)
+	// Caller msg / WAB stays plaintext without _ch, ExtraAppendResult.Message is not
+	// overwritten with encrypted outbound, and msg carries the updated wal.appendimpl _tc.
+	require.Nil(t, utility.TakeAppendResultMessage(ctx))
+	require.False(t, message.HasCipherHeader(msg))
+	require.Equal(t, plainBytes, msg.Payload())
+
+	wabMsg := msg.IntoImmutableMessage(msgID)
+	require.False(t, message.HasCipherHeader(wabMsg))
 	wabSC := trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), wabMsg))
 	assert.Equal(t, appendImpl.SpanContext.TraceID(), wabSC.TraceID())
 	assert.Equal(t, appendImpl.SpanContext.SpanID(), wabSC.SpanID())
 
-	// Also verify chunked encrypted writes propagate chunk 0's wal.appendimpl trace context onto outbound.
+	// Verify the full w.Append path also copies wal.appendimpl _tc back onto msg and
+	// preserves any plaintext ExtraAppendResult.Message set by an upstream interceptor.
+	exporter.Reset()
+	origMsg, err := message.NewDeleteMessageBuilderV1().
+		WithVChannel("p1_702v0").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 702, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{CollectionID: 702, NumRows: 1}).
+		BuildMutable()
+	require.NoError(t, err)
+	origMsg = origMsg.WithTimeTick(102).WithLastConfirmedUseMessageID()
+	rewrittenMsg, err := message.NewDeleteMessageBuilderV1().
+		WithVChannel("p1_702v0").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 702, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{CollectionID: 702, NumRows: 1, Timestamps: []uint64{102}}).
+		BuildMutable()
+	require.NoError(t, err)
+	rewrittenMsg = rewrittenMsg.WithTimeTick(102).WithLastConfirmedUseMessageID()
+	message.InjectTraceContext(sourceCtx, rewrittenMsg)
+	rewrittenPlainBytes := append([]byte(nil), rewrittenMsg.Payload()...)
+
+	var appendOutbound message.MutableMessage
+	ic := &encryptedRewriteResultTestInterceptor{
+		ezID:         71,
+		collID:       702,
+		rewrittenMsg: rewrittenMsg,
+	}
+	wAppend := newRawCipherTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, outbound message.MutableMessage) (message.MessageID, error) {
+		appendOutbound = outbound
+		return finishFenceTestAppend(ctx, 1), nil
+	}), ic)
+	_, err = wAppend.Append(sourceCtx, origMsg)
+	require.NoError(t, err)
+
+	appendSpans := findTraceTestSpansByName(exporter.GetSpans(), message.SpanNameWALAppendImpl)
+	require.Len(t, appendSpans, 1)
+	require.NotNil(t, appendOutbound)
+	require.True(t, message.HasCipherHeader(appendOutbound))
+	assert.Same(t, rewrittenMsg, ic.takenResult, "wal_adaptor.Append must preserve upstream plaintext ExtraAppendResult.Message")
+	assert.False(t, message.HasCipherHeader(rewrittenMsg))
+	assert.Equal(t, rewrittenPlainBytes, rewrittenMsg.Payload())
+	assert.Equal(t, appendSpans[0].SpanContext.TraceID(), ic.postAppendTC.TraceID())
+	assert.Equal(t, appendSpans[0].SpanContext.SpanID(), ic.postAppendTC.SpanID())
+
+	// Also verify chunked encrypted writes propagate chunk 0's wal.appendimpl trace
+	// context back onto plaintext chunkedMsg while chunks on wal_impl carry _ch.
 	exporter.Reset()
 	const limit = paramtable.MinWALRecordBudget
 	timestamps := make([]uint64, limit/2)
@@ -307,6 +397,7 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	require.NoError(t, err)
 	chunkedMsg = chunkedMsg.WithTimeTick(101).WithLastConfirmedUseMessageID()
 	message.InjectTraceContext(sourceCtx, chunkedMsg)
+	chunkedPlainBytes := append([]byte(nil), chunkedMsg.Payload()...)
 
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.PulsarCfg.MaxMessageSize.Key, "262144"))
@@ -316,11 +407,11 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 		assert.NoError(t, params.Reset(params.PulsarCfg.MaxMessageSize.Key))
 	})
 
-	var chunkCount int
+	var chunksWritten []message.MutableMessage
 	wChunked := &walAdaptorImpl{
-		rwWALImpls: autowalimpls.New(&chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			chunkCount++
-			return walimplstest.NewTestMessageID(int64(chunkCount)), nil
+		rwWALImpls: autowalimpls.New(&chunkRetryTestWALImpls{newFirstTimeTickWALImpls(func(_ context.Context, chunk message.MutableMessage) (message.MessageID, error) {
+			chunksWritten = append(chunksWritten, chunk)
+			return walimplstest.NewTestMessageID(int64(len(chunksWritten))), nil
 		})}, nil),
 	}
 	preChunked, err := message.EncryptBodyForWAL(chunkedMsg, 71, 701)
@@ -329,16 +420,23 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	ctxChunked := utility.WithExtraAppendResult(utility.WithWALCipherEncrypted(sourceCtx, preChunked), extraChunked)
 	chunkedID, err := wChunked.appendWithOptionalChunking(ctxChunked, chunkedMsg)
 	require.NoError(t, err)
-	require.Greater(t, chunkCount, 1)
+	require.Greater(t, len(chunksWritten), 1)
+	for _, chunk := range chunksWritten {
+		require.True(t, message.HasCipherHeader(chunk))
+	}
 
 	chunkSpans := findTraceTestSpansByName(exporter.GetSpans(), message.SpanNameWALAppendImpl)
-	require.Equal(t, chunkCount, len(chunkSpans))
+	require.Equal(t, len(chunksWritten), len(chunkSpans))
 	chunk0Span := chunkSpans[0]
+	chunk0SC := trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), chunksWritten[0]))
+	assert.Equal(t, chunk0Span.SpanContext.TraceID(), chunk0SC.TraceID())
+	assert.Equal(t, chunk0Span.SpanContext.SpanID(), chunk0SC.SpanID())
 
-	outboundChunked := utility.TakeAppendResultMessage(ctxChunked)
-	require.NotNil(t, outboundChunked)
-	require.True(t, message.HasCipherHeader(outboundChunked))
-	wabChunked := outboundChunked.IntoImmutableMessage(chunkedID)
+	require.Nil(t, utility.TakeAppendResultMessage(ctxChunked))
+	require.False(t, message.HasCipherHeader(chunkedMsg))
+	require.Equal(t, chunkedPlainBytes, chunkedMsg.Payload())
+	wabChunked := chunkedMsg.IntoImmutableMessage(chunkedID)
+	require.False(t, message.HasCipherHeader(wabChunked))
 	wabChunkedSC := trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), wabChunked))
 	assert.Equal(t, chunk0Span.SpanContext.TraceID(), wabChunkedSC.TraceID())
 	assert.Equal(t, chunk0Span.SpanContext.SpanID(), wabChunkedSC.SpanID())

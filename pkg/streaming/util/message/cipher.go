@@ -233,9 +233,7 @@ func slicesOverlap(a, b []byte) bool {
 // EncryptMutableMessageForWAL acquires a one-time encryptor for (ezID, collectionID),
 // encrypts the body of msg immediately, and returns an outbound message backed by a
 // single owned wire buffer carrying _ch. The encryptor and safeKey are never cached
-// or passed across layers. The original msg remains plaintext and unmodified so the
-// caller can seed globalBodyCache via CacheDecryptedPayload after constructing the
-// encrypted ImmutableMessage.
+// or passed across layers. The original msg remains plaintext and unmodified.
 func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID int64) (MutableMessage, error) {
 	pre, err := EncryptBodyForWAL(msg, ezID, collectionID)
 	if err != nil {
@@ -258,44 +256,16 @@ func isKmsKeyInvalidError(err error) bool {
 	return errors.Is(err, ErrKmsKeyInvalid) || strings.Contains(err.Error(), "kms key invalid")
 }
 
-// CacheDecryptedPayload seeds the bounded globalBodyCache with plaintext for an
-// encrypted ImmutableMessage so local hot readers skip decryption while the
-// immutable message retains its original encrypted wire bytes and _ch property.
-// No-op if msg does not carry _ch, is a chunk, or plaintext is empty.
-func CacheDecryptedPayload(msg ImmutableMessage, plaintext []byte) {
-	if msg == nil || len(plaintext) == 0 || !HasCipherHeader(msg) || IsChunkedPayload(msg) {
-		return
-	}
-	im, ok := msg.(interface{ immutableMessage() *immutableMessageImpl })
-	if !ok {
-		return
-	}
-	imm := im.immutableMessage()
-	globalBodyCache().putPayload(imm.decryptedPayloadSlot(), plaintext)
-}
-
 // TryDecryptPayload makes one decryption attempt, leaving retries to the caller.
 // Terminal cipher failures panic as in Payload.
 func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
-	if err := ValidateMessageFrame(msg); err != nil {
+	m := messageParts(msg)
+	if err := ValidateMessageFrame(m); err != nil {
 		return nil, err
-	}
-	var imm *immutableMessageImpl
-	var m *messageImpl
-	if im, ok := msg.(interface{ immutableMessage() *immutableMessageImpl }); ok {
-		imm = im.immutableMessage()
-		m = &imm.messageImpl
-	} else {
-		m = messageParts(msg)
 	}
 	header, ok := m.properties[messageCipherHeader]
 	if !ok {
 		return m.bodyBytes, nil
-	}
-	if imm != nil && !IsChunkedPayload(imm) {
-		if plain, hit := globalBodyCache().peekPayload(imm.decryptedPayloadSlot()); hit {
-			return plain, nil
-		}
 	}
 	ch := &messagespb.CipherHeader{}
 	if err := DecodeProto(header, ch); err != nil {
@@ -318,9 +288,6 @@ func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 			return nil, err
 		}
 		panic(fmt.Sprintf("can not decode message payload: %s", err))
-	}
-	if imm != nil && !IsChunkedPayload(imm) {
-		globalBodyCache().putPayload(imm.decryptedPayloadSlot(), payload)
 	}
 	return payload, nil
 }

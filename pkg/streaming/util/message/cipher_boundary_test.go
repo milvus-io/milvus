@@ -428,22 +428,24 @@ func TestEncryptMutableMessageForWALAndChunkRoundTrip(t *testing.T) {
 	require.NotEqual(t, plainPayloadBefore, messageParts(outbound).bodyBytes)
 	require.EqualValues(t, 999, MustAsMutableUpsertMessageV2(outbound).Header().Partitions[0].SegmentAssignment.SegmentId)
 
-	// Original message remains plaintext and unmodified; encrypted outbound converts
-	// to an encrypted ImmutableMessage for WAB while CacheDecryptedPayload lets local
-	// hot reads skip decryption without exposing plaintext on IntoImmutableMessageProto.
+	// Original message remains plaintext and unmodified for WAB hot reads, while
+	// encrypted outbound preserves ciphertext and _ch on IntoImmutableMessageProto.
 	require.False(t, HasCipherHeader(orig))
 	require.Equal(t, plainPayloadBefore, orig.Payload())
-	outboundWire := append([]byte(nil), outbound.IntoMessageProto().Payload...)
-	wabMsg := outbound.IntoImmutableMessage(testMessageID("wab-1"))
-	require.True(t, HasCipherHeader(wabMsg))
-	CacheDecryptedPayload(wabMsg, orig.Payload())
+	wabMsg := orig.IntoImmutableMessage(testMessageID("wab-1"))
+	require.False(t, HasCipherHeader(wabMsg))
 	wabBody, err := MustAsImmutableUpsertMessageV2(wabMsg).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, wabBody))
-	require.Zero(t, c.decryptCalls.Load(), "WAB hot read seeded by CacheDecryptedPayload must not decrypt")
-	wabProto := wabMsg.IntoImmutableMessageProto()
-	require.Contains(t, wabProto.Properties, messageCipherHeader)
-	require.Equal(t, outboundWire, wabProto.Payload, "IntoImmutableMessageProto must preserve encrypted wire bytes")
+	require.Zero(t, c.decryptCalls.Load(), "plaintext WAB hot read must not decrypt")
+
+	outboundWire := append([]byte(nil), outbound.IntoMessageProto().Payload...)
+	encImm := outbound.IntoImmutableMessage(testMessageID("enc-1"))
+	require.True(t, HasCipherHeader(encImm))
+	encProto := encImm.IntoImmutableMessageProto()
+	require.Contains(t, encProto.Properties, messageCipherHeader)
+	require.Equal(t, outboundWire, encProto.Payload, "IntoImmutableMessageProto must preserve encrypted wire bytes")
+	require.Zero(t, c.decryptCalls.Load())
 
 	// Chunking + reassembly round-trip on encrypted outbound preserves framing & decrypts cleanly.
 	chunks := SplitIntoChunks(outbound, 256)
@@ -628,7 +630,7 @@ func TestEncryptMutableMessageForWALOwnedContiguousFrame(t *testing.T) {
 	})
 }
 
-func TestImmutableLazyOnceDecryption(t *testing.T) {
+func TestImmutableLazyDecryption(t *testing.T) {
 	manager := isolatedProjectionCache(t)
 	resetCipher(t)
 	c := newTestAESGCMCipher()
@@ -663,45 +665,31 @@ func TestImmutableLazyOnceDecryption(t *testing.T) {
 	require.EqualValues(t, 300, MustAsImmutableUpsertMessageV2(raw).Header().GetCollectionId())
 	require.Zero(t, c.decryptCalls.Load())
 
-	// 3. Projection -> Body -> Payload -> TryDecryptPayload -> txn clone all share 1 decryption.
-	proj, err := ReadInsertOrUpsertProjection(t.Context(), raw)
-	require.NoError(t, err)
-	require.Len(t, proj.GetRows().GetRowIds().GetData(), 16)
-	require.EqualValues(t, 1, c.decryptCalls.Load())
-
+	// 3. Body decrypts lazily once; subsequent Body and txn clone reads reuse bodyCache.
 	gotBody, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, gotBody))
-	require.EqualValues(t, 1, c.decryptCalls.Load(), "Body after Projection must reuse decrypted plaintext")
+	require.EqualValues(t, 1, c.decryptCalls.Load())
 
-	_ = raw.Payload()
-	plainTry, err := TryDecryptPayload(raw)
+	gotBodyAgain, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
 	require.NoError(t, err)
-	require.NotEmpty(t, plainTry)
+	require.True(t, proto.Equal(body, gotBodyAgain))
 	require.EqualValues(t, 1, c.decryptCalls.Load())
 
 	txnClone := imm.cloneForTxnBody(200, testMessageID("2"))
 	cloneBody, err := MustAsImmutableUpsertMessageV2(txnClone).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, cloneBody))
-	require.EqualValues(t, 1, c.decryptCalls.Load(), "txn clone must share Lazy-Once cipherState")
+	require.EqualValues(t, 1, c.decryptCalls.Load(), "txn clone must share bodyCache slot")
 
-	// 4. Evict bodyCache and projection slots: decryptedPayloadCache still serves 0 additional decryptions.
-	shard := &manager.shards[imm.bodyCache.shard]
-	shard.mu.Lock()
-	if imm.bodyCache.element != nil {
-		manager.remove(shard, imm.bodyCache)
-	}
-	if imm.bodyCache.insertOrUpsertProjectionCache != nil && imm.bodyCache.insertOrUpsertProjectionCache.element != nil {
-		manager.remove(shard, imm.bodyCache.insertOrUpsertProjectionCache)
-	}
-	shard.mu.Unlock()
-	rebuiltBody, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
+	// 4. Direct Payload and TryDecryptPayload decrypt lazily and return valid plaintext.
+	plainPayload := raw.Payload()
+	require.NotEmpty(t, plainPayload)
+	plainTry, err := TryDecryptPayload(raw)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(body, rebuiltBody))
-	_, err = ReadInsertOrUpsertProjection(t.Context(), raw)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, c.decryptCalls.Load(), "decryptedPayloadCache avoids re-decryption after body/projection eviction")
+	require.Equal(t, plainPayload, plainTry)
+	decryptsAfterDirect := c.decryptCalls.Load()
+	require.EqualValues(t, 3, decryptsAfterDirect)
 
 	// 5. Wire bytes and _ch are NEVER mutated or stripped after decryption; EstimateSize stays invariant.
 	require.Equal(t, sizeBefore, imm.EstimateSize(), "EstimateSize must remain invariant after decryption")
@@ -718,164 +706,24 @@ func TestImmutableLazyOnceDecryption(t *testing.T) {
 	reloadedBody, err := MustAsImmutableUpsertMessageV2(reloaded).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, reloadedBody))
-	require.EqualValues(t, 2, c.decryptCalls.Load(), "reloaded encrypted wire must decrypt cleanly")
+	require.EqualValues(t, decryptsAfterDirect+1, c.decryptCalls.Load(), "reloaded encrypted wire must decrypt cleanly")
 
-	// 6. Evicting all globalBodyCache entries (including decryptedPayloadCache) reclaims plaintext and
-	// falls back to lazy decryption on the next read.
+	// 6. Evicting globalBodyCache reclaims decoded bodies and falls back to lazy decryption on the next Body read.
 	manager.recycle(time.Now().Add(2 * time.Hour))
 	require.Zero(t, manager.bytes.Load())
 	evictedBody, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, evictedBody))
-	require.EqualValues(t, 3, c.decryptCalls.Load(), "cache eviction must drop plaintext and lazily decrypt on next miss")
+	require.EqualValues(t, decryptsAfterDirect+2, c.decryptCalls.Load(), "cache eviction must lazily decrypt on next Body miss")
 
-	// 7. Canceled context on already-decrypted message still honors cancellation.
+	// 7. Canceled context on decodePayload honors cancellation.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = imm.decodePayload(canceledCtx)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestCacheDecryptedPayload(t *testing.T) {
-	t.Run("hot read skips GetDecryptor while IntoImmutableMessageProto stays encrypted", func(t *testing.T) {
-		manager := isolatedProjectionCache(t)
-		resetCipher(t)
-		c := newTestAESGCMCipher()
-		var getDecryptorCalls atomic.Int64
-		c.getDecryptorFn = func(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
-			getDecryptorCalls.Add(1)
-			return &aesGCMBox{key: c.key, counter: &c.decryptCalls}, nil
-		}
-		RegisterCipher(c)
-
-		body := sampleUpsertBody(12, 8)
-		header := &UpsertMessageHeader{
-			CollectionId: 301,
-			Partitions:   []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 12}},
-		}
-		plainMsg, err := NewUpsertMessageBuilderV2().
-			WithVChannel("v1").
-			WithHeader(header).
-			WithBody(body).
-			BuildMutable()
-		require.NoError(t, err)
-		plainMsg = plainMsg.WithTimeTick(77).WithLastConfirmedUseMessageID()
-		plaintext := append([]byte(nil), plainMsg.Payload()...)
-
-		outbound, err := EncryptMutableMessageForWAL(plainMsg, 19, 301)
-		require.NoError(t, err)
-		encryptedWire := append([]byte(nil), outbound.IntoMessageProto().Payload...)
-		imm := outbound.IntoImmutableMessage(testMessageID("hot-1"))
-
-		// Seed globalBodyCache with plaintext, then mutate caller's slice to verify defensive copy.
-		callerBuf := append([]byte(nil), plaintext...)
-		CacheDecryptedPayload(imm, callerBuf)
-		for i := range callerBuf {
-			callerBuf[i] ^= 0xff
-		}
-
-		// Hot reads across Body, Projection, Payload, TryDecryptPayload, and txn clone must NOT call GetDecryptor.
-		gotBody, err := MustAsImmutableUpsertMessageV2(imm).Body(t.Context())
-		require.NoError(t, err)
-		require.True(t, proto.Equal(body, gotBody))
-		proj, err := ReadInsertOrUpsertProjection(t.Context(), imm)
-		require.NoError(t, err)
-		require.Len(t, proj.GetRows().GetRowIds().GetData(), 12)
-		require.Equal(t, plaintext, imm.Payload())
-		tryPlain, err := TryDecryptPayload(imm)
-		require.NoError(t, err)
-		require.Equal(t, plaintext, tryPlain)
-		txnClone := imm.(*immutableMessageImpl).cloneForTxnBody(88, testMessageID("hot-2"))
-		cloneBody, err := MustAsImmutableUpsertMessageV2(txnClone).Body(t.Context())
-		require.NoError(t, err)
-		require.True(t, proto.Equal(body, cloneBody))
-		require.Zero(t, getDecryptorCalls.Load(), "seeded CacheDecryptedPayload must avoid GetDecryptor")
-		require.Zero(t, c.decryptCalls.Load(), "seeded CacheDecryptedPayload must avoid Decrypt")
-
-		// Wire proto MUST still be original encrypted bytes + _ch.
-		imProto := imm.IntoImmutableMessageProto()
-		require.Contains(t, imProto.Properties, messageCipherHeader)
-		require.Equal(t, encryptedWire, imProto.Payload)
-		mProto := imm.IntoMessageProto()
-		require.Contains(t, mProto.Properties, messageCipherHeader)
-		require.Equal(t, encryptedWire, mProto.Payload)
-
-		// Cache eviction drops plaintext cleanly; next read lazily decrypts once via globalBodyCache.
-		manager.recycle(time.Now().Add(2 * time.Hour))
-		require.Zero(t, manager.bytes.Load())
-		coldBody, err := MustAsImmutableUpsertMessageV2(imm).Body(t.Context())
-		require.NoError(t, err)
-		require.True(t, proto.Equal(body, coldBody))
-		require.EqualValues(t, 1, getDecryptorCalls.Load())
-		require.EqualValues(t, 1, c.decryptCalls.Load())
-		// Subsequent read hits cache again without re-decrypting.
-		require.Equal(t, plaintext, imm.Payload())
-		require.EqualValues(t, 1, getDecryptorCalls.Load())
-		require.EqualValues(t, 1, c.decryptCalls.Load())
-	})
-
-	t.Run("no-op cases and oversized payload do not corrupt cache accounting", func(t *testing.T) {
-		previous := globalBodyCache
-		small := newBodyCacheManager(1024, time.Hour, time.Hour)
-		globalBodyCache = func() *bodyCacheManager { return small }
-		t.Cleanup(func() { globalBodyCache = previous; small.close() })
-		resetCipher(t)
-		c := newTestAESGCMCipher()
-		RegisterCipher(c)
-
-		// nil message is a no-op.
-		CacheDecryptedPayload(nil, []byte("abc"))
-		require.Zero(t, small.bytes.Load())
-
-		// Unencrypted message (no _ch) is a no-op.
-		unenc := NewDeleteMessageBuilderV1().
-			WithVChannel("v1").
-			WithHeader(&DeleteMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.DeleteRequest{CollectionID: 1}).
-			MustBuildMutable().WithTimeTick(1).WithLastConfirmedUseMessageID().IntoImmutableMessage(testMessageID("p1"))
-		CacheDecryptedPayload(unenc, []byte("abc"))
-		require.Zero(t, small.bytes.Load())
-
-		// Encrypted message with empty plaintext is a no-op.
-		encMut, err := NewDeleteMessageBuilderV1().
-			WithVChannel("v1").
-			WithHeader(&DeleteMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.DeleteRequest{CollectionID: 1}).
-			WithCipher(&CipherConfig{EzID: 5, CollectionID: 1}).
-			BuildMutable()
-		require.NoError(t, err)
-		encImm := encMut.WithTimeTick(2).WithLastConfirmedUseMessageID().IntoImmutableMessage(testMessageID("e1"))
-		CacheDecryptedPayload(encImm, nil)
-		CacheDecryptedPayload(encImm, []byte{})
-		require.Zero(t, small.bytes.Load())
-
-		// Chunked message is a no-op.
-		chunkProps := encImm.Properties().ToRawMap()
-		copiedProps := make(map[string]string, len(chunkProps)+2)
-		for k, v := range chunkProps {
-			copiedProps[k] = v
-		}
-		copiedProps[messageChunkIndex] = "0"
-		copiedProps[messageChunkTotal] = "2"
-		chunkImm := NewImmutableMesasge(testMessageID("c1"), encImm.IntoImmutableMessageProto().Payload, copiedProps)
-		CacheDecryptedPayload(chunkImm, []byte("chunk"))
-		require.Zero(t, small.bytes.Load())
-
-		// Oversized plaintext (> budget) is skipped without affecting budget.
-		CacheDecryptedPayload(encImm, bytes.Repeat([]byte("x"), 2048))
-		require.Zero(t, small.bytes.Load())
-
-		// Valid plaintext fits and accounts exact size; duplicate seed is idempotent.
-		plain := []byte("small-plaintext")
-		CacheDecryptedPayload(encImm, plain)
-		expectedBytes := int64(bodyCacheEntryOverhead + len(plain))
-		require.Equal(t, expectedBytes, small.bytes.Load())
-		CacheDecryptedPayload(encImm, plain)
-		require.Equal(t, expectedBytes, small.bytes.Load())
-	})
-}
-
-func TestImmutableLazyOnceZeroDecryptWhenSkippedWithRevokedKMS(t *testing.T) {
+func TestImmutableLazyZeroDecryptWhenSkippedWithRevokedKMS(t *testing.T) {
 	resetCipher(t)
 	c := newTestAESGCMCipher()
 	RegisterCipher(c)
@@ -902,7 +750,7 @@ func TestImmutableLazyOnceZeroDecryptWhenSkippedWithRevokedKMS(t *testing.T) {
 	require.Zero(t, c.decryptCalls.Load(), "skipping via plaintext header must never touch KMS")
 }
 
-func TestImmutableLazyOnceConcurrentCancellationIsolation(t *testing.T) {
+func TestImmutableLazyConcurrentCancellationIsolation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		isolatedProjectionCache(t)
 		resetCipher(t)
@@ -939,11 +787,11 @@ func TestImmutableLazyOnceConcurrentCancellationIsolation(t *testing.T) {
 		}()
 		synctest.Wait()
 
-		// Launch concurrent waiters (mix of Body and Projection) + one waiter that cancels itself.
+		// Launch concurrent Body waiters + one waiter that cancels itself.
 		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
 		waiterErr := make(chan error, 1)
 		go func() {
-			_, err := ReadInsertOrUpsertProjection(waiterCtx, raw)
+			_, err := MustAsImmutableUpsertMessageV2(raw).Body(waiterCtx)
 			waiterErr <- err
 		}()
 		const liveReaders = 8
@@ -953,11 +801,7 @@ func TestImmutableLazyOnceConcurrentCancellationIsolation(t *testing.T) {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				if idx%2 == 0 {
-					_, errs[idx] = MustAsImmutableUpsertMessageV2(raw).Body(context.Background())
-				} else {
-					_, errs[idx] = ReadInsertOrUpsertProjection(context.Background(), raw)
-				}
+				_, errs[idx] = MustAsImmutableUpsertMessageV2(raw).Body(context.Background())
 			}(i)
 		}
 		synctest.Wait()
@@ -973,7 +817,7 @@ func TestImmutableLazyOnceConcurrentCancellationIsolation(t *testing.T) {
 		for i := range errs {
 			require.NoError(t, errs[i])
 		}
-		require.EqualValues(t, 1, c.decryptCalls.Load(), "all live Body+Projection waiters share one successful decryption")
+		require.EqualValues(t, 1, c.decryptCalls.Load(), "all live Body waiters share one successful decryption")
 	})
 }
 
@@ -1039,40 +883,7 @@ func TestNewReplicateMessagePreservesEncryptedPayload(t *testing.T) {
 	})
 }
 
-func TestImmutableLazyOncePluginPanicDoesNotDeadlockWaiters(t *testing.T) {
-	resetCipher(t)
-	c := newTestAESGCMCipher()
-	RegisterCipher(c)
-
-	body := sampleUpsertBody(4, 4)
-	mutable, err := NewUpsertMessageBuilderV2().
-		WithVChannel("v1").
-		WithHeader(&UpsertMessageHeader{CollectionId: 700, Partitions: []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 4}}}).
-		WithBody(body).
-		WithCipher(&CipherConfig{EzID: 16, CollectionID: 700}).
-		BuildMutable()
-	require.NoError(t, err)
-	wire := mutable.WithTimeTick(1).WithLastConfirmedUseMessageID().IntoMessageProto()
-
-	var calls atomic.Int32
-	c.getDecryptorFn = func(int64, int64, []byte) (hook.Decryptor, error) {
-		if calls.Add(1) == 1 {
-			panic("simulated plugin panic")
-		}
-		return &aesGCMBox{key: c.key, counter: &c.decryptCalls}, nil
-	}
-
-	raw := NewImmutableMesasge(testMessageID("9"), wire.Payload, wire.Properties)
-	require.PanicsWithValue(t, "simulated plugin panic", func() {
-		_, _ = MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
-	})
-	// Subsequent caller (via Body or decodePayload) must NOT deadlock and must succeed cleanly.
-	got, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
-	require.NoError(t, err)
-	require.True(t, proto.Equal(body, got))
-}
-
-func TestImmutableLazyOnceConcurrentMixedAccessRace(t *testing.T) {
+func TestImmutableLazyConcurrentMixedAccessRace(t *testing.T) {
 	manager := isolatedProjectionCache(t)
 	resetCipher(t)
 	c := newTestAESGCMCipher()
@@ -1086,17 +897,16 @@ func TestImmutableLazyOnceConcurrentMixedAccessRace(t *testing.T) {
 		WithCipher(&CipherConfig{EzID: 17, CollectionID: 800}).
 		BuildMutable()
 	require.NoError(t, err)
-	plainPayload := append([]byte(nil), mutable.Payload()...)
 	wire := mutable.WithTimeTick(5).WithLastConfirmedUseMessageID().IntoMessageProto()
 	raw := NewImmutableMesasge(testMessageID("10"), append([]byte(nil), wire.Payload...), wire.Properties)
 	expectedSize := raw.EstimateSize()
 
 	var wg sync.WaitGroup
-	for i := range 24 {
+	for i := range 21 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			switch idx % 8 {
+			switch idx % 7 {
 			case 0:
 				got, err := MustAsImmutableUpsertMessageV2(raw).Body(t.Context())
 				require.NoError(t, err)
@@ -1126,8 +936,6 @@ func TestImmutableLazyOnceConcurrentMixedAccessRace(t *testing.T) {
 			case 6:
 				require.Equal(t, expectedSize, raw.EstimateSize())
 				_ = mlog.Object("msg", raw)
-			case 7:
-				CacheDecryptedPayload(raw, plainPayload)
 			}
 		}(i)
 	}
@@ -1347,9 +1155,8 @@ func BenchmarkCipherWritePathProxyVsWALBoundary(b *testing.B) {
 				b.Fatal(err)
 			}
 			_ = outbound.IntoMessageProto()
-			// WAB holds encrypted immutable message with seeded plaintext cache -> 0 decrypt on live consumption.
-			imm := outbound.WithTimeTick(1).WithLastConfirmedUseMessageID().IntoImmutableMessage(nil)
-			CacheDecryptedPayload(imm, msg.Payload())
+			// WAB holds plaintext immutable message -> 0 decrypt on live consumption.
+			imm := msg.WithTimeTick(1).WithLastConfirmedUseMessageID().IntoImmutableMessage(nil)
 			if _, err := MustAsImmutableUpsertMessageV2(imm).Body(context.Background()); err != nil {
 				b.Fatal(err)
 			}

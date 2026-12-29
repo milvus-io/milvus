@@ -289,7 +289,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			// Assembly or missing-decision errors occur before storage is touched,
 			// so physical durability is not ambiguous and they must never call
 			// markUnavailable on the shared PChannel WAL.
-			outbound, plaintextPayload, err := prepareOutboundForWAL(ctx, msg)
+			outbound, err := prepareOutboundForWAL(ctx, msg)
 			if err != nil {
 				return nil, err
 			}
@@ -313,11 +313,10 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			}
 
 			if outbound != msg {
-				// Hand the encrypted outbound message (carrying _ch + ciphertext + updated _tc)
-				// and its plaintext body back to timetick so WAB retains encrypted wire bytes
-				// while local hot reads hit globalBodyCache without decrypting.
-				utility.SetAppendResultMessage(ctx, outbound)
-				utility.SetAppendResultPlaintextPayload(ctx, plaintextPayload)
+				// Copy the wal.appendimpl trace context written onto outbound (or
+				// chunk 0) back onto plaintext msg so WAB carries the updated _tc
+				// without replacing msg with the encrypted outbound frame.
+				message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), outbound), msg)
 			}
 
 			if message.IsWALSwitch(msg) {
@@ -382,25 +381,22 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 // prepareOutboundForWAL enforces the fail-closed WALCipherDecision contract for
 // cipher-eligible messages and assembles the owned encrypted WAL frame from
 // shard_interceptor's pre-encrypted body before any physical WAL write.
-// When assembly runs, it returns the owned encrypted outbound message along
-// with the original plaintext body bytes so timetick can seed the plaintext
-// cache on the encrypted WAB immutable message.
-func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, []byte, error) {
+func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, error) {
 	if !msg.MessageType().CanEnableCipher() || message.HasCipherHeader(msg) {
-		return msg, nil, nil
+		return msg, nil
 	}
 	decision, ok := utility.GetWALCipherDecision(ctx)
 	if !ok {
-		return nil, nil, status.NewUnrecoverableError("missing WAL cipher decision for %s message", msg.MessageType())
+		return nil, status.NewUnrecoverableError("missing WAL cipher decision for %s message", msg.MessageType())
 	}
 	if decision.Encrypted == nil {
-		return msg, nil, nil
+		return msg, nil
 	}
 	outbound, err := message.AssembleEncryptedWALMessage(msg, decision.Encrypted)
 	if err != nil {
-		return nil, nil, status.NewUnrecoverableError("failed to assemble encrypted WAL message: %s", err.Error())
+		return nil, status.NewUnrecoverableError("failed to assemble encrypted WAL message: %s", err.Error())
 	}
-	return outbound, msg.Payload(), nil
+	return outbound, nil
 }
 
 // appendWithOptionalChunking prepares and appends a logical message, splitting
@@ -414,7 +410,7 @@ func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (mes
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
 func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-	outbound, plaintextPayload, err := prepareOutboundForWAL(ctx, msg)
+	outbound, err := prepareOutboundForWAL(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
@@ -423,8 +419,7 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		return nil, err
 	}
 	if outbound != msg {
-		utility.SetAppendResultMessage(ctx, outbound)
-		utility.SetAppendResultPlaintextPayload(ctx, plaintextPayload)
+		message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), outbound), msg)
 	}
 	return msgID, nil
 }

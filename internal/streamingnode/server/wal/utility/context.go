@@ -28,15 +28,9 @@ type ExtraAppendResult struct {
 	Extra                  protoreflect.ProtoMessage
 	LastConfirmedMessageID message.MessageID
 	// Message carries a derived MutableMessage back from a downstream
-	// interceptor (such as shard) or wal_adaptor to timetick without mutating
-	// the caller's original message in place. Consumed and cleared by
-	// TakeAppendResultMessage.
+	// interceptor (such as shard) to timetick without mutating the caller's
+	// original message in place. Consumed and cleared by TakeAppendResultMessage.
 	Message message.MutableMessage
-	// PlaintextPayload carries the unencrypted body bytes when wal_adaptor
-	// encrypts a message at the storage boundary, so timetick can seed
-	// globalBodyCache on the encrypted WAB immutable message for zero-decrypt
-	// local hot reads. Consumed and cleared by TakeAppendResultPlaintextPayload.
-	PlaintextPayload []byte
 }
 
 // NotPersistedHint is the hint of not persisted message.
@@ -121,26 +115,6 @@ func TakeAppendResultMessage(ctx context.Context) message.MutableMessage {
 	msg := r.Message
 	r.Message = nil
 	return msg
-}
-
-// SetAppendResultPlaintextPayload records the plaintext body bytes of an
-// encrypted append in ExtraAppendResult when present.
-func SetAppendResultPlaintextPayload(ctx context.Context, payload []byte) {
-	if r := GetExtraAppendResult(ctx); r != nil {
-		r.PlaintextPayload = payload
-	}
-}
-
-// TakeAppendResultPlaintextPayload returns and clears any recorded plaintext
-// body bytes in ExtraAppendResult.
-func TakeAppendResultPlaintextPayload(ctx context.Context) []byte {
-	r := GetExtraAppendResult(ctx)
-	if r == nil {
-		return nil
-	}
-	payload := r.PlaintextPayload
-	r.PlaintextPayload = nil
-	return payload
 }
 
 // WithAppendMetricsContext create a context with metrics recording.
