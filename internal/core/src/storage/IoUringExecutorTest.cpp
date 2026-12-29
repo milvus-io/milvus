@@ -26,6 +26,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <linux/ioprio.h>
 #include <string>
@@ -89,17 +90,30 @@ class IoUringExecutorTest : public ::testing::Test {
     // Resume on the ring thread after the only request completes. All the
     // follow-up requests then arrive before the next scheduling decision.
     void
-    SubmitAfterIdle(std::vector<Request> jobs) {
+    SubmitAfterIdle(std::vector<Request> jobs,
+                    std::optional<size_t> cancel_index = std::nullopt) {
         auto run = [&]() -> folly::coro::Task<void> {
             io_uring_sqe seed{};
             io_uring_prep_nop(&seed);
             const auto first = co_await ring->Submit(seed);
             EXPECT_EQ(first.res, 0);
+            if (cancel_index) {
+                folly::CancellationSource cancel;
+                auto& job = jobs.at(*cancel_index);
+                job = co_withCancellation(cancel.getToken(), std::move(job));
+                // Enqueue and admission run in consecutive loop callbacks.
+                // Cancel before admission, ahead of the cancellation sweep.
+                auto* base =
+                    folly::EventBaseManager::get()->getExistingEventBase();
+                base->runInLoop([base, cancel] {
+                    base->runInLoop([cancel] { cancel.requestCancellation(); });
+                });
+            }
             auto results =
                 co_await folly::coro::collectAllRange(std::move(jobs));
-            for (auto result : results) {
-                EXPECT_EQ(result.res, 0);
-                EXPECT_TRUE(result.received_cqe);
+            for (size_t i = 0; i < results.size(); ++i) {
+                EXPECT_EQ(results[i].res, cancel_index == i ? -ECANCELED : 0);
+                EXPECT_EQ(results[i].received_cqe, cancel_index != i);
             }
         };
         folly::coro::co_withExecutor(&folly::InlineExecutor::instance(), run())
@@ -486,40 +500,46 @@ TEST_F(IoUringExecutorTest, CancelledBlockedSyncDoesNotRedirectAdmission) {
         io_uring_prep_nop(&sqe);
     });
 
-    auto run = [&]() -> folly::coro::Task<void> {
-        io_uring_sqe nop{}, sync{};
-        io_uring_prep_nop(&nop);
-        io_uring_prep_fsync(&sync, -1, 0);
-        co_await ring->Submit(nop);
-        // Enqueue and admission each run in a separate loop callback. Cancel
-        // just before admission, leaving the cancellation sweep for later.
-        folly::CancellationSource cancel;
-        auto* base = folly::EventBaseManager::get()->getExistingEventBase();
-        base->runInLoop([base, cancel] {
-            base->runInLoop([cancel] { cancel.requestCancellation(); });
-        });
-        auto urgent = nop;
-        urgent.off = 1;
-        auto high = nop;
-        high.off = 2;
-        auto [active, urgent_io, blocked, high_io] =
-            co_await folly::coro::collectAll(
-                ring->Submit(sync, {P::Urgent, 1}),
-                ring->Submit(urgent, {P::Urgent, 2}),
-                co_withCancellation(cancel.getToken(),
-                                    ring->Submit(sync, {P::High, 1})),
-                ring->Submit(high, {P::High, 2}));
-        EXPECT_EQ(active.res, 0);
-        EXPECT_EQ(urgent_io.res, 0);
-        EXPECT_EQ(high_io.res, 0);
-        EXPECT_EQ(blocked.res, -ECANCELED);
-        EXPECT_FALSE(blocked.received_cqe);
-    };
-    folly::coro::co_withExecutor(&folly::InlineExecutor::instance(), run())
-        .start()
-        .get();
+    io_uring_sqe nop{}, sync{};
+    io_uring_prep_nop(&nop);
+    io_uring_prep_fsync(&sync, -1, 0);
+    std::vector<Request> jobs;
+    jobs.reserve(4);
+    jobs.push_back(ring->Submit(sync, {P::Urgent, 1}));
+    nop.off = 1;
+    jobs.push_back(ring->Submit(nop, {P::Urgent, 2}));
+    jobs.push_back(ring->Submit(sync, {P::High, 1}));
+    nop.off = 2;
+    jobs.push_back(ring->Submit(nop, {P::High, 2}));
+    SubmitAfterIdle(std::move(jobs), /*cancel_index=*/2);
     // The first sync exhausted Urgent's quota. High owns the next slot.
     EXPECT_EQ(issued, (std::vector<int>{2, 1}));
+}
+
+TEST_F(IoUringExecutorTest, CancelledIoDoesNotUseSyncTieBreak) {
+    using P = LoadSchedulingPriority;
+    IoUringExecutor::SetMaxInflight(1);
+    std::vector<int> issued;
+    issued.reserve(4);
+    OnPrepare([&](io_uring_sqe& sqe) {
+        issued.push_back(sqe.opcode);
+        io_uring_prep_nop(&sqe);
+    });
+    io_uring_sqe nop{}, sync{};
+    io_uring_prep_nop(&nop);
+    io_uring_prep_fsync(&sync, -1, 0);
+    std::vector<Request> jobs;
+    jobs.reserve(4);
+    for (uint64_t sequence : {1, 2}) {
+        jobs.push_back(ring->Submit(nop, {P::High, sequence}));
+        jobs.push_back(ring->Submit(sync, {P::High, sequence}));
+    }
+    SubmitAfterIdle(std::move(jobs), /*cancel_index=*/0);
+    // Only sequence 2 has two live requests, so its sync goes first.
+    EXPECT_EQ(
+        issued,
+        (std::vector<int>{
+            IORING_OP_NOP, IORING_OP_FSYNC, IORING_OP_FSYNC, IORING_OP_NOP}));
 }
 
 TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {

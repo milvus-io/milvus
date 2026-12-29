@@ -385,6 +385,17 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             event_base->runInLoop(this);
     }
 
+    bool
+    RemoveIfCancelled(Queue& queue, Queue::iterator it) noexcept {
+        if (it == queue.end() || !it->token.isCancellationRequested())
+            return false;
+        auto* request = &*it;
+        queue.erase(it);
+        --waiting;
+        Complete(request, -ECANCELED);
+        return true;
+    }
+
     // A cancellation callback may race a CQE. Only the ring thread touches
     // queued frames, and callbacks never retain a pointer to an individual one.
     void
@@ -395,14 +406,8 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             cancellation_pending.store(false);
             for (auto* queues : {&pending, &sync_pending}) {
                 for (auto& queue : *queues) {
-                    for (auto it = queue.begin(); it != queue.end();) {
-                        auto* request = &*it++;
-                        if (request->token.isCancellationRequested()) {
-                            queue.erase(queue.iterator_to(*request));
-                            --waiting;
-                            Complete(request, -ECANCELED);
-                        }
-                    }
+                    for (auto it = queue.begin(); it != queue.end();)
+                        RemoveIfCancelled(queue, it++);
                 }
             }
         });
@@ -434,15 +439,18 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
             const bool tied =
                 !io.empty() && !sync.empty() &&
                 io.begin()->order.sequence == sync.begin()->order.sequence;
+            // Only ties and blocked syncs let a waiter affect another request's turn.
+            const bool sync_blocked = !sync.empty() && syncing >= sync_limit;
+            if ((tied || sync_blocked) &&
+                (RemoveIfCancelled(io, io.begin()) ||
+                 RemoveIfCancelled(sync, sync.begin())))
+                continue;
             const bool use_io =
                 tied ? sync_tie_wins[next.priority] >= sync_limit
                      : !io.empty() &&
                            (sync.empty() || *io.begin() < *sync.begin());
             Queue* queue = use_io ? &io : &sync;
-            // Let the cancellation check below remove a cancelled sync
-            // before it can redirect the next slot to the ordinary round.
-            if (!use_io && syncing >= sync_limit &&
-                !sync.begin()->token.isCancellationRequested()) {
+            if (!use_io && sync_blocked) {
                 // Remember skipped classes, but don't renew an exhausted
                 // class's quota while it is still blocked.
                 if (next.priority != all.priority)
