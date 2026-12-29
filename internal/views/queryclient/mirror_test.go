@@ -340,7 +340,7 @@ func mirrorTestShard(resp *viewpb.GetQueryPlanResponse) *plannedShard {
 func TestMirrorDualFailureArbitration(t *testing.T) {
 	overload := merr.ErrServiceTooManyRequests
 	disconnected := status.Error(codes.Unavailable, "disconnected")
-	wal := contextutil.MarkWALGroupOverload(overload)
+	wal := markWALGroupOverload(overload)
 	for _, tc := range []struct {
 		name           string
 		source, target error

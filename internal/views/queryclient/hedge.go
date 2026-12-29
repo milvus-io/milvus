@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -119,36 +120,67 @@ func (s *shardViewQueryClient) selectHedge(ctx context.Context, r *shardRetrySta
 	r.tried[pick.Primary.key()] = struct{}{}
 	r.replicas[pick.Primary.ShardID.ReplicaID] = struct{}{}
 	countHedge("sent")
-	routing.collectionID = r.key.collectionID
-	return pick.Primary.prepare(routing)
+	return pick.Primary.prepareAttempt(routing, r.key.collectionID, true)
+}
+
+func (s *shardViewQueryClient) recordOvertaken(ctx context.Context, id int64, tracker *pendingQNTracker, now time.Time, decay time.Duration) {
+	seen := make(map[int64]bool)
+	for _, call := range tracker.MarkPendingOvertaken() {
+		if !seen[call.nodeID] {
+			seen[call.nodeID] = true
+			s.stats.record(ctx, qnKey{id, call.nodeID}, call.start, now, decay, queryNodeFailure)
+		}
+	}
+	countHedge("won")
+}
+
+// Batch and stream setup share selection, failure arbitration and accounting.
+func raceQN[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
+	prepare func(context.Context, int, *plannedShard) func() (T, error), discard func(int),
+) (T, *plannedShard, int, bool, error) {
+	id := r.key.collectionID
+	p99, _ := s.stats.P99(id, time.Now())
+	tracker := &pendingQNTracker{}
+	shards := [2]*plannedShard{primary}
+	var failure error
+	value, winner, errs := lbstats.RaceHedge(ctx, lbstats.Hedge[T]{
+		Delay: max(cfg.HedgeMinDelay, p99),
+		Prepare: func(branch context.Context, i int) func() (T, error) {
+			if i == 0 {
+				branch = context.WithValue(branch, pendingQNKey{}, tracker)
+			}
+			return prepare(branch, i, shards[i])
+		},
+		Admit: func(finished func() bool) bool {
+			shards[1] = s.selectHedge(ctx, r, cfg, tracker, finished)
+			return shards[1] != nil
+		},
+		Discard:       discard,
+		Overtaken:     func(now time.Time) { s.recordOvertaken(ctx, id, tracker, now, cfg.Decay) },
+		RecordOutcome: func(now time.Time, won bool) { s.stats.RecordHedge(id, now, won, cfg.Decay) },
+		CountFailures: func(errs [2]error) bool {
+			failure = selectFailure(ctx, errs[:])
+			if classifyQueryError(failure) == queryQNOverload {
+				primary.hasDifferentReplica = false
+				r.retry.markOverloadSwitched(r.key)
+			}
+			return !isQueryInputError(failure)
+		},
+	})
+	if winner < 0 {
+		if failure == nil {
+			failure = errs[0]
+		}
+		return value, primary, winner, shards[1] != nil, failure
+	}
+	return value, shards[winner], winner, shards[1] != nil, nil
 }
 
 func runHedge[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
-	id := r.key.collectionID
-	p99, _ := s.stats.P99(id, time.Now())
-	timer := time.NewTimer(max(cfg.HedgeMinDelay, p99))
-	defer timer.Stop()
-	tracker := &pendingQNTracker{}
-	type completion struct {
-		index int
-		err   error
-	}
-	done := make(chan completion, 2)
 	var responses [2]*batchResponses[T]
 	var failures [2]workerFailures
-	shards := [2]*plannedShard{primary}
-	launch := func(branchCtx context.Context, i int) {
-		shard := shards[i]
-		buffer := &batchResponses[T]{values: make([]*T, 0, len(shard.plan.WorkNodes))}
-		responses[i] = buffer
-		failures[i].deferred = true
-		branchCtx = context.WithValue(branchCtx, workerFailuresKey{}, &failures[i])
-		go func() {
-			done <- completion{i, run(branchCtx, shard, buffer)}
-		}()
-	}
 	// Replay into the foreground attempt only up to the publication boundary.
 	defer func() {
 		for i := range failures {
@@ -160,66 +192,13 @@ func runHedge[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetry
 	// Both branches can run two-stage FilterOnly concurrently while a canceled
 	// loser is still active; match mirror.go so payloads are deep-cloned.
 	ctx = context.WithValue(ctx, mirrorRaceKey{}, true)
-	primaryCtx, cancelPrimary := context.WithCancel(ctx)
-	defer cancelPrimary()
-	launch(context.WithValue(primaryCtx, pendingQNKey{}, tracker), 0)
-	var cancelHedge context.CancelFunc
-	var branches [2]error
-	result := attemptResult[*batchResponses[T]]{plan: primary.plan}
-	for remaining := 1; remaining > 0; {
-		select {
-		case <-ctx.Done():
-			result.err = ctx.Err()
-			return result
-		case <-timer.C:
-			if len(done) != 0 {
-				continue
-			}
-			shards[1] = s.selectHedge(ctx, r, cfg, tracker, func() bool { return len(done) != 0 })
-			if shards[1] != nil {
-				var hedgeCtx context.Context
-				hedgeCtx, cancelHedge = context.WithCancel(ctx)
-				defer cancelHedge()
-				launch(hedgeCtx, 1)
-				remaining++
-			}
-		case c := <-done:
-			timer.Stop()
-			if err := ctx.Err(); err != nil {
-				result.err = err
-				return result
-			}
-			remaining--
-			if c.err != nil {
-				branches[c.index] = c.err
-				continue
-			}
-			if shards[1] != nil {
-				now := time.Now()
-				if c.index == 1 {
-					for _, call := range tracker.MarkPendingOvertaken() {
-						s.stats.record(ctx, qnKey{id, call.nodeID}, call.start, now, cfg.Decay, queryNodeFailure)
-					}
-					cancelPrimary()
-					countHedge("won")
-				} else {
-					cancelHedge()
-				}
-				responses[1-c.index].discard()
-				s.stats.RecordHedge(id, now, c.index == 1, cfg.Decay)
-			}
-			return attemptResult[*batchResponses[T]]{plan: shards[c.index].plan, value: responses[c.index]}
-		}
-	}
-	result.err = selectFailure(ctx, branches[:])
-	if shards[1] != nil && ctx.Err() == nil {
-		if classifyQueryError(result.err) == queryQNOverload {
-			primary.hasDifferentReplica = false
-			r.retry.markOverloadSwitched(r.key)
-		}
-		if !isQueryInputError(result.err) {
-			s.stats.RecordHedge(id, time.Now(), false, cfg.Decay)
-		}
-	}
-	return result
+
+	value, shard, _, _, err := raceQN(ctx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() (*batchResponses[T], error) {
+		buffer := &batchResponses[T]{values: make([]*T, 0, len(shard.plan.WorkNodes))}
+		responses[i] = buffer
+		failures[i].deferred = true
+		branch = context.WithValue(branch, workerFailuresKey{}, &failures[i])
+		return func() (*batchResponses[T], error) { return buffer, run(branch, shard, buffer) }
+	}, func(i int) { responses[i].discard() })
+	return attemptResult[*batchResponses[T]]{plan: shard.plan, value: value, err: err}
 }

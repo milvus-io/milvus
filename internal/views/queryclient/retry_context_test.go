@@ -214,3 +214,51 @@ func TestWholeRetryUnresolvedShards(t *testing.T) {
 	require.True(t, r.TryBeginWholeRetry(2, nil))
 	require.False(t, r.RetainedFailure())
 }
+
+func TestReceiveRetryRequiresTerminalWorkerAttribution(t *testing.T) {
+	for _, result := range []*LegacySearchResult{nil, {}} {
+		r := NewQueryRetryContext()
+		worker := r.publicStreamError(&workNodeFailure{collectionID: 100, node: qviews.NewQueryNode(11), err: viewerror.NewViewInvalidated("old view")})
+		require.True(t, r.WorkerAttributedFailure())
+		coord := r.publicStreamError(status.Error(codes.Unavailable, "coordinator"))
+		require.False(t, r.AdmitStreamReceiveRetry(100, result, coord))
+		require.True(t, r.AdmitStreamReceiveRetry(100, result, worker))
+	}
+}
+
+func TestConfiguredRetryContextAndBoundedFallback(t *testing.T) {
+	r := NewQueryRetryContext()
+	ctx := WithQueryRetryContext(t.Context(), r)
+	s := newShardViewQueryClient(1, nil, nil)
+	defer s.Close()
+	s.breaker.cfg.MaxRoutingWait = time.Second
+	s.withRetryContext(ctx)
+	require.Equal(t, 1, r.maxShardAttempts)
+	require.Equal(t, time.Second, r.routingWaitBudget)
+	r.routingWaitBudget = 0
+	r.routingWaitExhausted = true
+	s.withRetryContext(ctx)
+	require.Zero(t, r.routingWaitBudget)
+	key := logicalShard{100, "p_100v0"}
+	view := breakerTestKey(key.vchannel, 3, 7, 9)
+	r.failedViews[view] = time.Now()
+	r.failedNodes[11] = localNodeExclusion{}
+	require.True(t, r.consumeShard(key, true))
+	require.True(t, r.exhausted(key))
+	end := r.BeginCorrectnessFallback()
+	require.False(t, r.exhausted(key))
+	require.False(t, r.CanClaimPlanHedge(key))
+	require.False(t, r.TryClaimPlanHedge(key))
+	require.False(t, r.CanClaimExecHedge(key))
+	require.False(t, r.TryClaimExecHedge(key))
+	require.False(t, r.consumeShard(key, true))
+	require.True(t, r.consumeShard(key, false))
+	require.False(t, r.consumeShard(key, false))
+	end()
+	require.True(t, r.exhausted(key))
+	require.False(t, r.TryBeginWholeRetry(0, nil))
+	require.True(t, r.RoutingWaitExhausted())
+	require.Contains(t, r.failedNodes, int64(11))
+	require.Contains(t, r.failedViews, view)
+	require.True(t, r.shards[key].overloadSwitched)
+}

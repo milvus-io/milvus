@@ -189,7 +189,7 @@ func TestQNReturnHitLocationsSharesBudgetAndStats(t *testing.T) {
 	require.EqualValues(t, 13, calls.Load())
 	require.False(t, s.retryBudget.TryConsume(time.Now()))
 	for _, id := range []int64{11, 12} {
-		require.Contains(t, s.stats.nodes[id].entries, id)
+		require.Contains(t, s.stats.nodes[id].Entries, id)
 		require.Equal(t, nodeEstimate{}, s.stats.estimate(qnKey{100, id}, time.Now(), time.Minute))
 	}
 }

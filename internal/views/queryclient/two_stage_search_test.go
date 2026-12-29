@@ -135,7 +135,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 	service := &fakeViewQueryServiceClient{}
 	var mu sync.Mutex
 	plans, filters, anns := 0, 0, 0
-	patchPlan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patchPlan := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		planResponse := twoStageResponse(t, id)
 		plan := planResponse
@@ -371,7 +371,7 @@ func TestTwoStageSearchStreamsRetryDiscardsFilterMetadata(t *testing.T) {
 
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	var plans, filters, streams int
-	plan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	plan := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		response := twoStageResponse(t, id)
 		response.Version.QueryVersion = int64(plans)
@@ -557,6 +557,7 @@ func (h *testFilterPolicyHook) Run(params map[string]any) error {
 	params["search_param"] = `{"level":5,"ef":301}`
 	return nil
 }
+
 func (*testFilterPolicyHook) Init(string) error                        { return nil }
 func (*testFilterPolicyHook) InitTuningConfig(map[string]string) error { return nil }
 func (*testFilterPolicyHook) DeleteTuningConfig(string) error          { return nil }

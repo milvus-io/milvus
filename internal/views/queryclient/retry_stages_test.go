@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -34,7 +33,7 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 		{"gone", qn, &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true}, merr.ErrServiceUnavailable},
 		{"shutdown", qn, viewerror.NewOnShutdownError("draining"), merr.ErrServiceUnavailable},
 		{"view", qn, viewerror.NewViewInvalidated("retired"), merr.ErrQueryViewNotReady},
-		{"wal", sn, contextutil.MarkWALGroupOverload(merr.ErrServiceTooManyRequests), merr.ErrServiceTooManyRequests},
+		{"wal", sn, markWALGroupOverload(merr.ErrServiceTooManyRequests), merr.ErrServiceTooManyRequests},
 		{"sn view", sn, viewerror.NewViewNotFound("previous owner"), merr.ErrQueryViewNotReady},
 		{"local", qn, &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("local")}, merr.ErrServiceUnavailable},
 	} {
@@ -44,7 +43,7 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 			plan := ShardPlan{ShardID: key.ShardID, Version: key.QueryViewVersion.IntoProto(), Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99}, WorkNodes: []qviews.WorkNode{tc.node}}
 			service := &legacyServiceClient{queryOnView: func(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 				assert.Same(t, r, QueryRetryContextFromContext(ctx))
-				assert.Equal(t, tc.node, node)
+				assert.Equal(t, targetNode(tc.node, nil), node)
 				assert.Equal(t, key.ShardID, qviews.FromProtoShardID(req.ShardId))
 				assert.Equal(t, key.QueryViewVersion, qviews.FromProtoQueryViewVersion(req.Version))
 				assert.Equal(t, legacyMVCCForNode(plan.Mvcc, node), req.LegacyReq.MvccTimestamp)
@@ -274,7 +273,7 @@ func TestRetainedFanoutSiblingCancellationKeepsTerminalFailure(t *testing.T) {
 func TestWALGroupOverloadCannotRestartShardStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	failure := contextutil.MarkWALGroupOverload(merr.ErrServiceTooManyRequests)
+	failure := markWALGroupOverload(merr.ErrServiceTooManyRequests)
 	child := &fakeQueryStream{recv: []fakeQueryStreamRecv{{err: failure}}}
 	stream := &shardReduceStream[*internalpb.RetrieveResults]{
 		ctx: ctx, cancel: cancel, stream: child,

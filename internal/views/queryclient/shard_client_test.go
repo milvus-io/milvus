@@ -19,7 +19,6 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -200,7 +199,9 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	source := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{WALReplicaID: 7}}
 	queryService := &fakeViewQueryServiceClient{
 		searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-			assert.Same(t, source, contextutil.QueryWALReplica(ctx))
+			if node.NodeType() == qviews.NodeTypeStreamingNode {
+				assert.Same(t, source, sourceWAL(node))
+			}
 			switch node.Key() {
 			case leftNode.Key():
 				return leftStream, nil
@@ -275,7 +276,9 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	source := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{WALReplicaID: 7}}
 	queryService := &fakeViewQueryServiceClient{
 		queryOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-			assert.Same(t, source, contextutil.QueryWALReplica(ctx))
+			if node.NodeType() == qviews.NodeTypeStreamingNode {
+				assert.Same(t, source, sourceWAL(node))
+			}
 			switch node.Key() {
 			case leftNode.Key():
 				return leftStream, nil
@@ -548,8 +551,12 @@ type fakeQueryPlanClient struct {
 	mvccReqCount          int
 }
 
-func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	contextutil.RecordQueryWALReplica(ctx, f.source)
+func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, _ PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	resp, err := f.getPlan(ctx, vc, req)
+	return resp, f.source, err
+}
+
+func (f *fakeQueryPlanClient) getPlan(_ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	f.planReqCount++
 	f.planReq = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
 	resp := testResponse(f.plan)

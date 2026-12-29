@@ -62,6 +62,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -2715,10 +2716,11 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if err == nil && merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce &&
-			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() && beginDQLRetry(ctx) {
-			// without optimize search
+			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
+			endFallback := queryclient.QueryRetryContextFromContext(ctx).BeginCorrectnessFallback()
 			optimizedSearch = false
 			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, false)
+			endFallback()
 			metrics.ProxyRetrySearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.SearchLabel,
@@ -2995,10 +2997,11 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if err == nil && merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce &&
-			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() && beginDQLRetry(ctx) {
-			// without optimize search
+			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
+			endFallback := queryclient.QueryRetryContextFromContext(ctx).BeginCorrectnessFallback()
 			optimizedSearch = false
 			rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, false)
+			endFallback()
 			metrics.ProxyRetrySearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.HybridSearchLabel,

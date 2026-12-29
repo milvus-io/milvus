@@ -90,19 +90,14 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)
 	queryNodeClient := querynodehandler.NewClient(etcdCli)
 
-	queryPlanClient := streaming.WAL().QueryViewClient()
-	queryServiceClient := queryclient.NewCompositeViewQueryServiceClient(
-		queryPlanClient,
-		queryNodeClient.QueryViewClient(),
-	)
-	client := queryclient.NewLegacyViewQueryClient(
+	client := queryclient.NewProxyViewQueryClient(
 		queryclient.ViewQueryClientConfig{
 			LoadInfoClient:  loadInfoClient,
 			SelectionConfig: proxySelectionConfig,
 			QueryHook:       hook,
 		},
-		queryPlanClient,
-		queryServiceClient,
+		streaming.WAL().QueryViewClient(),
+		queryNodeClient.QueryViewClient(),
 		shardResolver,
 	)
 	closeFunc := func() {

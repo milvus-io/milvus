@@ -3,12 +3,12 @@ package handler
 import (
 	"context"
 	"io"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -26,15 +26,25 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	serviceresolver "github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func testTarget(source *types.PChannelInfoAssigned) *queryclient.WALTarget {
+	return &queryclient.WALTarget{StreamingNode: qviews.StreamingNode{PChannel: "p0"}, Source: source}
+}
+
+func testSN(owner *handlerClientImpl) *queryclient.SNClient {
+	return queryclient.NewSNClient(owner.QueryViewClient(), nil)
+}
 
 func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 	shardID := qviews.ShardID{
@@ -61,7 +71,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 	}
 	client := newTestHandlerClient(queryPlanService, nil, nil)
 
-	resp, err := client.QueryViewClient().GetQueryPlan(context.Background(), shardID.VChannel, planReq)
+	resp, err := client.QueryViewClient().GetQueryPlan(context.Background(), *client.watcher.Get(t.Context(), "p0"), planReq)
 
 	require.NoError(t, err)
 	require.Same(t, planResp, resp)
@@ -97,18 +107,18 @@ func TestQueryPlanExecutionKeepsMVCCSourceAcrossAssignmentChange(t *testing.T) {
 	client := newTestHandlerClient(planService, viewService, nil)
 	client.watcher = fakeAssignmentWatcher{assignment: &source}
 	var selected *types.PChannelInfoAssigned
-	_, err := client.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(t.Context(), &selected), shard.VChannel,
-		&viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}})
+	_, selected, err := testSN(client).GetQueryPlan(t.Context(), shard.VChannel,
+		&viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}}, queryclient.PlanOptions{})
 	require.NoError(t, err)
 	require.Equal(t, source.Node, selected.Node)
 	require.Equal(t, types.AccessModeRW, selected.Channel.AccessMode)
-	require.Zero(t, selected.Channel.Term)
-	ctx := contextutil.WithQueryWALReplica(t.Context(), selected)
-	_, err = client.QueryViewClient().SearchOnView(ctx, types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+	require.Equal(t, source.Channel.Term, selected.Channel.Term)
+	ctx := t.Context()
+	_, err = testSN(client).SearchOnView(ctx, testTarget(selected), &viewpb.SearchOnViewRequest{})
 	require.Equal(t, "replica retired", viewerror.AsViewError(err).Cause)
 	source.Node.ServerID = 102
 	source.Channel.WALReplicaID = 6
-	_, err = client.QueryViewClient().SearchOnView(ctx, types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+	_, err = testSN(client).SearchOnView(ctx, testTarget(selected), &viewpb.SearchOnViewRequest{})
 	require.Equal(t, "WAL replica removed after query planning", viewerror.AsViewError(err).Cause)
 }
 
@@ -120,20 +130,20 @@ func TestReadHitsOnViewRequiresOriginalWorker(t *testing.T) {
 	current := original
 	client := newTestHandlerClient(nil, &fakeViewQueryServiceClient{}, nil)
 	client.watcher = fakeAssignmentWatcher{assignment: &current}
-	checkInvalid := func(ctx context.Context) {
+	checkInvalid := func(source *types.PChannelInfoAssigned) {
 		t.Helper()
-		result, err := client.QueryViewClient().ReadHitsOnView(ctx, original.Channel, &viewpb.ReadHitsOnViewRequest{})
+		result, err := testSN(client).ReadHitsOnView(t.Context(), testTarget(source), &viewpb.ReadHitsOnViewRequest{})
 		require.Nil(t, result)
 		require.Error(t, err)
 		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 	}
-	checkInvalid(t.Context())
-	ctx := contextutil.WithQueryWALReplica(t.Context(), &original)
+	checkInvalid(nil)
+
 	current.Node.ServerID++
-	checkInvalid(ctx)
+	checkInvalid(&original)
 	current = original
 	current.Channel.WALReplicaID++
-	checkInvalid(ctx)
+	checkInvalid(&original)
 }
 
 func TestReadHitsOnViewRoutesToActualExecutingWALReplica(t *testing.T) {
@@ -164,34 +174,33 @@ func TestReadHitsOnViewRoutesToActualExecutingWALReplica(t *testing.T) {
 	}
 	owner := newTestHandlerClient(nil, svc, nil)
 	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
-	client := owner.QueryViewClient()
+	client := testSN(owner)
 
-	var executed *types.PChannelInfoAssigned
-	searchCtx := contextutil.WithQueryWALReplica(t.Context(), &routes[0])
-	searchCtx = contextutil.WithQueryWALReplicaSink(searchCtx, &executed)
-	_, err := client.SearchOnView(searchCtx, types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+	target := testTarget(&routes[0])
+	_, err := client.SearchOnView(t.Context(), target, &viewpb.SearchOnViewRequest{})
+	executed := target.Executed
 	require.NoError(t, err)
 	require.NotNil(t, executed)
 	require.Equal(t, executedNode, executed.Node.ServerID)
 	require.NotEqual(t, routes[0].Node.ServerID, executed.Node.ServerID)
 	require.Zero(t, executed.Channel.Term)
 
-	readCtx := contextutil.WithQueryWALReplica(t.Context(), executed)
-	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	readCtx := t.Context()
+	_, err = client.ReadHitsOnView(readCtx, testTarget(executed), &viewpb.ReadHitsOnViewRequest{})
 	require.NoError(t, err)
 	require.Equal(t, executed.Node.ServerID, readNode)
 	require.Equal(t, executed.Channel, readChannel)
 
-	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p1"}, &viewpb.ReadHitsOnViewRequest{})
+	_, err = client.ReadHitsOnView(readCtx, &queryclient.WALTarget{StreamingNode: qviews.StreamingNode{PChannel: "p1"}, Source: executed}, &viewpb.ReadHitsOnViewRequest{})
 	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 
 	canceled, cancel := context.WithCancel(readCtx)
 	cancel()
-	_, err = client.ReadHitsOnView(canceled, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	_, err = client.ReadHitsOnView(canceled, testTarget(executed), &viewpb.ReadHitsOnViewRequest{})
 	require.ErrorIs(t, err, context.Canceled)
 
 	owner.lifetime.SetState(typeutil.LifetimeStateStopped)
-	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	_, err = client.ReadHitsOnView(readCtx, testTarget(executed), &viewpb.ReadHitsOnViewRequest{})
 	require.ErrorIs(t, err, ErrClientClosed)
 }
 
@@ -216,7 +225,7 @@ func TestHandlerClientViewQueryRoutesByStreamingWorkNode(t *testing.T) {
 	}
 	client := newTestHandlerClient(nil, viewQueryService, nil)
 
-	resp, err := client.QueryViewClient().SearchOnView(context.Background(), types.PChannelInfo{Name: "p0"}, searchReq)
+	resp, err := client.QueryViewClient().SearchOnView(context.Background(), *client.watcher.Get(t.Context(), "p0"), searchReq)
 
 	require.NoError(t, err)
 	require.Same(t, searchResp, resp)
@@ -243,7 +252,7 @@ func TestHandlerClientSearchOnViewStreamRoutesByStreamingWorkNode(t *testing.T) 
 	}
 	client := newTestHandlerClient(nil, viewQueryService, nil)
 
-	stream, err := client.QueryViewClient().SearchOnViewStream(context.Background(), types.PChannelInfo{Name: "p0"}, searchReq)
+	stream, err := client.QueryViewClient().SearchOnViewStream(context.Background(), *client.watcher.Get(t.Context(), "p0"), searchReq)
 
 	require.NoError(t, err)
 	require.Same(t, searchReq, clientStream.sent.GetRequest())
@@ -275,7 +284,7 @@ func TestHandlerClientQueryOnViewStreamRoutesByStreamingWorkNode(t *testing.T) {
 	}
 	client := newTestHandlerClient(nil, viewQueryService, nil)
 
-	stream, err := client.QueryViewClient().QueryOnViewStream(context.Background(), types.PChannelInfo{Name: "p0"}, queryReq)
+	stream, err := client.QueryViewClient().QueryOnViewStream(context.Background(), *client.watcher.Get(t.Context(), "p0"), queryReq)
 
 	require.NoError(t, err)
 	require.Same(t, queryReq, clientStream.sent.GetRequest())
@@ -295,7 +304,7 @@ func TestHandlerClientPreservesViewQueryRPCError(t *testing.T) {
 	}
 	client := newTestHandlerClient(nil, viewQueryService, nil)
 
-	_, err := client.QueryViewClient().SearchOnView(context.Background(), types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+	_, err := client.QueryViewClient().SearchOnView(context.Background(), *client.watcher.Get(t.Context(), "p0"), &viewpb.SearchOnViewRequest{})
 
 	require.Error(t, err)
 	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
@@ -582,7 +591,7 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 	execution := &fakeViewQueryServiceClient{}
 	owner := newTestHandlerClient(svc, execution, nil)
 	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
-	client := owner.QueryViewClient()
+	client := testSN(owner)
 	ctx := t.Context()
 	shard := qviews.ShardID{VChannel: "p0_100v0"}
 	calls := map[int64]int{}
@@ -613,21 +622,21 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 	_, err := client.GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{})
 	require.NoError(t, err)
 	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
-	plan := func(ctx context.Context) *types.PChannelInfoAssigned {
+	plan := func(prev *types.PChannelInfoAssigned) *types.PChannelInfoAssigned {
 		var selected *types.PChannelInfoAssigned
-		_, err := client.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &selected), shard.VChannel, req)
+		_, selected, err := client.GetQueryPlan(ctx, shard.VChannel, req, queryclient.PlanOptions{PreviousReplica: prev})
 		require.NoError(t, err)
 		return selected
 	}
-	writer := plan(ctx)
+	writer := plan(nil)
 	require.EqualValues(t, 9, writer.Channel.Term)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
 	for range 30 {
-		plan(ctx)
+		plan(nil)
 	}
 	require.Equal(t, map[int64]int{1: 10, 2: 10, 3: 10}, calls)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 50}
-	require.NotEqualValues(t, 1, plan(contextutil.WithPreviousQueryWALReplica(ctx, writer)).Node.ServerID)
+	require.NotEqualValues(t, 1, plan(writer).Node.ServerID)
 	clear(calls)
 	owner.availability = balancer.NewNodeAvailability()
 	unavailable := []int64{1}
@@ -635,13 +644,13 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 	req.Mvcc = &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{}}
 	var reader *types.PChannelInfoAssigned
 	for range 8 {
-		reader = plan(ctx)
+		reader = plan(nil)
 	}
 	require.Equal(t, map[int64]int{2: 4, 3: 4}, calls)
 	unavailable = []int64{1, 2, 3}
 	clear(calls)
 	for range 3 {
-		plan(ctx)
+		plan(nil)
 	}
 	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1}, calls)
 	execution.searchOnView = func(ctx context.Context, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -649,7 +658,7 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 		return &viewpb.SearchOnViewResponse{}, nil
 	}
 	run := func(source *types.PChannelInfoAssigned) error {
-		_, err := client.SearchOnView(contextutil.WithQueryWALReplica(ctx, source), types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+		_, err := client.SearchOnView(ctx, testTarget(source), &viewpb.SearchOnViewRequest{})
 		return err
 	}
 	clear(calls)
@@ -671,11 +680,11 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 	require.ErrorContains(t, run(&foreign), "another WAL channel")
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = client.GetQueryPlan(canceled, shard.VChannel, req)
+	_, _, err = client.GetQueryPlan(canceled, shard.VChannel, req, queryclient.PlanOptions{})
 	require.ErrorIs(t, err, context.Canceled)
 	owner.lifetime.SetState(typeutil.LifetimeStateStopped)
 	require.ErrorIs(t, run(writer), ErrClientClosed)
-	_, err = client.GetQueryPlan(ctx, shard.VChannel, req)
+	_, _, err = client.GetQueryPlan(ctx, shard.VChannel, req, queryclient.PlanOptions{})
 	require.ErrorIs(t, err, ErrClientClosed)
 }
 
@@ -707,25 +716,22 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				return nil
 			}).Build()
 			defer reports.UnPatch()
-			var attempted atomic.Pointer[types.PChannelInfoAssigned]
+
 			var ids []int64
 			svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				id, _ := contextutil.GetPickServerID(ctx)
-				require.NotNil(t, attempted.Load())
-				require.Equal(t, id, attempted.Load().Node.ServerID)
-				require.Equal(t, id+10, attempted.Load().Channel.WALReplicaID)
-				require.Zero(t, attempted.Load().Channel.Term)
+				channel, err := decodeOutgoingQueryViewPChannel(ctx)
+				require.NoError(t, err)
+				require.Equal(t, id+10, channel.WALReplicaID)
+				require.Zero(t, channel.Term)
 				ids = append(ids, id)
 				if len(ids) <= len(tc.failures) {
 					return nil, tc.failures[len(ids)-1]
 				}
 				return &viewpb.GetQueryPlanResponse{}, nil
 			}
-			ctx := contextutil.WithPreviousQueryWALReplica(t.Context(), &routes[0])
-			ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempted)
-			var selected *types.PChannelInfoAssigned
 			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
-			_, err := owner.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &selected), "p0_100v0", req)
+			_, selected, err := testSN(owner).GetQueryPlan(t.Context(), "p0_100v0", req, queryclient.PlanOptions{PreviousReplica: &routes[0]})
 			require.ErrorIs(t, err, tc.want)
 			if tc.report {
 				require.Equal(t, 1, reports.Times())
@@ -791,14 +797,13 @@ func testQueryWALReplicaMiss(t *testing.T, followerMiss, writerMiss *viewerror.V
 			}}
 			owner := newTestHandlerClient(svc, nil, nil)
 			owner.watcher = fakeAssignmentWatcher{replicas: ordered}
-			ctx := contextutil.WithPreviousQueryWALReplica(t.Context(), &routes[0])
-			if tc.failFast {
-				ctx = contextutil.WithFailFastQueryPlan(ctx)
-			}
-			resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{
+			resp, _, err := testSN(owner).GetQueryPlan(t.Context(), "p0_100v0", &viewpb.GetQueryPlanRequest{
 				Mvcc:               &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10},
 				RoutingConstraints: &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}},
-			})
+			}, queryclient.PlanOptions{PreviousReplica: &routes[0], FailFast: tc.failFast})
+			if tc.want == context.Canceled && followerMiss.IsAllCandidatesExcluded() {
+				tc.want = followerMiss
+			}
 			if tc.want == nil {
 				require.NoError(t, err)
 			} else {
@@ -810,56 +815,13 @@ func testQueryWALReplicaMiss(t *testing.T, followerMiss, writerMiss *viewerror.V
 	}
 }
 
-func TestHasAlternativeWALReplica(t *testing.T) {
-	ctx := t.Context()
-	routes := queryTestRoutes()
-	owner := newTestHandlerClient(nil, nil, nil)
-	owner.watcher = fakeAssignmentWatcher{replicas: routes}
-	owner.availability = balancer.NewNodeAvailability()
-	client := owner.QueryViewClient().(*queryViewClient)
-	var unavailable []int64
-	defer mockey.Mock((*balancer.NodeAvailability).Snapshot).To(func(*balancer.NodeAvailability) ([]int64, <-chan struct{}) {
-		return unavailable, nil
-	}).Build().UnPatch()
-	for _, n := range []int{0, 1, 2, 3} {
-		unavailable = []int64{1, 2, 3}[:n]
-		require.Equal(t, n < 2, client.HasAlternativeWALReplica(ctx, "p0_100v0"))
-	}
-	_, advanced := client.rounds.Load("p0")
-	require.False(t, advanced)
-	candidates := func(ctx context.Context) []types.PChannelInfoAssigned {
-		remaining, _, _ := client.candidates(ctx, "p0")
-		return remaining
-	}
-	excluding := contextutil.WithExcludedQueryWALReplica(ctx, &routes[0])
-	require.Empty(t, candidates(excluding))
-	require.Equal(t, routes, candidates(ctx))
-	unavailable = []int64{2, 3}
-	require.Empty(t, candidates(excluding))
-	unavailable = nil
-	for _, id := range []int64{3, 2, 3, 2} {
-		remaining := candidates(excluding)
-		require.Len(t, remaining, 2)
-		require.Equal(t, id, remaining[0].Node.ServerID)
-	}
-	previous := contextutil.WithPreviousQueryWALReplica(excluding, &routes[2])
-	require.Equal(t, routes[1:], candidates(previous))
-	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0]}
-	require.False(t, client.HasAlternativeWALReplica(ctx, "p0_100v0"))
-	for _, other := range []types.PChannelInfoAssigned{
-		{Node: routes[0].Node, Channel: routes[1].Channel},
-		{Node: routes[1].Node, Channel: routes[0].Channel},
-	} {
-		require.Equal(t, routes[:1], candidates(contextutil.WithExcludedQueryWALReplica(ctx, &other)))
-	}
-}
-
 func TestExcludedWALReplicaDoesNotWait(t *testing.T) {
 	routes := queryTestRoutes()
 	svc := &fakeQueryPlanServiceClient{}
 	owner := newTestHandlerClient(svc, nil, nil)
-	client := owner.QueryViewClient()
-	ctx := contextutil.WithExcludedQueryWALReplica(t.Context(), &routes[0])
+	client := testSN(owner)
+	ctx := t.Context()
+	opts := queryclient.PlanOptions{ExcludedReplica: &routes[0]}
 	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}}
 	var ids []int64
 	last := viewerror.NewNotPrimaryError("retired")
@@ -872,11 +834,11 @@ func TestExcludedWALReplicaDoesNotWait(t *testing.T) {
 		return nil, last
 	}
 	owner.watcher = fakeAssignmentWatcher{replicas: routes[:1]}
-	_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
+	_, _, err := client.GetQueryPlan(ctx, "p0_100v0", req, opts)
 	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
 	require.Empty(t, ids)
 	owner.watcher = fakeAssignmentWatcher{replicas: routes}
-	_, err = client.GetQueryPlan(ctx, "p0_100v0", req)
+	_, _, err = client.GetQueryPlan(ctx, "p0_100v0", req, opts)
 	require.ErrorIs(t, err, last)
 	require.Equal(t, []int64{2, 3}, ids)
 }
@@ -889,13 +851,12 @@ func TestQueryWALReplicaNoAttemptBeforeServiceReady(t *testing.T) {
 	conn.Close()
 	client := newTestHandlerClient(nil, nil, nil).QueryViewClient().(*queryViewClient)
 	client.queryPlanService = lazygrpc.WithServiceCreator(conn, viewpb.NewQueryPlanServiceClient)
-	var attempt atomic.Pointer[types.PChannelInfoAssigned]
-	ctx := contextutil.WithQueryWALReplicaAttemptSink(t.Context(), &attempt)
+
+	ctx := t.Context()
 	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Strong, commonpb.ConsistencyLevel_Bounded} {
 		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}}
-		_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
+		_, err := client.GetQueryPlan(ctx, queryTestRoutes()[0], req)
 		require.Error(t, err)
-		require.Nil(t, attempt.Load())
 	}
 }
 
@@ -908,15 +869,15 @@ func TestFailFastQueryPlanWithoutExcludedWAL(t *testing.T) {
 		ids = append(ids, id)
 		return nil, failures[id-1]
 	}}, nil, nil)
-	ctx := contextutil.WithFailFastQueryPlan(t.Context())
+	ctx := t.Context()
 	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}}
 	owner.watcher = fakeAssignmentWatcher{}
-	resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+	resp, _, err := testSN(owner).GetQueryPlan(ctx, "p0_100v0", req, queryclient.PlanOptions{FailFast: true})
 	require.Nil(t, resp)
 	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
 	require.Empty(t, ids)
 	owner.watcher = fakeAssignmentWatcher{replicas: routes}
-	_, err = owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+	_, _, err = testSN(owner).GetQueryPlan(ctx, "p0_100v0", req, queryclient.PlanOptions{FailFast: true})
 	require.ErrorIs(t, err, failures[2])
 	require.Equal(t, []int64{1, 2, 3}, ids)
 }
@@ -976,11 +937,12 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 				owner.watcher = w
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
+				var opts queryclient.PlanOptions
 				switch scenario {
 				case "RO excluded and writer unavailable":
 					update(routes[0], routes[1])
-					ctx = contextutil.WithPreviousQueryWALReplica(ctx, &routes[0])
-					time.AfterFunc(time.Millisecond, func() { update(routes[1]) })
+					opts.PreviousReplica = &routes[0]
+
 				case "picker ready":
 					owner.availability = balancer.NewNodeAvailability()
 					changed := make(chan struct{})
@@ -998,16 +960,19 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 				case "watcher closed":
 					time.AfterFunc(time.Millisecond, w.Close)
 				}
-				_, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}})
+				_, _, err := testSN(owner).GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 123}}, opts)
+				if scenario == "RO excluded and writer unavailable" {
+					require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+					require.Equal(t, []int64{2, 1}, ids)
+					require.Zero(t, time.Since(start))
+					return
+				}
 				if scenario == "watcher closed" {
 					require.ErrorIs(t, err, context.Canceled)
 					return
 				}
 				require.NoError(t, err)
 				switch scenario {
-				case "RO excluded and writer unavailable":
-					require.Equal(t, []int64{2, 1, 2}, ids)
-					require.Equal(t, time.Millisecond, time.Since(start))
 				case "picker ready":
 					require.Equal(t, []int64{1, 1}, ids)
 					require.Equal(t, time.Millisecond, time.Since(start))
@@ -1030,7 +995,7 @@ func TestReplicaBoundPhaseTwoCallOptions(t *testing.T) {
 		routes := queryTestRoutes()
 		owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
 		route := routes[1]
-		ctx := contextutil.WithQueryWALReplica(t.Context(), &route)
+		ctx := t.Context()
 		var attempts []int64
 		check := func(ctx context.Context, opts []grpc.CallOption) {
 			require.True(t, contextutil.IsFailFastPick(ctx))
@@ -1060,14 +1025,14 @@ func TestReplicaBoundPhaseTwoCallOptions(t *testing.T) {
 			check(ctx, opts)
 			return nil, failure
 		}).Build()
-		client := owner.QueryViewClient()
-		_, err := client.SearchOnView(ctx, route.Channel, &viewpb.SearchOnViewRequest{})
+		client := testSN(owner)
+		_, err := client.SearchOnView(ctx, testTarget(&route), &viewpb.SearchOnViewRequest{})
 		require.Same(t, failure, err)
-		_, err = client.QueryOnView(ctx, route.Channel, &viewpb.QueryOnViewRequest{})
+		_, err = client.QueryOnView(ctx, testTarget(&route), &viewpb.QueryOnViewRequest{})
 		require.Same(t, failure, err)
-		_, err = client.SearchOnViewStream(ctx, route.Channel, &viewpb.SearchOnViewRequest{})
+		_, err = client.SearchOnViewStream(ctx, testTarget(&route), &viewpb.SearchOnViewRequest{})
 		require.Same(t, failure, err)
-		_, err = client.QueryOnViewStream(ctx, route.Channel, &viewpb.QueryOnViewRequest{})
+		_, err = client.QueryOnViewStream(ctx, testTarget(&route), &viewpb.QueryOnViewRequest{})
 		require.Same(t, failure, err)
 		require.Equal(t, []int64{1, 2, 3, 2, 3, 1, 3, 2, 1, 1, 2, 3}, attempts)
 	})
@@ -1081,9 +1046,8 @@ func TestStrongFailFastQueryPlan(t *testing.T) {
 		reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).Return(nil).Build()
 		route := queryTestRoutes()[0]
 		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
-		ctx := contextutil.WithFailFastQueryPlan(t.Context())
-		var attempt atomic.Pointer[types.PChannelInfoAssigned]
-		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempt)
+		ctx := t.Context()
+
 		failure := viewerror.NewNotPrimaryError("writer moved")
 		call := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetQueryPlanRequest, opts ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
 			id, ok := contextutil.GetPickServerID(ctx)
@@ -1098,15 +1062,160 @@ func TestStrongFailFastQueryPlan(t *testing.T) {
 			return nil, failure
 		}).Build()
 		owner.watcher = fakeAssignmentWatcher{}
-		_, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+		_, _, err := testSN(owner).GetQueryPlan(ctx, "p0_100v0", req, queryclient.PlanOptions{FailFast: true})
 		require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
 		require.Zero(t, call.Times())
-		require.Nil(t, attempt.Load())
+
 		owner.watcher = fakeAssignmentWatcher{assignment: &route}
-		_, err = owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+		_, _, err = testSN(owner).GetQueryPlan(ctx, "p0_100v0", req, queryclient.PlanOptions{FailFast: true})
 		require.Same(t, failure, err)
-		require.Equal(t, &route, attempt.Load())
+
 		require.Equal(t, 1, call.Times())
 		require.Equal(t, 1, reports.Times())
+	})
+}
+
+func TestWALWorkerStreamCommit(t *testing.T) {
+	down := status.Error(codes.Unavailable, "lost")
+	lag := viewerror.NewNotPrimaryError("lag")
+	for _, tc := range []struct {
+		name             string
+		open, send, recv error
+	}{
+		{"open", down, nil, nil},
+		{"send", nil, down, nil},
+		{"send EOF with server error", nil, io.EOF, lag},
+		{"lag", nil, nil, lag},
+		{"unavailable", nil, nil, down},
+		{"busy", nil, nil, merr.ErrServiceTooManyRequests},
+		{"empty", nil, nil, io.EOF},
+		{"clean send EOF", nil, io.EOF, io.EOF},
+		{"after first chunk", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := queryTestRoutes()
+			var attempts []int64
+			first := &fakeSearchOnViewClientStream{}
+			winner := &fakeSearchOnViewClientStream{}
+			svc := &fakeViewQueryServiceClient{searchOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+				id, _ := contextutil.GetPickServerID(ctx)
+				attempts = append(attempts, id)
+				if len(attempts) == 1 {
+					first.ctx = ctx
+					if tc.open != nil {
+						return nil, tc.open
+					}
+					return first, nil
+				}
+				require.ErrorIs(t, first.ctx.Err(), context.Canceled)
+				if tc.open == nil {
+					require.Equal(t, 1, first.closeCalls)
+				}
+				winner.ctx = ctx
+				return winner, nil
+			}}
+			req := &viewpb.SearchOnViewRequest{}
+			defer mockey.Mock((*fakeSearchOnViewClientStream).Send).To(func(s *fakeSearchOnViewClientStream, r *viewpb.SearchOnViewStreamRequest) error {
+				require.Same(t, req, r.GetRequest())
+				if s == first {
+					return tc.send
+				}
+				return nil
+			}).Build().UnPatch()
+			chunk := &internalpb.SearchResults{NumQueries: 7}
+			delivered := false
+			defer mockey.Mock((*fakeSearchOnViewClientStream).Recv).To(func(s *fakeSearchOnViewClientStream) (*viewpb.SearchOnViewStreamResponse, error) {
+				if s == first && tc.recv != nil {
+					return nil, tc.recv
+				}
+				if delivered {
+					return nil, down
+				}
+				delivered = true
+				return &viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk}}, nil
+			}).Build().UnPatch()
+			owner := newTestHandlerClient(nil, svc, nil)
+			owner.watcher = fakeAssignmentWatcher{replicas: routes}
+			ctx := t.Context()
+			stream, err := testSN(owner).SearchOnViewStream(ctx, testTarget(&routes[2]), req)
+			require.NoError(t, err)
+			defer stream.Close()
+			got, err := stream.Recv()
+			if tc.recv == io.EOF {
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, []int64{1}, attempts)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, chunk, got)
+			_, err = stream.Recv()
+			require.ErrorIs(t, err, down)
+			if tc.open == nil && tc.send == nil && tc.recv == nil {
+				require.Equal(t, []int64{1}, attempts)
+			} else {
+				require.Equal(t, []int64{1, 3}, attempts)
+			}
+		})
+	}
+}
+
+func TestQueryWALStreamOverload(t *testing.T) {
+	routes := queryTestRoutes()
+	var attempts []*fakeQueryOnViewClientStream
+	svc := &fakeViewQueryServiceClient{queryOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+		stream := &fakeQueryOnViewClientStream{ctx: ctx}
+		attempts = append(attempts, stream)
+		return stream, nil
+	}}
+	chunk := &internalpb.RetrieveResults{}
+	defer mockey.Mock((*fakeQueryOnViewClientStream).Recv).To(func(*fakeQueryOnViewClientStream) (*viewpb.QueryOnViewStreamResponse, error) {
+		if len(attempts) <= 4 {
+			return nil, merr.ErrServiceTooManyRequests
+		}
+		return &viewpb.QueryOnViewStreamResponse{Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk}}, nil
+	}).Build().UnPatch()
+	owner := newTestHandlerClient(nil, svc, nil)
+	owner.watcher = fakeAssignmentWatcher{replicas: routes}
+	ctx := t.Context()
+	client := testSN(owner)
+	open := func() error {
+		stream, err := client.QueryOnViewStream(ctx, testTarget(&routes[0]), &viewpb.QueryOnViewRequest{})
+		if err != nil {
+			return err
+		}
+		defer stream.Close()
+		got, err := stream.Recv()
+		require.Same(t, chunk, got)
+		return err
+	}
+	require.True(t, errors.Is(open(), merr.ErrServiceTooManyRequests))
+	require.Len(t, attempts, 3)
+	require.NoError(t, open())
+	require.Len(t, attempts, 5)
+	for _, attempt := range attempts {
+		require.Equal(t, 1, attempt.closeCalls)
+		require.ErrorIs(t, attempt.ctx.Err(), context.Canceled)
+	}
+}
+
+func TestPlanHedgeRPCOptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := newTestHandlerClient(&fakeQueryPlanServiceClient{}, nil, nil)
+		owner.watcher = fakeAssignmentWatcher{replicas: queryTestRoutes()[:2]}
+		client := queryclient.NewSNClient(owner.QueryViewClient(), func() queryclient.SelectionConfig {
+			return queryclient.SelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Millisecond}
+		})
+		m := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetQueryPlanRequest, opts ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
+			assert.Equal(t, []grpc.CallOption{grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0)}, opts)
+			id, _ := contextutil.GetPickServerID(ctx)
+			if id == 1 {
+				time.Sleep(2 * time.Millisecond)
+			}
+			return nil, merr.ErrServiceTooManyRequests
+		}).Build()
+		defer m.UnPatch()
+		_, _, err := client.GetQueryPlan(t.Context(), "p0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 2}}, queryclient.PlanOptions{})
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.Equal(t, 2, m.Times())
 	})
 }

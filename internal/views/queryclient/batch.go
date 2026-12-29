@@ -166,7 +166,7 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 	params.execute = batch(s, params, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
 		return s.prepareSearchOptimization(ctx, a.response, a.plan.ShardID, channelCount, stage, nil)
 	}, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, stage *searchOptimization) (*viewpb.SearchOnViewResponse, error) {
-		resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+		resp, err := s.queryServiceClient.SearchOnView(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
 			ExecutionOptions:    stage.options,
 			SubExecutionOptions: stage.subOptions,
 			LegacyReq:           legacySearchRequestForNode(plan, node),
@@ -190,7 +190,7 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 	params.allowMirror = true
 	collectUsage := req.Req.GetCollectQueryReadUsage()
 	params.execute = batch(s, params, nil, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
-		resp, err := s.queryServiceClient.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{
+		resp, err := s.queryServiceClient.QueryOnView(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
 			LegacyReq:        legacyRetrieveRequestForNode(plan, node),
 			SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
 			ShardId:          id.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,

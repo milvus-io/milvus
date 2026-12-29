@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -27,9 +26,10 @@ import (
 )
 
 type hitOwner struct {
-	walReplica *types.PChannelInfoAssigned
-	node       qviews.WorkNode
-	request    *viewpb.ReadHitsOnViewRequest
+	hasDifferentReplica bool
+	walReplica          *types.PChannelInfoAssigned
+	node                qviews.WorkNode
+	request             *viewpb.ReadHitsOnViewRequest
 }
 
 // SearchHitReader projects rows selected by one Search attempt.
@@ -62,25 +62,17 @@ func locationRequest(req *viewpb.SearchOnViewRequest) *viewpb.SearchOnViewReques
 }
 
 func (c *locationSearchClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	var executed *types.PChannelInfoAssigned
-	result, err := c.ViewQueryServiceClient.SearchOnView(contextutil.WithQueryWALReplicaSink(ctx, &executed), node, locationRequest(req))
+	result, err := c.ViewQueryServiceClient.SearchOnView(ctx, node, locationRequest(req))
 	if err == nil {
-		if executed != nil {
-			ctx = contextutil.WithQueryWALReplica(ctx, executed)
-		}
 		err = c.routes.recorder(ctx, node, req)(result.GetLegacyResults())
 	}
 	return result, err
 }
 
 func (c *locationSearchClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
-	var executed *types.PChannelInfoAssigned
-	stream, err := c.ViewQueryServiceClient.SearchOnViewStream(contextutil.WithQueryWALReplicaSink(ctx, &executed), node, locationRequest(req))
+	stream, err := c.ViewQueryServiceClient.SearchOnViewStream(ctx, node, locationRequest(req))
 	if err != nil {
 		return nil, err
-	}
-	if executed != nil {
-		ctx = contextutil.WithQueryWALReplica(ctx, executed)
 	}
 	return &locationStream{ReduceStream: stream, record: c.routes.recorder(ctx, node, req)}, nil
 }
@@ -100,7 +92,12 @@ func (s *locationStream) Recv() (*internalpb.SearchResults, error) {
 
 func (s *searchHitRoutes) recorder(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) func(*internalpb.SearchResults) error {
 	source := sync.OnceValue(func() uint32 {
-		owner := hitOwner{node: node, walReplica: contextutil.QueryWALReplica(ctx), request: &viewpb.ReadHitsOnViewRequest{
+		attempt, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt)
+		worker := node
+		if target, ok := node.(*WALTarget); ok {
+			worker = target.StreamingNode
+		}
+		owner := hitOwner{node: worker, hasDifferentReplica: attempt != nil && attempt.hasDifferentReplica, walReplica: sourceWAL(node), request: &viewpb.ReadHitsOnViewRequest{
 			ShardId: req.ShardId, Version: req.Version, Mvcc: req.Mvcc, CollectionId: req.GetLegacyReq().GetCollectionID(), SchemaVersion: req.GetLegacyReq().GetSchemaVersion(),
 		}}
 		s.mu.Lock()
@@ -237,14 +234,10 @@ func (s *searchHitRoutes) Read(ctx context.Context, loc *internalpb.SearchHitLoc
 		req.OutputFieldIds = fields
 		req.DynamicFields = dynamic
 		req.Segments = b.groups
-		rpcCtx := contextutil.WithQueryWALReplica(readCtx, b.owner.walReplica)
-		if changed != nil {
-			rpcCtx = context.WithValue(rpcCtx, routingAttemptKey{}, &routingAttempt{
-				pickerChanged: changed,
-				collectionID:  req.GetCollectionId(),
-			})
-		}
-		response, err := s.client.ReadHitsOnView(rpcCtx, b.owner.node, req)
+		rpcCtx := context.WithValue(readCtx, routingAttemptKey{}, &routingAttempt{
+			pickerChanged: changed, collectionID: req.GetCollectionId(), hasDifferentReplica: b.owner.hasDifferentReplica,
+		})
+		response, err := s.client.ReadHitsOnView(rpcCtx, targetNode(b.owner.node, b.owner.walReplica), req)
 		if err != nil {
 			return err
 		}

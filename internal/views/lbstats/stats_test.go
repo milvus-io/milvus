@@ -1,6 +1,7 @@
 package lbstats
 
 import (
+	"context"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -153,5 +154,53 @@ func TestEvictSampled(t *testing.T) {
 		if n > 8 || len(m) > 16 {
 			t.Fatal(n, len(m))
 		}
+	}
+}
+
+func TestSampleShardIsolation(t *testing.T) {
+	var sn, qn SampleShard[int64]
+	now := time.Now()
+	sn.AddSample(11, now, time.Millisecond, time.Minute, 4)
+	qn.AddSample(11, now, time.Second, time.Minute, 4)
+	for range hedgeWinRateMinSamples {
+		sn.RecordHedge(11, now, false, time.Minute, 4)
+	}
+	if sn.AllowHedge(11, now, 0.5) || !qn.AllowHedge(11, now, 0.5) {
+		t.Fatal("hedge outcomes must stay local to each store")
+	}
+	sn.Cleanup(Offset(now.Add(time.Hour)), nil)
+	if _, ok := sn.P99(11, now); ok {
+		t.Fatal("idle SN samples were retained")
+	}
+	if p99, ok := qn.P99(11, now); !ok || p99 != time.Second {
+		t.Fatalf("unexpected QN latency after SN eviction %v, %v", p99, ok)
+	}
+}
+
+func TestPickCostMinimumShare(t *testing.T) {
+	pool := []float64{1, 3}
+	cost := func(c float64) float64 { return c }
+	// The first route gets 0.1 + 0.8 * 0.75 = 0.7 of the interval.
+	if PickCost(pool, cost, 0.1, 0.69) != 0 || PickCost(pool, cost, 0.1, 0.71) != 1 {
+		t.Fatal("incorrect inverse-cost distribution")
+	}
+	if PickCost(pool, cost, 0.8, 0.51) != 1 {
+		t.Fatal("oversubscribed exploration must be uniform")
+	}
+}
+
+func TestRaceHedgeCancellationDiscardsUnpublishedResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	discarded := -1
+	_, winner, errs := RaceHedge(ctx, Hedge[int]{
+		Delay: time.Hour,
+		Prepare: func(context.Context, int) func() (int, error) {
+			return func() (int, error) { cancel(); return 42, nil }
+		},
+		Discard: func(i int) { discarded = i },
+	})
+	if winner != -1 || discarded != 0 || len(errs) != 1 || errs[0] != context.Canceled {
+		t.Fatalf("winner %d, discarded %d, errors %v", winner, discarded, errs)
 	}
 }

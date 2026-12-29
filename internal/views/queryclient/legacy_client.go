@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -132,6 +131,13 @@ func (c *legacyOnlyClient) Legacy() LegacyClient {
 type legacyClient struct {
 	shardClient   *shardViewQueryClient
 	shardResolver resolver.ShardResolver
+}
+
+// NewProxyViewQueryClient shares the SN planner with WAL execution. Both
+// worker types use the same configuration provider and independent LB state.
+func NewProxyViewQueryClient(cfg ViewQueryClientConfig, sn StreamingNodeTransport, qn QueryNodeViewQueryServiceClient, shards resolver.ShardResolver) Client {
+	planner := NewSNClient(sn, cfg.SelectionConfig)
+	return NewLegacyViewQueryClient(cfg, planner, NewCompositeViewQueryServiceClient(planner, qn), shards)
 }
 
 func NewLegacyViewQueryClient(
@@ -529,12 +535,12 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 		_, changed := c.shardClient.queryServiceClient.UnavailableQueryNodes()
 		// A pinned refill observes failures but never filters or replans.
 		ctx = context.WithValue(ctx, routingAttemptKey{}, &routingAttempt{pickerChanged: changed, collectionID: req.Req.GetCollectionID(), hasDifferentReplica: plan.hasDifferentReplica})
-		ctx = contextutil.WithQueryWALReplica(ctx, plan.walReplica)
+
 		return fanOut(ctx, len(plan.WorkNodes), func(executionCtx context.Context, index int) error {
 			node := plan.WorkNodes[index]
 			request := proto.Clone(base).(*internalpb.RetrieveRequest)
 			request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, node, &viewpb.QueryOnViewRequest{
+			response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, targetNode(node, plan.walReplica), &viewpb.QueryOnViewRequest{
 				SegmentSelection: qviews.WorkNodeSelection(plan.Selections, node).GetSegmentSelection(),
 				LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 			})

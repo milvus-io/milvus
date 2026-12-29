@@ -1,4 +1,4 @@
-package handler
+package queryclient
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -33,7 +34,7 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 			require.Equal(t, 1, s.estimate("p0", id, time.Now(), snTestDecay).inflight)
 			time.Sleep(3 * time.Millisecond)
 		}
-		plan := &fakeQueryPlanServiceClient{
+		plan := &snPlanFixture{
 			getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				check(ctx, 1)
 				return &viewpb.GetQueryPlanResponse{}, nil
@@ -44,7 +45,7 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 			},
 		}
 		hits := 0
-		view := &fakeViewQueryServiceClient{readHitsOnView: func(ctx context.Context, _ *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+		view := &snViewFixture{readHitsOnView: func(ctx context.Context, _ *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
 			check(ctx, 2)
 			hits++
 			if hits == 1 {
@@ -52,14 +53,14 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 			}
 			return &viewpb.ReadHitsOnViewResponse{}, nil
 		}}
-		owner := newTestHandlerClient(plan, view, nil)
-		owner.watcher = fakeAssignmentWatcher{replicas: routes, assignment: &routes[0]}
-		client := owner.QueryViewClient().(*queryViewClient)
+		owner := newSNFixture(plan, view)
+		owner.watcher = snRoutes{replicas: routes, assignment: &routes[0]}
+		client := NewSNClient(owner, nil)
 		client.stats = s
-		client.config = func() snSelectionConfig { return snSelectionConfig{LatencyWeighted: true} }
+		client.config = func() SelectionConfig { return SelectionConfig{LatencyWeighted: true} }
 		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
-		for _, ctx := range []context.Context{t.Context(), contextutil.WithFailFastQueryPlan(t.Context())} {
-			_, err := client.GetQueryPlan(ctx, "p0_1v0", req)
+		for _, fast := range []bool{false, true} {
+			_, _, err := client.GetQueryPlan(t.Context(), "p0_1v0", req, PlanOptions{FailFast: fast})
 			require.NoError(t, err)
 		}
 		_, err := client.GetMVCCTimestamp(t.Context(), qviews.ShardID{VChannel: "p0_1v0"}, &viewpb.GetMVCCTimestampRequest{})
@@ -70,12 +71,12 @@ func TestSNObservePinnedRPCs(t *testing.T) {
 		require.Zero(t, writer.penalty)
 		// Converting the floating-point decayed mean back to nanoseconds truncates.
 		require.InDelta(t, 3*time.Millisecond, writer.mean, 1)
-		ctx := contextutil.WithQueryWALReplica(t.Context(), &routes[1])
-		_, err = client.ReadHitsOnView(ctx, routes[1].Channel, &viewpb.ReadHitsOnViewRequest{})
+		ctx := t.Context()
+		_, err = client.ReadHitsOnView(ctx, snTestTarget(&routes[1]), &viewpb.ReadHitsOnViewRequest{})
 		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 		require.Equal(t, 1, hits)
 		require.Equal(t, snEstimate{}, s.estimate("p0", 2, time.Now(), snTestDecay))
-		_, err = client.ReadHitsOnView(ctx, routes[1].Channel, &viewpb.ReadHitsOnViewRequest{})
+		_, err = client.ReadHitsOnView(ctx, snTestTarget(&routes[1]), &viewpb.ReadHitsOnViewRequest{})
 		require.NoError(t, err)
 		require.Equal(t, 2, hits)
 		est := s.estimate("p0", 2, time.Now(), snTestDecay)
@@ -90,18 +91,18 @@ func TestSNObserveFirstWALChunk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &snStatsStore{}
 		chunk := &internalpb.SearchResults{NumQueries: 7}
-		owner := newTestHandlerClient(nil, &fakeViewQueryServiceClient{searchOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+		owner := newSNFixture(nil, &snViewFixture{searchOnViewStream: func(ctx context.Context) (searchreducestream.ReduceStream, error) {
 			time.Sleep(2 * time.Millisecond)
-			return &fakeSearchOnViewClientStream{ctx: ctx}, nil
-		}}, nil)
-		client := owner.QueryViewClient().(*queryViewClient)
+			return &fakeSearchStream{ctx: ctx}, nil
+		}})
+		client := NewSNClient(owner, nil)
 		client.stats = s
-		defer mockey.Mock((*fakeSearchOnViewClientStream).Recv).To(func(*fakeSearchOnViewClientStream) (*viewpb.SearchOnViewStreamResponse, error) {
+		defer mockey.Mock((*fakeSearchStream).Recv).To(func(*fakeSearchStream) (*internalpb.SearchResults, error) {
 			require.Equal(t, 1, s.estimate("p0", 101, time.Now(), snTestDecay).inflight)
 			time.Sleep(8 * time.Millisecond)
-			return &viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk}}, nil
+			return chunk, nil
 		}).Build().UnPatch()
-		stream, err := client.SearchOnViewStream(t.Context(), types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+		stream, err := client.SearchOnViewStream(t.Context(), snTestTarget(nil), &viewpb.SearchOnViewRequest{})
 		require.NoError(t, err)
 		defer stream.Close()
 		require.Equal(t, snEstimate{known: true, mean: 10 * time.Millisecond}, s.estimate("p0", 101, time.Now(), snTestDecay))
@@ -120,23 +121,23 @@ func TestSNRetryBudgetOnceAcrossWatch(t *testing.T) {
 			require.True(t, budget.TryConsume(time.Now()))
 		}
 		calls := 0
-		owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		owner := newSNFixture(&snPlanFixture{getQueryPlan: func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			calls++
 			time.Sleep(time.Millisecond)
 			if calls < 3 {
 				return nil, status.Error(codes.Unavailable, "unavailable")
 			}
 			return &viewpb.GetQueryPlanResponse{}, nil
-		}}, nil, nil)
-		defer mockey.Mock(fakeAssignmentWatcher.WatchRevision).To(func(_ fakeAssignmentWatcher, ctx context.Context, _ uint64) error {
+		}}, nil)
+		defer mockey.Mock((*snFixture).WatchWALRevision).To(func(_ *snFixture, ctx context.Context, _ uint64) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}).Build().UnPatch()
-		client := owner.QueryViewClient().(*queryViewClient)
+		client := NewSNClient(owner, nil)
 		client.stats = &snStatsStore{}
 		client.retryBudget = budget
 		start := time.Now()
-		_, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{})
+		_, _, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
 		require.NoError(t, err)
 		require.Equal(t, 3, calls)
 		require.True(t, budget.TryConsume(time.Now()))
@@ -186,8 +187,9 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 					routes = append(routes, all[id-1])
 				}
 				ctx := t.Context()
+				var opts PlanOptions
 				if writerFirst {
-					ctx = contextutil.WithWriterFirstQueryPlan(ctx, &all[1])
+					opts = PlanOptions{WriterFirst: true, FailFast: true, PreviousReplica: &all[1]}
 				}
 				var attempts []int64
 				call := func(ctx context.Context) error {
@@ -198,13 +200,13 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 					}
 					return nil
 				}
-				owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				owner := newSNFixture(&snPlanFixture{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					return &viewpb.GetQueryPlanResponse{}, call(ctx)
-				}}, &fakeViewQueryServiceClient{queryOnView: func(ctx context.Context, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+				}}, &snViewFixture{queryOnView: func(ctx context.Context, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 					return &viewpb.QueryOnViewResponse{}, call(ctx)
-				}}, nil)
-				owner.watcher = fakeAssignmentWatcher{replicas: routes}
-				client := owner.QueryViewClient().(*queryViewClient)
+				}})
+				owner.watcher = snRoutes{replicas: routes}
+				client := NewSNClient(owner, nil)
 				client.stats = &snStatsStore{}
 				client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), tc.credit, 0, 2)
 				for range 2 {
@@ -212,17 +214,80 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 				}
 				var err error
 				if phase == "plan" {
-					_, err = client.planOnReplica(ctx, "p0", &viewpb.GetQueryPlanRequest{})
+					_, _, err = client.planOnReplica(ctx, "p0", &viewpb.GetQueryPlanRequest{}, opts)
 				} else {
-					_, err = client.QueryOnView(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
+					_, err = client.QueryOnView(ctx, snTestTarget(nil), &viewpb.QueryOnViewRequest{})
 				}
 				require.Equal(t, tc.want, attempts)
 				require.ErrorIs(t, err, tc.wantErr)
-				require.Equal(t, tc.wantErr == busy, contextutil.IsWALGroupOverload(err))
+				require.Equal(t, tc.wantErr == busy, isWALGroupOverload(err))
 				require.Equal(t, tc.name == "last replica", client.retryBudget.TryConsume(time.Now()))
 				_, ok := client.stats.P99("p0", time.Now())
 				require.Equal(t, phase == "plan" && err == nil, ok)
 			})
 		}
 	}
+}
+
+func TestSNWriterRevisionAndExcludedSibling(t *testing.T) {
+	routes := queryTestRoutes()
+	writerCalls := 0
+	owner := newSNFixture(&snPlanFixture{
+		getMVCCTimestamp: func(ctx context.Context, _ *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
+			id, _ := contextutil.GetPickServerID(ctx)
+			require.EqualValues(t, 1, id)
+			writerCalls++
+			if writerCalls == 1 {
+				return nil, viewerror.NewNotPrimaryError("moved")
+			}
+			return &viewpb.GetMVCCTimestampResponse{}, nil
+		},
+		getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			id, _ := contextutil.GetPickServerID(ctx)
+			if id == 1 {
+				return nil, status.Error(codes.Unavailable, "writer unavailable")
+			}
+			return nil, viewerror.NewAllCandidatesExcluded()
+		},
+	}, nil)
+	owner.watcher.replicas = routes[1:]
+	client := NewSNClient(owner, nil)
+	watch := mockey.Mock((*snFixture).WatchWALRevision).To(func(f *snFixture, _ context.Context, _ uint64) error {
+		if writerCalls > 1 {
+			return context.Canceled
+		}
+		f.watcher.replicas = routes[:2]
+		return nil
+	}).Build()
+	defer watch.UnPatch()
+	report := mockey.Mock((*snFixture).ReportAssignmentError).Return(nil).Build()
+	defer report.UnPatch()
+	req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
+	_, _, err := client.GetQueryPlan(t.Context(), "p0_100v0", req, PlanOptions{FailFast: true})
+	require.True(t, IsAllCandidatesExcluded(err))
+	require.Zero(t, watch.Times())
+	_, err = client.GetMVCCTimestamp(t.Context(), qviews.ShardID{VChannel: "p0_100v0"}, &viewpb.GetMVCCTimestampRequest{})
+	require.NoError(t, err)
+	require.Equal(t, 2, writerCalls)
+	require.Equal(t, 2, watch.Times())
+	require.Equal(t, 1, report.Times())
+	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 1}
+	// Neither candidate order can turn this exclusion into a revision wait.
+	for range 2 {
+		_, _, err = client.GetQueryPlan(t.Context(), "p0_100v0", req, PlanOptions{})
+		require.True(t, IsAllCandidatesExcluded(err))
+		require.Equal(t, 2, watch.Times())
+	}
+}
+
+func TestSNUninstrumentedSingleRoute(t *testing.T) {
+	routes := queryTestRoutes()[:1]
+	selector := roundRobinWALSelector{}
+	require.Equal(t, routes, selector.Order(t.Context(), "p0", routes))
+	result, err := observeSNRPC(t.Context(), nil, "p0", routes[0], time.Second, func() (int64, error) {
+		return routes[0].Node.ServerID, nil
+	})
+	require.EqualValues(t, 1, result)
+	require.NoError(t, err)
+	require.False(t, queryViewRPCNeedsWaitForReady(err))
 }

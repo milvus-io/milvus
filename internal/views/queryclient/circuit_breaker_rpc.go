@@ -11,7 +11,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -130,7 +129,7 @@ func (c *circuitBreakingViewClient) workerError(ctx context.Context, node qviews
 	} else {
 		info := viewerror.RPCContextFromDetails(status.Convert(err).Details())
 		failure.nodeID = info.GetStreamingNode().GetNodeId()
-		if route := contextutil.QueryWALReplica(ctx); failure.nodeID == 0 && route != nil {
+		if route := sourceWAL(node); failure.nodeID == 0 && route != nil {
 			failure.nodeID = route.Node.ServerID
 		}
 	}
@@ -159,7 +158,7 @@ type qnScope struct {
 
 // Direct and retained reads can bypass executeShard. Their request carries
 // the collection when available, otherwise only record global node stats.
-func (c *circuitBreakingViewClient) beginQN(ctx context.Context, node qviews.WorkNode, collectionID int64, started time.Time) (func(), func(error)) {
+func (c *circuitBreakingViewClient) beginQN(ctx context.Context, node qviews.WorkNode, collectionID int64, started time.Time) (func(), func(error, time.Duration)) {
 	qn, ok := node.(qviews.QueryNode)
 	if !ok {
 		return nil, nil
@@ -169,13 +168,14 @@ func (c *circuitBreakingViewClient) beginQN(ctx context.Context, node qviews.Wor
 		scope = qnScope{collectionID, c.owner.selectionConfig().Decay}
 	}
 	end := c.owner.stats.BeginNode(qn.ID, started, scope.decay)
-	return end, func(err error) {
+	return end, func(err error, elapsed time.Duration) {
 		class := classifyQueryError(err)
 		// Only a consuming Recv may report EOF as a successful observation.
 		if errors.Is(err, io.EOF) {
 			class = queryNodeFailure
 		}
-		c.owner.stats.record(ctx, qnKey{scope.collectionID, qn.ID}, started, time.Now(), scope.decay, class)
+		now := time.Now()
+		c.owner.stats.record(ctx, qnKey{scope.collectionID, qn.ID}, now.Add(-elapsed), now, scope.decay, class)
 	}
 }
 
@@ -213,7 +213,7 @@ func observeViewRPC[T any](ctx context.Context, c *circuitBreakingViewClient, no
 	err = c.workerError(ctx, node, collectionID, shard, version, started, err)
 	if end != nil {
 		if !finish() {
-			record(err)
+			record(err, time.Since(started))
 		}
 		end()
 	}
@@ -250,7 +250,7 @@ type observedViewStream[T workerChunk] struct {
 	start, first sync.Once
 	track        func() func() bool
 	pending      func() bool
-	record       func(error)
+	record       func(error, time.Duration)
 	finish       func()
 }
 
@@ -258,7 +258,9 @@ func (s *observedViewStream[T]) Recv() (T, error) {
 	if s.track != nil {
 		s.start.Do(func() { s.pending = s.track() })
 	}
+	started := time.Now()
 	chunk, err := s.ReduceStream.Recv()
+	elapsed := time.Since(started)
 	if err == nil {
 		// A failed chunk would otherwise lose its worker identity inside
 		// the reducer and could be mistaken for a local reduction error.
@@ -270,7 +272,7 @@ func (s *observedViewStream[T]) Recv() (T, error) {
 	if s.record != nil {
 		s.first.Do(func() {
 			if s.pending == nil || !s.pending() {
-				s.record(err)
+				s.record(err, elapsed)
 			}
 		})
 	}
@@ -305,6 +307,7 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 	observe := func(err error) error { return c.workerError(ctx, node, collectionID, shard, version, started, err) }
 	finish := trackQN(ctx, node, started)
 	stream, err := call()
+	openDuration := time.Since(started)
 	overtaken := finish()
 	if err != nil || stream == nil {
 		if err == nil && end != nil {
@@ -313,7 +316,7 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 		err = observe(err)
 		if end != nil {
 			if !overtaken {
-				record(err)
+				record(err, time.Since(started))
 			}
 			end()
 		}
@@ -327,7 +330,7 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 		if ctx.Value(pendingQNKey{}) != nil {
 			result.track = func() func() bool { return trackQN(ctx, node, time.Now()) }
 		}
-		result.record = func(err error) {
+		result.record = func(err error, recvDuration time.Duration) {
 			if overtaken {
 				return
 			}
@@ -336,7 +339,7 @@ func observeViewStream[T workerChunk](ctx context.Context, c *circuitBreakingVie
 				err = nil
 			}
 			if err != nil || ctx.Err() == nil {
-				record(err)
+				record(err, openDuration+recvDuration)
 			}
 		}
 	}

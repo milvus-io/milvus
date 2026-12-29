@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -39,7 +40,7 @@ func (*retryPlanFixture) ResolveVChannels(context.Context, int64) ([]string, err
 	return []string{"p_1v0"}, nil
 }
 
-func (p *retryPlanFixture) GetQueryPlan(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (p *retryPlanFixture) GetQueryPlan(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 	shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 	version := p.calls.Add(1)
 	return &viewpb.GetQueryPlanResponse{Groups: []*viewpb.QueryPlanGroup{{
@@ -47,7 +48,7 @@ func (p *retryPlanFixture) GetQueryPlan(_ context.Context, vc string, req *viewp
 
 		Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
 		Routes:  []*viewpb.ReplicaRoute{{ReplicaId: shard.ReplicaID, QueryVersion: version, WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 705}}}}}},
-	}}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)}}, nil
+	}}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)}}, nil, nil
 }
 
 type retryScopeProvider struct {

@@ -2,7 +2,7 @@ package streaming
 
 import "github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 
-// QueryViewClient provides owner-routed planning and execution RPCs.
+// QueryViewClient provides WAL discovery and single-attempt QueryView RPCs.
 type QueryViewClient = handler.QueryViewClient
 
 func (w *walAccesserImpl) QueryViewClient() QueryViewClient {

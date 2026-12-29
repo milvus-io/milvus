@@ -21,7 +21,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -917,16 +916,21 @@ func (r *legacyResolver) ResolveVChannels(context.Context, int64) ([]string, err
 }
 
 type legacyPlanClient struct {
+	planWithOptions func(context.Context, string, *viewpb.GetQueryPlanRequest, PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error)
 	QueryPlanClient
 	plans        map[string]*fixturePlan
 	getQueryPlan func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 }
 
-func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	if c.getQueryPlan != nil {
-		return c.getQueryPlan(ctx, vc, request)
+func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, vc string, request *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	if c.planWithOptions != nil {
+		return c.planWithOptions(ctx, vc, request, opts)
 	}
-	return testResponse(c.plans[vc]), nil
+	if c.getQueryPlan != nil {
+		resp, err := c.getQueryPlan(ctx, vc, request)
+		return resp, nil, err
+	}
+	return testResponse(c.plans[vc]), nil, nil
 }
 
 func (c *legacyPlanClient) GetMVCCTimestamp(context.Context, qviews.ShardID, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -1039,7 +1043,7 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		calls := 0
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, selected qviews.WorkNode, request *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			calls++
-			require.Equal(t, plan.walReplica, contextutil.QueryWALReplica(ctx))
+			require.Nil(t, sourceWAL(selected))
 			require.Equal(t, node, selected)
 			require.True(t, proto.Equal(selection, request.GetSegmentSelection()))
 			require.True(t, proto.Equal(plan.Version, request.GetVersion()))

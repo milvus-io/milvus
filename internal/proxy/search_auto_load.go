@@ -98,15 +98,17 @@ func beginDQLRetry(ctx context.Context) bool {
 }
 
 func (node *Proxy) retryReadFailure(ctx context.Context, dbName, collectionName string, err error, iterator, autoLoad bool) bool {
-	if err == nil || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+	if err == nil || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) {
 		return false
 	}
 	switch {
+	case errors.Is(err, merr.ErrCollectionNotLoaded):
+		return autoLoad && retry.IsRecoverable(err) && beginDQLRetry(ctx)
+	case merr.GetErrorType(err) == merr.InputError:
+		return false
 	case errors.Is(err, merr.ErrQueryViewSchemaMismatch):
 		node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
 		return !iterator && beginDQLRetry(ctx)
-	case errors.Is(err, merr.ErrCollectionNotLoaded):
-		return autoLoad && retry.IsRecoverable(err) && beginDQLRetry(ctx)
 	case errors.Is(err, merr.ErrInconsistentRequery):
 		return beginDQLRetry(ctx)
 	case errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable):

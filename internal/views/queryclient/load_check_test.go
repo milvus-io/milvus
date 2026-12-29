@@ -90,7 +90,7 @@ func TestReplicaLoadCheckPreservesErrorsAndDoesNotCacheNotLoaded(t *testing.T) {
 
 func TestLoadCheckAllQueryEntrypoints(t *testing.T) {
 	plans := &fakeQueryPlanClient{}
-	patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		require.Equal(t, "p_100v0", shard)
 		return nil, viewerror.NewViewNotFound("no serving view")
 	}).Build()

@@ -665,10 +665,10 @@ func TestSearchTaskExecuteConsumesReduceStream(t *testing.T) {
 }
 
 // Fake streams replace the public client boundary, which would normally
-// set this flag when returning a worker failure.
+// mark the terminal receive error with its worker attribution.
 func mockWorkerFailure(t *testing.T) {
 	t.Helper()
-	patch := mockey.Mock((*queryclient.QueryRetryContext).WorkerAttributedFailure).Return(true).Build()
+	patch := mockey.Mock(queryclient.IsStreamWorkerError).Return(true).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 }
 

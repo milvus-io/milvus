@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -126,39 +125,38 @@ func TestLocallyFilteredROPlanReplansWriterFirst(t *testing.T) {
 	retry := NewQueryRetryContext()
 	ctx := WithQueryRetryContext(t.Context(), retry)
 	plans := 0
-	planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 		plans++
 		if plans == 1 {
 			require.Nil(t, req.RoutingConstraints)
-			contextutil.RecordQueryWALReplica(ctx, ro)
-			return retrySearchPlan(vc, 1, 11, false), nil
+			return retrySearchPlan(vc, 1, 11, false), ro, nil
 		}
 		require.Equal(t, 2, plans)
 		require.True(t, req.PrimaryOnly)
-		require.True(t, contextutil.WriterFirstQueryPlan(ctx))
-		require.True(t, contextutil.FailFastQueryPlan(ctx))
-		require.Equal(t, ro, contextutil.PreviousQueryWALReplica(ctx))
+		require.True(t, opts.WriterFirst)
+		require.True(t, opts.FailFast)
+		require.Equal(t, ro, opts.PreviousReplica)
 		require.Len(t, req.RoutingConstraints.ExcludedQueryViews, 1)
-		contextutil.RecordQueryWALReplica(ctx, rw)
-		return retrySearchPlan(vc, 2, 12, false), nil
+		return retrySearchPlan(vc, 2, 12, false), rw, nil
 	}}
 	client := newShardViewQueryClient(1, planner, &legacyServiceClient{searchOnView: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		assert.Equal(t, qviews.NewQueryNode(12), node)
-		assert.Same(t, rw, contextutil.QueryWALReplica(ctx))
+		assert.Nil(t, sourceWAL(node))
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}, nil
 	}})
 	defer client.Close()
 	attempt, _ := client.breaker.begin(ctx, "p_1v0", nil, nil)
 	client.breaker.observe(attempt, qviews.NewQueryNode(11), breakerTestKey("p_1v0", 1, 0, 1), time.Now(), viewerror.NewViewInvalidated("retired"))
-	_, err := client.Search(ctx, retrySearchRequest())
+	plan, err := client.Search(ctx, retrySearchRequest())
 	require.NoError(t, err)
+	require.Same(t, rw, plan.walReplica)
 	require.Equal(t, 2, plans)
 	require.Equal(t, 1, retry.ShardAttempts(1, "p_1v0"))
 }
 
 func TestLocalCandidatesShareShardBudget(t *testing.T) {
 	retry := NewQueryRetryContext()
-	retry.maxShardAttempts = 3
+
 	ctx := WithQueryRetryContext(t.Context(), retry)
 	plans, calls := 0, 0
 	planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
@@ -168,7 +166,7 @@ func TestLocalCandidatesShareShardBudget(t *testing.T) {
 		addAlternative(resp, 4, 14)
 		return resp, nil
 	}}
-	client := newShardViewQueryClient(4, planner, &legacyServiceClient{searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	client := newShardViewQueryClient(3, planner, &legacyServiceClient{searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		calls++
 		return nil, viewerror.NewViewInvalidated("retired")
 	}})

@@ -15,13 +15,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -58,13 +58,13 @@ func TestHedgeSlotsAcrossRetries(t *testing.T) {
 func hedgeTestClient(t *testing.T, resp *viewpb.GetQueryPlanResponse, service ViewQueryServiceClient) *shardViewQueryClient {
 	t.Helper()
 	var plans atomic.Int32
-	planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 		assert.EqualValues(t, 1, plans.Add(1), "execution hedge must use the cached plan")
-		slot := contextutil.QueryPlanHedgeSlotFromContext(ctx)
+		slot := opts.hedgeSlot
 		assert.Equal(t, req.GetStatisticsRequest() == nil, slot.Available())
 		assert.Equal(t, req.GetStatisticsRequest() == nil, slot.TryClaim())
 		assert.False(t, slot.Available())
-		return resp, nil
+		return resp, nil, nil
 	}}
 	s := newShardViewQueryClient(4, planner, service)
 	s.selector = firstReplicaSelector{}
@@ -85,6 +85,9 @@ func TestHedgeWinnerDoesNotJoinLoser(t *testing.T) {
 					started, release := make(chan struct{}), make(chan struct{})
 					run := func(ctx context.Context, id int64) error {
 						assert.Equal(t, id == 1, ctx.Value(pendingQNKey{}) != nil)
+						attempt := ctx.Value(routingAttemptKey{}).(*routingAttempt)
+						assert.EqualValues(t, 1, attempt.collectionID)
+						assert.True(t, attempt.hasDifferentReplica)
 						if id == winner {
 							<-started
 							return nil
@@ -180,7 +183,7 @@ func TestHedgeOverloadAndViewRetry(t *testing.T) {
 						}
 					case "wal":
 						if id == 2 {
-							return nil, contextutil.MarkWALGroupOverload(merr.ErrServiceTooManyRequests)
+							return nil, markWALGroupOverload(merr.ErrServiceTooManyRequests)
 						}
 					}
 					return nil, merr.ErrServiceTooManyRequests
@@ -213,7 +216,7 @@ func TestHedgeOverloadAndViewRetry(t *testing.T) {
 				case "input":
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 				case "wal":
-					require.True(t, contextutil.IsWALGroupOverload(err))
+					require.True(t, isWALGroupOverload(err))
 				default:
 					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 					require.True(t, r.TryBeginWholeRetry(1, nil))
@@ -397,14 +400,14 @@ func TestHedgeStreamFastPrimary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewQueryRetryContext()
 		ctx := WithQueryRetryContext(t.Context(), r)
-		planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-			slot := contextutil.QueryPlanHedgeSlotFromContext(ctx)
+		planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, _ *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+			slot := opts.hedgeSlot
 			require.True(t, slot.Available())
 			require.True(t, slot.TryClaim())
 			resp := retrySearchPlan(vc, 1, 11, true)
 			planned := resp.Groups[0].GetLegacySearchRequest()
 			planned.Nq, planned.Topk, planned.MetricType = 1, 5, "IP"
-			return resp, nil
+			return resp, nil, nil
 		}}
 		s := newShardViewQueryClient(2, planner, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{
 			"p_1v0": newTestSearchChunk(5, []int64{7}, []float32{1}),
@@ -429,4 +432,20 @@ func TestHedgeStreamFastPrimary(t *testing.T) {
 		require.False(t, r.CanClaimPlanHedge(key))
 		require.True(t, r.CanClaimExecHedge(key))
 	})
+}
+
+func TestOvertakenRPCsCountOncePerNode(t *testing.T) {
+	s := newShardViewQueryClient(1, nil, nil)
+	defer s.Close()
+	tracker := &pendingQNTracker{}
+	now := time.Now()
+	for range 3 {
+		tracker.begin(11, now)
+	}
+	s.recordOvertaken(t.Context(), 100, tracker, now, time.Second)
+	key := qnKey{100, 11}
+	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
+	require.Zero(t, s.stats.estimate(key, now, time.Second).penalty)
+	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
+	require.Positive(t, s.stats.estimate(key, now, time.Second).penalty)
 }

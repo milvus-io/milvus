@@ -8,7 +8,6 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -96,8 +95,8 @@ func TestStreamingWorkerAttributionPrefersActualServer(t *testing.T) {
 	sn := qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel)
 	for _, server := range []int64{11, 12} {
 		ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
-		ctx = contextutil.WithQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
-		_, err := observeViewRPC(ctx, client, sn, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
+		target := targetNode(sn, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
+		_, err := observeViewRPC(ctx, client, target, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
 			if server == 11 {
 				return 0, merr.ErrServiceUnavailable
 			}

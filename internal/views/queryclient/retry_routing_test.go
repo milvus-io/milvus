@@ -12,11 +12,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -160,22 +160,23 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				retry := NewQueryRetryContext()
 				ctx := WithQueryRetryContext(t.Context(), retry)
+				maxAttempts := 4
 				if scenario == "no_budget" {
-					retry.maxShardAttempts = 1
+					maxAttempts = 1
 				}
 				start := time.Now()
-				walOverload := contextutil.MarkWALGroupOverload(merr.ErrServiceTooManyRequests)
+				walOverload := markWALGroupOverload(merr.ErrServiceTooManyRequests)
 				original := merr.WrapErrTooManyRequests(100, "first replica")
 				var plans, calls int
-				planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 					plans++
 					if scenario == "plan" {
-						return nil, walOverload
+						return nil, nil, walOverload
 					}
-					require.False(t, contextutil.FailFastQueryPlan(ctx))
+					require.False(t, opts.FailFast)
 					require.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
 					require.Equal(t, plans > 1, req.PrimaryOnly)
-					return retrySearchPlan(vc, int64(plans), int64(plans+10), scenario != "no_alternative"), nil
+					return retrySearchPlan(vc, int64(plans), int64(plans+10), scenario != "no_alternative"), nil, nil
 				}}
 				service := &legacyServiceClient{searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 					calls++
@@ -190,7 +191,7 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					}
 					return nil, original
 				}}
-				client := newShardViewQueryClient(4, planner, service)
+				client := newShardViewQueryClient(maxAttempts, planner, service)
 				client.selector = firstReplicaSelector{}
 				defer client.Close()
 				_, err := client.Search(ctx, retrySearchRequest())
@@ -204,7 +205,7 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					require.Equal(t, 2, plans, "a new physical replica does not reset overloadSwitched")
 					require.Equal(t, 3, calls)
 				case "plan", "wal":
-					require.True(t, contextutil.IsWALGroupOverload(err))
+					require.True(t, isWALGroupOverload(err))
 					require.Equal(t, 1, plans)
 				case "all_excluded":
 					require.ErrorIs(t, err, original)

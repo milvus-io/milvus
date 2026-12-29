@@ -209,7 +209,7 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *execution
 	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shardID qviews.ShardID) error {
 		workerReq := copyRequest(req)
 		workerReq.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+		response, err := s.queryServiceClient.SearchOnView(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
 			LegacyReq: workerReq,
 			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 			SegmentSelection: selections[node.(qviews.QueryNode).ID],

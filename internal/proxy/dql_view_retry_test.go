@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -213,7 +214,7 @@ func mockDQLRetryPlans(t *testing.T, client *dqlRetryClient, percentile bool, ex
 
 	encoded, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}})
 	require.NoError(t, err)
-	planner := mockey.Mock((*dqlRetryPlanClient).GetQueryPlan).To(func(_ *dqlRetryPlanClient, ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	planner := mockey.Mock((*dqlRetryPlanClient).GetQueryPlan).To(func(_ *dqlRetryPlanClient, ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, _ queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 		*exclusions = append(*exclusions, slices.Clone(req.GetRoutingConstraints().GetExcludedQueryNodeIds()))
 		client.server.replicaID.Store(int64(len(*exclusions)))
 		resp, err := client.server.GetQueryPlan(ctx, req)
@@ -225,7 +226,7 @@ func mockDQLRetryPlans(t *testing.T, client *dqlRetryClient, percentile bool, ex
 				CollectionID: 100, SerializedExprPlan: encoded, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile}},
 			}}
 		}
-		return resp, err
+		return resp, nil, err
 	}).Build()
 	t.Cleanup(func() { planner.UnPatch() })
 }
@@ -250,7 +251,7 @@ func TestDQLRetainedParentRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := &Proxy{}
-			client := newDQLRetryClient(t, "hot", nil)
+			client := newDQLRetryClient(t, "hot", queryclient.ViewQueryClientConfig{})
 			r := queryclient.NewQueryRetryContext()
 			ctx := queryclient.WithQueryRetryContext(t.Context(), r)
 			var attempts int

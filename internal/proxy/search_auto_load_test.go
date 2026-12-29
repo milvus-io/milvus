@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -392,6 +393,9 @@ func (s *dqlRetryServer) failure(phase string) error {
 
 func (s *dqlRetryServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	s.plans.Add(1)
+	if s.failPhase == "excluded" && s.injected.CompareAndSwap(false, true) {
+		return nil, viewerror.NewGRPCStatusFromViewError(viewerror.NewAllCandidatesExcluded()).Err()
+	}
 	if err := s.failure("plan"); err != nil {
 		return nil, err
 	}
@@ -501,9 +505,9 @@ type dqlRetryPlanClient struct {
 	client viewpb.QueryPlanServiceClient
 }
 
-func (c *dqlRetryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (c *dqlRetryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 	resp, err := c.client.GetQueryPlan(ctx, req)
-	return resp, viewerror.ConvertViewError("GetQueryPlan", err)
+	return resp, nil, viewerror.ConvertViewError("GetQueryPlan", err)
 }
 
 type dqlRetryServiceClient struct {
@@ -552,7 +556,7 @@ func (c *dqlRetryClient) ResolveVChannels(context.Context, int64) ([]string, err
 	return []string{"v0"}, nil
 }
 
-func newDQLRetryClient(t *testing.T, phase string, loadInfo queryclient.LoadInfoClient) *dqlRetryClient {
+func newDQLRetryClient(t *testing.T, phase string, cfg queryclient.ViewQueryClientConfig) *dqlRetryClient {
 	t.Helper()
 	server := &dqlRetryServer{failPhase: phase, retrieveResult: &internalpb.RetrieveResults{Status: merr.Success()}}
 	server.replicaID.Store(1)
@@ -570,7 +574,7 @@ func newDQLRetryClient(t *testing.T, phase string, loadInfo queryclient.LoadInfo
 	if phase == "unloaded" {
 		server.replicaID.Store(0)
 	}
-	client.Client = queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{LoadInfoClient: loadInfo},
+	client.Client = queryclient.NewLegacyViewQueryClient(cfg,
 		&dqlRetryPlanClient{client: viewpb.NewQueryPlanServiceClient(conn)},
 		&dqlRetryServiceClient{client: viewpb.NewViewQueryServiceClient(conn)}, client)
 	t.Cleanup(client.Close)
@@ -589,11 +593,17 @@ func autoLoadTestRow() []*schemapb.FieldData {
 // reports the server's load state.
 func newDQLRetryProxy(t *testing.T, phase string) (*Proxy, *dqlRetryClient) {
 	t.Helper()
+	return newDQLRetryProxyWithConfig(t, phase, queryclient.ViewQueryClientConfig{})
+}
+
+func newDQLRetryProxyWithConfig(t *testing.T, phase string, cfg queryclient.ViewQueryClientConfig) (*Proxy, *dqlRetryClient) {
+	t.Helper()
 	node, coordinator := newAutoLoadSchedulingProxy(t)
 	oldRateCol := rateCol
 	require.NoError(t, node.initRateCollector())
 	t.Cleanup(func() { rateCol = oldRateCol })
-	client := newDQLRetryClient(t, phase, coordinator)
+	cfg.LoadInfoClient = coordinator
+	client := newDQLRetryClient(t, phase, cfg)
 	client.coordinator = coordinator
 	loadInfo := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).To(func(_ *mocks.MockMixCoordClient, _ context.Context, _ *querypb.GetQueryViewLoadInfoRequest, _ ...grpc.CallOption) (*querypb.GetQueryViewLoadInfoResponse, error) {
 		if client.server.replicaID.Load() == 0 {
@@ -1143,7 +1153,7 @@ func TestSearchPostExecuteViewRetry(t *testing.T) {
 	}
 }
 
-func TestDQLSearchFallbackSharesWholeBudget(t *testing.T) {
+func TestDQLSearchFallbackAfterWholeBudgetExhausted(t *testing.T) {
 	key := Params.AutoIndexConfig.EnableResultLimitCheck.Key
 	old := Params.AutoIndexConfig.EnableResultLimitCheck.GetValue()
 	require.NoError(t, Params.Save(key, "true"))
@@ -1153,6 +1163,7 @@ func TestDQLSearchFallbackSharesWholeBudget(t *testing.T) {
 			node := &Proxy{}
 			r := queryclient.NewQueryRetryContext()
 			ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+			require.True(t, r.TryBeginWholeRetry(0, nil))
 			require.True(t, r.TryBeginWholeRetry(0, nil))
 			var optimized []bool
 			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, opt, recall, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
@@ -1221,5 +1232,129 @@ func TestDQLStreamRetryCarriesExclusions(t *testing.T) {
 	require.ErrorIs(t, task.Execute(ctx), merr.ErrServiceUnavailable)
 	require.Equal(t, [][]int64{nil, {11}}, excluded)
 	require.Equal(t, 2, r.ShardAttempts(100, "v0"))
+	require.False(t, r.CanRetryWhole(nil))
+}
+
+func TestAutoLoadInputCollectionNotLoaded(t *testing.T) {
+	enableAutoLoad(t)
+	node := &Proxy{}
+	for _, entry := range []string{"retryDQL", "RetryRead"} {
+		t.Run(entry, func(t *testing.T) {
+			ready := mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
+			defer ready.UnPatch()
+			calls := 0
+			read := func(context.Context) error {
+				calls++
+				if calls == 1 {
+					return merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(100))
+				}
+				return nil
+			}
+			if entry == "retryDQL" {
+				require.NoError(t, node.retryDQL(t.Context(), "db", "collection", false, read))
+			} else {
+				require.NoError(t, node.RetryRead(t.Context(), "db", "collection", read))
+			}
+			require.Equal(t, 2, calls)
+			require.Equal(t, 1, ready.Times())
+		})
+	}
+}
+
+func TestDQLTopKFallbackThroughTaskAndGRPC(t *testing.T) {
+	for _, setting := range []struct{ key, value, old string }{
+		{Params.ProxyCfg.EnableReduceStream.Key, "false", Params.ProxyCfg.EnableReduceStream.GetValue()},
+		{Params.AutoIndexConfig.EnableResultLimitCheck.Key, "true", Params.AutoIndexConfig.EnableResultLimitCheck.GetValue()},
+	} {
+		require.NoError(t, Params.Save(setting.key, setting.value))
+		t.Cleanup(func() { require.NoError(t, Params.Save(setting.key, setting.old)) })
+	}
+	for _, method := range []string{"Search", "HybridSearch"} {
+		for _, budget := range []string{"wholeAttempts", "shardAttempts", "routingWait"} {
+			t.Run(method+"/"+budget, func(t *testing.T) {
+				var cfg queryclient.ViewQueryClientConfig
+				phase := "hot"
+				switch budget {
+				case "shardAttempts":
+					cfg.MaxRetries = 1
+				case "routingWait":
+					phase = "excluded"
+					cfg.CircuitBreaker = queryclient.NewQueryViewCircuitBreaker(queryclient.QueryViewCircuitBreakerConfig{MaxRoutingWait: time.Nanosecond})
+				}
+				node, client := newDQLRetryProxyWithConfig(t, phase, cfg)
+				r := queryclient.NewQueryRetryContext()
+				ctx := queryclient.WithQueryRetryContext(node.ctx, r)
+				switch budget {
+				case "wholeAttempts":
+					require.True(t, r.TryBeginWholeRetry(0, nil))
+					require.True(t, r.TryBeginWholeRetry(0, nil))
+				case "routingWait":
+					_, err := client.Legacy().Search(ctx, &queryclient.LegacySearchRequest{Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 2}})
+					require.Error(t, err)
+					require.True(t, r.RoutingWaitExhausted())
+				}
+
+				// Keep task execution and both worker RPCs real. Simulate a
+				// truncated reduction only on the optimized task.
+				var optimized []bool
+				pre := mockey.Mock((*searchTask).PreExecute).To(func(st *searchTask, _ context.Context) error {
+					optimized = append(optimized, st.GetIsTopkReduce())
+					st.CollectionID, st.Nq, st.Topk, st.MetricType = 100, 1, 2, "IP"
+					return nil
+				}).Build()
+				defer pre.UnPatch()
+				post := mockey.Mock((*searchTask).PostExecute).Return(nil).Build()
+				defer post.UnPatch()
+				reduced := func(st *searchTask) bool { return st.GetIsTopkReduce() }
+				insufficient := mockey.Mock((*searchTask).ResultSizeInsufficient).To(reduced).Build()
+				defer insufficient.UnPatch()
+				topK := mockey.Mock((*searchTask).IsTopkReduce).To(reduced).Build()
+				defer topK.UnPatch()
+				result := mockey.Mock((*searchTask).Result).To(func(st *searchTask) *milvuspb.SearchResults {
+					n := int64(2)
+					if reduced(st) {
+						n = 1
+					}
+					return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1, Topks: []int64{n}}}
+				}).Build()
+				defer result.UnPatch()
+				require.NoError(t, node.sched.Start())
+				var resp *milvuspb.SearchResults
+				var err error
+				if method == "HybridSearch" {
+					resp, err = node.HybridSearch(ctx, &milvuspb.HybridSearchRequest{DbName: "db", CollectionName: "collection"})
+				} else {
+					resp, err = node.Search(ctx, &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection", Nq: 1})
+				}
+				require.NoError(t, err)
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, []int64{2}, resp.GetResults().GetTopks())
+				require.Equal(t, []bool{true, false}, optimized)
+				require.EqualValues(t, 2, client.server.searches.Load())
+				require.Equal(t, 2, r.ShardAttempts(100, "v0"))
+				require.False(t, r.CanRetryWhole(nil))
+			})
+		}
+	}
+}
+
+func TestDQLRecallAfterTopKFallbackUsesRemainingBudget(t *testing.T) {
+	key := Params.AutoIndexConfig.EnableResultLimitCheck.Key
+	old := Params.AutoIndexConfig.EnableResultLimitCheck.GetValue()
+	require.NoError(t, Params.Save(key, "true"))
+	t.Cleanup(func() { require.NoError(t, Params.Save(key, old)) })
+	r := queryclient.NewQueryRetryContext()
+	ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+	require.True(t, r.TryBeginWholeRetry(0, nil))
+	var calls [][2]bool
+	search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+		calls = append(calls, [2]bool{optimized, recall})
+		return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1}}, optimized, optimized, !optimized, nil
+	}).Build()
+	defer search.UnPatch()
+	resp, err := (&Proxy{}).Search(ctx, &milvuspb.SearchRequest{})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Equal(t, [][2]bool{{true, false}, {false, false}, {false, true}}, calls)
 	require.False(t, r.CanRetryWhole(nil))
 }
