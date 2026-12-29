@@ -18,7 +18,7 @@
 
 #include <memory>
 #include <string_view>
-#include <future>
+#include <functional>
 #include <folly/executors/thread_factory/ThreadFactory.h>
 
 namespace milvus::storage {
@@ -28,10 +28,16 @@ bool
 EnableLoadCPUQoS(std::string_view policy) noexcept;
 
 namespace detail {
-// A valid gate holds the migration probe inside the child for timeout tests.
+// Synchronization points for deterministic timeout tests.
+enum class SetupStage {
+    BeforeChanges,
+    ChangingHierarchy,
+    StartingProbe,
+    InChild
+};
+using ProbeGate = std::function<void(SetupStage)>;
 bool
-EnableWithProbeGate(std::string_view policy,
-                    std::shared_future<void> gate) noexcept;
+EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept;
 }  // namespace detail
 
 bool

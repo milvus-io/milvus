@@ -2236,8 +2236,9 @@ TEST_F(IndexEntryEncryptedV3Test, ForegroundPositionedReadWindow) {
             result.get();
             FAIL() << "expected cancellation or injected read failure";
         } catch (const milvus::SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code() == milvus::ErrorCode::FollyCancel,
-                      cancel);
+            EXPECT_EQ(error.get_error_code(),
+                      cancel ? milvus::ErrorCode::FollyCancel
+                             : milvus::ErrorCode::FileReadFailed);
         }
         EXPECT_EQ(reads.load(), cancel ? 2 : 3);
         ASSERT_TRUE(

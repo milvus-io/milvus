@@ -133,6 +133,18 @@ DrainFuturesAsync(std::vector<folly::SemiFuture<folly::Unit>>& futures,
     }
 }
 
+folly::coro::Task<bool>
+RefillRead(ForegroundReadWindow& window,
+           const folly::CancellationToken& token) {
+    if (!(co_await window.Acquire())) {
+        co_return false;
+    }
+    if (token.isCancellationRequested()) {
+        ThrowIfCancelled(token, "refill foreground reads");
+    }
+    co_return true;
+}
+
 }  // namespace
 
 folly::coro::Task<void>
@@ -587,22 +599,21 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
             size_t this_offset = offset;
 
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     break;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             futures.push_back(
                 folly::via(
                     worker.copy(),
-                    [&window,
+                    [permit = window.TakePermit(),
                      this,
                      dest,
                      this_offset,
                      len,
                      &pm,
-                     cancellation_token]() {
-                        auto release = window.ReleaseOnExit();
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(cancellation_token,
                                          "IndexEntryReader::ReadPlainEntry");
                         size_t n =
@@ -659,22 +670,21 @@ IndexEntryReader::ReadEncryptedEntry(
             const auto plain_len = slice.plaintext_bytes;
 
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     break;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             futures.push_back(
                 folly::via(
                     worker.copy(),
-                    [&window,
+                    [permit = window.TakePermit(),
                      this,
                      slice,
                      dest,
                      this_output_offset,
                      plain_len,
-                     cancellation_token]() {
-                        auto release = window.ReleaseOnExit();
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEncryptedEntry");
@@ -786,15 +796,14 @@ IndexEntryReader::SubmitEntryDownloadTasks(
             const auto plain_len = slice.plaintext_bytes;
 
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     co_return;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             futures.push_back(
                 folly::via(
                     worker.copy(),
-                    [&window,
+                    [permit = window.TakePermit(),
                      this,
                      slice,
                      fd = state.fd,
@@ -802,8 +811,8 @@ IndexEntryReader::SubmitEntryDownloadTasks(
                      plain_len,
                      i,
                      &state,
-                     cancellation_token]() {
-                        auto release = window.ReleaseOnExit();
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEntriesToFiles");
@@ -863,14 +872,13 @@ IndexEntryReader::SubmitEntryDownloadTasks(
             size_t this_range_idx = range_idx;
 
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     co_return;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             futures.push_back(
                 folly::via(worker.copy(),
-                           [&window,
+                           [permit = window.TakePermit(),
                             this,
                             this_src_offset,
                             len,
@@ -878,8 +886,8 @@ IndexEntryReader::SubmitEntryDownloadTasks(
                             this_file_offset,
                             this_range_idx,
                             &state,
-                            cancellation_token]() {
-                               auto release = window.ReleaseOnExit();
+                            cancellation_token]() mutable {
+                               auto release = std::move(permit).Start();
                                ThrowIfCancelled(
                                    cancellation_token,
                                    "IndexEntryReader::ReadEntriesToFiles");
@@ -1030,10 +1038,9 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
             const auto output_offset = slice.plaintext_offset;
             const auto plain_len = slice.plaintext_bytes;
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     co_return;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             auto budget_guard = co_await AcquireEntrySlice(
                 SaturatingAdd(
@@ -1049,7 +1056,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
             futures.push_back(
                 folly::via(
                     worker.copy(),
-                    [&window,
+                    [permit = window.TakePermit(),
                      input,
                      cipher_plugin,
                      ez_id,
@@ -1063,7 +1070,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                      &failure,
                      cancellation_token,
                      budget_guard = std::move(budget_guard)]() mutable {
-                        auto release = window.ReleaseOnExit();
+                        auto release = std::move(permit).Start();
                         // Release the reservation before publishing task completion.
                         auto reservation = std::move(budget_guard);
                         try {
@@ -1126,10 +1133,9 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                 meta.plaintext_size, slice_size, num_slices, seq);
             size_t src_offset = pm.remote_offset + output_offset;
             if (window.Enabled()) {
-                if (!(co_await window.Acquire())) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
                     co_return;
                 }
-                ThrowIfCancelled(cancellation_token, "refill foreground reads");
             }
             auto budget_guard = co_await AcquireEntrySlice(
                 SaturatingAdd(
@@ -1145,7 +1151,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
             futures.push_back(
                 folly::via(
                     worker.copy(),
-                    [&window,
+                    [permit = window.TakePermit(),
                      input,
                      output_offset,
                      src_offset,
@@ -1155,7 +1161,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                      &failure,
                      cancellation_token,
                      budget_guard = std::move(budget_guard)]() mutable {
-                        auto release = window.ReleaseOnExit();
+                        auto release = std::move(permit).Start();
                         auto reservation = std::move(budget_guard);
                         try {
                             ThrowIfCancelled(

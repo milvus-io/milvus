@@ -614,6 +614,9 @@ class PlacedExecutor final : public Base {
  private:
     static folly::Func
     Wrap(folly::Func fn) {
+        if (!LoadCPUQoSEnabled()) {
+            return fn;
+        }
         return [fn = std::move(fn)]() mutable {
             ScopedLoadTask placement;
             fn();
@@ -635,11 +638,7 @@ class RetryPlacement final : public folly::ThreadPoolExecutor::TaskObserver {
 template <typename Base, typename... Args>
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeExecutor(Args&&... args) {
-    if (LoadCPUQoSEnabled()) {
-        return std::make_unique<PlacedExecutor<Base>>(
-            std::forward<Args>(args)...);
-    }
-    return std::make_unique<Base>(std::forward<Args>(args)...);
+    return std::make_unique<PlacedExecutor<Base>>(std::forward<Args>(args)...);
 }
 
 }  // namespace
@@ -701,7 +700,7 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
     }
-    if (LoadCPUQoSEnabled() && role != LoadWorker::Shared) {
+    if (role != LoadWorker::Shared) {
         auto pool = std::make_unique<PriorityThreadPoolExecutor>(
             threads,
             weights,

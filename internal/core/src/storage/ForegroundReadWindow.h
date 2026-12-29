@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <atomic>
+#include <folly/CancellationToken.h>
 #include <exception>
 #include <memory>
 #include <folly/ScopeGuard.h>
@@ -30,51 +30,85 @@ namespace milvus::storage {
 // One producer per operation. Any finishing worker can release the next
 // submission. Futures remain in submission order for draining and errors.
 class ForegroundReadWindow {
+    struct State {
+        explicit State(size_t n) : permits(n) {
+        }
+        folly::fibers::Semaphore permits;
+        folly::CancellationSource stop;
+    };
+
  public:
+    // Folly can reject a submission without invoking its callable. A
+    // discarded permit must stop the producer and wake a pending refill.
+    class Permit {
+     public:
+        explicit Permit(std::shared_ptr<State> state)
+            : state_(std::move(state)) {
+        }
+        Permit(Permit&&) noexcept = default;
+        ~Permit() {
+            if (state_) {
+                state_->stop.requestCancellation();
+                state_->permits.signal();
+            }
+        }
+
+        auto
+        Start() && {
+            return folly::makeGuard([state = std::move(state_),
+                                     errors = std::uncaught_exceptions()] {
+                if (state) {
+                    if (std::uncaught_exceptions() > errors) {
+                        state->stop.requestCancellation();
+                    }
+                    state->permits.signal();
+                }
+            });
+        }
+
+     private:
+        std::shared_ptr<State> state_;
+    };
+
     explicit ForegroundReadWindow(LoadSchedulingPriority priority) {
         if (priority == LoadSchedulingPriority::Urgent) {
-            const auto readers = GetQueryReadWorkerLimit();
-            if (readers) {
-                permits_ = std::make_unique<folly::fibers::Semaphore>(readers);
+            if (const auto readers = GetQueryReadWorkerLimit()) {
+                state_ = std::make_shared<State>(readers);
             }
         }
     }
 
     bool
     Enabled() const {
-        return permits_ != nullptr;
+        return state_ != nullptr;
+    }
+    bool
+    Failed() const {
+        return state_ && state_->stop.isCancellationRequested();
     }
 
-    // Stop refilling on a worker error. The caller drains issued futures
-    // without cancellation and propagates the original exception.
+    folly::CancellationToken
+    AdmissionToken(folly::CancellationToken token) const {
+        return state_ ? folly::cancellation_token_merge(std::move(token),
+                                                        state_->stop.getToken())
+                      : std::move(token);
+    }
+
+    // The caller drains issued futures without cancellation and propagates
+    // their original exceptions, including submission failures.
     folly::coro::Task<bool>
     Acquire() {
         co_await folly::coro::co_withCancellation(folly::CancellationToken{},
-                                                  permits_->co_wait());
-        co_return !failed_.load();
+                                                  state_->permits.co_wait());
+        co_return !Failed();
     }
 
-    bool
-    Failed() const {
-        return failed_.load();
-    }
-
-    // The operation owns the window until every submitted task drains.
-    auto
-    ReleaseOnExit() {
-        return folly::makeGuard([this, errors = std::uncaught_exceptions()] {
-            if (permits_) {
-                if (std::uncaught_exceptions() > errors) {
-                    failed_.store(true);
-                }
-                permits_->signal();
-            }
-        });
+    [[nodiscard]] Permit
+    TakePermit() const {
+        return Permit(state_);
     }
 
  private:
-    std::unique_ptr<folly::fibers::Semaphore> permits_;
-    std::atomic<bool> failed_{false};
+    std::shared_ptr<State> state_;
 };
-
 }  // namespace milvus::storage

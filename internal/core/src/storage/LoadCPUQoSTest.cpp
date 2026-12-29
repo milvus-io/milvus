@@ -22,6 +22,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
@@ -43,10 +44,17 @@
 
 namespace milvus::storage {
 namespace {
-TEST(LoadCPUQoSTest, DisabledPreservesFactory) {
+TEST(LoadCPUQoSTest, DisabledPreservesWorkerNames) {
     auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
-    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Shared), factory);
-    EXPECT_EQ(WithLoadCPUQoS(factory, LoadWorker::Foreground), factory);
+    for (auto role : {LoadWorker::Shared, LoadWorker::Foreground}) {
+        auto wrapped = WithLoadCPUQoS(factory, role);
+        EXPECT_EQ(wrapped->getNamePrefix(), factory->getNamePrefix());
+        auto thread = wrapped->newThread([] {
+            ScopedLoadTask task;
+            EXPECT_FALSE(LoadCPUQoSEnabled());
+        });
+        thread.join();
+    }
 }
 
 TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
@@ -83,7 +91,8 @@ TEST(LoadCPUQoSTest, Placement) {
     }
     const auto parent = Membership();
     ASSERT_FALSE(parent.empty());
-    if (std::string_view(mode) == "timeout") {
+    const bool early = std::string_view(mode) == "early-timeout";
+    if (early || std::string_view(mode) == "timeout") {
         const auto root = "/sys/fs/cgroup" + parent.substr(3);
         const auto leaf = root + "/milvus-load";
         const bool reused = std::filesystem::exists(leaf);
@@ -105,15 +114,30 @@ TEST(LoadCPUQoSTest, Placement) {
         ASSERT_GE(fd, 0);
         auto close_fd = folly::makeGuard([fd] { close(fd); });
         std::promise<void> resume;
-        EXPECT_FALSE(
-            detail::EnableWithProbeGate(std::string("cpu.weight=") + requested,
-                                        resume.get_future().share()));
+        using Stage = detail::SetupStage;
+        const auto stop = early ? Stage::BeforeChanges : Stage::InChild;
+        auto last = std::make_shared<std::atomic<int>>(-1);
+        EXPECT_FALSE(detail::EnableWithProbeGate(
+            std::string("cpu.weight=") + requested,
+            [last, stop, wait = resume.get_future().share()](
+                Stage stage) noexcept {
+                last->store(static_cast<int>(stage));
+                if (stage == stop) {
+                    wait.wait();
+                }
+            }));
+        EXPECT_EQ(last->load(), static_cast<int>(stop));
         EXPECT_FALSE(LoadCPUQoSEnabled());
         EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
         EXPECT_EQ(errno, EWOULDBLOCK);
-        std::string tid;
-        EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
-        EXPECT_NE(read_weight(), requested);
+        if (early) {
+            EXPECT_EQ(std::filesystem::exists(leaf), reused);
+            EXPECT_EQ(controllers(), before);
+        } else {
+            std::string tid;
+            EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
+            EXPECT_NE(read_weight(), requested);
+        }
         resume.set_value();
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -123,6 +147,7 @@ TEST(LoadCPUQoSTest, Placement) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_EQ(std::filesystem::exists(leaf), reused);
+        EXPECT_EQ(last->load(), static_cast<int>(stop));
         if (reused) {
             EXPECT_EQ(read_weight(), previous);
         }
@@ -140,6 +165,10 @@ TEST(LoadCPUQoSTest, Placement) {
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
     milvus::InitCpuNum(2);
+    for (auto priority : {HIGH, MIDDLE, LOW}) {
+        auto& pool = ThreadPools::GetExecutor(priority);
+        EXPECT_EQ(folly::via(&pool, &Membership).get(), parent);
+    }
     ASSERT_TRUE(InitLoadCPUQoS(mode));
     ASSERT_TRUE(LoadCPUQoSEnabled());
     EXPECT_EQ(Membership(), parent);
@@ -199,20 +228,46 @@ TEST(LoadCPUQoSTest, Placement) {
         ASSERT_EQ(GetQueryReadWorkerLimit(), 2);
         ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
         ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
-        auto first = window.ReleaseOnExit();
+        auto first = window.TakePermit().Start();
         auto refill = std::async(std::launch::async, [&] {
             return folly::coro::blockingWait(window.Acquire());
         });
         EXPECT_EQ(refill.wait_for(std::chrono::milliseconds(10)),
                   std::future_status::timeout);
-        { auto second = window.ReleaseOnExit(); }
+        { auto second = window.TakePermit().Start(); }
         EXPECT_TRUE(refill.get());
         try {
-            auto failed = window.ReleaseOnExit();
-            throw 1;
-        } catch (int) {
+            auto failed = window.TakePermit().Start();
+            throw std::bad_alloc();
+        } catch (const std::bad_alloc&) {
         }
         EXPECT_FALSE(folly::coro::blockingWait(window.Acquire()));
+    }
+    {
+        ForegroundReadWindow window(LoadSchedulingPriority::Urgent);
+        auto token = window.AdmissionToken({});
+        ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
+        ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
+        auto first = window.TakePermit().Start();
+        struct Reject final : folly::Executor {
+            void
+            add(folly::Func) override {
+                throw std::bad_alloc();
+            }
+        } reject;
+        auto result =
+            folly::via(&reject, [permit = window.TakePermit()]() mutable {
+                auto running = std::move(permit).Start();
+                ADD_FAILURE() << "rejected callback ran";
+            });
+        ASSERT_TRUE(result.isReady());
+        // Check before consuming the exceptional future. Otherwise the
+        // producer could stall on the next refill and never reach drain.
+        EXPECT_TRUE(token.isCancellationRequested());
+        if (window.Failed()) {
+            EXPECT_FALSE(folly::coro::blockingWait(window.Acquire()));
+        }
+        EXPECT_THROW(std::move(result).get(), std::bad_alloc);
     }
     const auto extra = GetAsyncLoadWorkerLimit() - GetAsyncLoadThreadPoolSize();
     const auto cpus = static_cast<size_t>(std::max(1, milvus::CPU_NUM));

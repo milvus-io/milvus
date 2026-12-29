@@ -60,6 +60,7 @@
 #include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadScheduling.h"
+#include "storage/LoadCPUQoS.h"
 
 namespace milvus::segcore::storagev2translator {
 
@@ -417,19 +418,26 @@ GroupChunkTranslator::get_cells_async(
     // Preserve file_idx while preparing only files touched by this operation.
     // Batch tasks share the contexts, but the translator never retains them.
 
-    auto prepare =
-        folly::via(
-            storage::BindLoadWorker(PriorityForLoad(priority),
-                                    *ctx->runtime_load_priority),
-            [this, ctx, &cell_specs] {
-                PreparedParquetFiles prepared_files(insert_files_.size());
-                for (const auto& spec : cell_specs) {
-                    if (prepared_files[spec.file_idx]) {
+    auto worker = storage::BindLoadWorker(PriorityForLoad(priority),
+                                          *ctx->runtime_load_priority);
+    PreparedParquetFiles prepared_files(insert_files_.size());
+    const bool foreground =
+        storage::LoadCPUQoSEnabled() &&
+        *ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
+    // Yield the foreground reader after each distinct file. Keep the
+    // original single submission for background and non-QoS operations.
+    size_t next = 0;
+    do {
+        auto prepare =
+            folly::via(worker.copy(), [&, this] {
+                while (next < cell_specs.size()) {
+                    const auto file = cell_specs[next++].file_idx;
+                    if (prepared_files[file]) {
                         continue;
                     }
                     CheckCancellation(
                         ctx, segment_id_, "GroupChunkTranslator::prepare");
-                    const auto& path = insert_files_[spec.file_idx];
+                    const auto& path = insert_files_[file];
                     auto result = milvus_storage::PreparedParquetFile::Open(
                         fs_, path, storage::GetReaderProperties());
                     if (!result.ok()) {
@@ -439,16 +447,17 @@ GroupChunkTranslator::get_cells_async(
                             path,
                             result.status().ToString());
                     }
-                    prepared_files[spec.file_idx] =
-                        std::move(result).ValueOrDie();
+                    prepared_files[file] = std::move(result).ValueOrDie();
+                    if (foreground) {
+                        break;
+                    }
                 }
-                return prepared_files;
-            })
-            .semi();
-    // Issued blocking I/O must finish before the borrowed context/specs unwind.
-    auto prepared_files = co_await folly::coro::co_withCancellation(
-        folly::CancellationToken{}, std::move(prepare));
-    CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::prepare");
+            }).semi();
+        // Do not abandon an open that still borrows this coroutine's state.
+        co_await folly::coro::co_withCancellation(folly::CancellationToken{},
+                                                  std::move(prepare));
+        CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::prepare");
+    } while (next < cell_specs.size());
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =
