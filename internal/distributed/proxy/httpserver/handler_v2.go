@@ -18,6 +18,7 @@ package httpserver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	stdjson "encoding/json"
 	"fmt"
@@ -520,11 +521,12 @@ func handleBoundRESTPost(gCtx *gin.Context, req any, v2 handlerFuncV2) {
 		if getter, ok := req.(requestutil.DBNameGetter); ok {
 			dbName = getter.GetDbName()
 		}
-		if dbName == "" {
-			dbName = gCtx.Request.Header.Get(HTTPHeaderDBName)
-			if dbName == "" {
-				dbName = DefaultDbName
-			}
+		fallbackDB := cmp.Or(gCtx.Request.Header.Get(HTTPHeaderDBName), DefaultDbName)
+		dbName = cmp.Or(dbName, fallbackDB)
+		// The source and target default independently. Fingerprint the
+		// destination selected by the header before entering the handler.
+		if restore, ok := req.(*RestoreSnapshotReq); ok {
+			restore.TargetDbName = cmp.Or(restore.TargetDbName, fallbackDB)
 		}
 		if getter, ok := req.(requestutil.CollectionNameGetter); ok {
 			collectionName = getter.GetCollectionName()

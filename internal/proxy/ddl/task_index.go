@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -643,6 +644,9 @@ func (cit *CreateIndexTask) PreExecute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := ddlrequest.CheckCreatedCollection(ctx, collID); err != nil {
+		return err
+	}
 	cit.collectionID = collID
 
 	collInfo, err := cit.GetMetaCache().GetCollectionInfo(ctx, cit.req.GetDbName(), cit.req.GetCollectionName(), cit.collectionID)
@@ -1176,6 +1180,15 @@ func (dit *DropIndexTask) Execute(ctx context.Context) error {
 		mlog.String("db_name", dit.DbName),
 	)
 
+	req := &indexpb.DropIndexRequest{CollectionID: dit.collectionID}
+	if dit.GetIndexName() == "" && dit.GetFieldName() != "" {
+		if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+			return dit.mixCoord.DropIndex(ctx, req)
+		}); st != nil {
+			dit.result = st
+			return merr.Error(st)
+		}
+	}
 	indexName, noop, err := resolveIndexName(
 		ctx, dit.GetMetaCache(), dit.mixCoord,
 		dit.GetDbName(), dit.GetCollectionName(), dit.collectionID,
@@ -1186,16 +1199,16 @@ func (dit *DropIndexTask) Execute(ctx context.Context) error {
 		return err
 	}
 	if noop {
-		dit.result = merr.Success()
-		return nil
+		var record bool
+		ctx, record = ddlrequest.DropIndexNoop(ctx)
+		if !record {
+			dit.result = merr.Success()
+			return nil
+		}
 	}
 
-	dit.result, err = dit.mixCoord.DropIndex(ctx, &indexpb.DropIndexRequest{
-		CollectionID: dit.collectionID,
-		PartitionIDs: nil,
-		IndexName:    indexName,
-		DropAll:      false,
-	})
+	req.IndexName = indexName
+	dit.result, err = dit.mixCoord.DropIndex(ctx, req)
 	if err = merr.CheckRPCCall(dit.result, err); err != nil {
 		ctxLog.Warn(ctx, "drop index failed", mlog.Err(err))
 		return err

@@ -200,6 +200,59 @@ func TestDDLDispatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "true", response.(*rootcoordpb.CreatePartitionResponse).GetStatus().GetExtraInfo()[ddlrequest.PartitionPublished])
 	require.Empty(t, s.ddls.owners)
+
+	t.Run("status lookup never enters the write handler", func(t *testing.T) {
+		saved = nil
+		method := datapb.DataCoord_DropIndex_FullMethodName
+		wire := ddlRPC(t, method)
+		const header = "milvus-internal-ddl-v1"
+		value := metadata.ValueFromIncomingContext(wire, header)[0]
+		request := func(mode string) *commonpb.Status {
+			in := metadata.NewIncomingContext(wire, metadata.Pairs(header, value+":"+mode))
+			reply, err := s.InterceptDDL(in, nil, &grpc.UnaryServerInfo{FullMethod: method}, nil)
+			require.NoError(t, err)
+			require.NoError(t, ddlrequest.Mode(mode).CheckReply(reply))
+			return reply.(*commonpb.Status)
+		}
+		require.Error(t, merr.Error(request("invalid")))
+		require.True(t, proto.Equal(ddlrequest.LookupMiss(), request("lookup")))
+		require.Nil(t, saved)
+		saveErr = merr.ErrIoFailed
+		require.ErrorIs(t, merr.Error(request("noop")), saveErr)
+		saveErr = nil
+		require.True(t, proto.Equal(merr.Success(), request("noop")))
+		require.True(t, proto.Equal(merr.Success(), saved))
+		require.True(t, proto.Equal(merr.Success(), request("lookup")))
+		require.True(t, proto.Equal(merr.Success(), request("noop")))
+		saved = nil
+		found = &types.BroadcastAppendResult{}
+		require.True(t, proto.Equal(merr.Success(), request("lookup")))
+		require.Nil(t, saved)
+		found = nil
+	})
+
+	t.Run("create always identifies the original collection", func(t *testing.T) {
+		method := rootcoordpb.RootCoord_CreateCollection_FullMethodName
+		wire := ddlRPC(t, method)
+		create := func(id int64) *commonpb.Status {
+			reply, err := s.InterceptDDL(wire, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {
+				ddlrequest.Current(ctx).CollectionID = id
+				return merr.Success(), nil
+			})
+			require.NoError(t, err)
+			return reply.(*commonpb.Status)
+		}
+		require.ErrorIs(t, merr.Error(create(0)), merr.ErrDataIntegrity)
+		require.Nil(t, saved)
+		require.Equal(t, "23", create(23).GetExtraInfo()[ddlrequest.CreatedCollectionID])
+		require.Equal(t, "23", create(24).GetExtraInfo()[ddlrequest.CreatedCollectionID])
+		saved = nil
+		found = &types.BroadcastAppendResult{Duplicated: message.NewCreateCollectionMessageBuilderV1().
+			WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 42}).
+			WithBody(&message.CreateCollectionRequest{}).WithBroadcast([]string{"p1"}).MustBuildBroadcast()}
+		require.Equal(t, "42", create(24).GetExtraInfo()[ddlrequest.CreatedCollectionID])
+		require.Nil(t, saved)
+	})
 }
 
 func TestDDLResultRecovery(t *testing.T) {

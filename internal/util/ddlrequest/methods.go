@@ -19,34 +19,42 @@ import (
 // partition in QueryViews. Only new peers exchange this internal status flag.
 const PartitionPublished = "milvus.partition-published"
 
-func statusReply(s *commonpb.Status) proto.Message { return s }
+type methodSpec struct {
+	// A nil constructor returns the status itself.
+	reply      func(*commonpb.Status) proto.Message
+	postACK    bool
+	lookup     bool
+	recordNoop bool
+}
+
+var statusReply = methodSpec{}
 
 // The Proxy client and MixCoord server use the same allowlist. A method must
 // also have a replay strategy before it can join the retry protocol.
-var replies = map[string]func(*commonpb.Status) proto.Message{
+var methods = map[string]methodSpec{
 	rootcoordpb.RootCoord_CreateDatabase_FullMethodName:           statusReply,
 	rootcoordpb.RootCoord_DropDatabase_FullMethodName:             statusReply,
 	rootcoordpb.RootCoord_AlterDatabase_FullMethodName:            statusReply,
 	rootcoordpb.RootCoord_CreateCollection_FullMethodName:         statusReply,
-	rootcoordpb.RootCoord_DropCollection_FullMethodName:           statusReply,
-	rootcoordpb.RootCoord_TruncateCollection_FullMethodName:       func(s *commonpb.Status) proto.Message { return &milvuspb.TruncateCollectionResponse{Status: s} },
+	rootcoordpb.RootCoord_DropCollection_FullMethodName:           {lookup: true},
+	rootcoordpb.RootCoord_TruncateCollection_FullMethodName:       {reply: func(s *commonpb.Status) proto.Message { return &milvuspb.TruncateCollectionResponse{Status: s} }},
 	rootcoordpb.RootCoord_RenameCollection_FullMethodName:         statusReply,
-	rootcoordpb.RootCoord_AddCollectionField_FullMethodName:       statusReply,
-	rootcoordpb.RootCoord_AddCollectionStructField_FullMethodName: statusReply,
+	rootcoordpb.RootCoord_AddCollectionField_FullMethodName:       {lookup: true},
+	rootcoordpb.RootCoord_AddCollectionStructField_FullMethodName: {lookup: true},
 	rootcoordpb.RootCoord_AlterCollection_FullMethodName:          statusReply,
-	rootcoordpb.RootCoord_AlterCollectionSchema_FullMethodName:    func(s *commonpb.Status) proto.Message { return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: s} },
+	rootcoordpb.RootCoord_AlterCollectionSchema_FullMethodName:    {lookup: true, reply: func(s *commonpb.Status) proto.Message { return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: s} }},
 	rootcoordpb.RootCoord_AlterCollectionField_FullMethodName:     statusReply,
 	rootcoordpb.RootCoord_AlterCollectionFunction_FullMethodName:  statusReply,
 	rootcoordpb.RootCoord_CreateAlias_FullMethodName:              statusReply,
 	rootcoordpb.RootCoord_AlterAlias_FullMethodName:               statusReply,
 	rootcoordpb.RootCoord_DropAlias_FullMethodName:                statusReply,
-	rootcoordpb.RootCoord_CreatePartitionV2_FullMethodName:        func(s *commonpb.Status) proto.Message { return &rootcoordpb.CreatePartitionResponse{Status: s} },
+	rootcoordpb.RootCoord_CreatePartitionV2_FullMethodName:        {reply: func(s *commonpb.Status) proto.Message { return &rootcoordpb.CreatePartitionResponse{Status: s} }},
 	rootcoordpb.RootCoord_DropPartition_FullMethodName:            statusReply,
 	querypb.QueryCoord_SyncNewCreatedPartition_FullMethodName:     statusReply,
 	querypb.QueryCoord_LoadCollection_FullMethodName:              statusReply,
 	querypb.QueryCoord_LoadPartitions_FullMethodName:              statusReply,
 	querypb.QueryCoord_ReleaseCollection_FullMethodName:           statusReply,
-	querypb.QueryCoord_ReleasePartitions_FullMethodName:           statusReply,
+	querypb.QueryCoord_ReleasePartitions_FullMethodName:           {postACK: true},
 	querypb.QueryCoord_CreateResourceGroup_FullMethodName:         statusReply,
 	querypb.QueryCoord_UpdateResourceGroups_FullMethodName:        statusReply,
 	querypb.QueryCoord_DropResourceGroup_FullMethodName:           statusReply,
@@ -54,24 +62,24 @@ var replies = map[string]func(*commonpb.Status) proto.Message{
 	querypb.QueryCoord_TransferReplica_FullMethodName:             statusReply,
 	datapb.DataCoord_CreateIndex_FullMethodName:                   statusReply,
 	datapb.DataCoord_AlterIndex_FullMethodName:                    statusReply,
-	datapb.DataCoord_DropIndex_FullMethodName:                     statusReply,
-	rootcoordpb.RootCoord_AddFileResource_FullMethodName:          statusReply,
-	rootcoordpb.RootCoord_RemoveFileResource_FullMethodName:       statusReply,
+	datapb.DataCoord_DropIndex_FullMethodName:                     {lookup: true, recordNoop: true},
+	rootcoordpb.RootCoord_AddFileResource_FullMethodName:          {postACK: true},
+	rootcoordpb.RootCoord_RemoveFileResource_FullMethodName:       {postACK: true},
 	// The deprecated manifest API is scheduled on DdQueue and still
 	// commits through a control-channel broadcast.
 	datapb.DataCoord_BatchUpdateManifest_FullMethodName:        statusReply,
 	datapb.DataCoord_CreateSnapshot_FullMethodName:             statusReply,
 	datapb.DataCoord_DropSnapshot_FullMethodName:               statusReply,
-	datapb.DataCoord_RestoreSnapshot_FullMethodName:            func(s *commonpb.Status) proto.Message { return &datapb.RestoreSnapshotResponse{Status: s} },
-	datapb.DataCoord_PinSnapshotData_FullMethodName:            func(s *commonpb.Status) proto.Message { return &datapb.PinSnapshotDataResponse{Status: s} },
+	datapb.DataCoord_RestoreSnapshot_FullMethodName:            {reply: func(s *commonpb.Status) proto.Message { return &datapb.RestoreSnapshotResponse{Status: s} }},
+	datapb.DataCoord_PinSnapshotData_FullMethodName:            {reply: func(s *commonpb.Status) proto.Message { return &datapb.PinSnapshotDataResponse{Status: s} }},
 	datapb.DataCoord_UnpinSnapshotData_FullMethodName:          statusReply,
-	datapb.DataCoord_ExportSnapshot_FullMethodName:             func(s *commonpb.Status) proto.Message { return &datapb.ExportSnapshotResponse{Status: s} },
-	datapb.DataCoord_RefreshExternalCollection_FullMethodName:  func(s *commonpb.Status) proto.Message { return &datapb.RefreshExternalCollectionResponse{Status: s} },
-	datapb.DataCoord_ImportV2_FullMethodName:                   func(s *commonpb.Status) proto.Message { return &internalpb.ImportResponse{Status: s} },
+	datapb.DataCoord_ExportSnapshot_FullMethodName:             {reply: func(s *commonpb.Status) proto.Message { return &datapb.ExportSnapshotResponse{Status: s} }},
+	datapb.DataCoord_RefreshExternalCollection_FullMethodName:  {reply: func(s *commonpb.Status) proto.Message { return &datapb.RefreshExternalCollectionResponse{Status: s} }},
+	datapb.DataCoord_ImportV2_FullMethodName:                   {reply: func(s *commonpb.Status) proto.Message { return &internalpb.ImportResponse{Status: s} }},
 	datapb.DataCoord_CommitImport_FullMethodName:               statusReply,
 	datapb.DataCoord_AbortImport_FullMethodName:                statusReply,
-	datapb.DataCoord_Flush_FullMethodName:                      func(s *commonpb.Status) proto.Message { return &datapb.FlushResponse{Status: s} },
-	datapb.DataCoord_FlushAll_FullMethodName:                   func(s *commonpb.Status) proto.Message { return &datapb.FlushAllResponse{Status: s} },
+	datapb.DataCoord_Flush_FullMethodName:                      {postACK: true, reply: func(s *commonpb.Status) proto.Message { return &datapb.FlushResponse{Status: s} }},
+	datapb.DataCoord_FlushAll_FullMethodName:                   {reply: func(s *commonpb.Status) proto.Message { return &datapb.FlushAllResponse{Status: s} }},
 	rootcoordpb.RootCoord_CreateCredential_FullMethodName:      statusReply,
 	rootcoordpb.RootCoord_DeleteCredential_FullMethodName:      statusReply,
 	rootcoordpb.RootCoord_UpdateCredential_FullMethodName:      statusReply,
@@ -92,7 +100,7 @@ var entryPoints = func() map[string]bool {
 		"RestoreExternalSnapshot": true,
 		"TransferMaster":          true, // REST transfer_replica route tag
 	}
-	for method := range replies {
+	for method := range methods {
 		entries[shortName(method)] = true
 	}
 	return entries
@@ -105,13 +113,26 @@ func shortName(method string) string {
 // IsWrite only accepts full internal gRPC names. An external API of the same
 // name (including Proxy.ImportV2) must never become an internal operation.
 func IsWrite(method string) bool {
-	return replies[method] != nil
+	_, ok := methods[method]
+	return ok
+}
+
+// NeedsPostACK marks operations whose broadcast alone cannot prove completion.
+func NeedsPostACK(method string) bool {
+	return methods[method].postACK
 }
 
 // NewResponse allocates a fresh response for a known method.
 func NewResponse(method string, status *commonpb.Status) proto.Message {
+	spec, ok := methods[method]
+	if !ok {
+		return nil
+	}
 	if status == nil {
 		status = &commonpb.Status{}
 	}
-	return replies[method](status)
+	if spec.reply != nil {
+		return spec.reply(status)
+	}
+	return status
 }

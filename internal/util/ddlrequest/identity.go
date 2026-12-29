@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
@@ -30,9 +32,10 @@ import (
 // retention period, including some margin for clock skew between coordinators.
 const (
 	// CapabilityLabel is advertised by MixCoord in the existing session.
-	CapabilityLabel = "milvus.ddl-replay-v1"
-	Window          = 5 * time.Minute
-	clockSkew       = time.Minute
+	CapabilityLabel     = "milvus.ddl-replay-v1"
+	CreatedCollectionID = "milvus.created-collection-id"
+	Window              = 5 * time.Minute
+	clockSkew           = time.Minute
 	// A caller can resubmit its own key just before Window expires. Leave
 	// time for all transport retries of that last accepted submission.
 	Retention = 2*Window + clockSkew
@@ -44,6 +47,8 @@ type rootKey struct{}
 type root struct {
 	key, digest, step string
 	attempts          *typeutil.ConcurrentMap[string, firstAttempt]
+	created           *atomic.Int64
+	mode              Mode
 	err               error
 }
 
@@ -72,6 +77,9 @@ func Ingress(ctx context.Context, method string, req any) context.Context {
 		return ctx
 	}
 	r := root{attempts: typeutil.NewConcurrentMap[string, firstAttempt]()}
+	if shortName(method) == "CreateCollection" {
+		r.created = new(atomic.Int64)
+	}
 	if key := interceptor.IdempotencyKeyFromContext(ctx); key != "" {
 		user, _ := contextutil.GetCurUserFromContext(ctx)
 		if name := shortName(method); name == "Import" || name == "ImportV2" {
@@ -105,6 +113,41 @@ func Ingress(ctx context.Context, method string, req any) context.Context {
 
 func ProxyInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	return handler(Ingress(ctx, info.FullMethod, req), req)
+}
+
+// BindCreatedCollection consumes the internal result before returning it to
+// the caller. REST may schedule more tasks, including previously unissued
+// steps, after replaying this create.
+func BindCreatedCollection(ctx context.Context, st *commonpb.Status) error {
+	if st == nil {
+		return merr.WrapErrDataIntegrityMsg("missing create collection status")
+	}
+	value := st.GetExtraInfo()[CreatedCollectionID]
+	delete(st.ExtraInfo, CreatedCollectionID)
+	r, _ := ctx.Value(rootKey{}).(root)
+	if r.created == nil {
+		return nil
+	}
+	first, _ := r.attempts.Get(rootcoordpb.RootCoord_CreateCollection_FullMethodName + r.step)
+	if value == "" && !first.replay {
+		return nil
+	}
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || id <= 0 {
+		return merr.WrapErrDataIntegrityMsg("missing original collection ID")
+	}
+	r.created.Store(id)
+	return nil
+}
+
+func CheckCreatedCollection(ctx context.Context, actual int64) error {
+	r, _ := ctx.Value(rootKey{}).(root)
+	if r.created != nil {
+		if id := r.created.Load(); id != 0 && id != actual {
+			return Conflict()
+		}
+	}
+	return nil
 }
 
 // WithStep distinguishes multiple invocations of the same RPC in one request.
@@ -215,6 +258,9 @@ func Outgoing(ctx context.Context, method string, req any, supportsReplay bool) 
 		}
 	}
 	value := strings.Join([]string{id.Key, id.Digest, strconv.FormatInt(first.issued, 10)}, ":")
+	if r.mode != "" {
+		value += ":" + string(r.mode)
+	}
 	return metadata.AppendToOutgoingContext(ctx, header, value), nil
 }
 
@@ -245,22 +291,27 @@ func Expired() error {
 	return merr.WrapErrServiceInternalMsg("DDL retry window expired, check the original operation before retrying")
 }
 
-func Incoming(ctx context.Context) (Identity, error) {
+func Incoming(ctx context.Context) (Identity, Mode, error) {
 	values := metadata.ValueFromIncomingContext(ctx, header)
 	if len(values) == 0 {
-		return Identity{}, nil
+		return Identity{}, "", nil
 	}
 	parts := strings.Split(values[0], ":")
+	var mode Mode
+	if len(parts) == 4 && parts[3] != "" {
+		mode = Mode(parts[3])
+		parts = parts[:3]
+	}
 	if len(values) != 1 || len(parts) != 3 {
-		return Identity{}, merr.WrapErrServiceInternalMsg("malformed DDL identity")
+		return Identity{}, "", merr.WrapErrServiceInternalMsg("malformed DDL identity")
 	}
 	id := Identity{Key: parts[0], Digest: parts[1]}
 	issued, err := strconv.ParseInt(parts[2], 10, 64)
 	if !id.Valid() || err != nil {
-		return Identity{}, merr.WrapErrServiceInternalMsg("invalid DDL identity")
+		return Identity{}, "", merr.WrapErrServiceInternalMsg("invalid DDL identity")
 	}
 	if age := time.Since(time.UnixMilli(issued)); age >= Window || age < -clockSkew {
-		return Identity{}, Expired()
+		return Identity{}, "", Expired()
 	}
-	return id, nil
+	return id, mode, nil
 }

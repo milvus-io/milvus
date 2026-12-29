@@ -77,13 +77,31 @@ binds the authenticated principal, operation and input. The Proxy client
 derives one identity per write RPC and step, including each collection
 in Flush and each index in REST CreateCollection. A multi-collection Flush
 binds the ordered list of resolved collection IDs before the first write,
-including aliases. Import follows its collection ID across renames. A
-different input for a bound key fails.
+including aliases. A different input for a bound key fails.
+
+Resolve REST defaults before fingerprinting the input. In particular,
+RestoreSnapshot defaults the source and destination databases independently.
+For REST CreateCollection, the first write returns the original collection ID
+from the broadcast or the matching existing collection. Proxy checks this ID
+before each CreateIndex and LoadCollection so an unfinished step cannot
+follow a name reused by another collection.
+
+Import follows its collection ID across renames. Its existing WAL key scopes
+the raw caller key to the collection, even across users. Choose distinct
+keys across users on the same collection. A broadcast already bound to
+another principal's DDL identity rejects that key while the binding is live.
 
 MixCoord advertises support in its session. Old clients and old servers
 keep their existing contracts. A logical RPC cannot switch between peers
 with different capabilities during a retry. Complete the rollout before
 relying on replay across requests, and drain pending writes before downgrade.
+
+For a caller-supplied key, Proxy can query a final status after authorization
+and before checking mutable state such as a field name. Only an explicit
+miss continues to normal validation. A field-based DropIndex that finds no
+index records its successful no-op before replying. Both modes run under
+the same per-key lock as the write and bypass the write handler. Proxy sends
+no writable payload and never sends either mode to legacy peers.
 
 MixCoord checks the active owner, broadcast index and any relevant receipt
 before re-entering a handler. The pending task carries the binding and prepared
@@ -103,10 +121,13 @@ callback pins that generation locally on each cluster using the job ID.
 Request bindings and receipts stay local to the cluster that accepted the
 request. They do not deduplicate a resubmission after a CDC switchover.
 
-New write RPCs must be classified in `internal/util/ddlrequest` and
-`TestDDLRegistry`. Check caller fan-out, any pre-broadcast side effects,
-business failures after ACK, and the response reconstruction in
-`internal/coordinator/ddl_request.go`. See `TestDDLRetry` for live failover.
+Register each new write RPC's response constructor, post-ACK requirement
+and supported preflight modes together in `internal/util/ddlrequest/methods.go`.
+Check `TestDDLRegistry`, caller fan-out, validation before the RPC, any
+pre-broadcast side effects, business failures after ACK, and the response
+reconstruction in `internal/coordinator/ddl_request.go`. Exercise retries
+through the public entry point, including changed inputs and replacement
+objects. See `TestDDLRetry` for live failover.
 
 ## Tombstone GC: TTL, eligible count, and persisted WAL checkpoints
 

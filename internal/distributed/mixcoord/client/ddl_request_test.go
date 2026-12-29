@@ -12,20 +12,98 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestDDLPreflightTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(util.HeaderIdempotencyKey, "drop"))
+	req := &indexpb.DropIndexRequest{CollectionID: 42}
+	// A legacy connection deliberately has no underlying transport.
+	legacy := newMixCoordClient(mixCoordConn{}, 0)
+	old := ddlrequest.Ingress(ctx, "DropIndex", req)
+	require.Nil(t, ddlrequest.Lookup(old, func(ctx context.Context) (*commonpb.Status, error) {
+		return legacy.DropIndex(ctx, req)
+	}))
+	noop, ok := ddlrequest.DropIndexNoop(old)
+	require.True(t, ok)
+	require.NoError(t, merr.CheckRPCCall(legacy.DropIndex(noop, req)))
+	require.Nil(t, ddlrequest.Lookup(ddlrequest.Ingress(ctx, "AlterCollectionSchema", nil), func(ctx context.Context) (*commonpb.Status, error) {
+		reply, err := legacy.AlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{})
+		return reply.GetAlterStatus(), err
+	}))
+	_, err := legacy.DropCollection(noop, &milvuspb.DropCollectionRequest{})
+	require.Error(t, err)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	type delivery struct {
+		id           ddlrequest.Identity
+		mode         ddlrequest.Mode
+		collectionID int64
+	}
+	calls := make(chan delivery, 3)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		var wire indexpb.DropIndexRequest
+		if err := stream.RecvMsg(&wire); err != nil {
+			return err
+		}
+		id, mode, err := ddlrequest.Incoming(stream.Context())
+		if err != nil {
+			return err
+		}
+		calls <- delivery{id, mode, wire.GetCollectionID()}
+		if mode == ddlrequest.LookupOnly {
+			return stream.SendMsg(ddlrequest.LookupMiss())
+		}
+		st := merr.Success()
+		if mode != "" {
+			mode.Confirm(st)
+		}
+		return stream.SendMsg(st)
+	}))
+	go server.Serve(listener)
+	defer server.Stop()
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	client := newMixCoordClient(mixCoordConn{ClientConnInterface: conn, ddlReplay: true}, 1)
+	_, err = client.DropIndex(noop, req)
+	require.ErrorContains(t, err, "capability changed")
+	current := ddlrequest.Ingress(ctx, "DropIndex", req)
+	require.Nil(t, ddlrequest.Lookup(current, func(ctx context.Context) (*commonpb.Status, error) {
+		return client.DropIndex(ctx, req)
+	}))
+	noop, ok = ddlrequest.DropIndexNoop(current)
+	require.True(t, ok)
+	require.NoError(t, merr.CheckRPCCall(client.DropIndex(noop, req)))
+	require.NoError(t, merr.CheckRPCCall(client.DropIndex(current, &indexpb.DropIndexRequest{CollectionID: 42, IndexName: "later"})))
+	require.Len(t, calls, 3)
+	lookup, record, write := <-calls, <-calls, <-calls
+	require.True(t, write.id.Valid())
+	require.Equal(t, delivery{write.id, ddlrequest.LookupOnly, 0}, lookup)
+	require.Equal(t, delivery{write.id, ddlrequest.RecordNoop, 0}, record)
+	require.Equal(t, delivery{write.id, "", 42}, write)
+}
 
 func TestDDLRetryConnection(t *testing.T) {
 	paramtable.Init()
@@ -48,7 +126,7 @@ func TestDDLRetryConnection(t *testing.T) {
 				if err := stream.RecvMsg(&datapb.CreateSnapshotRequest{}); err != nil {
 					return err
 				}
-				id, err := ddlrequest.Incoming(stream.Context())
+				id, _, err := ddlrequest.Incoming(stream.Context())
 				if err != nil {
 					return err
 				}
@@ -117,7 +195,7 @@ func TestDDLAllWriteRetries(t *testing.T) {
 		if !ok || !ddlrequest.IsWrite(method) {
 			return status.Error(codes.Unimplemented, "unexpected write method")
 		}
-		id, err := ddlrequest.Incoming(stream.Context())
+		id, _, err := ddlrequest.Incoming(stream.Context())
 		if err != nil {
 			return err
 		}

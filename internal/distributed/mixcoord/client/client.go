@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -76,6 +77,27 @@ func (cc mixCoordConn) Invoke(ctx context.Context, method string, req, reply any
 	ctx, err := ddlrequest.Outgoing(ctx, method, req, cc.ddlReplay)
 	if err != nil {
 		return err
+	}
+	if mode := ddlrequest.RequestMode(ctx); mode != "" && ddlrequest.IsWrite(method) {
+		if !mode.Allowed(method) {
+			return merr.WrapErrServiceInternalMsg("invalid DDL request mode")
+		}
+		if !cc.ddlReplay {
+			// Legacy coordinators must never receive a probe as a write.
+			st := merr.Success()
+			if mode == ddlrequest.LookupOnly {
+				st = ddlrequest.LookupMiss()
+			}
+			proto.Merge(reply.(proto.Message), ddlrequest.NewResponse(method, st))
+			return nil
+		}
+		// Only the identity is needed. Never send a writable payload,
+		// especially a real collection ID with a wildcard index name.
+		empty := req.(proto.Message).ProtoReflect().New().Interface()
+		if err := cc.ClientConnInterface.Invoke(ctx, method, empty, reply, opts...); err != nil {
+			return err
+		}
+		return mode.CheckReply(reply)
 	}
 	return cc.ClientConnInterface.Invoke(ctx, method, req, reply, opts...)
 }

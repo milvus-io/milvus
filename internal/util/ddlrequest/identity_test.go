@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -28,7 +29,7 @@ func send(t *testing.T, ctx context.Context, method string, id int64) Identity {
 	out, err := Outgoing(ctx, method, &datapb.FlushRequest{CollectionID: id}, true)
 	require.NoError(t, err)
 	md, _ := metadata.FromOutgoingContext(out)
-	identity, err := Incoming(metadata.NewIncomingContext(ctx, md))
+	identity, _, err := Incoming(metadata.NewIncomingContext(ctx, md))
 	require.NoError(t, err)
 	return identity
 }
@@ -97,7 +98,7 @@ func TestDDLBinding(t *testing.T) {
 		require.Error(t, err)
 	}
 	for _, value := range []string{"malformed", "a:b:c", op.Key + ":" + op.Digest + ":0", fmt.Sprintf("%s:%s:%d", op.Key, op.Digest, time.Now().Add(2*Retention).UnixMilli())} {
-		_, err = Incoming(metadata.NewIncomingContext(ctx, metadata.Pairs(header, value)))
+		_, _, err = Incoming(metadata.NewIncomingContext(ctx, metadata.Pairs(header, value)))
 		require.Error(t, err)
 	}
 	require.ErrorIs(t, Conflict(), merr.ErrParameterInvalid)
@@ -115,7 +116,7 @@ func TestDDLImportIdentity(t *testing.T) {
 		require.NoError(t, err)
 		md, ok := metadata.FromOutgoingContext(out)
 		require.True(t, ok)
-		id, err := Incoming(metadata.NewIncomingContext(ctx, md))
+		id, _, err := Incoming(metadata.NewIncomingContext(ctx, md))
 		require.NoError(t, err)
 		return id
 	}
@@ -132,6 +133,10 @@ func TestDDLImportIdentity(t *testing.T) {
 	require.NotEqual(t, first.Digest, changed.Digest)
 	input.CollectionID++
 	require.NotEqual(t, first.Key, sendImport("ImportV2").Key)
+	input.CollectionID--
+	ctx = metadata.NewIncomingContext(t.Context(), metadata.Pairs(util.HeaderIdempotencyKey, "import",
+		util.HeaderAuthorize, base64.StdEncoding.EncodeToString([]byte("other:pw"))))
+	require.NotEqual(t, changed.Key, sendImport("ImportV2").Key)
 }
 
 func TestDDLMixedVersions(t *testing.T) {
@@ -179,6 +184,76 @@ func TestDDLResolvedTargets(t *testing.T) {
 	require.Equal(t, "5", target(&datapb.ExportSnapshotRequest{CollectionId: 5}))
 }
 
+func TestDDLCreationResult(t *testing.T) {
+	require.NoError(t, BindCreatedCollection(t.Context(), merr.Success()))
+	require.ErrorIs(t, BindCreatedCollection(t.Context(), nil), merr.ErrDataIntegrity)
+	for _, supports := range []bool{true, false} {
+		ctx := Ingress(t.Context(), "CreateCollection", nil)
+		_, err := Outgoing(ctx, rootcoordpb.RootCoord_CreateCollection_FullMethodName, nil, supports)
+		require.NoError(t, err)
+		if !supports {
+			require.NoError(t, BindCreatedCollection(ctx, merr.Success()))
+			require.NoError(t, CheckCreatedCollection(ctx, 5))
+			continue
+		}
+		for _, value := range []string{"", "0", "-1", "not-a-number"} {
+			st := merr.Success()
+			st.ExtraInfo = map[string]string{CreatedCollectionID: value}
+			require.ErrorIs(t, BindCreatedCollection(ctx, st), merr.ErrDataIntegrity)
+		}
+	}
+}
+
+func TestDDLPreflight(t *testing.T) {
+	req := &indexpb.DropIndexRequest{CollectionID: 42}
+	method := datapb.DataCoord_DropIndex_FullMethodName
+	unkeyed := Ingress(t.Context(), "DropIndex", req)
+	require.Nil(t, Lookup(unkeyed, nil))
+	_, ok := DropIndexNoop(unkeyed)
+	require.False(t, ok)
+	ctx := Ingress(metadata.NewIncomingContext(t.Context(), metadata.Pairs(util.HeaderIdempotencyKey, "drop")), "DropIndex", req)
+	receive := func(ctx context.Context, mode Mode) Identity {
+		out, err := Outgoing(ctx, method, req, true)
+		require.NoError(t, err)
+		md, ok := metadata.FromOutgoingContext(out)
+		require.True(t, ok)
+		id, received, err := Incoming(metadata.NewIncomingContext(t.Context(), md))
+		require.NoError(t, err)
+		require.Equal(t, mode, received)
+		return id
+	}
+	original := receive(ctx, "")
+	require.Nil(t, Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		require.Equal(t, original, receive(ctx, LookupOnly))
+		return LookupMiss(), nil
+	}))
+	noop, ok := DropIndexNoop(ctx)
+	require.True(t, ok)
+	require.Equal(t, original, receive(noop, RecordNoop))
+	req.IndexName = "new"
+	require.Equal(t, original, receive(ctx, ""))
+	req.CollectionID++
+	require.NotEqual(t, original, receive(ctx, ""))
+	require.ErrorIs(t, merr.Error(Lookup(ctx, func(context.Context) (*commonpb.Status, error) {
+		return nil, merr.ErrServiceUnavailable
+	})), merr.ErrServiceUnavailable)
+	require.Error(t, merr.Error(Lookup(ctx, func(context.Context) (*commonpb.Status, error) {
+		return nil, nil
+	})))
+	require.False(t, RecordNoop.Allowed(rootcoordpb.RootCoord_DropCollection_FullMethodName))
+	require.False(t, LookupOnly.Allowed(datapb.DataCoord_Flush_FullMethodName))
+	require.ErrorIs(t, LookupOnly.CheckReply(nil), merr.ErrDataIntegrity)
+	require.ErrorIs(t, LookupOnly.CheckReply(merr.Success()), merr.ErrDataIntegrity)
+	require.ErrorIs(t, RecordNoop.CheckReply(LookupMiss()), merr.ErrDataIntegrity)
+	require.NoError(t, LookupOnly.CheckReply(LookupMiss()))
+	require.NoError(t, RecordNoop.CheckReply(merr.Status(merr.ErrIoFailed)))
+	st := merr.Success()
+	RecordNoop.Confirm(st)
+	require.ErrorIs(t, LookupOnly.CheckReply(st), merr.ErrDataIntegrity)
+	require.NoError(t, RecordNoop.CheckReply(st))
+	require.Empty(t, st.GetExtraInfo())
+}
+
 func TestDDLConcurrentSteps(t *testing.T) {
 	md := metadata.Pairs("other", "value")
 	ctx := Ingress(metadata.NewOutgoingContext(t.Context(), md), "Flush", nil)
@@ -196,7 +271,7 @@ func TestDDLConcurrentSteps(t *testing.T) {
 				return
 			}
 			wire, _ := metadata.FromOutgoingContext(out)
-			id, err := Incoming(metadata.NewIncomingContext(ctx, wire))
+			id, _, err := Incoming(metadata.NewIncomingContext(ctx, wire))
 			results <- attempt{id, err}
 		}()
 	}

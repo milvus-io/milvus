@@ -25,6 +25,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestDDLImportKeyOwnership(t *testing.T) {
+	// Import still scopes its WAL key by collection. A different DDL
+	// principal must not get the first caller's job through this fallback.
+	const rawKey = "same-import"
+	key := message.NewExclusiveCollectionNameResourceKey("db", "coll")
+	row := createImportBroadcastTaskProto(100, rawKey, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, []byte{1}, key)
+	owner := &ddlrequest.Operation{Identity: ddlrequest.Identity{Key: strings.Repeat("a", 64), Digest: strings.Repeat("b", 64)}}
+	row.Message.Properties[ddlProperty] = owner.Binding()
+	bm := newBroadcastTaskManagerForTest(t, row)
+	other := &ddlrequest.Operation{Identity: ddlrequest.Identity{Key: strings.Repeat("c", 64), Digest: strings.Repeat("d", 64)}}
+	api := &broadcasterWithRK{
+		broadcaster: bm, broadcastID: 101, controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+		guards: bm.resourceKeyLocker.Lock(key),
+	}
+	defer api.Close()
+	result, err := api.Broadcast(ddlrequest.Attach(t.Context(), other), newImportMsgWithKey(rawKey))
+	require.Nil(t, result)
+	require.True(t, IsBroadcastTaskNotCreated(err))
+	require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
+	require.False(t, other.Registered)
+}
+
 func TestDDLTaskRecovery(t *testing.T) {
 	paramtable.Init()
 	resource.InitForTest()

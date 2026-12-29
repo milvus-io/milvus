@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -841,7 +842,15 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 		if !existedColl.Equal(*newColl) && !t.matchesPreUpgradePreservedCollection(existedColl, newColl) && !t.matchesExistingMilvusTable(existedColl, newColl) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
 		}
+		// A matching duplicate keeps the existing ID, not the one allocated
+		// during Prepare. Capture it while the collection lock is held.
+		if op := ddlrequest.Current(ctx); op != nil {
+			op.CollectionID = existedCollInfo.CollectionID
+		}
 		return errIgnoredCreateCollection
+	}
+	if op := ddlrequest.Current(ctx); op != nil {
+		op.CollectionID = t.header.GetCollectionId()
 	}
 	return nil
 }

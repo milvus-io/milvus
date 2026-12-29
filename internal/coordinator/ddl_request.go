@@ -100,14 +100,17 @@ func (s *mixCoordImpl) InterceptDDL(ctx context.Context, req any, info *grpc.Una
 	if !ddlrequest.IsWrite(method) {
 		return handler(ctx, req)
 	}
-	id, err := ddlrequest.Incoming(ctx)
+	id, mode, err := ddlrequest.Incoming(ctx)
 	if err != nil {
 		return ddlrequest.NewResponse(method, merr.Status(err)), nil
 	}
 	if id.Key == "" {
 		return handler(ctx, req)
 	}
-	op := &ddlrequest.Operation{Identity: id, Method: method}
+	if mode != "" && !mode.Allowed(method) {
+		return ddlrequest.NewResponse(method, merr.Status(merr.WrapErrServiceInternalMsg("invalid DDL request mode"))), nil
+	}
+	op := &ddlrequest.Operation{Identity: id, Method: method, Mode: mode}
 	response, err := s.executeDDL(ddlrequest.Attach(ctx, op), op, req, handler)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -123,6 +126,15 @@ func (s *mixCoordImpl) InterceptDDL(ctx context.Context, req any, info *grpc.Una
 	}
 	if err != nil {
 		return ddlrequest.NewResponse(method, merr.Status(err)), nil
+	}
+	if mode != "" {
+		st, ok := requestutil.GetStatusFromResponse(response)
+		if !ok {
+			return ddlrequest.NewResponse(method, merr.Status(merr.WrapErrDataIntegrityMsg("missing DDL preflight status"))), nil
+		}
+		if merr.Ok(st) {
+			mode.Confirm(st)
+		}
 	}
 	if partition, ok := response.(*rootcoordpb.CreatePartitionResponse); ok && merr.Ok(partition.GetStatus()) {
 		st := partition.GetStatus()
@@ -146,7 +158,7 @@ func (s *mixCoordImpl) executeDDL(ctx context.Context, op *ddlrequest.Operation,
 	defer release()
 	// Recheck after waiting. A late transport retry must not recreate an
 	// operation whose tombstone or receipt could already have been collected.
-	if _, err := ddlrequest.Incoming(ctx); err != nil {
+	if _, _, err := ddlrequest.Incoming(ctx); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -162,10 +174,7 @@ func (s *mixCoordImpl) executeDDL(ctx context.Context, op *ddlrequest.Operation,
 	}
 	// A tombstone alone does not prove handoff, node synchronization
 	// or the materialization of the Flush segment list.
-	postACK := op.Method == datapb.DataCoord_Flush_FullMethodName ||
-		op.Method == querypb.QueryCoord_ReleasePartitions_FullMethodName ||
-		op.Method == rootcoordpb.RootCoord_AddFileResource_FullMethodName ||
-		op.Method == rootcoordpb.RootCoord_RemoveFileResource_FullMethodName
+	postACK := ddlrequest.NeedsPostACK(op.Method)
 	if result == nil || postACK {
 		saved, err := op.Load(ctx, d.store)
 		if err == nil && op.SnapshotID != 0 {
@@ -177,12 +186,17 @@ func (s *mixCoordImpl) executeDDL(ctx context.Context, op *ddlrequest.Operation,
 		}
 	}
 	var reply proto.Message
-	if result != nil {
+	switch {
+	case result != nil:
 		reply, err = s.replayDDL(ctx, op, result)
 		if err != nil {
 			return nil, err
 		}
-	} else {
+	case op.Mode == ddlrequest.LookupOnly:
+		return ddlrequest.NewResponse(op.Method, ddlrequest.LookupMiss()), nil
+	case op.Mode == ddlrequest.RecordNoop:
+		reply = merr.Success()
+	default:
 		response, err := handler(ctx, req)
 		if err != nil {
 			return nil, err
@@ -199,6 +213,15 @@ func (s *mixCoordImpl) executeDDL(ctx context.Context, op *ddlrequest.Operation,
 	st, ok := requestutil.GetStatusFromResponse(reply)
 	if !ok {
 		return nil, merr.WrapErrServiceInternalMsg("missing DDL response status")
+	}
+	if op.Method == rootcoordpb.RootCoord_CreateCollection_FullMethodName && merr.Ok(st) {
+		if op.CollectionID <= 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("missing original collection ID")
+		}
+		if st.ExtraInfo == nil {
+			st.ExtraInfo = make(map[string]string)
+		}
+		st.ExtraInfo[ddlrequest.CreatedCollectionID] = strconv.FormatInt(op.CollectionID, 10)
 	}
 	if op.Saved || (op.Registered && !postACK) {
 		return reply, nil
@@ -266,6 +289,12 @@ func (s *mixCoordImpl) replayDDL(ctx context.Context, op *ddlrequest.Operation, 
 		return nil, merr.WrapErrDataIntegrityMsg("unexpected broadcast for direct snapshot write")
 	case *commonpb.Status:
 		switch op.Method {
+		case rootcoordpb.RootCoord_CreateCollection_FullMethodName:
+			original, err := message.AsBroadcastCreateCollectionMessageV1(msg)
+			if err != nil {
+				return nil, err
+			}
+			op.CollectionID = original.Header().GetCollectionId()
 		case querypb.QueryCoord_ReleasePartitions_FullMethodName:
 			return merr.Status(s.queryCoordServer.ReplayReleasePartitions(ctx, msg)), nil
 		case datapb.DataCoord_CreateIndex_FullMethodName:

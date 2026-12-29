@@ -89,6 +89,11 @@ func NewHandlersV1(proxyComponent types.ProxyComponent) *HandlersV1 {
 	h.interceptors = append(h.interceptors,
 		// check database
 		func(ctx context.Context, ginCtx *gin.Context, req any, handler func(reqCtx context.Context, req any) (any, error)) (any, error) {
+			// DropCollection checks both the database and the collection
+			// after looking up a previous result. Either may be gone.
+			if _, drop := req.(*milvuspb.DropCollectionRequest); drop {
+				return handler(ctx, req)
+			}
 			value, ok := requestutil.GetDbNameFromRequest(req)
 			if !ok {
 				return handler(ctx, req)
@@ -464,7 +469,15 @@ func (h *HandlersV1) dropCollection(c *gin.Context) {
 	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
 	ctx = ddlrequest.Ingress(ctx, "v1/DropCollection", httpReq)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
-		has, err := h.hasCollection(ctx, c, httpReq.DbName, httpReq.CollectionName)
+		if st := ddlrequest.Lookup(reqCtx, func(ctx context.Context) (*commonpb.Status, error) {
+			return h.proxy.DropCollection(ctx, req.(*milvuspb.DropCollectionRequest))
+		}); st != nil {
+			return st, nil
+		}
+		if err := h.checkDatabase(reqCtx, c, httpReq.DbName); err != nil {
+			return nil, err
+		}
+		has, err := h.hasCollection(reqCtx, c, httpReq.DbName, httpReq.CollectionName)
 		if err != nil {
 			return nil, RestRequestInterceptorErr
 		}

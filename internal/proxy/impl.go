@@ -549,6 +549,9 @@ func (node *Proxy) DropCollection(ctx context.Context, request *milvuspb.DropCol
 
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-DropCollection")
 	defer sp.End()
+	if ddlrequest.RequestMode(ctx) == ddlrequest.LookupOnly {
+		return node.mixCoord.DropCollection(ctx, request)
+	}
 	method := "DropCollection"
 	tr := timerecord.NewTimeRecorder(method)
 
@@ -880,6 +883,11 @@ func (node *Proxy) AddCollectionField(ctx context.Context, request *milvuspb.Add
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AddCollectionField")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AddCollectionField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
@@ -935,6 +943,11 @@ func (node *Proxy) AddCollectionStructField(ctx context.Context, request *milvus
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AddCollectionStructField")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AddCollectionStructField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
 		return merr.Status(err), nil
@@ -995,6 +1008,12 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AlterCollectionSchema")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		resp, err := node.mixCoord.AlterCollectionSchema(ctx, request)
+		return resp.GetAlterStatus(), err
+	}); st != nil {
+		return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: st}, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
 		return &milvuspb.AlterCollectionSchemaResponse{

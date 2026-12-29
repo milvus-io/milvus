@@ -3,11 +3,14 @@ package coordrecovery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -65,6 +69,7 @@ func (s *ddlRetrySuite) create(ctx context.Context, name string) {
 	s.Require().NoError(err)
 	resp, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{CollectionName: name, Schema: schema, ShardsNum: 1})
 	s.Require().NoError(merr.CheckRPCCall(resp, err))
+	s.Require().NotContains(resp.GetExtraInfo(), "milvus.created-collection-id")
 }
 
 func (s *ddlRetrySuite) insert(ctx context.Context, name string) {
@@ -298,6 +303,135 @@ func (s *ddlRetrySuite) replaceFileResource(ctx context.Context) func() {
 	}
 }
 
+type ddlRESTResponse struct {
+	Code    *int32 `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		JobID json.Number `json:"jobId"`
+	} `json:"data"`
+}
+
+func (s *ddlRetrySuite) rest(ctx context.Context, route, key, db, body string, want int32) ddlRESTResponse {
+	s.T().Helper()
+	url := fmt.Sprintf("http://localhost:%d%s", paramtable.ProxyExternalPort, route)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	s.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	req.Header.Set("DB-Name", db)
+	resp, err := http.DefaultClient.Do(req)
+	s.Require().NoError(err)
+	defer resp.Body.Close()
+	s.Require().Equal(http.StatusOK, resp.StatusCode)
+	var result ddlRESTResponse
+	s.Require().NoError(json.NewDecoder(resp.Body).Decode(&result))
+	s.Require().NotNil(result.Code)
+	s.Require().Equal(want, *result.Code, "%s: %s", route, result.Message)
+	return result
+}
+
+// Exercise both the plain Status and AlterStatus forms through the public
+// API. On retry each new field already exists in the current schema.
+func (s *ddlRetrySuite) prepareSchemaRetries(ctx context.Context, name string) func() {
+	client := s.Cluster.MilvusClient
+	keyed := func(key string) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, util.HeaderIdempotencyKey, key)
+	}
+	field := func(name string) []byte {
+		data, err := proto.Marshal(&schemapb.FieldSchema{Name: name, DataType: schemapb.DataType_Int64, Nullable: true})
+		s.Require().NoError(err)
+		return data
+	}
+	add := &milvuspb.AddCollectionFieldRequest{CollectionName: name, Schema: field("extra")}
+	addStruct := &milvuspb.AddCollectionStructFieldRequest{
+		CollectionName: name,
+		StructArrayFieldSchema: &schemapb.StructArrayFieldSchema{
+			Name: "events", Nullable: true, Fields: []*schemapb.FieldSchema{{
+				Name: "value", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}},
+			}},
+		},
+	}
+	alter := &milvuspb.AlterCollectionSchemaRequest{
+		CollectionName: name,
+		Action: &milvuspb.AlterCollectionSchemaRequest_Action{Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{
+			AddRequest: &milvuspb.AlterCollectionSchemaRequest_AddRequest{FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{
+				FieldSchema: &schemapb.FieldSchema{Name: "score", DataType: schemapb.DataType_Int64, Nullable: true},
+			}}},
+		}},
+	}
+	apply := func() {
+		s.Require().NoError(merr.CheckRPCCall(client.AddCollectionField(keyed("add"), add)))
+		s.Require().NoError(merr.CheckRPCCall(client.AddCollectionStructField(keyed("add-struct"), addStruct)))
+		reply, err := client.AlterCollectionSchema(keyed("alter-schema"), alter)
+		s.Require().NoError(err)
+		s.Require().NotNil(reply.GetAlterStatus())
+		s.Require().NoError(merr.Error(reply.GetAlterStatus()))
+	}
+	apply()
+	return func() {
+		apply()
+		s.Require().ErrorIs(merr.CheckRPCCall(client.AddCollectionField(keyed("other-add"), add)), merr.ErrParameterInvalid)
+		changed := &milvuspb.AddCollectionFieldRequest{CollectionName: name, Schema: field("changed")}
+		s.Require().ErrorIs(merr.CheckRPCCall(client.AddCollectionField(keyed("add"), changed)), merr.ErrParameterInvalid)
+	}
+}
+
+// Issue requests through both public transports. The original responses are
+// deliberately ignored by the retries after coordinator replacement.
+func (s *ddlRetrySuite) prepareProxyRetries(ctx context.Context) func() {
+	client := s.Cluster.MilvusClient
+	keyed := func(key string) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, util.HeaderIdempotencyKey, key)
+	}
+	const name = "ddl_field_retry"
+	s.create(ctx, name)
+	checkSchema := s.prepareSchemaRetries(ctx, name)
+	drop := &milvuspb.DropIndexRequest{CollectionName: name, FieldName: integration.FloatVecField}
+	s.Require().NoError(merr.CheckRPCCall(client.DropIndex(keyed("absent-index"), drop)))
+	index := &milvuspb.CreateIndexRequest{
+		CollectionName: name, FieldName: integration.FloatVecField, IndexName: "later",
+		ExtraParams: integration.ConstructIndexParam(8, integration.IndexFaissIvfFlat, metric.L2),
+	}
+	s.Require().NoError(merr.CheckRPCCall(client.CreateIndex(ctx, index)))
+
+	const createRoute = "/v2/vectordb/collections/create"
+	// A binary vector cannot take an L2 index. CreateCollection commits
+	// but Proxy rejects the index before its first write. A same-schema
+	// create under a second key takes the no-op receipt path instead.
+	const body = `{"collectionName":"ddl_reused","schema":{"fields":[
+		{"fieldName":"id","dataType":"Int64","isPrimary":true},
+		{"fieldName":"floatVecField","dataType":"BinaryVector","elementTypeParams":{"dim":8}}
+	]},"indexParams":[{"fieldName":"floatVecField","indexName":"v","metricType":"L2"}]}`
+	invalid := merr.Code(merr.ErrParameterInvalid)
+	createKeys := []string{"create-original", "create-existing"}
+	for _, key := range createKeys {
+		result := s.rest(ctx, createRoute, key, "default", body, invalid)
+		s.Require().Contains(strings.ToLower(result.Message), "metric")
+	}
+	desc := &milvuspb.DescribeCollectionRequest{CollectionName: "ddl_reused"}
+	original, err := client.DescribeCollection(ctx, desc)
+	s.Require().NoError(merr.CheckRPCCall(original, err))
+	s.Require().NoError(merr.CheckRPCCall(client.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: "ddl_reused"})))
+	s.create(ctx, "ddl_reused")
+	replacement, err := client.DescribeCollection(ctx, desc)
+	s.Require().NoError(merr.CheckRPCCall(replacement, err))
+	s.Require().NotEqual(original.GetCollectionID(), replacement.GetCollectionID())
+	return func() {
+		checkSchema()
+		s.Require().NoError(merr.CheckRPCCall(client.DropIndex(keyed("absent-index"), drop)))
+		describe := &milvuspb.DescribeIndexRequest{CollectionName: name, IndexName: "later"}
+		s.Require().NoError(merr.CheckRPCCall(client.DescribeIndex(ctx, describe)))
+		s.Require().NoError(merr.CheckRPCCall(client.DropIndex(keyed("drop-later"), drop)))
+		s.Require().ErrorIs(merr.CheckRPCCall(client.DescribeIndex(ctx, describe)), merr.ErrIndexNotFound)
+		for _, key := range createKeys {
+			result := s.rest(ctx, createRoute, key, "default", body, invalid)
+			s.Require().Contains(result.Message, "idempotency key")
+		}
+		s.Require().ErrorIs(merr.CheckRPCCall(client.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: "ddl_reused", IndexName: "v"})), merr.ErrIndexNotFound)
+	}
+}
+
 func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
 	defer cancel()
@@ -337,10 +471,13 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 	// Finish the separate copy job before suspending its streaming node.
 	// A replay of Restore must recover this completed job, even after its
 	// source pin is gone and the destination already exists.
-	s.Require().Eventually(func() bool {
-		state, err := client.GetRestoreSnapshotState(ctx, &milvuspb.GetRestoreSnapshotStateRequest{JobId: restored.GetJobId()})
-		return merr.CheckRPCCall(state, err) == nil && state.GetInfo().GetState() == milvuspb.RestoreSnapshotState_RestoreSnapshotCompleted
-	}, time.Minute, 300*time.Millisecond, "restore job did not finish")
+	waitForRestore := func(jobID int64) {
+		s.Require().Eventually(func() bool {
+			state, err := client.GetRestoreSnapshotState(ctx, &milvuspb.GetRestoreSnapshotStateRequest{JobId: jobID})
+			return merr.CheckRPCCall(state, err) == nil && state.GetInfo().GetState() == milvuspb.RestoreSnapshotState_RestoreSnapshotCompleted
+		}, time.Minute, 300*time.Millisecond, "restore job %d did not finish", jobID)
+	}
+	waitForRestore(restored.GetJobId())
 
 	partition := &milvuspb.CreatePartitionRequest{CollectionName: data, PartitionName: "extra"}
 	const dbName = "ddl_reused_db"
@@ -362,6 +499,7 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 
 	checkExport := s.submitExport(keyed("export"), name)
 	checkFile := s.replaceFileResource(ctx)
+	checkProxy := s.prepareProxyRetries(ctx)
 	active := s.Cluster.DefaultMixCoord()
 	// Use a different collection from the snapshot workers so both
 	// tasks can own their resource locks at the moment of failover.
@@ -378,9 +516,19 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 		return merr.CheckRPCCall(client.CreatePartition(keyed("partition"), partition, grpc_retry.Disable()))
 	})
 	s.Require().NoError(merr.CheckRPCCall(client.DropPartition(ctx, &milvuspb.DropPartitionRequest{CollectionName: data, PartitionName: partition.PartitionName})))
+	// REST v1 checks both objects. Only the original key may skip those
+	// checks, even after failover and removal of the whole database.
+	const dropRoute = "/v1/vector/collections/drop"
+	droppedBody := fmt.Sprintf(`{"dbName":%q,"collectionName":"ddl_quick"}`, dbName)
+	s.rest(ctx, "/v2/vectordb/collections/create", "quick", dbName, `{"collectionName":"ddl_quick","dimension":8}`, 0)
+	s.rest(ctx, dropRoute, "drop", dbName, droppedBody, http.StatusOK)
+	s.rest(ctx, dropRoute, "drop", dbName, droppedBody, http.StatusOK)
+	s.rest(ctx, dropRoute, "other-drop", dbName, droppedBody, merr.Code(merr.ErrCollectionNotFound))
 	switchWith(message.MessageTypeDropDatabaseV2, func() error {
 		return merr.CheckRPCCall(client.DropDatabase(keyed("drop-db"), dbDrop, grpc_retry.Disable()))
 	})
+	s.rest(ctx, dropRoute, "drop", dbName, droppedBody, http.StatusOK)
+	s.rest(ctx, dropRoute, "new-drop", dbName, droppedBody, merr.Code(merr.ErrDatabaseNotFound))
 	s.Require().NoError(merr.CheckRPCCall(client.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})))
 	switchWith(message.MessageTypeAlterRoleV2, func() error {
 		return merr.CheckRPCCall(client.CreateRole(keyed("role"), role, grpc_retry.Disable()))
@@ -439,9 +587,21 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 
 	checkExport()
 	checkFile()
+	checkProxy()
 	again, err := client.RestoreSnapshot(keyed("restore"), restore)
 	s.Require().NoError(merr.CheckRPCCall(again, err))
 	s.Require().Equal(restored.GetJobId(), again.GetJobId())
+	const route = "/v2/vectordb/snapshots/restore"
+	const body = `{"sourceDbName":"default","sourceCollectionName":"snapshot_source","snapshotName":"first","targetCollectionName":"restored_http"}`
+	job := s.rest(ctx, route, "restore-http", "default", body, 0).Data.JobID
+	jobID, err := job.Int64()
+	s.Require().NoError(err)
+	s.Require().Positive(jobID)
+	s.Require().Equal(job, s.rest(ctx, route, "restore-http", "default", body, 0).Data.JobID)
+	changedDB := s.rest(ctx, route, "restore-http", dbName, body, merr.Code(merr.ErrParameterInvalid))
+	s.Require().Contains(changedDB.Message, "idempotency key")
+	s.Require().Empty(changedDB.Data.JobID)
+	waitForRestore(jobID)
 	replay, err := client.PinSnapshotData(keyed("pin"), pin)
 	s.Require().NoError(merr.CheckRPCCall(replay, err))
 	s.Require().Equal(pinned.GetPinId(), replay.GetPinId())

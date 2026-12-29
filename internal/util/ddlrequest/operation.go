@@ -16,9 +16,11 @@ type operationKey struct{}
 // crosses the handoff to the asynchronous broadcast scheduler.
 type Operation struct {
 	previous          string
+	CollectionID      int64
 	PinID, SnapshotID int64
 	Saved, Uncertain  bool
 	Identity
+	Mode        Mode
 	Method      string
 	Prepared    []byte
 	Registered  bool

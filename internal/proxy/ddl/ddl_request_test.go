@@ -18,6 +18,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestDDLCreateCollectionBinding(t *testing.T) {
+	ctx := ddlrequest.Ingress(t.Context(), "v1/CreateCollection", nil)
+	st := merr.Success()
+	st.ExtraInfo = map[string]string{ddlrequest.CreatedCollectionID: "42", "other": "keep"}
+	defer mockey.Mock((*grpcmixcoordclient.Client).CreateCollection).Return(st, nil).Build().UnPatch()
+	create := &CreateCollectionTask{mixCoord: &grpcmixcoordclient.Client{}, CreateCollectionRequest: &milvuspb.CreateCollectionRequest{}}
+	require.NoError(t, create.Execute(ctx))
+	require.Equal(t, map[string]string{"other": "keep"}, create.Result().GetExtraInfo())
+	require.NoError(t, ddlrequest.CheckCreatedCollection(ctx, 42))
+
+	// No index or load was attempted on the original collection. The
+	// binding must protect both tasks even without a receipt of their own.
+	base := baseTask{MetaCache: &MetaCache{}}
+	defer mockey.Mock((*MetaCache).GetCollectionID).Return(int64(43), nil).Build().UnPatch()
+	index := &CreateIndexTask{baseTask: base, req: &milvuspb.CreateIndexRequest{CollectionName: "reused"}}
+	require.ErrorIs(t, index.PreExecute(ddlrequest.WithStep(ctx, "1")), merr.ErrParameterInvalid)
+	load := &LoadCollectionTask{baseTask: base, LoadCollectionRequest: &milvuspb.LoadCollectionRequest{CollectionName: "reused"}}
+	require.ErrorIs(t, load.Execute(ctx), merr.ErrParameterInvalid)
+}
+
 func TestDDLPartitionPublished(t *testing.T) {
 	st := merr.Success()
 	st.ExtraInfo = map[string]string{ddlrequest.PartitionPublished: "true", "other": "keep"}
@@ -50,7 +70,7 @@ func TestDDLFlushAliases(t *testing.T) {
 		out, err := ddlrequest.Outgoing(ctx, datapb.DataCoord_Flush_FullMethodName, req, true)
 		require.NoError(t, err)
 		md, _ := metadata.FromOutgoingContext(out)
-		id, err := ddlrequest.Incoming(metadata.NewIncomingContext(ctx, md))
+		id, _, err := ddlrequest.Incoming(metadata.NewIncomingContext(ctx, md))
 		require.True(t, id.Valid())
 		ids = append(ids, id)
 		return &datapb.FlushResponse{Status: merr.Success()}, err

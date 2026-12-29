@@ -580,7 +580,10 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 func (t *CreateCollectionTask) Execute(ctx context.Context) error {
 	var err error
 	t.result, err = t.mixCoord.CreateCollection(ctx, t.CreateCollectionRequest)
-	return merr.CheckRPCCall(t.result, err)
+	if err := merr.CheckRPCCall(t.result, err); err != nil {
+		return err
+	}
+	return ddlrequest.BindCreatedCollection(ctx, t.result)
 }
 
 func (t *CreateCollectionTask) PostExecute(ctx context.Context) error {
@@ -3365,6 +3368,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 
 	log.Debug(ctx, "LoadCollectionTask Execute")
 	if err != nil {
+		return err
+	}
+	if err := ddlrequest.CheckCreatedCollection(ctx, collID); err != nil {
 		return err
 	}
 

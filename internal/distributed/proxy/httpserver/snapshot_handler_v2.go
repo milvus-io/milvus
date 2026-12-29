@@ -127,18 +127,11 @@ func (h *HandlersV2) describeSnapshot(ctx context.Context, c *gin.Context, anyRe
 
 func (h *HandlersV2) restoreSnapshot(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*RestoreSnapshotReq)
-	targetDBName := httpReq.TargetDbName
-	if targetDBName == "" {
-		targetDBName = c.Request.Header.Get(HTTPHeaderDBName)
-		if targetDBName == "" {
-			targetDBName = DefaultDbName
-		}
-	}
 	req := &milvuspb.RestoreSnapshotRequest{
 		Name:                 httpReq.SnapshotName,
 		DbName:               dbName,
 		CollectionName:       httpReq.SourceCollectionName,
-		TargetDbName:         targetDBName,
+		TargetDbName:         httpReq.TargetDbName,
 		TargetCollectionName: httpReq.TargetCollectionName,
 	}
 	c.Set(ContextRequest, req)

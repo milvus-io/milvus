@@ -78,12 +78,23 @@ func TestDDLRegistry(t *testing.T) {
 			require.True(t, ok, method)
 			require.Same(t, status, observed, method)
 			require.NotSame(t, reply, NewResponse(method, nil))
+			if RecordNoop.Allowed(method) {
+				require.True(t, LookupOnly.Allowed(method), method)
+				require.Equal(t, datapb.DataCoord_DropIndex_FullMethodName, method)
+			}
+			if LookupOnly.Allowed(method) {
+				require.False(t, NeedsPostACK(method), method)
+				if reply != status {
+					require.Equal(t, 1, reply.ProtoReflect().Descriptor().Fields().Len(), method)
+				}
+			}
 			writes++
 		}
 	}
-	require.Len(t, replies, writes)
+	require.Len(t, methods, writes)
 	for _, method := range []string{"CreatePartition", "OperatePrivilegeV2", "Import", "RestoreExternalSnapshot", "TransferMaster"} {
 		require.True(t, entryPoints[method])
 	}
 	require.False(t, IsWrite("/milvus.proto.milvus.MilvusService/CreateCollection"))
+	require.Nil(t, NewResponse("/other/DropCollection", nil))
 }
