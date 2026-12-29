@@ -147,6 +147,12 @@ func (b pkLookupInjectingBuilder) Build(param *interceptors.InterceptorBuildPara
 
 func openPKIndexTestWAL(t *testing.T, pchannel, vchannel string) wal.WAL {
 	t.Helper()
+	w, _ := openPKIndexTestWALWithLookup(t, pchannel, vchannel)
+	return w
+}
+
+func openPKIndexTestWALWithLookup(t *testing.T, pchannel, vchannel string) (wal.WAL, *chainPKIndexLookup) {
+	t.Helper()
 	walimplstest.Reset()
 	initResourceForTest(t)
 
@@ -178,7 +184,7 @@ func openPKIndexTestWAL(t *testing.T, pchannel, vchannel string) wal.WAL {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { w.Close() })
-	return w
+	return w, lookup
 }
 
 func pkChainSchema() *schemapb.CollectionSchema {
@@ -1232,7 +1238,7 @@ func pkChainDeleteV1(vchannel string, colID, partID int64, pks []int64) message.
 //   - Wave 0: AllPartitions autocommit Delete [1, 2] -> full-match [1, 2] persisted.
 //   - Wave 1: AllPartitions autocommit Delete [2, 3] (cross-wave dup PK 2) -> PK 2
 //     already deleted by Wave 0, pruned to [3] before WAL append.
-//   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> verified by D14 as a
+//   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> verified as a
 //     0-match no-op (PK 4 lives in P2), returning IgnoreOperation without writing to WAL.
 //   - Wave 3: AllPartitions autocommit Delete [1, 2, 999] -> all absent, returning
 //     IgnoreOperation without writing to WAL.
@@ -1697,4 +1703,87 @@ func TestPKIndexChainDuplicateErrorModeIdempotencyAndConcurrency(t *testing.T) {
 	for _, m := range persisted {
 		assert.Equal(t, message.MessageTypeInsert, m.MessageType())
 	}
+}
+
+// TestPKIndexChainAllPartitionsDeleteImmediateReinsert verifies back-to-back
+// Insert -> AllPartitions Delete -> immediate Insert across the full 7-interceptor
+// chain WITHOUT waiting for observe (LastObserved), covering both:
+//  1. First Insert already observed in engine, Delete NOT yet observed (KindDelete shadows engine).
+//  2. First Insert still in inflightSet, neither Insert nor Delete observed yet.
+func TestPKIndexChainAllPartitionsDeleteImmediateReinsert(t *testing.T) {
+	const (
+		pchannel = "pk-chain-allpart-reins-p0"
+		vchannel = "pk-chain-allpart-reins-p0_1v0"
+		colID    = int64(1)
+		part1    = int64(10)
+		part2    = int64(20)
+	)
+	w, lookup := openPKIndexTestWALWithLookup(t, pchannel, vchannel)
+	target, ok, err := lookup.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_allpart_reins_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	// Window 1: Insert pk=10 into P1, observe it into engine (inflightSet becomes empty),
+	// then AllPartitions Delete(pk=10) WITHOUT observing the Delete, then immediately Insert(pk=10).
+	ins10Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{10}, []int64{100}))
+	require.NoError(t, err)
+	require.NoError(t, dedup.ObservePartitionForTest(ctx, target.Decider, ins10Res.TimeTick, 100, part1, []dedup.PK{dedup.Int64PK(10)}, nil))
+	require.Equal(t, 0, dedup.InflightLenForTest(target.Decider))
+
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{10}))
+	require.NoError(t, err)
+	// Delete is NOT observed; pk=10 is still in engine, shadowed by KindDelete in inflightSet.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{10}, []int64{101}))
+	require.NoError(t, err, "immediate Insert after AllPartitions Delete (engine-backed) must not falsely reject as duplicate")
+
+	// A second Insert of pk=10 right away MUST now fail with PrimaryKeyDuplicate.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{10}, []int64{102}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsPrimaryKeyDuplicate())
+
+	// Window 2: Insert pk=20 into P1 (stays in inflightSet, NOT observed),
+	// immediately AllPartitions Delete(pk=20) (still NOT observed),
+	// immediately Insert(pk=20) (still NOT observed) -> must succeed without false duplicate!
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{20}, []int64{200}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{20}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{20}, []int64{201}))
+	require.NoError(t, err, "immediate Insert after AllPartitions Delete (inflight-backed) must not falsely reject as duplicate")
+
+	// Partial-match + intra-batch dup AllPartitions Delete([20, 999, 20]) filters to [20],
+	// and immediate follow-up AllPartitions Delete([20, 999]) returns 0-match IgnoreOperation.
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{20, 999, 20}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{20, 999}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
+	// Verify exact 7 persisted DML messages in WAL (rejected duplicate Insert and 0-match Delete are absent).
+	persisted := readWALAllDMLMessages(t, ctx, w, vchannel, 7)
+	require.Len(t, persisted, 7)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType()) // pk=10 in P1
+	assert.Equal(t, message.MessageTypeDelete, persisted[1].MessageType()) // AllPartitions [10]
+	assert.Equal(t, message.MessageTypeInsert, persisted[2].MessageType()) // re-insert pk=10 in P2
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType()) // pk=20 in P1
+	assert.Equal(t, message.MessageTypeDelete, persisted[4].MessageType()) // AllPartitions [20]
+	assert.Equal(t, message.MessageTypeInsert, persisted[5].MessageType()) // re-insert pk=20 in P2
+	require.Equal(t, message.MessageTypeDelete, persisted[6].MessageType())
+	del6 := message.MustAsImmutableDeleteMessageV1(persisted[6])
+	assert.Equal(t, uint64(1), del6.Header().GetRows())
+	b6, err := del6.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, common.AllPartitionsID, b6.GetPartitionID())
+	assert.Equal(t, []int64{20}, b6.GetPrimaryKeys().GetIntId().GetData())
 }

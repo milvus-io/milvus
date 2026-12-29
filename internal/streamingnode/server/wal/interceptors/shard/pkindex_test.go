@@ -403,21 +403,11 @@ func TestPKIndexAdmissionRejections(t *testing.T) {
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 
-	t.Run("transactional all-partitions delete, replicated insert/delete, and unregistered vchannel pass through", func(t *testing.T) {
-		txnAllDel := message.NewDeleteMessageBuilderV1().
-			WithVChannel(vch).
-			WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.DeleteRequest{PartitionID: common.AllPartitionsID}).
-			MustBuildMutable().
-			WithTxnContext(message.TxnContext{TxnID: 1})
-		_, rel, err := impl.pkIndex.Acquire(ctx, txnAllDel)
-		require.NoError(t, err)
-		rel(nil)
-
+	t.Run("replicated insert/delete and unregistered vchannel pass through", func(t *testing.T) {
 		repDel := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{999}).WithReplicateHeader(&message.ReplicateHeader{
 			ClusterID: "src", MessageID: walimplstest.NewTestMessageID(1), LastConfirmedMessageID: walimplstest.NewTestMessageID(1), VChannel: vch,
 		})
-		_, rel, err = impl.pkIndex.Acquire(ctx, repDel)
+		_, rel, err := impl.pkIndex.Acquire(ctx, repDel)
 		require.NoError(t, err)
 		rel(nil)
 
@@ -1310,11 +1300,11 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 
-	t.Run("AllPartitionsID transactional delete bypasses Acquire cleanly", func(t *testing.T) {
+	t.Run("AllPartitionsID transactional delete is rejected", func(t *testing.T) {
 		txnAll := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{1}).WithTxnContext(message.TxnContext{TxnID: 1})
-		_, release, err := impl.pkIndex.Acquire(ctx, txnAll)
-		require.NoError(t, err)
-		release(nil)
+		_, _, err := impl.pkIndex.Acquire(ctx, txnAll)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 
 	t.Run("single-partition transactional delete is rejected", func(t *testing.T) {
@@ -1503,6 +1493,27 @@ func TestPKIndexAllPartitionsDeleteFiltering(t *testing.T) {
 		assert.Equal(t, 3, dedup.InflightLenForTest(target.Decider))
 	})
 
+	t.Run("immediate Insert after AllPartitions delete succeeds without observe for both engine and inflight keys", func(t *testing.T) {
+		smIns := mock_shards.NewMockShardManager(t)
+		smIns.EXPECT().Logger().Return(mlog.With()).Maybe()
+		mockSuccessfulShardAssign(smIns, 1, schema, 802)
+		impl.shardManager = smIns
+
+		// Neither pk=1 (was in engine) nor pk=3 (was in inflightSet) has been observed after the Delete@20.
+		// Immediate Insert for [1, 3] must see KindDelete in inflightSet and succeed without ErrDuplicatePrimaryKey.
+		_, err := runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 10, []int64{1, 3}, nil), 21, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(21), nil
+		})
+		require.NoError(t, err)
+
+		// Another Insert of pk=1 immediately afterward must now reject as duplicate.
+		_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 10, []int64{1}, nil), 22, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run on duplicate insert")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsPrimaryKeyDuplicate())
+	})
 	t.Run("all-present AllPartitions delete without dups passes zero-copy", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
@@ -1616,7 +1627,9 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 					_, err := runPKWrite(ctx, impl, msg, curTT, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 						return walimplstest.NewTestMessageID(int64(curTT)), nil
 					})
-					assert.NoError(t, err)
+					if err != nil {
+						assert.True(t, status.AsStreamingError(err).IsPrimaryKeyDuplicate(), "unexpected insert error: %v", err)
+					}
 				} else {
 					msg := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{pk, pk + 100})
 					curTT := tt.Inc()
@@ -1630,7 +1643,7 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 						return walimplstest.NewTestMessageID(int64(curTT)), nil
 					})
 					if err != nil {
-						assert.True(t, status.AsStreamingError(err).IsIgnoredOperation(), "unexpected error: %v", err)
+						assert.True(t, status.AsStreamingError(err).IsIgnoredOperation(), "unexpected delete error: %v", err)
 					}
 				}
 			}

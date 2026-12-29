@@ -357,9 +357,8 @@ func TestInsertAfterAnUnregisteredDelete(t *testing.T) {
 	intent.Appended(10)
 	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 10, int64PKs(1), nil))
 
-	// An unregistered delete (e.g., a legacy transactional AllPartitions delete)
-	// bypasses Decide; until observe applies it, a later insert still sees key 1
-	// in the engine and gets a harmless companion delete.
+	// A replicated delete bypasses Decide; until observe applies it, a later
+	// put still sees key 1 in the engine and gets a harmless companion delete.
 	intent2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
 	require.NoError(t, err)
 	assert.Equal(t, int64PKs(1), intent2.CompanionDeletePKs())
@@ -647,11 +646,17 @@ func TestDecideAllPartitionsDelete(t *testing.T) {
 	assert.Nil(t, dupDel.MatchedIndices())
 	dupDel.NotAppended()
 
-	// 4. Subsequent KindPut on [1, 2, 3] sees in-flight KindDelete -> no companion delete.
+	// 4. Subsequent KindPut (both Upsert and RejectOnConflict Insert) on [1, 2, 3]
+	//    sees in-flight KindDelete shadowing both engine (1, 2) and in-flight KindPut (3).
 	rePut, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1, 2, 3), PartitionIDs: []int64{10}})
 	require.NoError(t, err)
 	assert.Empty(t, rePut.CompanionDeletePKs())
 	rePut.NotAppended()
+
+	reInsert, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1, 2, 3), PartitionIDs: []int64{10}, RejectOnConflict: true})
+	require.NoError(t, err)
+	assert.Empty(t, reInsert.ConflictIndices())
+	reInsert.NotAppended()
 
 	// 5. AllPartitions Delete does not decode engine values (presence-only check, matching KindPut).
 	rawVal := []byte{0x01, 0x02}
@@ -673,7 +678,7 @@ func TestAllPartitionsDeleteSerializesWithConcurrentInsert(t *testing.T) {
 	d, _ := newTestDecider(t)
 
 	// Case 1: Insert holds lock on pk=1; concurrent AllPartitions Delete waits, then sees pk=1 present!
-	ins, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1), PartitionIDs: []int64{10}})
+	ins, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
 
 	delMatched := make(chan []int, 1)
@@ -692,7 +697,8 @@ func TestAllPartitionsDeleteSerializesWithConcurrentInsert(t *testing.T) {
 	ins.Appended(10)
 	assert.Equal(t, []int{0}, <-delMatched)
 
-	// Case 2: AllPartitions Delete on existing pk=2 holds lock; concurrent Insert waits, then sees KindDelete!
+	// Case 2: AllPartitions Delete on existing pk=2 holds lock; concurrent RejectOnConflict Insert
+	// waits, then sees KindDelete shadowing engine and succeeds with 0 conflicts!
 	put2, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(2), PartitionIDs: []int64{10}})
 	require.NoError(t, err)
 	put2.Appended(30)
@@ -702,21 +708,21 @@ func TestAllPartitionsDeleteSerializesWithConcurrentInsert(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int{0}, del2.MatchedIndices())
 
-	insCompanion := make(chan []PK, 1)
+	insConflicts := make(chan []int, 1)
 	go func() {
-		reIns, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(2), PartitionIDs: []int64{20}})
+		reIns, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(2), PartitionIDs: []int64{20}, RejectOnConflict: true})
 		if err != nil {
 			t.Error(err)
-			close(insCompanion)
+			close(insConflicts)
 			return
 		}
-		insCompanion <- reIns.CompanionDeletePKs()
+		insConflicts <- reIns.ConflictIndices()
 		reIns.Appended(41)
 	}()
 	require.Eventually(t, func() bool { return InflightLenForTest(d) >= 2 }, time.Second, time.Millisecond)
 
 	del2.Appended(40)
-	assert.Empty(t, <-insCompanion, "Insert waiting behind AllPartitions Delete must see KindDelete and emit no companion delete")
+	assert.Empty(t, <-insConflicts, "Insert waiting behind AllPartitions Delete must see KindDelete and have zero conflicts")
 }
 
 func TestAllPartitionsDeleteWaitsWhenNotReadyOrWaitUntil(t *testing.T) {

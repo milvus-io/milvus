@@ -119,8 +119,7 @@ const (
 	KindPut WriteKind = iota
 
 	// KindDelete is an autocommit Delete (either single-partition or
-	// AllPartitions). Legacy transactional AllPartitions Deletes do not enter
-	// Decider or inflightSet.
+	// AllPartitions).
 	KindDelete
 )
 

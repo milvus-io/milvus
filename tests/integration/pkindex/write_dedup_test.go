@@ -321,6 +321,65 @@ func (s *WriteDedupSuite) TestDuplicateInsertErrorAndUpsertPruning() {
 	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
 }
 
+// TestAllPartitionsDeleteImmediateReinsert verifies back-to-back
+// Insert -> default Delete (no partition_name, AllPartitionsID) -> immediate Insert
+// without waiting for observe/flush, as well as pre-WAL filtering of absent keys.
+func (s *WriteDedupSuite) TestAllPartitionsDeleteImmediateReinsert() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestWriteDedupAllPartDelete" + funcutil.GenRandomStr()
+	s.createAndLoadCollectionWithShards(ctx, collectionName, 1, []string{"p1", "p2"})
+
+	// 1. Seed [1..5] in p1 (tag=1) and [6..10] in p2 (tag=2).
+	s.insertToPartition(ctx, collectionName, "p1", 1, 5, 1)
+	s.insertToPartition(ctx, collectionName, "p2", 6, 5, 2)
+	s.Equal(int64(10), s.queryCount(ctx, collectionName))
+
+	// 2. Back-to-back default Delete (AllPartitions) -> immediate Insert across both partitions
+	//    without any wait or flush (exercises in-flight KindDelete shadowing prior writes).
+	s.deleteFromPartition(ctx, collectionName, "", []int64{1, 2, 6})
+	resp, err := s.rawInsertPKs(ctx, collectionName, "p2", []int64{1, 2, 6}, 10)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	s.Equal(int64(10), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{1: 10, 2: 10, 6: 10}, s.queryTags(ctx, collectionName, []int64{1, 2, 6}))
+
+	// 3. Repeated tight Insert -> default Delete -> immediate Insert cycles on the same PK.
+	for round := int64(1); round <= 10; round++ {
+		if round == 1 {
+			resp, err = s.rawInsertPKs(ctx, collectionName, "p1", []int64{77}, round)
+			s.Require().NoError(err)
+			s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+		}
+		s.deleteFromPartition(ctx, collectionName, "", []int64{77})
+		resp, err = s.rawInsertPKs(ctx, collectionName, "p1", []int64{77}, round+100)
+		s.Require().NoError(err)
+		s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	}
+	s.Equal(map[int64]int64{77: 110}, s.queryTags(ctx, collectionName, []int64{77}))
+
+	// 4. Flush so keys are persisted in the engine, then back-to-back default Delete -> immediate Insert.
+	s.flush(ctx, collectionName)
+	s.deleteFromPartition(ctx, collectionName, "", []int64{3, 8})
+	resp, err = s.rawInsertPKs(ctx, collectionName, "p1", []int64{3, 8}, 20)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	s.Equal(map[int64]int64{3: 20, 8: 20}, s.queryTags(ctx, collectionName, []int64{3, 8}))
+
+	// 5. Pre-WAL filtering for AllPartitions Delete:
+	//    - All-absent keys emit 0 WAL delete rows.
+	//    - Mixed existing [4, 9] + absent [9001, 9002] emit only 2 WAL delete rows.
+	delBefore := s.totalWALDeleteRows()
+	s.deleteFromPartition(ctx, collectionName, "", []int64{9001, 9002})
+	s.Equal(delBefore, s.totalWALDeleteRows(), "0-match AllPartitions delete must emit zero WAL delete rows")
+
+	delBefore = s.totalWALDeleteRows()
+	s.deleteFromPartition(ctx, collectionName, "", []int64{4, 9001, 9, 9002})
+	s.Equal(delBefore+2, s.totalWALDeleteRows(), "partial-match AllPartitions delete must emit WAL delete rows only for existing PKs")
+	s.Equal(int64(9), s.queryCount(ctx, collectionName))
+}
+
 // TestTTLMutualExclusion verifies Phase-1 mutual exclusion between KV(unique=true)
 // primary key index and collection TTL (collection.ttl.seconds > 0 / ttl_field).
 func (s *WriteDedupSuite) TestTTLMutualExclusion() {
