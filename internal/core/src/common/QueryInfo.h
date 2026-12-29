@@ -23,7 +23,7 @@
 
 #include "StructElementOffsets.h"
 #include "common/Tracer.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "nlohmann/json.hpp"
 
 // SearchInfo is the execution layer's aggregate. Vector callers project its

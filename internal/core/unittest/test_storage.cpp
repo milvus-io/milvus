@@ -40,6 +40,7 @@
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/common_type_c.h"
 #include "common/type_c.h"
 #include "gtest/gtest.h"

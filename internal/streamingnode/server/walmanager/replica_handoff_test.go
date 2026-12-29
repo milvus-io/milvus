@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -47,7 +48,7 @@ func (w *handoffTestWAL) WaitThrough(context.Context, uint64) error {
 	panic("unexpected catch-up")
 }
 
-func (w *handoffTestWAL) Promote(_ context.Context, _ types.PChannelInfo, _ func(context.Context) error) (wal.WAL, error) {
+func (w *handoffTestWAL) Promote(_ context.Context, _ types.PChannelInfo, _ func(context.Context, message.WALName) error) (wal.WAL, error) {
 	panic("unexpected promotion")
 }
 
@@ -189,8 +190,8 @@ func TestHandoffSuccessorRetriesSealWithoutNewTimeTick(t *testing.T) {
 			}
 			return nil
 		}).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
-			if err := activate(ctx); err != nil {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
+			if err := activate(ctx, message.WALNameTest); err != nil {
 				return nil, err
 			}
 			return writer, nil
@@ -233,9 +234,9 @@ func TestHandoffForcedRecoveryWithOverlappingWriterAdvertisements(t *testing.T) 
 				seal := mockey.Mock((*clientmanager.WALReplicaClient).Seal).Return(sealResult).Build()
 				reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
 				var promotions int
-				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
 					promotions++
-					if err := activate(ctx); err != nil {
+					if err := activate(ctx, message.WALNameTest); err != nil {
 						return nil, err
 					}
 					return writer, nil
@@ -360,9 +361,9 @@ func TestFailoverWaitsForUnreachableWriterSession(t *testing.T) {
 			<-ctx.Done()
 			return 0, ctx.Err()
 		}).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
 			require.True(t, time.Now().Before(*r.handoff.deadline.Load()))
-			err := activate(ctx)
+			err := activate(ctx, message.WALNameTest)
 			require.False(t, time.Now().Before(*r.handoff.deadline.Load()))
 			return writer, err
 		}).Build()
@@ -426,7 +427,7 @@ func TestWriterTakeoverGrace(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, start, time.Now()) // read-side recovery may start immediately
 				time.Sleep(tc.prepare)
-				err = h.activate(ctx)
+				err = h.activate(ctx, message.WALNameTest)
 				if tc.cancel {
 					require.ErrorIs(t, err, context.Canceled)
 					require.Equal(t, time.Second, time.Since(start))
@@ -445,7 +446,7 @@ func TestWriterTakeoverGrace(t *testing.T) {
 				start = time.Now()
 				h, err = c.writerHandoff(ctx, r, want)
 				require.NoError(t, err)
-				require.NoError(t, h.activate(ctx))
+				require.NoError(t, h.activate(ctx, message.WALNameTest))
 				require.Equal(t, start, time.Now())
 			})
 		})
@@ -508,8 +509,8 @@ func TestHandoffLeaseReplaced(t *testing.T) {
 				}).Build()
 				h := &writerHandoff{control: control, target: want, source: writerRegistration{node: 1, lease: 7}}
 				reader, writer := &handoffTestWAL{}, &handoffTestWAL{}
-				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
-					require.NoError(t, activate(ctx))
+				mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, _ types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
+					require.NoError(t, activate(ctx, message.WALNameTest))
 					require.False(t, time.Now().Before(*h.deadline.Load()))
 					return writer, nil
 				}).Build()
@@ -611,4 +612,135 @@ func TestHandoffDiscoveryFailures(t *testing.T) {
 	c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) { return nil, context.Canceled }
 	_, err = c.writerHandoff(ctx, r, want)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWriterTakeoverGraceByBackend(t *testing.T) {
+	paramtable.Init()
+	grace := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+	old := grace.SwapTempValue("5s")
+	defer grace.SwapTempValue(old)
+	for _, tc := range []struct {
+		name    string
+		backend message.WALName
+		mode    string
+		skip    bool
+	}{
+		{"exclusive", message.WALNamePulsar, "exclusive", true},
+		{"fencing", message.WALNamePulsar, "exclusiveWithFencing", true},
+		{"fallback", message.WALNamePulsar, "unrecognized", true},
+		{"shared", message.WALNamePulsar, "shared", false},
+		{"kafka", message.WALNameKafka, "exclusive", false},
+		{"rocksmq", message.WALNameRocksmq, "exclusive", false},
+		{"woodpecker", message.WALNameWoodpecker, "exclusive", false},
+		{"test", message.WALNameTest, "exclusive", false},
+		{"cold", message.WALNameUnknown, "exclusive", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := &paramtable.Get().PulsarCfg.ProducerAccessMode
+			prev := mode.SwapTempValue(tc.mode)
+			defer mode.SwapTempValue(prev)
+			synctest.Test(t, func(t *testing.T) {
+				c := newTestSuccessor(t)
+				term := int64(7)
+				sessions := map[string]*sessionutil.Session{"target": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}}}
+				c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) { return sessions, 1, nil }
+				want := types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: 8, AccessMode: types.AccessModeRW}
+				h, err := c.writerHandoff(t.Context(), &localReplica{}, want)
+				require.NoError(t, err)
+				start := time.Now()
+				require.NoError(t, h.activate(t.Context(), tc.backend))
+				if !tc.skip {
+					require.Equal(t, 5*time.Second, time.Since(start))
+					return
+				}
+				sessions["old"] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 10, WriterTerm: &term}}}}
+				err = h.activate(t.Context(), tc.backend)
+				require.Error(t, err)
+				require.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+				c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
+					return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: 9}, nil
+				}
+				err = h.activate(t.Context(), tc.backend)
+				require.Error(t, err)
+				require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNMATCHED_CHANNEL_TERM, status.AsStreamingError(err).Code)
+				require.Equal(t, start, time.Now())
+			})
+		})
+	}
+}
+
+func TestPromotionCanceledBeforeActivation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	reader := &handoffTestWAL{}
+	h := &writerHandoff{control: newTestSuccessor(t)}
+	got, err := h.promote(ctx, reader)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Same(t, reader, got)
+}
+
+func TestTakeoverRechecksLocalWriter(t *testing.T) {
+	c := newTestSuccessor(t)
+	target := replicaTarget{channel: types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: 8, AccessMode: types.AccessModeRW}}
+	r := &localReplica{id: 20}
+	term := int64(7)
+	s := &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 2, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 20, WriterTerm: &term}}}}
+	c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+		return map[string]*sessionutil.Session{"self": s}, 1, nil
+	}
+	// A stale local RW advertisement must not authorize a fresh cold open.
+	got, err := c.reconcile(t.Context(), "p", r, nil, target)
+	require.Nil(t, got)
+	require.Error(t, err)
+	require.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
+	reader := &replicaTestWAL{channel: types.PChannelInfo{Name: "p", WALReplicaID: 20, AccessMode: types.AccessModeRO}}
+	c.advertise = func(_ context.Context, _ string, ad *streamingpb.WALAdvertisement) error {
+		require.Nil(t, ad.WriterTerm)
+		require.Equal(t, r.id, ad.WalReplicaId)
+		return context.DeadlineExceeded
+	}
+	got, err = c.reconcile(t.Context(), "p", r, reader, target)
+	require.Same(t, reader, got)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, r.handoff)
+	c.advertise = func(context.Context, string, *streamingpb.WALAdvertisement) error { return nil }
+	got, err = c.reconcile(t.Context(), "p", r, reader, target)
+	require.Same(t, reader, got)
+	require.Error(t, err)
+	require.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+	require.Nil(t, r.handoff)
+}
+
+func TestColdTakeoverRechecksGrantAfterGrace(t *testing.T) {
+	grace := &paramtable.Get().StreamingCfg.WALBalancerNodeLostGracePeriod
+	old := grace.SwapTempValue("5s")
+	defer grace.SwapTempValue(old)
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestSuccessor(t)
+		c.opener = &replicaTestOpener{}
+		open := mockey.Mock((*replicaTestOpener).Open).Return(nil, wal.ErrReplicaCheckpointNotReady).Build()
+		defer open.UnPatch()
+		c.sessions = func(context.Context, string) (map[string]*sessionutil.Session, int64, error) {
+			return map[string]*sessionutil.Session{"self": {SessionRaw: sessionutil.SessionRaw{ServerID: 2}}}, 1, nil
+		}
+		target := replicaTarget{channel: types.PChannelInfo{Name: "p", WALReplicaID: 20, Term: 8, AccessMode: types.AccessModeRW}}
+		start := time.Now()
+		c.authority = func(context.Context, string) (*streamingpb.WALReplicaTopology, error) {
+			term := int64(8)
+			if time.Since(start) >= time.Second {
+				term++
+			}
+			return &streamingpb.WALReplicaTopology{WriterReplicaId: 20, WriterTerm: term}, nil
+		}
+		r := &localReplica{id: 20}
+		for range 2 {
+			got, err := c.reconcile(t.Context(), "p", r, nil, target)
+			require.Error(t, err)
+			require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNMATCHED_CHANNEL_TERM, status.AsStreamingError(err).Code)
+			require.Nil(t, got)
+			require.Equal(t, 5*time.Second, time.Since(start))
+			require.Equal(t, 1, open.Times(), "only the temporary reader was opened")
+		}
+	})
 }

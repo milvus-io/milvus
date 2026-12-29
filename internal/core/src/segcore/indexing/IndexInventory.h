@@ -29,7 +29,7 @@
 #include <folly/synchronization/DistributedMutex.h>
 
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/IIndex.h"
 #include "segcore/indexing/FieldIndexCapability.h"
 #include "index/contracts/query/IIndexReaderBase.h"
@@ -45,6 +45,7 @@ class IndexInventory {
         DataType value_type;
         index::ReaderCaps caps;
         index::IndexPtr index;
+        bool incompatible_json_projection_validity{false};
     };
 
     using Factory = std::function<ResolvedData(milvus::OpContext*)>;

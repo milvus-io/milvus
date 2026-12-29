@@ -59,6 +59,15 @@ func AppendSearchFields(dst, src []*schemapb.FieldData, row int64, indices ...in
 	return size
 }
 
+// SearchFieldsSize returns the total user-visible field payload bytes in
+// fields, excluding the temporary searchHitRefFieldID marker column if present.
+func SearchFieldsSize(fields []*schemapb.FieldData) int64 {
+	if len(fields) > 0 && fields[len(fields)-1].GetFieldId() == searchHitRefFieldID {
+		fields = fields[:len(fields)-1]
+	}
+	return typeutil.CalcFieldDataPayloadSize(fields...)
+}
+
 type searchHitRef struct {
 	locations *internalpb.SearchHitLocations
 	row       int64

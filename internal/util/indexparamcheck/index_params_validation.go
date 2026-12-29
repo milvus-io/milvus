@@ -350,10 +350,12 @@ func expandJSONIndexParams(input string) (map[string]string, error) {
 
 // ExpandIndexParams flattens user-provided index extra params into a plain map,
 // expanding the legacy JSON-encoded common.ParamsKey entry, and rejecting
-// duplicated keys. Same convention as proxy's createIndexTask.parseIndexParams.
+// duplicated keys. Top-level keys take precedence over entries inside
+// common.ParamsKey regardless of KeyValuePair slice order.
 func ExpandIndexParams(extraParams []*commonpb.KeyValuePair) (map[string]string, error) {
 	indexParamsMap := make(map[string]string, len(extraParams))
 	keys := typeutil.NewSet[string]()
+	var nestedParams map[string]string
 	for _, kv := range extraParams {
 		if keys.Contain(kv.GetKey()) {
 			return nil, merr.WrapErrParameterInvalidMsg("duplicated index param (key=%s) (value=%s) found", kv.GetKey(), kv.GetValue())
@@ -364,11 +366,14 @@ func ExpandIndexParams(extraParams []*commonpb.KeyValuePair) (map[string]string,
 			if err != nil {
 				return nil, err
 			}
-			for k, v := range params {
-				indexParamsMap[k] = v
-			}
+			nestedParams = params
 		} else {
 			indexParamsMap[kv.GetKey()] = kv.GetValue()
+		}
+	}
+	for k, v := range nestedParams {
+		if _, exists := indexParamsMap[k]; !exists {
+			indexParamsMap[k] = v
 		}
 	}
 	return indexParamsMap, nil

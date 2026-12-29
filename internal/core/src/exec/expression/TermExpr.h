@@ -23,6 +23,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/Element.h"

@@ -16,7 +16,11 @@ package native
 
 /*
 #cgo pkg-config: milvus-storage
+#include <stddef.h>
 #include "milvus-storage/ffi_c.h"
+// Ensure this cgo package compiles against the post-milvus-storage#929
+// LoonManifest layout (LoonDeltaLogs/LoonStatsLog size fields shift lob_files/indexes).
+typedef char loon_manifest_stats_abi_check[(offsetof(LoonStatsLog, memory_sizes) > 0) ? 1 : -1];
 */
 import "C"
 

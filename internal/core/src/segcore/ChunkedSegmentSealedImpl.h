@@ -57,6 +57,7 @@
 #include "common/SystemProperty.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
@@ -1023,6 +1024,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     static TakeContext
     BuildTakeContext(const int64_t* offsets, int64_t size);
 
+    struct TextLobReadContext {
+        const std::string* lob_base_path;
+        bool needs_key_retriever;
+    };
+
     // Converts a combined Arrow array into a proto DataArray using
     // result_mapping for reorder.  Returns nullptr on unsupported type.
     static std::unique_ptr<DataArray>
@@ -1032,7 +1038,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::vector<int64_t>& result_mapping,
         int64_t size,
         const std::vector<std::string>* dynamic_field_names = nullptr,
-        const std::string* text_lob_path = nullptr);
+        std::optional<TextLobReadContext> text_lob = std::nullopt);
 
     // Calls reader_->take() with timing. Returns the table on success,
     // or nullptr on failure (logs a warning). Checks op_ctx for cancellation
@@ -1581,7 +1587,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const RuntimeResourceState>& runtime,
         const ColumnInterface::TakeResult& take,
         google::protobuf::RepeatedPtrField<std::string>* dst,
-        bool* validity) const;
+        bool* validity,
+        bool needs_key_retriever) const;
 
     static std::unique_ptr<DataArray>
     fill_with_empty(const FieldMeta& field_meta,

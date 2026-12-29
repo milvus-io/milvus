@@ -1661,6 +1661,16 @@ def test_list_empty_result_and_cancel_unknown_id(rest, single_proxy_id):
     assert canceled["canceled"] == canceled["undetermined"] == [], canceled
 
 
+def invalid_request_id_span(ids):
+    start = 1  # Skip the opening bracket.
+    for item in ids:
+        end = start + len(encode_payload(item))
+        if not isinstance(item, str):
+            return start, end
+        start = end + 1  # Skip the comma.
+    pytest.fail("Expected a non-string request ID")
+
+
 def assert_binding_error(result, invalid_field, payload):
     assert result["code"] == 1801, result
     # Some JSON decoders give a generic error. If they name a field, it must be the one under test.
@@ -1673,20 +1683,24 @@ def assert_binding_error(result, invalid_field, payload):
     mismatch = re.search(r"Mismatch type (\S+) with value", result["message"])
     if mismatch:
         value = payload[invalid_field]
-        expected_type = "int64" if invalid_field == "minElapsedMs" else "string"
         if invalid_field == "requestIds" and not isinstance(value, list):
-            expected_type = "[]string"
-        assert mismatch[1] == expected_type, (invalid_field, result)
+            # The requestIds decoder uses []*string to detect null elements.
+            assert mismatch[1] in ("[]string", "[]*string"), (invalid_field, result)
+        else:
+            expected_type = "int64" if invalid_field == "minElapsedMs" else "string"
+            assert mismatch[1] == expected_type, (invalid_field, result)
         position = re.search(r"at index (\d+):", result["message"])
         if position:
             key = f'"{invalid_field}":'
-            start = encode_payload(payload).index(key) + len(key)
-            end = start + len(encode_payload(value))
-            if isinstance(value, list):
-                # Exclude both brackets when checking an array element.
-                start += 1
-                end -= 1
-            assert start <= int(position[1]) < end, (invalid_field, result)
+            field_start = encode_payload(payload).index(key) + len(key)
+            # Sonic can report offsets in the full request or in requestIds decoded on its own.
+            bases = (field_start, 0) if invalid_field == "requestIds" else (field_start,)
+            if invalid_field == "requestIds" and isinstance(value, list):
+                start, end = invalid_request_id_span(value)
+            else:
+                start, end = 0, len(encode_payload(value))
+            index = int(position[1])
+            assert any(start <= index - base < end for base in bases), (invalid_field, result)
 
 
 @pytest.mark.tags(CaseLabel.L1)

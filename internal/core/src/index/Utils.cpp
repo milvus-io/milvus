@@ -36,6 +36,7 @@
 #include "common/Utils.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
+#include "knowhere/binaryset.h"
 #include "storage/Util.h"
 
 namespace milvus::index {

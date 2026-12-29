@@ -276,6 +276,31 @@ func TestManifestV3RejectsLOBObjects(t *testing.T) {
 	require.Nil(t, objects, "LOB data must not be silently omitted from the inventory")
 }
 
+func TestManifestV3AcceptsSummaryAndEmptyVOEGroup(t *testing.T) {
+	const v10Extra = `{"name":"voe_group","type":{"type":"array","items":{"type":"record","name":"VoeGroup","fields":[{"name":"group_id","type":"long"}]}}},` +
+		`{"name":"summary","type":{"type":"record","name":"ManifestSummary","fields":[` +
+		`{"name":"file_size","type":"long"},{"name":"memory_size","type":"long"},` +
+		`{"name":"file_size_missing_mask","type":"int"},{"name":"memory_size_missing_mask","type":"int"}]}},`
+	anchor := `"name":"Manifest","fields":[`
+	schema := strings.Replace(manifestV3TestSchema, anchor, anchor+v10Extra, 1)
+	record := manifestV3Fixture()
+	record["voe_group"] = []any{}
+	record["summary"] = map[string]any{
+		"file_size":                int64(1024),
+		"memory_size":              int64(2048),
+		"file_size_missing_mask":   int32(0),
+		"memory_size_missing_mask": int32(0),
+	}
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.NoError(t, err)
+	require.Len(t, objects, 4)
+
+	record["voe_group"] = []any{map[string]any{"group_id": int64(1)}}
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected VOE objects in manifest")
+	require.Nil(t, objects)
+}
+
 func TestManifestV3RejectsIncompleteAndMalformedObjects(t *testing.T) {
 	for _, test := range []struct {
 		name   string

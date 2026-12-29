@@ -19,8 +19,8 @@
 
 #include "Plan.h"
 #include "PlanNode.h"
+#include "common/AlignedVector.h"
 #include "common/EasyAssert.h"
-#include "common/Json.h"
 #include "common/Consts.h"
 #include "common/Schema.h"
 #include "common/Utils.h"

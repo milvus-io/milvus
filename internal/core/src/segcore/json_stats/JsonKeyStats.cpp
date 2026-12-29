@@ -95,6 +95,7 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/StatusToErrorCode.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 

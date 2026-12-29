@@ -16,6 +16,7 @@
 #include "common/protobuf_utils.h"
 #include "gtest/gtest.h"
 #include "segcore/json_stats/utils.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 

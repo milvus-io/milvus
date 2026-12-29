@@ -30,6 +30,7 @@
 #include "common/FieldDataInterface.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
 #include "exec/expression/ExprBatchTestUtils.h"

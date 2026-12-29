@@ -34,6 +34,7 @@
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/storage_test_utils.h"
+#include "common/TypesPlanPb.h"
 
 namespace {
 

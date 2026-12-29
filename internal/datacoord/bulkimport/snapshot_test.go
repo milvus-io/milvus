@@ -1636,7 +1636,7 @@ func TestPrepareSnapshotImportOptions_Encryption(t *testing.T) {
 		{name: "encrypted requires key", ezID: "10", errMessage: "requires ezk"},
 		{name: "encrypted rejects malformed key", ezID: "10", ezk: "not-base64", errMessage: "invalid ezk"},
 		{name: "encrypted rejects mismatched key", ezID: "10", ezk: SnapshotImportTestEZK(11), errMessage: "source requires zone 10"},
-		{name: "encrypted text remains unsupported", ezID: "10", ezk: SnapshotImportTestEZK(10), text: true, errMessage: "TEXT/LOB"},
+		{name: "encrypted text keeps matching key", ezID: "10", ezk: SnapshotImportTestEZK(10), text: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := SnapshotImportTestSchema()
@@ -1927,7 +1927,7 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 		assert.Equal(t, "not-base64", ezk, "normalization must not mutate caller-owned options")
 	})
 
-	t.Run("encrypted text source is unsupported", func(t *testing.T) {
+	t.Run("encrypted text source is accepted with matching key", func(t *testing.T) {
 		snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
 		textField := &schemapb.FieldSchema{
 			FieldID: 102, Name: "body", DataType: schemapb.DataType_Text,
@@ -1945,7 +1945,7 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 		options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{
 			Key: importutilv2.EZK, Value: SnapshotImportTestEZK(10),
 		})
-		_, _, _, err := expandSnapshotImportFiles(
+		files, normalized, _, err := expandSnapshotImportFiles(
 			ctx,
 			nil,
 			cm,
@@ -1954,8 +1954,9 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 			options,
 			&datapb.SnapshotMetadata{},
 		)
-		assert.ErrorIs(t, err, merr.ErrOperationNotSupported)
-		assert.ErrorContains(t, err, "TEXT/LOB")
+		require.NoError(t, err)
+		require.Len(t, files, 2)
+		assert.Equal(t, options, normalized)
 	})
 
 	tests := []struct {

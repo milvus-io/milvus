@@ -38,6 +38,7 @@
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INgramReader.h"
 #include "pb/plan.pb.h"
+#include "plan/PlanNode.h"
 #include "query/PlanNode.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/indexing/FieldIndexCapability.h"
