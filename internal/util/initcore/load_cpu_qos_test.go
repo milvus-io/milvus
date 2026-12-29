@@ -18,12 +18,12 @@ package initcore
 import (
 	"testing"
 
-	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/sessionutil/labels"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestLoadCPUQoSRole(t *testing.T) {
-	label := sessionutil.NewServerLabel(typeutil.QueryNodeRole, sessionutil.LabelStreamingNodeEmbeddedQueryNode)
+	label := labels.NewServerLabel(typeutil.QueryNodeRole, labels.LabelStreamingNodeEmbeddedQueryNode)
 	t.Setenv(label, "1")
 	if useQueryNodeLoadCPUQoS(typeutil.MixtureRole, true) {
 		t.Fatal("embedded QueryNode should skip CPU QoS")

@@ -168,7 +168,7 @@ bool
 Prepare(Groups& groups,
         const Policy& policy,
         std::atomic_flag& finished,
-        const std::shared_future<void>& gate) {
+        const detail::ProbeGate& gate) {
     std::ifstream membership("/proc/thread-self/cgroup");
     std::string line;
     while (std::getline(membership, line)) {
@@ -234,10 +234,16 @@ Prepare(Groups& groups,
             }
         }
     }
+    if (gate) {
+        gate(detail::SetupStage::BeforeChanges);
+    }
     if (finished.test()) {
         return false;
     }
     if (create) {
+        if (gate) {
+            gate(detail::SetupStage::ChangingHierarchy);
+        }
         created = fs::create_directory(load);
         if (!created || !Write(load / "cgroup.type", "threaded")) {
             return false;
@@ -285,11 +291,14 @@ Prepare(Groups& groups,
     if (finished.test()) {
         return false;
     }
+    if (gate) {
+        gate(detail::SetupStage::StartingProbe);
+    }
     bool moved = false;
     std::thread probe([&] {
         if (!finished.test() && Move(groups.load_threads)) {
-            if (gate.valid()) {
-                gate.wait();
+            if (gate) {
+                gate(detail::SetupStage::InChild);
             }
             moved = Move(groups.parent_threads);
         }
@@ -334,8 +343,7 @@ EnableLoadCPUQoS(std::string_view policy) noexcept {
 }
 
 bool
-detail::EnableWithProbeGate(std::string_view policy,
-                            std::shared_future<void> gate) noexcept {
+detail::EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept {
 #ifdef __linux__
     try {
         Policy parsed{};

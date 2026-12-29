@@ -22,6 +22,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <filesystem>
@@ -79,7 +80,8 @@ TEST(LoadCPUQoSTest, Placement) {
     }
     const auto parent = Membership();
     ASSERT_FALSE(parent.empty());
-    if (std::string_view(mode) == "timeout") {
+    const bool early = std::string_view(mode) == "early-timeout";
+    if (early || std::string_view(mode) == "timeout") {
         const auto root = "/sys/fs/cgroup" + parent.substr(3);
         const auto leaf = root + "/milvus-load";
         const bool reused = std::filesystem::exists(leaf);
@@ -101,15 +103,30 @@ TEST(LoadCPUQoSTest, Placement) {
         ASSERT_GE(fd, 0);
         auto close_fd = folly::makeGuard([fd] { close(fd); });
         std::promise<void> resume;
-        EXPECT_FALSE(
-            detail::EnableWithProbeGate(std::string("cpu.weight=") + requested,
-                                        resume.get_future().share()));
+        using Stage = detail::SetupStage;
+        const auto stop = early ? Stage::BeforeChanges : Stage::InChild;
+        auto last = std::make_shared<std::atomic<int>>(-1);
+        EXPECT_FALSE(detail::EnableWithProbeGate(
+            std::string("cpu.weight=") + requested,
+            [last, stop, wait = resume.get_future().share()](
+                Stage stage) noexcept {
+                last->store(static_cast<int>(stage));
+                if (stage == stop) {
+                    wait.wait();
+                }
+            }));
+        EXPECT_EQ(last->load(), static_cast<int>(stop));
         EXPECT_FALSE(LoadCPUQoSEnabled());
         EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
         EXPECT_EQ(errno, EWOULDBLOCK);
-        std::string tid;
-        EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
-        EXPECT_NE(read_weight(), requested);
+        if (early) {
+            EXPECT_EQ(std::filesystem::exists(leaf), reused);
+            EXPECT_EQ(controllers(), before);
+        } else {
+            std::string tid;
+            EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
+            EXPECT_NE(read_weight(), requested);
+        }
         resume.set_value();
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -119,6 +136,7 @@ TEST(LoadCPUQoSTest, Placement) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_EQ(std::filesystem::exists(leaf), reused);
+        EXPECT_EQ(last->load(), static_cast<int>(stop));
         if (reused) {
             EXPECT_EQ(read_weight(), previous);
         }
