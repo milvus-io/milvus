@@ -1208,7 +1208,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
 
         self.drop_collection(client, collection_name)
 
-    @pytest.mark.tags(CaseLabel.L3, "vectorless")
+    @pytest.mark.tags(CaseLabel.L1)
     def test_add_bm25_function_field_backfill_nullable_input(self):
         """
         TC-08: Historical nullable BM25 input backfill.
@@ -2034,7 +2034,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
 
         self.drop_collection(client, collection_name)
 
-    @pytest.mark.tags(CaseLabel.L3, "vectorless")
+    @pytest.mark.tags(CaseLabel.L1)
     def test_add_bm25_function_field_to_collection_without_vector(self):
         """
         target: add a BM25 function field to a collection that has no vector field
@@ -3903,7 +3903,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
         self.drop_collection(client, restored_collection_name)
         self.drop_collection(client, collection_name)
 
-    @pytest.mark.tags(CaseLabel.L3, "vectorless")
+    @pytest.mark.tags(CaseLabel.L1)
     def test_add_bm25_function_field_on_backfilled_varchar_input(self):
         """
         target: verify BM25 add_function_field whose input VARCHAR was itself added after
