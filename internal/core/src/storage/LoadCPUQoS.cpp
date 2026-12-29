@@ -211,11 +211,24 @@ Prepare(Groups& groups,
     bool enabled_cpu = false;
     const auto control = root / "cgroup.subtree_control";
     auto rollback = folly::makeGuard([&] {
-        if (created && rmdir(load.c_str()) != 0) {
-            const auto error = errno;
-            LOG_WARN("Cannot remove load cgroup {} during rollback (errno {})",
-                     load.c_str(),
-                     error);
+        // join() may return before the exiting probe leaves the child.
+        // Keep the parent lock until removal succeeds or retries run out.
+        if (created) {
+            for (int retry = 0; rmdir(load.c_str()) != 0; ++retry) {
+                const auto error = errno;
+                if (error == ENOENT) {
+                    break;
+                }
+                if (error != EBUSY || retry == 10) {
+                    LOG_WARN(
+                        "Cannot remove load cgroup {} during rollback (errno "
+                        "{})",
+                        load.c_str(),
+                        error);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
         if (enabled_cpu && !Write(control, "-cpu")) {
             const auto error = errno;
@@ -372,6 +385,9 @@ detail::EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept {
                     std::future_status::ready &&
                 !finished->test_and_set()) {
                 supervisor.detach();
+                LOG_WARN(
+                    "Load CPU QoS setup timed out after 5 seconds. Cleanup may "
+                    "temporarily retain the parent cgroup lock.");
                 return false;
             }
             supervisor.join();

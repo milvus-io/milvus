@@ -62,6 +62,7 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                 storage::BindLoadWorker(milvus::PriorityForLoad(priority),
                                         runtime_priority),
                 [&] {
+                    storage::ThrowIfCancelled(token, "open packed index");
                     auto input =
                         manager.OpenInputStream(files.front(), is_index_file);
                     AssertInfo(input != nullptr, "Failed to open packed index");

@@ -130,6 +130,7 @@ OpenIndexSource(const IndexLoadRequest& request,
             storage::BindLoadWorker(pool_priority,
                                     *operation.ctx.runtime_load_priority),
             [&] {
+                storage::ThrowIfCancelled(token, "open packed index");
                 auto input =
                     manager.OpenInputStream(files.paths.front(), is_index_file);
                 AssertInfo(input != nullptr, "Failed to open packed index");

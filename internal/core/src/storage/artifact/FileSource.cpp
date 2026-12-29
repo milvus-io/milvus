@@ -888,15 +888,20 @@ class V1RemoteSource::Impl {
             co_return known->second;
         std::vector<LegacyIndexFile> files;
         files.reserve(Paths(name).size());
+        folly::Executor::KeepAlive<> worker;
         for (const auto& path : Paths(name)) {
             ThrowIfCancelled(token, "V1/V2 inspect");
             auto found = file_infos.find(path);
             if (found == file_infos.end()) {
+                if (!worker) {
+                    worker =
+                        BindLoadWorker(PriorityForLoad(scheduling_priority),
+                                       scheduling_priority);
+                }
                 auto info = co_await folly::coro::co_withCancellation(
                     folly::CancellationToken{},
                     folly::coro::co_withExecutor(
-                        BindLoadWorker(PriorityForLoad(scheduling_priority),
-                                       scheduling_priority),
+                        worker.copy(),
                         InspectLegacyIndexFileSyncAsync(context.chunkManagerPtr,
                                                         context.fs,
                                                         path,

@@ -24,6 +24,8 @@
 #include <array>
 #include <cstdlib>
 #include "storage/LoadCPUQoS.h"
+#include "segcore/json_stats/BsonInvertedIndexTranslator.h"
+#include "storage/AsyncLoadExecutor.h"
 #include <atomic>
 #include <thread>
 #include "storage/LocalChunkManager.h"
@@ -416,6 +418,44 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
     std::atomic<size_t> size_calls{0};
     std::function<void(const std::string&)> after_read;
 };
+
+TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!policy) {
+        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    }
+    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    const auto readers = storage::GetQueryReadWorkerLimit();
+    ASSERT_GT(readers, 0);
+    class FailingManager final : public storage::LocalChunkManager {
+     public:
+        using LocalChunkManager::LocalChunkManager;
+        uint64_t
+        Size(const std::string&) override {
+            ++calls;
+            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+                "SEGC_QREAD_"));
+            throw std::bad_alloc();
+        }
+        std::atomic<size_t> calls{0};
+    };
+    auto manager = std::make_shared<FailingManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    context_.use_async_load = false;
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < readers * 3; ++i) {
+        paths.push_back("postings_" + std::to_string(i));
+    }
+    // Each slice fails at its first size lookup. No second batch may start.
+    segcore::BsonInvertedIndexTranslator translator(
+        {false, 3, 100, 4096, paths, 0, "disable", ""}, context_);
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    EXPECT_THROW(translator.get_cells(&query, {0}), std::bad_alloc);
+    EXPECT_GT(manager->calls.load(), 0);
+    EXPECT_LE(manager->calls.load(), readers);
+}
 
 TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
     const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");

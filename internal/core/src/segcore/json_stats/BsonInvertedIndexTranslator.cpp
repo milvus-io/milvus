@@ -203,7 +203,8 @@ BsonInvertedIndexTranslator::get_cells_async(
                     storage::V1SourceLayout::DiskFiles);
             }
         }
-        source->SetLoadContext(priority, load_ctx.ctx.cancellation_token);
+        source->SetLoadContext(*load_ctx.ctx.runtime_load_priority,
+                               load_ctx.ctx.cancellation_token);
         std::unique_ptr<index::BsonInvertedIndex> index;
         auto create = [&] {
             index = std::make_unique<index::BsonInvertedIndex>(
