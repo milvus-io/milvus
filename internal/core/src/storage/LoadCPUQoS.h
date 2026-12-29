@@ -39,6 +39,20 @@ enum class SetupStage {
 using ProbeGate = std::function<void(SetupStage)>;
 bool
 EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept;
+
+// Pool construction starts long-lived sampler threads that inherit the
+// creator's cgroup. Only the first lookup needs this scope.
+class ScopedPoolInitialization {
+ public:
+    ScopedPoolInitialization() noexcept;
+    ~ScopedPoolInitialization();
+    ScopedPoolInitialization(const ScopedPoolInitialization&) = delete;
+    ScopedPoolInitialization&
+    operator=(const ScopedPoolInitialization&) = delete;
+
+ private:
+    bool restore_ = false;
+};
 }  // namespace detail
 
 bool

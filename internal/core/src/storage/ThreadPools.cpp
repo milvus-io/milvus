@@ -14,6 +14,7 @@
 //
 
 #include "ThreadPools.h"
+#include "storage/LoadCPUQoS.h"
 
 #include <math.h>
 #include <atomic>
@@ -71,6 +72,16 @@ ThreadPools::ShutDown() {
 
 ThreadPool&
 ThreadPools::GetThreadPool(milvus::ThreadPoolPriority priority) {
+    {
+        std::shared_lock lock(mutex_);
+        if (auto it = thread_pool_map.find(priority);
+            it != thread_pool_map.end()) {
+            return *it->second;
+        }
+    }
+    // Restore placement after releasing the registry lock. Another thread
+    // can win the race between the shared lookup and the exclusive lock.
+    storage::detail::ScopedPoolInitialization placement;
     std::unique_lock<std::shared_mutex> lock(mutex_);
     auto iter = thread_pool_map.find(priority);
     if (iter != thread_pool_map.end()) {

@@ -224,6 +224,13 @@ TEST(LoadCPUQoSTest, Placement) {
         {
             ScopedLoadTask retry;
             EXPECT_EQ(Membership(), child);
+            {
+                detail::ScopedPoolInitialization placement;
+                EXPECT_EQ(Membership(), parent);
+                std::thread sampler([&] { EXPECT_EQ(Membership(), parent); });
+                sampler.join();
+            }
+            EXPECT_EQ(Membership(), child);
             // A writer born in this task inherits the child. Force its
             // initial move to fail and verify the first callback retries.
             FileWriteWorkerPool writer;
