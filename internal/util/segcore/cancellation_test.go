@@ -18,6 +18,7 @@ package segcore
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -46,14 +47,30 @@ func TestCancellationGuard_SourceNotNil(t *testing.T) {
 }
 
 func TestCancellationGuard_CloseIsIdempotent(t *testing.T) {
-	ctx := context.Background()
-	guard := NewCancellationGuard(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	// Close should be safe to call
-	guard.Close()
+	// Sequential repeated Close calls must not panic or double-free.
+	sequentialGuard := NewCancellationGuard(ctx)
+	sequentialGuard.Close()
+	sequentialGuard.Close()
 
-	// Note: Calling Close() twice would cause a panic due to closing
-	// a closed channel, so we only test single close here
+	// Concurrent goroutines racing on the initial Close must serialize cleanly
+	// and release the underlying C handle exactly once.
+	concurrentGuard := NewCancellationGuard(ctx)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			concurrentGuard.Close()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	concurrentGuard.Close()
 }
 
 func TestCancellationGuard_ContextCancellation(t *testing.T) {
@@ -148,10 +165,60 @@ func TestCancellationGuard_CancelledContext(t *testing.T) {
 	cancel()
 
 	guard := NewCancellationGuard(ctx)
-
-	// Give the goroutine time to process
-	time.Sleep(10 * time.Millisecond)
+	assert.NotNil(t, guard.Source())
 
 	// Should still be able to close properly
 	guard.Close()
+}
+
+func TestCancellationGuard_NilContext(t *testing.T) {
+	//nolint:staticcheck // intentionally testing nil context safety
+	guard := NewCancellationGuard(nil)
+	assert.NotNil(t, guard)
+	assert.NotNil(t, guard.Source())
+	guard.Close()
+}
+
+func TestCancellationGuard_ConcurrentCancelAndClose(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		guard := NewCancellationGuard(ctx)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			cancel()
+		}()
+		go func() {
+			defer wg.Done()
+			guard.Close()
+		}()
+		wg.Wait()
+	}
+}
+
+func TestCancellationGuard_NoGoroutineSpawnOnUncanceledPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Warm up one guard and let runtime background goroutines settle.
+	warmup := NewCancellationGuard(ctx)
+	warmup.Close()
+	runtime.GC()
+	before := runtime.NumGoroutine()
+
+	const numGuards = 64
+	guards := make([]*CancellationGuard, numGuards)
+	for i := 0; i < numGuards; i++ {
+		guards[i] = NewCancellationGuard(ctx)
+	}
+	during := runtime.NumGoroutine()
+	for _, g := range guards {
+		g.Close()
+	}
+
+	// Unlike the previous per-guard watcher goroutine design (which added +64
+	// live goroutines while guards were open), context.AfterFunc adds zero.
+	assert.Less(t, during-before, numGuards/4)
 }
