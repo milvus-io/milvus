@@ -61,6 +61,7 @@ struct LoadOrder {
     uint64_t sequence{0};
 };
 
+// Returns a snapshot of the scheduling weights in Urgent, High, Low order.
 [[nodiscard]] std::array<size_t, 3>
 GetLoadSchedulingWeights();
 
