@@ -140,8 +140,9 @@ TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
     ChunkTranslator translator(
         kSegmentID,
         (*schema)[field],
-        FieldDataInfo(field.get(), 16, TestMmapPath),
-        {{info.insert_files.front(), 16, info.memory_sizes.front()}},
+        FieldDataInfo(field.get(), 16 * 6, TestMmapPath),
+        std::vector<ChunkTranslator::FileInfo>(
+            6, {info.insert_files.front(), 16, info.memory_sizes.front()}),
         GetParam(),
         true,
         proto::common::LoadPriority::HIGH,
@@ -159,7 +160,7 @@ TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
     });
     OpContext query;
     query.runtime_load_priority = LoadSchedulingPriority::Urgent;
-    const std::vector<cachinglayer::cid_t> cids{0};
+    const std::vector<cachinglayer::cid_t> cids{5, 1, 3, 0, 4, 2};
     std::future<size_t> operation;
     auto cleanup = folly::makeGuard([&] {
         release.set_value();
@@ -169,11 +170,15 @@ TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
               std::future_status::ready);
     operation = std::async(std::launch::async, [&] {
         auto cells = translator.get_cells(&query, cids);
-        return static_cast<size_t>(cells.at(0).second->RowNums());
+        for (size_t i = 0; i < cells.size(); ++i) {
+            EXPECT_EQ(cells[i].first, cids.at(i));
+            EXPECT_EQ(cells[i].second->RowNums(), 16);
+        }
+        return cells.size();
     });
     ASSERT_EQ(operation.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
-    EXPECT_EQ(operation.get(), 16);
+    EXPECT_EQ(operation.get(), cids.size());
 }
 
 INSTANTIATE_TEST_SUITE_P(ChunkTranslator,

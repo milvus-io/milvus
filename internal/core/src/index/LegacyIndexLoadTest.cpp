@@ -425,11 +425,10 @@ TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
+    milvus::InitCpuNum(2);
     ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
     const auto readers = storage::GetQueryReadWorkerLimit();
-    if (readers < 2) {
-        GTEST_SKIP() << "Out-of-order completion needs two readers";
-    }
+    ASSERT_EQ(readers, 2);
     auto manager = std::make_shared<CountingLegacyChunkManager>(
         context_.chunkManagerPtr->GetRootPath());
     context_.chunkManagerPtr = manager;
@@ -480,6 +479,7 @@ TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
+    milvus::InitCpuNum(2);
     ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_GT(readers, 0);
@@ -518,6 +518,7 @@ TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
+    milvus::InitCpuNum(2);
     ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
     auto membership = [] {
         std::ifstream groups("/proc/thread-self/cgroup");

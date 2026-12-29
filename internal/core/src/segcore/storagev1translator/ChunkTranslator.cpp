@@ -25,7 +25,7 @@
 #include "segcore/Utils.h"
 #include "storage/LoadContext.h"
 #include "storage/LoadScheduling.h"
-#include "storage/ForegroundReadWindow.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/ThreadPools.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
@@ -193,32 +193,36 @@ ChunkTranslator::get_cells_async(
                    .GetRemoteChunkManager();
     auto worker = storage::BindLoadWorker(PriorityForLoad(runtime_priority),
                                           runtime_priority);
-    storage::ForegroundReadWindow window(runtime_priority);
+    // Consume in CID order and bound completed but unconverted codecs as
+    // well as outstanding reads. Keep the original fan-out for background I/O.
+    const auto readers = runtime_priority == LoadSchedulingPriority::Urgent
+                             ? storage::GetQueryReadWorkerLimit()
+                             : 0;
+    const auto initial = readers ? std::min(readers, cids.size()) : cids.size();
     std::vector<folly::SemiFuture<std::unique_ptr<storage::DataCodec>>> futures;
     futures.reserve(cids.size());
+    auto submit = [&] {
+        const auto cid = cids[futures.size()];
+        futures.emplace_back(
+            folly::via(worker.copy(),
+                       [manager = rcm.get(),
+                        file = file_infos_[cid].file_path,
+                        token = ctx->cancellation_token] {
+                           return storage::DownloadAndDeserialize(
+                               manager, false, std::nullopt, file, token);
+                       })
+                .semi());
+    };
     std::exception_ptr first_error;
     try {
-        for (const auto cid : cids) {
-            if (window.Enabled() && !(co_await window.Acquire())) {
-                break;
-            }
+        while (futures.size() < initial) {
             if (ctx->cancellation_token.isCancellationRequested()) {
                 CheckCancellation(ctx,
                                   segment_id_,
                                   field_id_,
                                   "ChunkTranslator::get_cells()");
             }
-            futures.emplace_back(
-                folly::via(worker.copy(),
-                           [permit = window.TakePermit(),
-                            manager = rcm.get(),
-                            file = file_infos_[cid].file_path,
-                            token = ctx->cancellation_token]() mutable {
-                               auto release = std::move(permit).Start();
-                               return storage::DownloadAndDeserialize(
-                                   manager, false, std::nullopt, file, token);
-                           })
-                    .semi());
+            submit();
         }
     } catch (...) {
         first_error = std::current_exception();
@@ -233,6 +237,9 @@ ChunkTranslator::get_cells_async(
             }
             CheckCancellation(
                 ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
+            if (futures.size() < cids.size()) {
+                submit();
+            }
             const auto cid = cids[i];
             auto reader = codec->GetReader();
             auto arrays = read_single_column_batches(reader->reader);
