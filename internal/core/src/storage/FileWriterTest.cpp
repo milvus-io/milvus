@@ -1540,15 +1540,26 @@ TEST_F(FileWriterTest, ShrinkingLocalFileIOPoolDrainsQueuedTasks) {
         });
     }
 
-    auto configure =
-        std::async(std::launch::async, [&pool]() { pool.Configure(1); });
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    limiter.Configure(100000, 4096, 4096, 1, 1, 1);
+    auto configure = std::async(std::launch::async, [] {
+        return InitDiskFileWriterConfig(
+            {"buffered", 64, 1, {100000, 4096, 4096, -1, -1, -1}});
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (limiter.IsLimited(io::Priority::LOW) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_FALSE(limiter.IsLimited(io::Priority::LOW));
     EXPECT_EQ(configure.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
 
     release_tasks_promise->set_value();
     tasks_released = true;
     release_guard.dismiss();
-    configure.get();
+    EXPECT_EQ(configure.get().error_code, 0);
+    EXPECT_EQ(pool.GetWorkerCount(), 1);
     for (auto& future : queued) {
         EXPECT_NO_THROW(future.get());
     }

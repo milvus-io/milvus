@@ -164,8 +164,10 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             rate_config.max_burst_bps);
         auto& pool = milvus::storage::LocalFileIOPool::GetInstance();
         const auto workers = c_disk_write_config.nr_threads;
-        // Starting workers can fail. Stopping them drains writes at the active rate.
-        if (workers > 0)
+        // Grow first because starting workers can fail. Shrinking can block
+        // on writes that need to observe the new rate.
+        const bool growing = workers > static_cast<int>(pool.GetWorkerCount());
+        if (growing)
             pool.Configure(workers);
         using milvus::storage::FileWriter;
         const auto buffer_kib =
@@ -180,7 +182,7 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             c_disk_write_config.rate_limiter_config.high_priority_ratio,
             c_disk_write_config.rate_limiter_config.middle_priority_ratio,
             c_disk_write_config.rate_limiter_config.low_priority_ratio);
-        if (workers <= 0)
+        if (!growing)
             pool.Configure(workers);
         return milvus::SuccessCStatus();
     }
