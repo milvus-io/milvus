@@ -1100,11 +1100,9 @@ func TestStructArrayTextMatchGrowingCommitWindow(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// 2 reader goroutines hammering NOT MATCH_ANY concurrently during rapid inserts
-	for r := 0; r < 2; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for !stop.Load() {
+	for range 2 {
+		wg.Go(func() {
+			for !stop.Load() && ctx.Err() == nil {
 				rs, err := mc.Query(ctx, client.NewQueryOption(collName).
 					WithFilter(`NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "targetword"))`).
 					WithOutputFields("pk").WithConsistencyLevel(entity.ClStrong))
@@ -1119,8 +1117,13 @@ func TestStructArrayTextMatchGrowingCommitWindow(t *testing.T) {
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
-		}()
+		})
 	}
+	stopAndWait := sync.OnceFunc(func() {
+		stop.Store(true)
+		wg.Wait()
+	})
+	defer stopAndWait()
 
 	const totalRows = 120
 	expectedPKs := make([]int64, 0, totalRows)
@@ -1138,8 +1141,7 @@ func TestStructArrayTextMatchGrowingCommitWindow(t *testing.T) {
 			}}))
 		common.CheckErr(t, err, true)
 	}
-	stop.Store(true)
-	wg.Wait()
+	stopAndWait()
 
 	require.Equal(t, int64(0), concurrentReadErrs.Load(), "concurrent NOT MATCH_ANY reads must not fail")
 	require.Greater(t, concurrentReadsOK.Load(), int64(0), "must execute at least one successful concurrent NOT MATCH_ANY query overlapping inserts")
@@ -3781,10 +3783,8 @@ func TestStructArrayTextMatchProbe_GrowingConcurrentDeleteUpsertPartialUpdate(t 
 	var readOK atomic.Int64
 	stopReaders := make(chan struct{})
 	var wg sync.WaitGroup
-	for r := 0; r < 3; r++ {
-		wg.Add(1)
-		go func(rid int) {
-			defer wg.Done()
+	for rid := range 3 {
+		wg.Go(func() {
 			exprs := []string{
 				`MATCH_ANY(reviews, TEXT_MATCH($[body], "growing"))`,
 				`NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "updated"))`,
@@ -3792,6 +3792,8 @@ func TestStructArrayTextMatchProbe_GrowingConcurrentDeleteUpsertPartialUpdate(t 
 			}
 			for {
 				select {
+				case <-ctx.Done():
+					return
 				case <-stopReaders:
 					return
 				default:
@@ -3805,8 +3807,13 @@ func TestStructArrayTextMatchProbe_GrowingConcurrentDeleteUpsertPartialUpdate(t 
 					}
 				}
 			}
-		}(r)
+		})
 	}
+	stopAndWait := sync.OnceFunc(func() {
+		close(stopReaders)
+		wg.Wait()
+	})
+	defer stopAndWait()
 
 	// Delete pk=1000..1031 (32 growing PKs) and pk=0..15 (16 sealed PKs)
 	_, err = mc.Delete(ctx, client.NewDeleteOption(collName).WithExpr(`(pk >= 1000 && pk <= 1031) || (pk >= 0 && pk <= 15)`))
@@ -3856,8 +3863,7 @@ func TestStructArrayTextMatchProbe_GrowingConcurrentDeleteUpsertPartialUpdate(t 
 		WithStructArrayColumn("reviews", ss, dupStructs))
 	common.CheckErr(t, err, true)
 
-	close(stopReaders)
-	wg.Wait()
+	stopAndWait()
 	require.Zero(t, readErrs.Load(), "concurrent growing reads must have ZERO errors")
 	require.Greater(t, readOK.Load(), int64(0), "must complete concurrent reads")
 
