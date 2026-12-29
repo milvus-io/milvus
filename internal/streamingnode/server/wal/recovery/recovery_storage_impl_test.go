@@ -880,7 +880,6 @@ func TestRebuildLegacySegmentSnapshotUsesDataCoordDurableState(t *testing.T) {
 		Bm25Statslogs:  []*datapb.FieldBinlog{bm25Binlog},
 		Deltalogs:      []*datapb.FieldBinlog{deltaBinlog},
 		Stats:          statistics,
-		ManifestPath:   "manifest-path",
 	}
 
 	snapshot, err := rebuildLegacySegmentSnapshot(legacy, durable, 0)
@@ -896,23 +895,70 @@ func TestRebuildLegacySegmentSnapshotUsesDataCoordDurableState(t *testing.T) {
 	assert.Equal(t, uint64(1000), snapshot.GetStat().GetMaxRows())
 	assert.Equal(t, datapb.SegmentLevel_L1, snapshot.GetStat().GetLevel())
 	assert.Equal(t, int64(2), snapshot.GetStorageVersion())
-	storage := snapshot.GetPersistedStorage()
-	require.Len(t, storage.GetBinlogs(), 1)
-	assert.Equal(t, uint64(10), storage.GetBinlogs()[0].GetFromTimeTick())
-	assert.Equal(t, uint64(50), storage.GetBinlogs()[0].GetToTimeTick())
-	assert.True(t, proto.Equal(insertBinlog, storage.GetBinlogs()[0].GetFieldBinlog()[0]))
-	assert.True(t, proto.Equal(statsBinlog, storage.GetBinlogs()[0].GetStatsBinlog()[0]))
-	assert.True(t, proto.Equal(bm25Binlog, storage.GetBinlogs()[0].GetBm25Binlog()[0]))
-	assert.True(t, proto.Equal(deltaBinlog, storage.GetDeltaBinlog()[0]))
-	assert.True(t, proto.Equal(statistics, storage.GetStatistics()))
-	assert.Equal(t, "manifest-path", storage.GetManifestPath())
+	v2 := snapshot.GetPersistedStorage().GetV2()
+	require.Len(t, v2.GetBinlogs(), 1)
+	require.True(t, proto.Equal(insertBinlog, v2.Binlogs[0]))
+	require.True(t, proto.Equal(statsBinlog, v2.Statslogs[0]))
+	require.True(t, proto.Equal(bm25Binlog, v2.Bm25Statslogs[0]))
+	require.True(t, proto.Equal(deltaBinlog, v2.Deltalogs[0]))
 
+	durable.StorageVersion = 3
+	durable.ManifestPath = "manifest-path"
+	insertBinlog.ChildFields = []int64{101, 100}
+	insertBinlog.Format = "vortex"
+	snapshot, err = rebuildLegacySegmentSnapshot(legacy, durable, 0)
+	require.NoError(t, err)
+	require.Nil(t, snapshot.GetPersistedStorage().GetV2())
+	v3 := snapshot.GetPersistedStorage().GetV3()
+	require.Equal(t, "manifest-path", v3.GetManifestPath())
+	require.Len(t, v3.ColumnGroups, 1)
+	require.True(t, proto.Equal(statistics, v3.Statistics))
+	insertBinlog.ChildFields[0] = 999
 	insertBinlog.Binlogs[0].LogID = 99
 	deltaBinlog.Binlogs[0].LogID = 99
 	statistics.InsertBinlogSize = 999
-	assert.Equal(t, int64(11), storage.GetBinlogs()[0].GetFieldBinlog()[0].GetBinlogs()[0].GetLogID())
-	assert.Equal(t, int64(14), storage.GetDeltaBinlog()[0].GetBinlogs()[0].GetLogID())
-	assert.Equal(t, int64(456), storage.GetStatistics().GetInsertBinlogSize())
+	require.EqualValues(t, 11, v2.Binlogs[0].Binlogs[0].LogID)
+	require.EqualValues(t, 14, v2.Deltalogs[0].Binlogs[0].LogID)
+	require.EqualValues(t, 456, v3.Statistics.InsertBinlogSize)
+	require.True(t, proto.Equal(&streamingpb.ColumnGroupSplit{GroupId: 100, FieldIds: []int64{101, 100}, Format: "vortex"}, v3.ColumnGroups[0]))
+}
+
+func TestLegacyV3MigrationRequiresCompleteColumnGroups(t *testing.T) {
+	first := &datapb.FieldBinlog{FieldID: 7, ChildFields: []int64{101, 100}, Format: "parquet"}
+	second := &datapb.FieldBinlog{FieldID: 8, ChildFields: []int64{102}, Format: "vortex"}
+	for _, tc := range []struct {
+		name    string
+		binlogs []*datapb.FieldBinlog
+	}{
+		{"no binlogs", nil},
+		{"missing format", []*datapb.FieldBinlog{{FieldID: 7, ChildFields: first.ChildFields}}},
+		{"blank format", []*datapb.FieldBinlog{first, {FieldID: 8, ChildFields: second.ChildFields, Format: " \t "}}},
+		{"partial layout", []*datapb.FieldBinlog{first, {FieldID: 8, Format: "vortex"}}},
+		{"nil entry", []*datapb.FieldBinlog{first, nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &datapb.SegmentInfo{
+				ManifestPath: "manifest", Stats: &datapb.Statistics{InsertBinlogCount: 2}, Binlogs: tc.binlogs,
+			}
+			persisted, err := legacyPersistedStorage(info)
+			require.NoError(t, err)
+			v3 := persisted.GetV3()
+			require.Equal(t, info.ManifestPath, v3.GetManifestPath())
+			require.True(t, proto.Equal(info.Stats, v3.GetStatistics()))
+			require.Nil(t, v3.GetColumnGroups(), "allow manifest recovery on the next write")
+		})
+	}
+
+	info := &datapb.SegmentInfo{ManifestPath: "manifest", Binlogs: []*datapb.FieldBinlog{first, second}}
+	persisted, err := legacyPersistedStorage(info)
+	require.NoError(t, err)
+	groups := persisted.GetV3().GetColumnGroups()
+	require.Len(t, groups, len(info.Binlogs))
+	for i, field := range info.Binlogs {
+		require.Equal(t, field.FieldID, groups[i].GroupId)
+		require.Equal(t, field.ChildFields, groups[i].FieldIds)
+		require.Equal(t, field.Format, groups[i].Format)
+	}
 }
 
 func TestRebuildLegacySegmentSnapshotTombstonesDurableTerminalSegment(t *testing.T) {

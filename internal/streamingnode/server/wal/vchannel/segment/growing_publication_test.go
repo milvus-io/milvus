@@ -30,13 +30,9 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	var writtenStorage *streamingpb.L1SegmentPersistedStorage
 	write := mockey.Mock((*growingBulkPackWriter).FlushInsertBuffer).To(func(_ *growingBulkPackWriter, _ context.Context, pack *flushPack) (*flushResult, error) {
 		writes++
-		writtenStorage = &streamingpb.L1SegmentPersistedStorage{
-			Binlogs: []*streamingpb.L1SegmentBinLogs{{
-				FromTimeTick: pack.FromTimeTick, ToTimeTick: pack.ToTimeTick,
-				FieldBinlog: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "insert"}}}},
-			}},
-			Statistics: &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
-		}
+		writtenStorage = testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "insert", FieldNullCounts: map[int64]int64{100: 1}}}}},
+		})
 		return &flushResult{PersistedStorage: writtenStorage}, nil
 	}).Build()
 	t.Cleanup(func() { write.UnPatch() })
@@ -75,23 +71,22 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	observe(20, &later)
 	require.Error(t, view.FlushInsertChunk(ctx, through))
 	require.False(t, first)
-	require.Empty(t, view.meta.GetPersistedStorage().GetBinlogs())
-	require.Empty(t, view.durableMeta.GetPersistedStorage().GetBinlogs())
+	require.Empty(t, view.meta.GetPersistedStorage().GetV2().GetBinlogs())
+	require.Empty(t, view.durableMeta.GetPersistedStorage().GetV2().GetBinlogs())
 	require.Equal(t, uint64(5), view.durableMeta.GetCheckpointTimeTick())
 	require.Nil(t, view.ConsumeDirtyAndGetSnapshot(), "failed publication must not expose a durable checkpoint")
 	fail = false
 	require.NoError(t, view.FlushInsertChunk(ctx, through))
 	require.Equal(t, 1, writes, "RPC retry must reuse the written pack")
-	liveStorage, durableStorage := view.meta.PersistedStorage, view.durableMeta.PersistedStorage
+	liveStorage, durableStorage := view.meta.PersistedStorage.GetV2(), view.durableMeta.PersistedStorage.GetV2()
 	require.NotSame(t, liveStorage, durableStorage)
 	require.Len(t, liveStorage.Binlogs, 1, "successful retry appends each batch once")
 	require.Len(t, durableStorage.Binlogs, 1)
 	require.Same(t, liveStorage.Binlogs[0], durableStorage.Binlogs[0])
-	require.Same(t, liveStorage.Statistics, durableStorage.Statistics)
-	writtenStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].LogPath = "changed by writer"
-	writtenStorage.Statistics.NullCounts[100] = 99
-	require.Equal(t, "insert", liveStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].GetLogPath())
-	require.Equal(t, int64(1), durableStorage.Statistics.GetNullCounts()[100])
+	writtenStorage.GetV2().Binlogs[0].Binlogs[0].LogPath = "changed by writer"
+	writtenStorage.GetV2().Binlogs[0].Binlogs[0].FieldNullCounts[100] = 99
+	require.Equal(t, "insert", liveStorage.Binlogs[0].Binlogs[0].GetLogPath())
+	require.EqualValues(t, 1, durableStorage.Binlogs[0].Binlogs[0].FieldNullCounts[100])
 	require.True(t, first)
 	require.False(t, later)
 	require.Len(t, requests, 2)
@@ -103,7 +98,7 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	snapshot := view.ConsumeDirtyAndGetSnapshot()
 	require.Equal(t, uint64(10), snapshot.GetCheckpointTimeTick())
 	require.Equal(t, uint64(3), snapshot.GetStat().GetModifiedRows())
-	require.Len(t, snapshot.GetPersistedStorage().GetBinlogs(), 1)
+	require.Len(t, snapshot.GetPersistedStorage().GetV2().GetBinlogs(), 1)
 	require.Len(t, requests[1].GetStartPositions(), 1)
 	start := requests[1].GetStartPositions()[0].GetStartPosition()
 	require.Equal(t, uint64(10), start.GetTimestamp(), "first Insert, not CreateSegment")
@@ -136,11 +131,12 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	view.mu.Unlock()
 	require.NoError(t, view.FlushInsertChunk(ctx, through))
 	require.True(t, completed)
-	require.Len(t, recovered.meta.PersistedStorage.Binlogs, 2)
-	for i, binlog := range recovered.meta.PersistedStorage.Binlogs {
-		require.Same(t, binlog, recovered.durableMeta.PersistedStorage.Binlogs[i], "restored and newly flushed entries stay shared")
-	}
-	require.Same(t, recovered.meta.PersistedStorage.Statistics, recovered.durableMeta.PersistedStorage.Statistics)
+	fields := recovered.meta.PersistedStorage.GetV2().Binlogs
+	require.Len(t, fields, 1)
+	require.Len(t, fields[0].Binlogs, 2)
+	require.Same(t, fields[0], recovered.durableMeta.PersistedStorage.GetV2().Binlogs[0])
+	require.Len(t, requests[3].Field2BinlogPaths, 1)
+	require.EqualValues(t, 2, requests[3].Stats.NullCounts[100])
 	require.Empty(t, requests[3].GetStartPositions())
 	require.Equal(t, uint64(20), requests[3].GetCheckPoints()[0].GetPosition().GetTimestamp())
 	require.Equal(t, adaptor.MustGetMQWrapperIDFromMessage(rmq.NewRmqID(20)).Serialize(), requests[3].GetCheckPoints()[0].GetPosition().GetMsgID())

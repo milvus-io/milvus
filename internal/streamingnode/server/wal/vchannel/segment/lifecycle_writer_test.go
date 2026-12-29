@@ -44,9 +44,9 @@ func newCommitL1SegmentTestMeta() *streamingpb.SegmentAssignmentMeta {
 		SegmentId:    1,
 		Vchannel:     "v1",
 		Stat:         &streamingpb.SegmentAssignmentStat{},
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+		PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{
 			ManifestPath: "manifest",
-		},
+		}),
 	}
 }
 

@@ -1,6 +1,7 @@
 package growingruntime
 
 import (
+	"context"
 	"math"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -35,48 +37,70 @@ import (
 )
 
 func TestLoadInfoFromVisibleSegmentUsesPersistedRowCount(t *testing.T) {
-	manifest := packed.MarshalManifestPath("test/segment", 2)
-	visible := walview.VisibleSegment{
-		SegmentID:   10,
-		PartitionID: 20,
-		Assignment: &streamingpb.SegmentAssignmentMeta{
-			CollectionId: 30,
-			Vchannel:     "v1",
-			Stat: &streamingpb.SegmentAssignmentStat{
-				ModifiedRows: 1_000,
-			},
+	v2 := &streamingpb.L1SegmentPersistedStorageV2{
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100}, {LogID: 2, EntriesNum: 50}, {LogID: 3, EntriesNum: 80}}},
+			{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 4, EntriesNum: 150}}},
 		},
+		Statslogs:     []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 2}}}},
+		Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 5}}}},
+	}
+	visible := walview.VisibleSegment{
+		SegmentID: 10, PartitionID: 20,
+		Assignment: &streamingpb.SegmentAssignmentMeta{CollectionId: 30, Vchannel: "v1", Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000}},
+		Data:       walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}}},
+	}
+	before := proto.CloneOf(v2)
+	info, err := loadInfoFromVisibleSegment(visible)
+	require.NoError(t, err)
+	require.EqualValues(t, 230, info.NumOfRows)
+	require.EqualValues(t, storage.StorageV2, info.StorageVersion)
+	for _, tc := range []struct {
+		kind  storage.BinlogType
+		field *datapb.FieldBinlog
+	}{
+		{storage.InsertBinlog, info.BinlogPaths[0]},
+		{storage.InsertBinlog, info.BinlogPaths[1]},
+		{storage.StatsBinlog, info.Statslogs[0]},
+		{storage.BM25Binlog, info.Bm25Logs[0]},
+	} {
+		for _, b := range tc.field.Binlogs {
+			path, err := binlog.BuildLogPath(tc.kind, 30, 20, 10, tc.field.FieldID, b.LogID)
+			require.NoError(t, err)
+			require.Equal(t, path, b.LogPath)
+		}
+	}
+	require.True(t, proto.Equal(before, v2))
+	visible.Assignment.StorageVersion = storage.StorageV2
+	v2.Binlogs = nil
+	info, err = loadInfoFromVisibleSegment(visible)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, info.NumOfRows)
+	require.EqualValues(t, storage.StorageV2, info.StorageVersion)
+	require.True(t, proto.Equal(before.Statslogs[0], v2.Statslogs[0]))
+}
+
+func TestLoadInfoFromVisibleSegmentUsesDurableAssignmentStats(t *testing.T) {
+	visible := walview.VisibleSegment{
+		Assignment: &streamingpb.SegmentAssignmentMeta{Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000}},
 		Data: walview.SegmentSnapshotData{
 			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-				ManifestPath: manifest,
-				Binlogs: []*streamingpb.L1SegmentBinLogs{
-					{
-						FieldBinlog: []*datapb.FieldBinlog{
-							{FieldID: 0, Binlogs: []*datapb.Binlog{{EntriesNum: 100}, {EntriesNum: 50}}},
-							{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 150}}},
-						},
-					},
-					{
-						FieldBinlog: []*datapb.FieldBinlog{
-							{FieldID: 0, Binlogs: []*datapb.Binlog{{EntriesNum: 80}}},
-							{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 80}}},
-						},
-					},
-				},
+				Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: "manifest"}},
 			},
 		},
 	}
-
-	loadInfo := loadInfoFromVisibleSegment(visible)
-	require.Equal(t, int64(230), loadInfo.GetNumOfRows())
-	require.Equal(t, manifest, loadInfo.GetManifestPath())
-	require.EqualValues(t, storage.StorageV3, loadInfo.GetStorageVersion())
-}
-
-// Snapshot assignment stats cover only durable data after recovery-storage extraction.
-func TestLoadInfoFromVisibleSegmentUsesDurableAssignmentStats(t *testing.T) {
-	visible := walview.VisibleSegment{Assignment: &streamingpb.SegmentAssignmentMeta{CheckpointTimeTick: 100, Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 1000}}, Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: "manifest"}}}
-	require.Equal(t, int64(1000), loadInfoFromVisibleSegment(visible).GetNumOfRows())
+	info, err := loadInfoFromVisibleSegment(visible)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, info.NumOfRows)
+	require.EqualValues(t, storage.StorageV3, info.StorageVersion)
+	require.Equal(t, "manifest", info.ManifestPath)
+	require.Empty(t, info.BinlogPaths)
+	require.Empty(t, info.Statslogs)
+	require.Empty(t, info.Bm25Logs)
+	visible.Data.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{}
+	info, err = loadInfoFromVisibleSegment(visible)
+	require.NoError(t, err)
+	require.Nil(t, info)
 }
 
 func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
@@ -189,12 +213,12 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: uint64(tc.rows)},
 				},
 				Data: walview.SegmentSnapshotData{
-					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{
 						ManifestPath: tc.path,
 						Statistics: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{
 							Version: 1, RowCount: int64(tc.rows), Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 999}},
 						}},
-					},
+					}}},
 					InsertMessages: []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 1000, checkpoint)},
 				},
 			}
@@ -264,7 +288,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 					Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 2},
 				},
 				Data: walview.SegmentSnapshotData{
-					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: tc.path},
+					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: tc.path}}},
 					InsertMessages:   tc.wal,
 				},
 			}
@@ -372,7 +396,7 @@ func TestGrowingRecoveryMetersTextLobTotalBytes(t *testing.T) {
 				Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 2},
 			},
 			Data: walview.SegmentSnapshotData{
-				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: path},
+				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: path}}},
 				InsertMessages:   []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 2000, checkpoint)},
 			},
 		}
@@ -397,4 +421,29 @@ func TestGrowingRecoveryMetersTextLobTotalBytes(t *testing.T) {
 	usage, err = segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{legacyView}, []int64{100})
 	require.NoError(t, err)
 	require.Equal(t, expectedSizes[100], usage.GetDataBytes())
+}
+
+func TestLoadPersistedWithoutAssignment(t *testing.T) {
+	initSegcoreForRuntimeTest(t)
+	schema := &schemapb.CollectionSchema{Name: "fallback", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+	segment := newGrowingSegment(collection, 3, 2)
+	defer segment.release()
+	create := mockey.Mock(segcore.CreateCSegmentWithContext).To(func(_ context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+		require.EqualValues(t, 1, req.LoadInfo.CollectionID)
+		require.NotEmpty(t, req.LoadInfo.BinlogPaths[0].Binlogs[0].LogPath)
+		return nil, context.Canceled
+	}).Build()
+	defer create.UnPatch()
+	persisted := &streamingpb.L1SegmentPersistedStorage{}
+	visible := walview.VisibleSegment{SegmentID: 3, PartitionID: 2, Data: walview.SegmentSnapshotData{PersistedStorage: persisted}}
+	require.NoError(t, segment.loadPersisted(t.Context(), visible))
+	require.Zero(t, create.Times())
+	log := &datapb.Binlog{LogID: 10}
+	persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{log}}}}}
+	require.ErrorIs(t, segment.loadPersisted(t.Context(), visible), context.Canceled)
+	require.Equal(t, 1, create.Times())
+	require.Empty(t, log.LogPath)
 }

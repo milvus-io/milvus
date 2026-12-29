@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -58,7 +59,7 @@ func TestCurrentSplitForGrowingPackAllowsNewScalarFields(t *testing.T) {
 			meta := &streamingpb.SegmentAssignmentMeta{
 				SchemaVersion: 2, StorageVersion: storage.StorageV2,
 				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-					Binlogs: []*streamingpb.L1SegmentBinLogs{{FieldBinlog: []*datapb.FieldBinlog{
+					Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{
 						{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
 						{FieldID: 101, ChildFields: []int64{101}, Format: "parquet"},
 					}}},
@@ -134,7 +135,7 @@ func TestFlushInsertBufferStorageV2LegacySchemaRoundTrip(t *testing.T) {
 					CollectionId: collectionID, PartitionId: partitionID, SegmentId: segmentID,
 					Vchannel: "legacy_v1", SchemaVersion: schema.GetVersion(), StorageVersion: storage.StorageV2,
 					PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-						Binlogs: []*streamingpb.L1SegmentBinLogs{{FieldBinlog: []*datapb.FieldBinlog{{
+						Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{{
 							FieldID: 0, ChildFields: oldFields, Format: "parquet",
 						}}}},
 					},
@@ -149,18 +150,20 @@ func TestFlushInsertBufferStorageV2LegacySchemaRoundTrip(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			require.Len(t, result.PersistedStorage.GetBinlogs(), 1)
-			binlogs := result.PersistedStorage.GetBinlogs()[0].GetFieldBinlog()
+			binlogs := result.PersistedStorage.GetV2().GetBinlogs()
 			require.Len(t, binlogs, 1)
 			require.Equal(t, oldFields, binlogs[0].GetChildFields())
 			require.NotContains(t, binlogs[0].GetChildFields(), int64(122))
 			require.Len(t, binlogs[0].GetBinlogs(), 1)
 			log := binlogs[0].GetBinlogs()[0]
+			require.Empty(t, log.GetLogPath())
+			require.NotZero(t, log.GetLogID())
+			require.NoError(t, binlog.DecompressBinLog(storage.InsertBinlog, collectionID, partitionID, segmentID, binlogs))
 			require.FileExists(t, log.GetLogPath())
 			require.Equal(t, int64(3), log.GetEntriesNum())
 			require.Equal(t, int64(1), log.GetFieldNullCounts()[121])
-			require.NotNil(t, result.PersistedStorage.GetStatistics())
-			require.Equal(t, int64(1), result.PersistedStorage.GetStatistics().GetNullCounts()[121])
+			stats := storage.BuildStatsFromFieldBinlogs(binlogs, nil, nil, nil)
+			require.Equal(t, int64(1), stats.GetNullCounts()[121])
 
 			readSchema := schema
 			if testCase.newField != nil && !testCase.newField.GetNullable() {

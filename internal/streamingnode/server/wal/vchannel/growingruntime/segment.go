@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"sync"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -144,7 +147,7 @@ func (s *growingSegment) isFlushed() bool {
 }
 
 func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.VisibleSegment) error {
-	if s == nil || s.collection == nil {
+	if s == nil || s.collection == nil || visible.Data.PersistedStorage.GetStorage() == nil {
 		return nil
 	}
 	s.mu.Lock()
@@ -155,6 +158,13 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if s.segment != nil {
 		return nil
 	}
+	if visible.Assignment == nil {
+		visible.Assignment = &streamingpb.SegmentAssignmentMeta{CollectionId: s.collection.ID()}
+	}
+	loadInfo, err := loadInfoFromVisibleSegment(visible)
+	if err != nil {
+		return err
+	}
 	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
@@ -162,7 +172,7 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
-		LoadInfo:    loadInfoFromVisibleSegment(visible),
+		LoadInfo:    loadInfo,
 	})
 	if err != nil {
 		return err
@@ -433,57 +443,57 @@ func (s *growingSegment) prepareEncodingCollectionLocked() error {
 	return nil
 }
 
-func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.SegmentLoadInfo {
+func loadInfoFromVisibleSegment(segment walview.VisibleSegment) (*querypb.SegmentLoadInfo, error) {
 	persisted := segment.Data.PersistedStorage
-	if persisted == nil {
-		return nil
+	if persisted.GetStorage() == nil {
+		return nil, nil
 	}
-	loadInfo := &querypb.SegmentLoadInfo{
-		SegmentID:      segment.SegmentID,
-		PartitionID:    segment.PartitionID,
-		NumOfRows:      persistedRowCount(segment),
-		Level:          datapb.SegmentLevel_L1,
-		BinlogPaths:    make([]*datapb.FieldBinlog, 0),
-		Statslogs:      make([]*datapb.FieldBinlog, 0),
-		Bm25Logs:       make([]*datapb.FieldBinlog, 0),
-		ManifestPath:   persisted.GetManifestPath(),
-		StorageVersion: storage.StorageV2,
+	info := &querypb.SegmentLoadInfo{
+		SegmentID: segment.SegmentID, PartitionID: segment.PartitionID,
+		CollectionID: segment.Assignment.GetCollectionId(), InsertChannel: segment.Assignment.GetVchannel(),
+		NumOfRows: persistedRowCount(segment), Level: datapb.SegmentLevel_L1,
+		StorageVersion: segment.Assignment.GetStorageVersion(),
 	}
-	if persisted.GetManifestPath() != "" {
-		loadInfo.StorageVersion = storage.StorageV3
+	if v3 := persisted.GetV3(); v3 != nil {
+		info.StorageVersion = storage.StorageV3
+		info.ManifestPath = v3.GetManifestPath()
+		return info, nil
 	}
-	if segment.Assignment != nil {
-		loadInfo.CollectionID = segment.Assignment.GetCollectionId()
-		loadInfo.InsertChannel = segment.Assignment.GetVchannel()
+	if info.StorageVersion == 0 {
+		info.StorageVersion = storage.StorageV2
 	}
-	for _, binlogs := range persisted.GetBinlogs() {
-		loadInfo.BinlogPaths = append(loadInfo.BinlogPaths, binlogs.GetFieldBinlog()...)
-		loadInfo.Statslogs = append(loadInfo.Statslogs, binlogs.GetStatsBinlog()...)
-		loadInfo.Bm25Logs = append(loadInfo.Bm25Logs, binlogs.GetBm25Binlog()...)
+	// The WAL view may be shared by several readers. Expand only private copies.
+	v2 := persisted.GetV2()
+	info.BinlogPaths = v2.GetBinlogs()
+	info.Statslogs = v2.GetStatslogs()
+	info.Bm25Logs = v2.GetBm25Statslogs()
+	info = proto.CloneOf(info)
+	for _, logs := range []struct {
+		kind   storage.BinlogType
+		fields []*datapb.FieldBinlog
+	}{
+		{storage.InsertBinlog, info.BinlogPaths},
+		{storage.StatsBinlog, info.Statslogs},
+		{storage.BM25Binlog, info.Bm25Logs},
+	} {
+		if err := binlog.DecompressBinLog(logs.kind, info.CollectionID, info.PartitionID, info.SegmentID, logs.fields); err != nil {
+			return nil, err
+		}
 	}
-	if persisted.GetMergedStatsBinlog() != nil {
-		loadInfo.Statslogs = append(loadInfo.Statslogs, persisted.GetMergedStatsBinlog())
-	}
-	return loadInfo
+	return info, nil
 }
 
 func persistedRowCount(segment walview.VisibleSegment) int64 {
-	var total int64
-	for _, batch := range segment.Data.PersistedStorage.GetBinlogs() {
-		var batchRows int64
-		for _, field := range batch.GetFieldBinlog() {
-			var fieldRows int64
-			for _, binlog := range field.GetBinlogs() {
-				fieldRows += binlog.GetEntriesNum()
-			}
-			if fieldRows > batchRows {
-				batchRows = fieldRows
-			}
+	var rows int64
+	for _, field := range segment.Data.PersistedStorage.GetV2().GetBinlogs() {
+		var fieldRows int64
+		for _, b := range field.GetBinlogs() {
+			fieldRows += b.GetEntriesNum()
 		}
-		total += batchRows
+		rows = max(rows, fieldRows)
 	}
-	if total > 0 || segment.Assignment == nil {
-		return total
+	if rows > 0 {
+		return rows
 	}
 	return int64(segment.Assignment.GetStat().GetModifiedRows())
 }

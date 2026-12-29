@@ -15,16 +15,22 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -38,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Reconstruct each process from etcd. The failure is injected at the last
@@ -248,12 +255,12 @@ func TestLegacyMigrationReplaysRetiredOriginalSegments(t *testing.T) {
 		require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, assignments[id].GetState())
 		require.EqualValues(t, 2, assignments[id].GetRecoveryVersion())
 	}
-	require.Empty(t, assignments[1].GetPersistedStorage().GetBinlogs())
-	require.NotEmpty(t, assignments[2].GetPersistedStorage().GetBinlogs())
+	require.Empty(t, assignments[1].GetPersistedStorage().GetV2().GetBinlogs())
+	require.NotEmpty(t, assignments[2].GetPersistedStorage().GetV2().GetBinlogs())
 	require.True(t, proto.Equal(durable[2].SealedAtDataVersion, assignments[2].SealedAtDataVersion))
 	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, assignments[5].GetState())
 	require.EqualValues(t, 5, assignments[5].GetStat().GetModifiedRows())
-	require.NotEmpty(t, assignments[5].GetPersistedStorage().GetBinlogs())
+	require.NotEmpty(t, assignments[5].GetPersistedStorage().GetV2().GetBinlogs())
 	stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 3), closed: make(chan struct{})}
 	for _, id := range []int64{1, 2} {
 		stream.ch <- message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
@@ -346,4 +353,91 @@ func TestMigrationActivationDrainsSmallDelete(t *testing.T) {
 			require.Nil(t, anchor)
 		})
 	}
+}
+
+func TestLegacyPersistedStorageRejectsInvalidLogPath(t *testing.T) {
+	info := &datapb.SegmentInfo{
+		CollectionID: 1, PartitionID: 2, ID: 3, StorageVersion: storage.StorageV2,
+		Binlogs:       []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "insert/11"}}}},
+		Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: "bm25/invalid"}}}},
+	}
+	before := proto.CloneOf(info)
+	persisted, err := legacyPersistedStorage(info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Nil(t, persisted)
+	require.True(t, proto.Equal(before, info))
+}
+
+// Feed the same 3.0 LogID-only snapshot into both consumers without a
+// DataCoord round trip. Observe the native load boundary and read real BM25 data.
+func TestLegacyCompressedSnapshotFeedsGrowingAndIDF(t *testing.T) {
+	ctx := t.Context()
+	params := paramtable.Get()
+	dir := t.TempDir()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+	oldLazy := params.QueryViewCfg.IDFLazyLoadSealedStats.SwapTempValue("true")
+	defer params.QueryViewCfg.IDFLazyLoadSealedStats.SwapTempValue(oldLazy)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(dir))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	info := &datapb.SegmentInfo{
+		CollectionID: 1, PartitionID: 2, ID: 3, StorageVersion: storage.StorageV2,
+		Binlogs:       []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 11, EntriesNum: 1}}}},
+		Statslogs:     []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 12}}}},
+		Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 13}}}},
+	}
+	persisted, err := legacyPersistedStorage(info)
+	require.NoError(t, err)
+	before := proto.CloneOf(persisted)
+	schema := &schemapb.CollectionSchema{Name: "legacy_bm25", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "1024"}}},
+		{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
+	}, Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}}}}
+	view := walview.VChannelWALView{
+		CollectionID: 1, VChannel: "v1", Schema: schema,
+		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}},
+		SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{{
+			SegmentID: 3, PartitionID: 2, Assignment: &streamingpb.SegmentAssignmentMeta{CollectionId: 1, PartitionId: 2, SegmentId: 3, PersistedStorage: persisted},
+			Data: walview.SegmentSnapshotData{PersistedStorage: persisted},
+		}}},
+	}
+	path := func(kind storage.BinlogType, field, logID int64) string {
+		key, err := binlog.BuildLogPath(kind, 1, 2, 3, field, logID)
+		require.NoError(t, err)
+		return key
+	}
+	create := mockey.Mock(segcore.CreateCSegmentWithContext).To(func(_ context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+		require.Equal(t, path(storage.InsertBinlog, 100, 11), req.LoadInfo.BinlogPaths[0].Binlogs[0].LogPath)
+		require.Equal(t, path(storage.StatsBinlog, 100, 12), req.LoadInfo.Statslogs[0].Binlogs[0].LogPath)
+		require.Equal(t, path(storage.BM25Binlog, 102, 13), req.LoadInfo.Bm25Logs[0].Binlogs[0].LogPath)
+		return nil, context.Canceled
+	}).Build()
+	defer create.UnPatch()
+	growing, err := growingruntime.SnapshotBuilder{}.NewRuntime()
+	require.NoError(t, err)
+	defer growing.Close()
+	require.ErrorIs(t, growing.Prepare(ctx, view), context.Canceled)
+	require.Equal(t, 1, create.Times())
+
+	stats := storage.NewBM25Stats()
+	stats.Append(map[uint32]float32{7: 2})
+	data, err := stats.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(ctx, path(storage.BM25Binlog, 102, 13), data))
+	decode := mockey.Mock((*storage.BM25Stats).DeserializeFromReader).Build()
+	defer decode.UnPatch()
+	module, err := idf.NewFutureProvider(resource.Resource().MixCoordClient(), idf.WithChunkManager(cm)).NewRuntime()
+	require.NoError(t, err)
+	defer module.Close()
+	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, capture func(walview.VChannelWALView)) bool { capture(view); return true }
+	require.NoError(t, module.Prepare(ctx, view))
+	binding := module.(*idf.Runtime).BindView(&viewpb.QueryViewMeta{CollectionId: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}})
+	defer binding.Release()
+	require.NoError(t, binding.Prepare(ctx, nil))
+	require.Equal(t, 1, decode.Times())
+	require.True(t, proto.Equal(before, persisted))
 }

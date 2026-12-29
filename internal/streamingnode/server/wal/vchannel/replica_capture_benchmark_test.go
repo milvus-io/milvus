@@ -322,7 +322,11 @@ func (f *captureFixture) addCatalogRows(b *testing.B, id int64, name string) {
 					Level: datapb.SegmentLevel_L1, CreateSegmentTimeTick: 15 + uint64(j)*20,
 					ModifiedRows: 4096, ModifiedBinarySize: 16 << 20,
 				},
-				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: fmt.Sprintf("segments/%d/%d/%d/manifest", id, partition, sid)},
+				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+					Storage: &streamingpb.L1SegmentPersistedStorage_V3{
+						V3: &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: fmt.Sprintf("segments/%d/%d/%d/manifest", id, partition, sid)},
+					},
+				},
 			}
 			if j == 0 {
 				s.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
