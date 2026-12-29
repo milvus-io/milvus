@@ -4405,6 +4405,9 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 }
 
 func writeImportJobError(c *gin.Context, err error) {
+	// The import job handlers call the proxy with ignoreErr and end the request
+	// here, so the exact classification of the error is set here as well.
+	c.Set(ContextErrorType, merr.GetErrorType(err).String())
 	httpStatus := http.StatusOK
 	if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
 		httpStatus = http.StatusForbidden
