@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -27,6 +28,7 @@ import (
 // ModuleConfig contains the initial state and dependencies for one vchannel
 // recovery module.
 type ModuleConfig struct {
+	createdAt                  uint64 // live CreateCollection or RestoreSnapshot before VChannelMeta exists
 	QueryRetention             QueryRetention
 	QueryScheduler             nodescheduler.Scheduler
 	QueryStatsChunkManager     storage.ChunkManager
@@ -51,6 +53,7 @@ type ModuleConfig struct {
 	L0MaterializeBytes uint64
 	OnCleanup          func(*VChannelRecoveryModule)
 	OnL0Materialized   func(uint64)
+	OnFatal            func(error)
 }
 
 // VChannelRecoveryModule owns all recovery_storage state for one vchannel.
@@ -85,8 +88,9 @@ type VChannelRecoveryModule struct {
 	dirtySegments                  map[int64]*segment.SegmentView
 	cleanupSegments                map[int64]*segment.SegmentView
 
-	l0Materializer *l0materializer.WALMaterializer
-	pendingDrops   []message.RetainedImmutableMessage
+	l0Materializer  *l0materializer.L0Materializer
+	l0UpperBoundSeq uint64
+	pendingDrops    []message.RetainedImmutableMessage
 
 	segmentLifecycle  segment.Lifecycle
 	segmentPackWriter segment.PackWriter
@@ -182,16 +186,24 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 			module.cleanupSegments[id] = view
 		}
 	}
-	module.l0Materializer = l0materializer.NewWALMaterializer(l0materializer.WALConfig{
-		VChannel:               config.VChannel,
-		MaterializedTimeTick:   config.VChannelMeta.GetTransformMaterializedTimeTick(),
-		MaterializeMaxRows:     config.L0MaterializeRows,
-		MaterializeMaxBytes:    config.L0MaterializeBytes,
-		Materializer:           config.L0Materializer,
-		Runtime:                config.Runtime,
-		OnMaterialized:         module.markL0Materialized,
-		EarlierSegmentsFlushed: module.earlierSegmentsFlushed,
+	var reader walsummary.TransformReader
+	initialM := max(config.createdAt, config.VChannelMeta.GetTransformMaterializedTimeTick(), config.VChannelMeta.GetCreateCollectionTimeTick())
+	if config.SummaryManager != nil {
+		reader = config.SummaryManager
+		initialM = max(initialM, config.SummaryManager.InitialCoverageFloor())
+	}
+	module.l0Materializer = l0materializer.New(l0materializer.Config{
+		Reader:               reader,
+		VChannel:             config.VChannel,
+		MaterializedTimeTick: initialM,
+		MaterializeMaxRows:   config.L0MaterializeRows,
+		MaterializeMaxBytes:  config.L0MaterializeBytes,
+		Materializer:         config.L0Materializer,
+		Runtime:              config.Runtime,
+		OnMaterialized:       module.markL0Materialized,
+		OnFatal:              config.OnFatal,
 	})
+	module.l0Materializer.SyncMaterializeUpperBound(module.nextL0UpperBoundLocked())
 	module.initializeDataViewRetentionLocked()
 	return module, nil
 }
@@ -222,17 +234,15 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		return true, nil
 	}
 	m.mu.Lock()
-	defer func() {
-		completed := m.completeDropsLocked()
-		m.mu.Unlock()
-		releaseDropHandles(completed)
-	}()
 	if m.removed {
+		m.mu.Unlock()
 		return false, nil
 	}
 	if m.vchannelView != nil && (m.vchannelView.IsClosing() || m.vchannelView.IsTombstoned()) {
+		m.mu.Unlock()
 		return true, nil
 	}
+	var seq, upper uint64
 	switch msg.MessageType() {
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
@@ -255,9 +265,11 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		m.handleTruncateCollectionMessage(ctx, retained)
 	case message.MessageTypeCreateSegment:
 		m.handleCreateSegmentMessage(ctx, message.MustAsRetainedImmutableCreateSegmentMessageV2(retained))
+		seq, upper = m.nextL0UpperBoundLocked()
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
 		m.observeWrite(msg.TimeTick())
 		if err := m.handleInsertMessage(ctx, retained); err != nil {
+			m.mu.Unlock()
 			retained.IntoPoisoned()
 			return true, merr.Wrap(err, "dispatch insert batches")
 		}
@@ -272,15 +284,37 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
-	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {
-		return true, merr.Wrap(err, "admit L0 materialization")
-	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
 	if m.queryResources != nil {
 		m.queryResources.ObserveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
 		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
 	}
+	completed := m.completeDropsLocked()
+	m.mu.Unlock()
+	releaseDropHandles(completed)
+
+	// Submission may call markL0Materialized synchronously. Publish L before W
+	// and borrow the dispatch handle until RequestFlush takes its own clone.
+	if seq != 0 {
+		m.l0Materializer.SyncMaterializeUpperBound(seq, upper)
+	}
+	if isL0FlushMessage(msg.MessageType()) {
+		m.l0Materializer.RequestFlush(retained)
+	}
+	m.l0Materializer.ObserveMessage(msg)
 	return true, nil
+}
+
+// isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
+func isL0FlushMessage(t message.MessageType) bool {
+	switch t {
+	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
+		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
+		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *VChannelRecoveryModule) RecoverySnapshot() *moduleapi.WritePathRecoveryModuleSnapshot {
@@ -382,8 +416,8 @@ func (m *VChannelRecoveryModule) requestPersistThrough(targetTimeTick uint64, un
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.removed {
+		m.mu.Unlock()
 		return
 	}
 	for _, view := range m.segments {
@@ -393,10 +427,19 @@ func (m *VChannelRecoveryModule) requestPersistThrough(targetTimeTick uint64, un
 			view.RequestPersistThrough(targetTimeTick)
 		}
 	}
+	m.mu.Unlock()
 	if underPressure {
-		m.l0Materializer.RequestPersistThroughUnderPressure(targetTimeTick)
-	} else {
-		m.l0Materializer.RequestPersistThrough(targetTimeTick)
+		m.l0Materializer.PromoteThrough(targetTimeTick)
+	}
+}
+
+// RequestL0BacklogThrough asks for Summary consumption within the observed window.
+func (m *VChannelRecoveryModule) RequestL0BacklogThrough(through uint64) {
+	m.mu.Lock()
+	removed := m.removed
+	m.mu.Unlock()
+	if !removed {
+		m.l0Materializer.RequestBacklogThrough(through)
 	}
 }
 
@@ -592,8 +635,10 @@ func (m *VChannelRecoveryModule) markSegmentViewUpdated(segmentID int64, view *s
 		m.queryResources.TryBuildLocked(m.queryWALViewLocked)
 	}
 	completed := m.completeDropsLocked()
+	seq, upper := m.nextL0UpperBoundLocked()
 	m.mu.Unlock()
 	releaseDropHandles(completed)
+	m.l0Materializer.SyncMaterializeUpperBound(seq, upper)
 }
 
 func (m *VChannelRecoveryModule) markSegmentViewUpdatedLocked(segmentID int64, view *segment.SegmentView) {
@@ -620,17 +665,20 @@ func (m *VChannelRecoveryModule) GrowingTransformStartAfterTimeTick(publishingSe
 	return start
 }
 
-// Transform materialization through T requires final DataCoord publication of
-// every earlier L1, including other partitions and in-flight Flush RPCs.
-func (m *VChannelRecoveryModule) earlierSegmentsFlushed(through uint64) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *VChannelRecoveryModule) nextL0UpperBoundLocked() (uint64, uint64) {
+	m.l0UpperBoundSeq++
+	return m.l0UpperBoundSeq, m.l1MaterializeUpperBoundLocked()
+}
+
+// Creation itself is safe. Rows on any still-unpublished L1 arrive later.
+func (m *VChannelRecoveryModule) l1MaterializeUpperBoundLocked() uint64 {
+	upper := uint64(math.MaxUint64)
 	for _, view := range m.segments {
-		if created, pending := view.L1MaterializationBlockerTimeTick(); pending && created < through {
-			return false
+		if created, pending := view.L1MaterializationBlockerTimeTick(); pending {
+			upper = min(upper, created)
 		}
 	}
-	return true
+	return upper
 }
 
 // markL0Materialized mirrors a successfully registered L0 frontier into dirty

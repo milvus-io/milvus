@@ -27,6 +27,7 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/ThreadPools.h"
+#include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
@@ -59,8 +60,7 @@ TEST_P(ChunkTranslatorAwaitTest, DownloadYieldsAndDrainsBeforeCancellation) {
             GetParam(),
             true,
             proto::common::LoadPriority::LOW,
-            "disable",
-            MmapChunkWritebackMode::Disabled);
+            "disable");
         const std::vector<cachinglayer::cid_t> cids{0};
         std::promise<void> started;
         auto started_future = started.get_future();
@@ -287,7 +287,6 @@ TEST_P(ChunkTranslatorAwaitTest,
             true,
             proto::common::LoadPriority::LOW,
             "disable",
-            MmapChunkWritebackMode::Disabled,
             injected_cm);
 
         const cache::ResourceUsage limit{64 << 20, 64 << 20};

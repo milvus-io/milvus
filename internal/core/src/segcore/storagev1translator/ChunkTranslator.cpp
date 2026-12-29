@@ -84,7 +84,6 @@ ChunkTranslator::ChunkTranslator(
     bool mmap_populate,
     milvus::proto::common::LoadPriority load_priority,
     const std::string& warmup_policy,
-    MmapChunkWritebackMode writeback_mode,
     storage::ChunkManagerPtr rcm)
     : segment_id_(segment_id),
       field_id_(field_data_info.field_id),
@@ -108,7 +107,6 @@ ChunkTranslator::ChunkTranslator(
                 /* in_load_list*/ field_data_info.in_load_list),
             /* support_eviction */ true,
             field_data_info.shard),
-      writeback_mode_(writeback_mode),
       load_priority_(load_priority),
       rcm_(std::move(rcm)) {
     AssertInfo(!SystemProperty::Instance().IsSystem(FieldId(field_id_)),
@@ -275,8 +273,7 @@ ChunkTranslator::load_cells(OpContext* ctx,
                                      arrays,
                                      mmap_populate_,
                                      filepath.string(),
-                                     priority,
-                                     writeback_mode_);
+                                     priority);
             }
             publish(cid, std::move(chunk));
         } catch (...) {

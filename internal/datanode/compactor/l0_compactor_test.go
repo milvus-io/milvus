@@ -42,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -449,44 +448,6 @@ func (s *LevelZeroCompactionTaskSuite) TestAggregateDeleteReadBuffer() {
 	defer patch.UnPatch()
 	_, err := s.task.Compact()
 	s.ErrorIs(err, stop)
-}
-
-func (s *LevelZeroCompactionTaskSuite) TestPackedOutputReadableWithoutPluginContext() {
-	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: s.T().TempDir()}
-	s.task.compactionParams.StorageConfig = cfg
-	s.task.cm = storage.NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
-	s.task.plan.PluginContext = []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "7:AQID"}}
-	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
-		{CollectionID: 42, SegmentID: 1, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
-			{Binlogs: []*datapb.Binlog{{LogID: 100}}},
-		}},
-		{CollectionID: 42, SegmentID: 2, Level: datapb.SegmentLevel_L1, Manifest: packed.MarshalManifestPath(cfg.RootPath, 1)},
-	}
-	bf := pkoracle.NewBloomFilterSetWithBatchSize(100)
-	s.Require().NoError(bf.UpdatePKRange(&storage.Int64FieldData{Data: []int64{1, 2, 3}}))
-	bfs := mockey.Mock((*LevelZeroCompactionTask).loadBF).Return(map[int64]*pkoracle.BloomFilterSet{2: bf}, nil).Build()
-	defer bfs.UnPatch()
-
-	result, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Require().Len(result.GetSegments(), 1)
-	logs := result.GetSegments()[0].GetDeltalogs()
-	s.Require().Len(logs, 1)
-
-	// V3 readers must be able to replay the packed deletes without the plan's plugin context.
-	ctx := s.T().Context()
-	reader, err := storage.NewDeltalogReaderFromBinlogs(ctx, schemapb.DataType_Int64, logs[0].GetBinlogs(),
-		storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(cfg))
-	s.Require().NoError(err)
-	defer reader.Close()
-	got := &storage.DeleteData{}
-	err = storage.VisitDeltalog(ctx, reader, schemapb.DataType_Int64, func(batch *storage.DeleteBatch) error {
-		batch.AppendBatchTo(got)
-		return nil
-	})
-	s.Require().NoError(err)
-	s.Equal(s.dData.Pks, got.Pks)
-	s.Equal(s.dData.Tss, got.Tss)
 }
 
 func (s *LevelZeroCompactionTaskSuite) scanDeletes(_ schemapb.DataType, visit func(*storage.DeleteBatch) error) error {

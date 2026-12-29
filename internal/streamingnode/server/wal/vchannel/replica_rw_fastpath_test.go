@@ -21,7 +21,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
@@ -246,7 +245,7 @@ func TestReplicaWriterUnrecoverableSegment(t *testing.T) {
 	require.NoError(t, view.TransformLogStream.Close())
 }
 
-func TestReplicaWriterPendingAfterL0Failure(t *testing.T) {
+func TestReplicaWriterPendingAfterInsertDispatchFailure(t *testing.T) {
 	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta())
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
 	defer q.Close()
@@ -256,14 +255,14 @@ func TestReplicaWriterPendingAfterL0Failure(t *testing.T) {
 	q.buffer.Observe(batch, 33)
 	q.Observe(batch, 33)
 	require.NoError(t, observeReplicaInsert(t.Context(), writer, batch[0]))
-	defer mockey.Mock((*l0materializer.WALMaterializer).ObserveMessage).Return(io.ErrUnexpectedEOF).Build().UnPatch()
+	defer mockey.Mock(segment.BuildInsertBatches).Return(nil, io.ErrUnexpectedEOF).Build().UnPatch()
 	require.ErrorIs(t, observeReplicaInsert(t.Context(), writer, batch[1]), io.ErrUnexpectedEOF)
 	module := writer.Module("v1")
 	require.EqualValues(t, 31, writer.ObservedTimeTick())
 	require.EqualValues(t, 31, module.queryObservedTimeTick)
 	visible, ok := module.segments[1].VisibleSnapshot("v1", qviews.DataVersion{})
 	require.True(t, ok)
-	require.Equal(t, batch[:2], visible.Data.InsertMessages)
+	require.Equal(t, batch[:1], visible.Data.InsertMessages)
 
 	var view walview.VChannelWALView
 	require.NoError(t, q.capture(t.Context(), replicaTestMeta(1), func(v walview.VChannelWALView) { view = v }))

@@ -2226,9 +2226,6 @@ JsonKeyStats::LoadColumnGroup(
 
     const auto& mmap_config =
         storage::MmapManager::GetInstance().GetMmapConfig();
-    const auto writeback_mode = mmap_config.GetMmapWriteback()
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
 
     auto column_group = std::make_shared<milvus_storage::api::ColumnGroup>();
     column_group->columns = column_names;
@@ -2312,7 +2309,6 @@ JsonKeyStats::LoadColumnGroup(
             /*fallback_bytes_per_row=*/0,
             shard_,
             /*column_size_estimate=*/std::nullopt,
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =
@@ -2431,7 +2427,6 @@ JsonKeyStats::LoadColumnGroup(
             /*fallback_bytes_per_row=*/0,
             shard_,
             /*column_size_estimate=*/size_estimate,
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =

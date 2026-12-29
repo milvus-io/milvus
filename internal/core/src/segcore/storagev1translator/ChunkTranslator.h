@@ -79,7 +79,6 @@ class ChunkTranslator
                     bool mmap_populate,
                     milvus::proto::common::LoadPriority load_priority,
                     const std::string& warmup_policy,
-                    MmapChunkWritebackMode writeback_mode,
                     storage::ChunkManagerPtr rcm = nullptr);
 
     size_t
@@ -136,7 +135,6 @@ class ChunkTranslator
     CTMeta meta_;
     FieldMeta field_meta_;
     std::string mmap_dir_path_;
-    MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
     storage::ChunkManagerPtr rcm_;
