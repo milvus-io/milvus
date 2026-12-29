@@ -255,13 +255,20 @@ ValidatePackedDeltalog(CPackedReader c_packed_reader) {
             ThrowInfo(milvus::ErrorCode::DataFormatBroken,
                       "Invalid packed deltalog primary key or timestamp type");
         }
+        auto remaining = footer->num_rows();
         for (int i = 0; i < footer->num_row_groups(); ++i) {
-            if (metadata->GetRowGroupMetadata(i).row_num() !=
-                footer->RowGroup(i)->num_rows()) {
+            const auto rows = footer->RowGroup(i)->num_rows();
+            if (rows <= 0 || rows > remaining ||
+                metadata->GetRowGroupMetadata(i).row_num() != rows) {
                 ThrowInfo(milvus::ErrorCode::DataFormatBroken,
                           "Packed deltalog row count mismatch in group {}",
                           i);
             }
+            remaining -= rows;
+        }
+        if (remaining != 0) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Packed deltalog row groups do not cover all rows");
         }
         return milvus::SuccessCStatus();
     }

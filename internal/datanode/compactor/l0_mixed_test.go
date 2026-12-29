@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -124,6 +125,13 @@ func compactMixedDeltalogs(t *testing.T, pk storage.PrimaryKey, order string) {
 			target.Field2StatslogPaths = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 102}}}}
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, target)
+	}
+	// Let the first input open actual output writers before the final
+	// file fails. Staged plans defer opening them until after the scan.
+	if order == "corrupt-last" {
+		threshold := &pt.CommonCfg.WriterMemorySizeInMB
+		defer threshold.SwapTempValue(threshold.SwapTempValue("1"))
+		require.False(t, taskcost.NewBudget(plan.ReadBasisBytes).Writers(3, false).Stage)
 	}
 	task := NewLevelZeroCompactionTask(ctx, io.NewBinlogIO(cm), cm, plan, params)
 	result, err := task.Compact()

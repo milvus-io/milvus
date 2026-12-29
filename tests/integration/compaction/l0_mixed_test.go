@@ -26,13 +26,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
 )
@@ -116,7 +113,7 @@ func (s *CompactionSuite) TestL0CompactionMixedExplicitDeletes() {
 			}
 			return len(inputs) == 2
 		}, time.Minute, time.Second)
-		s.repackTestL0(ctx, inputs[1])
+		s.RepackTestL0(ctx, inputs[1])
 		insert(43, 1, 1)
 	}()
 	s.Require().Eventually(func() bool {
@@ -154,31 +151,4 @@ func (s *CompactionSuite) TestL0CompactionMixedExplicitDeletes() {
 		s.Require().NoError(merr.CheckRPCCall(res, err))
 		s.Require().Equal(check.count, res.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0], "expression %s", check.expr)
 	}
-}
-
-func (s *CompactionSuite) repackTestL0(ctx context.Context, segment *datapb.SegmentInfo) {
-	s.Require().Empty(segment.GetManifestPath())
-	s.Require().Len(segment.GetDeltalogs(), 1)
-	s.Require().Len(segment.Deltalogs[0].Binlogs, 1)
-	file := segment.Deltalogs[0].Binlogs[0]
-	cm := s.Cluster.ChunkManager
-	key := metautil.BuildDeltaLogPath(cm.RootPath(), segment.CollectionID, segment.PartitionID, segment.ID, file.LogID)
-	header, err := cm.ReadAt(ctx, key, 0, 4)
-	s.Require().NoError(err)
-	s.Require().Equal(uint32(storage.MagicNumber), common.Endian.Uint32(header))
-	const pk = schemapb.DataType_Int64
-	r, err := storage.NewDeltalogReader(ctx, pk, []string{key}, storage.WithDownloader(cm.MultiRead))
-	s.Require().NoError(err)
-	defer r.Close()
-	rec, err := r.Next()
-	s.Require().NoError(err)
-	s.Require().Equal(1, rec.Len())
-	w, err := storage.NewDeltalogWriter(ctx, segment.CollectionID, segment.PartitionID, segment.ID, file.LogID,
-		pk, key, storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(packed.CreateStorageConfig()))
-	s.Require().NoError(err)
-	s.Require().NoError(w.Write(rec))
-	s.Require().NoError(w.Close())
-	header, err = cm.ReadAt(ctx, key, 0, 4)
-	s.Require().NoError(err)
-	s.Require().Equal("PAR1", string(header))
 }
