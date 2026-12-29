@@ -191,22 +191,22 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 
 	switch req.Kind {
 	case KindPut:
-		presentIndices, err := d.decidePut(ctx, intent.write, req.PKs, req.NowTimeTick)
+		conflicts, companions, err := d.decidePut(ctx, intent.write, req.PKs, req.RejectOnConflict, req.NowTimeTick)
 		if err != nil {
 			intent.abort()
 			return nil, err
 		}
-		if req.RejectOnConflict && len(presentIndices) > 0 {
-			// Conflict rejection: release all PK locks immediately inside Decide
-			// so queued writers wake without waiting for downstream teardown.
+		if req.RejectOnConflict && len(conflicts) > 0 {
+			// Live conflict rejection: release all PK locks immediately inside
+			// Decide so queued writers wake without waiting for downstream teardown.
 			intent.abort()
-			intent.conflictIndices = presentIndices
+			intent.conflictIndices = conflicts
 			intent.rejectedConflict = true
 			return intent, nil
 		}
-		if len(presentIndices) > 0 {
-			companion := make([]PK, len(presentIndices))
-			for k, idx := range presentIndices {
+		if len(companions) > 0 {
+			companion := make([]PK, len(companions))
+			for k, idx := range companions {
 				companion[k] = req.PKs[idx]
 			}
 			intent.companionDeletePKs = companion
@@ -214,7 +214,7 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 		return intent, nil
 
 	case KindDelete:
-		matched, err := d.decideDelete(ctx, intent.write, req.PKs, req.PartitionID, req.NowTimeTick)
+		matched, err := d.decideDelete(ctx, intent.write, req.PKs, req.PartitionID)
 		if err != nil {
 			intent.abort()
 			return nil, err
@@ -258,17 +258,42 @@ func isDroppedPartition(dropped *map[int64]struct{}, partID int64) bool {
 	return ok
 }
 
-// decidePut returns the strictly ascending indices into pks that currently exist
-// (in any non-dropped partition and not expired at the conservative WAL clock).
-// Rule B: inflightSet first, then engine.
-func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK, nowTimeTick uint64) ([]int, error) {
-	states, observedTT := d.inflight.statesAhead(w, d.ttlMode, d.ttlSeconds)
+// decidePut classifies each key in pks against inflightSet first, then engine
+// (Rule B), ignoring keys in dropped partitions:
+//   - When rejectOnConflict is false (Upsert): presence is TTL-agnostic so
+//     Upsert preserves AllPartitions delete effects on expired-but-uncompacted
+//     rows. All non-dropped existing keys are returned in companions.
+//   - When rejectOnConflict is true (Insert): unexpired non-dropped hits are
+//     returned in conflicts (rejecting the batch), while expired non-dropped
+//     hits are returned in companions (allowing Insert to proceed as an
+//     upgraded Upsert V2 with AllPartitions companion deletes to prevent
+//     Bounded/Eventually torn reads and CDC replication-lag duplicates).
+func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK, rejectOnConflict bool, nowTimeTick uint64) (conflicts []int, companions []int, err error) {
+	checkTTL := rejectOnConflict && d.ttlMode != TTLModeNone
+	ttlMode := TTLModeNone
+	var ttlSeconds int64
+	if checkTTL {
+		ttlMode = d.ttlMode
+		ttlSeconds = d.ttlSeconds
+	}
+	states, observedTT := d.inflight.statesAhead(w, ttlMode, ttlSeconds)
 	dropped := d.dropped.Load()
-	safeNowUs, hasClock := safeNowUsFromObservedTT(max(observedTT, nowTimeTick))
+	var safeNowUs int64
+	var hasClock bool
+	if checkTTL {
+		safeNowUs, hasClock = safeNowUsFromObservedTT(max(observedTT, nowTimeTick))
+	}
 	if len(states) == 0 {
 		// Common hot path: no key has a predecessor in inflightSet; engine
-		// answers alone (zero value decoding when dropped==nil && TTLModeNone).
-		return d.probePresent(ctx, pks, dropped, safeNowUs, hasClock)
+		// answers alone (zero value decoding when dropped==nil && !checkTTL).
+		live, expired, err := d.probePut(ctx, pks, dropped, checkTTL, safeNowUs, hasClock)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rejectOnConflict {
+			return live, expired, nil
+		}
+		return nil, live, nil
 	}
 	var toProbe []PK
 	var toProbeIdx []int
@@ -278,38 +303,52 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK, now
 			toProbeIdx = append(toProbeIdx, i)
 		}
 	}
-	inEngine, err := d.probePresent(ctx, toProbe, dropped, safeNowUs, hasClock)
+	engLive, engExpired, err := d.probePut(ctx, toProbe, dropped, checkTTL, safeNowUs, hasClock)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var present []int
-	j := 0
+	li, ei := 0, 0
 	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
-			if st.kind == KindPut &&
-				!isDroppedPartition(dropped, st.partID) &&
-				!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock) {
-				present = append(present, i)
+			if st.kind == KindPut && !isDroppedPartition(dropped, st.partID) {
+				if rejectOnConflict {
+					if checkTTL && isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock) {
+						companions = append(companions, i)
+					} else {
+						conflicts = append(conflicts, i)
+					}
+				} else {
+					companions = append(companions, i)
+				}
 			}
 			continue
 		}
-		if j < len(inEngine) && toProbeIdx[inEngine[j]] == i {
-			present = append(present, i)
-			j++
+		if li < len(engLive) && toProbeIdx[engLive[li]] == i {
+			if rejectOnConflict {
+				conflicts = append(conflicts, i)
+			} else {
+				companions = append(companions, i)
+			}
+			li++
+			continue
+		}
+		if ei < len(engExpired) && toProbeIdx[engExpired[ei]] == i {
+			companions = append(companions, i)
+			ei++
 		}
 	}
-	return present, nil
+	return conflicts, companions, nil
 }
 
 // decideDelete returns the strictly ascending indices into pks whose current
-// live (non-dropped, non-expired) row matches targetPartID (or exists in any
-// partition when targetPartID == common.AllPartitionsID). Rule B: inflightSet
-// first, then engine.
-func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64, nowTimeTick uint64) ([]int, error) {
+// non-dropped row matches targetPartID (or exists in any non-dropped partition
+// when targetPartID == common.AllPartitionsID). Delete verification is
+// TTL-agnostic so explicit Deletes on expired-but-uncompacted rows are never
+// dropped as no-ops. Rule B: inflightSet first, then engine.
+func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64) ([]int, error) {
 	allPartitions := targetPartID == common.AllPartitionsID
-	states, observedTT := d.inflight.statesAhead(w, d.ttlMode, d.ttlSeconds)
+	states, _ := d.inflight.statesAhead(w, TTLModeNone, 0)
 	dropped := d.dropped.Load()
-	safeNowUs, hasClock := safeNowUsFromObservedTT(max(observedTT, nowTimeTick))
 	var toProbe []PK
 	var toProbeIdx []int
 	if len(states) == 0 {
@@ -323,7 +362,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 		}
 	}
 
-	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID, dropped, safeNowUs, hasClock)
+	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID, dropped)
 	if err != nil {
 		return nil, err
 	}
@@ -337,8 +376,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 		if st, ok := states[pk]; ok {
 			if st.kind == KindPut &&
 				(allPartitions || st.partID == targetPartID) &&
-				!isDroppedPartition(dropped, st.partID) &&
-				!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock) {
+				!isDroppedPartition(dropped, st.partID) {
 				matched = append(matched, i)
 			}
 			continue
@@ -351,12 +389,13 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	return matched, nil
 }
 
-// probePresent returns the strictly ascending indices into pks that are live in
-// the engine. When dropped == nil && d.ttlMode == TTLModeNone, only key
-// presence matters and values are not decoded.
-func (d *decider) probePresent(ctx context.Context, pks []PK, dropped *map[int64]struct{}, safeNowUs int64, hasClock bool) ([]int, error) {
+// probePut probes the engine for pks, ignoring keys in dropped partitions.
+// When checkTTL is false, all non-dropped present keys are returned in live
+// (with zero value decoding when dropped == nil). When checkTTL is true,
+// non-dropped present keys are partitioned into live (unexpired) and expired.
+func (d *decider) probePut(ctx context.Context, pks []PK, dropped *map[int64]struct{}, checkTTL bool, safeNowUs int64, hasClock bool) (live []int, expired []int, err error) {
 	if len(pks) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	keys := make([][]byte, len(pks))
 	for i, pk := range pks {
@@ -364,37 +403,40 @@ func (d *decider) probePresent(ctx context.Context, pks []PK, dropped *map[int64
 	}
 	values, err := d.eng.MultiGet(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(values) != len(keys) {
-		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
+		return nil, nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
-	needDecode := dropped != nil || d.ttlMode != TTLModeNone
-	var present []int
+	needDecode := dropped != nil || checkTTL
 	for i, val := range values {
 		if val == nil {
 			continue
 		}
 		if !needDecode {
-			present = append(present, i)
+			live = append(live, i)
 			continue
 		}
 		entry, err := codec.DecodePKEntry(val)
 		if err != nil {
-			return nil, errors.Wrapf(err, "decode pk entry for vchannel %s", d.vchannel)
+			return nil, nil, errors.Wrapf(err, "decode pk entry for vchannel %s", d.vchannel)
 		}
-		if isDroppedPartition(dropped, entry.PartitionID) || isExpiredAt(entry.HasExpireAt, entry.ExpireAtUs, safeNowUs, hasClock) {
+		if isDroppedPartition(dropped, entry.PartitionID) {
 			continue
 		}
-		present = append(present, i)
+		if checkTTL && isExpiredAt(entry.HasExpireAt, entry.ExpireAtUs, safeNowUs, hasClock) {
+			expired = append(expired, i)
+			continue
+		}
+		live = append(live, i)
 	}
-	return present, nil
+	return live, expired, nil
 }
 
 // probeDeleteMatch returns the strictly ascending indices into pks whose
-// stored PKEntry in engine is live (non-dropped, non-expired) and matches
-// targetPartID (or any partition when targetPartID == common.AllPartitionsID).
-func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64, dropped *map[int64]struct{}, safeNowUs int64, hasClock bool) ([]int, error) {
+// stored PKEntry in engine is non-dropped and matches targetPartID (or any
+// partition when targetPartID == common.AllPartitionsID). TTL-agnostic.
+func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64, dropped *map[int64]struct{}) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -410,13 +452,13 @@ func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID i
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
 	allPartitions := targetPartID == common.AllPartitionsID
-	needDecode := dropped != nil || d.ttlMode != TTLModeNone
+	needDecode := dropped != nil || !allPartitions
 	var matched []int
 	for i, val := range values {
 		if val == nil {
 			continue
 		}
-		if allPartitions && !needDecode {
+		if !needDecode {
 			matched = append(matched, i)
 			continue
 		}
@@ -427,7 +469,7 @@ func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID i
 		if !allPartitions && entry.PartitionID != targetPartID {
 			continue
 		}
-		if isDroppedPartition(dropped, entry.PartitionID) || isExpiredAt(entry.HasExpireAt, entry.ExpireAtUs, safeNowUs, hasClock) {
+		if isDroppedPartition(dropped, entry.PartitionID) {
 			continue
 		}
 		matched = append(matched, i)

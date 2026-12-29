@@ -215,13 +215,39 @@ func TestPKIndexAcquireTTLFieldExtractionAndDecision(t *testing.T) {
 		assert.True(t, se.IsPrimaryKeyDuplicate(), "pk=%d should reject as duplicate before expiry", dupPK)
 	}
 
-	// Already-expired PKs (3=past, 4=0, 5=-1000) can be re-inserted immediately.
+	// Already-expired PKs (3=past, 4=0, 5=-1000) can be re-inserted immediately,
+	// carrying companionDeletePKs=[3,4,5] so Insert upgrades to Upsert V2.
 	msgReinsertExpired := newPKTestInsertV2WithTTLField(vch, colID, partID,
 		[]int64{3, 4, 5}, ttlFieldID, []int64{futureUs, futureUs, futureUs}, []bool{true, true, true})
 	msgReinsertExpired.WithTimeTick(ttNow + 2)
-	_, relExp, err := adapter.Acquire(context.Background(), msgReinsertExpired)
+	ctxExp, relExp, err := adapter.Acquire(context.Background(), msgReinsertExpired)
 	require.NoError(t, err)
+	expAttempt := getPKIndexAttempt(ctxExp)
+	require.NotNil(t, expAttempt)
+	assert.Equal(t, []dedup.PK{dedup.Int64PK(3), dedup.Int64PK(4), dedup.Int64PK(5)}, expAttempt.companionDeletePKs)
+	rewrittenExp, _, err := adapter.buildUpsertWithCompanionDeletes(ctxExp, msgReinsertExpired, func() (*message.InsertOrUpsertProjection, error) {
+		return message.ReadInsertOrUpsertProjection(ctxExp, msgReinsertExpired)
+	})
+	require.NoError(t, err)
+	require.NotNil(t, rewrittenExp, "Insert hitting expired PKs must upgrade to Upsert V2")
+	assert.Equal(t, message.MessageTypeUpsert, rewrittenExp.MessageType())
+	assert.Equal(t, uint64(3), message.MustAsMutableUpsertMessageV2(rewrittenExp).Header().GetDeleteRows())
 	relExp(nil)
+
+	// Insert of truly absent pk=88 has empty companionDeletePKs and passes through zero-copy.
+	msgAbsent := newPKTestInsertV2WithTTLField(vch, colID, partID, []int64{88}, ttlFieldID, []int64{futureUs}, []bool{true})
+	msgAbsent.WithTimeTick(ttNow + 3)
+	ctxAbs, relAbs, err := adapter.Acquire(context.Background(), msgAbsent)
+	require.NoError(t, err)
+	absAttempt := getPKIndexAttempt(ctxAbs)
+	require.NotNil(t, absAttempt)
+	assert.Empty(t, absAttempt.companionDeletePKs)
+	rewrittenAbs, _, err := adapter.buildUpsertWithCompanionDeletes(ctxAbs, msgAbsent, func() (*message.InsertOrUpsertProjection, error) {
+		return message.ReadInsertOrUpsertProjection(ctxAbs, msgAbsent)
+	})
+	require.NoError(t, err)
+	assert.Nil(t, rewrittenAbs, "Insert of absent PK must stay zero-copy Insert V2")
+	relAbs(nil)
 
 	// 3. Advance WAL clock past futureUs: pk=1 expires, pk=2 (NULL) stays live.
 	// Note: observing ttLater retires earlier in-flight entries (ttNow+1) once
@@ -233,14 +259,23 @@ func TestPKIndexAcquireTTLFieldExtractionAndDecision(t *testing.T) {
 	}))
 	dec.Observe(ttLater, []dedup.PK{dedup.Int64PK(1), dedup.Int64PK(2)})
 
-	// Upsert of expired pk=1 prunes companion deletes to zero!
+	// Delete of expired pk=1 is TTL-agnostic (NOT skipped as 0-match).
+	delExpired := newPKTestDeleteV1(vch, colID, partID, []int64{1})
+	ctxDel, relDel, err := adapter.Acquire(context.Background(), delExpired)
+	require.NoError(t, err)
+	delAttempt := getPKIndexAttempt(ctxDel)
+	require.NotNil(t, delAttempt)
+	assert.False(t, delAttempt.deleteSkip, "explicit Delete of expired pk=1 must not be skipped")
+	relDel(errors.New("abort test delete"))
+
+	// Upsert of expired pk=1 is TTL-agnostic and preserves its companion delete!
 	upsertExpired := newPKTestUpsertV2WithTTLField(vch, colID, partID, []int64{1}, ttlFieldID, []int64{0}, []bool{false})
 	upsertExpired.WithTimeTick(ttLater + 1)
 	ctxUp, relUp, err := adapter.Acquire(context.Background(), upsertExpired)
 	require.NoError(t, err)
 	attempt := getPKIndexAttempt(ctxUp)
 	require.NotNil(t, attempt)
-	assert.Empty(t, attempt.companionDeletePKs, "expired pk=1 must emit zero companion delete keys on Upsert")
+	assert.Equal(t, []dedup.PK{dedup.Int64PK(1)}, attempt.companionDeletePKs, "Upsert of expired pk=1 must preserve companion delete")
 	relUp(nil)
 
 	// pk=2 (NULL) still rejects duplicate Insert even after clock advances.

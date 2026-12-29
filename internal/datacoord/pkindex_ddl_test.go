@@ -341,6 +341,32 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		assert.Contains(t, status.GetReason(), "unfinished import")
 		assert.Empty(t, rec.list())
 	})
+
+	t.Run("both collection.ttl.seconds and ttl_field set via collection properties", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		coll := s.meta.GetCollection(pkTestCollectionID)
+		coll.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLFieldKey, Value: "expire_at"},
+		}
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("both collection.ttl.seconds and ttl_field set via schema properties fallback", func(t *testing.T) {
+		schema := pkTestSchema(false)
+		schema.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLFieldKey, Value: "expire_at"},
+		}
+		s, rec := newPKIndexTestServer(t, schema)
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
 }
 
 func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {

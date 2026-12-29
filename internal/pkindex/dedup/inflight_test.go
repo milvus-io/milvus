@@ -734,7 +734,7 @@ func BenchmarkWritePathOf1000Keys(b *testing.B) {
 		defer d.Close()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := d.probePresent(context.Background(), batches[i%len(batches)], nil, 0, false); err != nil {
+			if _, _, err := d.probePut(context.Background(), batches[i%len(batches)], nil, false, 0, false); err != nil {
 				b.Fatal(err)
 			}
 		}

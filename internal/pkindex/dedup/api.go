@@ -174,10 +174,15 @@ type DecideRequest struct {
 	// any live key regardless of partition. Ignored for KindPut.
 	PartitionID int64
 
-	// RejectOnConflict is used when Kind == KindPut: when true, if one or more
-	// keys in PKs already exist (in any partition), Decide immediately aborts
-	// the in-flight registration and returns those conflicting batch indices
-	// via WriteIntent.ConflictIndices() instead of CompanionDeletePKs().
+	// RejectOnConflict is used when Kind == KindPut: when true (Insert), if one
+	// or more keys in PKs hit unexpired non-dropped rows, Decide immediately
+	// aborts the in-flight registration and returns those conflicting batch
+	// indices via WriteIntent.ConflictIndices(). Keys hitting expired-but-
+	// uncompacted TTL rows are returned via WriteIntent.CompanionDeletePKs()
+	// (when ConflictIndices is empty) so the write path can upgrade the Insert
+	// to an Upsert V2 with an AllPartitions companion delete. When false
+	// (Upsert), presence is TTL-agnostic so Upsert preserves delete effects on
+	// expired-but-uncompacted rows.
 	RejectOnConflict bool
 
 	// Expirations is used when Kind == KindPut and TTLMode == TTLModeField:
@@ -188,9 +193,10 @@ type DecideRequest struct {
 	// NowTimeTick is an optional conservative lower bound on the incoming
 	// write's visibility TimeTick (allocated from the cluster TSO before this
 	// write allocates its own TimeTick, e.g. WriteAheadBuffer.LatestTimeTick).
-	// When non-zero, Decide evaluates TTL expiration against
-	// max(observedTT, NowTimeTick) without advancing inflightSet.observed or
-	// waking WaitUntil, preserving Rule A strictly.
+	// When non-zero and Kind == KindPut with RejectOnConflict == true, Decide
+	// evaluates TTL expiration against max(observedTT, NowTimeTick) without
+	// advancing inflightSet.observed or waking WaitUntil, preserving Rule A
+	// strictly. Ignored for Upsert and KindDelete (both are TTL-agnostic).
 	NowTimeTick uint64
 }
 

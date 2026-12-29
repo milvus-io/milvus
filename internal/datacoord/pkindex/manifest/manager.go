@@ -692,7 +692,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	if len(next.Ssts) == 0 {
 		next.DroppedPartitions = nil
 	} else {
-		next.DroppedPartitions = mergeDroppedPartitions(base.GetDroppedPartitions(), req.GetAddDroppedPartitions(), req.GetResetTimeTick())
+		next.DroppedPartitions = mergeDroppedPartitions(base.GetDroppedPartitions(), req.GetAddDroppedPartitions(), req.GetResetTimeTick(), base.GetCheckpointTimeTick())
 	}
 	return next, nil
 }
@@ -791,9 +791,11 @@ func isAppliedCompaction(cur *pkindexpb.Manifest, c Compaction) bool {
 }
 
 // mergeDroppedPartitions merges existing and newly flushed DropPartition markers,
-// dropping any entry with drop_time_tick <= resetTT, deduplicating by
-// partition_id (keeping max drop_time_tick), and sorting ascending by partition_id.
-func mergeDroppedPartitions(existing, added []*pkindexpb.DroppedPartition, resetTT uint64) []*pkindexpb.DroppedPartition {
+// dropping any entry with drop_time_tick <= resetTT, ignoring any newly added
+// entry with drop_time_tick <= baseCheckpointTT (already covered by base and
+// potentially retired by compaction), deduplicating by partition_id (keeping
+// max drop_time_tick), and sorting ascending by partition_id.
+func mergeDroppedPartitions(existing, added []*pkindexpb.DroppedPartition, resetTT, baseCheckpointTT uint64) []*pkindexpb.DroppedPartition {
 	merged := make(map[int64]uint64, len(existing)+len(added))
 	for _, dp := range existing {
 		if dp.GetDropTimeTick() <= resetTT {
@@ -805,7 +807,7 @@ func mergeDroppedPartitions(existing, added []*pkindexpb.DroppedPartition, reset
 		}
 	}
 	for _, dp := range added {
-		if dp.GetDropTimeTick() <= resetTT {
+		if dp.GetDropTimeTick() <= resetTT || dp.GetDropTimeTick() <= baseCheckpointTT {
 			continue
 		}
 		pid := dp.GetPartitionId()

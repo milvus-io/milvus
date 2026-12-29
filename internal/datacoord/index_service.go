@@ -324,9 +324,10 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	req.IndexName = resolvedName
 	idx.IndexName = resolvedName
 
-	// Run creation preconditions (switch, TTL mutual exclusion, streaming node
-	// versions, empty collection) AFTER PlanCreateIndex so idempotent re-sends
-	// of an already existing KV index succeed even after data has been written.
+	// Run creation preconditions (switch, dual-TTL configuration check,
+	// streaming node versions, empty collection) AFTER PlanCreateIndex so
+	// idempotent re-sends of an already existing KV index succeed even after
+	// data has been written.
 	if isPKIndexType {
 		if err := s.checkPKIndexCreatePreconditions(ctx, coll, req); err != nil {
 			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))

@@ -104,8 +104,11 @@ func (s *sstStore) addDroppedLocked(partitionID int64, tt uint64) {
 	}
 }
 
-// snapshotDropsUpTo returns all local DropPartition markers with dropTT <= covered,
-// sorted ascending by PartitionID.
+// snapshotDropsUpTo returns all local DropPartition markers not yet covered by
+// the installed manifest (s.installedCheckpoint < dropTT <= covered), sorted
+// ascending by PartitionID. Skipping markers with dropTT <= s.installedCheckpoint
+// prevents a subsequent CommitFlush from resurrecting a DropPartition marker
+// that compaction already retired before manifest refresh ran.
 func (s *sstStore) snapshotDropsUpTo(covered uint64) []DroppedPartition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,7 +117,7 @@ func (s *sstStore) snapshotDropsUpTo(covered uint64) []DroppedPartition {
 	}
 	var out []DroppedPartition
 	for pid, tt := range s.localDropped {
-		if tt <= covered {
+		if tt > s.installedCheckpoint && tt <= covered {
 			out = append(out, DroppedPartition{PartitionID: pid, DropTimeTick: tt})
 		}
 	}

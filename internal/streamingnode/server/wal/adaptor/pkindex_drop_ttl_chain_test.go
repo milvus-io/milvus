@@ -346,8 +346,10 @@ func TestPKIndexChainDropPartitionBarrierAndReplay(t *testing.T) {
 }
 
 // TestPKIndexChainCollectionTTLSeconds verifies collection.ttl.seconds=1 on an
-// idle channel: volatile TimeTicks advance the WAL clock so expired PKs stop
-// rejecting Insert and emit DeleteRows=0 on Upsert.
+// idle channel: volatile TimeTicks advance the WAL clock so expired PKs allow
+// Insert (upgraded to Upsert V2 with AllPartitions companion delete), preserve
+// DeleteEffect on Upsert, are NOT skipped on Delete, while absent PKs stay
+// zero-copy Insert V2.
 func TestPKIndexChainCollectionTTLSeconds(t *testing.T) {
 	const (
 		pchannel = "pk-chain-coll-ttl-p0"
@@ -388,8 +390,8 @@ func TestPKIndexChainCollectionTTLSeconds(t *testing.T) {
 	_, err = w.Append(ctx, createIdxMsg)
 	require.NoError(t, err)
 
-	// Insert pk=10 and pk=20.
-	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10, 20}, []int64{1, 2}))
+	// Insert pk=10, pk=20, pk=30.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10, 20, 30}, []int64{1, 2, 3}))
 	require.NoError(t, err)
 
 	// Immediately after insert (before 1s TTL expires), duplicate Insert is rejected.
@@ -398,22 +400,45 @@ func TestPKIndexChainCollectionTTLSeconds(t *testing.T) {
 	assert.True(t, status.AsStreamingError(err).IsPrimaryKeyDuplicate())
 
 	// Wait on an IDLE channel for volatile TimeTicks to advance past the 1s TTL.
+	// Insert of expired pk=10 succeeds and upgrades to Upsert V2 with DeleteRows=1.
 	require.Eventually(t, func() bool {
 		_, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{4}))
 		return err == nil
 	}, 10*time.Second, 150*time.Millisecond, "expired pk=10 must be re-insertable on an idle channel")
 
-	// Upsert of expired pk=20 must prune DeleteRows to 0.
+	// Upsert of expired pk=20 is TTL-agnostic and preserves DeleteRows=1.
 	_, err = w.Append(ctx, pkChainUpsertV2(vchannel, colID, partID, []int64{20}, []int64{5}))
 	require.NoError(t, err)
 
-	persisted := readWALMessages(t, ctx, w, vchannel, 3)
-	require.Len(t, persisted, 3)
-	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType())
-	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType())
-	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType())
-	assert.Equal(t, uint64(0), message.MustAsImmutableUpsertMessageV2(persisted[2]).Header().GetDeleteRows(),
-		"Upsert of expired pk=20 must prune DeleteRows to 0")
+	// Explicit Delete of expired pk=30 is TTL-agnostic and must NOT return IgnoreOperation.
+	delExpired := message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{30}}}},
+			Timestamps:   []uint64{1},
+			NumRows:      1,
+		}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, delExpired)
+	require.NoError(t, err, "Delete of expired pk=30 must not be skipped")
+
+	// Insert of absent pk=99 stays zero-copy Insert V2.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{99}))
+	require.NoError(t, err)
+
+	persisted := readWALMessages(t, ctx, w, vchannel, 4)
+	require.Len(t, persisted, 4)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "initial Insert")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "Insert of expired pk=10 must upgrade to Upsert V2")
+	assert.Equal(t, uint64(1), message.MustAsImmutableUpsertMessageV2(persisted[1]).Header().GetDeleteRows(),
+		"upgraded Insert of expired pk=10 must emit AllPartitions companion delete")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "Upsert of expired pk=20")
+	assert.Equal(t, uint64(1), message.MustAsImmutableUpsertMessageV2(persisted[2]).Header().GetDeleteRows(),
+		"Upsert of expired pk=20 must preserve DeleteRows=1")
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "Insert of absent pk=99 stays zero-copy Insert V2")
 }
 
 // TestPKIndexChainTTLField verifies per-row TIMESTAMPTZ ttl_field semantics

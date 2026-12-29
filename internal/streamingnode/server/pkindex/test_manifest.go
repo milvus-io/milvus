@@ -115,7 +115,7 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 			}
 		}
 		for _, dp := range args.AddDroppedPartitions {
-			if dp.DropTimeTick > args.ResetTimeTick && dp.DropTimeTick > merged[dp.PartitionID] {
+			if dp.DropTimeTick > args.ResetTimeTick && dp.DropTimeTick > cur.View.CheckpointTimeTick && dp.DropTimeTick > merged[dp.PartitionID] {
 				merged[dp.PartitionID] = dp.DropTimeTick
 			}
 		}

@@ -266,7 +266,6 @@ func (a *pkIndexAdapter) acquireDelete(ctx context.Context, msg message.MutableM
 		Kind:        dedup.KindDelete,
 		PKs:         uniquePKs,
 		PartitionID: body.GetPartitionID(),
-		NowTimeTick: a.currentTimeTick(),
 	})
 	if err != nil {
 		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)
@@ -459,16 +458,21 @@ func (a *pkIndexAdapter) filterDeleteMessage(ctx context.Context, msg message.Mu
 	return filtered, false, nil
 }
 
-// buildUpsertWithCompanionDeletes rewrites an Upsert V2 message's delete
-// effects using the primary key index decision, leaving msg untouched:
-//   - MessageTypeInsert never reaches here with companionDeletePKs (Insert
-//     always rejects duplicate PKs in Acquire), so it passes through untouched.
+// buildUpsertWithCompanionDeletes rewrites an Insert V2 or Upsert V2 message's
+// delete effects using the primary key index decision, leaving msg untouched:
+//   - MessageTypeInsert: when all keys are absent (or in dropped partitions),
+//     companionDeletePKs is empty and the Insert V2 passes through zero-copy.
+//     When one or more keys hit expired-but-uncompacted TTL rows (with zero
+//     unexpired conflicts), Insert V2 is upgraded to an Upsert V2 carrying an
+//     AllPartitions delete effect for companionDeletePKs to prevent
+//     Bounded/Eventually torn reads and CDC replication-lag duplicates.
 //   - MessageTypeUpsert: Acquire has already verified that all existing delete
 //     effects target only keys in rows.PrimaryKeys (rejecting foreign keys or
 //     unrecognized scopes before Decider.Decide). Replace them with ONLY an
 //     AllPartitions delete effect for companionDeletePKs (or empty DeleteEffects
-//     when none exist), pruning redundant delete effects for absent PKs and
-//     partition-scoped duplicates. If existing delete effects already match
+//     when none exist), pruning redundant delete effects for absent or
+//     dropped-partition PKs while preserving delete effects for
+//     expired-but-uncompacted PKs. If existing delete effects already match
 //     AllPartitions(companionDeletePKs) exactly (or both are empty), pass
 //     through zero-copy.
 func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
@@ -483,7 +487,23 @@ func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	if attempt == nil || attempt.kind != dedup.KindPut {
 		return nil, 0, nil
 	}
-	if msg.MessageType() != message.MessageTypeUpsert {
+	switch msg.MessageType() {
+	case message.MessageTypeInsert:
+		if len(attempt.companionDeletePKs) == 0 {
+			return nil, 0, nil
+		}
+		effects := []*messagespb.UpsertDeleteEffect{{
+			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, attempt.companionDeletePKs)},
+		}}
+		upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, effects)
+		if err != nil {
+			return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
+		}
+		attempt.addedDeleteKeys = len(attempt.companionDeletePKs)
+		return upsertedMsg, delBytes, nil
+	case message.MessageTypeUpsert:
+	default:
 		return nil, 0, nil
 	}
 

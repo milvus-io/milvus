@@ -497,3 +497,45 @@ func TestPendingHandoverDropsPreservedAcrossStageRetryAndReallocate(t *testing.T
 	require.NotNil(t, m)
 	assert.Equal(t, []DroppedPartition{{PartitionID: 10, DropTimeTick: 15}}, m.DroppedPartitions)
 }
+
+// TestHandoverBeforeRefreshDoesNotResurrectRetiredDropMarker verifies that
+// after a drop marker {P10, 15} is committed at checkpoint 20 and retired by
+// compaction on DataCoord, a subsequent StreamingNode handover (before
+// manifestRefresh runs) does NOT re-send {P10, 15} in CommitFlushRequest and
+// does NOT resurrect P10 in the manifest.
+func TestHandoverBeforeRefreshDoesNotResurrectRetiredDropMarker(t *testing.T) {
+	ctx := context.Background()
+	ti := newTestIndex(t)
+
+	// 1. Insert pk=1 in P10, drop P10 at tt=15, handover at covered=20.
+	ti.insert(t, 10, 1)
+	_, err := ti.ObserveDropPartition(ctx, 10, 15)
+	require.NoError(t, err)
+	ti.observed.Store(20)
+	require.True(t, ti.handover(t))
+
+	m1 := ti.committer.manifest(testVChannel)
+	require.NotNil(t, m1)
+	require.Equal(t, []DroppedPartition{{PartitionID: 10, DropTimeTick: 15}}, m1.DroppedPartitions)
+
+	// 2. Simulate full compaction retiring P10@15 on DataCoord (without SN
+	//    running manifestRefresh yet — SN still has P10@15 in localDropped).
+	ti.committer.mu.Lock()
+	cur := ti.committer.manifests[testVChannel]
+	cur.View.Version++
+	cur.View.DroppedPartitions = nil
+	ti.committer.mu.Unlock()
+
+	// 3. New write in P20 and second handover at covered=40 before refresh.
+	ti.insert(t, 30, 2)
+	ti.observed.Store(40)
+	require.True(t, ti.handover(t))
+
+	reqs := ti.committer.requestList()
+	require.Len(t, reqs, 2)
+	assert.Empty(t, reqs[1].AddDroppedPartitions, "snapshotDropsUpTo must skip drops <= installedCheckpoint")
+
+	m2 := ti.committer.manifest(testVChannel)
+	require.NotNil(t, m2)
+	assert.Empty(t, m2.DroppedPartitions, "retired drop marker must not be resurrected by subsequent CommitFlush")
+}

@@ -112,33 +112,48 @@ func TestDeciderTTLCollectionSeconds(t *testing.T) {
 	require.NoError(t, err)
 	w2.Appended(t1)
 
-	// At observedTT = 14_999ms: both pk1 and pk2 are live.
+	// At observedTT = 14_999ms: both pk1 and pk2 are live -> Insert rejects both.
 	d.Observe(tsoutil.ComposeTS(14_999, 0), nil)
-	p, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}})
+	p, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, int64PKs(1, 2), p.CompanionDeletePKs())
-	p.NotAppended()
+	assert.Equal(t, []int{0, 1}, p.ConflictIndices())
+	assert.Empty(t, p.CompanionDeletePKs())
 
 	// At observedTT = 15_000ms: pk1 (engine) expired, pk2 (inflight) still live.
+	// - Insert([1, 2]) still rejects because pk2 is live (atomic rejection, ConflictIndices=[1]).
+	// - Insert([1, 99]) succeeds with CompanionDeletePKs=[1] (expired hit upgraded to Upsert V2, absent pk=99 untouched).
+	// - Upsert([1, 2]) is TTL-agnostic and keeps CompanionDeletePKs=[1, 2].
+	// - Delete(AllPartitions, [1, 2]) is TTL-agnostic and matches both [0, 1].
 	d.Observe(tsoutil.ComposeTS(15_000, 0), nil)
-	p, err = d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}})
+	insMixed, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, int64PKs(2), p.CompanionDeletePKs())
-	p.NotAppended()
+	assert.Equal(t, []int{1}, insMixed.ConflictIndices())
+	assert.Empty(t, insMixed.CompanionDeletePKs())
 
-	// Delete(AllPartitions) at 15_000ms matches only pk2, not expired pk1.
-	del, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1, 2), PartitionID: common.AllPartitionsID})
+	insExp, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 99), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, []int{1}, del.MatchedIndices())
+	assert.Empty(t, insExp.ConflictIndices())
+	assert.Equal(t, int64PKs(1), insExp.CompanionDeletePKs())
+	insExp.NotAppended()
+
+	ups, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2, 99), PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	assert.Equal(t, int64PKs(1, 2), ups.CompanionDeletePKs())
+	ups.NotAppended()
+
+	del, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1, 2, 99), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1}, del.MatchedIndices())
 	del.NotAppended()
 
 	// At observedTT = 16_000ms (volatile TimeTick without observing pk2):
-	// pk2 in inflightSet ALSO expires!
+	// pk2 in inflightSet ALSO expires -> Insert([1, 2]) succeeds with CompanionDeletePKs=[1, 2]!
 	d.Observe(tsoutil.ComposeTS(16_000, 0), nil)
-	p, err = d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}})
+	insBothExp, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Empty(t, p.CompanionDeletePKs())
-	p.NotAppended()
+	assert.Empty(t, insBothExp.ConflictIndices())
+	assert.Equal(t, int64PKs(1, 2), insBothExp.CompanionDeletePKs())
+	insBothExp.NotAppended()
 }
 
 func TestDeciderTTLFieldAndNoEngineFallthrough(t *testing.T) {
@@ -150,10 +165,9 @@ func TestDeciderTTLFieldAndNoEngineFallthrough(t *testing.T) {
 	require.NoError(t, eng.Write(ctx, []engine.Mutation{
 		{Key: Int64PK(1).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 10, HasExpireAt: true, ExpireAtUs: -1_000_000})},
 	}))
-	p0, err := dZero.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
+	p0, err := dZero.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, int64PKs(1), p0.CompanionDeletePKs())
-	p0.NotAppended()
+	assert.Equal(t, []int{0}, p0.ConflictIndices())
 
 	// Active clock at 10_000ms (10_000_000 us).
 	eng2 := NewMemoryEngine()
@@ -187,21 +201,33 @@ func TestDeciderTTLFieldAndNoEngineFallthrough(t *testing.T) {
 	assert.Equal(t, int64PKs(5), w5.CompanionDeletePKs())
 	w5.Appended(tsoutil.ComposeTS(10_001, 0))
 
-	// Subsequent Decide on [1, 2, 3, 4, 5]:
-	//   pk1 (NULL): LIVE
-	//   pk2 (expired): ABSENT
-	//   pk3 (future): LIVE
-	//   pk4 (negative): ABSENT
-	//   pk5 (expired in inflightSet): ABSENT — MUST NOT fall through to engine's older NULL row!
-	p, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2, 3, 4, 5), PartitionIDs: []int64{10}})
+	// Insert on [1, 2, 3, 4, 5]:
+	//   pk1 (NULL): LIVE -> conflict
+	//   pk2 (expired): expired -> companion delete (not conflict)
+	//   pk3 (future): LIVE -> conflict
+	//   pk4 (negative): expired -> companion delete (not conflict)
+	//   pk5 (expired in inflightSet): expired -> MUST NOT fall through to engine's older NULL row!
+	insAll, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2, 3, 4, 5), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, int64PKs(1, 3), p.CompanionDeletePKs())
-	p.NotAppended()
+	assert.Equal(t, []int{0, 2}, insAll.ConflictIndices())
 
-	// Single-partition Delete on [1, 2, 3, 4, 5] in P10 matches only [0, 2] (pk1, pk3).
-	del, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1, 2, 3, 4, 5), PartitionID: 10})
+	// Insert on only expired + absent [2, 4, 5, 99] succeeds with CompanionDeletePKs=[2, 4, 5]!
+	insExpOnly, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(2, 4, 5, 99), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
-	assert.Equal(t, []int{0, 2}, del.MatchedIndices())
+	assert.Empty(t, insExpOnly.ConflictIndices())
+	assert.Equal(t, int64PKs(2, 4, 5), insExpOnly.CompanionDeletePKs())
+	insExpOnly.NotAppended()
+
+	// Upsert on [1, 2, 3, 4, 5, 99] is TTL-agnostic: preserves CompanionDeletePKs for all 5 present rows, prunes absent 99.
+	ups, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 2, 3, 4, 5, 99), PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	assert.Equal(t, int64PKs(1, 2, 3, 4, 5), ups.CompanionDeletePKs())
+	ups.NotAppended()
+
+	// Single-partition Delete on [1, 2, 3, 4, 5, 99] in P10 is TTL-agnostic: matches all 5 present rows in P10.
+	del, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1, 2, 3, 4, 5, 99), PartitionID: 10})
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1, 2, 3, 4}, del.MatchedIndices())
 	del.NotAppended()
 
 	// Mismatched Expirations length rejected.
@@ -236,13 +262,13 @@ func TestDecideNowTimeTickExpiresWithoutAdvancingObserved(t *testing.T) {
 		})},
 	}))
 
-	// Without NowTimeTick, observedTT=10s < 12s -> pk=1 is still live.
+	// Without NowTimeTick, observedTT=10s < 12s -> Insert rejects pk=1 as live conflict.
 	w1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}, RejectOnConflict: true})
 	require.NoError(t, err)
 	assert.Equal(t, []int{0}, w1.ConflictIndices())
 
-	// With NowTimeTick=15s (from WriteAheadBuffer.LatestTimeTick), pk=1 is expired
-	// for both KindPut and KindDelete without advancing inflightSet.observed!
+	// With NowTimeTick=15s (from WriteAheadBuffer.LatestTimeTick), Insert sees pk=1
+	// as expired -> 0 conflicts, CompanionDeletePKs=[1] (upgraded to Upsert V2).
 	w2, err := d.Decide(ctx, DecideRequest{
 		PKs:              int64PKs(1),
 		PartitionIDs:     []int64{10},
@@ -251,8 +277,10 @@ func TestDecideNowTimeTickExpiresWithoutAdvancingObserved(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Empty(t, w2.ConflictIndices())
+	assert.Equal(t, int64PKs(1), w2.CompanionDeletePKs())
 	w2.NotAppended()
 
+	// KindDelete is TTL-agnostic: explicit Delete of expired pk=1 is NOT skipped.
 	del, err := d.Decide(ctx, DecideRequest{
 		Kind:        KindDelete,
 		PKs:         int64PKs(1),
@@ -260,7 +288,8 @@ func TestDecideNowTimeTickExpiresWithoutAdvancingObserved(t *testing.T) {
 		NowTimeTick: tt15,
 	})
 	require.NoError(t, err)
-	assert.Empty(t, del.MatchedIndices())
+	assert.Equal(t, []int{0}, del.MatchedIndices())
+	del.NotAppended()
 
 	// Verify Rule A: WaitUntil(tt15) still returns *WaitError because NowTimeTick
 	// never advances inflightSet.observed.

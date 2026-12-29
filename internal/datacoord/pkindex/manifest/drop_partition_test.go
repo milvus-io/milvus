@@ -145,3 +145,68 @@ func TestManifestDroppedPartitionsFlushAndCompaction(t *testing.T) {
 	assert.Empty(t, m6.GetSsts())
 	assert.Empty(t, m6.GetDroppedPartitions())
 }
+
+// TestCommitFlushDoesNotResurrectRetiredDropMarker verifies that once full
+// compaction retires {P1, dropTT}, a subsequent CommitFlush carrying a stale
+// {P1, dropTT} (dropTT <= base.CheckpointTimeTick) does NOT resurrect P1 in
+// Manifest.DroppedPartitions, and a subsequent retry of the same
+// CommitCompaction succeeds idempotently without ErrStaleEdit.
+func TestCommitFlushDoesNotResurrectRetiredDropMarker(t *testing.T) {
+	ctx := context.Background()
+	meta := NewFakeMetaStore()
+	store := NewFakeObjectStore()
+	mgr := New(meta, store, "files")
+	meta.AssignPChannel("p", 1)
+
+	// 1. Initial flush commits SST 1 and {P1, dropTT=30} at checkpoint=50.
+	m1, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId:       1,
+		IndexId:            2,
+		Vchannel:           "p_1v0",
+		PchannelTerm:       1,
+		CheckpointTimeTick: 50,
+		AddSsts:            []*pkindexpb.SSTRef{{Id: 1, Size: 100}},
+		AddDroppedPartitions: []*pkindexpb.DroppedPartition{
+			{PartitionId: 1, DropTimeTick: 30},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, m1.GetDroppedPartitions(), 1)
+
+	// 2. Full compaction compacts SST 1 -> SST 10 and retires P1@30.
+	comp := Compaction{
+		Inputs:                 []int64{1},
+		Outputs:                []*pkindexpb.SSTRef{{Id: 10, Size: 50, MinKey: []byte("a"), MaxKey: []byte("z"), SortedRunId: 5}},
+		PlanCheckpointTimeTick: 50,
+		RetiredPartitions:      []int64{1},
+	}
+	m2, err := mgr.CommitCompaction(ctx, 1, 2, "p_1v0", comp)
+	require.NoError(t, err)
+	assert.Empty(t, m2.GetDroppedPartitions())
+
+	// 3. Subsequent CommitFlush at checkpoint=80 mistakenly re-sends stale P1@30
+	//    (plus a legitimately new P2@60 > baseCheckpoint=50). P1@30 must be ignored;
+	//    only P2@60 is added.
+	m3, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
+		CollectionId:       1,
+		IndexId:            2,
+		Vchannel:           "p_1v0",
+		PchannelTerm:       1,
+		CheckpointTimeTick: 80,
+		AddSsts:            []*pkindexpb.SSTRef{{Id: 2, Size: 100}},
+		AddDroppedPartitions: []*pkindexpb.DroppedPartition{
+			{PartitionId: 1, DropTimeTick: 30},
+			{PartitionId: 2, DropTimeTick: 60},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, m3.GetDroppedPartitions(), 1)
+	assert.EqualValues(t, 2, m3.GetDroppedPartitions()[0].GetPartitionId())
+	assert.EqualValues(t, 60, m3.GetDroppedPartitions()[0].GetDropTimeTick())
+
+	// 4. Retrying the earlier CommitCompaction against m3 succeeds idempotently
+	//    (isAppliedCompaction returns true; no ErrStaleEdit).
+	m3Retry, err := mgr.CommitCompaction(ctx, 1, 2, "p_1v0", comp)
+	require.NoError(t, err)
+	assert.Equal(t, m3.GetVersion(), m3Retry.GetVersion())
+}

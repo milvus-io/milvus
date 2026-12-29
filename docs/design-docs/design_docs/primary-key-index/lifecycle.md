@@ -298,16 +298,19 @@ are supported natively without mutating the primary key index DDL flow:
   expiration (including `NULL` `ttl_field` values) remain `9`-byte `0x01`
   entries (`[0x01][PartitionID]`). For `collection.ttl.seconds`, `ExpireAtUs` is
   derived deterministically from the message's WAL `TimeTick`
-  (`codec.ExpireAtUsFromTimeTick(tt, ttlSeconds)` with overflow clamped to
-  `math.MaxInt64`), ensuring identical values across primary, WAL replay, and
-  CDC secondaries.
-- **Write-path filtering**: `Decider` evaluates TTL expiration against the
-  conservative cluster-TSO WAL clock `max(observedTT, WriteAheadBuffer.LatestTimeTick())`
-  (updated by persisted and volatile TimeTick heartbeats so idle channels
-  continue expiring entries in both standalone and replica-recovery modes,
-  without advancing `inflightSet.observed` or weakening Rule A). Any entry with
-  `physical_ms(clockTT) * 1000 >= ExpireAtUs` is treated as absent, allowing
-  immediate re-insert and pruning `Upsert` delete effects.
+  (`codec.ExpireAtUsFromTimeTick(tt, ttlSeconds)`, rounding `physMs++` when
+  hybrid-TS logical bits are non-zero and clamping overflow to `math.MaxInt64`),
+  ensuring identical values across primary, WAL replay, and CDC secondaries.
+- **Write-path filtering**: `Delete` and `Upsert` are TTL-agnostic (preserving
+  delete effects on expired-but-uncompacted rows). On `Insert`, `Decider`
+  evaluates TTL expiration against the conservative cluster-TSO WAL clock
+  `max(observedTT, WriteAheadBuffer.LatestTimeTick())` (updated by persisted
+  and volatile TimeTick heartbeats so idle channels continue expiring entries in
+  both standalone and replica-recovery modes, without advancing
+  `inflightSet.observed` or weakening Rule A). Any entry with
+  `physical_ms(clockTT) * 1000 >= ExpireAtUs` is allowed on `Insert` and
+  upgraded to an `Upsert V2` carrying an `AllPartitions` companion delete so
+  Bounded/Eventually readers and CDC secondaries never observe duplicate rows.
 - **Compaction purge**: Whenever compaction is planned for a manifest, DataCoord's
   compaction inspector computes `CompactionRequest.expire_before_us` strictly
   from `min(physical_ms(manifest.checkpoint_time_tick), physical_ms(nowTSO)) * 1000`

@@ -83,17 +83,29 @@ func TestPKEntryIsExpired(t *testing.T) {
 
 func TestExpireAtUsFromTimeTick(t *testing.T) {
 	const baseMs int64 = 1_700_000_000_123
-	tt := tsoutil.ComposeTS(baseMs, 42)
+	ttZeroLogical := tsoutil.ComposeTS(baseMs, 0)
+	ttNonZeroLogical := tsoutil.ComposeTS(baseMs, 42)
+	ttMaxLogical := tsoutil.ComposeTS(baseMs, (1<<18)-1)
 
-	assert.Equal(t, baseMs*1000, ExpireAtUsFromTimeTick(tt, 0))
-	assert.Equal(t, baseMs*1000, ExpireAtUsFromTimeTick(tt, -5))
-	assert.Equal(t, baseMs*1000+3600*1_000_000, ExpireAtUsFromTimeTick(tt, 3600))
+	// logical == 0 keeps exact physMs.
+	assert.Equal(t, baseMs*1000, ExpireAtUsFromTimeTick(ttZeroLogical, 0))
+	assert.Equal(t, baseMs*1000, ExpireAtUsFromTimeTick(ttZeroLogical, -5))
+	assert.Equal(t, baseMs*1000+3600*1_000_000, ExpireAtUsFromTimeTick(ttZeroLogical, 3600))
+
+	// logical > 0 rounds physMs up by 1 ms (conservative hybrid-TS boundary).
+	assert.Equal(t, (baseMs+1)*1000, ExpireAtUsFromTimeTick(ttNonZeroLogical, 0))
+	assert.Equal(t, (baseMs+1)*1000, ExpireAtUsFromTimeTick(ttNonZeroLogical, -5))
+	assert.Equal(t, (baseMs+1)*1000+3600*1_000_000, ExpireAtUsFromTimeTick(ttNonZeroLogical, 3600))
+	assert.Equal(t, (baseMs+1)*1000+3600*1_000_000, ExpireAtUsFromTimeTick(ttMaxLogical, 3600))
 
 	// Exact boundary without overflow vs clamping to math.MaxInt64 on overflow.
-	maxDeltaSecs := (math.MaxInt64 - baseMs*1000) / 1_000_000
-	assert.Equal(t, baseMs*1000+maxDeltaSecs*1_000_000, ExpireAtUsFromTimeTick(tt, maxDeltaSecs))
-	assert.Equal(t, int64(math.MaxInt64), ExpireAtUsFromTimeTick(tt, maxDeltaSecs+1))
-	assert.Equal(t, int64(math.MaxInt64), ExpireAtUsFromTimeTick(tt, math.MaxInt64))
+	maxDeltaSecs := (math.MaxInt64 - (baseMs+1)*1000) / 1_000_000
+	assert.Equal(t, (baseMs+1)*1000+maxDeltaSecs*1_000_000, ExpireAtUsFromTimeTick(ttNonZeroLogical, maxDeltaSecs))
+	assert.Equal(t, int64(math.MaxInt64), ExpireAtUsFromTimeTick(ttNonZeroLogical, maxDeltaSecs+1))
+	assert.Equal(t, int64(math.MaxInt64), ExpireAtUsFromTimeTick(ttNonZeroLogical, math.MaxInt64))
+	// Max uint64 hybrid timestamp with max logical bits must not overflow physMs*1000.
+	assert.Equal(t, int64(math.MaxInt64), ExpireAtUsFromTimeTick(math.MaxUint64, math.MaxInt64))
+	assert.Positive(t, ExpireAtUsFromTimeTick(math.MaxUint64, 0))
 }
 
 func TestTombstone(t *testing.T) {

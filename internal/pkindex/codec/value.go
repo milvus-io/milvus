@@ -93,11 +93,16 @@ func (e PKEntry) IsExpired(nowUs int64) bool {
 
 // ExpireAtUsFromTimeTick computes the UTC microsecond expiration timestamp for
 // a row written at WAL time tick tt under collection.ttl.seconds = ttlSeconds (> 0).
-// Matches DataNode EntityFilterImpl.isEntityExpired (millisecond physical time
-// via tsoutil.ParseHybridTs) and clamps on int64 overflow to math.MaxInt64.
+// When the hybrid timestamp carries non-zero logical bits, physMs is rounded up
+// by 1 ms so the primary key index never considers a row expired earlier than
+// full hybrid-timestamp comparisons (at most 1 ms conservative). Overflows are
+// clamped to math.MaxInt64.
 func ExpireAtUsFromTimeTick(tt uint64, ttlSeconds int64) int64 {
-	physMs, _ := tsoutil.ParseHybridTs(tt)
-	physUs := physMs * 1000 // physMs is 46-bit (< 7.03e13), so physMs*1000 never overflows int64
+	physMs, logical := tsoutil.ParseHybridTs(tt)
+	if logical > 0 {
+		physMs++
+	}
+	physUs := physMs * 1000 // physMs is 46-bit (+1 <= 7.04e13), so physMs*1000 never overflows int64
 	if ttlSeconds <= 0 {
 		return physUs
 	}

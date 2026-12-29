@@ -101,7 +101,7 @@ func PresentForTest(ctx context.Context, d Decider, pk PK) (bool, error) {
 			!isDroppedPartition(dropped, st.partID) &&
 			!isExpiredAt(st.hasExpireAt, st.expireAtUs, safeNowUs, hasClock), nil
 	}
-	present, err := a.probePresent(ctx, []PK{pk}, dropped, safeNowUs, hasClock)
+	present, _, err := a.probePut(ctx, []PK{pk}, dropped, a.ttlMode != TTLModeNone, safeNowUs, hasClock)
 	if err != nil {
 		return false, err
 	}
