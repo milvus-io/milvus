@@ -9295,6 +9295,49 @@ func TestSearchV2KeepsHitsWhenLastQueryIsEmpty(t *testing.T) {
 	}
 }
 
+// A grouped search with no hits reports the requested TopK and all-zero Topks.
+// The REST response keeps its full shape, including topks, rather than the short
+// empty response.
+func TestSearchV2KeepsTopksForEmptyGroupedSearch(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	vectors := [][]float32{{0.1, 0.2}, {0.3, 0.4}}
+	for _, action := range []string{SearchAction, HybridSearchAction} {
+		t.Run(action, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status: commonSuccessStatus, Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+			}, nil).Once()
+			result := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+				NumQueries: 2, TopK: 2, Topks: []int64{0, 0},
+				FieldsData: []*schemapb.FieldData{}, Scores: []float32{}, Ids: &schemapb.IDs{},
+			}}
+			body := gin.H{"collectionName": "book", "limit": 2}
+			if action == SearchAction {
+				body["data"] = vectors
+				mp.EXPECT().Search(mock.Anything, mock.Anything).Return(result, nil).Once()
+			} else {
+				body["search"] = []gin.H{{"data": vectors, "annsField": FieldBookIntro, "limit": 2}}
+				body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+				mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(result, nil).Once()
+			}
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), bytes.NewReader(encoded))
+			w := httptest.NewRecorder()
+			initHTTPServerV2(mp, false).ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, float64(0), resp[HTTPReturnCode], w.Body.String())
+			assert.Empty(t, resp[HTTPReturnData], w.Body.String())
+			assert.Equal(t, []interface{}{float64(0), float64(0)}, resp[HTTPReturnTopks], w.Body.String())
+		})
+	}
+}
+
 func TestIsEmptySearchResult(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -9307,6 +9350,7 @@ func TestIsEmptySearchResult(t *testing.T) {
 		{name: "all queries empty", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 0, Topks: []int64{0, 0}}, want: true},
 		{name: "last query empty", result: &schemapb.SearchResultData{NumQueries: 4, TopK: 0, Topks: []int64{3, 3, 3, 0}}, want: false},
 		{name: "first query empty", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 3, Topks: []int64{0, 3}}, want: false},
+		{name: "grouped search with no hits keeps requested topK", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 2, Topks: []int64{0, 0}}, want: false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

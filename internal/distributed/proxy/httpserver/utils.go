@@ -4820,21 +4820,18 @@ func hasSearchAggregationResult(results *schemapb.SearchResultData) bool {
 	return results != nil && (len(results.GetAggTopks()) > 0 || len(results.GetAggBuckets()) > 0)
 }
 
-// isEmptySearchResult reports whether a flat search result holds no hits for any
-// query. SearchResultData.TopK is not a safe signal when nq > 1: the proxy reduce
-// sets it to the hit count of the last query only, so a range search whose last
-// query matches nothing reports TopK == 0 even when earlier queries have hits.
-// Topks carries the per-query counts, so their sum decides; TopK is only the
-// fallback for results that carry no Topks.
+// isEmptySearchResult reports whether REST can return the short empty response.
+// A nonzero TopK keeps the full response, so metadata such as topks, recalls and
+// storage statistics is preserved (a grouped search with no hits reports the
+// requested TopK with all-zero Topks). A zero TopK is not enough on its own: the
+// proxy reduce sets TopK to the hit count of the last query only, so a
+// multi-query range search whose last query matches nothing reports TopK == 0
+// while earlier queries have hits. Check the per-query counts as well.
 func isEmptySearchResult(results *schemapb.SearchResultData) bool {
-	if results == nil {
-		return true
+	if results.GetTopK() != 0 {
+		return false
 	}
-	topks := results.GetTopks()
-	if len(topks) == 0 {
-		return results.GetTopK() == 0
-	}
-	for _, k := range topks {
+	for _, k := range results.GetTopks() {
 		if k > 0 {
 			return false
 		}
