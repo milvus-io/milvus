@@ -39,13 +39,21 @@ class IoUringExecutor {
 
     ~IoUringExecutor();
 
+    IoUringExecutor(const IoUringExecutor&) = delete;
+    IoUringExecutor&
+    operator=(const IoUringExecutor&) = delete;
+    IoUringExecutor(IoUringExecutor&&) = delete;
+    IoUringExecutor&
+    operator=(IoUringExecutor&&) = delete;
+
     // Each ring applies the shared limit independently on its next batch.
     // Existing requests drain normally. Values outside [1, 128] restore 64.
     static void
     SetMaxInflight(uint64_t limit) noexcept;
 
     struct Result {
-        int value;
+        // Same convention as io_uring_cqe::res, including negative errno.
+        int res;
         // True for a kernel completion, including errors. This alone cannot
         // establish whether a close removed the descriptor.
         bool received_cqe;

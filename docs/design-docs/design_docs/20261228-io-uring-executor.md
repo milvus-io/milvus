@@ -105,6 +105,7 @@ submission. The executor cannot safely release buffers or replay a close
 based on elapsed time. It sets no submission deadline and does not rebuild
 the ring. A persistent submission failure can leave tasks waiting indefinitely.
 
+`Result::res` holds the operation result or a negative errno.
 The `received_cqe` flag identifies a kernel completion. A malformed close
 can fail before removing the descriptor, while a flush error can occur
 after removal. The executor rejects malformed close entries locally so

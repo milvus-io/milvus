@@ -339,8 +339,8 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
 
     // Resuming may immediately release the coroutine frame; never touch it afterward.
     static void
-    Complete(Request* request, int value, bool received_cqe = false) noexcept {
-        request->result = {value, received_cqe};
+    Complete(Request* request, int res, bool received_cqe = false) noexcept {
+        request->result = {res, received_cqe};
         request->continuation.resume();
     }
 

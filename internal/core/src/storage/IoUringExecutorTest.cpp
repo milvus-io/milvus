@@ -83,7 +83,7 @@ class IoUringExecutorTest : public ::testing::Test {
         worker.drain();
         barrier.requestCancellation();
         while (!marker.isReady()) worker.drive();
-        EXPECT_EQ(std::move(marker).get().value, -ECANCELED);
+        EXPECT_EQ(std::move(marker).get().res, -ECANCELED);
     }
 
     // Resume on the ring thread after the only request completes. All the
@@ -94,11 +94,11 @@ class IoUringExecutorTest : public ::testing::Test {
             io_uring_sqe seed{};
             io_uring_prep_nop(&seed);
             const auto first = co_await ring->Submit(seed);
-            EXPECT_EQ(first.value, 0);
+            EXPECT_EQ(first.res, 0);
             auto results =
                 co_await folly::coro::collectAllRange(std::move(jobs));
             for (auto result : results) {
-                EXPECT_EQ(result.value, 0);
+                EXPECT_EQ(result.res, 0);
                 EXPECT_TRUE(result.received_cqe);
             }
         };
@@ -130,7 +130,7 @@ TEST_F(IoUringExecutorTest, SubmitsOnNamedEventBaseThread) {
     });
     io_uring_sqe nop{};
     io_uring_prep_nop(&nop);
-    EXPECT_EQ(blockingWait(ring->Submit(nop)).value, 0);
+    EXPECT_EQ(blockingWait(ring->Submit(nop)).res, 0);
 }
 
 TEST_F(IoUringExecutorTest, PreservesWritePriorityAndOffset) {
@@ -151,7 +151,7 @@ TEST_F(IoUringExecutorTest, PreservesWritePriorityAndOffset) {
     sqe.ioprio = idle;
     const auto result =
         blockingWait(ring->Submit(sqe, {LoadSchedulingPriority::Low, 1}));
-    EXPECT_EQ(result.value, 1);
+    EXPECT_EQ(result.res, 1);
     EXPECT_TRUE(result.received_cqe);
     char actual{};
     ASSERT_EQ(pread(fileno(file), &actual, 1, 4096), 1);
@@ -162,7 +162,7 @@ TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
     io_uring_sqe sqe{};
     io_uring_prep_close(&sqe, -1);
     const auto bad = blockingWait(ring->Submit(sqe));
-    EXPECT_EQ(bad.value, -EBADF);
+    EXPECT_EQ(bad.res, -EBADF);
     EXPECT_TRUE(bad.received_cqe);
 
     auto* file = std::tmpfile();
@@ -173,12 +173,12 @@ TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
     const int fd = fileno(file);
     const std::string bytes = "eventbase-owned ring";
     io_uring_prep_write(&sqe, fd, bytes.data(), bytes.size(), 0);
-    EXPECT_EQ(blockingWait(ring->Submit(sqe)).value, bytes.size());
+    EXPECT_EQ(blockingWait(ring->Submit(sqe)).res, bytes.size());
     io_uring_prep_fsync(&sqe, fd, 0);
-    EXPECT_EQ(blockingWait(ring->Submit(sqe)).value, 0);
+    EXPECT_EQ(blockingWait(ring->Submit(sqe)).res, 0);
     std::string read(bytes.size(), '\0');
     io_uring_prep_read(&sqe, fd, read.data(), read.size(), 0);
-    EXPECT_EQ(blockingWait(ring->Submit(sqe)).value, read.size());
+    EXPECT_EQ(blockingWait(ring->Submit(sqe)).res, read.size());
     EXPECT_EQ(read, bytes);
 }
 
@@ -188,7 +188,7 @@ TEST_F(IoUringExecutorTest, RejectsUnsupportedEntriesBeforeSubmission) {
     });
     auto rejected = [&](io_uring_sqe sqe) {
         const auto result = blockingWait(ring->Submit(sqe));
-        EXPECT_EQ(result.value, -EINVAL);
+        EXPECT_EQ(result.res, -EINVAL);
         EXPECT_FALSE(result.received_cqe);
     };
     io_uring_sqe sqe{};
@@ -226,13 +226,13 @@ TEST_F(IoUringExecutorTest, InheritsCancellationUnlessShielded) {
         io_uring_sqe sqe{};
         io_uring_prep_nop(&sqe);
         const auto cancelled = co_await ring->Submit(sqe);
-        EXPECT_EQ(cancelled.value, -ECANCELED);
+        EXPECT_EQ(cancelled.res, -ECANCELED);
         EXPECT_FALSE(cancelled.received_cqe);
 
         // Cleanup operations such as close must run after caller cancellation.
         const auto cleanup = co_await co_withCancellation(
             folly::CancellationToken{}, ring->Submit(sqe));
-        EXPECT_EQ(cleanup.value, 0);
+        EXPECT_EQ(cleanup.res, 0);
         EXPECT_TRUE(cleanup.received_cqe);
     };
     blockingWait(co_withCancellation(source.getToken(), submit()));
@@ -251,7 +251,7 @@ TEST_F(IoUringExecutorTest, ConcurrentCallers) {
                 requests.push_back(ring->Submit(sqe));
             for (auto result : blockingWait(
                      folly::coro::collectAllRange(std::move(requests)))) {
-                EXPECT_EQ(result.value, 0);
+                EXPECT_EQ(result.res, 0);
                 EXPECT_TRUE(result.received_cqe);
             }
         }));
@@ -303,7 +303,7 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
     auto other = std::async(std::launch::async, [&] {
         // Neither a HIGH request nor a newer LOW request should consume
         // the turn reserved for the older LOW sync.
-        EXPECT_EQ(blockingWait(ring->Submit(sqe)).value, 0);
+        EXPECT_EQ(blockingWait(ring->Submit(sqe)).res, 0);
         return blockingWait(
             ring->Submit(sqe, {LoadSchedulingPriority::Low, 2}));
     });
@@ -311,8 +311,8 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
     EXPECT_EQ(syncs.load(), 16);
     EXPECT_EQ(eventfd_write(gate, 1), 0);
     while (!pending.isReady()) worker.drive();
-    EXPECT_EQ(other.get().value, 0);
-    for (auto result : std::move(pending).get()) EXPECT_GT(result.value, 0);
+    EXPECT_EQ(other.get().res, 0);
+    for (auto result : std::move(pending).get()) EXPECT_GT(result.res, 0);
     EXPECT_EQ(syncs.load(), 32);
 }
 
@@ -459,7 +459,7 @@ TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
     DrainArrivals(worker);
     EXPECT_EQ(eventfd_write(sync_gate, 1), 0);
     while (!urgent.isReady()) worker.drive();
-    EXPECT_EQ(std::move(urgent).get().value, 0);
+    EXPECT_EQ(std::move(urgent).get().res, 0);
     EXPECT_EQ(eventfd_write(io_gate, 1), 0);
     while (!busy.isReady()) worker.drive();
     std::move(busy).get();
@@ -566,14 +566,14 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
         while (!first_low.isReady()) worker.drive();
     });
     last_minute.requestCancellation();
-    EXPECT_EQ(std::move(first_low).get().value, -ECANCELED);
+    EXPECT_EQ(std::move(first_low).get().res, -ECANCELED);
     while (!busy.isReady() || !queued.isReady() || !cancelled.isReady())
         worker.drive();
     auto rejection = std::move(cancelled).get();
-    EXPECT_EQ(rejection.value, -ECANCELED);
+    EXPECT_EQ(rejection.res, -ECANCELED);
     EXPECT_FALSE(rejection.received_cqe);
-    for (auto result : std::move(busy).get()) EXPECT_GT(result.value, 0);
-    for (auto result : std::move(queued).get()) EXPECT_EQ(result.value, 0);
+    for (auto result : std::move(busy).get()) EXPECT_GT(result.res, 0);
+    for (auto result : std::move(queued).get()) EXPECT_EQ(result.res, 0);
     EXPECT_EQ(issued, (std::vector<int>{7, 8, 11, 3, 4, 5, 10, 2, 6, 9, 1, 0}));
 }
 
