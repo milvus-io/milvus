@@ -2049,6 +2049,7 @@ func TestQueryNodeLoadCPUQoS(t *testing.T) {
 	pt := &ComponentParam{}
 	pt.Init(base)
 	item := &pt.QueryNodeCfg.LoadCPUQoS
+	assert.True(t, item.Forbidden)
 	assert.Equal(t, "queryNode.segcore.load.cpuQoS", item.Key)
 	assert.False(t, item.Export)
 	assert.Equal(t, "off", item.GetValue())
