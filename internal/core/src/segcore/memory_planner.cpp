@@ -23,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <arrow/record_batch.h>
@@ -91,20 +92,18 @@ ReadFileRowGroupBlock(
     return tables;
 }
 
-template <typename Submit>
+constexpr size_t kGrowingReadWindow = 4;
+
+template <typename Submit, typename Consume>
 void
-RunGrowingFileTasks(size_t file_count,
-                    Submit submit,
-                    const std::function<void(size_t)>& finish = {}) {
-    std::array<std::future<void>, kGrowingReadWindow> pending;
+RunGrowingFileTasks(size_t file_count, Submit submit, Consume consume) {
+    std::array<std::invoke_result_t<Submit, size_t>, kGrowingReadWindow>
+        pending;
     // Tasks borrow the caller's state even if a partial submission fails.
     auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
     size_t next = 0;
     auto collect = [&] {
-        pending[next % pending.size()].get();
-        if (finish) {
-            finish(next);
-        }
+        consume(next, pending[next % pending.size()].get());
         ++next;
     };
     size_t index = 0;
@@ -243,12 +242,13 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
         prepared.push_back(open_file(0));
     } else if (!files.empty()) {
         auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
-        prepared.resize(files.size());
-        RunGrowingFileTasks(files.size(), [&](size_t index) {
-            check_cancel();
-            return pool.Submit(
-                [&, index] { prepared[index] = open_file(index); });
-        });
+        RunGrowingFileTasks(
+            files.size(),
+            [&](size_t index) {
+                check_cancel();
+                return pool.Submit(open_file, index);
+            },
+            [&](size_t, auto file) { prepared.push_back(std::move(file)); });
     }
     check_cancel();
     return prepared;
@@ -381,8 +381,7 @@ TryReadGrowingRowGroups(
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,
-    const std::function<void(size_t, const arrow::Table&)>& consume,
-    const std::function<void(size_t)>& finish) {
+    const std::function<void(size_t, const arrow::Table&)>& consume) {
     if (files.size() < 2) {
         return false;
     }
@@ -416,10 +415,13 @@ TryReadGrowingRowGroups(
                            paths[index],
                            tables.status().ToString());
                 check_cancel();
-                consume(index, *tables.ValueOrDie().front());
+                return std::move(tables.ValueOrDie().front());
             });
         },
-        finish);
+        [&](size_t index, const std::shared_ptr<arrow::Table>& table) {
+            check_cancel();
+            consume(index, *table);
+        });
     check_cancel();
     return true;
 }

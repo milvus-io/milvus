@@ -280,12 +280,12 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
         ++seen[index];
     };
     size_t next = 0;
-    auto finish = [&](size_t index) {
+    auto ordered = [&](size_t index, const arrow::Table& table) {
         EXPECT_EQ(index, next++);
-        EXPECT_EQ(seen[index], 1);
+        consume(index, table);
     };
-    ASSERT_TRUE(TryReadGrowingRowGroups(
-        keys, files, priority, nullptr, consume, finish));
+    ASSERT_TRUE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, ordered));
     EXPECT_EQ(next, files.size());
     fs->counts->on_data_read = {};
     EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));

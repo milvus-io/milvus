@@ -10,7 +10,6 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -1022,8 +1021,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
         static const std::string operation =
             "SegmentGrowingImpl::load_column_group_data_internal()";
-        std::mutex scratch_mutex;
-        auto convert = [&](const arrow::Table& table, auto&& append) {
+        auto convert = [&](const arrow::Table& table,
+                           size_t remaining_files = 0) {
             size_t batch_num_rows = table.num_rows();
             for (int i = 0; i < table.schema()->num_fields(); ++i) {
                 CheckCancellation(
@@ -1056,48 +1055,23 @@ SegmentGrowingImpl::load_column_group_data_internal(
                         ? field.get_dim()
                         : 1,
                     batch_num_rows);
-                // Bound temporary decoded buffers to one column per group.
-                if (IsArrayDataType(data_type) ||
-                    IsSparseFloatVectorDataType(data_type) ||
-                    data_type == DataType::BOOL) {
-                    std::lock_guard lock(scratch_mutex);
-                    CheckCancellation(
-                        op_ctx, id_, column_group_id.get(), operation);
-                    field_data->FillFieldData(table.column(i));
-                } else {
-                    field_data->FillFieldData(table.column(i));
+                field_data->FillFieldData(table.column(i));
+                auto& batches = field_data_map[it->first];
+                if (batches.empty() && remaining_files) {
+                    batches.reserve(remaining_files);
                 }
-                append(it->first, std::move(field_data));
+                batches.push_back(std::move(field_data));
             }
         };
 
-        auto append = [&](FieldId id, FieldDataPtr data) {
-            field_data_map[id].push_back(std::move(data));
-        };
-
-        using Columns = std::vector<std::pair<FieldId, FieldDataPtr>>;
-        std::array<Columns, kGrowingReadWindow> window;
         auto consume = [&](size_t index, const arrow::Table& table) {
-            auto& columns = window[index % window.size()];
-            columns.reserve(table.num_columns());
-            convert(table, [&](FieldId id, FieldDataPtr data) {
-                columns.emplace_back(id, std::move(data));
-            });
-        };
-        auto finish = [&](size_t index) {
-            CheckCancellation(op_ctx, id_, column_group_id.get(), operation);
-            auto& columns = window[index % window.size()];
-            for (auto& [id, data] : columns) {
-                append(id, std::move(data));
-            }
-            columns.clear();
+            convert(table, prepared_files.size() - index);
         };
         if (!TryReadGrowingRowGroups(insert_files,
                                      prepared_files,
                                      infos.load_priority,
                                      op_ctx,
-                                     consume,
-                                     finish)) {
+                                     consume)) {
             auto column_group_info =
                 FieldDataInfo(column_group_id.get(), num_rows, "");
             column_group_info.arrow_reader_channel->set_capacity(
@@ -1162,7 +1136,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
                 CheckCancellation(
                     op_ctx, id_, column_group_id.get(), operation);
                 for (const auto& table_info : r->arrow_tables) {
-                    convert(*table_info.table, append);
+                    convert(*table_info.table);
                 }
             }
             // The loop consumed the close marker, even if the producer failed.
