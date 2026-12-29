@@ -92,8 +92,11 @@ RunPackedIndexLoad(PackedIndexSource& source,
             AssertInfo(expected <= storage::EntryTargetSize(entry.target),
                        "packed entry exceeds planned destination: {}",
                        entry.name);
-            auto write = [&](size_t offset, const uint8_t* bytes, size_t size) {
-                storage::ThrowIfCancelled(token, "read packed index");
+            auto write = [&](size_t offset,
+                             const uint8_t* bytes,
+                             size_t size,
+                             const folly::CancellationToken& slice_token) {
+                storage::ThrowIfCancelled(slice_token, "read packed index");
                 AssertInfo(offset <= expected && size <= expected - offset,
                            "packed entry exceeds declared size: {}",
                            entry.name);
@@ -141,7 +144,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                                 size & ~storage::FileWriter::ALIGNMENT_MASK;
                             if (prefix != 0) {
                                 file.staging->WriteAt(
-                                    absolute, bytes, prefix, token);
+                                    absolute, bytes, prefix, slice_token);
                             }
                             std::vector<uint8_t> tail(size - prefix + padding,
                                                       0);
@@ -150,7 +153,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             file.staging->WriteAt(absolute + prefix,
                                                   tail.data(),
                                                   tail.size(),
-                                                  token);
+                                                  slice_token);
                             return;
                         }
                         auto* padded = static_cast<uint8_t*>(std::aligned_alloc(
@@ -165,9 +168,10 @@ RunPackedIndexLoad(PackedIndexSource& source,
                         std::memcpy(padded, bytes, size);
                         std::memset(padded + size, 0, padding);
                         file.staging->WriteAt(
-                            absolute, padded, size + padding, token);
+                            absolute, padded, size + padding, slice_token);
                     } else {
-                        file.staging->WriteAt(absolute, bytes, size, token);
+                        file.staging->WriteAt(
+                            absolute, bytes, size, slice_token);
                     }
                 }
             };
@@ -177,7 +181,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                 size_t offset = 0;
                 co_await entry_reader.ReadEntryStreamAsync(
                     entry.name, [&](const uint8_t* bytes, size_t size) {
-                        write(offset, bytes, size);
+                        write(offset, bytes, size, token);
                         offset += size;
                     });
                 AssertInfo(

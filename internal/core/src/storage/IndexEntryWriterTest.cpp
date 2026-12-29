@@ -2737,6 +2737,35 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedFailureStopsFurtherReads) {
     }
 }
 
+TEST_F(IndexEntryWriterV3Test, SliceFailureCancelsTheTokenSuppliedToWriters) {
+    const auto path = kV3FilePath + "_slice_token";
+    const auto data = GeneratePattern(kMinStreamSliceSize);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    folly::CancellationToken observed;
+    try {
+        folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
+            "data",
+            [&](size_t,
+                const uint8_t*,
+                size_t,
+                const folly::CancellationToken& token) {
+                observed = token;
+                ThrowInfo(milvus::ErrorCode::FileWriteFailed,
+                          "injected staging failure");
+            }));
+        FAIL() << "expected staging failure";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FileWriteFailed);
+    }
+    EXPECT_TRUE(observed.isCancellationRequested());
+}
+
 TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     IndexEntryStreamConfigGuard config;
     const auto data = GeneratePattern(kMinStreamSliceSize);

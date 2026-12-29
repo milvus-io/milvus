@@ -69,6 +69,13 @@ class IndexEntryReader {
     folly::coro::Task<Entry>
     ReadEntryAsync(const std::string& name);
 
+    // A failed slice cancels writes already waiting on the same download.
+    using CancellableSliceWriter = std::function<void(
+        size_t, const uint8_t*, size_t, const folly::CancellationToken&)>;
+    folly::coro::Task<void>
+    ReadEntryStreamAtAsync(const std::string& name,
+                           CancellableSliceWriter write);
+
     folly::coro::Task<void>
     ReadEntryStreamAtAsync(
         const std::string& name,
@@ -228,7 +235,7 @@ class IndexEntryReader {
     struct EntryStreamDownloadState {
         std::string name;
         std::unique_ptr<PositionedFileWriter> writer;
-        std::function<void(size_t, const uint8_t*, size_t)> write;
+        CancellableSliceWriter write;
         uint32_t expected_crc;
         std::vector<RangeCrc> range_crcs;
     };

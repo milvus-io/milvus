@@ -914,6 +914,13 @@ IndexEntryReader::PrepareEntryStreamDownload(const std::string& name,
         state.writer = std::make_unique<PositionedFileWriter>(
             local_path, meta.plaintext_size, write_priority);
     }
+    state.write = [writer = state.writer.get()](
+                      size_t offset,
+                      const uint8_t* data,
+                      size_t bytes,
+                      const folly::CancellationToken& token) {
+        writer->WriteAt(offset, data, bytes, token);
+    };
     return state;
 }
 
@@ -957,12 +964,6 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
         cancellation_token_, failure.cancellation.getToken(), caller_token);
-    if (state.writer) {
-        state.write = [writer = state.writer.get(), cancellation_token](
-                          size_t offset, const uint8_t* data, size_t bytes) {
-            writer->WriteAt(offset, data, bytes, cancellation_token);
-        };
-    }
     futures.reserve(futures.size() + StreamDownloadTaskCount(meta));
 
     if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
@@ -1040,7 +1041,8 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                             state.write(
                                 output_offset,
                                 reinterpret_cast<const uint8_t*>(plain.data()),
-                                plain.size());
+                                plain.size(),
+                                cancellation_token);
                             state.range_crcs[i] = {
                                 Crc32cValue(reinterpret_cast<const uint8_t*>(
                                                 plain.data()),
@@ -1104,7 +1106,10 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                                           "Failed to read entry slice");
                             }
 
-                            state.write(output_offset, buf.data(), len);
+                            state.write(output_offset,
+                                        buf.data(),
+                                        len,
+                                        cancellation_token);
                             state.range_crcs[seq] = {
                                 Crc32cValue(buf.data(), len), len};
                         } catch (...) {
@@ -1146,6 +1151,19 @@ folly::coro::Task<void>
 IndexEntryReader::ReadEntryStreamAtAsync(
     const std::string& name,
     std::function<void(size_t, const uint8_t*, size_t)> write) {
+    return ReadEntryStreamAtAsync(
+        name,
+        [write = std::move(write)](size_t offset,
+                                   const uint8_t* data,
+                                   size_t size,
+                                   const folly::CancellationToken&) {
+            write(offset, data, size);
+        });
+}
+
+folly::coro::Task<void>
+IndexEntryReader::ReadEntryStreamAtAsync(const std::string& name,
+                                         CancellableSliceWriter write) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto token =
@@ -1265,8 +1283,12 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     PositionedFileWriter writer(local_path, GetEntrySize(name), write_priority);
     try {
         co_await ReadEntryStreamAtAsync(
-            name, [&](size_t offset, const uint8_t* data, size_t len) {
-                writer.WriteAt(offset, data, len, token);
+            name,
+            [&](size_t offset,
+                const uint8_t* data,
+                size_t len,
+                const folly::CancellationToken& slice_token) {
+                writer.WriteAt(offset, data, len, slice_token);
             });
         writer.Finish();
     } catch (...) {
