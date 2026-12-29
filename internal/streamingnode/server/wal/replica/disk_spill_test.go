@@ -33,7 +33,7 @@ func TestReplicaFlushingVisibilityAndOverflow(t *testing.T) {
 		once.Do(func() { close(started); <-release })
 		return write(d, s, batch, data)
 	}).Build().UnPatch()
-	log := replayLog{blockMessage(11, "v", nil), blockMessage(12, "other", nil), spillMessage(13), blockMessage(14, "v", nil)}
+	log := replayLog{typedRecord(11, "v", message.MessageTypeInsert), blockMessage(12, "other", nil), spillMessage(13), blockMessage(14, "v", nil)}
 	b := NewBuffer(10, WithRangeReader(log), WithL1MaxBytes(0), WithL2Config(t.TempDir(), 1<<20, 2<<20))
 	defer b.Close()
 	resume := sync.OnceFunc(func() { close(release) })
@@ -59,6 +59,12 @@ func TestReplicaFlushingVisibilityAndOverflow(t *testing.T) {
 			resume()
 			b.disk.pending.Wait()
 		}
+		filtered, err := c.WindowAfterWithFilter(t.Context(), 10, 14, WindowFilter{
+			VChannel: "v", ExactVChannel: true, Classes: MessageClassInsert,
+		})
+		require.NoError(t, err)
+		require.Len(t, filtered, 1)
+		require.EqualValues(t, 11, filtered[0].TimeTick())
 		got, err := c.Window(t.Context(), 14, "v")
 		require.NoError(t, err)
 		require.Len(t, got, 3)
@@ -493,4 +499,143 @@ func TestStopSpillConcurrentTruncateNoPanic(t *testing.T) {
 
 	close(release)
 	<-stopDone
+}
+
+// A type-only record deliberately has no decodable body or specialized header.
+func typedRecord(tick uint64, vc string, kind message.MessageType) message.ImmutableMessage {
+	return message.NewMutableMessageBeforeAppend(nil, map[string]string{"_vc": vc, "_t": strconv.Itoa(int(kind))}).
+		WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+}
+
+func TestSpillMessageClasses(t *testing.T) {
+	for class, kinds := range map[MessageClass][]message.MessageType{
+		MessageClassVChannelDDL: {
+			message.MessageTypeCreateCollection, message.MessageTypeAlterCollection,
+			message.MessageTypeDropCollection, message.MessageTypeSchemaChange, message.MessageTypeRestoreSnapshot,
+			message.MessageTypeCreatePartition, message.MessageTypeDropPartition,
+		},
+		MessageClassCreateSegment:               {message.MessageTypeCreateSegment},
+		MessageClassInsert:                      {message.MessageTypeInsert},
+		MessageClassDelete:                      {message.MessageTypeDelete},
+		MessageClassInsert | MessageClassDelete: {message.MessageTypeUpsert}, // malformed header
+		MessageClassOther: {
+			message.MessageTypeTimeTick, message.MessageTypeFlush, message.MessageTypeFlushAll,
+			message.MessageTypeManualFlush, message.MessageTypeAlterWAL, message.MessageTypeRecoveryBarrier,
+			message.MessageTypeTruncateCollection, message.MessageTypeTxn, message.MessageTypeUnknown,
+		},
+	} {
+		for _, kind := range kinds {
+			require.Equal(t, class, classifyMessage(typedRecord(12, "v1", kind)), "kind %v", kind)
+		}
+	}
+	upsert := func(rows uint64) message.ImmutableMessage {
+		return message.NewUpsertMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.UpsertMessageHeader{DeleteRows: rows}).WithBody(&message.UpsertMessageBody{}).
+			MustBuildMutable().WithTimeTick(13).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(13))
+	}
+	require.Equal(t, MessageClassInsert, classifyMessage(upsert(0)))
+	require.Equal(t, MessageClassInsert|MessageClassDelete, classifyMessage(upsert(1)))
+	for _, tc := range []struct {
+		want MessageClass
+		body []message.ImmutableMessage
+	}{
+		{MessageClassOther, nil},
+		{MessageClassInsert, []message.ImmutableMessage{typedRecord(12, "v1", message.MessageTypeInsert)}},
+		{MessageClassDelete, []message.ImmutableMessage{typedRecord(12, "v1", message.MessageTypeDelete)}},
+		{MessageClassInsert, []message.ImmutableMessage{upsert(0)}},
+		{MessageClassInsert | MessageClassDelete, []message.ImmutableMessage{upsert(1)}},
+		{MessageClassInsert | MessageClassDelete, []message.ImmutableMessage{typedRecord(12, "v1", message.MessageTypeDelete), upsert(0)}},
+	} {
+		sample := spillTxn(t)
+		builder := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(sample.Begin()))
+		for _, body := range tc.body {
+			builder.Add(body)
+		}
+		txn, err := builder.Build(message.MustAsImmutableCommitTxnMessageV2(sample.Commit()))
+		require.NoError(t, err)
+		require.Equal(t, tc.want, classifyMessage(txn))
+	}
+}
+
+func TestFilteredSpillSkipsCorruption(t *testing.T) {
+	b := NewBuffer(0, WithL1MaxBytes(0), WithL2Config(t.TempDir(), 64<<20, 128<<20))
+	defer b.Close()
+	var batch []message.ImmutableMessage
+	for i := 1; i <= 65; i++ {
+		batch = append(batch, typedRecord(uint64(i), "v"+strconv.Itoa(i), message.MessageTypeInsert))
+	}
+	flushBatch(b, append(batch, typedRecord(66, "", message.MessageTypeTimeTick))...)
+	flushBatch(b, typedRecord(67, "v65", message.MessageTypeInsert), typedRecord(68, "v1", message.MessageTypeCreateSegment),
+		typedRecord(69, "v1", message.MessageTypeCreateCollection), typedRecord(70, "", message.MessageTypeTimeTick))
+	flushBatch(b, typedRecord(71, "v65", message.MessageTypeInsert), typedRecord(72, "v65", message.MessageTypeCreateSegment),
+		typedRecord(73, "v65", message.MessageTypeCreatePartition))
+	seg := b.disk.active
+	require.Len(t, seg.blocks, 3)
+	for _, idx := range seg.blocks[:2] {
+		_, err := seg.file.WriteAt([]byte{255}, idx.offset)
+		require.NoError(t, err)
+	}
+	// Give the mixed block a valid CRC but an invalid Insert frame.
+	idx := &seg.blocks[2]
+	data := make([]byte, idx.length)
+	_, err := seg.file.ReadAt(data, idx.offset)
+	require.NoError(t, err)
+	data[prefixSize] = 255
+	idx.crc32c = crc32.Checksum(data, spillCRC)
+	_, err = seg.file.WriteAt(data, idx.offset)
+	require.NoError(t, err)
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+	for class, tick := range map[MessageClass]uint64{MessageClassVChannelDDL: 73, MessageClassCreateSegment: 72} {
+		filter := WindowFilter{VChannel: "v65", ExactVChannel: true, Classes: class}
+		got, err := c.WindowAfterWithFilter(t.Context(), 0, 73, filter)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, tick, got[0].TimeTick())
+	}
+	for _, after := range []uint64{0, 66, 70} {
+		_, err = c.WindowAfter(t.Context(), after, 73, "v65")
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}
+}
+
+func BenchmarkReplicaFilteredL2(b *testing.B) {
+	buf := NewBuffer(0, WithL1MaxBytes(0), WithL2Config(b.TempDir(), 64<<20, 128<<20))
+	defer buf.Close()
+	var tick uint64
+	for range 100 {
+		batch := make([]message.ImmutableMessage, 0, 1001)
+		for range 1000 {
+			tick++
+			batch = append(batch, typedRecord(tick, "v1", message.MessageTypeInsert))
+		}
+		tick++
+		flushBatch(buf, append(batch, typedRecord(tick, "", message.MessageTypeTimeTick))...)
+	}
+	flushBatch(buf, typedRecord(tick+1, "v1", message.MessageTypeCreatePartition), typedRecord(tick+2, "v1", message.MessageTypeCreateSegment))
+	c, _, err := buf.Pin(false)
+	require.NoError(b, err)
+	defer c.Close()
+	for _, tc := range []struct {
+		name    string
+		classes MessageClass
+		count   int
+	}{
+		{"LegacyWindow", 0, int(tick) + 2},
+		{"Schema", MessageClassVChannelDDL, 1},
+		{"MetadataPrefix", MessageClassVChannelDDL | MessageClassCreateSegment, 2},
+		{"GrowingDeletePrefix", MessageClassVChannelDDL | MessageClassCreateSegment | MessageClassDelete, 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			filter := WindowFilter{VChannel: "v1", ExactVChannel: tc.classes != 0, Classes: tc.classes}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := c.WindowAfterWithFilter(b.Context(), 0, tick+2, filter)
+				if err != nil || len(got) != tc.count {
+					b.Fatalf("window returned %d records, error %v", len(got), err)
+				}
+			}
+		})
+	}
 }
