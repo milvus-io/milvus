@@ -304,34 +304,48 @@ TryReadGrowingRowGroups(
     const auto scheduling_priority =
         cachinglayer::LoadAdmissionController::ResolvePriority(
             ctx, ToLoadSchedulingPriority(priority));
+    folly::CancellationSource stop;
     auto read = [&](const PreparedParquetFiles::value_type& file)
         -> folly::coro::Task<void> {
-        const auto& token = co_await folly::coro::co_current_cancellation_token;
-        storage::ThrowIfCancelled(token, operation);
-        co_await folly::coro::co_reschedule_on_current_executor;
-        const size_t index = &file - files.data();
-        const auto bytes = file->row_group_metadata().Get(0).memory_size();
+        if (stop.isCancellationRequested()) {
+            co_return;
+        }
         cachinglayer::LoadAdmissionLease lease;
         try {
+            const auto token = folly::cancellation_token_merge(
+                stop.getToken(),
+                co_await folly::coro::co_current_cancellation_token);
+            storage::ThrowIfCancelled(token, operation);
+            co_await folly::coro::co_reschedule_on_current_executor;
+            const size_t index = &file - files.data();
+            const auto bytes = file->row_group_metadata().Get(0).memory_size();
             lease = co_await budget.AcquireAsync({bytes, 1},
                                                  scheduling_priority,
                                                  token,
                                                  ctx ? ctx->sequence_id : 0);
+            storage::ThrowIfCancelled(token, operation);
+            auto tables = ReadFileRowGroupBlock(file, 0, 1, bytes, token);
+            if (!tables.ok()) {
+                ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
+                          "[StorageV2] Failed to read growing file {}: {}",
+                          paths[index],
+                          tables.status().ToString());
+            }
+            storage::ThrowIfCancelled(token, operation);
+            // The Arrow buffers must be destroyed before releasing admission.
+            consume(index, *tables.ValueOrDie().front(), token);
         } catch (const folly::OperationCancelled&) {
-            ThrowInfo(ErrorCode::FollyCancel,
-                      "Growing row group admission cancelled");
+            if (!stop.requestCancellation()) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "Growing row group load cancelled");
+            }
+        } catch (...) {
+            // Cancel waiters before releasing the slot. Only the first failure
+            // escapes so a cancelled peer cannot mask the original error.
+            if (!stop.requestCancellation()) {
+                throw;
+            }
         }
-        storage::ThrowIfCancelled(token, operation);
-        auto tables = ReadFileRowGroupBlock(file, 0, 1, bytes, token);
-        if (!tables.ok()) {
-            ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
-                      "[StorageV2] Failed to read growing file {}: {}",
-                      paths[index],
-                      tables.status().ToString());
-        }
-        storage::ThrowIfCancelled(token, operation);
-        // The Arrow buffers must be destroyed before releasing admission.
-        consume(index, *tables.ValueOrDie().front(), token);
     };
     auto tasks = files | std::views::transform(read);
     RunGrowingFileTasks(std::move(tasks), priority, ctx);

@@ -442,6 +442,7 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
             ++converted;
             cancel.requestCancellation();
         };
+    const auto before_failure = small->counts->opens.load();
     small->counts->fail_reads = true;
     try {
         TryReadGrowingRowGroups(keys, files, priority, &ctx, consume);
@@ -450,6 +451,7 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
     }
     EXPECT_EQ(converted, 0);
+    EXPECT_EQ(small->counts->opens, before_failure + 1);
     small->counts->fail_reads = false;
     try {
         TryReadGrowingRowGroups(keys, files, priority, &ctx, consume);
