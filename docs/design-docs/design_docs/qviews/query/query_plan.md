@@ -2,11 +2,11 @@
 
 ## Phase 1 binding
 
-`queryclient.SNClient` uses the SN transport's `WALReplicas` to obtain a private
+`wal.Router` uses the SN transport's `WALReplicas` to obtain a private
 assignment snapshot and its change notification channel in one call.
-`PlanOptions` carries writer preference, previous and
+`wal.PlanOptions` carries writer preference, previous and
 excluded assignments, fail-fast policy and hedge admission. Eligible
-non-Strong plans can race a second WAL via `lbstats.RaceHedge`. Only the
+non-Strong plans can race a second WAL via `ha.RaceHedge`. Only the
 winning assignment binds the plan. A forced Hybrid overload switch uses
 fail-fast planning from the first pass, suppressing waits and hedges and
 preserving the original overload if planning fails.
@@ -21,7 +21,7 @@ snapshot changes. Each retry reads fresh snapshots and notification channels.
 Strong Phase 1 planning and `GetMVCCTimestamp` require the advertised RW, a
 positive matching writer term and writer admission. For non-Strong Phase 1 MVCC
 inputs, Proxy rotates across healthy WAL replicas of the PChannel via Layer 1-A
-`WALReplicaExecutor`. Once Phase 1 locks `(ShardID, Version, QueryPlanMVCC)`,
+`wal.Router`. Once Phase 1 locks `(ShardID, Version, QueryPlanMVCC)`,
 Phase 2 `StreamingWorkNode` execution (and retained-plan requery) for **both
 Strong and non-Strong** plans may execute on any healthy WAL replica in the
 PChannel with `sourceWAL` as fallback. Both roles use the same candidate
@@ -223,7 +223,7 @@ the RW under `Strong` consistency:
    - On a non-source RO, a missing or unusable local View, physical instance removal,
      or readiness budget expiry while the caller is live returns
      `VIEW_CODE_NOT_PRIMARY` — **never** `VIEW_CODE_VIEW_INVALIDATED` — so
-     Layer 1-A (`WALReplicaExecutor`) jumps directly to `sourceWAL` (at most one
+     Layer 1-A (`wal.Router`) jumps directly to `sourceWAL` (at most one
      RO wait before source fallback) without canceling sibling QueryNode work.
    - Reader closure or `WaitThrough` EOF preserves `VIEW_CODE_ON_SHUTDOWN`;
      contract errors (`VIEW_CODE_STALE_QUERY_SCHEMA`, input errors, caller

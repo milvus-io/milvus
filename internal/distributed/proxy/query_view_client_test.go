@@ -129,9 +129,9 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		watch := mockey.Mock(optimizers.WatchQueryHook).Return(func() {}).Build()
 		mockey.Mock(streaming.WAL).Return(&startupWAL{}).Build()
 		mockey.Mock(querynodehandler.NewClient).Return(&startupQueryNodeClient{viewClient: &startupQueryViewClient{}}).Build()
-		mockey.Mock(queryclient.NewLegacyViewQueryClient).To(func(cfg queryclient.ViewQueryClientConfig, _ queryclient.QueryPlanClient, service queryclient.ViewQueryServiceClient, _ resolver.ShardResolver) queryclient.Client {
+		mockey.Mock(queryclient.New).To(func(cfg queryclient.Config, _ queryclient.StreamingNodeTransport, service queryclient.QueryNodeTransport, _ resolver.ShardResolver) queryclient.Client {
 			require.Nil(t, cfg.QueryHook)
-			nodes, _ := service.UnavailableQueryNodes()
+			nodes, _ := service.UnavailableNodes()
 			require.Equal(t, []int64{11}, nodes)
 			return &fakeViewQueryClient{}
 		}).Build()

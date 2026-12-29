@@ -100,7 +100,7 @@ func TestLoadCheckAllQueryEntrypoints(t *testing.T) {
 		require.Zero(t, req.GetVersion())
 		return nil, merr.WrapErrCollectionNotLoaded(100)
 	})
-	client := newShardViewQueryClient(1, plans, &fakeViewQueryServiceClient{})
+	client := newTestShard(1, plans, &fakeViewQueryServiceClient{})
 	defer client.Close()
 	client.loadChecks = checks
 	_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "p_100v0", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})

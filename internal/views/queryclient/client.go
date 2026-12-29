@@ -1,3 +1,4 @@
+// Package queryclient coordinates two-phase QueryView reads and shard retries.
 package queryclient
 
 import (
@@ -5,10 +6,48 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reranker"
+	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
+
+// Config holds configuration for the ViewQueryClient.
+type Config struct {
+	// SelectionConfig is sampled once per shard. Nil keeps uniform selection.
+	SelectionConfig func() SelectionConfig
+	// QueryHook is initialized and owned by the hosting process.
+	QueryHook optimizers.QueryHook
+	// LoadInfoClient confirms current load intent when no usable View exists.
+	LoadInfoClient LoadInfoClient
+	MaxRetries     int // Maximum per-shard execution attempts; zero defaults to 4.
+	// CircuitBreaker can be shared by multiple clients in the same Proxy.
+	CircuitBreaker *CircuitBreaker
+}
+
+// Client exposes QueryView query client domains.
+type Client interface {
+	Close()
+	Legacy() LegacyClient
+}
+
+// LegacyClient returns batch results or the final ReduceStream.
+// Errors are business merr errors; ViewError and StreamingError remain internal.
+type LegacyClient interface {
+	// Statistics uses the outer BarrierMVCC; zero selects ordinary Strong sampling.
+	Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error)
+
+	Search(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error)
+	Query(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error)
+	MaxRetries() int
+}
+
+// New shares one WAL router between planning and execution. The host owns
+// both transports and the shard resolver. Each client has independent LB state.
+func New(cfg Config, sn StreamingNodeTransport, qn QueryNodeTransport, shards resolver.ShardResolver) Client {
+	return &legacyOnlyClient{legacy: newLegacyClient(cfg, sn, qn, shards)}
+}
 
 // ViewQueryClient executes queries using the two-phase query process.
 //

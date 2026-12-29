@@ -3,7 +3,6 @@ package queryclient
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/queryclient/renderer"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reranker"
@@ -12,29 +11,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-// ViewQueryClientConfig holds configuration for the ViewQueryClient.
-type ViewQueryClientConfig struct {
-	// SelectionConfig is sampled once per shard. Nil keeps uniform selection.
-	SelectionConfig func() SelectionConfig
-	// QueryHook is initialized and owned by the hosting process.
-	QueryHook optimizers.QueryHook
-	// LoadInfoClient confirms current load intent when no usable View exists.
-	LoadInfoClient LoadInfoClient
-	MaxRetries     int // Maximum per-shard execution attempts; zero defaults to 4.
-	// CircuitBreaker can be shared by multiple clients in the same Proxy.
-	CircuitBreaker *QueryViewCircuitBreaker
-}
-
 // viewQueryClientImpl implements ViewQueryClient.
 //
 // It orchestrates collection-level concerns (shard resolution, reranker/renderer
 // construction, field fetch planning, cross-shard reduce, requery, rerank, render)
-// and delegates shard-level Phase 1 + Phase 2 execution to shardViewQueryClient.
+// and delegates shard-level Phase 1 + Phase 2 execution to shardExecutor.
 //
 // Execution stages for Search: Plan → Search → [RerankQuery] → [Rerank] → [Requery] → Render
 // Execution stages for Query:  Plan → Search → [Requery] → Render
 type viewQueryClientImpl struct {
-	shardClient            *shardViewQueryClient
+	shardClient            *shardExecutor
 	legacyClient           *legacyClient
 	shardResolver          resolver.ShardResolver
 	fieldFetchPlanner      FieldFetchPlanner
@@ -47,9 +33,9 @@ type viewQueryClientImpl struct {
 
 // NewViewQueryClient creates a new ViewQueryClient with the given dependencies.
 func NewViewQueryClient(
-	cfg ViewQueryClientConfig,
-	queryPlanClient QueryPlanClient,
-	queryServiceClient ViewQueryServiceClient,
+	cfg Config,
+	sn StreamingNodeTransport,
+	qn QueryNodeTransport,
 	shardResolver resolver.ShardResolver,
 	fieldFetchPlanner FieldFetchPlanner,
 	rerankerBuilder reranker.Builder,
@@ -58,7 +44,7 @@ func NewViewQueryClient(
 	retrieveReducerBuilder reducer.RetrieveResultReducerBuilder,
 	requeryRunner RequeryRunner,
 ) ViewQueryClient {
-	legacy := newLegacyClient(cfg, queryPlanClient, queryServiceClient, shardResolver)
+	legacy := newLegacyClient(cfg, sn, qn, shardResolver)
 	return &viewQueryClientImpl{
 		shardClient:            legacy.shardClient,
 		legacyClient:           legacy,
@@ -242,7 +228,7 @@ func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (res
 	return &QueryResult{Results: retrieveResults}, nil
 }
 
-// searchAllShards dispatches Search to all shards concurrently via shardViewQueryClient.
+// searchAllShards dispatches Search to all shards concurrently via shardExecutor.
 func (c *viewQueryClientImpl) searchAllShards(
 	ctx context.Context,
 	vchannels []string,
@@ -272,7 +258,7 @@ func (c *viewQueryClientImpl) searchAllShards(
 	return shardPlans, nil
 }
 
-// queryAllShards dispatches Query to all shards concurrently via shardViewQueryClient.
+// queryAllShards dispatches Query to all shards concurrently via shardExecutor.
 func (c *viewQueryClientImpl) queryAllShards(
 	ctx context.Context,
 	vchannels []string,

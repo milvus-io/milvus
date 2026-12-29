@@ -19,6 +19,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -105,7 +107,7 @@ func TestMirrorWarmupReleasesForeground(t *testing.T) {
 						return resp, nil
 					},
 				}
-				client := newShardViewQueryClient(2, planner, service)
+				client := newTestShard(2, planner, service)
 				// Drop every foreground reference while the mirror RPC is still blocked.
 				released := func() []func() bool {
 					if op == "search" {
@@ -214,7 +216,7 @@ func TestMirrorBatchRace(t *testing.T) {
 							return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: v}}, run(ctx, v)
 						},
 					}
-					client := newShardViewQueryClient(2, planner, service)
+					client := newTestShard(2, planner, service)
 					search, query := newLegacySearchCollector(), newLegacyQueryCollector()
 					var retained *ShardPlan
 					var err error
@@ -327,11 +329,11 @@ func TestMirrorBatchRace(t *testing.T) {
 }
 
 func mirrorTestShard(resp *viewpb.GetQueryPlanResponse) *plannedShard {
-	plan, err := resolvePlan(&viewpb.GetQueryPlanRequest{Vchannel: "channel", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}, resp, nil)
+	plan, err := routing.ParsePlan(&viewpb.GetQueryPlanRequest{Vchannel: "channel", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}, resp, nil)
 	if err != nil {
 		panic(err)
 	}
-	primary := plan.Routes[0].prepare(dispatchOptions{})
+	primary := prepareRoute(plan.Routes[0], dispatchOptions{})
 	primary.mirror = plan.Routes[1]
 	primary.warmupTimeoutMs = primary.mirror.Dispatch.WarmupTimeoutMs
 	return primary
@@ -340,7 +342,7 @@ func mirrorTestShard(resp *viewpb.GetQueryPlanResponse) *plannedShard {
 func TestMirrorDualFailureArbitration(t *testing.T) {
 	overload := merr.ErrServiceTooManyRequests
 	disconnected := status.Error(codes.Unavailable, "disconnected")
-	wal := markWALGroupOverload(overload)
+	wal := wal.MarkGroupOverload(overload)
 	for _, tc := range []struct {
 		name           string
 		source, target error
@@ -379,7 +381,7 @@ func TestMirrorDualFailureArbitration(t *testing.T) {
 					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 				}
 			}}
-			client := newShardViewQueryClient(2, source, service)
+			client := newTestShard(2, source, service)
 			client.selector = firstReplicaSelector{}
 			defer client.Close()
 			_, err := client.Search(ctx, retrySearchRequest())
@@ -422,7 +424,7 @@ func TestDetachedMirrorCannotPublishLateFailures(t *testing.T) {
 					}
 					return nil, &viewerror.NodeSessionUnavailable{NodeID: id, Gone: true, Cause: picker.ErrSubConnNotExist}
 				}}
-				client := newShardViewQueryClient(2, source, service)
+				client := newTestShard(2, source, service)
 				client.selector = firstReplicaSelector{}
 				defer client.Close()
 				_, err := client.Search(ctx, retrySearchRequest())
@@ -432,7 +434,7 @@ func TestDetachedMirrorCannotPublishLateFailures(t *testing.T) {
 				synctest.Wait()
 				require.False(t, retry.WorkerAttributedFailure())
 				require.Empty(t, retry.failedNodes)
-				require.Empty(t, client.breaker.nodes)
+				require.Empty(t, client.breaker.Snapshot("").GoneNodes)
 			})
 		})
 	}
@@ -447,8 +449,8 @@ func TestDeadMirrorWorkerRunsOnlyPrimary(t *testing.T) {
 		require.EqualValues(t, 11, node.(qviews.QueryNode).ID)
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}}
-	client := newShardViewQueryClient(1, planner, service)
-	client.breaker.nodes[12] = localNodeExclusion{until: time.Now().Add(time.Minute)}
+	client := newTestShard(1, planner, service)
+	client.breaker.ExcludeGoneNode(12, nil, time.Now())
 	plan, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, plan.Version.QueryVersion)
@@ -482,7 +484,7 @@ func TestFailedMirrorAtMaximumWaitsForSessionRevision(t *testing.T) {
 			}
 			return nil, &viewerror.NodeSessionUnavailable{Cause: viewerror.ConvertViewError("SearchOnView", picker.ErrSubConnNotExist), Changed: changed}
 		}}
-		client := newShardViewQueryClient(2, planner, service)
+		client := newTestShard(2, planner, service)
 		result := make(chan error, 1)
 		go func() {
 			_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
@@ -524,7 +526,7 @@ func TestMirrorMixedSessionFailures(t *testing.T) {
 						}
 						return resp, nil
 					}}
-					client := newShardViewQueryClient(2, planner, &legacyServiceClient{searchOnView: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					client := newTestShard(2, planner, &legacyServiceClient{searchOnView: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						id := node.(qviews.QueryNode).ID
 						if calls.Add(1) > 2 {
 							if id != 12 {
@@ -575,7 +577,7 @@ func TestMirrorOverloadSequentialFailover(t *testing.T) {
 			addAlternative(resp, 2, 13)
 			return resp, nil
 		}}
-		client := newShardViewQueryClient(2, planner, &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		client := newTestShard(2, planner, &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 			active.Add(1)
 			defer active.Add(-1)
 			id := req.ShardId.ReplicaId
@@ -614,7 +616,7 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		resp.Groups[0].Routes[1].Dispatch.WarmupTimeoutMs = 1000
 		filterStarted, finishFilter := make(chan struct{}), make(chan struct{})
 		ann := make(chan time.Time, 1)
-		client := &shardViewQueryClient{}
+		client := &shardExecutor{}
 		primary := mirrorTestShard(resp)
 		primary.opts = dispatchOptions{routing: &routingAttempt{collectionID: 1}, scope: qnScope{1, time.Second}}
 		result := raceMirror(ctx, nil, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
@@ -651,17 +653,17 @@ func TestMirrorSharedMissingWorkerBlocksMaximum(t *testing.T) {
 	resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
 	target := resp.Groups[0].Routes[1]
 	target.WorkNodes = append(target.WorkNodes, resp.Groups[0].Routes[0].WorkNodes[0])
-	client := newShardViewQueryClient(1, nil, &legacyServiceClient{})
+	client := newTestShard(1, nil, &legacyServiceClient{})
 	request := WithQueryRetryContext(t.Context(), NewQueryRetryContext())
-	a := client.breaker.begin(request, "channel", nil, changed)
-	client.breaker.observe(request, a, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
-	client.breaker.observe(request, a, qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
-	retry := client.breaker.begin(request, "channel", nil, nil)
+	a := beginRoutingAttempt(request, client.breaker, "channel", nil, changed)
+	observeWorkerFailure(request, client.breaker, a, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
+	observeWorkerFailure(request, client.breaker, a, qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
+	retry := beginRoutingAttempt(request, client.breaker, "channel", nil, nil)
 	require.Equal(t, (<-chan struct{})(changed), retry.pickerChanged)
 	require.ElementsMatch(t, []int64{11, 12}, retry.constraints.ExcludedQueryNodeIds)
 	require.True(t, qviews.NewQueryRoutingExclusions("channel", retry.constraints).ExcludesRoute("channel", qviews.FromProtoDataVersion(resp.Groups[0].DataVersion), target))
 	close(changed)
-	retry = client.breaker.begin(request, "channel", nil, nil)
+	retry = beginRoutingAttempt(request, client.breaker, "channel", nil, nil)
 	require.False(t, qviews.NewQueryRoutingExclusions("channel", retry.constraints).ExcludesRoute("channel", qviews.FromProtoDataVersion(resp.Groups[0].DataVersion), target))
 }
 
@@ -717,7 +719,7 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}}
-	client := newShardViewQueryClient(2, planner, service)
+	client := newTestShard(2, planner, service)
 	collector := newLegacySearchCollector()
 	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: collector})
 	require.NoError(t, err)

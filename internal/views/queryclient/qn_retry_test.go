@@ -13,7 +13,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -48,16 +49,16 @@ func TestQNDispatchBudget(t *testing.T) {
 				calls++
 				if calls == 1 {
 					if tc.hide {
-						retry.excludeNode(12, localNodeExclusion{until: time.Now().Add(time.Minute)})
+						retry.excludeNode(12, routing.LocalNodeExclusion{Until: time.Now().Add(time.Minute)})
 					}
 					return nil, tc.cause
 				}
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}, nil
 			}}
-			client := newShardViewQueryClient(4, planner, svc)
+			client := newTestShard(4, planner, svc)
 			defer client.Close()
 			client.selector = firstReplicaSelector{}
-			client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
+			client.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
 			if !tc.credit {
 				require.True(t, client.retryBudget.TryConsume(time.Now()))
 			}
@@ -73,7 +74,7 @@ func TestQNDispatchBudget(t *testing.T) {
 			require.Equal(t, tc.calls, calls)
 			require.Equal(t, calls, retry.ShardAttempts(1, "p_1v0"))
 			require.Equal(t, tc.hide, client.retryBudget.TryConsume(time.Now()))
-			_, ok := client.stats.P99(1, time.Now())
+			_, ok := client.qnStats.P99(1, time.Now())
 			require.Equal(t, tc.calls == 2, ok)
 		})
 	}
@@ -91,12 +92,12 @@ func TestQNDepositAcrossViewWaitAndWholeRetry(t *testing.T) {
 		return retrySearchPlan(vc, 1, 11, false), nil
 	}}
 	service := &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{"p_1v0": {}}}
-	client := newShardViewQueryClient(4, planner, service)
+	client := newTestShard(4, planner, service)
 	defer client.Close()
 	client.loadChecks = patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
 		return &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil
 	})
-	client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0.5, 0, 1)
+	client.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0.5, 0, 1)
 	require.True(t, client.retryBudget.TryConsume(time.Now()))
 	_, err := client.Search(ctx, retrySearchRequest())
 	require.NoError(t, err)
@@ -114,8 +115,8 @@ func TestQNWholeRetryCharge(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		retry := NewQueryRetryContext()
 		ctx := WithQueryRetryContext(t.Context(), retry)
-		client := newShardViewQueryClient(4, &legacyPlanClient{plans: map[string]*fixturePlan{"p_1v0": legacySearchPlan(qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}, qviews.NewQueryNode(11))}}, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{"p_1v0": {}}})
-		client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
+		client := newTestShard(4, &legacyPlanClient{plans: map[string]*fixturePlan{"p_1v0": legacySearchPlan(qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}, qviews.NewQueryNode(11))}}, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{"p_1v0": {}}})
+		client.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
 		_, err := client.Search(ctx, retrySearchRequest())
 		require.NoError(t, err)
 		worker := &workNodeFailure{node: qviews.NewQueryNode(11), shardID: qviews.ShardID{VChannel: "p_1v0"}, collectionID: 1, err: merr.ErrServiceUnavailable}
@@ -143,11 +144,11 @@ func TestQNStreamRestartSharesConfigAndCredit(t *testing.T) {
 		calls++
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{err: merr.ErrServiceTooManyRequests}}}, nil
 	}}
-	client := newShardViewQueryClient(4, planner, service)
+	client := newTestShard(4, planner, service)
 	defer client.Close()
 	reads := 0
 	client.config = func() SelectionConfig { reads++; return SelectionConfig{} }
-	client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0.5, 0, 1)
+	client.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0.5, 0, 1)
 	require.True(t, client.retryBudget.TryConsume(time.Now()))
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: newTestSearchRequest(1)}, 128)
 	require.NoError(t, err)
@@ -156,7 +157,7 @@ func TestQNStreamRestartSharesConfigAndCredit(t *testing.T) {
 	require.NoError(t, streams[0].Close())
 	require.Equal(t, 1, calls)
 	require.Equal(t, 1, reads)
-	_, ok := client.stats.P99(100, time.Now())
+	_, ok := client.qnStats.P99(100, time.Now())
 	require.False(t, ok)
 	client.retryBudget.Deposit(time.Now())
 	require.True(t, client.retryBudget.TryConsume(time.Now()))
@@ -172,11 +173,11 @@ func TestQNReturnHitLocationsSharesBudgetAndStats(t *testing.T) {
 		calls.Add(1)
 		return nil, merr.ErrServiceTooManyRequests
 	}}
-	client := newLegacyClient(ViewQueryClientConfig{}, planner, service, &legacyResolver{vchannels: []string{channel}})
+	client := newTestLegacy(Config{}, planner, service, &legacyResolver{vchannels: []string{channel}})
 	s := client.shardClient
 	defer s.Close()
 	require.Equal(t, SelectionConfig{Decay: 10 * time.Second, MinShare: 0.001, HedgeMinDelay: 200 * time.Millisecond}, s.selectionConfig())
-	s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
+	s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
 	s.selector = firstReplicaSelector{}
 	var wg sync.WaitGroup
 	for i := range 12 {
@@ -189,9 +190,9 @@ func TestQNReturnHitLocationsSharesBudgetAndStats(t *testing.T) {
 	require.EqualValues(t, 13, calls.Load())
 	require.False(t, s.retryBudget.TryConsume(time.Now()))
 	for _, id := range []int64{11, 12} {
-		_, ok := s.stats.ReadNode(id, time.Now(), time.Minute)
+		_, ok := s.qnStats.ReadNode(id, time.Now(), time.Minute)
 		require.True(t, ok)
-		require.Equal(t, lbstats.NodeEstimate{}, s.stats.estimate(qnKey{100, id}, time.Now(), time.Minute))
+		require.Equal(t, ha.NodeEstimate{}, s.qnStats.Estimate(routing.QNKey{CollectionID: 100, NodeID: id}, time.Now(), time.Minute))
 	}
 }
 
@@ -227,8 +228,12 @@ func TestQNPlanningAdmissionAndRetry(t *testing.T) {
 			}
 			return retrySearchPlan(vc, 1, 11, false), nil
 		}}
-		client := newShardViewQueryClient(4, planner, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{"p_1v0": {}}})
-		client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
+		if nodeFailure {
+			// Inject the post-WAL error so shard admission has to charge its own retry.
+			mockPlanResult(t, planner)
+		}
+		client := newTestShard(4, planner, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{"p_1v0": {}}})
+		client.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
 		_, err := client.Search(WithQueryRetryContext(t.Context(), retry), retrySearchRequest())
 		client.Close()
 		if nodeFailure {

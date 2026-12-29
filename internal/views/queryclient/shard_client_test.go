@@ -19,6 +19,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -63,7 +64,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	planClient.plan.WorkNodes[0].SubSelections = subSelections
 	planClient.plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: hybridStreamRequest()}
 	queryService := &fakeViewQueryServiceClient{}
-	client := newShardViewQueryClient(
+	client := newTestShard(
 		1,
 		planClient,
 		queryService,
@@ -101,7 +102,7 @@ func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
 		}),
 	}
 	queryService := &fakeViewQueryServiceClient{}
-	client := newShardViewQueryClient(
+	client := newTestShard(
 		1,
 		planClient,
 		queryService,
@@ -135,7 +136,7 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 		TransformingTimetick: 90,
 	})}
 	queryService := &fakeViewQueryServiceClient{}
-	client := newShardViewQueryClient(
+	client := newTestShard(
 		1,
 		planClient,
 		queryService,
@@ -166,7 +167,7 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	client := newShardViewQueryClient(1, nil, nil)
+	client := newTestShard(1, nil, nil)
 	_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{Req: &internalpb.SearchRequest{}}, 1024)
 	require.ErrorIs(t, err, context.Canceled)
 	_, _, err = client.QueryStream(ctx, &ShardQueryRequest{Req: &internalpb.RetrieveRequest{}}, 1024)
@@ -200,7 +201,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	queryService := &fakeViewQueryServiceClient{
 		searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 			if node.NodeType() == qviews.NodeTypeStreamingNode {
-				assert.Same(t, source, sourceWAL(node))
+				assert.Same(t, source, wal.SourceOf(node))
 			}
 			switch node.Key() {
 			case leftNode.Key():
@@ -214,7 +215,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	}
 	plan.Request = planResponse.Groups[0].Request
 	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Groups[0].ClientOptimizeInfo}
-	client := newShardViewQueryClient(1, planClient, queryService)
+	client := newTestShard(1, planClient, queryService)
 
 	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 	request.GuaranteeTimestamp = 123
@@ -277,7 +278,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	queryService := &fakeViewQueryServiceClient{
 		queryOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 			if node.NodeType() == qviews.NodeTypeStreamingNode {
-				assert.Same(t, source, sourceWAL(node))
+				assert.Same(t, source, wal.SourceOf(node))
 			}
 			switch node.Key() {
 			case leftNode.Key():
@@ -291,7 +292,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	}
 	plan.Request = planResponse.Groups[0].Request
 	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Groups[0].ClientOptimizeInfo}
-	client := newShardViewQueryClient(1, planClient, queryService)
+	client := newTestShard(1, planClient, queryService)
 
 	chunkBytes := 2 * (8 + 8 + 8) // Two rows with int64 PK, value and timestamp.
 
@@ -327,7 +328,7 @@ func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
 	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	childStream := &fakeSearchStream{}
-	client := newShardViewQueryClient(
+	client := newTestShard(
 		1,
 		&fakeQueryPlanClient{plan: plan},
 		&fakeViewQueryServiceClient{
@@ -538,8 +539,7 @@ func TestShardSearchUsesBatchPathForUnsupportedSearch(t *testing.T) {
 }
 
 type fakeQueryPlanClient struct {
-	source *types.PChannelInfoAssigned
-	QueryPlanClient
+	source                *types.PChannelInfoAssigned
 	clientOptimizeInfo    *viewpb.QueryPlanClientOptimizeInfo
 	executionSummary      *viewpb.ExecutionSummary
 	growingInlineResponse *viewpb.GrowingInlineResponse
@@ -551,7 +551,7 @@ type fakeQueryPlanClient struct {
 	mvccReqCount          int
 }
 
-func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, _ PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, _ wal.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 	resp, err := f.getPlan(ctx, vc, req)
 	return resp, f.source, err
 }
@@ -575,7 +575,7 @@ func (f *fakeQueryPlanClient) GetMVCCTimestamp(_ context.Context, shardID qviews
 }
 
 type fakeViewQueryServiceClient struct {
-	ViewQueryServiceClient
+	legacyService
 	mu                 sync.Mutex
 	searchReq          *viewpb.SearchOnViewRequest
 	queryReq           *viewpb.QueryOnViewRequest
@@ -755,8 +755,8 @@ func (s *fakeQueryStream) closeCount() int {
 	return s.closeCalls
 }
 
-func newTestShardClient(maxRetries int, shardID qviews.ShardID, plan *fixturePlan, queryService ViewQueryServiceClient) *shardViewQueryClient {
-	return newShardViewQueryClient(
+func newTestShardClient(maxRetries int, shardID qviews.ShardID, plan *fixturePlan, queryService legacyService) *shardExecutor {
+	return newTestShard(
 		maxRetries,
 		&fakeQueryPlanClient{plan: plan},
 		queryService,

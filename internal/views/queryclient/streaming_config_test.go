@@ -59,7 +59,7 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 			return stream, nil
 		},
 	}
-	client := newLegacyClient(ViewQueryClientConfig{},
+	client := newTestLegacy(Config{},
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
@@ -127,7 +127,7 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		}
 		return stream, nil
 	}}
-	client := newLegacyClient(ViewQueryClientConfig{},
+	client := newTestLegacy(Config{},
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
@@ -173,7 +173,7 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 			return stream, nil
 		},
 	}
-	client := newLegacyClient(ViewQueryClientConfig{},
+	client := newTestLegacy(Config{},
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
@@ -234,7 +234,7 @@ func TestLegacyQueryStreamingSettingsLeaveRetainedPlansOnBatch(t *testing.T) {
 		service := &legacyServiceClient{queryOnView: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{1})}, nil
 		}}
-		client := newLegacyClient(ViewQueryClientConfig{}, nil, service, nil)
+		client := newTestLegacy(Config{}, nil, service, nil)
 		result, err := client.Query(context.Background(), &LegacyQueryRequest{
 			Req: &internalpb.RetrieveRequest{Limit: 1}, Plans: plans,
 			AllowStreaming: true, ReduceStreamChunkBytes: 1,

@@ -30,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -214,7 +213,7 @@ func mockDQLRetryPlans(t *testing.T, client *dqlRetryClient, percentile bool, ex
 
 	encoded, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}})
 	require.NoError(t, err)
-	planner := mockey.Mock((*dqlRetryPlanClient).GetQueryPlan).To(func(_ *dqlRetryPlanClient, ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, _ queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	planner := mockey.Mock((*dqlRetryPlanClient).GetQueryPlan).To(func(_ *dqlRetryPlanClient, ctx context.Context, _ types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		*exclusions = append(*exclusions, slices.Clone(req.GetRoutingConstraints().GetExcludedQueryNodeIds()))
 		client.server.replicaID.Store(int64(len(*exclusions)))
 		resp, err := client.server.GetQueryPlan(ctx, req)
@@ -226,7 +225,7 @@ func mockDQLRetryPlans(t *testing.T, client *dqlRetryClient, percentile bool, ex
 				CollectionID: 100, SerializedExprPlan: encoded, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile}},
 			}}
 		}
-		return resp, nil, err
+		return resp, err
 	}).Build()
 	t.Cleanup(func() { planner.UnPatch() })
 }
@@ -251,13 +250,13 @@ func TestDQLRetainedParentRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := &Proxy{}
-			client := newDQLRetryClient(t, "hot", queryclient.ViewQueryClientConfig{})
+			client := newDQLRetryClient(t, "hot", queryclient.Config{})
 			r := queryclient.NewQueryRetryContext()
 			ctx := queryclient.WithQueryRetryContext(t.Context(), r)
 			var attempts int
 			var exclusions [][]int64
 			mockDQLRetryPlans(t, client, tc.percentile, &exclusions)
-			worker := mockey.Mock((*dqlRetryServiceClient).QueryOnView).To(func(_ *dqlRetryServiceClient, ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			worker := mockey.Mock((*dqlRetryServiceClient).QueryOnView).To(func(_ *dqlRetryServiceClient, ctx context.Context, _ int64, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 				if tc.percentile && req.GetLegacyReq().GetLimit() != -1 {
 					return client.server.QueryOnView(ctx, req)
 				}

@@ -34,7 +34,7 @@ func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *
 	return rows, nil
 }
 
-func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {
+func (s *shardExecutor) statistics(ctx context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {
 	var rows atomic.Int64
 	_, err := s.executeShard(ctx, channel, &shardExecParams{
 		collectionID: collectionID,

@@ -1042,8 +1042,8 @@ func TestProxy(t *testing.T) {
 	// server bootstrap which normally installs the QueryView client.
 	viewQN := querynodehandler.NewClient(etcdcli)
 	viewResolver := resolver.NewShardResolverImpl(proxy)
-	proxy.SetViewQueryClient(queryclient.NewProxyViewQueryClient(
-		queryclient.ViewQueryClientConfig{LoadInfoClient: rootCoordClient},
+	proxy.SetViewQueryClient(queryclient.New(
+		queryclient.Config{LoadInfoClient: rootCoordClient},
 		streaming.WAL().QueryViewClient(), viewQN.QueryViewClient(), viewResolver))
 
 	err = proxy.Start()

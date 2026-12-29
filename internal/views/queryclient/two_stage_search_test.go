@@ -108,7 +108,7 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 				return req, nil
 			}).Build()
 			defer tune.UnPatch()
-			client := newShardViewQueryClient(1, nil, service)
+			client := newTestShard(1, nil, service)
 			var stage searchOptimization
 			err := client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), planResponse.execution(), id, 3, &stage, nil)
 			require.Equal(t, tc.wantErr, err != nil)
@@ -164,7 +164,7 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 		return req, nil
 	}).Build()
 	defer tune.UnPatch()
-	client := newShardViewQueryClient(3, source, service)
+	client := newTestShard(3, source, service)
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -198,7 +198,7 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 				defer paramtable.Get().Save(paramtable.Get().AutoIndexConfig.TwoStageSearchEnabled.Key, "true")
 			}
 			// No service is installed: entering the filter round would panic.
-			client := newShardViewQueryClient(1, nil, nil)
+			client := newTestShard(1, nil, nil)
 			var stage searchOptimization
 			require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), planResponse.execution(), id, 1, &stage, nil))
 			require.False(t, stage.stages[0].completed)
@@ -212,7 +212,7 @@ func TestTwoStageSearchRejectsMalformedPlanBeforeFilter(t *testing.T) {
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	response := twoStageResponse(t, id)
 	response.GetLegacySearchRequest().SerializedExprPlan = []byte{0xff}
-	client := newShardViewQueryClient(1, nil, nil)
+	client := newTestShard(1, nil, nil)
 	var stage searchOptimization
 	err := client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -235,7 +235,7 @@ func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	client := newShardViewQueryClient(1, nil, service)
+	client := newTestShard(1, nil, service)
 	var stage searchOptimization
 	go func() {
 		done <- client.dispatch(dispatchOptions{}).prepareSearchOptimization(ctx, planResponse.execution(), id, 1, &stage, nil)
@@ -333,7 +333,7 @@ func TestTwoStageSearchStreams(t *testing.T) {
 				return req, nil
 			}).Build()
 			defer tune.UnPatch()
-			client := newShardViewQueryClient(1, planClient, service)
+			client := newTestShard(1, planClient, service)
 			streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: request}, 1)
 			require.NoError(t, err)
 			require.Len(t, streams, 1)
@@ -403,7 +403,7 @@ func TestTwoStageSearchStreamsRetryDiscardsFilterMetadata(t *testing.T) {
 		}
 		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(5, []int64{1}, []float32{0.9})}}}, nil
 	}}
-	client := newShardViewQueryClient(3, &fakeQueryPlanClient{}, service)
+	client := newTestShard(3, &fakeQueryPlanClient{}, service)
 	client.selector = firstReplicaSelector{}
 	defer client.Close()
 	request := &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}
@@ -449,7 +449,7 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 		chunk.ScannedRemoteBytes = bytes
 		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response, clientOptimizeInfo: response.ClientOptimizeInfo}, service)
+	client := newTestShard(1, &fakeQueryPlanClient{plan: response, clientOptimizeInfo: response.ClientOptimizeInfo}, service)
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: response.GetLegacySearchRequest()}, 1024)
 	require.NoError(t, err)
 	defer streams[0].Close()
@@ -526,7 +526,7 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(5, []int64{id}, []float32{0.9})}}}, nil
 				},
 			}
-			client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: channels})
+			client := newTestLegacy(Config{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: channels})
 			defer client.shardClient.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -635,7 +635,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 
 	hook := &testFilterPolicyHook{decision: true}
 	// nil service proves Stage 1 SearchOnView RPC is completely skipped when auto in-filter hits
-	client := newShardViewQueryClient(1, nil, nil)
+	client := newTestShard(1, nil, nil)
 	client.queryHook = hook
 
 	var stage searchOptimization
@@ -819,7 +819,7 @@ func TestLegacyUnfilteredANNTopKReduction(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: result, err: err}}}, nil
 				},
 			}
-			client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 3, QueryHook: hook}, planner, service, &legacyResolver{vchannels: []string{"p_1v0"}})
+			client := newTestLegacy(Config{MaxRetries: 3, QueryHook: hook}, planner, service, &legacyResolver{vchannels: []string{"p_1v0"}})
 			defer client.shardClient.Close()
 			result, err := client.Search(t.Context(), &LegacySearchRequest{Req: req, AllowStreaming: streaming, ReduceStreamChunkBytes: 1024})
 			require.NoError(t, err)
@@ -882,7 +882,7 @@ func TestANNAdmissionAndTuning(t *testing.T) {
 				require.True(t, r.GetExecutionOptions().GetFilterOnly())
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{2, 6}}}, nil
 			}}
-			client := newShardViewQueryClient(1, nil, service)
+			client := newTestShard(1, nil, service)
 			hook := &tuningHook{}
 			client.queryHook = hook
 			var stage searchOptimization
@@ -922,7 +922,7 @@ func TestSingleStageKnowhereAndStrictGroup(t *testing.T) {
 	req := response.GetLegacySearchRequest()
 	req.IsTopkReduce, req.IsRecallEvaluation = true, true
 	req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 5, GroupByFieldId: 2, GroupSize: 3, StrictGroupSize: true, SearchParams: "{}"})
-	client := newShardViewQueryClient(1, nil, nil)
+	client := newTestShard(1, nil, nil)
 	var stage searchOptimization
 	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
 	tuned := response.GetLegacySearchRequest()
@@ -1016,7 +1016,7 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 			planner := &legacyPlanClient{getQueryPlan: func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				return testResponse(response), nil
 			}}
-			client := newShardViewQueryClient(1, planner, service)
+			client := newTestShard(1, planner, service)
 			defer client.Close()
 			collector := &recordingSearchResultReducer{}
 			shardReq := &ShardSearchRequest{VChannel: id.VChannel, Req: req, Reducer: collector}
@@ -1081,7 +1081,7 @@ func TestHybridStreamFilterLifetime(t *testing.T) {
 			}}
 			var workers []context.Context
 			service := &legacyServiceClient{}
-			client := newShardViewQueryClient(1, planner, service)
+			client := newTestShard(1, planner, service)
 			defer client.Close()
 			filtered := false
 			service.searchOnView = func(filterCtx context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -1135,7 +1135,7 @@ func TestHybridStreamTuningFailureStopsDispatch(t *testing.T) {
 	// An older planner may return no optimization metadata. Both children still
 	// require single-stage tuning before any worker streams can be opened.
 	service := &fakeViewQueryServiceClient{}
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service)
+	client := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service)
 	defer client.Close()
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: id.VChannel, Req: req}, 4096)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -1188,7 +1188,7 @@ func TestHybridElementFilterSkipsOnlyItsFilterRound(t *testing.T) {
 		return r, nil
 	}).Build().UnPatch()
 
-	client := newShardViewQueryClient(1, nil, service)
+	client := newTestShard(1, nil, service)
 	var stage searchOptimization
 	require.NoError(t, client.dispatch(dispatchOptions{}).prepareSearchOptimization(t.Context(), response.execution(), id, 1, &stage, nil))
 	assert.Equal(t, []int64{102}, filtered)
@@ -1236,7 +1236,7 @@ func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 	}}
-	client := newShardViewQueryClient(1, nil, service)
+	client := newTestShard(1, nil, service)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	var stage searchOptimization

@@ -12,6 +12,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -83,12 +85,12 @@ func TestTransientSystemFailureAvoidsOnlyImmediateReplan(t *testing.T) {
 				if scenario == "cancel" {
 					time.AfterFunc(5*time.Millisecond, cancel)
 				}
-				client := newShardViewQueryClient(4, planner, service)
+				client := newTestShard(4, planner, service)
 				client.selector = firstReplicaSelector{}
 				defer client.Close()
 				_, err := client.Search(ctx, retrySearchRequest())
 				require.Empty(t, retry.failedNodes)
-				require.Empty(t, client.breaker.nodes)
+				require.Empty(t, client.breaker.Snapshot("").GoneNodes)
 				require.False(t, retry.RoutingWaitExhausted())
 				require.Equal(t, defaultRoutingWait, retry.routingWaitBudget)
 				require.Equal(t, calls, retry.ShardAttempts(1, "p_1v0"))
@@ -142,7 +144,7 @@ func TestWALReplicaLagReplansShard(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}}
-	client := newShardViewQueryClient(4, planner, service)
+	client := newTestShard(4, planner, service)
 	client.selector = firstReplicaSelector{}
 	defer client.Close()
 	_, err := client.Search(ctx, retrySearchRequest())
@@ -165,10 +167,10 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					maxAttempts = 1
 				}
 				start := time.Now()
-				walOverload := markWALGroupOverload(merr.ErrServiceTooManyRequests)
+				walOverload := wal.MarkGroupOverload(merr.ErrServiceTooManyRequests)
 				original := merr.WrapErrTooManyRequests(100, "first replica")
 				var plans, calls int
-				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts wal.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 					plans++
 					if scenario == "plan" {
 						return nil, nil, walOverload
@@ -178,20 +180,21 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					require.Equal(t, plans > 1, req.PrimaryOnly)
 					return retrySearchPlan(vc, int64(plans), int64(plans+10), scenario != "no_alternative"), nil, nil
 				}}
+				mockPlanResult(t, planner)
 				service := &legacyServiceClient{searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 					calls++
 					if scenario == "wal" {
 						return nil, walOverload
 					}
 					if scenario == "all_excluded" {
-						retry.excludeNode(12, localNodeExclusion{until: time.Now().Add(time.Minute)})
+						retry.excludeNode(12, routing.LocalNodeExclusion{Until: time.Now().Add(time.Minute)})
 					}
 					if calls == 2 {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 					}
 					return nil, original
 				}}
-				client := newShardViewQueryClient(maxAttempts, planner, service)
+				client := newTestShard(maxAttempts, planner, service)
 				client.selector = firstReplicaSelector{}
 				defer client.Close()
 				_, err := client.Search(ctx, retrySearchRequest())
@@ -205,7 +208,7 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					require.Equal(t, 2, plans, "a new physical replica does not reset overloadSwitched")
 					require.Equal(t, 3, calls)
 				case "plan", "wal":
-					require.True(t, isWALGroupOverload(err))
+					require.True(t, wal.IsGroupOverload(err))
 					require.Equal(t, 1, plans)
 				case "all_excluded":
 					require.ErrorIs(t, err, original)
@@ -223,7 +226,7 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 					require.Empty(t, retry.failedNodes)
 				}
 				require.Empty(t, retry.failedViews)
-				require.Empty(t, client.breaker.nodes)
+				require.Empty(t, client.breaker.Snapshot("").GoneNodes)
 			})
 		})
 	}
@@ -232,13 +235,13 @@ func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 func TestTierTwoRechecksPhaseOneResult(t *testing.T) {
 	retry := NewQueryRetryContext()
 	ctx := WithQueryRetryContext(t.Context(), retry)
-	breaker := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
+	breaker := NewCircuitBreaker(CircuitBreakerConfig{})
 	var plans int
-	client := newShardViewQueryClient(1, &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	client := newTestShard(1, &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		if plans == 1 {
 			// A concurrent shard observed this failure while our plan was in flight.
-			breaker.observe(ctx, nil, qviews.NewQueryNode(11), breakerTestKey("other", 2, 1, 1), time.Now(), status.Error(codes.Unavailable, "disconnected"))
+			observeWorkerFailure(ctx, breaker, nil, qviews.NewQueryNode(11), breakerTestKey("other", 2, 1, 1), time.Now(), status.Error(codes.Unavailable, "disconnected"))
 			return retrySearchPlan(vc, 1, 11, false), nil
 		}
 		require.Equal(t, []int64{11}, req.GetRoutingConstraints().GetExcludedQueryNodeIds())
@@ -286,7 +289,7 @@ func TestConcurrentTransientWorkersSoftAvoidedOnce(t *testing.T) {
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 			}
 		}}
-		client := newShardViewQueryClient(4, planner, service)
+		client := newTestShard(4, planner, service)
 		client.selector = firstReplicaSelector{}
 		defer client.Close()
 		start := time.Now()
@@ -295,7 +298,7 @@ func TestConcurrentTransientWorkersSoftAvoidedOnce(t *testing.T) {
 		require.Zero(t, time.Since(start))
 		require.Equal(t, 3, plans)
 		require.Empty(t, retry.failedNodes)
-		require.Empty(t, client.breaker.nodes)
+		require.Empty(t, client.breaker.Snapshot("").GoneNodes)
 	})
 }
 
@@ -324,7 +327,7 @@ func TestMixedDisconnectAndTransientReplansImmediately(t *testing.T) {
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 			}
 		}}
-		client := newShardViewQueryClient(4, planner, service)
+		client := newTestShard(4, planner, service)
 		client.selector = firstReplicaSelector{}
 		defer client.Close()
 		start := time.Now()
@@ -343,11 +346,11 @@ func addAlternative(resp *viewpb.GetQueryPlanResponse, id, node int64) {
 // Choose the first eligible replica deterministically in scripted failure tests.
 type firstReplicaSelector struct{}
 
-func (firstReplicaSelector) Select(ctx context.Context, p *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
-	byID := map[int64][]*CandidateRoute{}
+func (firstReplicaSelector) Select(ctx context.Context, p *routing.ResolvedPlan, f routing.RouteFilter) (routing.SelectionResult, bool) {
+	byID := map[int64][]*routing.CandidateRoute{}
 	var ids []int64
 	for _, r := range p.Routes {
-		if f.eligible(r) {
+		if f.Eligible(r) {
 			id := r.ShardID.ReplicaID
 			if len(byID[id]) == 0 {
 				ids = append(ids, id)
@@ -356,9 +359,9 @@ func (firstReplicaSelector) Select(ctx context.Context, p *ResolvedPlan, f Route
 		}
 	}
 	if len(ids) == 0 {
-		return SelectionResult{}, false
+		return routing.SelectionResult{}, false
 	}
-	result, ok := (RandomRouteSelector{}).Select(ctx, &ResolvedPlan{Routes: byID[ids[0]]}, f)
+	result, ok := (routing.RandomSelector{}).Select(ctx, &routing.ResolvedPlan{Routes: byID[ids[0]]}, f)
 	result.HasDifferentReplica = len(ids) > 1
 	return result, ok
 }

@@ -11,7 +11,7 @@ import (
 func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
-	target := source.mirror.prepare(dispatchOptions{scope: source.opts.scope, clonePayload: true})
+	target := prepareRoute(source.mirror, dispatchOptions{scope: source.opts.scope, clonePayload: true})
 	timeout := time.Duration(source.warmupTimeoutMs) * time.Millisecond
 	// Both plans can borrow the same payload bytes after restoration.
 	source.opts.clonePayload = true

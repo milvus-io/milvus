@@ -2,10 +2,10 @@
 
 ## Ownership and protocol
 
-`queryclient.QueryViewCircuitBreaker` owns bounded cross-request observations
+`routing.CircuitBreaker` owns bounded cross-request observations
 (Tier 1) and pairs with the request-scoped `failedNodes` set in
 `QueryRetryContext` (Tier 2).
-It may be injected through `ViewQueryClientConfig.CircuitBreaker` to share state
+It may be injected through `queryclient.Config.CircuitBreaker` to share state
 across multiple clients. StreamingNode builds candidates and Proxy selects routes.
 The first planning request carries only confirmed Gone QN IDs, omitting empty
 constraints. Local selection and replanning use fresh picker, Tier 1 and Tier 2
@@ -137,7 +137,7 @@ fixed labels for transitions, expiration and capacity pressure.
 
 ## Key packages and validation
 
-- `internal/views/queryclient/circuit_breaker*.go`: state, snapshots and RPC observations.
+- `internal/views/queryclient/{routing/circuit_breaker,shard_executor,dispatcher}.go`: state, snapshots and RPC observations.
 - `internal/querynodev2/client/handler/session_changes.go`: confirmed session removal.
 - `internal/streamingnode/server/wal/snview/candidate`: exact View selection and admission retries.
 - `internal/streamingnode/server/wal/adaptor/query_plan.go`: selected plan identity and inline boundary.

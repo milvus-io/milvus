@@ -27,7 +27,6 @@ type ShardPlan struct {
 // It extracts PKs from results, dispatches QueryOnView to the original
 // query plan's work nodes, and merges the fetched fields back into results.
 //
-// The implementation holds a ViewQueryServiceClient internally for dispatch.
 // PK extraction and result merging are Milvus-internal format operations
 // encapsulated within the implementation.
 type RequeryRunner interface {

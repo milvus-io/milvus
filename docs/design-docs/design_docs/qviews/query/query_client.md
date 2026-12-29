@@ -2,41 +2,43 @@
 
 ## Component and integration boundary
 
-`internal/views/queryclient` provides injectable two-phase execution. Its
-`QueryPlanClient`, `ViewQueryServiceClient` and `ShardResolver` dependencies do
-not depend on the QueryCoord balancer or load manager. `NewLegacyViewQueryClient`
-accepts already planned internal requests and returns per-shard reduced results
-and retained `ShardPlan`s. The surrounding Proxy pipeline owns API rendering. A generic ViewQueryClient
-and its Legacy facade share one shard client and its cancellation scope.
-Independently constructed Legacy clients own independent shard clients.
+The Proxy builds a client with `queryclient.New(cfg, sn, qn, shards)`. Its
+`Legacy()` facade accepts internal requests and returns per-shard reduced
+results and retained `ShardPlan`s. The Proxy pipeline owns API rendering.
+`NewViewQueryClient` supplies the staged API and shares one shard executor
+and cancellation scope with its own Legacy facade.
+
+The root package owns request-local retries and worker dispatch. Its
+`routing` package parses immutable plans, selects QueryView candidates and
+stores shared exclusions. The `wal` package owns SN routing. Both depend on
+`ha` for selection settings, statistics, retry budgets and hedge coordination.
 
 Proxy Search, Query, Delete, Upsert and Iterator use the legacy QueryView
 client. Coordinator publication and the SN/QN resources are wired in this
 branch. The generic staged client API is not the production entry.
 
-Proxy passes its SN and QN transports, shard resolver and configuration to
-`queryclient.NewProxyViewQueryClient` once. Both handlers expose discovery
+Both handlers expose discovery
 and a single fail-fast RPC to an explicit destination. Each call selects the
 server ID and disables wait-for-ready and buffered retries. Neither transport
 chooses a replica, retries, hedges, samples latency or reads Proxy policy.
 The SN handler retains the shared assignment watcher, availability snapshot,
 rebalance trigger and connection. Query clients do not close these resources.
 
-`queryclient.SNClient` implements planning and WAL execution. It receives
-`PlanOptions` directly and returns the winning assignment alongside the plan.
-Each WAL worker receives its own `WALTarget` with the plan source and records
+`wal.Router` implements planning and WAL execution. It receives
+`wal.PlanOptions` directly and returns the winning assignment alongside the plan.
+Each WAL worker receives its own `wal.Target` with the plan source and records
 the actual executor for pinned reads. No `contextutil` switch selects a replica,
 changes retry policy or publishes the winner. The QN picker revision and
 availability snapshot let a racing connectivity update wake a shard.
 
-The SN and QN paths share `lbstats` sharding, eviction, inverse-cost draws and
+The SN and QN paths share `ha` sharding, eviction, inverse-cost draws and
 `RaceHedge` coordination. They maintain independent latency, P99, hedge outcome
 and retry-token state. SN observations use PChannel and SN ID, while QN
 observations use collection and QN ID. A planning hedge, batch execution hedge
 and first-chunk stream hedge follow the same delay, admission, cancellation
 and outcome rules. Concurrent losing calls to the same QN count once.
 
-Both client constructors also require `ViewQueryClientConfig.LoadInfoClient`
+Both client constructors also require `queryclient.Config.LoadInfoClient`
 to be supplied by the Coordinator client. This is a separate dependency from
 the streaming transport; parent Proxy wiring must inject its MixCoord client.
 
@@ -50,7 +52,7 @@ HybridSearch and Query. Handoff mirroring has its own rules. Server-side
 Each layer owns exactly one failure domain and executes the smallest recovery
 scope capable of resolving that failure, eliminating multiplicative retries:
 
-1. **Layer 1-A — Equivalent WAL replica-group executor (`WALReplicaExecutor`)**:
+1. **Layer 1-A — Equivalent WAL replica-group executor (`wal.Router`)**:
    Owns `[RW, RO1..ROk]` physical WAL rotation and zero-backoff in-group failover
    for:
    - Phase 1 non-Strong `GetQueryPlan`;
@@ -58,7 +60,7 @@ scope capable of resolving that failure, eliminating multiplicative retries:
      open + initial `Send` + first `Recv` before delivering any worker chunk) for
      **both Strong and non-Strong** requests;
    - Retained-plan requery `StreamingWorkNode`.
-   For Phase 2, `WALReplicaExecutor` orders eligible RW and RO replicas
+   For Phase 2, `wal.Router` orders eligible RW and RO replicas
    according to `proxy.replicaSelectionPolicy`. If the first choice is an RO and reports `NotPrimary` / `ViewNotFound`
    (local lag or missing View), it jumps **directly to `sourceWAL`** (at most one
    RO readiness wait before source fallback). Only if
@@ -75,7 +77,7 @@ scope capable of resolving that failure, eliminating multiplicative retries:
    local client closing), in-flight `codes.Unavailable` (excluding normal `io.EOF`),
    `ErrSubConnNotReady`, and Q4 retryable system errors to Layer 2.
 3. **Layer 2 — Shard logical orchestration (`executeShard` / `streamShard`)**:
-   Owns Phase 1 → Phase 2 coordination, two-tier `QueryViewCircuitBreaker` updates,
+   Owns Phase 1 → Phase 2 coordination, two-tier `routing.CircuitBreaker` updates,
    bounded `ALL_CANDIDATES_EXCLUDED` waits, single-replica QN overload switch,
    deterministic multi-worker/mirror error arbitration, and pre-output shard-local
    streaming restarts for ordinary streams (HybridSearch streaming stays
@@ -202,9 +204,9 @@ In Layer 1-A Phase 1 planning, an unavailable connection, shutdown, overload
 to the next physical WAL in the snapshot. Only permanent writer failures can
 trigger an assignment error report. An RO that exceeds its bounded wait for
 View recovery, WAL coverage or runtime visibility returns `NotPrimary`, and
-`WALReplicaExecutor` immediately tries the next route, ending with the RW. An RO
+`wal.Router` immediately tries the next route, ending with the RW. An RO
 can lag the writer and have fewer serving Views: if it reports `ViewNotFound` or
-`ALL_CANDIDATES_EXCLUDED`, `WALReplicaExecutor` continues through the remaining
+`ALL_CANDIDATES_EXCLUDED`, `wal.Router` continues through the remaining
 routes, including the RW, with the same exclusions. The writer returns either error
 immediately. If an RO reported `ALL_CANDIDATES_EXCLUDED` and no candidate
 succeeded or overloaded, the planner returns that exclusion as soon as the
@@ -222,11 +224,11 @@ Phase 2 sends `SearchOnView` or `QueryOnView` concurrently to every worker in th
 plan. The client records the planning WAL replica (`sourceWAL`) with the shard
 plan, and executes every `StreamingWorkNode` (for **both Strong and non-Strong**
 plans, including batch, worker-stream pre-first-chunk, and retained-plan requery)
-through Layer 1-A `WALReplicaExecutor`:
-- `WALReplicaExecutor` applies the same WAL selection policy to picker-ready
+through Layer 1-A `wal.Router`:
+- `wal.Router` applies the same WAL selection policy to picker-ready
   replicas, with separate Phase 2 rotation state.
   If the first-choice candidate is not `sourceWAL` and reports `NotPrimary` or
-  `ViewNotFound` (local lag or missing View), `WALReplicaExecutor` jumps
+  `ViewNotFound` (local lag or missing View), `wal.Router` jumps
   **directly to `sourceWAL`** after at most one RO readiness wait.
   Only if `sourceWAL` itself is absent, unavailable, or overloaded does it try
   remaining healthy WAL replicas under a shared fallback deadline.
@@ -240,7 +242,7 @@ through Layer 1-A `WALReplicaExecutor`:
   The exact View may be Ready (call reference only) or Up (renewable lease).
   A missing or unusable View or an expired wait with a live caller returns
   `VIEW_CODE_NOT_PRIMARY` — never `VIEW_CODE_VIEW_INVALIDATED` — so
-  `WALReplicaExecutor` switches with zero backoff without canceling sibling
+  `wal.Router` switches with zero backoff without canceling sibling
   QueryNode workers.
 - Replica-mode execution validates physical membership by PChannel, ServerID,
   and WALReplicaID and omits the writer term even after Strong planning. Role
@@ -423,7 +425,7 @@ Key overload, arbitration, and streaming invariants:
   of its attempt to first output. For Hybrid this is the last active first
   output, or setup completion when all sub-searches are skipped.
 - **Streaming Reduce boundaries**:
-  - **Worker stream commit boundary (Layer 1-A)**: `WALReplicaExecutor` wraps the
+  - **Worker stream commit boundary (Layer 1-A)**: `wal.Router` wraps the
     SN worker stream (open + initial `Send` + first `Recv`) and may switch WAL
     replicas only before delivering any chunk from that worker; normal `io.EOF`
     completes cleanly and never trips Tier 2.
@@ -488,7 +490,8 @@ limits and routing wait budget. Caller deadlines still apply.
 
 ### Routing exclusions
 
-QueryViewCircuitBreaker observes raw worker RPC results before reduction.
+The dispatcher observes raw worker RPC results before reduction and updates
+`routing.CircuitBreaker` for qualifying QN failures.
 The QN balancer supplies the unready server IDs and wakes routing when its picker changes. Confirmed session deletion and exact ViewNotFound/ViewInvalidated failures
 are Tier 1 TTL exclusions, without probes. Local picker absence alone does not confirm
 session deletion. Tier 2 tracks request-scoped transport failures in
@@ -634,11 +637,11 @@ candidate scans). It does not resolve a new shard, schema, View or MVCC. It
 sends the new PK/candidate retrieve expression through `QueryOnView` to the
 original QN workers (Layer 1-B, carrying `workNodeFailure` and request routing
 observation) and routes its `StreamingWorkNode` through Layer 1-A
-`WALReplicaExecutor` (with direct fallback to `sourceWAL`), retaining the
-original schema identity. A retained-plan QN/View availability failure or
-retained SN WAL-group exhaustion records the failing node/View into the shared
-circuit breaker / `failedNodes` and aborts the requery call so Layer 3 can retry
-the parent operation from Phase 1 (Search for Search/HybridSearch refill; Query
+`wal.Router` (with direct fallback to `sourceWAL`), retaining the
+original schema identity. A retained QN/View availability failure updates the applicable shared
+or request-local exclusions. An exhausted SN WAL group preserves worker
+attribution without excluding a QN or View. Both failures abort the refill.
+Layer 3 can retry the parent operation from Phase 1 (Search for Search/HybridSearch refill; Query
 for percentile) under `QueryRetryBudget`; replanning only the refill would mix
 snapshots with the original reduced results. There is no separate requery RPC.
 
@@ -650,9 +653,10 @@ without replanning. See [plan and MVCC contracts](query_plan.md) and
 
 ## Key packages and tests
 
-- `internal/views/queryclient/{shard_client,legacy_client,legacy_reduce,requery}.go`
-- `internal/views/queryclient/{sn_planner,sn_executor,sn_stats,qn_stats}.go`
-- `internal/views/lbstats/{store,weight,hedge}.go`
+- `internal/views/queryclient/{shard_executor,dispatcher,legacy_client,legacy_reduce,requery}.go`
+- `internal/views/queryclient/wal/{router,execute,stats}.go`
+- `internal/views/queryclient/routing/{plan,selector,qn_stats,circuit_breaker}.go`
+- `internal/views/queryclient/ha/{store,weight,hedge}.go`
 - `internal/streamingnode/client/handler/query_view_client.go`
 - `internal/views/qviews/query_payload.go`
 - `legacy_reduce_test.go`: reduction, fixed MVCC/barrier retries, late-response
@@ -748,7 +752,7 @@ fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
 semantics (`OptimizeSearchParams(..., true, ...)`). Proxy initializes the
 QueryHook, owns its configuration watchers and supplies it through
-`ViewQueryClientConfig.QueryHook`. QN passes execution options to its native
+`queryclient.Config.QueryHook`. QN passes execution options to its native
 search adapter. Knowhere defaults and strict group settings apply even
 without a hook.
 

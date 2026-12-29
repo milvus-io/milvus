@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -501,46 +500,51 @@ func (s *dqlRetryServer) QueryOnViewStream(stream viewpb.ViewQueryService_QueryO
 }
 
 type dqlRetryPlanClient struct {
-	queryclient.QueryPlanClient
+	queryclient.StreamingNodeTransport
 	client viewpb.QueryPlanServiceClient
 }
 
-func (c *dqlRetryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+func (*dqlRetryPlanClient) WALReplicas(channel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
+	return []types.PChannelInfoAssigned{{Channel: types.PChannelInfo{Name: channel, AccessMode: types.AccessModeRW}}}, nil
+}
+func (*dqlRetryPlanClient) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }
+
+func (c *dqlRetryPlanClient) GetQueryPlan(ctx context.Context, _ types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	resp, err := c.client.GetQueryPlan(ctx, req)
-	return resp, nil, viewerror.ConvertViewError("GetQueryPlan", err)
+	return resp, viewerror.ConvertViewError("GetQueryPlan", err)
 }
 
 type dqlRetryServiceClient struct {
 	client viewpb.ViewQueryServiceClient
 }
 
-func (*dqlRetryServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) { return nil, nil }
+func (*dqlRetryServiceClient) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }
 
-func (c *dqlRetryServiceClient) ReadHitsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+func (c *dqlRetryServiceClient) ReadHitsOnView(ctx context.Context, _ int64, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
 	resp, err := c.client.ReadHitsOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("ReadHitsOnView", err)
 }
 
-func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	resp, err := c.client.SearchOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("SearchOnView", err)
 }
 
-func (c *dqlRetryServiceClient) QueryOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+func (c *dqlRetryServiceClient) QueryOnView(ctx context.Context, _ int64, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	resp, err := c.client.QueryOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("QueryOnView", err)
 }
 
-func (c *dqlRetryServiceClient) StatisticsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+func (c *dqlRetryServiceClient) StatisticsOnView(ctx context.Context, _ int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 	resp, err := c.client.StatisticsOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("StatisticsOnView", err)
 }
 
-func (c *dqlRetryServiceClient) SearchOnViewStream(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
+func (c *dqlRetryServiceClient) SearchOnViewStream(ctx context.Context, _ int64, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
 	return reduce.NewSearchGRPCReduceStream(ctx, c.client, req)
 }
 
-func (c *dqlRetryServiceClient) QueryOnViewStream(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
+func (c *dqlRetryServiceClient) QueryOnViewStream(ctx context.Context, _ int64, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
 	return reduce.NewQueryGRPCReduceStream(ctx, c.client, req)
 }
 
@@ -556,7 +560,7 @@ func (c *dqlRetryClient) ResolveVChannels(context.Context, int64) ([]string, err
 	return []string{"v0"}, nil
 }
 
-func newDQLRetryClient(t *testing.T, phase string, cfg queryclient.ViewQueryClientConfig) *dqlRetryClient {
+func newDQLRetryClient(t *testing.T, phase string, cfg queryclient.Config) *dqlRetryClient {
 	t.Helper()
 	server := &dqlRetryServer{failPhase: phase, retrieveResult: &internalpb.RetrieveResults{Status: merr.Success()}}
 	server.replicaID.Store(1)
@@ -574,7 +578,7 @@ func newDQLRetryClient(t *testing.T, phase string, cfg queryclient.ViewQueryClie
 	if phase == "unloaded" {
 		server.replicaID.Store(0)
 	}
-	client.Client = queryclient.NewLegacyViewQueryClient(cfg,
+	client.Client = queryclient.New(cfg,
 		&dqlRetryPlanClient{client: viewpb.NewQueryPlanServiceClient(conn)},
 		&dqlRetryServiceClient{client: viewpb.NewViewQueryServiceClient(conn)}, client)
 	t.Cleanup(client.Close)
@@ -593,10 +597,10 @@ func autoLoadTestRow() []*schemapb.FieldData {
 // reports the server's load state.
 func newDQLRetryProxy(t *testing.T, phase string) (*Proxy, *dqlRetryClient) {
 	t.Helper()
-	return newDQLRetryProxyWithConfig(t, phase, queryclient.ViewQueryClientConfig{})
+	return newDQLRetryProxyWithConfig(t, phase, queryclient.Config{})
 }
 
-func newDQLRetryProxyWithConfig(t *testing.T, phase string, cfg queryclient.ViewQueryClientConfig) (*Proxy, *dqlRetryClient) {
+func newDQLRetryProxyWithConfig(t *testing.T, phase string, cfg queryclient.Config) (*Proxy, *dqlRetryClient) {
 	t.Helper()
 	node, coordinator := newAutoLoadSchedulingProxy(t)
 	oldRateCol := rateCol
@@ -1272,14 +1276,14 @@ func TestDQLTopKFallbackThroughTaskAndGRPC(t *testing.T) {
 	for _, method := range []string{"Search", "HybridSearch"} {
 		for _, budget := range []string{"wholeAttempts", "shardAttempts", "routingWait"} {
 			t.Run(method+"/"+budget, func(t *testing.T) {
-				var cfg queryclient.ViewQueryClientConfig
+				var cfg queryclient.Config
 				phase := "hot"
 				switch budget {
 				case "shardAttempts":
 					cfg.MaxRetries = 1
 				case "routingWait":
 					phase = "excluded"
-					cfg.CircuitBreaker = queryclient.NewQueryViewCircuitBreaker(queryclient.QueryViewCircuitBreakerConfig{MaxRoutingWait: time.Nanosecond})
+					cfg.CircuitBreaker = queryclient.NewCircuitBreaker(queryclient.CircuitBreakerConfig{MaxRoutingWait: time.Nanosecond})
 				}
 				node, client := newDQLRetryProxyWithConfig(t, phase, cfg)
 				r := queryclient.NewQueryRetryContext()

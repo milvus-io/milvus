@@ -15,6 +15,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -26,7 +28,7 @@ import (
 
 // A worker stream must outlive setup. Each sub-search has its own cancel
 // function; only a setup failure cancels all the sub-searches together.
-func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *plannedShard, count int, register func(context.CancelFunc),
+func openWorkerStreams[T any](ctx context.Context, s *shardExecutor, a *plannedShard, count int, register func(context.CancelFunc),
 	open func(context.Context, workerDispatcher, qviews.WorkNode, int) (reduce.ReduceStream[T], error),
 	combine func(int, []reduce.ReduceStream[T]) (reduce.ReduceStream[T], error),
 ) (streams []*workerGroup[T], err error) {
@@ -152,7 +154,7 @@ func closeStream(ctx context.Context, stream io.Closer) {
 }
 
 // SearchStreams opens one reducer for ordinary Search or one per hybrid sub-search.
-func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSearchRequest, chunkBytes int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
+func (s *shardExecutor) SearchStreams(ctx context.Context, req *ShardSearchRequest, chunkBytes int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
 	if req == nil || req.Req == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("SearchStreams requires a Search request")
 	}
@@ -215,7 +217,7 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			subStage := &stage.stages[i]
 			workerRequest := proto.Clone(planned[i]).(*internalpb.SearchRequest)
 			workerRequest.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			stream, err := workers.SearchOnViewStream(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
+			stream, err := workers.SearchOnViewStream(ctx, wal.WrapNode(node, plan.source), &viewpb.SearchOnViewRequest{
 				LegacyReq: workerRequest, SegmentSelection: segments, ShardId: a.plan.ShardID.IntoProto(),
 				Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 			})
@@ -243,7 +245,7 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 	})
 }
 
-func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryRequest, chunkBytes int) (queryreducestream.ReduceStream, *ShardPlan, error) {
+func (s *shardExecutor) QueryStream(ctx context.Context, req *ShardQueryRequest, chunkBytes int) (queryreducestream.ReduceStream, *ShardPlan, error) {
 	if req == nil || req.Req == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("QueryStream requires a Query request")
 	}
@@ -264,7 +266,7 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 		defer timer.EndError(&err)
 		plan := a.response
 		return openWorkerStreams(ctx, s, a, 1, nil, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, _ int) (queryreducestream.ReduceStream, error) {
-			stream, err := workers.QueryOnViewStream(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
+			stream, err := workers.QueryOnViewStream(ctx, wal.WrapNode(node, plan.source), &viewpb.QueryOnViewRequest{
 				LegacyReq: legacyRetrieveRequestForNode(plan, node), SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
 				ShardId: a.plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes),
 			})
@@ -305,16 +307,16 @@ func (result *streamResult[T]) publish(groups []*workerGroup[T], first []firstCh
 	for i, group := range groups {
 		var stream reduce.ReduceStream[T] = group
 		if first != nil {
-			primed := &primedReduceStream[T]{ReduceStream: group, hasFirst: true, first: first[i].value, firstErr: first[i].err}
+			var onClose func()
 			if params.hybrid {
 				cancel := result.streamCancel
-				primed.onClose = func() {
+				onClose = func() {
 					if remaining.Add(-1) == 0 {
 						cancel()
 					}
 				}
 			}
-			stream = primed
+			stream = ha.NewPrimedReduceStream[T](group, first[i].value, first[i].err, onClose)
 		}
 		if params.hybrid {
 			if round := params.round; round != nil {
@@ -354,7 +356,7 @@ func observeFirstChunks[T any](ctx context.Context, groups []*workerGroup[T], a 
 	}
 }
 
-func streamShard[T any](ctx, setupCtx context.Context, register func(context.CancelFunc), s *shardViewQueryClient,
+func streamShard[T any](ctx, setupCtx context.Context, register func(context.CancelFunc), s *shardExecutor,
 	channel string, params *shardExecParams, open streamOpener[T],
 ) ([]reduce.ReduceStream[T], *ShardPlan, error) {
 	ctx = s.withRetryContext(ctx)
@@ -380,7 +382,7 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 		cfg, key, started := params.selection, retry.key, retry.attemptStarted
 		sample := func() {
 			now := time.Now()
-			s.stats.recordShard(key.collectionID, now, now.Sub(started), cfg.Decay)
+			s.qnStats.RecordShard(key.collectionID, now, now.Sub(started), cfg.Decay)
 		}
 		if cfg.HedgeEnabled && a.hasDifferentReplica && retry.overload == nil && retry.retry.CanClaimExecHedge(key) {
 			result := runStreamHedge(execCtx, ctx, s, params, a, open)

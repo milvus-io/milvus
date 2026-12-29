@@ -6,55 +6,7 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/errors"
-
-	"github.com/milvus-io/milvus/internal/util/reduce"
 )
-
-// Recv is serial, but Close may race with either the handoff or a later
-// receive. Never hold the cache lock across a call into the underlying stream.
-type primedReduceStream[T any] struct {
-	reduce.ReduceStream[T]
-	mu        sync.Mutex
-	hasFirst  bool
-	first     T
-	firstErr  error
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	onClose   func()
-}
-
-func (s *primedReduceStream[T]) Recv() (T, error) {
-	var zero T
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return zero, io.ErrClosedPipe
-	}
-	if s.hasFirst || s.firstErr != nil {
-		chunk, err := s.first, s.firstErr
-		s.first, s.hasFirst = zero, false
-		s.mu.Unlock()
-		return chunk, err
-	}
-	s.mu.Unlock()
-	return s.ReduceStream.Recv()
-}
-
-func (s *primedReduceStream[T]) Close() error {
-	s.closeOnce.Do(func() {
-		var zero T
-		s.mu.Lock()
-		s.closed = true
-		s.first, s.hasFirst, s.firstErr = zero, false, nil
-		s.mu.Unlock()
-		s.closeErr = s.ReduceStream.Close()
-		if s.onClose != nil {
-			s.onClose()
-		}
-	})
-	return s.closeErr
-}
 
 type firstChunk[T any] struct {
 	value T
@@ -135,7 +87,7 @@ func (b *streamBranch[T]) prime(execCtx, planCtx, streamCtx context.Context, sha
 	return first, err
 }
 
-func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardViewQueryClient, params *shardExecParams,
+func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor, params *shardExecParams,
 	primary *plannedShard, open streamOpener[T],
 ) attemptResult[streamResult[T]] {
 	r, cfg := params.retryState, params.selection
@@ -151,8 +103,8 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardViewQuery
 		branches[i] = b
 		shard.opts.gate = &b.gate
 		var plan, stream context.Context
-		plan, b.planCancel = context.WithCancel(branch)
-		stream, b.streamCancel = context.WithCancel(streamCtx)
+		plan, b.planCancel = context.WithCancel(branch)        // #nosec G118 -- prime and discard both cancel planning.
+		stream, b.streamCancel = context.WithCancel(streamCtx) // #nosec G118 -- discard cancels losers. The published stream owns the winner.
 
 		return func() ([]firstChunk[T], error) { return b.prime(execCtx, plan, stream, shard, open) }
 	}, discard)

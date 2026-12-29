@@ -5,7 +5,7 @@ This branch combines the StreamingNode query path, the injectable
 Production Proxy routing and Coordinator runtime activation are wired. Scoped WAL
 barrier production and ordered delivery are provided by master. The plan's QN
 workers use the existing ViewQueryService protocol through the client's injected
-ViewQueryServiceClient.
+`QueryNodeTransport`.
 
 ## Worker transport and first chunk
 
@@ -15,7 +15,7 @@ uses the plan source as a fallback and primes the first stream chunk before
 committing to a replica. Once a Search returns offsets, physical reads stay
 on the worker that produced them.
 
-Batch and streaming QN hedges share `lbstats.RaceHedge` with SN planning.
+Batch and streaming QN hedges share `ha.RaceHedge` with SN planning.
 The stream race commits at the first chunk or clean EOF. The QN latency
 sample adds time spent opening that QN stream and receiving its first chunk.
 Waiting for peers to open, including SN priming, contributes no QN latency.
@@ -115,7 +115,7 @@ caller context even when delegating to the physical reader. `Pin` and native
 execution keep the caller context. If an RO lacks an eligible Ready or Up
 View or the budget expires while the caller is live, RO returns
 `VIEW_CODE_NOT_PRIMARY`,
-allowing Layer 1-A `WALReplicaExecutor` to jump directly to `sourceWAL` without
+allowing Layer 1-A `wal.Router` to jump directly to `sourceWAL` without
 canceling sibling QueryNode workers. Reader shutdown preserves
 `VIEW_CODE_ON_SHUTDOWN`, and schema mismatches use `VIEW_CODE_STALE_QUERY_SCHEMA`.
 
@@ -608,14 +608,13 @@ execution. The task refs keep selected segment resources alive until
 Requery sends `QueryOnView` requests for the reduced PKs (Search/HybridSearch
 refill) or percentile candidate scans to the original plan's QN work nodes
 (Layer 1-B, carrying `workNodeFailure` and request routing observation) and
-routes its `StreamingWorkNode` through Layer 1-A `WALReplicaExecutor` (with
+routes its `StreamingWorkNode` through Layer 1-A `wal.Router` (with
 direct fallback to `sourceWAL`), retaining its QueryView version, exact Schema
 and MVCC. Requery may add output/render fields supported by that View and its
 LoadScope without declaring them during Phase 1. Field errors fail the operation
-without retrying. If a retained QN work node fails with a node or View
-availability error (`ErrServiceUnavailable` / `ErrQueryViewNotReady`) or the
-retained SN WAL group is exhausted, Proxy records the failing node/View into
-`QueryRetryContext.failedNodes` / `QueryViewCircuitBreaker` and triggers a
+without retrying. Retained QN availability failures update the applicable
+request or shared exclusions. SN WAL-group exhaustion preserves worker
+attribution without excluding QNs or Views. Eligible failures trigger a
 Layer 3 whole-request retry of the parent operation (Search for Search refill;
 Query for percentile) rather than replanning only the refill (which would mix
 snapshots). There is no separate requery RPC or node-side stub. Existing local
@@ -644,12 +643,9 @@ observe QueryView invalidation.
 
 The query client should not interact with raw RPC plumbing directly.
 
-Client-side dependencies should be:
-
-- StreamingNode client for `QueryPlanService` and StreamingNode
-  `ViewQueryService`;
-- QueryNode client for QueryNode `ViewQueryService`;
-- a composite `ViewQueryServiceClient` that dispatches based on `WorkNode`.
+The `workerDispatcher` sends a `wal.Target` through `wal.Router` and a
+`qviews.QueryNode` directly through `QueryNodeTransport`. The router uses
+`StreamingNodeTransport` for both planning and execution.
 
 This keeps `internal/views/queryclient` independent from transport details and
 matches the existing component-client pattern.

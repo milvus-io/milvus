@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -77,7 +78,7 @@ type attemptResult[T any] struct {
 // raceMirror owns first-success publication and warmup lifetime. The target
 // runs without foreground routing state from the outset. Only observations
 // available at foreground completion can affect this request.
-func runMirror[T any](ctx context.Context, s *shardViewQueryClient, primary *plannedShard,
+func runMirror[T any](ctx context.Context, s *shardExecutor, primary *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
 	// Either loser may finish an RPC after the winner returns. Buffer both
@@ -110,7 +111,7 @@ func runMirror[T any](ctx context.Context, s *shardViewQueryClient, primary *pla
 	return result
 }
 
-func batch[T any](s *shardViewQueryClient, params *shardExecParams,
+func batch[T any](s *shardExecutor, params *shardExecParams,
 	prepare func(context.Context, *plannedShard, *searchOptimization) error,
 	dispatch func(context.Context, workerDispatcher, qviews.WorkNode, *executionPlan, qviews.ShardID, *searchOptimization) (*T, error),
 	reducer batchReducer[T],
@@ -159,14 +160,14 @@ func batch[T any](s *shardViewQueryClient, params *shardExecParams,
 	}
 }
 
-func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
+func (s *shardExecutor) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
 	params := req.params()
 	params.allowMirror = true
 	channelCount, collectUsage := req.TotalChannelNum, req.Req.GetCollectSearchReadUsage()
 	params.execute = batch(s, params, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
 		return s.dispatch(a.opts).prepareSearchOptimization(ctx, a.response, a.plan.ShardID, channelCount, stage, nil)
 	}, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, stage *searchOptimization) (*viewpb.SearchOnViewResponse, error) {
-		resp, err := workers.SearchOnView(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
+		resp, err := workers.SearchOnView(ctx, wal.WrapNode(node, plan.source), &viewpb.SearchOnViewRequest{
 			ExecutionOptions:    stage.options,
 			SubExecutionOptions: stage.subOptions,
 			LegacyReq:           legacySearchRequestForNode(plan, node),
@@ -185,12 +186,12 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 	return s.executeShard(ctx, req.VChannel, params)
 }
 
-func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
+func (s *shardExecutor) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
 	params := req.params()
 	params.allowMirror = true
 	collectUsage := req.Req.GetCollectQueryReadUsage()
 	params.execute = batch(s, params, nil, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
-		resp, err := workers.QueryOnView(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
+		resp, err := workers.QueryOnView(ctx, wal.WrapNode(node, plan.source), &viewpb.QueryOnViewRequest{
 			LegacyReq:        legacyRetrieveRequestForNode(plan, node),
 			SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
 			ShardId:          id.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,

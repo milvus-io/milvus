@@ -6,14 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type overtakenCall struct {
@@ -72,76 +67,67 @@ func (t *pendingQNTracker) MarkPendingOvertaken() []overtakenCall {
 	return calls
 }
 
-func countHedge(decision string) {
-	metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), decision).Inc()
-}
-
-func isQueryInputError(err error) bool {
-	return status.Code(err) == codes.InvalidArgument || merr.GetErrorType(err) == merr.InputError ||
-		merr.GetErrorType(businessCause(err)) == merr.InputError
-}
-
 // Only the foreground coordinator selects and registers routes. Recheck
 // completion after selection before spending a token or cloning another plan.
-func (s *shardViewQueryClient) selectHedge(ctx context.Context, r *shardRetryState, cfg SelectionConfig, tracker *pendingQNTracker, finished func() bool) *plannedShard {
+func (s *shardExecutor) selectHedge(ctx context.Context, r *shardRetryState, cfg SelectionConfig, tracker *pendingQNTracker, finished func() bool) *plannedShard {
 	now := time.Now()
 	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && deadline.Sub(now) <= 20*time.Millisecond {
 		return nil
 	}
-	if !s.stats.AllowHedge(r.key.collectionID, now, rand.Float64()) {
-		countHedge("skipped_low_win_rate")
+	if !s.qnStats.AllowHedge(r.key.collectionID, now, rand.Float64()) {
+		ha.CountHedge("skipped_low_win_rate")
 		return nil
 	}
-	unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-	routing := s.breaker.begin(ctx, r.key.vchannel, unavailable, changed)
-	pick, ok := s.selector.Select(ctx, r.resolved, RouteFilter{
-		selection:        cfg,
-		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, routing.constraints),
+	unavailable, changed := s.qn.UnavailableNodes()
+	attempt := beginRoutingAttempt(ctx, s.breaker, r.key.vchannel, unavailable, changed)
+	pick, ok := s.selector.Select(ctx, r.resolved, routing.RouteFilter{
+		Selection:        cfg,
+		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, attempt.constraints),
 		FailedQueryNodes: tracker.PendingNodeIDs(),
 		TriedRoutes:      r.tried, TriedReplicas: r.replicas,
 		BypassHandoff: true, RequireNewReplica: true,
 	})
 	if !ok {
-		countHedge("skipped_no_replica")
+		ha.CountHedge("skipped_no_replica")
 		return nil
 	}
 	if ctx.Err() != nil || finished() {
 		return nil
 	}
 	if !s.retryBudget.TryConsume(now) {
-		countHedge("skipped_budget")
+		ha.CountHedge("skipped_budget")
 		return nil
 	}
 	if !r.retry.TryClaimExecHedge(r.key) {
 		return nil
 	}
-	r.tried[pick.Primary.key()] = struct{}{}
+	r.tried[pick.Primary.Key()] = struct{}{}
 	r.replicas[pick.Primary.ShardID.ReplicaID] = struct{}{}
-	countHedge("sent")
-	return pick.Primary.prepareAttempt(routing, qnScope{r.key.collectionID, cfg.Decay}, true)
+	ha.CountHedge("sent")
+	return prepareAttempt(pick.Primary, attempt, qnScope{r.key.collectionID, cfg.Decay}, true)
 }
 
-func (s *shardViewQueryClient) recordOvertaken(ctx context.Context, id int64, tracker *pendingQNTracker, now time.Time, decay time.Duration) {
+func (s *shardExecutor) recordOvertaken(ctx context.Context, id int64, tracker *pendingQNTracker, now time.Time, decay time.Duration) {
 	seen := make(map[int64]bool)
 	for _, call := range tracker.MarkPendingOvertaken() {
 		if !seen[call.nodeID] {
 			seen[call.nodeID] = true
-			s.stats.record(ctx, qnKey{id, call.nodeID}, call.start, now, decay, queryNodeFailure)
+			s.qnStats.RecordFailure(ctx, routing.QNKey{CollectionID: id, NodeID: call.nodeID}, call.start, now, decay)
 		}
 	}
-	countHedge("won")
+	ha.CountHedge("won")
 }
 
 // Batch and stream setup share selection, failure arbitration and accounting.
-func raceQN[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
+func raceQN[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
 	prepare func(context.Context, int, *plannedShard) func() (T, error), discard func(int),
 ) (T, *plannedShard, int, bool, error) {
 	id := r.key.collectionID
-	p99, _ := s.stats.P99(id, time.Now())
+	p99, _ := s.qnStats.P99(id, time.Now())
 	tracker := &pendingQNTracker{}
 	shards := [2]*plannedShard{primary}
 	var failure error
-	value, winner, errs := lbstats.RaceHedge(ctx, lbstats.Hedge[T]{
+	value, winner, errs := ha.RaceHedge(ctx, ha.Hedge[T]{
 		Delay: max(cfg.HedgeMinDelay, p99),
 		Prepare: func(branch context.Context, i int) func() (T, error) {
 			if i == 0 {
@@ -156,14 +142,14 @@ func raceQN[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetrySt
 		},
 		Discard:       discard,
 		Overtaken:     func(now time.Time) { s.recordOvertaken(ctx, id, tracker, now, cfg.Decay) },
-		RecordOutcome: func(now time.Time, won bool) { s.stats.RecordHedge(id, now, won, cfg.Decay) },
+		RecordOutcome: func(now time.Time, won bool) { s.qnStats.RecordHedge(id, now, won, cfg.Decay) },
 		CountFailures: func(errs [2]error) bool {
 			failure = selectFailure(ctx, errs[:])
 			if classifyQueryError(failure) == queryQNOverload {
 				primary.hasDifferentReplica = false
 				r.retry.markOverloadSwitched(r.key)
 			}
-			return !isQueryInputError(failure)
+			return !ha.IsInputError(failure)
 		},
 	})
 	if winner < 0 {
@@ -175,7 +161,7 @@ func raceQN[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetrySt
 	return value, shards[winner], winner, shards[1] != nil, nil
 }
 
-func runHedge[T any](ctx context.Context, s *shardViewQueryClient, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
+func runHedge[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
 	var responses [2]*batchResponses[T]

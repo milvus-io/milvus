@@ -17,6 +17,7 @@ import (
 
 	streaminginterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -92,10 +93,10 @@ func TestQueryPlanNodeMismatchCancellation(t *testing.T) {
 func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	paramtable.Init()
 	fixture := newNodeMismatchFixture(t, true)
-	plans := &recordingQueryPlanClient{SNClient: queryclient.NewSNClient(fixture.client.QueryViewClient(), nil)}
-	service := queryclient.NewCompositeViewQueryServiceClient(plans.SNClient, noQueryNodes{})
-	query := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, plans, service,
+	plans := &recordingPlanTransport{StreamingNodeTransport: fixture.client.QueryViewClient()}
+	query := queryclient.New(queryclient.Config{}, plans, noQueryNodes{},
 		&retryShardResolver{vchannel: fixture.vchannel})
+	defer query.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -113,7 +114,7 @@ func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	require.Equal(t, []codes.Code{codes.OK, codes.OK}, plans.codes)
+	require.Equal(t, []int64{1, 2}, plans.terms)
 	require.EqualValues(t, 1, fixture.executions.Load())
 }
 
@@ -229,10 +230,10 @@ func (f *nodeMismatchFixture) waitForReport(t *testing.T, ctx context.Context) {
 func (f *nodeMismatchFixture) read(ctx context.Context, method string) error {
 	shard := qviews.ShardID{VChannel: f.vchannel, ReplicaID: qviews.UnknownReplicaID}
 	if method == "GetMVCCTimestamp" {
-		_, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
+		_, err := wal.NewRouter(f.client.QueryViewClient(), nil).GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
 		return err
 	}
-	_, _, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetQueryPlan(ctx, shard.VChannel, &viewpb.GetQueryPlanRequest{Vchannel: shard.VChannel}, queryclient.PlanOptions{})
+	_, _, err := wal.NewRouter(f.client.QueryViewClient(), nil).GetQueryPlan(ctx, shard.VChannel, &viewpb.GetQueryPlanRequest{Vchannel: shard.VChannel}, wal.PlanOptions{})
 	return err
 }
 
@@ -274,15 +275,18 @@ func (s *nodeMismatchQueryServer) SearchOnView(ctx context.Context, req *viewpb.
 	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 }
 
-type recordingQueryPlanClient struct {
-	*queryclient.SNClient
-	codes []codes.Code
+type recordingPlanTransport struct {
+	queryclient.StreamingNodeTransport
+	terms []int64
 }
 
-func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
-	resp, source, err := c.SNClient.GetQueryPlan(ctx, shard, req, opts)
-	c.codes = append(c.codes, status.Code(err))
-	return resp, source, err
+func (c *recordingPlanTransport) GetQueryPlan(ctx context.Context, route types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	resp, err := c.StreamingNodeTransport.GetQueryPlan(ctx, route, req)
+	// Assignment retries are internal to the router. Only successful plans reach the shard.
+	if err == nil {
+		c.terms = append(c.terms, route.Channel.Term)
+	}
+	return resp, err
 }
 
 type retryShardResolver struct{ vchannel string }
@@ -292,7 +296,7 @@ func (r *retryShardResolver) ResolveVChannels(context.Context, int64) ([]string,
 }
 
 type noQueryNodes struct {
-	queryclient.QueryNodeViewQueryServiceClient
+	queryclient.QueryNodeTransport
 }
 
 func (noQueryNodes) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }

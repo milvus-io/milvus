@@ -10,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -98,7 +99,7 @@ func ToMilvusError(err error) (result error) {
 		}
 		for _, detail := range details {
 			if business, ok := detail.(*commonpb.Status); ok && !merr.Ok(business) {
-				return restoreBusinessError(business)
+				return ha.RestoreBusinessError(business)
 			}
 		}
 		for _, detail := range details {
@@ -149,18 +150,6 @@ func ToMilvusError(err error) (result error) {
 		return merr.WrapErrServiceUnavailableErr(err, "query connection closed")
 	}
 	return merr.WrapErrServiceInternalErr(err, "query execution failed")
-}
-
-func restoreBusinessError(business *commonpb.Status) error {
-	err := merr.Error(business)
-	switch business.GetCode() {
-	case merr.CanceledCode:
-		return merr.Mark(err, context.Canceled)
-	case merr.TimeoutCode:
-		return merr.Mark(err, context.DeadlineExceeded)
-	default:
-		return err
-	}
 }
 
 func contextMilvusError(cause error) error {

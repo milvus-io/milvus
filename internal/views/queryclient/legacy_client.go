@@ -11,6 +11,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -19,23 +20,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// Client exposes QueryView query client domains.
-type Client interface {
-	Close()
-	Legacy() LegacyClient
-}
-
-// LegacyClient returns batch results or the final ReduceStream.
-// Errors are business merr errors; ViewError and StreamingError remain internal.
-type LegacyClient interface {
-	// Statistics uses the outer BarrierMVCC; zero selects ordinary Strong sampling.
-	Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error)
-
-	Search(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error)
-	Query(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error)
-	MaxRetries() int
-}
 
 type LegacySearchRequest struct {
 	ReturnHitLocations bool
@@ -129,45 +113,12 @@ func (c *legacyOnlyClient) Legacy() LegacyClient {
 }
 
 type legacyClient struct {
-	shardClient   *shardViewQueryClient
+	shardClient   *shardExecutor
 	shardResolver resolver.ShardResolver
 }
 
-// NewProxyViewQueryClient shares the SN planner with WAL execution. Both
-// worker types use the same configuration provider and independent LB state.
-func NewProxyViewQueryClient(cfg ViewQueryClientConfig, sn StreamingNodeTransport, qn QueryNodeViewQueryServiceClient, shards resolver.ShardResolver) Client {
-	planner := NewSNClient(sn, cfg.SelectionConfig)
-	return NewLegacyViewQueryClient(cfg, planner, NewCompositeViewQueryServiceClient(planner, qn), shards)
-}
-
-func NewLegacyViewQueryClient(
-	cfg ViewQueryClientConfig,
-	queryPlanClient QueryPlanClient,
-	queryServiceClient ViewQueryServiceClient,
-	shardResolver resolver.ShardResolver,
-) Client {
-	return &legacyOnlyClient{
-		legacy: newLegacyClient(cfg, queryPlanClient, queryServiceClient, shardResolver),
-	}
-}
-
-func newLegacyClient(
-	cfg ViewQueryClientConfig,
-	queryPlanClient QueryPlanClient,
-	queryServiceClient ViewQueryServiceClient,
-	shardResolver resolver.ShardResolver,
-) *legacyClient {
-	shardClient := newShardViewQueryClient(cfg.MaxRetries, queryPlanClient, queryServiceClient)
-	if cfg.CircuitBreaker != nil {
-		shardClient.breaker = cfg.CircuitBreaker
-	}
-	shardClient.queryHook = cfg.QueryHook
-	shardClient.config = cfg.SelectionConfig
-	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
-	return &legacyClient{
-		shardClient:   shardClient,
-		shardResolver: shardResolver,
-	}
+func newLegacyClient(cfg Config, sn StreamingNodeTransport, qn QueryNodeTransport, shards resolver.ShardResolver) *legacyClient {
+	return &legacyClient{shardClient: newShardExecutor(cfg, sn, qn), shardResolver: shards}
 }
 
 func (c *legacyClient) MaxRetries() int {
@@ -532,7 +483,7 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 		if len(plan.WorkNodes) == 0 {
 			return nil
 		}
-		_, changed := c.shardClient.queryServiceClient.UnavailableQueryNodes()
+		_, changed := c.shardClient.qn.UnavailableNodes()
 		// A pinned refill observes failures but never filters or replans.
 		routing := &routingAttempt{pickerChanged: changed, collectionID: req.Req.GetCollectionID(), hasDifferentReplica: plan.hasDifferentReplica}
 		workers := c.shardClient.dispatch(dispatchOptions{routing: routing})
@@ -541,7 +492,7 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 			node := plan.WorkNodes[index]
 			request := proto.Clone(base).(*internalpb.RetrieveRequest)
 			request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			response, err := workers.QueryOnView(executionCtx, targetNode(node, plan.walReplica), &viewpb.QueryOnViewRequest{
+			response, err := workers.QueryOnView(executionCtx, wal.WrapNode(node, plan.walReplica), &viewpb.QueryOnViewRequest{
 				SegmentSelection: qviews.WorkNodeSelection(plan.Selections, node).GetSegmentSelection(),
 				LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 			})

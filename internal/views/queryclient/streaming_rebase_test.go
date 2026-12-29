@@ -153,7 +153,7 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 						return worker, nil
 					},
 				}
-				client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, source, service, &legacyResolver{vchannels: channels}).(*legacyOnlyClient)
+				client := newLegacyTestClient(Config{MaxRetries: 2}, source, service, &legacyResolver{vchannels: channels}).(*legacyOnlyClient)
 				defer client.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
@@ -327,7 +327,7 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 						return worker, nil
 					},
 				}
-				client := newShardViewQueryClient(2, source, service)
+				client := newTestShard(2, source, service)
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				var err, again error
@@ -465,13 +465,13 @@ func TestStreamingProxyRetryUsesStreamingNodePlan(t *testing.T) {
 						return &fakeSearchStream{}, nil
 					},
 				}
-				client := newShardViewQueryClient(1, source, service)
+				client := newTestShard(1, source, service)
 				defer client.Close()
 				retry := NewQueryRetryContext()
 				ctx, cancel := context.WithTimeout(WithQueryRetryContext(t.Context(), retry), 5*time.Second)
 				defer cancel()
 				changed := make(chan struct{})
-				client.breaker.observe(ctx, nil, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(),
+				observeWorkerFailure(ctx, client.breaker, nil, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(),
 					&viewerror.NodeSessionUnavailable{Cause: status.Error(codes.Unavailable, "worker unavailable"), Changed: changed})
 				if !alternative {
 					close(changed)
@@ -526,7 +526,7 @@ func TestStreamingShardFailureAfterFirstChunkRetainsWorker(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(3, []int64{1, 2}, []float32{0.9, 0.8})}, {err: failure}}}, nil
 				},
 			}
-			client := newShardViewQueryClient(2, source, service)
+			client := newTestShard(2, source, service)
 			var recvErr error
 			if query {
 				stream, _, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: shard.VChannel, Req: &internalpb.RetrieveRequest{Limit: 2}}, 1)
@@ -571,7 +571,7 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 		children = append(children, child)
 		return child, nil
 	}}
-	client := newShardViewQueryClient(3, source, service)
+	client := newTestShard(3, source, service)
 	// Independent receive races could mix snapshots across sub-searches.
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
@@ -601,7 +601,7 @@ func TestHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := newShardViewQueryClient(1, source, service)
+	client := newTestShard(1, source, service)
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	require.Len(t, streams, 2)
@@ -651,7 +651,7 @@ func TestHybridCloseUnblocksReceiveWithoutCancelingSibling(t *testing.T) {
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := newShardViewQueryClient(1, source, service)
+	client := newTestShard(1, source, service)
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	received := make(chan error, 1)
@@ -712,7 +712,7 @@ func TestStreamingSetupRetryUsesFreshContext(t *testing.T) {
 					return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(1, []int64{1}, []float32{0.9})}}}, nil
 				},
 			}
-			client := newShardViewQueryClient(2, source, service)
+			client := newTestShard(2, source, service)
 			if query {
 				stream, _, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
 				require.NoError(t, err)
@@ -772,7 +772,7 @@ func TestStreamingPreservesPlanSelectionsAndSummary(t *testing.T) {
 					return &fakeQueryStream{ctx: ctx}, nil
 				},
 			}
-			client := newShardViewQueryClient(1, source, service)
+			client := newTestShard(1, source, service)
 			var retained *ShardPlan
 			if kind == "Query" {
 				stream, plan, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
@@ -841,7 +841,7 @@ func TestStreamingShardReplansOnStreamingNode(t *testing.T) {
 					return &fakeQueryStream{ctx: ctx}, nil
 				},
 			}
-			client := newShardViewQueryClient(2, source, service)
+			client := newTestShard(2, source, service)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var retained *ShardPlan
@@ -882,10 +882,10 @@ func TestStreamingRestartSharesRoutingWait(t *testing.T) {
 		service := &legacyServiceClient{queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 			return worker, nil
 		}}
-		client := newShardViewQueryClient(3, source, service)
+		client := newTestShard(3, source, service)
 		defer client.Close()
 		const budget = 3 * time.Second
-		client.breaker = NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{MaxRoutingWait: budget})
+		client.breaker = NewCircuitBreaker(CircuitBreakerConfig{MaxRoutingWait: budget})
 		start := time.Now()
 		stream, _, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
 		require.NoError(t, err)

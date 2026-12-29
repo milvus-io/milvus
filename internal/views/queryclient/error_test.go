@@ -148,7 +148,7 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
 		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
-		legacy := &legacyClient{shardClient: newShardViewQueryClient(1, nil, nil), shardResolver: &legacyResolver{}}
+		legacy := &legacyClient{shardClient: newTestShard(1, nil, nil), shardResolver: &legacyResolver{}}
 		generic := &viewQueryClientImpl{shardClient: legacy.shardClient, shardResolver: &legacyResolver{}}
 		calls := []func() error{
 			func() error {

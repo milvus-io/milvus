@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -76,7 +77,7 @@ func TestClassifyQueryError(t *testing.T) {
 		{&viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true}, queryNodeFailure},
 		{&viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotReady}, queryNodeFailure},
 		{&viewerror.NodeSessionUnavailable{Cause: overload}, queryQNOverload},
-		{merr.Wrap(markWALGroupOverload(overload), "WAL exhausted"), queryWALOverload},
+		{merr.Wrap(wal.MarkGroupOverload(overload), "WAL exhausted"), queryWALOverload},
 		{&workNodeFailure{node: qviews.NewStreamingNodeFromVChannel("p_1v0"), err: overload}, queryWALOverload},
 		{transient, queryTerminal},
 		{merr.ErrServiceUnavailable, queryTerminal},
@@ -87,7 +88,7 @@ func TestClassifyQueryError(t *testing.T) {
 
 func TestSelectFailureOrderIndependence(t *testing.T) {
 	q1 := testQNFailure(1, merr.WrapErrParameterInvalidMsg("bad dim"))
-	wal := markWALGroupOverload(merr.ErrServiceTooManyRequests)
+	wal := wal.MarkGroupOverload(merr.ErrServiceTooManyRequests)
 	qn := testQNFailure(2, merr.ErrServiceTooManyRequests)
 	q2 := testQNFailure(3, picker.ErrSubConnNotReady)
 	q4 := testQNFailure(4, merr.ErrServiceUnavailable)

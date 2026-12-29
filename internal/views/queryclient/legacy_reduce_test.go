@@ -433,7 +433,7 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, MVCC: fixed}
 		result, err := client.Legacy().Query(t.Context(), req)
 		require.NoError(t, err)
@@ -478,7 +478,7 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, BarrierMVCC: 100}
 		result, err := client.Legacy().Query(t.Context(), req)
 		require.NoError(t, err)
@@ -524,7 +524,7 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 2}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		result, err := client.Legacy().Query(t.Context(), &LegacyQueryRequest{
 			Req: &internalpb.RetrieveRequest{CollectionID: 1, SchemaVersion: 3, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
 		})

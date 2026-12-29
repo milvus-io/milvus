@@ -114,7 +114,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 						return worker, nil
 					},
 				}
-				client := newShardViewQueryClient(3, source, service)
+				client := newTestShard(3, source, service)
 				client.selector = firstReplicaSelector{}
 				defer client.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)

@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -28,10 +29,14 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 				{"success", nil},
 			} {
 				t.Run(method+"/"+node.String()+"/"+scenario.name, func(t *testing.T) {
-					b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
+					b := NewCircuitBreaker(CircuitBreakerConfig{})
 					key := breakerTestKey("p_1v0", 1, 1, 1)
 					ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
-					client := (&shardViewQueryClient{breaker: b, stats: newQNStatsStore(), queryServiceClient: &fakeViewQueryServiceClient{}}).dispatch(dispatchOptions{routing: attempt})
+					shard := newTestShard(1, nil, &fakeViewQueryServiceClient{})
+					defer shard.Close()
+					shard.breaker = b
+					client := shard.dispatch(dispatchOptions{routing: attempt})
+					target := wal.WrapNode(node, nil)
 					var err error
 					switch method {
 					case "search":
@@ -39,34 +44,52 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 						patch := mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).Return(response, scenario.err).Build()
 						defer patch.UnPatch()
 						var got *viewpb.SearchOnViewResponse
-						got, err = client.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
-						require.Same(t, response, got)
+						got, err = client.SearchOnView(ctx, target, &viewpb.SearchOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
+						if scenario.err == nil || node.NodeType() == qviews.NodeTypeQueryNode {
+							require.Same(t, response, got)
+						} else {
+							require.Nil(t, got)
+						}
 						require.Equal(t, 1, patch.Times())
 					case "query":
 						response := &viewpb.QueryOnViewResponse{}
 						patch := mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).Return(response, scenario.err).Build()
 						defer patch.UnPatch()
 						var got *viewpb.QueryOnViewResponse
-						got, err = client.QueryOnView(ctx, node, &viewpb.QueryOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
-						require.Same(t, response, got)
+						got, err = client.QueryOnView(ctx, target, &viewpb.QueryOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
+						if scenario.err == nil || node.NodeType() == qviews.NodeTypeQueryNode {
+							require.Same(t, response, got)
+						} else {
+							require.Nil(t, got)
+						}
 						require.Equal(t, 1, patch.Times())
 					case "statistics":
+						if node.NodeType() == qviews.NodeTypeStreamingNode {
+							_, err = client.StatisticsOnView(ctx, target, &viewpb.StatisticsOnViewRequest{})
+							require.Error(t, err)
+							require.Empty(t, b.Snapshot(key.ShardID.VChannel).ExcludedViews)
+							return
+						}
 						response := &viewpb.StatisticsOnViewResponse{}
 						patch := mockey.Mock((*fakeViewQueryServiceClient).StatisticsOnView).Return(response, scenario.err).Build()
 						defer patch.UnPatch()
 						var got *viewpb.StatisticsOnViewResponse
-						got, err = client.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
-						require.Same(t, response, got)
+						got, err = client.StatisticsOnView(ctx, target, &viewpb.StatisticsOnViewRequest{ShardId: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()})
+						if scenario.err == nil || node.NodeType() == qviews.NodeTypeQueryNode {
+							require.Same(t, response, got)
+						} else {
+							require.Nil(t, got)
+						}
 						require.Equal(t, 1, patch.Times())
 					}
 					require.ErrorIs(t, err, scenario.err)
 					if node.NodeType() == qviews.NodeTypeQueryNode && classifyQueryError(scenario.err) == queryViewFailure {
-						require.Contains(t, b.views[key.ShardID.VChannel], key)
+						require.Contains(t, b.Snapshot(key.ShardID.VChannel).ExcludedViews, key)
 						require.Contains(t, attempt.retry.failedViews, key)
-						require.Empty(t, b.nodes)
+						require.Empty(t, b.Snapshot("").GoneNodes)
 					} else {
-						require.Empty(t, b.nodes)
-						require.Empty(t, b.views)
+						require.Empty(t, b.Snapshot("").GoneNodes)
+						require.Empty(t, b.Snapshot("p_1v0").ExcludedViews)
 						require.Empty(t, attempt.retry.failedNodes)
 						require.Empty(t, attempt.retry.failedViews)
 					}
@@ -77,8 +100,8 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 }
 
 func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
-	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
-	client := (&shardViewQueryClient{breaker: b}).dispatch(dispatchOptions{})
+	b := NewCircuitBreaker(CircuitBreakerConfig{})
+	client := (&shardExecutor{breaker: b}).dispatch(dispatchOptions{})
 	key := breakerTestKey("p_1v0", 1, 1, 1)
 	failure := viewerror.NewViewInvalidated("old WAL owner closed")
 	_, err := observeViewRPC(context.Background(), client, qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel), 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) { return 0, failure })
@@ -90,12 +113,12 @@ func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
 
 func TestStreamingWorkerAttributionPrefersActualServer(t *testing.T) {
 	key := breakerTestKey("p_1v0", 3, 5, 8)
-	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
-	client := (&shardViewQueryClient{breaker: b}).dispatch(dispatchOptions{})
+	b := NewCircuitBreaker(CircuitBreakerConfig{})
+	client := (&shardExecutor{breaker: b}).dispatch(dispatchOptions{})
 	sn := qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel)
 	for _, server := range []int64{11, 12} {
 		ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
-		target := targetNode(sn, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
+		target := wal.WrapNode(sn, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
 		_, err := observeViewRPC(ctx, client, target, 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
 			if server == 11 {
 				return 0, merr.ErrServiceUnavailable

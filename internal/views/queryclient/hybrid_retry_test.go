@@ -16,7 +16,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -28,7 +29,7 @@ import (
 func TestHybridReceiveArbitration(t *testing.T) {
 	overload := merr.ErrServiceTooManyRequests
 	unavailable := status.Error(codes.Unavailable, "gone")
-	wal := markWALGroupOverload(overload)
+	wal := wal.MarkGroupOverload(overload)
 	for _, tc := range []struct {
 		name  string
 		a, b  error
@@ -69,7 +70,7 @@ func TestHybridReceiveArbitration(t *testing.T) {
 					}
 					return child, nil
 				}}
-				c := newLegacyClient(ViewQueryClientConfig{}, planner, service, &legacyResolver{vchannels: []string{keys[0].vchannel, keys[1].vchannel}})
+				c := newTestLegacy(Config{}, planner, service, &legacyResolver{vchannels: []string{keys[0].vchannel, keys[1].vchannel}})
 				c.shardClient.selector = firstReplicaSelector{}
 				result, err := c.Search(ctx, &LegacySearchRequest{Req: hybridStreamRequest(), AllowStreaming: true, ReduceStreamChunkBytes: 128})
 				require.NoError(t, err)
@@ -144,7 +145,7 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 				key := logicalShard{100, "p_100v0"}
 				var plans atomic.Int32
 				var calls [5]atomic.Int32
-				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts wal.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 					pass := plans.Add(1)
 					onlyOld := pass == 2 && (mode == "writer fallback" || mode == "same replica")
 					resp := streamPlan(req.GetLegacySearchRequest(), vc, !onlyOld)
@@ -164,6 +165,7 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 					assert.Equal(t, pass == 3, opts.WriterFirst)
 					return resp, source, nil
 				}}
+				mockPlanResult(t, planner)
 				service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
 					id := req.ShardId.ReplicaId
 					calls[id].Add(1)
@@ -184,16 +186,16 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 					}
 					return &fakeSearchStream{}, nil
 				}}
-				c := newLegacyClient(ViewQueryClientConfig{}, planner, service, &legacyResolver{vchannels: []string{key.vchannel}})
+				c := newTestLegacy(Config{}, planner, service, &legacyResolver{vchannels: []string{key.vchannel}})
 				s := c.shardClient
 				defer s.Close()
 				s.selector = firstReplicaSelector{}
 				s.config = func() SelectionConfig {
 					return SelectionConfig{HedgeEnabled: mode == "late hedge overload", HedgeMinDelay: time.Millisecond}
 				}
-				s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 6)
+				s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 6)
 				if mode == "no token" {
-					s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
+					s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 0)
 				}
 				request := &LegacySearchRequest{Req: hybridStreamRequest(), AllowStreaming: true, ReduceStreamChunkBytes: 1}
 				result, err := c.Search(ctx, request)
@@ -272,12 +274,12 @@ func TestHybridReceiveSameReducerVeto(t *testing.T) {
 					close(start)
 				}
 				if isWAL {
-					return markWALGroupOverload(merr.ErrServiceTooManyRequests)
+					return wal.MarkGroupOverload(merr.ErrServiceTooManyRequests)
 				}
 				return status.Error(codes.Unavailable, "down")
 			}}, nil
 		}}
-		c := newLegacyClient(ViewQueryClientConfig{}, planner, service, &legacyResolver{vchannels: []string{"p_100v0", "p_100v1"}})
+		c := newTestLegacy(Config{}, planner, service, &legacyResolver{vchannels: []string{"p_100v0", "p_100v1"}})
 		defer c.shardClient.Close()
 		result, err := c.Search(ctx, &LegacySearchRequest{Req: req, AllowStreaming: true, ReduceStreamChunkBytes: 128})
 		require.NoError(t, err)
@@ -299,7 +301,7 @@ func (s *joinedFailureStream) Recv() (*internalpb.SearchResults, error) { return
 
 func TestHybridReceiveSetupErrors(t *testing.T) {
 	req := hybridStreamRequest()
-	s := newShardViewQueryClient(1, &legacyPlanClient{plans: map[string]*fixturePlan{}}, &legacyServiceClient{})
+	s := newTestShard(1, &legacyPlanClient{plans: map[string]*fixturePlan{}}, &legacyServiceClient{})
 	defer s.Close()
 	c := &legacyClient{shardClient: s, shardResolver: &legacyResolver{vchannels: []string{"p_100v0"}}}
 	resolver := mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, merr.ErrServiceUnavailable).Build()
@@ -309,9 +311,9 @@ func TestHybridReceiveSetupErrors(t *testing.T) {
 	bad := &LegacySearchRequest{Req: &internalpb.SearchRequest{IsAdvanced: true}, AllowStreaming: true}
 	_, err := c.Search(t.Context(), bad)
 	require.Error(t, err)
-	s.queryPlanClient = &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	s.wal = wal.NewRouter(testSNTransport(&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		return streamPlan(req, vc, false), nil
-	}}
+	}}, nil), nil)
 	patch := mockey.Mock(searchstream.NewHybridGroupReduceStream).Return(nil, merr.ErrServiceInternal).Build()
 	defer patch.UnPatch()
 	req.GroupByFieldId = 101

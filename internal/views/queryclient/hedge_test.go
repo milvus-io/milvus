@@ -15,7 +15,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -55,21 +57,22 @@ func TestHedgeSlotsAcrossRetries(t *testing.T) {
 	require.True(t, r.CanClaimExecHedge(key))
 }
 
-func hedgeTestClient(t *testing.T, resp *viewpb.GetQueryPlanResponse, service ViewQueryServiceClient) *shardViewQueryClient {
+func hedgeTestClient(t *testing.T, resp *viewpb.GetQueryPlanResponse, service legacyService) *shardExecutor {
 	t.Helper()
 	var plans atomic.Int32
-	planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest, opts wal.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 		assert.EqualValues(t, 1, plans.Add(1), "execution hedge must use the cached plan")
-		slot := opts.hedgeSlot
+		slot := opts.HedgeSlot
 		assert.Equal(t, req.GetStatisticsRequest() == nil, slot.Available())
 		assert.Equal(t, req.GetStatisticsRequest() == nil, slot.TryClaim())
 		assert.False(t, slot.Available())
 		return resp, nil, nil
 	}}
-	s := newShardViewQueryClient(4, planner, service)
+	mockPlanResult(t, planner)
+	s := newTestShard(4, planner, service)
 	s.selector = firstReplicaSelector{}
 	s.config = func() SelectionConfig { return SelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Millisecond} }
-	s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
+	s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
 	t.Cleanup(s.Close)
 	return s
 }
@@ -161,7 +164,7 @@ func TestHedgeWinnerDoesNotJoinLoser(t *testing.T) {
 					synctest.Wait()
 					require.False(t, r.WorkerAttributedFailure())
 					require.Empty(t, r.failedViews)
-					require.Empty(t, s.breaker.views)
+					require.Empty(t, s.breaker.Snapshot("p_1v0").ExcludedViews)
 					if op == "search" {
 						require.Len(t, search.results, 1)
 						require.Equal(t, winner, search.results[plan.ShardID.String()][0].NumQueries)
@@ -211,13 +214,13 @@ func TestHedgeOverloadAndViewRetry(t *testing.T) {
 						}
 					case "wal":
 						if id == 2 {
-							return nil, markWALGroupOverload(merr.ErrServiceTooManyRequests)
+							return nil, wal.MarkGroupOverload(merr.ErrServiceTooManyRequests)
 						}
 					}
 					return nil, merr.ErrServiceTooManyRequests
 				}})
 				// Leave enough credit that the bucket cannot mask an illegal third dispatch.
-				s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 5)
+				s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 5)
 				key := logicalShard{1, "p_1v0"}
 				if mode == "view" {
 					// No QN tombstone hides these two failed routes from the third pick.
@@ -225,11 +228,11 @@ func TestHedgeOverloadAndViewRetry(t *testing.T) {
 						route.WorkNodes[0].Node = &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}
 					}
 					original := firstReplicaSelector.Select
-					defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
+					defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *routing.ResolvedPlan, f routing.RouteFilter) (routing.SelectionResult, bool) {
 						if !f.RequireNewReplica && f.BypassHandoff {
 							assert.Len(t, f.TriedRoutes, 2)
 							assert.Len(t, f.TriedReplicas, 2)
-							assert.Contains(t, f.TriedRoutes, p.Routes[1].key())
+							assert.Contains(t, f.TriedRoutes, p.Routes[1].Key())
 							assert.Contains(t, f.TriedReplicas, int64(2))
 						}
 						return original(firstReplicaSelector{}, ctx, p, f)
@@ -244,7 +247,7 @@ func TestHedgeOverloadAndViewRetry(t *testing.T) {
 				case "input":
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 				case "wal":
-					require.True(t, isWALGroupOverload(err))
+					require.True(t, wal.IsGroupOverload(err))
 				default:
 					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 					require.True(t, r.TryBeginWholeRetry(1, nil))
@@ -285,7 +288,7 @@ func TestHedgePendingRPCsOnSameNode(t *testing.T) {
 			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{}}, nil
 		}})
 		original := firstReplicaSelector.Select
-		defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
+		defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *routing.ResolvedPlan, f routing.RouteFilter) (routing.SelectionResult, bool) {
 			if f.RequireNewReplica {
 				assert.True(t, f.BypassHandoff)
 				assert.False(t, f.AllowMirror)
@@ -298,17 +301,17 @@ func TestHedgePendingRPCsOnSameNode(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
 		require.EqualValues(t, 2, calls.Load())
-		key := qnKey{1, 11}
-		require.Equal(t, 1, s.stats.estimate(key, time.Now(), time.Second).Inflight)
+		key := routing.QNKey{CollectionID: 1, NodeID: 11}
+		require.Equal(t, 1, s.qnStats.Estimate(key, time.Now(), time.Second).Inflight)
 		close(release)
 		synctest.Wait()
 		require.Empty(t, r.failedNodes)
-		require.Zero(t, s.stats.estimate(key, time.Now(), time.Second).Inflight)
+		require.Zero(t, s.qnStats.Estimate(key, time.Now(), time.Second).Inflight)
 		for i := range 2 {
 			for _, id := range []int64{11, 12} {
-				k := qnKey{1, id}
-				s.stats.record(t.Context(), k, time.Now(), time.Now(), time.Second, queryNodeFailure)
-				require.Equal(t, i == 1 && id == 11, s.stats.estimate(k, time.Now(), time.Second).Penalty > 0)
+				k := routing.QNKey{CollectionID: 1, NodeID: id}
+				s.qnStats.RecordFailure(t.Context(), k, time.Now(), time.Now(), time.Second)
+				require.Equal(t, i == 1 && id == 11, s.qnStats.Estimate(k, time.Now(), time.Second).Penalty > 0)
 			}
 		}
 	})
@@ -334,7 +337,7 @@ func TestHedgeAdmission(t *testing.T) {
 					if req.ShardId.ReplicaId == 1 {
 						switch mode {
 						case "no replica":
-							r.excludeNode(12, localNodeExclusion{until: time.Now().Add(time.Minute)})
+							r.excludeNode(12, routing.LocalNodeExclusion{Until: time.Now().Add(time.Minute)})
 						case "cancel":
 							cancel()
 							<-ctx.Done()
@@ -354,7 +357,7 @@ func TestHedgeAdmission(t *testing.T) {
 				}})
 				switch mode {
 				case "p99":
-					s.stats.recordShard(1, time.Now(), 5*time.Millisecond, time.Second)
+					s.qnStats.RecordShard(1, time.Now(), 5*time.Millisecond, time.Second)
 				case "deadline":
 					short, stop := context.WithTimeout(ctx, 21*time.Millisecond)
 					defer stop()
@@ -362,11 +365,11 @@ func TestHedgeAdmission(t *testing.T) {
 				case "budget":
 					require.True(t, s.retryBudget.TryConsume(time.Now()))
 				case "low win rate":
-					s.stats.RecordHedge(1, time.Now(), false, time.Second)
-					defer mockey.Mock((*lbstats.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
+					s.qnStats.RecordHedge(1, time.Now(), false, time.Second)
+					defer mockey.Mock((*ha.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
 				case "finish during select":
 					original := firstReplicaSelector.Select
-					defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *ResolvedPlan, f RouteFilter) (SelectionResult, bool) {
+					defer mockey.Mock(firstReplicaSelector.Select).Origin(&original).To(func(_ firstReplicaSelector, ctx context.Context, p *routing.ResolvedPlan, f routing.RouteFilter) (routing.SelectionResult, bool) {
 						if f.RequireNewReplica {
 							close(release)
 							synctest.Wait()
@@ -429,8 +432,8 @@ func TestHedgeStreamFastPrimary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewQueryRetryContext()
 		ctx := WithQueryRetryContext(t.Context(), r)
-		planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, _ *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
-			slot := opts.hedgeSlot
+		planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, _ *viewpb.GetQueryPlanRequest, opts wal.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+			slot := opts.HedgeSlot
 			require.True(t, slot.Available())
 			require.True(t, slot.TryClaim())
 			resp := retrySearchPlan(vc, 1, 11, true)
@@ -438,7 +441,8 @@ func TestHedgeStreamFastPrimary(t *testing.T) {
 			planned.Nq, planned.Topk, planned.MetricType = 1, 5, "IP"
 			return resp, nil, nil
 		}}
-		s := newShardViewQueryClient(2, planner, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{
+		mockPlanResult(t, planner)
+		s := newTestShard(2, planner, &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{
 			"p_1v0": newTestSearchChunk(5, []int64{7}, []float32{1}),
 		}})
 		selects := mockey.Mock(firstReplicaSelector.Select).Build()
@@ -464,7 +468,7 @@ func TestHedgeStreamFastPrimary(t *testing.T) {
 }
 
 func TestOvertakenRPCsCountOncePerNode(t *testing.T) {
-	s := newShardViewQueryClient(1, nil, nil)
+	s := newTestShard(1, nil, nil)
 	defer s.Close()
 	tracker := &pendingQNTracker{}
 	now := time.Now()
@@ -472,9 +476,9 @@ func TestOvertakenRPCsCountOncePerNode(t *testing.T) {
 		tracker.begin(11, now)
 	}
 	s.recordOvertaken(t.Context(), 100, tracker, now, time.Second)
-	key := qnKey{100, 11}
-	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
-	require.Zero(t, s.stats.estimate(key, now, time.Second).Penalty)
-	s.stats.record(t.Context(), key, now, now, time.Second, queryNodeFailure)
-	require.Positive(t, s.stats.estimate(key, now, time.Second).Penalty)
+	key := routing.QNKey{CollectionID: 100, NodeID: 11}
+	s.qnStats.RecordFailure(t.Context(), key, now, now, time.Second)
+	require.Zero(t, s.qnStats.Estimate(key, now, time.Second).Penalty)
+	s.qnStats.RecordFailure(t.Context(), key, now, now, time.Second)
+	require.Positive(t, s.qnStats.Estimate(key, now, time.Second).Penalty)
 }

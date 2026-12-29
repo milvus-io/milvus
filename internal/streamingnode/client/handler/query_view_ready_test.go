@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -77,7 +77,7 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 					require.True(t, proto.Equal(before, actual))
 					return &viewpb.GetQueryPlanResponse{}, viewerror.ConvertViewError("test", attempt(ctx))
 				}).Build()
-				_, _, err := testSN(client).GetQueryPlan(t.Context(), shard.VChannel, req, queryclient.PlanOptions{})
+				_, _, err := testSN(client).GetQueryPlan(t.Context(), shard.VChannel, req, wal.PlanOptions{})
 				require.NoError(t, err)
 			case "mvcc":
 				mockey.Mock((*fakeQueryPlanServiceClient).GetMVCCTimestamp).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetMVCCTimestampRequest, _ ...grpc.CallOption) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -155,7 +155,7 @@ func TestQueryPlanExclusionReturnsToOrchestratorWithoutReadinessRetry(t *testing
 			snapshots := mockey.Mock(fakeAssignmentWatcher.Replicas).Return(queryTestRoutes()[:1], nil).Build()
 			defer snapshots.UnPatch()
 			client := newTestHandlerClient(&fakeQueryPlanServiceClient{}, nil, nil)
-			_, _, err := testSN(client).GetQueryPlan(t.Context(), "p0_100v0", &viewpb.GetQueryPlanRequest{}, queryclient.PlanOptions{})
+			_, _, err := testSN(client).GetQueryPlan(t.Context(), "p0_100v0", &viewpb.GetQueryPlanRequest{}, wal.PlanOptions{})
 			require.True(t, viewerror.AsViewError(viewerror.ConvertViewError("GetQueryPlan", err)).IsAllCandidatesExcluded())
 			require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 			require.Equal(t, 1, call.Times())
@@ -183,7 +183,7 @@ func TestQueryViewRPCWaitForReadyCancellation(t *testing.T) {
 			if scenario == "closed client" {
 				client.lifetime.SetState(typeutil.LifetimeStateStopped)
 			}
-			_, _, err := testSN(client).GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{}, queryclient.PlanOptions{})
+			_, _, err := testSN(client).GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{}, wal.PlanOptions{})
 			switch scenario {
 			case "closed client":
 				require.ErrorIs(t, err, ErrClientClosed)

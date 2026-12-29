@@ -8,7 +8,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -16,7 +17,7 @@ import (
 const (
 	defaultMaxWholeAttempts = 3
 	defaultMaxRetries       = 4
-	defaultRoutingWait      = 5 * time.Second
+	defaultRoutingWait      = routing.DefaultRoutingWait
 )
 
 type queryRetryKey struct{}
@@ -66,7 +67,7 @@ type QueryRetryContext struct {
 	workerAttributedFailure bool
 	retainedFailure         bool
 
-	failedNodes map[int64]localNodeExclusion
+	failedNodes map[int64]routing.LocalNodeExclusion
 	failedViews map[qviews.QueryViewKey]time.Time
 	version     uint64
 }
@@ -77,7 +78,7 @@ func NewQueryRetryContext() *QueryRetryContext {
 		maxWholeAttempts: defaultMaxWholeAttempts, wholeAttempts: 1,
 		maxShardAttempts: defaultMaxRetries, shards: make(map[logicalShard]shardBudget),
 		routingWaitBudget: defaultRoutingWait,
-		failedNodes:       make(map[int64]localNodeExclusion),
+		failedNodes:       make(map[int64]routing.LocalNodeExclusion),
 		failedViews:       make(map[qviews.QueryViewKey]time.Time),
 	}
 }
@@ -100,7 +101,7 @@ func EnsureQueryRetryContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func (s *shardViewQueryClient) withRetryContext(ctx context.Context) context.Context {
+func (s *shardExecutor) withRetryContext(ctx context.Context) context.Context {
 	ctx = EnsureQueryRetryContext(ctx)
 	r := QueryRetryContextFromContext(ctx)
 	r.mu.Lock()
@@ -111,7 +112,7 @@ func (s *shardViewQueryClient) withRetryContext(ctx context.Context) context.Con
 			r.maxShardAttempts = s.maxRetries
 		}
 		if !r.routingWaitExhausted {
-			r.routingWaitBudget = s.breaker.cfg.MaxRoutingWait
+			r.routingWaitBudget = s.breaker.Config().MaxRoutingWait
 		}
 	}
 	return ctx
@@ -262,7 +263,7 @@ func (r *QueryRetryContext) consumeShard(key logicalShard, switchReplica bool) b
 
 // Check both limits before committing either. The shared bucket never calls
 // back into a request. Planning waits preserve the pending charge.
-func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, bucket *lbstats.RetryBudget) (bool, error) {
+func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, bucket *ha.RetryBudget) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	budget := r.shards[key]

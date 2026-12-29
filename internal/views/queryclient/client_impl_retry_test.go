@@ -88,8 +88,8 @@ func TestViewQueryClientStageAttribution(t *testing.T) {
 						return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 1}}, workerError(ctx, node, req.ShardId)
 					},
 				}
-				client := NewViewQueryClient(ViewQueryClientConfig{CircuitBreaker: NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})},
-					source, service, &legacyResolver{vchannels: channels}, NewDefaultFieldFetchPlanner(),
+				client := NewViewQueryClient(Config{CircuitBreaker: NewCircuitBreaker(CircuitBreakerConfig{})},
+					testSNTransport(source, service), fakeQNTransport{service}, &legacyResolver{vchannels: channels}, NewDefaultFieldFetchPlanner(),
 					&retryRankBuilder{}, &retryRenderBuilder{}, &retrySearchBuilder{}, &retryRetrieveBuilder{}, nil)
 				defer client.Close()
 				require.Equal(t, 3, client.Legacy().MaxRetries())

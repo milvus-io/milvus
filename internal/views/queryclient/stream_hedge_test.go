@@ -16,7 +16,8 @@ import (
 
 	querystream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/views/lbstats"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -51,16 +52,16 @@ func TestStreamHedgePrimedOwnership(t *testing.T) {
 	for _, mode := range []string{"eof", "metadata", "unconsumed"} {
 		t.Run(mode, func(t *testing.T) {
 			child := &fakeSearchStream{closeErr: io.ErrUnexpectedEOF}
-			s := &primedReduceStream[*internalpb.SearchResults]{ReduceStream: child, hasFirst: true}
+			var s *ha.PrimedReduceStream[*internalpb.SearchResults]
 			if mode == "eof" {
-				s.firstErr = io.EOF
+				s = ha.NewPrimedReduceStream[*internalpb.SearchResults](child, nil, io.EOF, nil)
 				child.recv = []fakeSearchStreamRecv{{err: io.ErrUnexpectedEOF}}
 				for range 2 {
 					_, err := s.Recv()
 					require.ErrorIs(t, err, io.EOF)
 				}
 			} else {
-				s.first = &internalpb.SearchResults{FeatureBits: 42}
+				s = ha.NewPrimedReduceStream(child, &internalpb.SearchResults{FeatureBits: 42}, nil, nil)
 				if mode == "metadata" {
 					chunk, err := s.Recv()
 					require.NoError(t, err)
@@ -74,8 +75,6 @@ func TestStreamHedgePrimedOwnership(t *testing.T) {
 				wg.Go(func() { assert.ErrorIs(t, s.Close(), io.ErrUnexpectedEOF) })
 			}
 			wg.Wait()
-			require.Nil(t, s.first)
-			require.False(t, s.hasFirst)
 			require.Equal(t, 1, child.closeCount())
 			_, err := s.Recv()
 			require.ErrorIs(t, err, io.ErrClosedPipe)
@@ -83,7 +82,7 @@ func TestStreamHedgePrimedOwnership(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		child := &closeOnlyStream{entered: make(chan struct{}), closed: make(chan struct{})}
-		s := &primedReduceStream[*internalpb.SearchResults]{ReduceStream: child}
+		s := &ha.PrimedReduceStream[*internalpb.SearchResults]{ReduceStream: child}
 		_, err := s.Interrupt()
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 		go func() { _, err := s.Recv(); assert.ErrorIs(t, err, io.ErrClosedPipe) }()
@@ -207,10 +206,10 @@ func TestStreamHedgeWinningPlan(t *testing.T) {
 				require.NoError(t, err)
 				require.EqualValues(t, 1, refills.Load())
 				// Even two blocked Hybrid sub-searches on one QN count once.
-				key := qnKey{100, 11}
+				key := routing.QNKey{CollectionID: 100, NodeID: 11}
 				for i := range 2 {
-					s.stats.record(ctx, key, time.Now(), time.Now(), time.Second, queryNodeFailure)
-					require.Equal(t, i == 1, s.stats.estimate(key, time.Now(), time.Second).Penalty > 0)
+					s.qnStats.RecordFailure(ctx, key, time.Now(), time.Now(), time.Second)
+					require.Equal(t, i == 1, s.qnStats.Estimate(key, time.Now(), time.Second).Penalty > 0)
 				}
 			})
 		})
@@ -257,10 +256,10 @@ func TestStreamHedgeOverload(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: merr.ErrServiceTooManyRequests}}}, nil
 				}}
 				s := hedgeTestClient(t, resp, service)
-				s.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 6)
+				s.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 6)
 				if mode == "skipped" {
-					s.stats.RecordHedge(100, time.Now(), false, time.Second)
-					defer mockey.Mock((*lbstats.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
+					s.qnStats.RecordHedge(100, time.Now(), false, time.Second)
+					defer mockey.Mock((*ha.HedgeOutcomes).Allow).Return(false).Build().UnPatch()
 				}
 				streams, plan, err := s.SearchStreams(ctx, &ShardSearchRequest{Req: req, VChannel: "p_100v0"}, 1)
 				key := logicalShard{100, "p_100v0"}
@@ -303,7 +302,7 @@ func TestStreamHedgeTTFB(t *testing.T) {
 	for _, mode := range []string{"ordinary", "single", "primed", "hybrid1", "hybrid3", "skipped", "mixed", "failed", "closed", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				count := mockey.Mock((*lbstats.LatencySamples).Add).Build()
+				count := mockey.Mock((*ha.LatencySamples).Add).Build()
 				defer count.UnPatch()
 				req := newTestSearchRequest(2)
 				switch mode {
@@ -361,7 +360,7 @@ func TestStreamHedgeTTFB(t *testing.T) {
 					return
 				}
 				require.Equal(t, 1, count.Times())
-				latency, ok := s.stats.P99(100, time.Now())
+				latency, ok := s.qnStats.P99(100, time.Now())
 				require.True(t, ok)
 				if mode != "skipped" {
 					require.GreaterOrEqual(t, latency, time.Millisecond)
@@ -375,7 +374,7 @@ func TestStreamHedgeGate(t *testing.T) {
 	for _, live := range []bool{false, true} {
 		gate := &breakerGate{}
 		r := NewQueryRetryContext()
-		b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
+		b := NewCircuitBreaker(CircuitBreakerConfig{})
 		key := logicalShard{100, "p_100v0"}
 		a := &routingAttempt{collectionID: 100, hasDifferentReplica: true}
 		ctx := WithQueryRetryContext(t.Context(), r)
@@ -409,7 +408,7 @@ func TestStreamHedgePendingStages(t *testing.T) {
 		tracker := &pendingQNTracker{}
 		ctx := t.Context()
 		child := &closeOnlyStream{entered: make(chan struct{}), closed: make(chan struct{})}
-		client := newShardViewQueryClient(1, nil, &legacyServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+		client := newTestShard(1, nil, &legacyServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
 			assert.Contains(t, tracker.PendingNodeIDs(), int64(11))
 			return child, nil
 		}})
@@ -423,7 +422,7 @@ func TestStreamHedgePendingStages(t *testing.T) {
 		require.NoError(t, stream.Close())
 		require.Empty(t, tracker.PendingNodeIDs())
 		synctest.Wait()
-		est := client.stats.estimate(qnKey{0, 11}, time.Now(), time.Second)
+		est := client.qnStats.Estimate(routing.QNKey{CollectionID: 0, NodeID: 11}, time.Now(), time.Second)
 		require.False(t, est.Known)
 		require.Zero(t, est.Inflight)
 	})
@@ -451,7 +450,7 @@ func TestStreamHedgeSNOpenBarrier(t *testing.T) {
 			require.NoError(t, stream.Close())
 		}
 		synctest.Wait()
-		est := s.stats.estimate(qnKey{100, 11}, time.Now(), time.Second)
+		est := s.qnStats.Estimate(routing.QNKey{CollectionID: 100, NodeID: 11}, time.Now(), time.Second)
 		require.True(t, est.Known)
 		require.Equal(t, 2*time.Millisecond, est.Mean)
 	})
@@ -472,11 +471,11 @@ func TestStreamHedgeSNOpenBarrier(t *testing.T) {
 		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
 		require.NoError(t, streams[0].Close())
 		synctest.Wait()
-		key := qnKey{100, 11}
+		key := routing.QNKey{CollectionID: 100, NodeID: 11}
 		for range 2 {
-			s.stats.record(t.Context(), key, time.Now(), time.Now(), time.Second, queryNodeFailure)
+			s.qnStats.RecordFailure(t.Context(), key, time.Now(), time.Now(), time.Second)
 		}
-		est := s.stats.estimate(key, time.Now(), time.Second)
+		est := s.qnStats.Estimate(key, time.Now(), time.Second)
 		require.Zero(t, est.Penalty)
 		require.False(t, est.Known)
 		require.Zero(t, est.Inflight)
@@ -621,7 +620,7 @@ func TestStreamHedgeSetupCanceledDuringPrime(t *testing.T) {
 		for _, child := range children {
 			require.EqualValues(t, 1, child.closes.Load())
 		}
-		_, ok := s.stats.P99(100, time.Now())
+		_, ok := s.qnStats.P99(100, time.Now())
 		require.False(t, ok)
 	})
 }

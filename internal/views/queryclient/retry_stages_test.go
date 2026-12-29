@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -33,7 +34,7 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 		{"gone", qn, &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true}, merr.ErrServiceUnavailable},
 		{"shutdown", qn, viewerror.NewOnShutdownError("draining"), merr.ErrServiceUnavailable},
 		{"view", qn, viewerror.NewViewInvalidated("retired"), merr.ErrQueryViewNotReady},
-		{"wal", sn, markWALGroupOverload(merr.ErrServiceTooManyRequests), merr.ErrServiceTooManyRequests},
+		{"wal", sn, wal.MarkGroupOverload(merr.ErrServiceTooManyRequests), merr.ErrServiceTooManyRequests},
 		{"sn view", sn, viewerror.NewViewNotFound("previous owner"), merr.ErrQueryViewNotReady},
 		{"local", qn, &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("local")}, merr.ErrServiceUnavailable},
 	} {
@@ -43,13 +44,13 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 			plan := ShardPlan{ShardID: key.ShardID, Version: key.QueryViewVersion.IntoProto(), Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99}, WorkNodes: []qviews.WorkNode{tc.node}}
 			service := &legacyServiceClient{queryOnView: func(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 				assert.Same(t, r, QueryRetryContextFromContext(ctx))
-				assert.Equal(t, targetNode(tc.node, nil), node)
+				assert.Equal(t, wal.WrapNode(tc.node, nil), node)
 				assert.Equal(t, key.ShardID, qviews.FromProtoShardID(req.ShardId))
 				assert.Equal(t, key.QueryViewVersion, qviews.FromProtoQueryViewVersion(req.Version))
 				assert.Equal(t, legacyMVCCForNode(plan.Mvcc, node), req.LegacyReq.MvccTimestamp)
 				return nil, tc.err
 			}}
-			client := newLegacyClient(ViewQueryClientConfig{}, nil, service, nil)
+			client := newTestLegacy(Config{}, nil, service, nil)
 			defer client.shardClient.Close()
 			_, err := client.Query(ctx, &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1}, Plans: []ShardPlan{plan}})
 			requireBusinessError(t, err)
@@ -59,7 +60,7 @@ func TestRetainedRequeryObservesPinnedWorkersBeforeNormalization(t *testing.T) {
 			require.Equal(t, tc.name != "local", r.WorkerAttributedFailure())
 			require.Zero(t, r.ShardAttempts(1, key.ShardID.VChannel))
 			require.Equal(t, 1, service.queryCallCount)
-			snapshot := client.shardClient.breaker.begin(ctx, key.ShardID.VChannel, nil, nil)
+			snapshot := beginRoutingAttempt(ctx, client.shardClient.breaker, key.ShardID.VChannel, nil, nil)
 			exclusions := qviews.NewQueryRoutingExclusions(key.ShardID.VChannel, snapshot.constraints)
 			require.Equal(t, tc.name == "view", exclusions.ExcludesView(key))
 			require.Equal(t, tc.name == "gone" || tc.name == "shutdown", exclusions.ExcludesNode(11))
@@ -93,7 +94,7 @@ func TestRetainedTransientOneShotAcrossWholeRetry(t *testing.T) {
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 			},
 		}
-		client := newLegacyClient(ViewQueryClientConfig{}, planner, service, nil)
+		client := newTestLegacy(Config{}, planner, service, nil)
 		defer client.shardClient.Close()
 		start := time.Now()
 		_, err := client.Query(ctx, &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1}, Plans: []ShardPlan{plan}})
@@ -117,7 +118,7 @@ func TestFilterOnlyFailureHasWorkerAttribution(t *testing.T) {
 	r := NewQueryRetryContext()
 	r.maxShardAttempts = 1
 	ctx := WithQueryRetryContext(t.Context(), r)
-	client := newShardViewQueryClient(1, &legacyPlanClient{getQueryPlan: func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	client := newTestShard(1, &legacyPlanClient{getQueryPlan: func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		return testResponse(resp), nil
 	}}, &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		assert.True(t, req.GetExecutionOptions().GetFilterOnly())
@@ -161,7 +162,7 @@ func TestHybridSetupRetriesTogetherAndRecvReturnsPublicError(t *testing.T) {
 		children = append(children, child)
 		return child, nil
 	}}
-	client := newLegacyClient(ViewQueryClientConfig{}, source, service, &legacyResolver{vchannels: []string{"p_1v0"}})
+	client := newTestLegacy(Config{}, source, service, &legacyResolver{vchannels: []string{"p_1v0"}})
 	defer client.shardClient.Close()
 	result, err := client.Search(ctx, &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 128})
 	require.NoError(t, err)
@@ -199,7 +200,7 @@ func TestHybridPublicStreamSiblingCancelPreservesWorkerAttribution(t *testing.T)
 		}
 		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: status.Error(codes.Canceled, "sibling canceled")}}}, nil
 	}}
-	client := newLegacyClient(ViewQueryClientConfig{}, source, service, &legacyResolver{vchannels: []string{"p_1v0"}})
+	client := newTestLegacy(Config{}, source, service, &legacyResolver{vchannels: []string{"p_1v0"}})
 	defer client.shardClient.Close()
 
 	result, err := client.Search(ctx, &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 128})
@@ -222,7 +223,7 @@ func TestHybridPublicStreamSiblingCancelPreservesWorkerAttribution(t *testing.T)
 }
 
 func TestFailedStreamChunkRetainsWorkerIdentity(t *testing.T) {
-	client := newShardViewQueryClient(2, nil, nil)
+	client := newTestShard(2, nil, nil)
 	defer client.Close()
 	ctx, a := beginBreakerTest(t, client.breaker, "p_1v0")
 	key := breakerTestKey("p_1v0", 1, 5, 7)
@@ -258,7 +259,7 @@ func TestRetainedFanoutSiblingCancellationKeepsTerminalFailure(t *testing.T) {
 		<-workerCtx.Done()
 		return nil, terminal
 	}}
-	client := newLegacyClient(ViewQueryClientConfig{}, nil, service, nil)
+	client := newTestLegacy(Config{}, nil, service, nil)
 	defer client.shardClient.Close()
 	plans := []ShardPlan{
 		{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(11)}},
@@ -273,7 +274,7 @@ func TestRetainedFanoutSiblingCancellationKeepsTerminalFailure(t *testing.T) {
 func TestWALGroupOverloadCannotRestartShardStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	failure := markWALGroupOverload(merr.ErrServiceTooManyRequests)
+	failure := wal.MarkGroupOverload(merr.ErrServiceTooManyRequests)
 	child := &fakeQueryStream{recv: []fakeQueryStreamRecv{{err: failure}}}
 	stream := &shardReduceStream[*internalpb.RetrieveResults]{
 		ctx: ctx, cancel: cancel, stream: child,

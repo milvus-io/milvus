@@ -67,7 +67,7 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 				mu.Unlock()
 				return stream, nil
 			}}
-			streams, retainedPlan, err := newShardViewQueryClient(1, planClient, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+			streams, retainedPlan, err := newTestShard(1, planClient, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 			require.NoError(t, err)
 			require.Len(t, streams, 2)
 			require.Equal(t, 1, planClient.planReqCount)
@@ -100,7 +100,7 @@ func TestHybridStreamSetupFailureClosesEarlierSubSearches(t *testing.T) {
 		}
 		return child, nil
 	}}
-	streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+	streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, streams)
 	require.Equal(t, 1, child.closeCount())
@@ -118,7 +118,7 @@ func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: plan}}, service, &legacyResolver{vchannels: []string{shard.VChannel}})
+	client := newLegacyTestClient(Config{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: plan}}, service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	result, err := client.Legacy().Search(t.Context(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 128})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
@@ -156,7 +156,7 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 		opened++
 		return &fakeSearchStream{}, nil
 	}}
-	streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+	streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 	require.NoError(t, err)
 	require.Equal(t, 2, opened)
 	for _, stream := range streams {
@@ -196,7 +196,7 @@ func TestSearchStreamsPreserveRangePlans(t *testing.T) {
 				calls++
 				return &fakeSearchStream{}, nil
 			}}
-			streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+			streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 			require.NoError(t, err)
 			require.Equal(t, map[bool]int{false: 1, true: 2}[hybrid], calls)
 			for _, stream := range streams {
@@ -248,7 +248,7 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		}
 		return stream, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
+	client := newLegacyTestClient(Config{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
 	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 20})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
@@ -304,7 +304,7 @@ func TestLegacyHybridGroupStreamsPreserveVChannelCandidates(t *testing.T) {
 		}}
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
+	client := newLegacyTestClient(Config{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
 	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 1})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
