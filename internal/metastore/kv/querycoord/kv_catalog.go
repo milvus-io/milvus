@@ -3,6 +3,8 @@ package querycoord
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/klauspost/compress/zstd"
@@ -292,11 +294,41 @@ func (s Catalog) ReleaseReplica(ctx context.Context, collection int64, replicas 
 	return s.cli.MultiRemove(ctx, keys)
 }
 
-// EncodeAll supports concurrent calls from the target save workers.
+// Size the pools on first use, after startup has applied the CPU limit.
+// SpeedBetterCompression keeps much larger match tables per encoder.
 var (
-	fastTargetEncoder  = lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest)))
-	largeTargetEncoder = lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression)))
+	fastTargetEncoders = sync.OnceValue(func() targetEncoderPool {
+		return newTargetEncoderPool(zstd.SpeedFastest, 8)
+	})
+	largeTargetEncoders = sync.OnceValue(func() targetEncoderPool {
+		return newTargetEncoderPool(zstd.SpeedBetterCompression, 4)
+	})
 )
+
+type targetEncoderPool chan *zstd.Encoder
+
+func newTargetEncoderPool(level zstd.EncoderLevel, limit int) targetEncoderPool {
+	pool := make(targetEncoderPool, min(runtime.GOMAXPROCS(0), limit))
+	for range cap(pool) {
+		pool <- lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1)))
+	}
+	return pool
+}
+
+// Borrow exclusively so callers wait here, where cancellation is visible,
+// instead of inside EncodeAll. An encode already in progress must finish.
+func (pool targetEncoderPool) encode(ctx context.Context, src []byte) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case enc := <-pool:
+		defer func() { pool <- enc }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return enc.EncodeAll(src, nil), nil
+	}
+}
 
 func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.CollectionTarget) error {
 	kvs := make(map[string]string, len(targets))
@@ -310,11 +342,15 @@ func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.
 			return err
 		}
 
-		encoder := fastTargetEncoder
+		getPool := fastTargetEncoders
 		if len(v) > 1024*1024 {
-			encoder = largeTargetEncoder
+			getPool = largeTargetEncoders
 		}
-		kvs[k] = string(encoder.EncodeAll(v, nil))
+		compressed, err := getPool().encode(ctx, v)
+		if err != nil {
+			return err
+		}
+		kvs[k] = string(compressed)
 	}
 
 	if err := ctx.Err(); err != nil {

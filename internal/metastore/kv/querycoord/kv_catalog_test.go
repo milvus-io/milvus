@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -312,6 +314,66 @@ func (suite *CatalogTestSuite) TestCollectionTarget() {
 }
 
 type fakeTargetMetaKV struct{ kv.MetaKv }
+
+func TestTargetEncoderPool_CancelWhileBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pool := newTargetEncoderPool(zstd.SpeedFastest, 1)
+		held := <-pool
+		result := make(chan error, 1)
+		go func() {
+			_, err := pool.encode(ctx, []byte("target"))
+			result <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, result)
+
+		cancel()
+		synctest.Wait()
+		require.Len(t, result, 1, "cancellation must unblock the waiter before the encoder is returned")
+		require.ErrorIs(t, <-result, context.Canceled)
+		pool <- held
+	})
+}
+
+func TestCatalog_CollectionTargets_CancelAfterBorrow(t *testing.T) {
+	type saveContext struct{ context.Context }
+	for _, tc := range []struct {
+		name    string
+		channel string
+		pool    targetEncoderPool
+		limit   int
+	}{
+		{"small", "channel", fastTargetEncoders(), 8},
+		{"large", strings.Repeat("x", 1<<20), largeTargetEncoders(), 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, min(runtime.GOMAXPROCS(0), tc.limit), cap(tc.pool))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Force cancellation after the select has granted the encoder.
+			check := mockey.Mock((*saveContext).Err).To(func(*saveContext) error {
+				if len(tc.pool) < cap(tc.pool) {
+					cancel()
+				}
+				return ctx.Err()
+			}).Build()
+			defer check.UnPatch()
+			encode := mockey.Mock((*zstd.Encoder).EncodeAll).Return([]byte("unexpected")).Build()
+			defer encode.UnPatch()
+			save := mockey.Mock((*fakeTargetMetaKV).MultiSave).Return(nil).Build()
+			defer save.UnPatch()
+
+			catalog := Catalog{cli: &fakeTargetMetaKV{}}
+			target := &querypb.CollectionTarget{CollectionID: 1, ChannelTargets: []*querypb.ChannelTarget{{ChannelName: tc.channel}}}
+			require.ErrorIs(t, catalog.SaveCollectionTargets(&saveContext{ctx}, target), context.Canceled)
+			require.Zero(t, encode.MockTimes())
+			require.Zero(t, save.MockTimes())
+			require.Len(t, tc.pool, cap(tc.pool))
+		})
+	}
+}
 
 func TestCatalog_CollectionTargets_RoundTrip(t *testing.T) {
 	ctx := t.Context()
