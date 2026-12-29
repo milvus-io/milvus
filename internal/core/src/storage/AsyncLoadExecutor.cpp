@@ -85,8 +85,9 @@ GetDefaultAsyncLoadExecutor() {
              FLAGS_dynamic_cputhreadpoolexecutor
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
-            WithLoadCPUQoS(MakeAsyncLoadThreadFactory(),
-                           LoadWorker::Background));
+            MakeAsyncLoadThreadFactory(),
+            2,
+            LoadWorker::Background);
         state.background_id.store(state.executor.get(),
                                   std::memory_order_release);
         return *state.executor;

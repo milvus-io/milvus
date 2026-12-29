@@ -5118,6 +5118,21 @@ ChunkedSegmentSealedImpl::CheckSearchFromState(
     }
 }
 
+milvus::OpContext*
+ChunkedSegmentSealedImpl::PrepareSortedPkColumn(
+    const std::shared_ptr<ChunkStorage>& pk_column,
+    milvus::OpContext* op_ctx,
+    milvus::OpContext& fallback) const {
+    // Lazy metadata and data pins must use the same search context.
+    if (!op_ctx) {
+        fallback.runtime_load_priority = LoadSchedulingPriority::High;
+        op_ctx = &fallback;
+    }
+    CheckCancellation(op_ctx, id_, "sorted primary key lookup");
+    pk_column->Prepare(op_ctx);
+    return op_ctx;
+}
+
 void
 ChunkedSegmentSealedImpl::search_pks(
     BitsetType& bitset,
@@ -5207,14 +5222,16 @@ ChunkedSegmentSealedImpl::search_pks(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    milvus::OpContext fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_pks_with_two_pointers_impl<int64_t>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         case DataType::VARCHAR:
             search_pks_with_two_pointers_impl<std::string>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5678,14 +5695,16 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    milvus::OpContext fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_sorted_pk_range_impl<int64_t>(
-                op, std::get<int64_t>(pk), pk_column, bitset);
+                op_ctx, op, std::get<int64_t>(pk), pk_column, bitset);
             break;
         case DataType::VARCHAR:
             search_sorted_pk_range_impl<std::string>(
-                op, std::get<std::string>(pk), pk_column, bitset);
+                op_ctx, op, std::get<std::string>(pk), pk_column, bitset);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5796,9 +5815,12 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    milvus::OpContext fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_sorted_pk_binary_range_impl<int64_t>(
+                op_ctx,
                 std::get<int64_t>(lower_pk),
                 lower_inclusive,
                 std::get<int64_t>(upper_pk),
@@ -5808,6 +5830,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(
             break;
         case DataType::VARCHAR:
             search_sorted_pk_binary_range_impl<std::string>(
+                op_ctx,
                 std::get<std::string>(lower_pk),
                 lower_inclusive,
                 std::get<std::string>(upper_pk),

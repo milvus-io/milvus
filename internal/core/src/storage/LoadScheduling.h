@@ -25,6 +25,7 @@
 #include "folly/Executor.h"
 #include "storage/LoadPriority.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadCPUQoS.h"
 
 namespace milvus {
 struct OpContext;
@@ -42,7 +43,8 @@ SetLoadSequenceQueueEnabled(bool enabled);
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
-                         uint8_t default_num_priorities = 2);
+                         uint8_t default_num_priorities = 2,
+                         LoadWorker role = LoadWorker::Foreground);
 
 // HIGH and LOW retain their FIFO queues.
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>

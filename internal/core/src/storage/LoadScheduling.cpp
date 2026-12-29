@@ -690,7 +690,9 @@ SetLoadSequenceQueueEnabled(bool enabled) {
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
-                         uint8_t default_num_priorities) {
+                         uint8_t default_num_priorities,
+                         LoadWorker role) {
+    thread_factory = WithLoadCPUQoS(std::move(thread_factory), role);
     auto& state = GetSchedulingState();
     std::array<size_t, 3> weights;
     bool use_sequence_queue;
@@ -699,8 +701,7 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
     }
-    // MIDDLE is the only shared priority executor (one default queue).
-    if (LoadCPUQoSEnabled() && default_num_priorities != 1) {
+    if (LoadCPUQoSEnabled() && role != LoadWorker::Shared) {
         auto pool = std::make_unique<PriorityThreadPoolExecutor>(
             threads,
             weights,

@@ -33,6 +33,9 @@
 #include <gtest/gtest.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
+#include <future>
+#include <folly/coro/BlockingWait.h>
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
@@ -136,6 +139,7 @@ TEST(LoadCPUQoSTest, Placement) {
     const std::string requested(mode);
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
+    milvus::InitCpuNum(2);
     ASSERT_TRUE(InitLoadCPUQoS(mode));
     ASSERT_TRUE(LoadCPUQoSEnabled());
     EXPECT_EQ(Membership(), parent);
@@ -187,6 +191,29 @@ TEST(LoadCPUQoSTest, Placement) {
         EXPECT_EQ(value, requested == "cpu.idle=1" ? "1" : "0");
     }
 
+    // A second completion must refill the window independently of the
+    // first outstanding read. A failed task must stop new submissions.
+    {
+        ForegroundReadWindow window(LoadSchedulingPriority::Urgent);
+        ASSERT_TRUE(window.Enabled());
+        ASSERT_EQ(GetQueryReadWorkerLimit(), 2);
+        ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
+        ASSERT_TRUE(folly::coro::blockingWait(window.Acquire()));
+        auto first = window.ReleaseOnExit();
+        auto refill = std::async(std::launch::async, [&] {
+            return folly::coro::blockingWait(window.Acquire());
+        });
+        EXPECT_EQ(refill.wait_for(std::chrono::milliseconds(10)),
+                  std::future_status::timeout);
+        { auto second = window.ReleaseOnExit(); }
+        EXPECT_TRUE(refill.get());
+        try {
+            auto failed = window.ReleaseOnExit();
+            throw 1;
+        } catch (int) {
+        }
+        EXPECT_FALSE(folly::coro::blockingWait(window.Acquire()));
+    }
     const auto extra = GetAsyncLoadWorkerLimit() - GetAsyncLoadThreadPoolSize();
     const auto cpus = static_cast<size_t>(std::max(1, milvus::CPU_NUM));
     EXPECT_EQ(extra, cpus);

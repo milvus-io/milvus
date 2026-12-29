@@ -51,6 +51,7 @@
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
 #include "cachinglayer/LoadAdmissionController.h"
@@ -565,6 +566,7 @@ LoadCellBatchesAsync(OpContext* op_ctx,
 
     auto worker = storage::BindLoadWorker(
         milvus::PriorityForLoad(budget_priority), budget_priority);
+    storage::ForegroundReadWindow window(budget_priority);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());
@@ -572,6 +574,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     std::exception_ptr submission_error;
     try {
         for (auto& batch : batches) {
+            if (window.Enabled() && !(co_await window.Acquire())) {
+                break;
+            }
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
             auto lease = co_await budget.AcquireAsync(
@@ -586,13 +591,15 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             futures.emplace_back(
                 folly::via(
                     worker.copy(),
-                    [batch = std::move(batch),
+                    [&window,
+                     batch = std::move(batch),
                      submitted,
                      &reader_factory,
                      &finalize_cell,
                      reader_memory_limit,
                      token,
                      lease = std::move(lease)]() mutable {
+                        auto release = window.ReleaseOnExit();
                         const auto started =
                             milvus::monitor::QueryStageClock::now();
                         // Release before promise completion, after ReadCellBatch's

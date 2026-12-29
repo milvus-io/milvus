@@ -50,6 +50,9 @@
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
+#include "storage/LoadCPUQoS.h"
+#include "storage/AsyncLoadExecutor.h"
+#include <cstdlib>
 #include "storage/EntryStreamUtils.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/MemFileManagerImpl.h"
@@ -2148,6 +2151,101 @@ class IndexEntryStreamAdmissionTest
     std::vector<std::pair<std::string, std::string>> pairs_;
     folly::CancellationSource cancellation_;
 };
+
+// Run alone in a fresh delegated cgroup, so the process-wide QoS setting
+// and worker count are established before any storage worker is created.
+TEST_F(IndexEntryEncryptedV3Test, ForegroundPositionedReadWindow) {
+    const auto* mode = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!mode || !std::string_view(mode).starts_with("cpu.")) {
+        GTEST_SKIP();
+    }
+    milvus::InitCpuNum(2);
+    ASSERT_TRUE(EnableLoadCPUQoS(mode));
+    ASSERT_EQ(GetQueryReadWorkerLimit(), 2);
+    IndexEntryStreamConfigGuard restore;
+    auto& admission = LoadAdmissionController::GetInstance();
+    admission.SetCapacityBytes(0);
+    admission.SetCapacitySlots(3);
+    const auto path = kV3FilePath + "_foreground";
+    std::vector<std::pair<std::string, std::string>> entries;
+    IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+    const auto data = GeneratePattern(512);
+    for (int i = 0; i < 5; ++i) {
+        const auto name = "piece_" + std::to_string(i);
+        entries.emplace_back(name, GetRootPath() + "/" + name + ".bin");
+        writer.WriteEntry(name, data.data(), data.size());
+    }
+    writer.Finish();
+    auto metadata =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    for (const bool cancel : {false, true}) {
+        std::promise<void> started[3], release[2];
+        auto first = release[0].get_future().share();
+        auto second = release[1].get_future().share();
+        std::atomic<int> reads{0};
+        std::vector<DelayedFailingInputStream::Rule> rules;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& meta = metadata->Directory().At(entries[i].first);
+            rules.push_back(
+                {std::get<PlainEntrySource>(meta.source).remote_offset,
+                 std::chrono::milliseconds(0),
+                 !cancel && i == 2,
+                 [&, i] {
+                     ++reads;
+                     if (i < 3)
+                         started[i].set_value();
+                     if (i == 0)
+                         first.wait();
+                     if (i == 1)
+                         second.wait();
+                 }});
+        }
+        auto input = std::make_shared<DelayedFailingInputStream>(
+            CreateInputStream(path), std::move(rules));
+        auto reader = IndexEntryReader::Open(input, GetFileSize(path));
+        folly::CancellationSource source;
+        milvus::OpContext query;
+        query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        reader->SetLoadContext(&query, {});
+        auto result = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                source.getToken(),
+                reader->ReadEntriesStreamToFilesAsync(entries,
+                                                      io::Priority::HIGH)));
+        });
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(started[i].get_future().wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        }
+        const bool spare =
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::Urgent);
+        EXPECT_TRUE(spare);
+        if (spare)
+            admission.Release({1, 1});
+        if (cancel)
+            source.requestCancellation();
+        release[1].set_value();
+        if (!cancel) {
+            EXPECT_EQ(started[2].get_future().wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        }
+        EXPECT_EQ(result.wait_for(std::chrono::milliseconds(20)),
+                  std::future_status::timeout);
+        release[0].set_value();
+        try {
+            result.get();
+            FAIL() << "expected cancellation or injected read failure";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code() == milvus::ErrorCode::FollyCancel,
+                      cancel);
+        }
+        EXPECT_EQ(reads.load(), cancel ? 2 : 3);
+        ASSERT_TRUE(
+            admission.TryAcquire({1, 3}, LoadSchedulingPriority::Urgent));
+        admission.Release({1, 3});
+    }
+    ::unlink(path.c_str());
+}
 
 TEST_P(IndexEntryStreamAdmissionTest, CompletedSlicesReleaseBeforeFutureGet) {
     auto reader = IndexEntryReader::Open(CreateInputStream(file_path_),

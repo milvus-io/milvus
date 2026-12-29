@@ -6090,6 +6090,29 @@ TEST_P(TestChunkSegmentStorageV2, DupPkAcrossChunkBoundary) {
                               : PkType(int_pk_data[dup_begin]);
     const int64_t b = dup_end;  // first row after the run (distinct PKs)
 
+    // All sorted lookups must observe the query before preparing or
+    // pinning chunks, including when the column is already resident.
+    {
+        folly::CancellationSource source;
+        source.requestCancellation();
+        OpContext cancelled(source.getToken());
+        cancelled.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        BitsetType bits(RowCount(), false);
+        BitsetTypeView view(bits);
+        EXPECT_THROW(segment->pk_range(
+                         &cancelled, proto::plan::OpType::Equal, dup, view),
+                     SegcoreError);
+        EXPECT_THROW(
+            segment->pk_binary_range(&cancelled, dup, true, dup, true, view),
+            SegcoreError);
+        IdArray ids;
+        if (pk_is_string) {
+            ids.mutable_str_id()->add_data(std::get<std::string>(dup));
+        } else {
+            ids.mutable_int_id()->add_data(std::get<int64_t>(dup));
+        }
+        EXPECT_THROW(segment->search_ids(bits, ids, &cancelled), SegcoreError);
+    }
     // 1. pk == X  (segment-level pk_range, used by UnaryExpr on sorted pk)
     {
         BitsetType bitset(RowCount(), false);

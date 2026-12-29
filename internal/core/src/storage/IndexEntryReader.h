@@ -40,6 +40,7 @@
 namespace milvus::storage {
 
 struct EntryLoadPlan;
+class ForegroundReadWindow;
 
 size_t
 DefaultEntryStreamSliceSize();
@@ -183,9 +184,11 @@ class IndexEntryReader {
     CheckCancelled(const std::string& operation) const;
 
     folly::coro::Task<Entry>
-    ReadPlainEntry(const EntryMeta& meta);
+    ReadPlainEntry(const EntryMeta& meta,
+                   folly::CancellationToken cancellation_token);
     folly::coro::Task<Entry>
-    ReadEncryptedEntry(const EntryMeta& meta);
+    ReadEncryptedEntry(const EntryMeta& meta,
+                       folly::CancellationToken cancellation_token);
 
     folly::coro::Task<void>
     ReadPlainEntryStream(const EntryMeta& meta,
@@ -241,9 +244,11 @@ class IndexEntryReader {
                          const std::string& local_path,
                          const EntryMeta& meta);
 
-    // Submit download tasks for an entry to the futures vector (does not wait)
+    // The batch owns the window and all borrowed destinations until drain.
     folly::coro::Task<void>
     SubmitEntryDownloadTasks(
+        ForegroundReadWindow& window,
+        folly::CancellationToken cancellation_token,
         const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryDownloadState& state,
@@ -269,6 +274,7 @@ class IndexEntryReader {
 
     folly::coro::Task<void>
     SubmitEntryStreamDownloadTasks(
+        ForegroundReadWindow& window,
         const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryStreamDownloadState& state,
