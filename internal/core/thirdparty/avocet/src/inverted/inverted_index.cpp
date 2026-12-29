@@ -41,7 +41,15 @@ SelectedBackend(const Properties& options) {
 }
 
 void
-CheckIndexFile(const IndexFile& file) {
+CheckSource(const inverted::StorageSource& input) {
+    if (const auto* dir =
+            std::get_if<std::shared_ptr<const ReadDirectory>>(&input)) {
+        if (!*dir)
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Avocet read directory is null");
+        return;
+    }
+    const auto& file = std::get<IndexFile>(input);
     if (!file.input)
         throw milvus::SegcoreError(milvus::InvalidParameter,
                                    "Avocet index file input stream is null");
@@ -242,17 +250,23 @@ InvertedIndexWriter<Key>::Create(const InvertedBuildConfig& config) noexcept {
     });
 }
 
+namespace {
+
 template <ScalarKey Key>
 Result<std::shared_ptr<InvertedIndex<Key>>>
-InvertedIndex<Key>::Open(Source input,
-                         const LoadConfig& config,
-                         milvus::OpContext* context) noexcept {
-    return avocet::internal::Capture([&] {
+OpenIndex(inverted::StorageSource input,
+          const LoadConfig& config,
+          milvus::OpContext* context) noexcept {
+    try {
         internal::CheckCancelled(context);
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        CheckIndexFile(input);
-        auto source = inverted::ReadFile(std::move(input), context);
+        CheckSource(input);
+        auto resolved = inverted::ReadComponents(std::move(input), context);
+        if (!resolved)
+            return folly::makeUnexpected(std::move(resolved).error());
+        internal::CheckCancelled(context);
+        auto& source = *resolved;
         const auto info = inverted::ReadInfo(source, context);
         CheckFormats(*backend, info);
 
@@ -263,24 +277,30 @@ InvertedIndex<Key>::Open(Source input,
                 *validity_source, info.row_count, context);
         auto opened = backend->Open(std::move(source), config, context);
         internal::CheckCancelled(context);
-        return Impl::Wrap(
+        return InvertedIndex<Key>::Impl::Wrap(
             std::move(opened), info.row_count, std::move(validity));
-    });
+    } catch (...) {
+        return internal::CurrentFailure();
+    }
 }
 
 template <ScalarKey Key>
 folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
-InvertedIndex<Key>::OpenAsync(Source input,
-                              LoadConfig config,
-                              milvus::OpContext* context) {
+OpenIndexAsync(inverted::StorageSource input,
+               LoadConfig config,
+               milvus::OpContext* context) {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
         internal::CheckSearchCancellation(context, token);
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        CheckIndexFile(input);
-        auto source =
-            co_await inverted::ReadFileAsync(std::move(input), context);
+        CheckSource(input);
+        auto resolved =
+            co_await inverted::ReadComponentsAsync(std::move(input), context);
+        if (!resolved)
+            co_return folly::makeUnexpected(std::move(resolved).error());
+        internal::CheckSearchCancellation(context, token);
+        auto& source = *resolved;
         const auto info = co_await inverted::ReadInfoAsync(source, context);
         CheckFormats(*backend, info);
 
@@ -292,11 +312,45 @@ InvertedIndex<Key>::OpenAsync(Source input,
         auto opened = co_await backend->OpenAsync(
             std::move(source), std::move(config), context);
         internal::CheckSearchCancellation(context, token);
-        co_return Impl::Wrap(
+        co_return InvertedIndex<Key>::Impl::Wrap(
             std::move(opened), info.row_count, std::move(validity));
     } catch (...) {
         co_return avocet::internal::CurrentFailure();
     }
+}
+
+}  // namespace
+
+template <ScalarKey Key>
+Result<std::shared_ptr<InvertedIndex<Key>>>
+InvertedIndex<Key>::Open(Source input,
+                         const LoadConfig& config,
+                         milvus::OpContext* context) noexcept {
+    return OpenIndex<Key>(std::move(input), config, context);
+}
+
+template <ScalarKey Key>
+folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
+InvertedIndex<Key>::OpenAsync(Source input,
+                              LoadConfig config,
+                              milvus::OpContext* context) {
+    return OpenIndexAsync<Key>(std::move(input), std::move(config), context);
+}
+
+template <ScalarKey Key>
+Result<std::shared_ptr<InvertedIndex<Key>>>
+InvertedIndex<Key>::Open(DirectorySource input,
+                         const LoadConfig& config,
+                         milvus::OpContext* context) noexcept {
+    return OpenIndex<Key>(std::move(input), config, context);
+}
+
+template <ScalarKey Key>
+folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
+InvertedIndex<Key>::OpenAsync(DirectorySource input,
+                              LoadConfig config,
+                              milvus::OpContext* context) {
+    return OpenIndexAsync<Key>(std::move(input), std::move(config), context);
 }
 
 #define AVOCET_INSTANTIATE_INDEX(Key)                  \

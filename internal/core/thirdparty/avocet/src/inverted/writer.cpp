@@ -300,6 +300,34 @@ Writer<Key>::WriteTo(milvus::OutputStream& output,
 }
 
 template <ScalarKey Key>
+Result<WrittenDirectory>
+Writer<Key>::WriteTo(WriteDirectory& directory,
+                     milvus::OpContext* context) const noexcept {
+    try {
+        BuildSerializer<Key> serializer(*this, context);
+        auto files =
+            WriteFiles(directory, context, [&](const ComponentSink& sink) {
+                serializer.Write(sink);
+            });
+        if (!files)
+            return folly::makeUnexpected(std::move(files).error());
+        internal::CheckCancelled(context);
+        if (files->empty())
+            internal::InvalidState("Avocet wrote an empty directory");
+        // avocet.file describes the envelope shared by this publication.
+        const bool encrypted = files->front().encrypted;
+        for (const auto& file : *files) {
+            if (file.encrypted != encrypted)
+                internal::InvalidState("Inconsistent Avocet file envelopes");
+        }
+        return WrittenDirectory{std::move(*files),
+                                serializer.Metadata(encrypted)};
+    } catch (...) {
+        return internal::CurrentFailure();
+    }
+}
+
+template <ScalarKey Key>
 Result<std::shared_ptr<InvertedIndex<Key>>>
 Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
     return avocet::internal::Capture([&] {

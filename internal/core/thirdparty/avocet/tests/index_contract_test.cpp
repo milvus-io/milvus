@@ -40,6 +40,19 @@ static_assert(IndexContract<Family> && LoadableIndex<Family>);
 static_assert(std::same_as<Family::Query, InvertedQuery<int64_t>>);
 static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
 static_assert(std::same_as<Family::Source, IndexFile>);
+static_assert(requires(Family::DirectorySource dir,
+                       WriteDirectory& output,
+                       const IndexWriterBase& writer) {
+    {
+        Family::Open(dir, {}, nullptr)
+    } noexcept -> std::same_as<Result<std::shared_ptr<Family>>>;
+    {
+        Family::OpenAsync(dir, {}, nullptr)
+    } -> std::same_as<folly::coro::Task<Result<std::shared_ptr<Family>>>>;
+    {
+        writer.WriteTo(output, nullptr)
+    } noexcept -> std::same_as<Result<WrittenDirectory>>;
+});
 static_assert(std::same_as<Family::Writer, InvertedIndexWriter<int64_t>>);
 template <class I>
 concept ExposesBuildResult = requires { typename I::BuildResult; };

@@ -15,7 +15,9 @@ Link `avocet::avocet` and include [`avocet/inverted_index.h`](include/avocet/inv
 Create an `InvertedIndex<Key>::Writer`, append batches with `AddRows` and
 call `Finish` once. The writer keeps the finished build for `WriteTo`
 or transfers it to an index through `IntoIndex`.
-To query a saved index, call `InvertedIndex<Key>::Open`.
+Choose a stream or a [directory of named streams](docs/api.md#directories)
+at write time. To query a saved index, pass the corresponding `IndexFile`
+or `ReadDirectory` handle to `InvertedIndex<Key>::Open`.
 Both paths return the same `InvertedIndex<Key>` type. Use its `Query`
 type and create a searcher per request. A host can keep a mix of index
 types in a `std::vector<std::shared_ptr<avocet::Index>>`.
@@ -64,6 +66,9 @@ check the SDK and internal headers separately.
   encoding/decoding, internal file-key access and bounded writes. The [inverted tests](tests/inverted) cover
   Arrow input, the writer, validity, load metadata, backend selection, mixed index
   ownership and query validation/dispatch.
+- `avocet_directory_test` links the framework with a test codec. It
+  exercises shared and separate input streams, directory ownership,
+  failed writes and retries without a production file format.
 - [`avocet_module_dependencies`](tests/check_dependencies.cmake) checks
   direct includes. Shared code must stay independent of the inverted
   family, and storage must stay independent of the component contract.

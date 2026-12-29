@@ -175,5 +175,34 @@ TEST(InvertedBackend, RejectsInvalidIndexFileBeforeStorageRead) {
     EXPECT_TRUE(state->calls.empty());
 }
 
+TEST(InvertedBackend, DirectoryCodecIsPendingInTheApplicationArchive) {
+    struct Directory final : ReadDirectory, WriteDirectory {
+        Result<IndexFile>
+        OpenInput(std::string_view,
+                  milvus::OpContext*) const noexcept override {
+            ADD_FAILURE() << "Storage stub must not read";
+            return IndexFile{nullptr};
+        }
+        Result<OutputFile>
+        CreateOutput(std::string_view, milvus::OpContext*) noexcept override {
+            ADD_FAILURE() << "Storage stub must not write";
+            return folly::makeUnexpected(
+                Status(ErrorCode::Unexpected, "write"));
+        }
+    };
+    auto state = StartRecording<int64_t>();
+    auto dir = std::make_shared<Directory>();
+    LoadConfig config{.options = kOptions};
+    ExpectNativeCode(Family::Open(dir, config, nullptr),
+                     milvus::NotImplemented);
+    ExpectNativeCode(
+        folly::coro::blockingWait(Family::OpenAsync(dir, config, nullptr)),
+        milvus::NotImplemented);
+    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    writer.Finish(nullptr).value();
+    ExpectNativeCode(writer.WriteTo(*dir, nullptr), milvus::NotImplemented);
+    EXPECT_TRUE(writer.IsUsable());
+}
+
 }  // namespace
 }  // namespace avocet::test

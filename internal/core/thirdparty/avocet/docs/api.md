@@ -11,7 +11,7 @@ public header. For usage and integration guidance, see the
 | [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [InvertedQuery](#invertedquery), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
-| [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile) |
+| [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile), [Directories](#directories) |
 
 **Availability.** This framework revision has a test backend only.
 [WriteTo](#writeto) and [Open](#open) return `NotImplemented` at the file
@@ -34,6 +34,7 @@ smaller part of the API or request an additional operation.
 | Describe individual predicates | [`avocet/query.h`](../include/avocet/query.h) |
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
+| Resolve or create named streams | [`avocet/directory.h`](../include/avocet/directory.h) |
 | Check a result or status | [`avocet/result.h`](../include/avocet/result.h) |
 
 ## Common types
@@ -205,9 +206,12 @@ context. A backend failure during finalization invalidates the writer.
 WriteTo(milvus::OutputStream& output,
         milvus::OpContext* context,
         const FileKey* key = nullptr) const noexcept = 0;
+
+[[nodiscard]] virtual Result<WrittenDirectory>
+WriteTo(WriteDirectory& directory, milvus::OpContext* context) const noexcept;
 ```
 
-Writes one complete file at the current output position. The call borrows
+The stream overload writes one file at the current output position. The call borrows
 the stream, context and [file key](#filekey) until it returns. Omit the key
 for plaintext. When encryption is required, fail the operation if key
 resolution fails. Never retry with a null key.
@@ -217,6 +221,11 @@ with the same immutable file. Avocet leaves closing and publication to the
 caller. If writing, metadata collection or closing fails, discard all output
 and retry on a fresh stream. The writer stays finished. Serialize one
 attempt at a time and wait for it to return before calling [IntoIndex](#intoindex).
+
+The [directory overload](#directories) writes named files. A finished
+inverted writer can use either overload on each attempt. Other families
+inherit an `Unsupported` result until they implement directory output.
+Rebuild C++ consumers after the addition of the virtual overload.
 
 #### IntoIndex
 
@@ -239,7 +248,7 @@ Check `writer->IsUsable()` after failure. For example,
 | --- | --- | --- |
 | `AddRows` | Correct and retry this batch. | Replay all batches on a new writer. |
 | `Finish` | Supply missing rows or a live context and retry. | Rebuild from the original rows. |
-| `WriteTo` | Discard partial output and retry with a fresh stream. | A write never consumes the build. |
+| `WriteTo` | Discard partial output and retry with a fresh stream or directory. | A write never consumes the build. |
 | `IntoIndex` | Retry with a live context. | Rebuild or open a previously saved copy. |
 
 `std::move(*writer)` selects the consuming `IntoIndex` overload. The
@@ -378,7 +387,7 @@ Both open methods return the same family type on success.
 | Member | Purpose |
 | --- | --- |
 | [`EstimateResources`](#estimateresources) | Estimate a load from saved metadata. |
-| [`Open` and `OpenAsync`](#open) | Open one [IndexFile](#indexfile). |
+| [`Open` and `OpenAsync`](#open) | Open an [IndexFile](#indexfile) or a [directory](#directories). |
 | `uint64_t TermCount() const noexcept` | Number of distinct dictionary terms. |
 | `int64_t Count() const noexcept` | Input rows, including rows with no indexed keys. |
 | `InvertedCapabilities Caps() const noexcept` | Supported predicate families and availability of positions. |
@@ -451,7 +460,9 @@ OpenAsync(Source source,
           milvus::OpContext* context);
 ```
 
-Pass an [IndexFile](#indexfile). Avocet selects the configured backend before
+Both methods also accept `DirectorySource` in place of `Source`.
+Pass an [IndexFile](#indexfile) or a non-null
+`std::shared_ptr<const ReadDirectory>`. Avocet selects the configured backend before
 reading the source. It checks the directory, component extents and format
 compatibility before opening the backend. On success the index is ready for
 `TermCount()` and [CreateSearcher](#createsearcher).
@@ -556,6 +567,32 @@ directly. The estimator validates the remaining metadata.
 
 The host records the file identity and any wrapped key separately. Keep
 them bound to the same version as the properties.
+
+### Directories
+
+[`avocet/directory.h`](../include/avocet/directory.h) · `ReadDirectory`, `WriteDirectory`, `OutputFile`, `WrittenFile`, `WrittenDirectory`
+
+The host binds a logical name to storage. A name is borrowed only during
+the callback. Resolve it against the published set for one index version.
+The host may pack several names into one object or give each a separate
+stream. Keep physical paths and the choice of layout in the host.
+
+- `ReadDirectory::OpenInput(name, context)` returns `Result<IndexFile>`.
+  Look up a prepared handle locally. The stream provides concurrent
+  positional reads and, for asynchronous open, asynchronous positional
+  reads. It must retain its storage even after the directory is released.
+- `WriteDirectory::CreateOutput(name, context)` returns `Result<OutputFile>`.
+  Provide a fresh stream starting at offset zero, valid until `WriteTo`
+  returns. Reject duplicate names. Use one envelope mode for the set
+  and a separate [file key](#filekey) for each encrypted file.
+- `WrittenDirectory::files` lists the logical name, stored byte count and
+  encryption flag of each file. `metadata` applies to the index as a whole.
+  Close and commit all streams before publishing the complete set and
+  properties together. On any failure discard the whole attempt.
+
+The production codec for both overloads is pending. A separate
+[test codec](../tests/inverted/directory_test.cpp) uses fixed payloads to
+exercise the API. Its filenames and byte layout are test fixtures.
 
 ### FileKey
 

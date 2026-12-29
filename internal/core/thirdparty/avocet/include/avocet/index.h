@@ -11,7 +11,7 @@
 #include <utility>
 
 #include "avocet/config.h"
-#include "avocet/index_file.h"
+#include "avocet/directory.h"
 #include "avocet/collector.h"
 #include "avocet/result.h"
 #include "folly/coro/Task.h"
@@ -113,6 +113,13 @@ class IndexWriterBase {
     WriteTo(milvus::OutputStream& output,
             milvus::OpContext* context,
             const FileKey* key = nullptr) const noexcept = 0;
+
+    /** @brief Write logical files from the same finished build. Retry with
+     * a fresh directory. Families without directory support return Unsupported.
+     */
+    [[nodiscard]] virtual Result<WrittenDirectory>
+    WriteTo(WriteDirectory& directory,
+            milvus::OpContext* context) const noexcept;
 };
 
 /** @brief A writer that can transfer a finished build to an immutable index. */

@@ -34,7 +34,17 @@ QueryNode                   ▼
     INullReader::IsNotNull ◄───────────────────── Validity
 ```
 
-The proposed publisher and loader handle one immutable file per index.
+The example uses one immutable file per index. For a
+[directory](api.md#directories), the publisher provides a fresh output per
+logical name and commits all objects before publishing the set. If loading
+requires a storage layout selector, persist it with the file mapping in
+the host publication record (for example, a manifest) and carry it in the
+load request. The loader constructs an `IndexFile` or a `ReadDirectory`
+from that record. File count alone cannot distinguish the two. A directory
+can resolve several names to slices of one object. Neither the Avocet
+properties nor the backend select the host layout. This proposal adds no
+Milvus wire or manifest fields.
+
 Milvus resolves the file identity, enforces collection policy and owns the
 key service. Avocet selects byte ranges, issues reads and handles file
 encryption. The Milvus request reader holds a storage pin and creates an

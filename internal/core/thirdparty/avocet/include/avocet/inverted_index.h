@@ -115,6 +115,7 @@ class InvertedIndex final
     using Searcher = InvertedSearcher<Key>;
     using Query = InvertedQuery<Key>;
     using Source = IndexFile;
+    using DirectorySource = std::shared_ptr<const ReadDirectory>;
 
     /** @brief Estimate one load from saved metadata without I/O or reservations. */
     [[nodiscard]] static Result<LoadingResourceUsage>
@@ -133,6 +134,20 @@ class InvertedIndex final
     [[nodiscard]] static folly::coro::Task<
         Result<std::shared_ptr<InvertedIndex>>>
     OpenAsync(Source source, LoadConfig config, milvus::OpContext* context);
+
+    /** @brief Resolve named streams from one immutable publication. The
+     * asynchronous task owns the directory until open completes.
+     */
+    [[nodiscard]] static Result<std::shared_ptr<InvertedIndex>>
+    Open(DirectorySource source,
+         const LoadConfig& config,
+         milvus::OpContext* context) noexcept;
+
+    [[nodiscard]] static folly::coro::Task<
+        Result<std::shared_ptr<InvertedIndex>>>
+    OpenAsync(DirectorySource source,
+              LoadConfig config,
+              milvus::OpContext* context);
 
     ~InvertedIndex() override;
 

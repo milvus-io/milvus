@@ -42,7 +42,9 @@ A caller selects an available implementation by ID. Within the inverted
 family, dictionary entries reference postings, which may reference
 positions. Avocet checks the selected backend can read them together.
 
-The host supplies one stream per index. Avocet owns the file layout,
+The host supplies a single stream or a
+[directory of named streams](../../../internal/core/thirdparty/avocet/include/avocet/directory.h).
+Avocet owns the logical file contents,
 range planning, checksums and optional block encryption. The backend ID
 selects a compatible combination of readers and writers.
 
@@ -58,7 +60,7 @@ InvertedIndexWriter<Key>
 Finished writer ────────────── IntoIndex ──────┐
       │ WriteTo                                │
       ▼                                        ▼
-file + properties ──────────── Open ───► shared InvertedIndex<Key>
+files + properties ─────────── Open ───► shared InvertedIndex<Key>
                                                │ CreateSearcher
                                                ▼
                                       request-local InvertedSearcher<Key>
@@ -84,9 +86,9 @@ selects the backend within that family.
 
 - **After building**, `std::move(*writer).IntoIndex(ctx)` transfers the
   completed build to a shared `InvertedIndex<Key>` without a file round trip.
-- **From a saved file**, `InvertedIndex<Key>::Open(source, config, ctx)`
+- **From published data**, `InvertedIndex<Key>::Open(source, config, ctx)`
   returns a shared `InvertedIndex<Key>`. Use `OpenAsync` to await the read.
-  Both accept one `IndexFile` and check the directory and formats before
+  Both accept an `IndexFile` or a shared `ReadDirectory` and check formats before
   dispatching to the backend.
 
 Opening belongs to the family. Another family, such as a sorted index,
@@ -105,7 +107,7 @@ In this revision the file codec used by `WriteTo` and `Open` returns
 the backend encoder and keeps the finished payload. A storage worker can
 borrow `const IndexWriterBase&` and call `WriteTo` without knowing the key
 type. If a write fails, discard its output and retry on a fresh stream
-without analyzing or encoding the input rows again.
+or directory without analyzing or encoding the input rows again.
 
 A caller can also consume the finished writer with `IntoIndex` for immediate
 search. If both operations are needed, complete the writes first.
@@ -133,7 +135,7 @@ hits with another filter or a visibility mask.
 ## Inheritance and ownership
 
 The [family header](../../../internal/core/thirdparty/avocet/include/avocet/inverted_index.h)
-associates four names with `InvertedIndex<Key>`.
+associates the following names with `InvertedIndex<Key>`.
 
 | Name | Type | Lifetime |
 | --- | --- | --- |
@@ -141,6 +143,7 @@ associates four names with `InvertedIndex<Key>`.
 | `Searcher` | `InvertedSearcher<Key>` | Exclusive to a request, pins the index |
 | `Query` | `InvertedQuery<Key>` | Predicate buffers borrowed through completion |
 | `Source` | `IndexFile` | Moved into open |
+| `DirectorySource` | `std::shared_ptr<const ReadDirectory>` | Retained through open |
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for every supported key. `IndexContract<I>` checks the
@@ -302,7 +305,7 @@ separates file ownership from index layout.
 | Owner | Responsibilities |
 | --- | --- |
 | Host | Choose an immutable object version, provide streams and executors, own key policy, publication and admission. |
-| Avocet | Write the file, resolve ranges, authenticate encrypted reads and schedule only the data the selected readers need. |
+| Avocet | Write logical files, resolve ranges, authenticate encrypted reads and schedule only the data the selected readers need. |
 | Backend | Encode dictionary, postings and optional positions. Read logical byte ranges independent of their physical location. |
 
 The writer needs no key to ingest rows. The publisher supplies a resolved
@@ -314,7 +317,20 @@ handle. Temporary build data and decrypted cache files have independent
 protection requirements.
 
 [Open](../../../internal/core/thirdparty/avocet/docs/api.md#open) resolves ranges
-inside one file. Both synchronous and asynchronous opens select a backend
+within one stream or across named streams. A directory binds all names
+to a single published version. Two names may refer to disjoint ranges of
+one object. The host records physical placement and any layout selector
+with its publication and passes them to its loader. Avocet properties
+describe the index and its file envelope. Both layouts use the same
+`ComponentSink` on write and `Components` on read.
+
+The directory writer borrows outputs from the host and returns one
+`WrittenDirectory` with per-file facts and shared load metadata. The host
+closes and commits all outputs before publishing them together. If any
+step fails, discard the entire attempt. A fresh directory can reuse the
+finished writer.
+
+Both synchronous and asynchronous opens select a backend
 before reading any bytes. Avocet checks the
 directory prefix, component extents and compatibility with the selected
 backend before handing it the data. The backend validates its own payloads.

@@ -42,3 +42,13 @@ target_link_libraries(avocet_internal_test PRIVATE avocet::avocet GTest::gtest_m
 add_test(NAME avocet_internal_test COMMAND avocet_internal_test)
 # Bound the regression test for reentrant backend destruction.
 set_tests_properties(avocet_internal_test PROPERTIES TIMEOUT 60)
+
+# Substitute only the codec. The public archive keeps its storage stubs.
+add_executable(avocet_directory_test
+    inverted/directory_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/inverted/backend_registration.cpp")
+target_include_directories(avocet_directory_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/src"
+    "${PROJECT_SOURCE_DIR}/include/internal")
+target_link_libraries(avocet_directory_test PRIVATE avocet_objects GTest::gtest_main)
+add_test(NAME avocet_directory_test COMMAND avocet_directory_test)

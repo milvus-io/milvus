@@ -33,13 +33,20 @@ WriteFile(milvus::OutputStream&,
     MissingStorage(context);
 }
 
-Components
-ReadFile(IndexFile, milvus::OpContext* context) {
+Result<std::vector<WrittenFile>>
+WriteFiles(WriteDirectory&,
+           milvus::OpContext* context,
+           folly::FunctionRef<void(const ComponentSink&)>) {
     MissingStorage(context);
 }
-folly::coro::Task<Components>
-ReadFileAsync(IndexFile file, milvus::OpContext* context) {
-    co_return ReadFile(std::move(file), context);
+
+Result<Components>
+ReadComponents(StorageSource, milvus::OpContext* context) {
+    MissingStorage(context);
+}
+folly::coro::Task<Result<Components>>
+ReadComponentsAsync(StorageSource source, milvus::OpContext* context) {
+    co_return ReadComponents(std::move(source), context);
 }
 
 IndexInfo

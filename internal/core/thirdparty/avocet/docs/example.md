@@ -11,7 +11,10 @@ hits or count ← Searcher ← Index ← Open ← admission
 ```
 
 The file in this example lives in a byte buffer. The same calls work with
-a file stream.
+a file stream. To publish named files instead, pass a fresh
+[`WriteDirectory`](api.md#directories) to `WriteTo` and a shared
+`ReadDirectory` for the same publication to `Open`. The build and
+query steps stay the same.
 
 **Availability.** Running this example requires the integer backend and
 file reader. This revision provides contracts and test fixtures.

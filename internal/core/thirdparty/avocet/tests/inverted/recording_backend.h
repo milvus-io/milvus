@@ -4,6 +4,7 @@
 #pragma once
 
 #include <exception>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 
@@ -32,6 +33,8 @@ struct RecordingState : IndexState {
     bool fail_into = false;
     bool null_into = false;
     bool fail_write = false;
+    std::function<void(const inverted::ComponentSink&)> emit;
+    std::function<void(const inverted::Components&)> inspect;
     bool supports = true;
 };
 
@@ -62,9 +65,11 @@ class RecordingBuild final : public inverted::BuildResult<Key> {
     }
 
     void
-    WritePayload(const inverted::ComponentSink&,
+    WritePayload(const inverted::ComponentSink& sink,
                  milvus::OpContext*) const override {
         state_.calls.push_back("write");
+        if (state_.emit)
+            state_.emit(sink);
         if (state_.fail_write)
             throw milvus::SegcoreError(milvus::FollyCancel,
                                        "injected write cancellation");
@@ -173,10 +178,13 @@ class RecordingBackend final : public inverted::Backend<Key> {
     }
 
     std::shared_ptr<inverted::BackendIndex<Key>>
-    Open(inverted::Components,
+    Open(inverted::Components source,
          const LoadConfig&,
          milvus::OpContext*) const override {
-        throw std::logic_error("unexpected Open call");
+        if (!state_->inspect)
+            throw std::logic_error("unexpected Open call");
+        state_->inspect(source);
+        return std::make_shared<RecordingIndex<Key>>(*state_);
     }
 
     folly::coro::Task<std::shared_ptr<inverted::BackendIndex<Key>>>

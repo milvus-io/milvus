@@ -4,9 +4,11 @@
 #pragma once
 
 #include <memory>
+#include <variant>
+#include <vector>
 
 #include "avocet/config.h"
-#include "avocet/index_file.h"
+#include "avocet/directory.h"
 #include "avocet/inverted/component.h"
 #include "folly/Function.h"
 #include "folly/coro/Task.h"
@@ -27,10 +29,20 @@ WriteFile(milvus::OutputStream& output,
           const FileKey* key,
           folly::FunctionRef<void(const ComponentSink&)> write);
 
-Components
-ReadFile(IndexFile file, milvus::OpContext* context);
-folly::coro::Task<Components>
-ReadFileAsync(IndexFile file, milvus::OpContext* context);
+Result<std::vector<WrittenFile>>
+WriteFiles(WriteDirectory& directory,
+           milvus::OpContext* context,
+           folly::FunctionRef<void(const ComponentSink&)> write);
+
+// The codec resolves both inputs into the same backend component ranges.
+// Directory callbacks can return a host Status with no native equivalent.
+using StorageSource =
+    std::variant<IndexFile, std::shared_ptr<const ReadDirectory>>;
+
+Result<Components>
+ReadComponents(StorageSource source, milvus::OpContext* context);
+folly::coro::Task<Result<Components>>
+ReadComponentsAsync(StorageSource source, milvus::OpContext* context);
 
 // Check the bounded directory prefix and component extents before dispatch.
 IndexInfo
