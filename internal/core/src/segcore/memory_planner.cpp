@@ -381,7 +381,9 @@ TryReadGrowingRowGroups(
         PriorityForLoad(ResolveLoadPriority(&load.ctx)));
     storage::ScopedLoadSequence sequence(&load.ctx, &pool);
     auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
-    std::atomic<bool> failed{false};
+    folly::CancellationSource failed;
+    const auto admission_token = folly::cancellation_token_merge(
+        load.ctx.cancellation_token, failed.getToken());
     std::array<std::future<void>, kGrowingReadWindow> pending;
     // Workers borrow the prepared files and conversion callback.
     auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
@@ -398,20 +400,21 @@ TryReadGrowingRowGroups(
         if (index - next == pending.size()) {
             collect();
         }
-        if (failed.load()) {
-            break;
-        }
-        check_cancel();
         const auto bytes =
             files[index]->row_group_metadata().Get(0).memory_size();
-        if (!budget.AcquireUntil(bytes, load.ctx.cancellation_token)) {
+        if (!budget.AcquireUntil(bytes, admission_token)) {
+            // Collect the failed future below so admission cancellation cannot
+            // mask the worker's original exception.
+            if (failed.isCancellationRequested()) {
+                break;
+            }
             ThrowInfo(ErrorCode::FollyCancel,
                       "Growing row group admission cancelled");
         }
         auto release =
             folly::makeGuard([&budget, bytes] { budget.Release(bytes); });
         // A worker can fail while admission waits for its reservation.
-        if (failed.load()) {
+        if (failed.isCancellationRequested()) {
             break;
         }
         pending[index % pending.size()] = pool.Submit(
@@ -419,7 +422,7 @@ TryReadGrowingRowGroups(
                 // Return the reservation before the producer waits on another file.
                 auto worker_release = std::move(release);
                 SCOPE_FAIL {
-                    failed.store(true);
+                    failed.requestCancellation();
                 };
                 check_cancel();
                 auto tables =

@@ -317,12 +317,27 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
     const auto capacity = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
     budget.SetCapacityBytes(24);
+    // Another load keeps half the budget. Once the first file reopens,
+    // shrinking the budget leaves no room for a second file even on failure.
+    budget.SetCapacityBytes(48);
+    budget.Acquire(24);
     const auto before_failure = fs->counts->opens.load();
+    fs->counts->on_open = [&] { budget.SetCapacityBytes(24); };
     fs->counts->fail_reads = true;
-    EXPECT_THROW(
-        TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected),
-        SegcoreError);
-    EXPECT_EQ(fs->counts->handles, 0);
+    auto read = std::async(std::launch::async, [&] {
+        return TryReadGrowingRowGroups(
+            keys, files, priority, nullptr, unexpected);
+    });
+    const auto status = read.wait_for(5s);
+    budget.Release(24);
+    EXPECT_EQ(status, std::future_status::ready);
+    try {
+        read.get();
+        FAIL() << "expected read failure";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
+    }
+    fs->counts->on_open = {};
     EXPECT_EQ(fs->counts->opens, before_failure + 1);
     fs->counts->fail_reads = false;
 
