@@ -23,6 +23,7 @@ package packed
 #include "milvus-storage/ffi_c.h"
 
 int MilvusTablePathRoutesToClusterStorage(const char* path);
+int MilvusTablePathIsExternalStorageUri(const char* path);
 int MilvusTablePathIsSegmentOwnDataFile(const char* path, const char* base);
 int MilvusTableSourceFormatSupported(const char* format);
 
@@ -37,6 +38,7 @@ import "C"
 import (
 	"unsafe"
 
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -61,9 +63,24 @@ func checkMilvusTableExternalPath(resolvedPath, sourcePath string) error {
 	return nil
 }
 
-// isSegmentOwnDataFile reports whether path names a file directly under the
-// _data/ directory of the segment whose manifest base path is basePath, with
-// both paths in this cluster's storage and in lexical normal form.
+// checkMilvusTableMetadataPath rejects a snapshot metadata file that
+// milvus-storage would read through this cluster's own storage. Unlike the
+// paths a snapshot names, this path is only read here, through the filesystem
+// its URI selects, and never recorded; so a URI whose key starts with '/', such
+// as s3://bucket//key, stays readable, as before source paths were checked.
+func checkMilvusTableMetadataPath(resolvedPath, sourcePath string) error {
+	cPath := C.CString(resolvedPath)
+	defer C.free(unsafe.Pointer(cPath))
+	if C.MilvusTablePathIsExternalStorageUri(cPath) == 0 {
+		return merr.WrapErrParameterInvalidMsg(
+			"milvus-table snapshot metadata must be stored in the external source storage: %s", sourcePath)
+	}
+	return nil
+}
+
+// isSegmentOwnDataFile reports whether path names a file under the _data/
+// directory of the segment whose manifest base path is basePath, with both
+// paths in this cluster's storage and in lexical normal form.
 func isSegmentOwnDataFile(path, basePath string) bool {
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
@@ -157,7 +174,7 @@ func CheckMilvusTableSourceFilePaths(
 // whose column groups a reader with extfs would open through this cluster's
 // own storage, other than files that Milvus wrote for the segment itself. The
 // readers segcore uses open each file at the path the manifest decodes it to,
-// so that path is checked as is. A file directly under the segment's own _data/
+// so that path is checked as is. A file under the segment's own _data/
 // directory is accepted unless the import wrote it: a refresh before function
 // output fields were rejected wrote their column groups there, and a backfill
 // commits its column groups there. The import marks each file it writes with
@@ -177,7 +194,7 @@ func CheckMilvusTableColumnGroupPaths(
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "parse manifest path %s", manifestPath)
 	}
-	groups, err := ReadManifestColumnGroups(manifestPath, storageConfig)
+	groups, err := readManifestFileColumnGroups(manifestPath, storageConfig)
 	if err != nil {
 		return err
 	}
@@ -196,6 +213,25 @@ func CheckMilvusTableColumnGroupPaths(
 		}
 	}
 	return nil
+}
+
+// readManifestFileColumnGroups returns the column groups of a manifest with
+// each file at the path the manifest records. Unlike ReadManifestColumnGroups,
+// it reads the manifest as a QueryNode load does, in the Talon manifest stage.
+func readManifestFileColumnGroups(manifestPath string, storageConfig *indexpb.StorageConfig) ([]ColumnGroupEntry, error) {
+	manifest, err := GetManifestHandle(manifestPath, storageConfig, common.TalonStageManifest)
+	if err != nil {
+		return nil, merr.Wrap(err, "read manifest column groups")
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest %s is nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+	groups, err := columnGroupEntriesFromC(&manifest.column_groups)
+	if err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "decode column groups from manifest %s", manifestPath)
+	}
+	return groups, nil
 }
 
 func checkMilvusTableSourceFormat(format string) error {

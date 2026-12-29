@@ -28,10 +28,12 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
@@ -499,16 +501,19 @@ func TestReadMilvusTableSourceMetadataReadsExternalSourcePath(t *testing.T) {
 		"metadata/v1.json",
 		"s3://snapshots/metadata/v1.json",
 		milvusTableTestExternalPrefix + "metadata/v1.json",
+		// A key that starts with '/' is still read from the external source.
+		"s3://snapshots//metadata/v1.json",
+		milvusTableTestExternalPrefix + "/metadata/v1.json",
 	} {
 		data, err := readExternalSourceFile(config, path, milvusTableTestExtfs)
 		require.NoError(t, err, path)
 		require.Equal(t, []byte("{}"), data, path)
 	}
-	require.Equal(t, 3, read.Times())
+	require.Equal(t, 5, read.Times())
 
 	_, err := readExternalSourceFile(config, "", milvusTableTestExtfs)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.Equal(t, 3, read.Times())
+	require.Equal(t, 5, read.Times())
 }
 
 func TestCheckMilvusTableSourceFilePaths(t *testing.T) {
@@ -612,6 +617,24 @@ func TestCheckMilvusTableColumnGroupPaths(t *testing.T) {
 			require.NoError(t, CheckMilvusTableColumnGroupPaths(manifest, config, ExternalSpecContext{}))
 		})
 	}
+}
+
+// The check reads the target manifest in the Talon stage that the rest of a
+// QueryNode load reads segment manifests in.
+func TestCheckMilvusTableColumnGroupPathsReadsManifestInTalonStage(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	manifest := MarshalManifestPath(filepath.Join(config.GetRootPath(), "insert_log/3/4/5"), 1)
+	failure := errors.New("injected property failure")
+	var stages []uint32
+	patch := mockey.Mock(MakePropertiesFromStorageConfig).When(
+		func(_ *indexpb.StorageConfig, _ map[string]string, requested ...uint32) bool {
+			stages = append(stages, requested...)
+			return true
+		}).Return(nil, failure).Build()
+	defer patch.UnPatch()
+
+	require.ErrorIs(t, CheckMilvusTableColumnGroupPaths(manifest, config, milvusTableTestExtfs), failure)
+	require.Equal(t, []uint32{common.TalonStageManifest}, stages)
 }
 
 // A target the import writes passes the check a QueryNode runs when it loads
@@ -742,9 +765,9 @@ func TestMilvusTableEmptySourceFilePaths(t *testing.T) {
 // Milvus writes some column groups of a milvus-table target into the segment's
 // own _data/ directory: a refresh wrote the column groups of function output
 // fields there before such fields were rejected, and a backfill commits its
-// column groups there. The check accepts a file directly under that directory,
-// with the path and the base in lexical normal form, and no other path in this
-// cluster's storage.
+// column groups there. The check accepts a file under that directory, with the
+// path and the base in lexical normal form, and no other path in this cluster's
+// storage.
 func TestMilvusTableSegmentOwnDataFile(t *testing.T) {
 	for _, base := range []string{"files/insert_log/4242/1/9001", "/var/lib/milvus/data/insert_log/4242/1/9001"} {
 		partition := path.Dir(base)
@@ -760,7 +783,8 @@ func TestMilvusTableSegmentOwnDataFile(t *testing.T) {
 			{name: "dot dot", path: base + "/_data/.."},
 			{name: "file in the base directory", path: base + "/0_x.parquet"},
 			{name: "file in _stats", path: base + "/_stats/bm25.102/0"},
-			{name: "file in a directory under _data", path: base + "/_data/sub/0_x.parquet"},
+			{name: "file in a directory under _data", path: base + "/_data/sub/0_x.parquet", own: true},
+			{name: "directory under _data", path: base + "/_data/sub/"},
 			{name: "_data prefix without its slash", path: base + "/_data_x.parquet"},
 			{name: "_DATA directory", path: base + "/_DATA/0_x.parquet"},
 			{name: "double slash", path: base + "//_data/0_x.parquet"},
@@ -768,7 +792,8 @@ func TestMilvusTableSegmentOwnDataFile(t *testing.T) {
 			{name: "dot dot back into _data", path: base + "/_data/sub/../0_x.parquet"},
 			{name: "dot dot out of the base", path: base + "/../9002/_data/0_x.parquet"},
 			{name: "dot dot out of _data", path: base + "/_data/../../9002/_data/0_x.parquet"},
-			{name: "encoded dot dot", path: base + "/_data/%2e%2e/%2e%2e/9002/_data/0_x.parquet"},
+			// Paths without a scheme are not decoded: this is a directory name.
+			{name: "encoded dot dot", path: base + "/_data/%2e%2e/%2e%2e/9002/_data/0_x.parquet", own: true},
 			{name: "another segment", path: partition + "/9002/_data/0_x.parquet"},
 			{name: "segment ID with the same prefix", path: partition + "/90010/_data/0_x.parquet"},
 			{name: "leading slash", path: "/" + base + "/_data/0_x.parquet"},
@@ -860,11 +885,12 @@ func TestMilvusTableColumnGroupsInSegmentDataDir(t *testing.T) {
 		{name: "relative dot dot back into _data", path: "sub/../0_x.parquet"},
 		{name: "imported file in _data", path: basePath + "/_data/0_x.parquet", imported: true, rejected: true},
 		{name: "relative dot dot", path: "../../51/_data/0_x.parquet", rejected: true},
-		{name: "encoded dot dot", path: "%2e%2e/%2e%2e/51/_data/0_x.parquet", rejected: true},
+		{name: "encoded dot dot", path: "%2e%2e/%2e%2e/51/_data/0_x.parquet"},
 		{name: "dot dot out of _data", path: basePath + "/_data/../../51/_data/0_x.parquet", rejected: true},
 		{name: "dot dot out of the base", path: basePath + "/../51/_data/0_x.parquet", rejected: true},
 		{name: "double slash", path: basePath + "//_data/0_x.parquet", rejected: true},
-		{name: "file in a directory under _data", path: basePath + "/_data/sub/0_x.parquet", rejected: true},
+		{name: "file in a directory under _data", path: basePath + "/_data/sub/0_x.parquet"},
+		{name: "imported file in a directory under _data", path: basePath + "/_data/sub/0_x.parquet", imported: true, rejected: true},
 		{name: "file in _stats", path: basePath + "/_stats/bm25.102/0", rejected: true},
 		{name: "segment ID with the same prefix", path: basePath + "0/_data/0_x.parquet", rejected: true},
 		{name: "_data prefix without its slash", path: basePath + "/_data_x.parquet", rejected: true},
