@@ -230,6 +230,11 @@ var (
 		Help: "Primary keys filtered out of single-partition delete messages by the primary key index",
 	})
 
+	StreamingNodePKIndexDuplicateRejectedTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_duplicate_rejected_total",
+		Help: "Insert batches rejected by the primary key index due to duplicate primary keys",
+	})
+
 	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
 		Name:    "pkindex_decide_duration_seconds",
 		Help:    "Duration of one primary key index write path decision, lock wait included",
@@ -838,6 +843,7 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexDeleteFilteredKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDuplicateRejectedTotal)
 	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexHandoverTotal)

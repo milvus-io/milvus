@@ -742,3 +742,131 @@ func TestAllPartitionsDeleteWaitsWhenNotReadyOrWaitUntil(t *testing.T) {
 	assert.Nil(t, intent.MatchedIndices())
 	intent.NotAppended()
 }
+
+func TestRejectOnConflictImmediateAbortAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d, _ := newTestDecider(t)
+
+	// Seed keys 10, 30 into engine via observe.
+	seed, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(10, 30), PartitionIDs: []int64{1}, RejectOnConflict: true})
+	require.NoError(t, err)
+	assert.Empty(t, seed.ConflictIndices())
+	assert.Empty(t, seed.CompanionDeletePKs())
+	seed.Appended(10)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 1, int64PKs(10, 30), nil))
+	require.Equal(t, 0, InflightLenForTest(d))
+
+	// Put [5, 10, 20, 30, 40] with RejectOnConflict=true -> conflicts at [1, 3], immediately aborted.
+	intent, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5, 10, 20, 30, 40),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 3}, intent.ConflictIndices())
+	assert.Empty(t, intent.CompanionDeletePKs())
+	assert.Equal(t, 0, InflightLenForTest(d), "conflict rejection must immediately release all PKs via abort()")
+
+	// Appended panics on rejectedConflict intent; NotAppended is a safe no-op once.
+	assert.Panics(t, func() { intent.Appended(20) })
+
+	intent2, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5, 10),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1}, intent2.ConflictIndices())
+	assert.NotPanics(t, func() { intent2.NotAppended() })
+	assert.Panics(t, func() { intent2.NotAppended() }, "second resolve must still panic")
+
+	// Non-conflicting key 5 from the rejected batch was NOT persisted and can now succeed.
+	okIntent, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, okIntent.ConflictIndices())
+	okIntent.Appended(30)
+}
+
+func TestRejectOnConflictInflightDeleteShadowsEngine(t *testing.T) {
+	ctx := context.Background()
+	d, _ := newTestDecider(t)
+
+	// Put key 10 in partition 1 and observe into engine.
+	seed, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(10), PartitionIDs: []int64{1}})
+	require.NoError(t, err)
+	seed.Appended(10)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 1, int64PKs(10), nil))
+
+	// Single-partition delete of key 10 committed in inflightSet (not yet observed).
+	delIntent, err := d.Decide(ctx, DecideRequest{
+		Kind:        KindDelete,
+		PKs:         int64PKs(10),
+		PartitionID: 1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, delIntent.MatchedIndices())
+	delIntent.Appended(20)
+
+	// Re-insert key 10 with RejectOnConflict=true before observe runs:
+	// KindDelete in inflightSet shadows engine -> zero conflict!
+	reinsert, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(10),
+		PartitionIDs:     []int64{2},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, reinsert.ConflictIndices())
+	reinsert.Appended(30)
+}
+
+func TestRejectOnConflictConcurrentSamePKFIFO(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("writer 1 commits -> writer 2 rejects and releases lock", func(t *testing.T) {
+		d, _ := newTestDecider(t)
+		w1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+		require.NoError(t, err)
+		require.Empty(t, w1.ConflictIndices())
+
+		w2Done := make(chan *WriteIntent, 1)
+		go func() {
+			w2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+			require.NoError(t, err)
+			w2Done <- w2
+		}()
+		require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, time.Second, time.Millisecond)
+
+		w1.Appended(10)
+		w2 := <-w2Done
+		assert.Equal(t, []int{0}, w2.ConflictIndices())
+		assert.Equal(t, 1, InflightLenForTest(d), "only committed w1 remains; w2 aborted immediately")
+	})
+
+	t.Run("writer 1 aborts -> writer 2 succeeds", func(t *testing.T) {
+		d, _ := newTestDecider(t)
+		w1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+		require.NoError(t, err)
+
+		w2Done := make(chan *WriteIntent, 1)
+		go func() {
+			w2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+			require.NoError(t, err)
+			w2Done <- w2
+		}()
+		require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, time.Second, time.Millisecond)
+
+		w1.NotAppended()
+		w2 := <-w2Done
+		assert.Empty(t, w2.ConflictIndices())
+		w2.Appended(20)
+		assert.Equal(t, 1, InflightLenForTest(d))
+	})
+}

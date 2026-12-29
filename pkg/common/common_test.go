@@ -57,6 +57,56 @@ func TestIsIndexUnique(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestIsUniqueKVIndexParams(t *testing.T) {
+	assert.False(t, IsUniqueKVIndexParams(nil))
+	assert.False(t, IsUniqueKVIndexParams([]*commonpb.KeyValuePair{
+		{Key: IndexTypeKey, Value: KVIndexType},
+	}))
+	assert.False(t, IsUniqueKVIndexParams([]*commonpb.KeyValuePair{
+		{Key: IndexTypeKey, Value: KVIndexType},
+		{Key: IndexUniqueKey, Value: "false"},
+	}))
+	assert.False(t, IsUniqueKVIndexParams([]*commonpb.KeyValuePair{
+		{Key: IndexTypeKey, Value: "INVERTED"},
+		{Key: IndexUniqueKey, Value: "true"},
+	}))
+	assert.True(t, IsUniqueKVIndexParams([]*commonpb.KeyValuePair{
+		{Key: IndexTypeKey, Value: KVIndexType},
+		{Key: IndexUniqueKey, Value: "true"},
+	}))
+	assert.True(t, IsUniqueKVIndexParams([]*commonpb.KeyValuePair{
+		{Key: IndexTypeKey, Value: KVIndexType},
+		{Key: IndexUniqueKey, Value: "TRUE"},
+	}))
+}
+
+func TestIsCollectionTTLEnabled(t *testing.T) {
+	assert.False(t, IsCollectionTTLEnabled(nil))
+	assert.False(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{}))
+	assert.False(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "0"},
+	}))
+	assert.False(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "-1"},
+	}))
+	assert.False(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "invalid"},
+	}))
+	assert.False(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLFieldKey, Value: ""},
+	}))
+	assert.True(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "60"},
+	}))
+	assert.True(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLFieldKey, Value: "expire_at"},
+	}))
+	assert.True(t, IsCollectionTTLEnabled([]*commonpb.KeyValuePair{
+		{Key: CollectionTTLConfigKey, Value: "0"},
+		{Key: CollectionTTLFieldKey, Value: "expire_at"},
+	}))
+}
+
 func TestParseTalonEnabledStages(t *testing.T) {
 	for _, tc := range []struct {
 		value string

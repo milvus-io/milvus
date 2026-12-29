@@ -544,3 +544,62 @@ func TestPhysicalAppendFailureFencesBeforeReleaseAndBlocksIgnoredDelete(t *testi
 		})
 	}
 }
+
+// Verifies that a woken Insert(ERROR) returning STREAMING_CODE_PRIMARY_KEY_DUPLICATE
+// without entering the physical-append closure is rewritten to ChannelFenced /
+// OnShutdownError when a prior physical append fenced or marked the WAL unavailable.
+func TestPhysicalAppendFailureFencesBeforeReleaseAndRewritesPrimaryKeyDuplicate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		physErr    error
+		wantFenced bool
+	}{
+		{"ErrFenced rewrites PrimaryKeyDuplicate to ChannelFenced", walimpls.ErrFenced, true},
+		{"unexpected physical error rewrites PrimaryKeyDuplicate to OnShutdownError", errors.New("disk io"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w *walAdaptorImpl
+			var guard *d14GuardInterceptor
+			guard = &d14GuardInterceptor{
+				deleteStarted: make(chan struct{}),
+				releaseDelete: make(chan struct{}),
+				deleteReturn:  status.NewPrimaryKeyDuplicate("duplicate primary key on vchannel v0: 1 conflicting row(s), first at batch offset 0"),
+				onInsertRelease: func() {
+					close(guard.releaseDelete)
+				},
+			}
+			walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+				return nil, tc.physErr
+			})
+			w = newFenceTestWAL(t, walImpls, guard)
+
+			dupErrCh := make(chan error, 1)
+			go func() {
+				// Use Delete message type only to route through d14GuardInterceptor's
+				// second-writer hook which returns PrimaryKeyDuplicate without entering physical append.
+				msg := message.NewDeleteMessageBuilderV1().
+					WithVChannel("v0").
+					WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+					WithBody(&msgpb.DeleteRequest{}).
+					MustBuildMutable()
+				_, err := w.Append(context.Background(), msg)
+				dupErrCh <- err
+			}()
+			waitFenceTestSignal(t, guard.deleteStarted)
+
+			insMsg := message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(10).WithLastConfirmedUseMessageID()
+			_, insErr := w.Append(context.Background(), insMsg)
+			require.Error(t, insErr)
+
+			dupErr := waitFenceTestError(t, dupErrCh)
+			require.Error(t, dupErr)
+			assert.False(t, status.AsStreamingError(dupErr).IsPrimaryKeyDuplicate(),
+				"PrimaryKeyDuplicate must never escape after physical failure")
+			if tc.wantFenced {
+				assert.True(t, status.AsStreamingError(dupErr).IsFenced())
+			} else {
+				assert.True(t, status.AsStreamingError(dupErr).IsOnShutdown())
+			}
+		})
+	}
+}

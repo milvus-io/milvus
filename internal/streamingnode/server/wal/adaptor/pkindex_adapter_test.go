@@ -598,3 +598,89 @@ func TestPKIndexWALAdapterVolatileTimeTickUnblocksEqualPersistedBarrier(t *testi
 	assert.Equal(t, uint64(100), rec.Manager().LastObserved())
 	assert.Equal(t, uint64(101), rec.Manager().ObservedTimeTick())
 }
+
+func TestPKIndexWALAdapterObserveBarrierAndStep2To3Fallthrough(t *testing.T) {
+	const (
+		pchannel = "adapter-barrier-p0"
+		vchannel = "adapter-barrier-p0_1v0"
+		colID    = int64(1)
+		indexID  = int64(300)
+	)
+	var mu sync.Mutex
+	curState := snpkindex.VChannelState{
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+		Schema:      adapterTestSchema(),
+	}
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return curState, true
+	})
+	ctx := context.Background()
+
+	// Non-PKIndex collection must not insert into a.barriers.
+	adapter.OnObserveBarrier("non-pkindex-vch", 40)
+	adapter.mu.Lock()
+	assert.Empty(t, adapter.barriers)
+	adapter.mu.Unlock()
+
+	// Step 2 -> Step 3 fallthrough:
+	// CreateIndex(300) pending at tt=50, TruncateCollection armed barrier at tt=60.
+	adapter.OnCreateIndexPending(vchannel, indexID, 50)
+	adapter.OnObserveBarrier(vchannel, 60)
+
+	// Observe opens index 300 at tt=50 (so Step 2 clears pending[vchannel]),
+	// but observedTT is still 50 <= 60. Step 2 must NOT early-return: Step 3
+	// must still return a wait error waiting strictly for observedTT > 60.
+	mu.Lock()
+	curState.PKIndex = &streamingpb.PKIndexOfVChannel{IndexId: indexID, CheckpointTimeTick: 50}
+	mu.Unlock()
+	if after := rec.ObserveMessage(ctx, immCreatePKIndexMsg(vchannel, colID, indexID, 50)); after != nil {
+		after(ctx)
+	}
+
+	_, ok, err := adapter.Lookup(vchannel)
+	require.False(t, ok, "Lookup must fall through Step 2 to Step 3 barrier when observedTT <= barrierTT")
+	var waitErr *observeBarrierWaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, vchannel, waitErr.vchannel)
+	assert.Equal(t, uint64(60), waitErr.tt)
+	assert.Equal(t, "primary key index observe barrier is pending on vchannel "+vchannel, waitErr.Error())
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- waitErr.Wait(ctx) }()
+
+	// Observe reaches exactly tt=60 (still <= 60): Wait must NOT wake prematurely.
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 60))
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Wait woke prematurely at observedTT==barrierTT (60): %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Observe advances strictly past 60 (to 61): Wait wakes and Lookup returns active target.
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 61))
+	require.NoError(t, <-waitDone)
+	target, ok, err := adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.NotNil(t, target.Decider)
+
+	// Barrier entry was lazily pruned by Lookup.
+	adapter.mu.Lock()
+	assert.Empty(t, adapter.barriers)
+	adapter.mu.Unlock()
+
+	// OnDropIndexAppended prunes expired barriers and drop-all clears matching barrier.
+	adapter.OnObserveBarrier(vchannel, 70)
+	adapter.mu.Lock()
+	assert.Equal(t, uint64(70), adapter.barriers[vchannel])
+	adapter.mu.Unlock()
+	adapter.OnDropIndexAppended(vchannel, nil, 75)
+	adapter.mu.Lock()
+	assert.Empty(t, adapter.barriers)
+	adapter.mu.Unlock()
+}

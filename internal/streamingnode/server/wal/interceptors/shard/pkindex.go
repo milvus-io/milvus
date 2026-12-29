@@ -141,6 +141,8 @@ func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.
 		)
 	}
 
+	rejectOnConflict := msg.MessageType() == message.MessageTypeInsert
+
 	header, err := message.ReadInsertOrUpsertHeader(msg)
 	if err != nil {
 		return ctx, nil, status.NewUnrecoverableError("invalid %s header on vchannel %s: %v", msg.MessageType(), msg.VChannel(), err)
@@ -149,21 +151,34 @@ func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.
 	if err != nil {
 		return ctx, nil, status.RowWriteDecodeError(ctx, err)
 	}
-	pks, partIDs, err := extractUniquePKsAndPartitions(header, projection, target.PKDataType, msg.VChannel())
+	pks, partIDs, err := extractUniquePKsAndPartitions(header, projection, target.PKDataType, msg.VChannel(), rejectOnConflict)
 	if err != nil {
+		if se := status.AsStreamingError(err); se != nil && se.IsPrimaryKeyDuplicate() {
+			a.metrics.observeDuplicateRejected()
+		}
 		return ctx, nil, err
 	}
 
 	start := time.Now()
 	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{
-		Kind:         dedup.KindPut,
-		PKs:          pks,
-		PartitionIDs: partIDs,
+		Kind:             dedup.KindPut,
+		PKs:              pks,
+		PartitionIDs:     partIDs,
+		RejectOnConflict: rejectOnConflict,
 	})
 	if err != nil {
 		return ctx, nil, a.translateDecideError(ctx, msg.VChannel(), err)
 	}
-	a.metrics.observeDecide(time.Since(start), intent.LockWait(), len(pks), len(intent.CompanionDeletePKs()))
+	conflicts := intent.ConflictIndices()
+	a.metrics.observeDecide(time.Since(start), intent.LockWait(), len(pks), len(intent.CompanionDeletePKs())+len(conflicts))
+	if len(conflicts) > 0 {
+		intent.NotAppended()
+		a.metrics.observeDuplicateRejected()
+		return ctx, nil, status.NewPrimaryKeyDuplicate(
+			"duplicate primary key on vchannel %s: %d conflicting row(s), first at batch offset %d",
+			msg.VChannel(), len(conflicts), conflicts[0],
+		)
+	}
 
 	attempt := &pkIndexAttempt{
 		kind:               dedup.KindPut,
@@ -339,6 +354,13 @@ type pkIndexDDLHandler interface {
 	OnDropIndexAppended(vchannel string, indexIDs []int64, tt uint64)
 }
 
+// pkIndexObserveBarrierHandler is an optional extension of interceptors.PKIndexLookup
+// implemented by the WAL opener adapter to arm a per-vchannel observe barrier
+// (e.g. after TruncateCollection) under the vchannel exclusive lock.
+type pkIndexObserveBarrierHandler interface {
+	OnObserveBarrier(vchannel string, tt uint64)
+}
+
 // pkIndexCorruptionReporter is an optional extension of interceptors.PKIndexLookup
 // implemented by the WAL opener adapter so a Decide hitting ErrCorrupted on a
 // local SST data block or engine marks the vchannel for cold wipe and triggers
@@ -362,6 +384,15 @@ func (a *pkIndexAdapter) onDropIndexAppended(vchannel string, indexIDs []int64, 
 	}
 	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
 		h.OnDropIndexAppended(vchannel, indexIDs, tt)
+	}
+}
+
+func (a *pkIndexAdapter) onObserveBarrier(vchannel string, tt uint64) {
+	if a == nil {
+		return
+	}
+	if h, ok := a.lookup.(pkIndexObserveBarrierHandler); ok {
+		h.OnObserveBarrier(vchannel, tt)
 	}
 }
 
@@ -395,9 +426,19 @@ func (a *pkIndexAdapter) filterDeleteMessage(ctx context.Context, msg message.Mu
 	return filtered, false, nil
 }
 
-// buildUpsertWithCompanionDeletes returns a new Upsert V2 message with
-// companion all-partitions delete effects when the primary key index decided
-// duplicate keys exist, leaving msg untouched.
+// buildUpsertWithCompanionDeletes rewrites an Upsert V2 message's delete
+// effects using the primary key index decision, leaving msg untouched:
+//   - MessageTypeInsert never reaches here with companionDeletePKs (Insert
+//     always rejects duplicate PKs in Acquire), so it passes through untouched.
+//   - MessageTypeUpsert: when all existing delete effects target only keys in
+//     rows.PrimaryKeys, replace them with ONLY an AllPartitions delete effect
+//     for companionDeletePKs (or empty DeleteEffects when none exist), pruning
+//     redundant delete effects for absent PKs and partition-scoped duplicates.
+//     If existing delete effects already match AllPartitions(companionDeletePKs)
+//     exactly (or both are empty), pass through zero-copy.
+//   - If an Upsert V2 carries any delete key outside rows.PrimaryKeys (which
+//     Decider did not probe), conservatively preserve existing delete effects
+//     and append AllPartitions only for uncovered companionDeletePKs.
 func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	ctx context.Context,
 	msg message.MutableMessage,
@@ -407,47 +448,64 @@ func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 		return nil, 0, nil
 	}
 	attempt := getPKIndexAttempt(ctx)
-	if attempt == nil || attempt.kind != dedup.KindPut || len(attempt.companionDeletePKs) == 0 {
+	if attempt == nil || attempt.kind != dedup.KindPut {
+		return nil, 0, nil
+	}
+	if msg.MessageType() != message.MessageTypeUpsert {
 		return nil, 0, nil
 	}
 
-	var effects []*messagespb.UpsertDeleteEffect
-	var added int
-	switch msg.MessageType() {
-	case message.MessageTypeInsert:
-		effects = []*messagespb.UpsertDeleteEffect{{
+	proj, err := readProjection()
+	if err != nil {
+		return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
+	}
+	existing := proj.GetDeleteEffects()
+
+	if deleteEffectsWithinInsertedPKs(proj, attempt.pkDataType) {
+		if len(attempt.companionDeletePKs) == 0 {
+			if len(existing) == 0 {
+				return nil, 0, nil
+			}
+			upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, nil)
+			if err != nil {
+				return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
+			}
+			return upsertedMsg, delBytes, nil
+		}
+		if exactAllPartitionsEffectsMatch(proj, attempt.pkDataType, attempt.companionDeletePKs) {
+			return nil, 0, nil
+		}
+		missing := uncoveredCompanionPKs(proj, attempt.pkDataType, attempt.companionDeletePKs)
+		effects := []*messagespb.UpsertDeleteEffect{{
 			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
 			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, attempt.companionDeletePKs)},
 		}}
-		added = len(attempt.companionDeletePKs)
-
-	case message.MessageTypeUpsert:
-		proj, err := readProjection()
+		upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, effects)
 		if err != nil {
 			return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
 		}
-		missing := uncoveredCompanionPKs(proj, attempt.pkDataType, attempt.companionDeletePKs)
-		if len(missing) == 0 {
-			return nil, 0, nil
-		}
-		existing := proj.GetDeleteEffects()
-		effects = make([]*messagespb.UpsertDeleteEffect, 0, len(existing)+1)
-		effects = append(effects, existing...)
-		effects = append(effects, &messagespb.UpsertDeleteEffect{
-			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
-			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, missing)},
-		})
-		added = len(missing)
-
-	default:
-		return nil, 0, nil
+		attempt.addedDeleteKeys = len(missing)
+		return upsertedMsg, delBytes, nil
 	}
 
+	if len(attempt.companionDeletePKs) == 0 {
+		return nil, 0, nil
+	}
+	missing := uncoveredCompanionPKs(proj, attempt.pkDataType, attempt.companionDeletePKs)
+	if len(missing) == 0 {
+		return nil, 0, nil
+	}
+	effects := make([]*messagespb.UpsertDeleteEffect, 0, len(existing)+1)
+	effects = append(effects, existing...)
+	effects = append(effects, &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, missing)},
+	})
 	upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, effects)
 	if err != nil {
 		return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
 	}
-	attempt.addedDeleteKeys = added
+	attempt.addedDeleteKeys = len(missing)
 	return upsertedMsg, delBytes, nil
 }
 
@@ -456,8 +514,9 @@ func extractUniquePKsAndPartitions(
 	projection *message.InsertOrUpsertProjection,
 	pkDataType schemapb.DataType,
 	vchannel string,
+	rejectOnConflict bool,
 ) ([]dedup.PK, []int64, error) {
-	pks, err := extractUniquePKs(projection, pkDataType, vchannel)
+	pks, err := extractUniquePKs(projection, pkDataType, vchannel, rejectOnConflict)
 	if err != nil || len(pks) == 0 {
 		return pks, nil, err
 	}
@@ -502,7 +561,14 @@ func extractUniquePKsAndPartitions(
 	return pks, partIDs, nil
 }
 
-func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType schemapb.DataType, vchannel string) ([]dedup.PK, error) {
+func intraBatchDuplicatePKError(first, second int, vchannel string, rejectOnConflict bool) error {
+	if rejectOnConflict {
+		return status.NewPrimaryKeyDuplicate("duplicate primary key at row %d and %d in a single batch on vchannel %s", first, second, vchannel)
+	}
+	return status.NewInvalidArgument("duplicate primary key at row %d and %d in a single batch on vchannel %s", first, second, vchannel)
+}
+
+func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType schemapb.DataType, vchannel string, rejectOnConflict bool) ([]dedup.PK, error) {
 	rows := projection.GetRows()
 	ids := rows.GetPrimaryKeys()
 	switch pkDataType {
@@ -518,7 +584,7 @@ func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType s
 		pks := make([]dedup.PK, len(data))
 		for i, v := range data {
 			if first, dup := seen[v]; dup {
-				return nil, status.NewInvalidArgument("duplicate primary key at row %d and %d in a single batch on vchannel %s", first, i, vchannel)
+				return nil, intraBatchDuplicatePKError(first, i, vchannel, rejectOnConflict)
 			}
 			seen[v] = i
 			pks[i] = dedup.Int64PK(v)
@@ -537,7 +603,7 @@ func extractUniquePKs(projection *message.InsertOrUpsertProjection, pkDataType s
 		pks := make([]dedup.PK, len(data))
 		for i, v := range data {
 			if first, dup := seen[v]; dup {
-				return nil, status.NewInvalidArgument("duplicate primary key at row %d and %d in a single batch on vchannel %s", first, i, vchannel)
+				return nil, intraBatchDuplicatePKError(first, i, vchannel, rejectOnConflict)
 			}
 			seen[v] = i
 			pks[i] = dedup.VarCharPK(v)
@@ -598,6 +664,166 @@ func extractDedupDeletePKs(body *msgpb.DeleteRequest, pkDataType schemapb.DataTy
 
 	default:
 		return nil, nil, 0, status.NewUnrecoverableError("unsupported primary key data type %s on vchannel %s", pkDataType, vchannel)
+	}
+}
+
+// deleteEffectsWithinInsertedPKs reports whether every existing delete effect
+// in proj has a recognized scope (AllPartitions or positive PartitionId) and
+// targets only primary keys present in rows.PrimaryKeys (which Decider probed).
+func deleteEffectsWithinInsertedPKs(proj *message.InsertOrUpsertProjection, pkDataType schemapb.DataType) bool {
+	effects := proj.GetDeleteEffects()
+	if len(effects) == 0 {
+		return true
+	}
+
+	switch pkDataType {
+	case schemapb.DataType_Int64:
+		var inserted map[int64]struct{}
+		for _, effect := range effects {
+			if effect.GetAllPartitions() == nil && effect.GetPartitionId() <= 0 {
+				return false
+			}
+			if effect.GetAllInsertedKeys() != nil {
+				continue
+			}
+			intIDs := effect.GetPrimaryKeys().GetIntId()
+			if intIDs == nil {
+				return false
+			}
+			if inserted == nil {
+				rowData := proj.GetRows().GetPrimaryKeys().GetIntId().GetData()
+				inserted = make(map[int64]struct{}, len(rowData))
+				for _, v := range rowData {
+					inserted[v] = struct{}{}
+				}
+			}
+			for _, v := range intIDs.GetData() {
+				if _, ok := inserted[v]; !ok {
+					return false
+				}
+			}
+		}
+		return true
+
+	case schemapb.DataType_VarChar:
+		var inserted map[string]struct{}
+		for _, effect := range effects {
+			if effect.GetAllPartitions() == nil && effect.GetPartitionId() <= 0 {
+				return false
+			}
+			if effect.GetAllInsertedKeys() != nil {
+				continue
+			}
+			strIDs := effect.GetPrimaryKeys().GetStrId()
+			if strIDs == nil {
+				return false
+			}
+			if inserted == nil {
+				rowData := proj.GetRows().GetPrimaryKeys().GetStrId().GetData()
+				inserted = make(map[string]struct{}, len(rowData))
+				for _, v := range rowData {
+					inserted[v] = struct{}{}
+				}
+			}
+			for _, v := range strIDs.GetData() {
+				if _, ok := inserted[v]; !ok {
+					return false
+				}
+			}
+		}
+		return true
+
+	default:
+		return false
+	}
+}
+
+// exactAllPartitionsEffectsMatch reports whether proj's delete effects already
+// consist solely of AllPartitions effects whose combined keys equal the exact
+// distinct set companionPKs with no extra or duplicate keys.
+func exactAllPartitionsEffectsMatch(proj *message.InsertOrUpsertProjection, pkDataType schemapb.DataType, companionPKs []dedup.PK) bool {
+	effects := proj.GetDeleteEffects()
+	if len(effects) == 0 {
+		return len(companionPKs) == 0
+	}
+
+	switch pkDataType {
+	case schemapb.DataType_Int64:
+		total := 0
+		for _, effect := range effects {
+			if effect.GetAllPartitions() == nil {
+				return false
+			}
+			keys := effect.GetPrimaryKeys()
+			if effect.GetAllInsertedKeys() != nil {
+				keys = proj.GetRows().GetPrimaryKeys()
+			}
+			intIDs := keys.GetIntId()
+			if intIDs == nil {
+				return false
+			}
+			total += len(intIDs.GetData())
+		}
+		if total != len(companionPKs) {
+			return false
+		}
+		want := make(map[int64]struct{}, len(companionPKs))
+		for _, pk := range companionPKs {
+			want[pk.Int64()] = struct{}{}
+		}
+		for _, effect := range effects {
+			keys := effect.GetPrimaryKeys()
+			if effect.GetAllInsertedKeys() != nil {
+				keys = proj.GetRows().GetPrimaryKeys()
+			}
+			for _, v := range keys.GetIntId().GetData() {
+				if _, ok := want[v]; !ok {
+					return false
+				}
+				delete(want, v)
+			}
+		}
+		return len(want) == 0
+
+	case schemapb.DataType_VarChar:
+		total := 0
+		for _, effect := range effects {
+			if effect.GetAllPartitions() == nil {
+				return false
+			}
+			keys := effect.GetPrimaryKeys()
+			if effect.GetAllInsertedKeys() != nil {
+				keys = proj.GetRows().GetPrimaryKeys()
+			}
+			strIDs := keys.GetStrId()
+			if strIDs == nil {
+				return false
+			}
+			total += len(strIDs.GetData())
+		}
+		if total != len(companionPKs) {
+			return false
+		}
+		want := make(map[string]struct{}, len(companionPKs))
+		for _, pk := range companionPKs {
+			want[pk.VarChar()] = struct{}{}
+		}
+		for _, effect := range effects {
+			keys := effect.GetPrimaryKeys()
+			if effect.GetAllInsertedKeys() != nil {
+				keys = proj.GetRows().GetPrimaryKeys()
+			}
+			for _, v := range keys.GetStrId().GetData() {
+				if _, ok := want[v]; !ok {
+					return false
+				}
+				delete(want, v)
+			}
+		}
+		return len(want) == 0
+
+	default:
+		return false
 	}
 }
 
@@ -701,23 +927,25 @@ func pksToProtoIDs(pkDataType schemapb.DataType, pks []dedup.PK) *schemapb.IDs {
 
 // pkindexMetrics binds the primary key index metrics to the labels of this node.
 type pkindexMetrics struct {
-	hits            prometheus.Counter
-	misses          prometheus.Counter
-	companionDelete prometheus.Counter
-	deleteFiltered  prometheus.Counter
-	decideDuration  prometheus.Observer
-	lockWait        prometheus.Observer
+	hits              prometheus.Counter
+	misses            prometheus.Counter
+	companionDelete   prometheus.Counter
+	deleteFiltered    prometheus.Counter
+	duplicateRejected prometheus.Counter
+	decideDuration    prometheus.Observer
+	lockWait          prometheus.Observer
 }
 
 func newPKIndexMetrics() *pkindexMetrics {
 	nodeID := paramtable.GetStringNodeID()
 	return &pkindexMetrics{
-		hits:            metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "hit"),
-		misses:          metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "miss"),
-		companionDelete: metrics.StreamingNodePKIndexCompanionDeleteKeysTotal.WithLabelValues(nodeID),
-		deleteFiltered:  metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID),
-		decideDuration:  metrics.StreamingNodePKIndexDecideDurationSeconds.WithLabelValues(nodeID),
-		lockWait:        metrics.StreamingNodePKIndexLockWaitDurationSeconds.WithLabelValues(nodeID),
+		hits:              metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "hit"),
+		misses:            metrics.StreamingNodePKIndexProbedKeysTotal.WithLabelValues(nodeID, "miss"),
+		companionDelete:   metrics.StreamingNodePKIndexCompanionDeleteKeysTotal.WithLabelValues(nodeID),
+		deleteFiltered:    metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID),
+		duplicateRejected: metrics.StreamingNodePKIndexDuplicateRejectedTotal.WithLabelValues(nodeID),
+		decideDuration:    metrics.StreamingNodePKIndexDecideDurationSeconds.WithLabelValues(nodeID),
+		lockWait:          metrics.StreamingNodePKIndexLockWaitDurationSeconds.WithLabelValues(nodeID),
 	}
 }
 
@@ -734,4 +962,8 @@ func (m *pkindexMetrics) observeCompanionDelete(keys int) {
 
 func (m *pkindexMetrics) observeDeleteFiltered(keys int) {
 	m.deleteFiltered.Add(float64(keys))
+}
+
+func (m *pkindexMetrics) observeDuplicateRejected() {
+	m.duplicateRejected.Inc()
 }

@@ -2387,6 +2387,23 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 		if hasTTLField && hasTTLProp(collSchema.GetProperties()...) {
 			return merr.WrapErrParameterInvalidMsg("collection TTL is already set, cannot be set ttl field")
 		}
+		if common.IsCollectionTTLEnabled(t.GetProperties()) {
+			indexResp, err := t.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+				CollectionID: t.CollectionID,
+				IndexName:    "",
+			})
+			if err = merr.CheckRPCCall(indexResp, err); err != nil && !errors.Is(err, merr.ErrIndexNotFound) {
+				return merr.Wrap(err, "describe index failed")
+			}
+			for _, info := range indexResp.GetIndexInfos() {
+				if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
+					return merr.WrapErrParameterInvalidMsg(
+						"cannot enable TTL on collection %s with a %s(unique=true) primary key index",
+						t.CollectionName, common.KVIndexType,
+					)
+				}
+			}
+		}
 
 		// Validate warmup policy for all warmup keys
 		if hasWarmupProp(t.Properties...) {

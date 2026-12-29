@@ -42,7 +42,7 @@ func TestProbeKeepsTheOrderOfTheKeys(t *testing.T) {
 	require.NoError(t, writeRecords(ctx, d.eng, 200, int64PKs(2), nil))
 	present, err = d.probePresent(ctx, []PK{Int64PK(2), Int64PK(3), Int64PK(1)})
 	require.NoError(t, err)
-	require.Equal(t, []PK{Int64PK(2), Int64PK(1)}, present)
+	require.Equal(t, []int{0, 2}, present)
 
 	// a tombstone makes the key absent
 	require.NoError(t, writeRecords(ctx, d.eng, 0, nil, int64PKs(1)))
@@ -63,7 +63,7 @@ func TestProbeDoesNotDecodeTheValue(t *testing.T) {
 
 	present, err := d.probePresent(ctx, []PK{Int64PK(1)})
 	require.NoError(t, err)
-	require.Equal(t, []PK{Int64PK(1)}, present)
+	require.Equal(t, []int{0}, present)
 }
 
 func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {

@@ -143,6 +143,12 @@ type DecideRequest struct {
 	// partition ID to verify against, or common.AllPartitionsID (-1) to match
 	// any live key regardless of partition. Ignored for KindPut.
 	PartitionID int64
+
+	// RejectOnConflict is used when Kind == KindPut: when true, if one or more
+	// keys in PKs already exist (in any partition), Decide immediately aborts
+	// the in-flight registration and returns those conflicting batch indices
+	// via WriteIntent.ConflictIndices() instead of CompanionDeletePKs().
+	RejectOnConflict bool
 }
 
 // WriteIntent is a decision that has not been confirmed yet. It belongs to one
@@ -150,7 +156,11 @@ type DecideRequest struct {
 //
 // CompanionDeletePKs returns the keys of a KindPut write that already exist
 // (in any partition) and need an all-partitions delete effect at the same
-// visibility time tick.
+// visibility time tick (when RejectOnConflict is false).
+//
+// ConflictIndices returns the strictly ascending indices into req.PKs of a
+// KindPut write with RejectOnConflict=true that already exist. When non-empty,
+// Decide has already released all in-flight registrations via abort().
 //
 // MatchedIndices returns the strictly ascending indices into req.PKs of a
 // KindDelete write whose live row matches req.PartitionID (or exists in any
@@ -163,19 +173,22 @@ type DecideRequest struct {
 // It does not write the engine: observe applies the appended message. For
 // KindPut it keeps all req.PKs in the in-flight set until observe applies them;
 // for KindDelete it keeps only the matched keys and immediately drops unmatched
-// keys. Panics if called on a zero-match KindDelete intent or with tt == 0 when
-// a write is registered.
+// keys. Panics if called on a zero-match KindDelete intent, a rejected-conflict
+// KindPut intent, or with tt == 0 when a write is registered.
 //
 // NotAppended reports that the write did not enter the WAL (pre-physical
 // rejection, IgnoreOperation, or fenced/unavailable WAL). The registration is
-// removed immediately and the lock is released.
+// removed immediately and the lock is released. On a zero-match or
+// rejected-conflict intent it is a safe no-op that marks the intent resolved.
 type WriteIntent struct {
 	d                  *decider
 	kind               WriteKind
-	companionDeletePKs []PK  // KindPut: PKs that already exist (any partition)
+	companionDeletePKs []PK  // KindPut (RejectOnConflict=false): PKs that already exist (any partition)
+	conflictIndices    []int // KindPut (RejectOnConflict=true): strictly ascending indices into req.PKs that already exist
 	matchedIndices     []int // KindDelete: strictly ascending indices into req.PKs matching PartitionID
 	write              *inflightWrite
 	zeroMatch          bool // KindDelete with len(req.PKs) > 0 and len(matchedIndices) == 0 (already aborted)
+	rejectedConflict   bool // KindPut with RejectOnConflict and len(conflictIndices) > 0 (already aborted)
 	lockWait           time.Duration
 	resolved           bool
 }

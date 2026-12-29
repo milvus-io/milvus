@@ -28,12 +28,19 @@ live rows.
 
 - An operation that **adds** rows without the write path breaks the rule. It
   must be rejected: import and snapshot restore.
-- An operation that **removes** rows leaves stale keys in the index. A stale key
-  can only cause one extra companion delete for a key that has no live row.
-  The result stays correct, so the operation is allowed: DropPartition and TTL
-  expiry. The space of the stale keys is a separate problem. A truncate resets
-  the index in place. DropPartition and TTL keep their stale keys until a later
-  phase.
+- An operation that **removes** rows leaves stale keys in the index if the
+  index is not cleared or filtered. Because `Insert` rejects duplicate primary
+  keys on collections with a `KV(unique=true)` index, a stale key causes a false
+  duplicate rejection on re-insert, so operations that remove rows must either
+  reset/barrier the index or be mutually excluded until native cleanup lands:
+  - `TruncateCollection` resets the index in place and arms a per-vchannel
+    observe barrier (`OnObserveBarrier`) on append so concurrent writes wait
+    until observe applies the reset before probing.
+  - Collection TTL (`collection.ttl.seconds > 0` or non-empty `ttl_field`) is
+    mutually excluded with `KV(unique=true)` under the exclusive collection
+    broadcast lock until native TTL expiration is implemented in a follow-up.
+  - `DropPartition` cleanup (persisted drop markers and compaction purge) is
+    scheduled for the follow-up cleanup phase.
 
 ## Rejected operations
 
@@ -48,6 +55,8 @@ still be enabled on some vchannels.
 | Snapshot create | `CreateSnapshot`, `services.go` | Under the collection lock of the snapshot broadcast. A restore of the snapshot would copy rows without the WAL. |
 | Snapshot restore of a snapshot that holds a primary key index | `snapshot_manager.go` | Before the restore creates the collection. The snapshot is immutable, so no lock is needed. |
 | Snapshot restore into a collection that got a primary key index after its creation | `snapshot_manager.go` | Under the lock of the restore message. The restore rolls back the new collection. |
+| Enabling TTL (`collection.ttl.seconds > 0` or non-empty `ttl_field`) on a collection with a primary key index | `ddl_callbacks_alter_collection_properties.go` (+ Proxy fast-fail in `proxy/ddl/task.go`) | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`), serialized with `CreateIndex`. |
+| Creating a primary key index on a collection with TTL enabled | `pkindex_ddl.go` (+ Proxy fast-fail in `proxy/ddl/task_index.go`) | Under the exclusive collection broadcast lock (`ExclusiveCollectionName`) after `PlanCreateIndex`. |
 
 The last row closes a race. A restore creates a new, empty collection, and
 then broadcasts the restore message. A CreateIndex can take the collection lock
@@ -214,20 +223,24 @@ reset in place needs only the streaming node and the manifest.
 
 ### Writes between the truncate append and its observe
 
-The append path decides a write after the truncate before the observe reaches
-the truncate. The engine still holds the keys before T at that time. So such a
-write can get promoted to an Upsert V2 with an `AllPartitions` delete effect for
-a key that the truncate removed. The delete masks no live row; it only adds one
-extra companion delete key.
+When `handleTruncateCollectionMessage` appends a `TruncateCollection` at time
+tick `T` under the exclusive vchannel lock, it arms a per-vchannel observe
+barrier (`OnObserveBarrier(vchannel, T)`) in `pkIndexWALAdapter`. Subsequent
+`Lookup` calls evaluate barriers in strict order: `promoteTT` → `dropped` →
+`pending` (without early return) → `barriers` → active target. While
+`observedTT <= T`, `Lookup` returns a wait error calling
+`WaitObserved(ctx, "", T)` so concurrent writes wait outside the WAL lock until
+observe applies `Index.Reset(T)`. This guarantees that an `Insert` immediately
+following `TruncateCollection` never observes pre-truncate keys and never
+produces a false `ErrDuplicatePrimaryKey`.
 
-## Allowed and not handled
+## Follow-up cleanup scope
 
-- **DropPartition.** A companion delete uses `common.AllPartitionsID`. A stale
-  key of a dropped partition gives one extra delete when it is written again.
-- **Collection TTL expiry.** The same as DropPartition.
-
-The keys of both stay in the index until a later phase adds a drop marker and a
-purge.
+- **DropPartition.** Stale keys from dropped partitions will be filtered and
+  compacted via persisted drop markers in the follow-up cleanup phase.
+- **Collection TTL expiry.** Mutually excluded with `KV(unique=true)` in this
+  phase until native TTL entry expiration and compaction purge land in the
+  follow-up cleanup phase.
 
 ## Not done
 

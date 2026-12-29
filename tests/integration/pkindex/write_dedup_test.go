@@ -19,6 +19,8 @@ package pkindex
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/tests/integration"
+	"github.com/milvus-io/milvus/tests/integration/cluster"
 )
 
 // The suite writes the same primary keys twice and checks what a reader sees.
@@ -61,6 +64,7 @@ type WriteDedupSuite struct {
 
 func (s *WriteDedupSuite) SetupSuite() {
 	s.WithMilvusConfig("streaming.pkindex.enabled", "true")
+	s.WithClusterOptions(cluster.WithMetricsPorts())
 	s.MiniClusterSuite.SetupSuite()
 }
 
@@ -68,9 +72,9 @@ func TestWriteDedup(t *testing.T) {
 	suite.Run(t, new(WriteDedupSuite))
 }
 
-// TestDuplicateInsertDoesNotInflateCount checks that inserting a key a second
-// time replaces the first row instead of adding one.
-func (s *WriteDedupSuite) TestDuplicateInsertDoesNotInflateCount() {
+// TestUpsertOverwriteDoesNotInflateCount checks that upserting existing keys
+// replaces the old rows without inflating row count, and survives flush.
+func (s *WriteDedupSuite) TestUpsertOverwriteDoesNotInflateCount() {
 	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
 	defer cancel()
 
@@ -80,9 +84,9 @@ func (s *WriteDedupSuite) TestDuplicateInsertDoesNotInflateCount() {
 	const firstRows = 100
 	const secondRows = 50
 	s.insert(ctx, collectionName, 0, firstRows, 1)
-	s.insert(ctx, collectionName, 0, secondRows, 2)
+	s.upsert(ctx, collectionName, "", 0, secondRows, 2)
 
-	s.Equal(int64(firstRows), s.queryCount(ctx, collectionName), "the second insert of a key must not add a row")
+	s.Equal(int64(firstRows), s.queryCount(ctx, collectionName), "upserting existing keys must not add rows")
 	s.Equal(map[int64]int64{0: 2, 1: 2, 2: 2}, s.queryTags(ctx, collectionName, []int64{0, 1, 2}), "the row written last is the one that survives")
 
 	s.flush(ctx, collectionName)
@@ -157,11 +161,16 @@ func (s *WriteDedupSuite) TestDedupSurvivesStreamingNodeRestart() {
 	}
 	s.Cluster.AddStreamingNode()
 
-	// the same keys again, from the handed over part and from the WAL part
-	s.insert(ctx, collectionName, 0, handedOver+inWAL, 2)
+	// Insert of existing keys from both the handed over part and the WAL part must fail with ErrDuplicatePrimaryKey.
+	dupResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0, handedOver}, 9)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Upsert of the same keys overwrites them cleanly across both the handed over part and the WAL part.
+	s.upsert(ctx, collectionName, "", 0, handedOver+inWAL, 2)
 	s.waitUntilQueryable(ctx, collectionName)
 
-	s.Equal(int64(handedOver+inWAL), s.queryCount(ctx, collectionName), "a second insert after the restart must not add a row")
+	s.Equal(int64(handedOver+inWAL), s.queryCount(ctx, collectionName), "upserting after restart must not add a row")
 	s.Equal(map[int64]int64{0: 2, handedOver - 1: 2, handedOver: 2, handedOver + inWAL - 1: 2},
 		s.queryTags(ctx, collectionName, []int64{0, handedOver - 1, handedOver, handedOver + inWAL - 1}),
 		"the row written after the restart is the one that survives")
@@ -228,6 +237,199 @@ func (s *WriteDedupSuite) TestSinglePartitionDeleteMultiPartition() {
 	s.insertToPartition(ctx, collectionName, "p2", 1, 1, 9)
 	s.Equal(int64(37), s.queryCount(ctx, collectionName))
 	s.Equal(map[int64]int64{1: 9}, s.queryTags(ctx, collectionName, []int64{1}))
+}
+
+// TestDuplicateInsertErrorAndUpsertPruning verifies:
+//   - Insert rejects colliding PKs atomically with ErrDuplicatePrimaryKey (code 113, InputError, Retriable=false).
+//   - Insert rejects intra-batch duplicate PKs with ErrDuplicatePrimaryKey.
+//   - Upsert prunes unnecessary DeleteEffects for absent PKs (zero WAL delete rows) while
+//     overwriting existing PKs cleanly (including cross-partition overwrites).
+//   - TruncateCollection resets the index and allows immediate re-insert without false duplicates.
+//   - Plain collections without KV(unique=true) keep existing insert behavior.
+func (s *WriteDedupSuite) TestDuplicateInsertErrorAndUpsertPruning() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestWriteDedupErrorMode" + funcutil.GenRandomStr()
+	s.createAndLoadCollectionWithShards(ctx, collectionName, 1, []string{"p1", "p2"})
+
+	// 1. Initial insert [0..9] (tag=1) into p1 succeeds.
+	s.insertToPartition(ctx, collectionName, "p1", 0, 10, 1)
+	s.Equal(int64(10), s.queryCount(ctx, collectionName))
+
+	// 2. Insert rejects colliding batch [100, 8, 9] atomically with ErrDuplicatePrimaryKey
+	//    (code 113, InputError, Retriable=false).
+	resp, err := s.rawInsertPKs(ctx, collectionName, "p1", []int64{100, 8, 9}, 2)
+	s.Require().NoError(err)
+	st := resp.GetStatus()
+	s.Require().False(merr.Ok(st))
+	s.Equal(merr.Code(merr.ErrDuplicatePrimaryKey), st.GetCode())
+	s.Equal("true", st.GetExtraInfo()[merr.InputErrorFlagKey])
+	s.False(st.GetRetriable())
+	s.ErrorIs(merr.Error(st), merr.ErrDuplicatePrimaryKey)
+
+	// Atomicity: non-colliding sibling key 100 was NOT written and existing keys keep tag=1.
+	s.Equal(int64(10), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{8: 1, 9: 1}, s.queryTags(ctx, collectionName, []int64{8, 9, 100}))
+
+	// Sibling key 100 can now be inserted cleanly.
+	resp, err = s.rawInsertPKs(ctx, collectionName, "p1", []int64{100}, 3)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	s.Equal(int64(11), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{100: 3}, s.queryTags(ctx, collectionName, []int64{100}))
+
+	// 3. Intra-batch duplicate PK on Insert returns ErrDuplicatePrimaryKey.
+	resp, err = s.rawInsertPKs(ctx, collectionName, "p1", []int64{200, 200}, 4)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// 4. Upsert of all-absent PKs [300..309] emits ZERO WAL delete rows.
+	delBefore := s.totalWALDeleteRows()
+	s.upsert(ctx, collectionName, "p1", 300, 10, 30)
+	s.Equal(delBefore, s.totalWALDeleteRows(), "absent PKs in Upsert must emit zero WAL delete rows")
+	s.Equal(int64(21), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{300: 30, 309: 30}, s.queryTags(ctx, collectionName, []int64{300, 309}))
+
+	// 5. Cross-partition Upsert into p2 with mixed existing PKs [8, 9] (from p1) + absent PKs [400, 401]
+	//    emits ONLY 2 WAL delete rows (pruning absent 400, 401) and replaces [8, 9] cleanly across partitions.
+	delBefore = s.totalWALDeleteRows()
+	s.upsertPKs(ctx, collectionName, "p2", []int64{8, 9, 400, 401}, 77)
+	s.Equal(delBefore+2, s.totalWALDeleteRows(), "mixed Upsert must emit delete rows only for existing PKs")
+	s.Equal(int64(23), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{8: 77, 9: 77, 400: 77, 401: 77}, s.queryTags(ctx, collectionName, []int64{8, 9, 400, 401}))
+
+	// 6. TruncateCollection followed immediately by re-inserting [0..9] succeeds without false duplicates.
+	truncResp, err := s.Cluster.MilvusClient.TruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{
+		CollectionName: collectionName,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(truncResp.GetStatus()), truncResp.GetStatus().GetReason())
+
+	s.insertToPartition(ctx, collectionName, "p1", 0, 10, 99)
+	s.Equal(int64(10), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{0: 99, 9: 99}, s.queryTags(ctx, collectionName, []int64{0, 9}))
+
+	// 7. Plain collection without KV(unique=true) keeps existing insert behavior (allows duplicate PKs).
+	plainCol := "TestWriteDedupNoKVIndex" + funcutil.GenRandomStr()
+	s.createPlainCollection(ctx, plainCol, nil)
+	resp, err = s.rawInsertPKs(ctx, plainCol, "", []int64{1}, 1)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	resp, err = s.rawInsertPKs(ctx, plainCol, "", []int64{1}, 2)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+}
+
+// TestTTLMutualExclusion verifies Phase-1 mutual exclusion between KV(unique=true)
+// primary key index and collection TTL (collection.ttl.seconds > 0 / ttl_field).
+func (s *WriteDedupSuite) TestTTLMutualExclusion() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	// 1. Collection with collection.ttl.seconds > 0 rejects CreateIndex(KV, unique=true).
+	colTTL := "TestPKIndexTTLCol" + funcutil.GenRandomStr()
+	s.createPlainCollection(ctx, colTTL, []*commonpb.KeyValuePair{
+		{Key: common.CollectionTTLConfigKey, Value: "3600"},
+	})
+	idxResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: colTTL,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(idxResp), merr.ErrParameterInvalid)
+
+	// Disabling TTL (setting 0) unlocks CreateIndex(KV, unique=true).
+	alterResp, err := s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+
+	idxResp, err = s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: colTTL,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(idxResp), idxResp.GetReason())
+	s.WaitForIndexBuiltWithIndexName(ctx, colTTL, dedupPKField, dedupPKIndexName)
+
+	// 2. Enabling TTL on a collection with a live KV(unique=true) index is rejected.
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "120"}},
+	})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(alterResp), merr.ErrParameterInvalid)
+
+	// Setting TTL to 0 remains allowed even while KV(unique=true) exists.
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "0"}},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+
+	// 3. After dropping KV(unique=true), enabling TTL succeeds.
+	dropResp, err := s.Cluster.MilvusClient.DropIndex(ctx, &milvuspb.DropIndexRequest{
+		CollectionName: colTTL,
+		FieldName:      dedupPKField,
+		IndexName:      dedupPKIndexName,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(dropResp), dropResp.GetReason())
+
+	alterResp, err = s.Cluster.MilvusClient.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		CollectionName: colTTL,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "120"}},
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(alterResp), alterResp.GetReason())
+}
+
+func (s *WriteDedupSuite) createPlainCollection(ctx context.Context, collectionName string, props []*commonpb.KeyValuePair) {
+	schema := integration.ConstructSchema(collectionName, dedupDim, false,
+		&schemapb.FieldSchema{
+			FieldID:      100,
+			Name:         dedupPKField,
+			IsPrimaryKey: true,
+			DataType:     schemapb.DataType_Int64,
+		},
+		&schemapb.FieldSchema{
+			FieldID:  101,
+			Name:     integration.FloatVecField,
+			DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.DimKey, Value: strconv.Itoa(dedupDim)},
+			},
+		},
+		&schemapb.FieldSchema{
+			FieldID:  102,
+			Name:     dedupTagField,
+			DataType: schemapb.DataType_Int64,
+		},
+	)
+	marshaledSchema, err := proto.Marshal(schema)
+	s.Require().NoError(err)
+	createResp, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+		CollectionName: collectionName,
+		Schema:         marshaledSchema,
+		ShardsNum:      1,
+		Properties:     props,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(createResp), createResp.GetReason())
 }
 
 // createAndLoadCollection creates a collection with one user provided int64
@@ -331,6 +533,96 @@ func (s *WriteDedupSuite) insertToPartition(ctx context.Context, collectionName,
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(insertResp.GetStatus()), insertResp.GetStatus().GetReason())
 	s.Require().EqualValues(rowNum, insertResp.GetInsertCnt())
+}
+
+func (s *WriteDedupSuite) upsert(ctx context.Context, collectionName, partitionName string, startPK int64, rowNum int, tag int64) {
+	upsertResp, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+		CollectionName: collectionName,
+		PartitionName:  partitionName,
+		FieldsData: []*schemapb.FieldData{
+			integration.NewInt64FieldDataWithStart(dedupPKField, rowNum, startPK),
+			integration.NewFloatVectorFieldData(integration.FloatVecField, rowNum, dedupDim),
+			integration.NewInt64SameFieldData(dedupTagField, rowNum, tag),
+		},
+		HashKeys: integration.GenerateHashKeys(rowNum),
+		NumRows:  uint32(rowNum),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(upsertResp.GetStatus()), upsertResp.GetStatus().GetReason())
+}
+
+func (s *WriteDedupSuite) upsertPKs(ctx context.Context, collectionName, partitionName string, pks []int64, tag int64) {
+	upsertResp, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+		CollectionName: collectionName,
+		PartitionName:  partitionName,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupPKField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}}},
+				},
+			},
+			integration.NewFloatVectorFieldData(integration.FloatVecField, len(pks), dedupDim),
+			integration.NewInt64SameFieldData(dedupTagField, len(pks), tag),
+		},
+		HashKeys: integration.GenerateHashKeys(len(pks)),
+		NumRows:  uint32(len(pks)),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(upsertResp.GetStatus()), upsertResp.GetStatus().GetReason())
+}
+
+func (s *WriteDedupSuite) rawInsertPKs(ctx context.Context, collectionName, partitionName string, pks []int64, tag int64) (*milvuspb.MutationResult, error) {
+	return s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
+		CollectionName: collectionName,
+		PartitionName:  partitionName,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type:      schemapb.DataType_Int64,
+				FieldName: dedupPKField,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: pks}}},
+				},
+			},
+			integration.NewFloatVectorFieldData(integration.FloatVecField, len(pks), dedupDim),
+			integration.NewInt64SameFieldData(dedupTagField, len(pks), tag),
+		},
+		HashKeys: integration.GenerateHashKeys(len(pks)),
+		NumRows:  uint32(len(pks)),
+	})
+}
+
+func (s *WriteDedupSuite) totalWALDeleteRows() float64 {
+	nodes := s.Cluster.GetAllStreamingNodes()
+	s.Require().NotEmpty(nodes)
+	client := &http.Client{Timeout: 10 * time.Second}
+	var total float64
+	sawWAL := false
+	for _, sn := range nodes {
+		addr := sn.GetMetricsAddr()
+		s.Require().NotEmpty(addr, "streamingnode has no metrics port")
+		resp, err := client.Get("http://" + addr + "/metrics")
+		s.Require().NoError(err)
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		s.Require().NoError(readErr)
+		s.Require().Equal(http.StatusOK, resp.StatusCode)
+		for _, line := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(line, "milvus_wal_insert_rows_total{") {
+				sawWAL = true
+			}
+			if !strings.HasPrefix(line, "milvus_wal_delete_rows_total{") {
+				continue
+			}
+			fields := strings.Fields(line)
+			v, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+			s.Require().NoError(err)
+			total += v
+		}
+	}
+	s.Require().True(sawWAL, "streamingnode metrics endpoint exposed no milvus_wal_insert_rows_total series")
+	return total
 }
 
 func (s *WriteDedupSuite) deleteFromPartition(ctx context.Context, collectionName, partitionName string, pks []int64) {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
@@ -88,4 +89,23 @@ func TestPartialUpdateCASErrors(t *testing.T) {
 	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE, unrecoverable.Code)
 	require.False(t, unrecoverable.IsPartialUpdateRetryableCAS())
 	require.True(t, unrecoverable.IsUnrecoverable())
+}
+
+func TestPrimaryKeyDuplicateError(t *testing.T) {
+	dup := NewPrimaryKeyDuplicate("duplicate primary key on vchannel %s: %d conflicting row(s)", "v1", 2)
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_PRIMARY_KEY_DUPLICATE, dup.Code)
+	require.True(t, dup.IsPrimaryKeyDuplicate())
+	require.True(t, dup.IsUnrecoverable())
+	require.False(t, dup.IsInvalidArgument())
+	require.Contains(t, dup.Error(), "STREAMING_CODE_PRIMARY_KEY_DUPLICATE")
+
+	grpcStatus := NewGRPCStatusFromStreamingError(dup)
+	require.Equal(t, codes.AlreadyExists, grpcStatus.Code())
+
+	clientErr := ConvertStreamingError("Append", grpcStatus.Err())
+	recovered := AsStreamingError(clientErr)
+	require.NotNil(t, recovered)
+	require.True(t, recovered.IsPrimaryKeyDuplicate())
+	require.True(t, recovered.IsUnrecoverable())
+	require.Equal(t, dup.Cause, recovered.Cause)
 }
