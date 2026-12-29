@@ -248,6 +248,22 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
                              const std::string& external_source,
                              const std::string& external_spec);
 
+/**
+ * @brief Inject external_spec properties for manifest readers without
+ *        inheriting collection-level snapshot_id read overrides.
+ *
+ * Manifest entries already carry the snapshot/version resolved during Explore.
+ * Passing an inherited reader.exttable.snapshot_id from collection external_spec
+ * would override the manifest's snapshot selection in Delta Lake / Lance
+ * readers whenever the collection spec lags or differs from the manifest.
+ */
+void
+InjectExternalSpecPropertiesForReader(
+    milvus_storage::api::Properties& properties,
+    int64_t collection_id,
+    const std::string& external_source,
+    const std::string& external_spec);
+
 // Server-owned startup policy. An uninitialized or empty policy denies brokers.
 arrow::Result<std::string>
 NormalizeBrokerEndpoint(const std::string& raw);
