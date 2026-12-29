@@ -357,11 +357,11 @@ TryReadGrowingRowGroups(
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,
-    const std::function<void(size_t, const arrow::Table&)>& consume) {
+    const std::function<void(size_t, const arrow::Table&)>& consume,
+    const std::function<void(size_t)>& finish) {
     if (files.size() < 2) {
         return false;
     }
-    constexpr size_t kMaxConcurrentFiles = 4;
     AssertInfo(paths.size() == files.size(),
                "[StorageV2] Prepared files must match binlog paths");
     // Keep the existing block splitter for large, unknown or multi-group files.
@@ -381,13 +381,25 @@ TryReadGrowingRowGroups(
         PriorityForLoad(ResolveLoadPriority(&load.ctx)));
     storage::ScopedLoadSequence sequence(&load.ctx, &pool);
     auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
-    std::array<std::future<void>, kMaxConcurrentFiles> pending;
+    std::atomic<bool> failed{false};
+    std::array<std::future<void>, kGrowingReadWindow> pending;
     // Workers borrow the prepared files and conversion callback.
     auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
-    for (size_t index = 0; index < files.size(); ++index) {
-        auto& slot = pending[index % pending.size()];
-        if (slot.valid()) {
-            slot.get();
+    size_t next = 0;
+    auto collect = [&] {
+        pending[next % pending.size()].get();
+        if (finish) {
+            finish(next);
+        }
+        ++next;
+    };
+    size_t index = 0;
+    for (; index < files.size(); ++index) {
+        if (index - next == pending.size()) {
+            collect();
+        }
+        if (failed.load()) {
+            break;
         }
         check_cancel();
         const auto bytes =
@@ -398,10 +410,17 @@ TryReadGrowingRowGroups(
         }
         auto release =
             folly::makeGuard([&budget, bytes] { budget.Release(bytes); });
-        slot = pool.Submit(
+        // A worker can fail while admission waits for its reservation.
+        if (failed.load()) {
+            break;
+        }
+        pending[index % pending.size()] = pool.Submit(
             [&, index, bytes, release = std::move(release)]() mutable {
                 // Return the reservation before the producer waits on another file.
                 auto worker_release = std::move(release);
+                SCOPE_FAIL {
+                    failed.store(true);
+                };
                 check_cancel();
                 auto tables =
                     ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
@@ -415,10 +434,8 @@ TryReadGrowingRowGroups(
                 consume(index, *tables.ValueOrDie().front());
             });
     }
-    for (size_t i = files.size() - std::min(files.size(), pending.size());
-         i < files.size();
-         ++i) {
-        pending[i % pending.size()].get();
+    while (next < index) {
+        collect();
     }
     check_cancel();
     return true;

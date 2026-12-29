@@ -14,6 +14,7 @@
 #include "common/FastMem.h"
 #include <cxxabi.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -1552,41 +1553,29 @@ SegmentGrowingImpl::load_column_group_data_internal(
             field_data_map[id].push_back(std::move(data));
         };
 
-        // Keep only out-of-order results. Never wait for an earlier file under admission.
         using Columns = std::vector<std::pair<FieldId, FieldDataPtr>>;
-        std::mutex merge_mutex;
-        size_t next = 0;
-        std::unordered_map<size_t, Columns> pending;
+        std::array<Columns, kGrowingReadWindow> window;
         auto consume = [&](size_t index, const arrow::Table& table) {
-            Columns columns;
+            auto& columns = window[index % window.size()];
             columns.reserve(table.num_columns());
             convert(table, [&](FieldId id, FieldDataPtr data) {
                 columns.emplace_back(id, std::move(data));
             });
-
-            std::lock_guard lock(merge_mutex);
+        };
+        auto finish = [&](size_t index) {
             CheckCancellation(op_ctx, id_, column_group_id.get(), operation);
-            if (index != next) {
-                pending.emplace(index, std::move(columns));
-                return;
+            auto& columns = window[index % window.size()];
+            for (auto& [id, data] : columns) {
+                append(id, std::move(data));
             }
-            for (;;) {
-                for (auto& [id, data] : columns) {
-                    append(id, std::move(data));
-                }
-                auto it = pending.find(++next);
-                if (it == pending.end()) {
-                    break;
-                }
-                columns = std::move(it->second);
-                pending.erase(it);
-            }
+            columns.clear();
         };
         if (!TryReadGrowingRowGroups(insert_files,
                                      prepared_files,
                                      infos.load_priority,
                                      op_ctx,
-                                     consume)) {
+                                     consume,
+                                     finish)) {
             auto column_group_info = FieldDataInfo(
                 column_group_id.get(), num_rows, "", false, infos.shard);
             column_group_info.arrow_reader_channel->set_capacity(

@@ -280,8 +280,14 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
         EXPECT_EQ(table.num_rows(), 6);
         ++seen[index];
     };
-    ASSERT_TRUE(
-        TryReadGrowingRowGroups(keys, files, priority, nullptr, consume));
+    size_t next = 0;
+    auto finish = [&](size_t index) {
+        EXPECT_EQ(index, next++);
+        EXPECT_EQ(seen[index], 1);
+    };
+    ASSERT_TRUE(TryReadGrowingRowGroups(
+        keys, files, priority, nullptr, consume, finish));
+    EXPECT_EQ(next, files.size());
     fs->counts->on_data_read = {};
     EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
     EXPECT_EQ(fs->counts->footer_reads, footer_reads);
@@ -311,11 +317,13 @@ TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
     const auto capacity = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
     budget.SetCapacityBytes(24);
+    const auto before_failure = fs->counts->opens.load();
     fs->counts->fail_reads = true;
     EXPECT_THROW(
         TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected),
         SegcoreError);
     EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_EQ(fs->counts->opens, before_failure + 1);
     fs->counts->fail_reads = false;
 
     folly::CancellationSource cancel;
