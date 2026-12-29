@@ -470,6 +470,58 @@ TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
                                 IORING_OP_NOP}));
 }
 
+TEST_F(IoUringExecutorTest, CancelledBlockedSyncDoesNotRedirectAdmission) {
+    using P = LoadSchedulingPriority;
+    IoUringExecutor::SetMaxInflight(2);
+    const auto weights = GetLoadSchedulingWeights();
+    SCOPE_EXIT {
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+    };
+    SetLoadSchedulingWeights(1, 1, 1);
+    std::vector<int> issued;
+    issued.reserve(2);
+    OnPrepare([&](io_uring_sqe& sqe) {
+        if (sqe.off)
+            issued.push_back(sqe.off);
+        io_uring_prep_nop(&sqe);
+    });
+
+    auto run = [&]() -> folly::coro::Task<void> {
+        io_uring_sqe nop{}, sync{};
+        io_uring_prep_nop(&nop);
+        io_uring_prep_fsync(&sync, -1, 0);
+        co_await ring->Submit(nop);
+        // Enqueue and admission each run in a separate loop callback. Cancel
+        // just before admission, leaving the cancellation sweep for later.
+        folly::CancellationSource cancel;
+        auto* base = folly::EventBaseManager::get()->getExistingEventBase();
+        base->runInLoop([base, cancel] {
+            base->runInLoop([cancel] { cancel.requestCancellation(); });
+        });
+        auto urgent = nop;
+        urgent.off = 1;
+        auto high = nop;
+        high.off = 2;
+        auto [active, urgent_io, blocked, high_io] =
+            co_await folly::coro::collectAll(
+                ring->Submit(sync, {P::Urgent, 1}),
+                ring->Submit(urgent, {P::Urgent, 2}),
+                co_withCancellation(cancel.getToken(),
+                                    ring->Submit(sync, {P::High, 1})),
+                ring->Submit(high, {P::High, 2}));
+        EXPECT_EQ(active.res, 0);
+        EXPECT_EQ(urgent_io.res, 0);
+        EXPECT_EQ(high_io.res, 0);
+        EXPECT_EQ(blocked.res, -ECANCELED);
+        EXPECT_FALSE(blocked.received_cqe);
+    };
+    folly::coro::co_withExecutor(&folly::InlineExecutor::instance(), run())
+        .start()
+        .get();
+    // The first sync exhausted Urgent's quota. High owns the next slot.
+    EXPECT_EQ(issued, (std::vector<int>{2, 1}));
+}
+
 TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     constexpr int kLimit = 128;
     IoUringExecutor::SetMaxInflight(kLimit);

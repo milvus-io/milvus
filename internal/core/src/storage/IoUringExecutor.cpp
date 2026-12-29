@@ -439,7 +439,10 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
                      : !io.empty() &&
                            (sync.empty() || *io.begin() < *sync.begin());
             Queue* queue = use_io ? &io : &sync;
-            if (!use_io && syncing >= sync_limit) {
+            // Let the cancellation check below remove a cancelled sync
+            // before it can redirect the next slot to the ordinary round.
+            if (!use_io && syncing >= sync_limit &&
+                !sync.begin()->token.isCancellationRequested()) {
                 // Remember skipped classes, but don't renew an exhausted
                 // class's quota while it is still blocked.
                 if (next.priority != all.priority)
