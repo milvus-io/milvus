@@ -327,6 +327,52 @@ INSTANTIATE_TEST_SUITE_P(
                         knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
                         "FLOAT16")));
 
+TEST(GrowingTextIndexTest, AnalyzerBindingsAreLocalToTheWriter) {
+    GrowingIndexSet indexes;
+    const auto& config = SegcoreConfig::default_config();
+    for (const auto type : {proto::schema::DataType::VarChar,
+                            proto::schema::DataType::Text,
+                            proto::schema::DataType::Array}) {
+        SCOPED_TRACE(type);
+        proto::schema::FieldSchema field;
+        field.set_fieldid(101);
+        field.set_name("body");
+        field.set_data_type(type);
+        auto add = [&](const char* key, const char* value) {
+            auto* param = field.add_type_params();
+            param->set_key(key);
+            param->set_value(value);
+            return param;
+        };
+        add("max_length", "256");
+        add("enable_analyzer", "true");
+        add("enable_match", "true");
+        if (type == proto::schema::DataType::Array) {
+            field.set_name("reviews[body]");
+            field.set_element_type(proto::schema::DataType::VarChar);
+            add("__array_text_match__", "true");
+        }
+        EXPECT_TRUE(
+            FieldMeta::ParseFrom(field).get_analyzer_extra_info().empty());
+        auto* extra = add(
+            "__milvus_analyzer_extra_info",
+            R"({"storage_name":"analyzer-demand","resource_map":{"words":7}})");
+        const auto meta = FieldMeta::ParseFrom(field);
+        EXPECT_EQ(meta.get_analyzer_extra_info(), extra->value());
+        EXPECT_TRUE(FieldMeta::ParseFrom(meta.ToProto())
+                        .get_analyzer_extra_info()
+                        .empty());
+        ASSERT_TRUE(
+            indexes.StageAppender(meta, nullptr, config, 1).has_value());
+
+        // A dropped binding would silently create a writer with global options.
+        extra->set_value(R"({"resource_map":{"words":"invalid-id"}})");
+        EXPECT_THROW(indexes.StageAppender(
+                         FieldMeta::ParseFrom(field), nullptr, config, 1),
+                     SegcoreError);
+    }
+}
+
 TEST(SparseInterimIndexConfigTest, OverridesAreMetricSpecificAndOptional) {
     auto& config = SegcoreConfig::default_config();
     ScopedSegcoreConfigRestore restore(config);

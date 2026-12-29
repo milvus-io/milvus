@@ -309,6 +309,9 @@ class FieldMeta {
     TokenizerParams
     get_analyzer_params() const;
 
+    std::string
+    get_analyzer_extra_info() const;
+
     std::optional<knowhere::MetricType>
     get_metric_type() const {
         Assert(IsVectorDataType(data_->type_));

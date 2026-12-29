@@ -32,6 +32,8 @@ type CreateCCollectionRequest struct {
 	LoadFieldList []int64
 	// ShareSchema is for immutable QueryView bindings; scope is passed separately.
 	ShareSchema bool
+	// Acquired by the caller for the lifetime of a growing segment or read binding.
+	AnalyzerExtraInfo string
 }
 
 // CreateCCollection creates a CCollection from a CreateCCollectionRequest.
@@ -53,7 +55,7 @@ func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	if req.ShareSchema {
 		return createSharedSchemaCollection(req)
 	}
-	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaWithAnalyzers(req.Schema, req.AnalyzerExtraInfo)
 	if err != nil {
 		return nil, merr.Wrap(err, "marshal schema failed")
 	}
@@ -85,7 +87,7 @@ func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	// NewCollection parses the fields but leaves the native revision at zero.
 	// Immutable QueryView planning collections must carry their logical version
 	// so LazyCheckSchema can backfill older growing segments before reading.
-	if err := collection.UpdateSchema(req.Schema, uint64(req.Schema.GetVersion())); err != nil {
+	if err := collection.updateSchema(req.Schema, uint64(req.Schema.GetVersion()), req.AnalyzerExtraInfo); err != nil {
 		collection.Release()
 		return nil, err
 	}
@@ -161,6 +163,10 @@ func (c *CCollection) UpdateIndexMeta(meta *segcorepb.CollectionIndexMeta) error
 }
 
 func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint64) error {
+	return c.updateSchema(sch, version, "")
+}
+
+func (c *CCollection) updateSchema(sch *schemapb.CollectionSchema, version uint64, analyzerExtra string) error {
 	if sch == nil {
 		return merr.WrapErrServiceInternal("update collection schema with nil")
 	}
@@ -173,7 +179,7 @@ func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint6
 		return merr.WrapErrServiceInternalMsg("cannot mutate a QueryView schema binding")
 	}
 
-	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(sch)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaWithAnalyzers(sch, analyzerExtra)
 	if err != nil {
 		return err
 	}
@@ -257,7 +263,9 @@ func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, 
 	entry := readCollectionSchemas.entries[key]
 	if entry == nil {
 		// Only bindings consume keys. The pool owner holds the parsed schema.
-		owner, err := createCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
+		owner, err := createCCollection(&CreateCCollectionRequest{
+			CollectionID: req.CollectionID, Schema: req.Schema, AnalyzerExtraInfo: req.AnalyzerExtraInfo,
+		})
 		if err != nil {
 			readCollectionSchemas.Unlock()
 			return nil, err

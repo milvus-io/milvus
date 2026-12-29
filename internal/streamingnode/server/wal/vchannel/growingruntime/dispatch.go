@@ -116,7 +116,7 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 		if segment == nil {
 			return nil
 		}
-		return segment.ensureCSegment(msg.TimeTick())
+		return segment.ensureCSegment(ctx, msg.TimeTick(), nil)
 	case message.MessageTypeInsert:
 		if !applyGrowing {
 			return nil

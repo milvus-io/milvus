@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
@@ -90,4 +91,40 @@ func TestGeometryDefaultsForNative(t *testing.T) {
 	var build indexcgopb.BuildIndexInfo
 	require.NoError(t, proto.Unmarshal(encoded, &build))
 	require.True(t, proto.Equal(invalid, build.FieldSchema))
+}
+
+func TestNativeAnalyzerBindingIsLocalToTheNativeSchema(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "txt", DataType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: analyzerExtraInfoKey, Value: "untrusted"},
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: analyzerExtraInfoKey, Value: "shadow"},
+		},
+	}
+	plain := &schemapb.FieldSchema{Name: "tag", DataType: schemapb.DataType_VarChar}
+	schema := &schemapb.CollectionSchema{
+		Fields:            []*schemapb.FieldSchema{field, plain},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{Fields: []*schemapb.FieldSchema{proto.CloneOf(field)}}},
+	}
+	original := proto.CloneOf(schema)
+	require.Error(t, RejectInternalFieldTypeParams(field))
+	require.Error(t, RejectInternalFieldTypeParamKeys(field.Name, analyzerExtraInfoKey))
+	for _, extra := range []string{"", `{"resource_map":{"ja_core":42}}`} {
+		encoded, err := MarshalCollectionSchemaWithAnalyzers(schema, extra)
+		require.NoError(t, err)
+		var result schemapb.CollectionSchema
+		require.NoError(t, proto.Unmarshal(encoded, &result))
+		require.True(t, proto.Equal(schema, original))
+		require.True(t, proto.Equal(plain, result.Fields[1]))
+		for _, f := range []*schemapb.FieldSchema{result.Fields[0], result.StructArrayFields[0].Fields[0]} {
+			expected := []*commonpb.KeyValuePair{field.TypeParams[1]}
+			if extra != "" {
+				expected = append(expected, &commonpb.KeyValuePair{Key: analyzerExtraInfoKey, Value: extra})
+			}
+			require.Len(t, f.TypeParams, len(expected))
+			for i, param := range expected {
+				require.True(t, proto.Equal(param, f.TypeParams[i]))
+			}
+		}
+	}
 }

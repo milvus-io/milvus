@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -30,6 +31,7 @@ type growingSegment struct {
 	encodingSchema         *schemapb.CollectionSchema
 	encodingIndexMeta      *segcorepb.CollectionIndexMeta
 	ownsCollection         bool
+	textResources          *fileresource.Resources
 	segmentID              int64
 	partitionID            int64
 	segment                segcore.CSegment
@@ -58,7 +60,7 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 	}
 	segment.replaySkipThrough = visible.Assignment.GetCheckpointTimeTick()
 	if visible.Data.PersistedStorage != nil {
-		if err := segment.loadPersisted(ctx, visible); err != nil {
+		if err := segment.ensureCSegment(ctx, segment.replaySkipThrough, loadInfoFromVisibleSegment(visible)); err != nil {
 			segment.release()
 			return nil, err
 		}
@@ -143,53 +145,77 @@ func (s *growingSegment) isFlushed() bool {
 	return s.flushed
 }
 
-func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.VisibleSegment) error {
-	if s == nil || s.collection == nil {
+func (s *growingSegment) needsCSegmentLocked(timetick uint64) (bool, error) {
+	if s.released {
+		return false, merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
+	}
+	if s.flushed {
+		if s.shouldSkipFlushedReplayLocked(timetick) {
+			return false, nil
+		}
+		return false, merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
+	}
+	return s.collection != nil && s.segment == nil, nil
+}
+
+// Every segment decodes with its allocation schema. A WAL ALTER advances the
+// write frontier for new allocations but cannot change old segment payloads.
+func (s *growingSegment) ensureCSegment(ctx context.Context, timetick uint64, loadInfo *querypb.SegmentLoadInfo) error {
+	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.released {
-		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
-	}
-	if s.segment != nil {
-		return nil
-	}
-	if err := s.prepareEncodingCollectionLocked(); err != nil {
+	needed, err := s.needsCSegmentLocked(timetick)
+	s.mu.Unlock()
+	if !needed {
 		return err
 	}
-	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
-		Collection:  s.collection,
-		SegmentID:   s.segmentID,
-		SegmentType: segcore.SegmentTypeGrowing,
-		LoadInfo:    loadInfoFromVisibleSegment(visible),
+	// Queries can pin segments under the runtime lock. Do not hold the
+	// segment lock while waiting for resource metadata or downloads.
+	resources, err := fileresource.AcquireTextMatch(ctx, s.encodingSchema)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if resources != nil {
+			resources.Close()
+		}
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if needed, err := s.needsCSegmentLocked(timetick); !needed {
+		return err
+	}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID:      s.collection.ID(),
+		Schema:            s.encodingSchema,
+		IndexMeta:         s.encodingIndexMeta,
+		AnalyzerExtraInfo: resources.ExtraInfo(),
 	})
 	if err != nil {
 		return err
 	}
-	s.segment = csegment
-	return csegment.Load(ctx)
-}
-
-func (s *growingSegment) ensureCSegment(timetick uint64) error {
-	if s == nil || s.collection == nil {
-		return nil
+	segment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
+		Collection:  collection,
+		SegmentID:   s.segmentID,
+		SegmentType: segcore.SegmentTypeGrowing,
+		LoadInfo:    loadInfo,
+	})
+	if err != nil {
+		collection.Release()
+		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.released {
-		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
-	}
-	if s.flushed {
-		if s.shouldSkipFlushedReplayLocked(timetick) {
-			return nil
+	if loadInfo != nil {
+		if err := segment.Load(ctx); err != nil {
+			segment.Release()
+			collection.Release()
+			return err
 		}
-		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
 	}
-	if s.segment != nil {
-		return nil
-	}
-	return s.ensureCSegmentLocked()
+	s.collection, s.ownsCollection = collection, true
+	s.segment, s.textResources = segment, resources
+	resources = nil
+	return nil
 }
 
 func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.ImmutableMessage) error {
@@ -222,8 +248,9 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		s.mu.Unlock()
 		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
 	}
+	hasCollection, needsSegment := s.collection != nil, s.segment == nil
 	s.mu.Unlock()
-	if s.collection == nil {
+	if !hasCollection {
 		return nil
 	}
 	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
@@ -251,6 +278,11 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 			mlog.Int32("schemaVersion", schema.GetVersion()),
 			mlog.Int64s("skippedFieldIDs", skippedFields))
 	}
+	if needsSegment {
+		if err := s.ensureCSegment(ctx, insert.TimeTick, nil); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.released {
@@ -261,11 +293,6 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 			return nil
 		}
 		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
-	}
-	if s.segment == nil {
-		if err := s.ensureCSegmentLocked(); err != nil {
-			return err
-		}
 	}
 	_, err = s.segment.Insert(ctx, &segcore.InsertRequest{
 		RowIDs:     request.GetRowIDs(),
@@ -286,22 +313,6 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		)
 	}
 	return err
-}
-
-func (s *growingSegment) ensureCSegmentLocked() error {
-	if err := s.prepareEncodingCollectionLocked(); err != nil {
-		return err
-	}
-	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
-		Collection:  s.collection,
-		SegmentID:   s.segmentID,
-		SegmentType: segcore.SegmentTypeGrowing,
-	})
-	if err != nil {
-		return err
-	}
-	s.segment = segment
-	return nil
 }
 
 func (s *growingSegment) applyDelete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
@@ -402,6 +413,8 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 	}
 	segment := s.segment
 	s.segment = nil
+	resources := s.textResources
+	s.textResources = nil
 	var collection *segcore.CCollection
 	if s.ownsCollection {
 		collection, s.collection = s.collection, nil
@@ -414,23 +427,10 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 		if collection != nil {
 			collection.Release()
 		}
+		if resources != nil {
+			resources.Close()
+		}
 	}
-}
-
-// Every segment decodes with its allocation schema. A WAL ALTER advances the
-// write frontier for new allocations but cannot change old segment payloads.
-func (s *growingSegment) prepareEncodingCollectionLocked() error {
-	if s.ownsCollection {
-		return nil
-	}
-	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
-		CollectionID: s.collection.ID(), Schema: s.encodingSchema, IndexMeta: s.encodingIndexMeta,
-	})
-	if err != nil {
-		return err
-	}
-	s.collection, s.ownsCollection = collection, true
-	return nil
 }
 
 func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.SegmentLoadInfo {

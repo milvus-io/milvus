@@ -75,7 +75,7 @@ func MarkAddedStructSubField(field *schemapb.FieldSchema) {
 }
 
 func isInternalFieldTypeParam(key string) bool {
-	return key == common.StructSubFieldAddedKey || key == common.ArrayTextMatchKey
+	return key == common.StructSubFieldAddedKey || key == common.ArrayTextMatchKey || key == analyzerExtraInfoKey
 }
 
 // StripInternalStructSubFieldParams removes struct sub-field provenance markers
