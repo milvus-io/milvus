@@ -761,9 +761,8 @@ DecodeFrozenPostings(const uint8_t* data,
                     i + 1 == index_length) {
                     storage::ThrowIfCancelled(token, "Bitmap::WriteFrozen");
                     auto write_batch = [&] {
-                        storage::ThrowIfCancelled(token, "Bitmap::WriteFrozen");
-                        writer->Write(frozen_buffer.data(),
-                                      frozen_buffer.size());
+                        writer->Write(
+                            frozen_buffer.data(), frozen_buffer.size(), token);
                     };
                     if (use_async) {
                         co_await storage::RunLocalFileIOAsync(write_batch,
@@ -789,7 +788,7 @@ DecodeFrozenPostings(const uint8_t* data,
                       end - cursor);
         }
         auto finish_file = [&] {
-            writer->Finish();
+            writer->Finish(token);
             writer.reset();
             storage::ThrowIfCancelled(token, "Bitmap::MapFrozen");
             result.owner = FinishFrozenFile(std::move(*file), file_offset);

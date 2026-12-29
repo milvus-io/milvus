@@ -297,7 +297,9 @@ class SequentialFileWriter {
     SetFdatasyncOnFinish();
 
     void
-    Write(const void* data, size_t size);
+    Write(const void* data,
+          size_t size,
+          const folly::CancellationToken& token = {});
 
     // Borrow data until completion. Appends and Finish must not overlap.
     [[nodiscard]] folly::coro::Task<void>
@@ -305,7 +307,7 @@ class SequentialFileWriter {
 
     // Flushes pending bytes, closes the file, and returns its logical size.
     size_t
-    Finish();
+    Finish(const folly::CancellationToken& token = {});
     [[nodiscard]] folly::coro::Task<size_t>
     FinishAsync();
 

@@ -895,6 +895,46 @@ TEST_F(FileWriterTest, AsyncRateWaitYieldsOnlyWorkerAndCancels) {
     EXPECT_EQ(ReadFile(path), "");
 }
 
+TEST_F(FileWriterTest, CancellationInterruptsSynchronousAppendAndFlush) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    const std::string data(64 * kBufferSize, 'd');
+    const auto path = (test_dir_ / "cancelled_sync").string();
+    for (bool flush : {false, true}) {
+        auto& limiter = io::WriteRateLimiter::GetInstance();
+        limiter.Configure(100000, 40960, 40960, 1, 1, 1);
+        SequentialFileWriter writer(path, io::Priority::HIGH, data.size());
+        folly::CancellationSource cancel;
+        const auto token = cancel.getToken();
+        writer.Write(data.data(), data.size(), token);
+        auto write = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(RunLocalFileIOAsync(
+                [&] {
+                    if (flush)
+                        writer.Finish(token);
+                    else
+                        writer.Write("z", 1, token);
+                },
+                proto::common::LoadPriority::HIGH));
+        });
+        auto reset = folly::makeGuard([&] {
+            cancel.requestCancellation();
+            limiter.Configure(100000, 40960, 40960, -1, -1, -1);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!std::filesystem::file_size(path) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_GT(std::filesystem::file_size(path), 0);
+        cancel.requestCancellation();
+        ASSERT_EQ(write.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        EXPECT_THROW(write.get(), SegcoreError);
+        EXPECT_THROW(writer.Finish(), std::exception);
+    }
+}
+
 TEST_F(FileWriterTest, AsyncFinishUsesLocalWorkerAndPropagatesFailure) {
     using folly::coro::blockingWait;
     LocalFileIOPool::GetInstance().Configure(1);

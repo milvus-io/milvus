@@ -354,14 +354,19 @@ SequentialFileWriter::TryBuffer(const void* data, size_t size) {
 }
 
 void
-SequentialFileWriter::Write(const void* data, size_t size) {
+SequentialFileWriter::Write(const void* data,
+                            size_t size,
+                            const folly::CancellationToken& token) {
+    CheckCancelled(token);
     if (TryBuffer(data, size))
         return;
     std::span input(static_cast<const char*>(data), size);
     try {
         while (!input.empty()) {
             if (io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_))
-                return folly::coro::blockingWait(WriteBlocks(input));
+                return folly::coro::blockingWait(
+                    folly::coro::co_withCancellation(token,
+                                                     WriteBlocks(input)));
             auto block = NextBlock(input);
             if (block.empty())
                 return;
@@ -369,6 +374,7 @@ SequentialFileWriter::Write(const void* data, size_t size) {
             file_.WriteAll(file_size_, block.data(), block.size());
             file_size_ += block.size();
             buffered_ = 0;
+            CheckCancelled(token);
         }
     } catch (...) {
         FailAppend();
@@ -452,8 +458,9 @@ SequentialFileWriter::SyncFileData() {
 }
 
 size_t
-SequentialFileWriter::Finish() {
-    return folly::coro::blockingWait(FinishInline());
+SequentialFileWriter::Finish(const folly::CancellationToken& token) {
+    return folly::coro::blockingWait(
+        folly::coro::co_withCancellation(token, FinishInline()));
 }
 
 folly::coro::Task<size_t>
