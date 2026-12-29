@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -53,34 +54,52 @@ func TestReOrderByTimeTickBuffer(t *testing.T) {
 
 func TestReorderBufferPhysicalRetry(t *testing.T) {
 	buf := NewReOrderBuffer()
-	first := newInsertMessage(t, nil, 110)
+	insert := func(id message.MessageID, data string) message.ImmutableMessage {
+		return message.NewInsertMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{CollectionName: data}).
+			MustBuildMutable().WithTimeTick(110).WithLastConfirmedUseMessageID().IntoImmutableMessage(id)
+	}
+	first := insert(walimplstest.NewTestMessageID(9), "")
+	retry := insert(walimplstest.NewTestMessageID(10), "larger")
+	require.Greater(t, retry.EstimateSize(), first.EstimateSize())
 	result, err := buf.Push(first)
 	require.NoError(t, err)
 	require.False(t, result.Dropped)
+	require.Equal(t, first.EstimateSize(), buf.Bytes())
 
 	// A repeated ID still takes the existing error path.
 	result, err = buf.Push(first)
 	require.Error(t, err)
 	require.False(t, result.Dropped)
 
-	checkRetry := func() {
+	checkRetry := func(incoming, dropped message.ImmutableMessage) {
 		t.Helper()
-		result, err := buf.Push(newInsertMessage(t, nil, 110))
+		result, err := buf.Push(incoming)
 		require.NoError(t, err)
 		require.True(t, result.Dropped)
 		require.Equal(t, ReOrderByTimeTickBufferDropReasonDuplicateTimeTick, result.DropReason)
+		require.Equal(t, dropped.MessageID(), result.DroppedMessageID)
 	}
-	checkRetry()
-	require.Equal(t, first.EstimateSize(), buf.Bytes())
-	require.Equal(t, []message.ImmutableMessage{first}, buf.PopUtilTimeTick(110))
+	checkRetry(retry, first)
+	require.Equal(t, retry.EstimateSize(), buf.Bytes())
+	require.True(t, buf.messageIDs.Contain(retry.MessageID().Marshal()))
+	require.False(t, buf.messageIDs.Contain(first.MessageID().Marshal()))
+	checkRetry(first, first) // A reconnect before confirmation can replay an older ID.
+	other := insert(rmq.NewRmqID(11), "")
+	checkRetry(other, other) // IDs from different WALs cannot be compared.
+	require.Equal(t, 1, buf.Len())
+	require.Equal(t, retry.EstimateSize(), buf.Bytes())
+	require.Equal(t, []message.ImmutableMessage{retry}, buf.PopUtilTimeTick(110))
 	require.Empty(t, buf.seenTimeTicks)
-	checkRetry()
+	require.Empty(t, buf.messageIDs)
+	late := insert(walimplstest.NewTestMessageID(12), "")
+	checkRetry(late, late)
 	require.Zero(t, buf.Len())
 	require.Zero(t, buf.Bytes())
 
 	require.Empty(t, buf.PopUtilTimeTick(100))
 	require.EqualValues(t, 110, buf.lastPopTimeTick)
-	checkRetry()
+	checkRetry(late, late)
 	_, err = buf.Push(newInsertMessage(t, nil, 105))
 	require.ErrorIs(t, err, ErrTimeTickVoilation)
 }
@@ -127,12 +146,13 @@ func TestWALSwitchReorderBufferPhysicalRetry(t *testing.T) {
 	reader := newWALSwitchCatchUpReader(channel.Name, "v1", mlog.With(), scan.NewScannerMetrics(), nil)
 	defer reader.Metrics.Close()
 	first := newInsertMessage(t, nil, 110)
+	retry := newInsertMessage(t, nil, 110)
 	require.NoError(t, reader.bufferMessage(first, false))
-	require.NoError(t, reader.bufferMessage(newInsertMessage(t, nil, 110), false))
+	require.NoError(t, reader.bufferMessage(retry, false))
 	drops := metrics.WALIdempotencyReaderDedupDropTotal.WithLabelValues(paramtable.GetStringNodeID(), channel.Name, metrics.WALScannerModelCatchup)
 	require.Equal(t, float64(1), testutil.ToFloat64(drops))
 	require.NoError(t, reader.bufferMessage(catchUpAlterWAL(120), true))
 	require.Equal(t, 2, reader.PendingQueue.Len())
-	require.Equal(t, first, reader.PendingQueue.Next())
+	require.Equal(t, retry, reader.PendingQueue.Next())
 	require.Error(t, reader.bufferMessage(newInsertMessage(t, nil, 110), false))
 }

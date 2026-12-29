@@ -402,9 +402,13 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) {
 			mlog.Err(err))
 	} else if pushResult.Dropped && pushResult.DropReason == utility.ReOrderByTimeTickBufferDropReasonDuplicateTimeTick {
 		s.metrics.ObservePhysicalDedupDrop(isTailing)
+		droppedID := pushResult.DroppedMessageID
+		if droppedID == nil {
+			droppedID = msg.MessageID()
+		}
 		s.logger.Warn(s.Context(), "dropped duplicated non-timetick message from reorder buffer",
 			mlog.FieldVChannel(msg.VChannel()),
-			mlog.String("msgID", msg.MessageID().String()),
+			mlog.String("msgID", droppedID.String()),
 			mlog.Uint64("timeTick", msg.TimeTick()),
 			mlog.Bool("tailing", isTailing),
 			mlog.String("dropReason", string(pushResult.DropReason)))

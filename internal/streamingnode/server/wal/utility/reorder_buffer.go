@@ -16,10 +16,41 @@ type ReOrderByTimeTickBufferDropReason string
 
 const ReOrderByTimeTickBufferDropReasonDuplicateTimeTick ReOrderByTimeTickBufferDropReason = "duplicate_time_tick"
 
-// ReOrderByTimeTickBufferPushResult distinguishes physical retries from push errors.
+// ReOrderByTimeTickBufferPushResult identifies the discarded copy, which may
+// be the previously buffered message or the incoming one.
 type ReOrderByTimeTickBufferPushResult struct {
-	Dropped    bool
-	DropReason ReOrderByTimeTickBufferDropReason
+	Dropped          bool
+	DropReason       ReOrderByTimeTickBufferDropReason
+	DroppedMessageID message.MessageID
+}
+
+func duplicateTimeTickDrop(id message.MessageID) ReOrderByTimeTickBufferPushResult {
+	return ReOrderByTimeTickBufferPushResult{
+		Dropped:          true,
+		DropReason:       ReOrderByTimeTickBufferDropReasonDuplicateTimeTick,
+		DroppedMessageID: id,
+	}
+}
+
+// The heap and the TimeTick index share an entry so a retry can replace its
+// message without changing the heap key.
+type reorderEntry struct {
+	msg message.ImmutableMessage
+}
+
+type reorderEntryHeap []*reorderEntry
+
+func (h reorderEntryHeap) Len() int           { return len(h) }
+func (h reorderEntryHeap) Less(i, j int) bool { return h[i].msg.TimeTick() < h[j].msg.TimeTick() }
+func (h reorderEntryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h reorderEntryHeap) Peek() any          { return h[0] }
+func (h *reorderEntryHeap) Push(x any)        { *h = append(*h, x.(*reorderEntry)) }
+func (h *reorderEntryHeap) Pop() any {
+	last := len(*h) - 1
+	entry := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return entry
 }
 
 // ReOrderByTimeTickBuffer is a buffer that stores messages and pops them in order of time tick.
@@ -27,8 +58,8 @@ type ReOrderByTimeTickBuffer struct {
 	// WAL and WAB may overlap when switching readers.
 	messageIDs typeutil.Set[string]
 	// Backend retries can persist the same logical append under different IDs.
-	seenTimeTicks   typeutil.Set[uint64]
-	messageHeap     typeutil.Heap[message.ImmutableMessage]
+	seenTimeTicks   map[uint64]*reorderEntry
+	messageHeap     typeutil.Heap[*reorderEntry]
 	lastPopTimeTick uint64
 	bytes           int
 }
@@ -37,8 +68,8 @@ type ReOrderByTimeTickBuffer struct {
 func NewReOrderBuffer() *ReOrderByTimeTickBuffer {
 	return &ReOrderByTimeTickBuffer{
 		messageIDs:    typeutil.NewSet[string](),
-		seenTimeTicks: typeutil.NewSet[uint64](),
-		messageHeap:   typeutil.NewHeap[message.ImmutableMessage](&immutableMessageHeap{}),
+		seenTimeTicks: make(map[uint64]*reorderEntry),
+		messageHeap:   typeutil.NewHeap[*reorderEntry](&reorderEntryHeap{}),
 	}
 }
 
@@ -54,21 +85,37 @@ func (r *ReOrderByTimeTickBuffer) Push(msg message.ImmutableMessage) (ReOrderByT
 	if timetick < r.lastPopTimeTick {
 		return ReOrderByTimeTickBufferPushResult{}, merr.Wrapf(ErrTimeTickVoilation, "message time tick is less than last pop time tick: %d", r.lastPopTimeTick)
 	}
-	msgID := msg.MessageID().Marshal()
+	id := msg.MessageID()
+	msgID := id.Marshal()
 	if r.messageIDs.Contain(msgID) {
 		return ReOrderByTimeTickBufferPushResult{}, status.NewInner("message is duplicated: %s", msgID)
 	}
-	if shouldDedupByTimeTick(msg) {
-		// A confirmed record has already left the set. Zero is the initial watermark.
-		if (r.lastPopTimeTick > 0 && timetick == r.lastPopTimeTick) || r.seenTimeTicks.Contain(timetick) {
-			return ReOrderByTimeTickBufferPushResult{
-				Dropped:    true,
-				DropReason: ReOrderByTimeTickBufferDropReasonDuplicateTimeTick,
-			}, nil
+	dedup := shouldDedupByTimeTick(msg)
+	if dedup {
+		// A confirmed record cannot be replaced. Zero is the initial watermark.
+		if r.lastPopTimeTick > 0 && timetick == r.lastPopTimeTick {
+			return duplicateTimeTickDrop(id), nil
 		}
-		r.seenTimeTicks.Insert(timetick)
+		if entry, ok := r.seenTimeTicks[timetick]; ok {
+			// Keep the latest physical copy as in WAB, even if reconnect
+			// replays an older ID before confirmation.
+			existing := entry.msg
+			existingID := existing.MessageID()
+			if existingID.WALName() != id.WALName() || !existingID.LT(id) {
+				return duplicateTimeTickDrop(id), nil
+			}
+			r.messageIDs.Remove(existingID.Marshal())
+			r.messageIDs.Insert(msgID)
+			r.bytes += msg.EstimateSize() - existing.EstimateSize()
+			entry.msg = msg
+			return duplicateTimeTickDrop(existingID), nil
+		}
 	}
-	r.messageHeap.Push(msg)
+	entry := &reorderEntry{msg: msg}
+	if dedup {
+		r.seenTimeTicks[timetick] = entry
+	}
+	r.messageHeap.Push(entry)
 	r.messageIDs.Insert(msgID)
 	r.bytes += msg.EstimateSize()
 	return ReOrderByTimeTickBufferPushResult{}, nil
@@ -78,12 +125,12 @@ func (r *ReOrderByTimeTickBuffer) Push(msg message.ImmutableMessage) (ReOrderByT
 // The result is sorted by time tick in ascending order.
 func (r *ReOrderByTimeTickBuffer) PopUtilTimeTick(timetick uint64) []message.ImmutableMessage {
 	var res []message.ImmutableMessage
-	for r.messageHeap.Len() > 0 && r.messageHeap.Peek().TimeTick() <= timetick {
-		msg := r.messageHeap.Pop()
+	for r.messageHeap.Len() > 0 && r.messageHeap.Peek().msg.TimeTick() <= timetick {
+		msg := r.messageHeap.Pop().msg
 		r.bytes -= msg.EstimateSize()
 		r.messageIDs.Remove(msg.MessageID().Marshal())
 		if shouldDedupByTimeTick(msg) {
-			r.seenTimeTicks.Remove(msg.TimeTick())
+			delete(r.seenTimeTicks, msg.TimeTick())
 		}
 		res = append(res, msg)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
@@ -157,14 +158,15 @@ func TestScannerAdaptorCatchupDelivery(t *testing.T) {
 				require.NoError(t, err)
 				return persistRecoveryTestMessage(t, log, message.NewMutableMessageBeforeAppend(data, map[string]string{}))
 			}
-			var original message.ImmutableMessage
+			var original, successful message.ImmutableMessage
 			if tc.legacy {
 				original = legacyInsert(1)
 				legacyInsert(2)
 			} else {
 				original = insert(110)
+				successful = original
 				if tc.duplicate {
-					insert(110)
+					successful = insert(110)
 				}
 			}
 			// StartFrom is inclusive. Both reopens replay the original insert and its confirmation.
@@ -226,7 +228,7 @@ func TestScannerAdaptorCatchupDelivery(t *testing.T) {
 				require.ElementsMatch(t, []string{"2", "3"}, ids[1:3])
 			} else {
 				require.Equal(t, []uint64{100, 110, 120, 130, 140}, ticks)
-				require.Equal(t, []string{"1", "2", confirmed.MessageID().Marshal(), next.MessageID().Marshal(), last.MessageID().Marshal()}, ids)
+				require.Equal(t, []string{"1", successful.MessageID().Marshal(), confirmed.MessageID().Marshal(), next.MessageID().Marshal(), last.MessageID().Marshal()}, ids)
 			}
 			drops := metrics.WALIdempotencyReaderDedupDropTotal.WithLabelValues(paramtable.GetStringNodeID(), reader.Channel().Name, metrics.WALScannerModelCatchup)
 			if tc.duplicate {
@@ -236,6 +238,58 @@ func TestScannerAdaptorCatchupDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScannerAdaptorDumpMessagesResumeAfterPhysicalRetry(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	log := newRecoveryTestWAL(t)
+	start := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(100, nil, 0, true))
+	insert := func(tt uint64) message.ImmutableMessage {
+		return persistRecoveryTestMessage(t, log, message.NewInsertMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).
+			MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(start.MessageID()))
+	}
+	insert(110) // X1 persisted, but its acknowledgment was lost.
+	x2 := insert(110)
+	confirmed := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(120, x2.MessageID(), 0, true))
+
+	// Only the acknowledged retry reaches the live reader.
+	buf := wab.NewWriteAheadBuffer(log.Channel().Name, mlog.With(), 1<<20, time.Minute, start)
+	defer buf.Close()
+	buf.Append([]message.ImmutableMessage{x2}, confirmed)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reader, err := buf.ReadFromExclusiveTimeTick(ctx, start.TimeTick())
+	require.NoError(t, err)
+	checkpoint, err := reader.Next(ctx)
+	require.NoError(t, err)
+	require.True(t, checkpoint.MessageID().EQ(x2.MessageID()))
+
+	y := insert(130)
+	persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(140, y.MessageID(), 0, true))
+	// Strict DumpMessages resume reads inclusively from LastConfirmedMessageID,
+	// skips internal ticks and continues after the exact saved physical ID.
+	scan := metricsutil.NewScanMetrics(log.Channel())
+	defer scan.Close()
+	scanner := newRecoveryScannerAdaptor(log, checkpoint.LastConfirmedMessageID(), scan.NewScannerMetrics())
+	defer scanner.Close()
+	requireScannerTimeTicks(t, scanner, 100)
+	nextID := func() message.MessageID {
+		t.Helper()
+		select {
+		case msg, ok := <-scanner.Chan():
+			require.True(t, ok)
+			require.Equal(t, message.MessageTypeInsert, msg.MessageType())
+			return msg.MessageID()
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for insert")
+			return nil
+		}
+	}
+	require.Equal(t, checkpoint.MessageID(), nextID())
+	requireScannerTimeTicks(t, scanner, 120)
+	require.Equal(t, y.MessageID(), nextID())
 }
 
 // interruptAfter returns the real WAL prefix through end, followed by a read error.
