@@ -70,21 +70,21 @@ func (o *MapOp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorResu
 	if o.function == nil {
 		return nil, merr.WrapErrServiceInternal("map_op: function is nil")
 	}
-	inputs, err := o.ReadInputColumns("map_op", input)
+	inputs, err := o.ReadExprInputs("map_op", input)
 	if err != nil {
 		return nil, err
 	}
 	outputs, err := o.function.Execute(ctx, inputs)
 	if err != nil {
-		releaseMapOutputs(outputs)
+		releaseChunkedColumns(outputs)
 		return nil, err
 	}
 	if len(outputs) != len(o.outputs) {
-		releaseMapOutputs(outputs)
+		releaseChunkedColumns(outputs)
 		return nil, merr.WrapErrFunctionFailedMsg("map_op: function returned %d outputs, expected %d", len(outputs), len(o.outputs))
 	}
 	if err := normalizeMapScoreOutput(ctx, o.outputs, outputs); err != nil {
-		releaseMapOutputs(outputs)
+		releaseChunkedColumns(outputs)
 		return nil, err
 	}
 	result := &OperatorResult{Columns: make([]NamedColumn, len(outputs))}
@@ -153,14 +153,6 @@ func castMapScoreToFloat32(ctx *types.FuncContext, output *arrow.Chunked) (*arro
 	return arrow.NewChunked(arrow.PrimitiveTypes.Float32, chunks), nil
 }
 
-func releaseMapOutputs(outputs []*arrow.Chunked) {
-	for _, output := range outputs {
-		if output != nil {
-			output.Release()
-		}
-	}
-}
-
 func (o *MapOp) String() string {
 	if o.function != nil {
 		return fmt.Sprintf("Map(%s)", o.function.Name())
@@ -181,10 +173,7 @@ func NewMapOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBuil
 	if err != nil {
 		return nil, merr.Wrap(err, "map function")
 	}
-	inputs := append([]string(nil), repr.Inputs...)
-	if provider, ok := fn.(types.FunctionInternalInputs); ok {
-		inputs = append(inputs, provider.InternalInputs()...)
-	}
+	inputs, internalInputs := bindExprInputs(fn, repr.Inputs)
 	if len(inputs) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("map operator requires inputs")
 	}
@@ -194,5 +183,10 @@ func NewMapOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBuil
 	if outputTypes := fn.OutputDataTypes(); outputTypes != nil && len(repr.Outputs) != len(outputTypes) {
 		return nil, merr.WrapErrParameterInvalidMsg("map output columns count %d does not match function output count %d", len(repr.Outputs), len(outputTypes))
 	}
-	return NewMapOp(fn, inputs, repr.Outputs)
+	op, err := NewMapOp(fn, inputs, repr.Outputs)
+	if err != nil {
+		return nil, err
+	}
+	op.setExprArgs(repr.Function.Args, internalInputs)
+	return op, nil
 }

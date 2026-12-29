@@ -986,6 +986,8 @@ def create_udf(context):
             pytest.param({"unexpected": True}, ("ts",), "unknown parameter", id="unknown_parameter"),
             pytest.param({}, (), "at least one input", id="no_inputs"),
             pytest.param({}, (1,), "literal", id="literal_input"),
+            pytest.param({}, ("ts", 1), "literal expr arg[1] is not supported", id="mixed_column_and_literal"),
+            pytest.param({}, (0.5, "ts"), "literal expr arg[0] is not supported", id="mixed_literal_and_column"),
         ],
     )
     def test_pyudf_invalid_expression_is_rejected(self, tmp_path, minio_host, minio_bucket, params, arguments, message):
