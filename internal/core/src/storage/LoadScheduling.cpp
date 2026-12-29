@@ -346,6 +346,22 @@ class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
               threads, std::make_unique<LoadTaskQueue>(), std::move(factory)) {
     }
 
+    void
+    ResizeFixed(size_t count) {
+        if (count <= numThreads()) {
+            setNumThreads(count);
+            return;
+        }
+        // Folly setNumThreads only raises the maximum. A later submitter
+        // could then spawn a worker with its own nice value. Grow under
+        // Folly's lock and publish the new limit only after startup succeeds.
+        std::unique_lock lock(threadListLock_);
+        addThreads(count - numThreads());
+        activeThreads_.store(count);
+        minThreads_.store(count);
+        maxThreads_.store(count);
+    }
+
     std::shared_ptr<LoadTaskGroup>
     GetGroup(LoadSchedulingKey key) {
         return static_cast<LoadTaskQueue*>(getTaskQueue())->GetGroup(key);
@@ -359,6 +375,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory) {
     return std::make_unique<PriorityThreadPoolExecutor>(
         threads, std::move(thread_factory));
+}
+
+void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count) {
+    dynamic_cast<PriorityThreadPoolExecutor&>(executor).ResizeFixed(count);
 }
 
 LoadSchedulingKey
