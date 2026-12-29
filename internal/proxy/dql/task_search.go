@@ -767,7 +767,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			}
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
-			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			if allFieldIDs.Len() > 0 {
+				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
@@ -1106,7 +1108,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
-		allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		if allFieldIDs.Len() > 0 {
+			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
 		// Merge highlight dynamic fields into plan.DynamicFields
@@ -1564,21 +1568,35 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 
 	primaryFieldSchema, _ := t.schema.GetPkField()
 	if t.userRequestedPkFieldExplicitly {
-		t.result.Results.OutputFields = append(t.result.Results.OutputFields, primaryFieldSchema.GetName())
+		hadOtherFields := len(t.result.Results.FieldsData) > 0
 		var scalars *schemapb.ScalarField
+		var pkPayloadSize int64
 		if primaryFieldSchema.GetDataType() == schemapb.DataType_Int64 {
+			longData := t.result.Results.Ids.GetIntId()
+			pkPayloadSize = int64(len(longData.GetData())) * 8
 			scalars = &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_LongData{
-					LongData: t.result.Results.Ids.GetIntId(),
+					LongData: longData,
 				},
 			}
 		} else {
+			strData := t.result.Results.Ids.GetStrId()
+			for _, s := range strData.GetData() {
+				pkPayloadSize += int64(len(s))
+			}
 			scalars = &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_StringData{
-					StringData: t.result.Results.Ids.GetStrId(),
+					StringData: strData,
 				},
 			}
 		}
+		if !hadOtherFields {
+			maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+			if pkPayloadSize > maxOutputSize {
+				return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
+		}
+		t.result.Results.OutputFields = append(t.result.Results.OutputFields, primaryFieldSchema.GetName())
 		pkFieldData := &schemapb.FieldData{
 			FieldName: primaryFieldSchema.GetName(),
 			FieldId:   primaryFieldSchema.GetFieldID(),
