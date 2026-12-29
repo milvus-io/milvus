@@ -12,8 +12,7 @@ does not participate in the global checkpoint protocol.
 > Status: implemented for SN query resource preparation in this branch.
 > `VChannelRecoveryModule` captures the view and installs a shared QueryRuntime;
 > GrowingRuntime performs bounded Delete replay through the local Summary-backed
-> TransformLog stream. This does not enable QN remote subscriptions or replace
-> the existing WAL L0 materializer.
+> TransformLog stream. L0 materialization independently reads the same Summary.
 
 ## 1. Ownership
 

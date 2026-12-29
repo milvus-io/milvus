@@ -17,6 +17,7 @@
 package moduleapi
 
 import (
+	"math"
 	"sync"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 
 func TestFlushBarrierScopesAndReplay(t *testing.T) {
 	var absent *FlushBarrier
+	require.Equal(t, uint64(math.MaxUint64), absent.AllowedUpperBound("v1"))
 	absent.BlockAfter("v1", 1, 10)
 	absent.BlockPChannelAfter(1, 10)
 	absent.Release("v1", 1)
@@ -40,6 +42,8 @@ func TestFlushBarrierScopesAndReplay(t *testing.T) {
 	require.True(t, b.Allows("", 100))
 	b.BlockPChannelAfter(1, 30)
 	b.BlockAfter("", 2, 40)
+	require.Equal(t, uint64(10), b.AllowedUpperBound("v1"))
+	require.Equal(t, uint64(30), b.AllowedUpperBound("v2"))
 	require.True(t, b.Allows("v2", 30))
 	require.False(t, b.Allows("v2", 31))
 	b.Release("v1", 1)

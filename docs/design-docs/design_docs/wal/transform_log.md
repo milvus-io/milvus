@@ -13,16 +13,15 @@ QN buffer and segment application are implemented in `querynodev2/transformlogbu
 
 TransformLog is a read-only subscription adaptor over
 [WALSummary](summary.md#54-transform-read-contract). It owns no record storage and does not materialize L0. Summary observation
-forwards immutable Transform events without retaining WAL acknowledgement handles. The current WAL L0
-materializer retains WAL handles independently; the retained Summary-based L0
-consumer is not enabled by this adaptor. See [L0 Materializer](l0_materializer.md).
+forwards immutable Transform events without retaining WAL acknowledgement handles. The [L0 materializer](summary_l0_materializer.md)
+reads the same Summary independently of this adaptor.
 The former `vchannel/transformlog` storage package has been removed.
 
 ## 1. Ownership
 
 ```text
 WALSummary (one store per PChannel)
-  +-- Summary L0 consumer               [retained, not wired]
+  +-- Summary L0 consumer               [bounded reads]
   +-- TransformLog subscription adaptor
         +-- local SN bounded replay     [implemented]
         +-- remote subscriptions        [implemented]
@@ -393,9 +392,8 @@ oldest retained DataViews, including versions referenced by local SN and remote
 QN QueryViews and versions awaiting durable deletion. Returned entries update
 only their own channels; omitted channels keep their local pins. Failed RPCs
 postpone GC. Whole PChannel chunks are retired only as a continuous prefix,
-checking each Transform section against its own VChannel frontier. The active
-L0 consumer holds WAL handles, so durable materialization is not an additional
-Summary GC gate. Its WAL checkpoint and L0 publication ordering remain required.
+checking each Transform section against its own VChannel frontier. Each section
+also requires the durable L0 materialization cursor to cover its end.
 See [Summary retention](summary.md#4-retention-gc) for the shared-store contract
 and [WAL input view](streamingnode_vchannel_wal_view.md) for snapshot handoff.
 

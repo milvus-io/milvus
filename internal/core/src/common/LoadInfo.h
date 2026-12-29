@@ -27,7 +27,6 @@
 struct FieldLoadPolicy {
     bool enable_mmap{false};
     bool mmap_populate{false};
-    bool mmap_writeback{false};
     std::string mmap_dir_path;
     std::string warmup_policy;
     std::string timestamp_warmup_policy;
