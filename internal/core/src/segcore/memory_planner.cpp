@@ -280,7 +280,9 @@ TryReadGrowingRowGroups(
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,
-    const std::function<void(size_t, const arrow::Table&)>& consume) {
+    const std::function<void(size_t,
+                             const arrow::Table&,
+                             const folly::CancellationToken&)>& consume) {
     if (!storage::LoadAsyncReadEnabled() || files.size() < 2) {
         return false;
     }
@@ -329,7 +331,7 @@ TryReadGrowingRowGroups(
         }
         storage::ThrowIfCancelled(token, operation);
         // The Arrow buffers must be destroyed before releasing admission.
-        consume(index, *tables.ValueOrDie().front());
+        consume(index, *tables.ValueOrDie().front(), token);
     };
     auto tasks = files | std::views::transform(read);
     RunGrowingFileTasks(std::move(tasks), priority, ctx);

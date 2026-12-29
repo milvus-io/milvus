@@ -97,6 +97,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
@@ -2625,10 +2626,15 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                                          id_,
                                                          column_group_id.get());
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
+        static const std::string operation =
+            "SegmentGrowingImpl::load_column_group_data_internal()";
         std::mutex scratch_mutex;
-        auto convert = [&](const arrow::Table& table, auto&& append) {
+        auto convert = [&](const arrow::Table& table,
+                           const folly::CancellationToken& token,
+                           auto&& append) {
             size_t batch_num_rows = table.num_rows();
             for (int i = 0; i < table.schema()->num_fields(); ++i) {
+                storage::ThrowIfCancelled(token, operation);
                 AssertInfo(
                     table.schema()->field(i)->metadata()->Contains(
                         milvus_storage::ARROW_FIELD_ID_KEY),
@@ -2667,10 +2673,10 @@ SegmentGrowingImpl::load_column_group_data_internal(
                         : std::nullopt);
                 // Bound temporary decoded buffers to one column per group.
                 if (IsArrayDataType(data_type) ||
-                    IsGeometryDataType(data_type) ||
                     IsSparseFloatVectorDataType(data_type) ||
                     data_type == DataType::BOOL) {
                     std::lock_guard lock(scratch_mutex);
+                    storage::ThrowIfCancelled(token, operation);
                     field_data->FillFieldData(table.column(i));
                 } else {
                     field_data->FillFieldData(table.column(i));
@@ -2688,14 +2694,17 @@ SegmentGrowingImpl::load_column_group_data_internal(
         std::mutex merge_mutex;
         size_t next = 0;
         std::unordered_map<size_t, Columns> pending;
-        auto consume = [&](size_t index, const arrow::Table& table) {
+        auto consume = [&](size_t index,
+                           const arrow::Table& table,
+                           const folly::CancellationToken& token) {
             Columns columns;
             columns.reserve(table.num_columns());
-            convert(table, [&](FieldId id, FieldDataPtr data) {
+            convert(table, token, [&](FieldId id, FieldDataPtr data) {
                 columns.emplace_back(id, std::move(data));
             });
 
             std::lock_guard lock(merge_mutex);
+            storage::ThrowIfCancelled(token, operation);
             if (index != next) {
                 pending.emplace(index, std::move(columns));
                 return;
@@ -2779,14 +2788,13 @@ SegmentGrowingImpl::load_column_group_data_internal(
 
             std::shared_ptr<milvus::ArrowDataWrapper> r;
 
+            const auto token = op_ctx ? op_ctx->cancellation_token
+                                      : folly::CancellationToken{};
             while (column_group_info.arrow_reader_channel->pop(r)) {
                 CheckCancellation(
-                    op_ctx,
-                    id_,
-                    column_group_id.get(),
-                    "SegmentGrowingImpl::load_column_group_data_internal()");
+                    op_ctx, id_, column_group_id.get(), operation);
                 for (const auto& table_info : r->arrow_tables) {
-                    convert(*table_info.table, append);
+                    convert(*table_info.table, token, append);
                 }
             }
             // The loop consumed the close marker, even if the producer failed.

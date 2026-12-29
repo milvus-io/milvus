@@ -393,7 +393,9 @@ TEST_F(GrowingFooterTest, ReadsSmallFilesConcurrentlyWithinBudget) {
             second.set_value();
         }
     };
-    auto consume = [&](size_t index, const arrow::Table& table) {
+    auto consume = [&](size_t index,
+                       const arrow::Table& table,
+                       const folly::CancellationToken&) {
         EXPECT_EQ(table.num_rows(), 6);
         ++seen[index];
     };
@@ -435,10 +437,11 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
     folly::CancellationSource cancel;
     OpContext ctx(cancel.getToken());
     std::atomic<int> converted{0};
-    auto consume = [&](size_t, const arrow::Table&) {
-        ++converted;
-        cancel.requestCancellation();
-    };
+    auto consume =
+        [&](size_t, const arrow::Table&, const folly::CancellationToken&) {
+            ++converted;
+            cancel.requestCancellation();
+        };
     small->counts->fail_reads = true;
     try {
         TryReadGrowingRowGroups(keys, files, priority, &ctx, consume);
@@ -468,9 +471,10 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
 TEST_F(GrowingFooterTest, RowGroupFallbackDoesNotReadData) {
     auto files =
         PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100);
-    auto unexpected = [](size_t, const arrow::Table&) {
-        FAIL() << "unexpected row group";
-    };
+    auto unexpected =
+        [](size_t, const arrow::Table&, const folly::CancellationToken&) {
+            FAIL() << "unexpected row group";
+        };
     EXPECT_FALSE(
         TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected));
     EXPECT_EQ(fs->counts->data_reads, 0);
