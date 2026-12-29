@@ -47,6 +47,7 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -698,6 +699,7 @@ EstimateVortexFiles(const SegmentLoadInfo& target,
 }
 
 struct Projection {
+    bool dax_parquet{false};
     std::optional<VortexFiles> vortex_files;
     std::vector<const proto::segcore::FieldBinlog*> descriptors;
     // Reuse membership collected during field-keyed fallback for both charges.
@@ -1065,6 +1067,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 vortex = true;
                 persistent_bytes = resident =
                     found->second.vortex_files->EstimateBytes(bytes);
+            } else if (found != projection_sources->end() &&
+                       found->second.dax_parquet && mmap) {
+                // Only a prepared ordinary DAX projection can omit local disk.
+                // Keep read/decode scratch and leave shared descriptors
+                // available for any file-backed sibling projection.
+                persistent_bytes = 0;
             } else if (found != projection_sources->end()) {
                 persistent_bytes = resident = 0;
                 for (const auto* source : found->second.descriptors) {
@@ -1664,7 +1672,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     auto add_projection = [&](std::optional<int> group_id,
                               std::span<const FieldId> ids,
                               std::optional<VortexFiles> vortex_files =
-                                  std::nullopt) {
+                                  std::nullopt,
+                              bool dax_parquet = false) {
         const auto found =
             group_id ? groups_by_id.find(*group_id) : groups_by_id.end();
         const proto::segcore::FieldBinlog* source =
@@ -1694,6 +1703,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         }
         Projection projection;
         projection.vortex_files = vortex_files;
+        projection.dax_parquet = dax_parquet;
         auto& descriptors = projection.descriptors;
         if (source) {
             source = &sized_descriptor(*source);
@@ -1805,12 +1815,21 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             group->add_child_fields(id.get());
         }
     };
+    const auto manifest = target.GetCachedColumnGroups();
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
             const auto files = EstimateVortexFiles(
                 target, diff, entry, proxy_bytes, coverage_scratch);
             if (!entry.defer_payload) {
-                add_projection(entry.group_id, entry.field_ids, files);
+                // Keep conservative estimates for Vortex raw fallback and
+                // incomplete metadata. Never reopen a manifest for admission.
+                const auto id = static_cast<size_t>(entry.group_id);
+                const bool dax_parquet =
+                    entry.policy.dax_arena && manifest &&
+                    id < manifest->size() && manifest->at(id) &&
+                    manifest->at(id)->format == LOON_FORMAT_PARQUET;
+                add_projection(
+                    entry.group_id, entry.field_ids, files, dax_parquet);
             }
         }
     };

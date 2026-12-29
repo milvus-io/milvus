@@ -42,6 +42,10 @@
 
 #include "segcore/SealedFieldLayout.h"
 
+namespace milvus::storage {
+class DaxArena;
+}
+
 namespace milvus::segcore {
 
 struct PublishedSegmentState;
@@ -141,6 +145,8 @@ struct ColumnGroupLoadPolicy {
     bool lazy_materialization{false};
     // Source in the generation checked by ExecuteLoadPlan, not a retained pin.
     std::optional<RetainedVortexSource> reuse_vortex{};
+    // Admission and execution must agree on the backing of this projection.
+    std::shared_ptr<storage::DaxArena> dax_arena{};
 };
 struct ColumnGroupLoadAction {
     int group_id;

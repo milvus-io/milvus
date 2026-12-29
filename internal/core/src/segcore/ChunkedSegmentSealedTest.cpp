@@ -100,6 +100,7 @@
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/DaxArenaTestPeer.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
@@ -2272,6 +2273,89 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     EXPECT_NE(next_groups, groups);
     EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
               groups);
+}
+
+TEST(test_chunk_segment, DaxManifestAdmissionUsesPreparedBacking) {
+    auto arena = storage::DaxArenaTestPeer::Create(4096);
+    auto previous = storage::DaxArenaTestPeer::ExchangeGlobal(arena);
+    auto restore = folly::makeGuard([&] {
+        storage::DaxArenaTestPeer::ExchangeGlobal(std::move(previous));
+    });
+    for (const bool external : {false, true}) {
+        SCOPED_TRACE(external);
+        proto::schema::CollectionSchema definition;
+        auto* pk = definition.add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("pk");
+        pk->set_data_type(proto::schema::Int64);
+        pk->set_is_primary_key(true);
+        auto* field = definition.add_fields();
+        field->set_fieldid(101);
+        field->set_name("value");
+        field->set_data_type(proto::schema::Int64);
+        auto* mmap = definition.add_properties();
+        mmap->set_key(MMAP_ENABLED_KEY);
+        mmap->set_value("true");
+        auto* warmup = field->add_type_params();
+        warmup->set_key(WARMUP_KEY);
+        warmup->set_value("disable");
+        if (external) {
+            definition.set_external_source("s3://bucket/data");
+            definition.set_external_spec(R"({"format":"parquet"})");
+            field->set_external_field("source_value");
+        }
+        auto schema = Schema::ParseFrom(definition);
+        auto layout = std::make_shared<const segcore::SealedFieldLayout>(
+            schema, segcore::LoadScope::FromLegacySchema(*schema));
+        auto segment = segcore::CreateSealedSegment(schema);
+        auto* sealed =
+            dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        proto::segcore::SegmentLoadInfo info;
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path("manifest");
+        info.set_num_of_rows(10);
+        auto* sample = info.add_estimate_column_groups();
+        sample->set_fieldid(0);
+        sample->add_child_fields(101);
+        sample->add_binlogs()->set_memory_size(4096);
+        auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+        group->format = LOON_FORMAT_PARQUET;
+        group->columns = {external ? "source_value" : "101"};
+        groups->push_back(group);
+        segcore::SegmentLoadInfo target(info, layout);
+        target.SetCachedManifestMetadata({groups, {}});
+        segcore::LoadDiff diff;
+        diff.load_external_manifest = external;
+        if (!external) {
+            diff.column_groups_to_lazyload.push_back({0, {FieldId(101)}});
+        }
+        const auto prepared =
+            sealed->TestPrepareLoadActions(target, diff, layout);
+        ASSERT_EQ(prepared.column_groups_to_lazyload.size(), 1);
+        const auto& action = prepared.column_groups_to_lazyload.front();
+        EXPECT_EQ(action.policy.dax_arena, arena);
+        EXPECT_EQ(action.policy.fields.warmup_policy, "sync");
+        EXPECT_FALSE(action.policy.lazy_materialization);
+        EXPECT_FALSE(action.defer_payload);
+        const auto estimate = segcore::EstimateLoadDiffResources(
+            target, prepared, layout, {1, 1, 1, 2});
+        EXPECT_EQ(estimate.profile.added_usage.disk_bytes, external ? 4096 : 0);
+        EXPECT_EQ(estimate.profile.private_overhead.disk_bytes, 0);
+        if (external) {
+            EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 4096);
+        } else {
+            // A Vortex file using the raw loader keeps its disk estimate.
+            group->format = LOON_FORMAT_VORTEX;
+            auto replacement =
+                sealed->TestPrepareLoadActions(target, diff, layout);
+            const auto fallback =
+                segcore::EstimateLoadDiffResources(target, replacement, layout);
+            EXPECT_EQ(fallback.profile.added_usage.disk_bytes, 4096);
+        }
+        EXPECT_EQ(arena->ReservedBytes(), 0);
+    }
 }
 
 TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {

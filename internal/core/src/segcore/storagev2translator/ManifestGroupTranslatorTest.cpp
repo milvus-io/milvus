@@ -54,6 +54,7 @@
 #include "storage/ThreadPools.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/DaxArenaTestPeer.h"
 #include "test_utils/ManifestTestUtil.h"
 
 using namespace milvus;
@@ -344,7 +345,10 @@ class ManifestGroupTranslatorTest : public ::testing::TestWithParam<bool> {
                    bool use_mmap,
                    bool enable_async_load = false,
                    std::shared_ptr<milvus_storage::api::ChunkReader>
-                       chunk_reader = nullptr) {
+                       chunk_reader = nullptr,
+                   std::shared_ptr<storage::DaxArena> dax_arena = nullptr,
+                   const std::string& warmup_policy = "",
+                   bool eager_load = true) {
         if (chunk_reader == nullptr) {
             chunk_reader = test_data_->CreateChunkReader(cg_index);
         }
@@ -363,14 +367,16 @@ class ManifestGroupTranslatorTest : public ::testing::TestWithParam<bool> {
             mmap_dir_,
             field_metas.size(),
             milvus::proto::common::LoadPriority::LOW,
-            /*eager_load=*/true,
-            /*warmup_policy=*/"",
+            eager_load,
+            warmup_policy,
             /*cache_key_suffix=*/"",
             /*fallback_bytes_per_row=*/0,
             /*shard=*/"",
             /*column_size_estimate=*/std::nullopt,
             /*writeback_mode=*/MmapChunkWritebackMode::Disabled,
-            /*enable_async_load=*/enable_async_load);
+            /*enable_async_load=*/enable_async_load,
+            OrdinaryStructProjections{},
+            std::move(dax_arena));
     }
 
     SchemaPtr schema_;
@@ -382,6 +388,89 @@ class ManifestGroupTranslatorTest : public ::testing::TestWithParam<bool> {
     int64_t per_batch_ = 1000;
     int64_t dim_ = 128;
 };
+
+// Exercise both existing I/O pipelines while selecting the DAX target.
+TEST_P(ManifestGroupTranslatorTest, DaxWarmupAndCapacityFailure) {
+    auto arena = storage::DaxArenaTestPeer::Create(32 * 1024 * 1024);
+    auto translator =
+        MakeTranslator(0, true, GetParam(), nullptr, arena, "sync");
+    const auto count = translator->num_cells();
+    auto group = std::make_unique<ChunkedColumnGroup>(std::move(translator));
+    EXPECT_GT(arena->ReservedBytes(), 0);
+    const auto fields = test_data_->GetFieldMetas(0);
+    auto file_translator = MakeTranslator(0, true, GetParam());
+    for (size_t cid = 0; cid < count; ++cid) {
+        auto actual = group->GetGroupChunk(nullptr, cid);
+        auto expected = file_translator->get_cells(
+            nullptr, {static_cast<cachinglayer::cid_t>(cid)});
+        ASSERT_EQ(expected.size(), 1);
+        for (const auto& [field_id, meta] : fields) {
+            auto a = actual.get()->GetChunk(field_id);
+            auto b = expected.front().second->GetChunk(field_id);
+            ASSERT_EQ(a->Size(), b->Size());
+            EXPECT_EQ(memcmp(a->Data(), b->Data(), a->Size()), 0);
+            EXPECT_TRUE(storage::DaxArenaTestPeer::Contains(
+                arena, a->Data(), a->Size()));
+        }
+    }
+    group.reset();
+    EXPECT_EQ(arena->ReservedBytes(), 0);
+
+    auto small = storage::DaxArenaTestPeer::Create(8192);
+    auto existing = small->Allocate(4096);
+    memset(existing->Data(), 0x21, existing->Size());
+    auto failing =
+        MakeTranslator(0, true, GetParam(), nullptr, small, "disable", false);
+    try {
+        ChunkedColumnGroup failed(std::move(failing));
+        FAIL() << "DAX exhaustion must fail synchronous load";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), InsufficientResource);
+    }
+    EXPECT_EQ(small->ReservedBytes(), 4096);
+    for (size_t i = 0; i < existing->Size(); ++i) {
+        ASSERT_EQ(existing->Data()[i], 0x21);
+    }
+    existing.reset();
+    EXPECT_EQ(small->ReservedBytes(), 0);
+    // Failure has not poisoned the cache manager or the arena.
+    EXPECT_NO_THROW(ChunkedColumnGroup(
+        MakeTranslator(0, true, GetParam(), nullptr, arena, "sync")));
+    EXPECT_EQ(arena->ReservedBytes(), 0);
+}
+
+TEST_P(ManifestGroupTranslatorTest,
+       DaxForcesSyncWarmupAndCancellationReleasesSpace) {
+    auto arena = storage::DaxArenaTestPeer::Create(32 * 1024 * 1024);
+    for (const auto& policy : {"", "sync", "async", "disable"}) {
+        for (const bool eager_load : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "policy=" << policy << ", eager=" << eager_load);
+            {
+                auto translator = MakeTranslator(
+                    0, true, GetParam(), nullptr, arena, policy, eager_load);
+                std::vector<cachinglayer::cid_t> cids(translator->num_cells());
+                std::iota(cids.begin(), cids.end(), 0);
+                ChunkedColumnGroup group(std::move(translator));
+                EXPECT_TRUE(group.CellsLoaded(cids));
+                EXPECT_GT(arena->ReservedBytes(), 0);
+            }
+            EXPECT_EQ(arena->ReservedBytes(), 0);
+        }
+    }
+    ChunkedColumnGroup file_group(
+        MakeTranslator(0, true, GetParam(), nullptr, nullptr, "disable"));
+    EXPECT_FALSE(file_group.CellsLoaded({0}));
+    EXPECT_THROW(MakeTranslator(0, false, GetParam(), nullptr, arena, "sync"),
+                 SegcoreError);
+    auto translator =
+        MakeTranslator(0, true, GetParam(), nullptr, arena, "sync");
+    folly::CancellationSource cancellation;
+    cancellation.requestCancellation();
+    OpContext ctx(cancellation.getToken());
+    EXPECT_THROW(translator->get_cells(&ctx, {0}), SegcoreError);
+    EXPECT_EQ(arena->ReservedBytes(), 0);
+}
 
 // Test the scalar column group (cg 0): num_cells, cell_id_of, key,
 // estimated_byte_size, get_cells, ChunkedColumnGroup integration, mmap files.
