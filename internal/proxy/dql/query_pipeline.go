@@ -70,6 +70,10 @@ const (
 // GROUP BY + ORDER BY:
 //
 //	input -> [reduce_by_groups(raw)] -> [order] -> [slice] -> [agg_remap] -> output
+//
+// Percentiles, or ORDER BY an aggregate (merge, select the page, finalize):
+//
+//	input -> [reduce_by_groups] -> output
 type QueryPipeline struct {
 	pipeline       *queryutil.Pipeline
 	schema         *schemapb.CollectionSchema
@@ -96,20 +100,25 @@ func NewQueryPipeline(
 	if hasPostProcess && (hasAggregation || hasOrderBy) {
 		return nil, merr.WrapErrServiceInternalMsg("PostProcess requires a plain Query pipeline")
 	}
+	if agg.RequiresSelection(aggregates) {
+		positions, err := queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, nil)
+		if err != nil {
+			return nil, err
+		}
+		order := &groupedAggregateOrder{order: orderByFields, positions: positions}
+		return order.pipeline("proxy-query-percentile", schema, groupByFieldIDs, aggregates, outputMap, limit, offset, rescan)
+	}
 
 	var p *queryutil.Pipeline
 	var err error
 	// Direct reduction validates its own bindings in ReduceAndFinalize.
-	// Check other paths before selection changes the physical column layout.
-	deferred := hasAggregation && agg.RequiresSelection(aggregates)
-	if hasAggregation && outputMap != nil && (deferred || hasOrderBy || limit != typeutil.Unlimited || offset != 0) {
+	// Check other paths before sorting and slicing the physical columns.
+	if hasAggregation && outputMap != nil && (hasOrderBy || limit != typeutil.Unlimited || offset != 0) {
 		if err := outputMap.ValidateLayout(len(groupByFieldIDs), aggregates); err != nil {
 			return nil, err
 		}
 	}
-	if deferred {
-		p, err = buildDeferredPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescan)
-	} else if hasAggregation && hasOrderBy {
+	if hasAggregation && hasOrderBy {
 		p, err = buildGroupByOrderByPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap)
 	} else if hasAggregation {
 		p = buildGroupByPipeline(schema, limit, offset, groupByFieldIDs, aggregates, outputMap)
@@ -127,33 +136,6 @@ func NewQueryPipeline(
 		schema:         schema,
 		outputFieldIDs: outputFieldIDs,
 	}, nil
-}
-
-func buildDeferredPipeline(
-	schema *schemapb.CollectionSchema,
-	limit, offset int64,
-	orderByFields []*orderby.OrderByField,
-	groupByFieldIDs []int64,
-	aggregates []*planpb.Aggregate,
-	outputMap *agg.AggregationFieldMap,
-	rescan agg.AggregateRescan,
-) (*queryutil.Pipeline, error) {
-	var positions []int
-	if len(orderByFields) > 0 {
-		var err error
-		positions, err = queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-	builder := queryutil.NewPipelineBuilder("proxy-query-percentile")
-	builder.Add(
-		queryutil.OpReduceByGroups,
-		in(),
-		out(),
-		newDeferredReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescan),
-	)
-	return builder.Build(), nil
 }
 
 // buildPlainQueryPipeline adds PostProcess after pagination and field completion.
@@ -317,77 +299,6 @@ func newComplementFieldOperator(schema *schemapb.CollectionSchema) queryutil.Ope
 		}
 
 		return []any{result}, nil
-	})
-}
-
-func newDeferredReduceOperator(
-	schema *schemapb.CollectionSchema,
-	limit, offset int64,
-	orderByFields []*orderby.OrderByField,
-	orderPositions []int,
-	groupByFieldIDs []int64,
-	aggregates []*planpb.Aggregate,
-	outputMap *agg.AggregationFieldMap,
-	rescan agg.AggregateRescan,
-) queryutil.Operator {
-	return queryutil.NewLambdaOperator(queryutil.OpReduceByGroups, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
-		results := inputs[0].([]*internalpb.RetrieveResults)
-		reducer := agg.NewGroupAggReducer(groupByFieldIDs, aggregates, -1, schema)
-		partials, err := reducer.DecodeInternalResults(results)
-		if err != nil {
-			return nil, err
-		}
-		reduced, err := reducer.ReduceForFinal(ctx, partials)
-		if err != nil {
-			return nil, err
-		}
-
-		rowCount, err := reduced.GetRowCount()
-		if err != nil {
-			return nil, err
-		}
-		indices := make([]int, rowCount)
-		for index := range indices {
-			indices[index] = index
-		}
-		if len(orderByFields) > 0 {
-			topK := limit
-			if limit > 0 {
-				topK = offset + limit
-			}
-			indices, err = queryutil.SelectTopKRowIndices(
-				ctx,
-				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
-				orderByFields,
-				orderPositions,
-				topK,
-			)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		start := offset
-		if start > int64(len(indices)) {
-			start = int64(len(indices))
-		}
-		end := int64(len(indices))
-		if limit >= 0 && start+limit < end {
-			end = start + limit
-		}
-		selected, err := reduced.SelectRows(indices[int(start):int(end)])
-		if err != nil {
-			return nil, err
-		}
-		rawFields, err := outputMap.FinalizeBatch(ctx, selected, rescan)
-		if err != nil {
-			return nil, err
-		}
-		fields, err := outputMap.Finalize(rawFields)
-		if err != nil {
-			return nil, err
-		}
-		return []any{&internalpb.RetrieveResults{FieldsData: fields}}, nil
 	})
 }
 

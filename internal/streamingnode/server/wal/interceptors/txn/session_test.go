@@ -2,6 +2,7 @@ package txn
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -702,6 +703,137 @@ func newImmutableBeginTxnMessageWithVChannel(vchannel string, txnID int64, timet
 	return message.MustAsImmutableBeginTxnMessageV2(msg)
 }
 
+func TestMixedDeltaCommitAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bodies     []message.MessageType
+		reject     bool
+		deleteRows uint64
+	}{
+		{"upsert_with_delete", []message.MessageType{message.MessageTypeUpsert, message.MessageTypeUpdate}, true, 1},
+		{"update_upsert_with_delete", []message.MessageType{message.MessageTypeUpdate, message.MessageTypeUpsert}, true, 1},
+		{"upsert_insert_only", []message.MessageType{message.MessageTypeUpsert, message.MessageTypeUpdate}, false, 0},
+		{"delete_update", []message.MessageType{message.MessageTypeDelete, message.MessageTypeUpdate}, true, 0},
+		{"update_delete", []message.MessageType{message.MessageTypeUpdate, message.MessageTypeDelete}, true, 0},
+		{"insert_delete_update", []message.MessageType{message.MessageTypeInsert, message.MessageTypeDelete, message.MessageTypeUpdate}, true, 0},
+		{"update_only", []message.MessageType{message.MessageTypeUpdate, message.MessageTypeUpdate}, false, 0},
+		{"delete_only", []message.MessageType{message.MessageTypeDelete, message.MessageTypeDelete}, false, 0},
+		{"partial_upsert", []message.MessageType{message.MessageTypeDelete, message.MessageTypeInsert}, false, 0},
+		{"insert_update", []message.MessageType{message.MessageTypeInsert, message.MessageTypeUpdate}, false, 0},
+	} {
+		for _, legacy := range []bool{false, true} {
+			t.Run(tc.name+"/legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+				metrics := metricsutil.NewTxnMetrics(t.Name())
+				defer metrics.Close()
+				s := newTxnSession("v1", message.TxnContext{TxnID: 1, Keepalive: message.TxnKeepaliveInfinite}, 1, metrics.BeginTxn())
+				defer s.Cleanup()
+				cleaned := 0
+				s.RegisterCleanup(func() { cleaned++ }, 1)
+				for i, typ := range tc.bodies {
+					tt := uint64(i + 2)
+					require.NoError(t, s.AddNewMessage(t.Context(), tt))
+					s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(tt, typ, tc.deleteRows))
+				}
+				require.NoError(t, s.AddNewMessage(t.Context(), 5))
+				s.AddNewMessageFail()
+				count := uint64(len(tc.bodies))
+				if legacy {
+					count = 0
+				}
+				err := s.RequestCommitAndWait(t.Context(), 6, count)
+				if tc.reject {
+					require.ErrorContains(t, err, "both DELETE and UPDATE")
+					require.True(t, status.AsStreamingError(err).IsInvalidArgument())
+					require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+					require.False(t, status.AsStreamingError(err).IsTxnExpired())
+					require.Equal(t, message.TxnStateRollbacked, s.State())
+					require.True(t, s.IsExpiredOrDone(6))
+					require.True(t, status.AsStreamingError(s.AddNewMessage(t.Context(), 7)).IsTxnExpired())
+					require.True(t, status.AsStreamingError(s.RequestCommitAndWait(t.Context(), 7, count)).IsTxnExpired())
+				} else {
+					require.NoError(t, err)
+					require.Zero(t, cleaned)
+					s.CommitDone()
+				}
+				s.Cleanup()
+				require.Equal(t, 1, cleaned)
+			})
+		}
+	}
+}
+
+func TestMixedDeltaCommitWaitsForBodyCompletion(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failed), func(t *testing.T) {
+			metrics := metricsutil.NewTxnMetrics(t.Name())
+			defer metrics.Close()
+			s := newTxnSession("v1", message.TxnContext{TxnID: 1, Keepalive: message.TxnKeepaliveInfinite}, 1, metrics.BeginTxn())
+			defer s.Cleanup()
+			require.NoError(t, s.AddNewMessage(t.Context(), 2))
+			s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(2, message.MessageTypeDelete, 0))
+			require.NoError(t, s.AddNewMessage(t.Context(), 3))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.RequestCommitAndWait(ctx, 4, 0) }()
+			require.Eventually(t, func() bool { return s.State() == message.TxnStateOnCommit }, time.Second, time.Millisecond)
+			select {
+			case err := <-done:
+				t.Fatalf("commit finished before body: %v", err)
+			default:
+			}
+			if failed {
+				s.AddNewMessageFail()
+				require.NoError(t, <-done)
+				s.CommitDone()
+			} else {
+				s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(3, message.MessageTypeUpdate, 0))
+				require.True(t, status.AsStreamingError(<-done).IsInvalidArgument())
+			}
+		})
+	}
+}
+
+func TestRecoveredMixedDeltaCommitAdmission(t *testing.T) {
+	resource.InitForTest(t)
+	for _, tc := range []struct {
+		name        string
+		first       message.MessageType
+		recoverBoth bool
+	}{
+		{"recovered delete and update", message.MessageTypeDelete, true},
+		{"update after recovered upsert", message.MessageTypeUpsert, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			begin := newImmutableBeginTxnMessageWithVChannel("v1", 1, 1, message.TxnKeepaliveInfinite)
+			builder := message.NewImmutableTxnMessageBuilder(begin)
+			builder.Add(newMutableTxnBody(tc.first, 1).WithTxnContext(*begin.TxnContext()).WithTimeTick(2).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(2)))
+			update := newMutableTxnBody(message.MessageTypeUpdate, 0).WithTxnContext(*begin.TxnContext()).WithTimeTick(3).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(3))
+			if tc.recoverBoth {
+				builder.Add(update)
+			}
+			m := NewTxnManager(types.PChannelInfo{Name: "mixed-recovery"}, map[message.TxnID]*message.ImmutableTxnMessageBuilder{1: builder})
+			defer m.Close()
+			session, err := m.GetSessionOfTxn(1)
+			require.NoError(t, err)
+			if !tc.recoverBoth {
+				require.NoError(t, session.AddNewMessage(t.Context(), 3))
+				session.AddNewMessageDoneAndKeepalive(update)
+			}
+			err = session.RequestCommitAndWait(t.Context(), 4, 2)
+			require.True(t, status.AsStreamingError(err).IsInvalidArgument())
+			m.CleanupTxnUntil(5)
+			_, err = m.GetSessionOfTxn(1)
+			require.True(t, status.AsStreamingError(err).IsTxnExpired())
+			select {
+			case <-m.RecoverDone():
+			default:
+				t.Fatal("rejected recovered transaction must release recovery barrier")
+			}
+		})
+	}
+}
+
 func TestManagerRecoversUpsertEffects(t *testing.T) {
 	resource.InitForTest(t)
 	for _, effects := range []bool{false, true} {
@@ -747,16 +879,22 @@ func TestManagerCloseCleansSessionsAndPreservesUncertainCommit(t *testing.T) {
 }
 
 func newTxnBodyMessage(timetick uint64, typ message.MessageType, deleteRows uint64) message.ImmutableMessage {
+	return newMutableTxnBody(typ, deleteRows).WithTimeTick(timetick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+}
+
+func newMutableTxnBody(typ message.MessageType, deleteRows uint64) message.MutableMessage {
 	var body message.MutableMessage
 	switch typ {
 	case message.MessageTypeInsert:
 		body = message.CreateTestEmptyInsertMesage(1, nil)
 	case message.MessageTypeDelete:
 		body = message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(&message.DeleteMessageHeader{}).WithBody(&msgpb.DeleteRequest{}).MustBuildMutable()
+	case message.MessageTypeUpdate:
+		body = message.NewUpdateMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpdateMessageHeader{}).WithBody(&message.UpdateMessageBody{}).MustBuildMutable()
 	case message.MessageTypeUpsert:
 		body = message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{DeleteRows: deleteRows}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
 	default:
 		panic("unsupported transaction test body type")
 	}
-	return body.WithTimeTick(timetick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	return body
 }

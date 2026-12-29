@@ -56,6 +56,8 @@ class EmptyArtifact final : public storage::Artifact {
     explicit EmptyArtifact(int marker = 0) : marker(marker) {
     }
 
+    using storage::Artifact::Serialize;
+
     void
     Serialize(storage::FileSink&) const override {
     }

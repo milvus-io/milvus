@@ -776,17 +776,6 @@ func normalizeSnapshotImportEncryption(sourceSchema *schemapb.CollectionSchema, 
 			sourceEzID,
 		)
 	}
-
-	// StorageV3 stores TEXT values as physical LOB references. Resolving those
-	// references requires milvus-storage SegmentReader, whose current C API
-	// cannot receive Milvus's source key-retriever context. Non-TEXT schemas use
-	// PackedReader, which already accepts that context, so reject only this
-	// unsupported combination instead of rejecting all CMEK snapshot imports.
-	if typeutil.HasTextField(sourceSchema) {
-		return nil, merr.WrapErrOperationNotSupportedMsg(
-			"CMEK-protected snapshot-source import does not support TEXT/LOB fields",
-		)
-	}
 	return options, nil
 }
 

@@ -43,6 +43,9 @@ GetS3CrtQueueSizes();
 CStatus
 InitAzureForceFlatNamespace(bool enabled);
 
+void
+SetMmapWriteback(bool enabled);
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 

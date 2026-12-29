@@ -4,6 +4,7 @@ import (
 	"reflect"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -142,4 +143,7 @@ type AppendResult struct {
 	MessageID              MessageID
 	LastConfirmedMessageID MessageID
 	TimeTick               uint64
+	// Extra is the result that the consumer of the vchannel attached to its
+	// broadcast ack, nil if none.
+	Extra *anypb.Any
 }

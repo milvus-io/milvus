@@ -55,9 +55,7 @@ func (b *interceptorBuilder) Build(param *interceptors.InterceptorBuildParam) in
 		pkDescriptorGetter: pkDescriptorGetter,
 	}
 	if !interceptor.enableCAS {
-		// CAS is disabled: no write-set recovery and no row-lock hook. The lock
-		// interceptor keeps only its shard lifecycle locks, and this
-		// interceptor passes writes through.
+		// Skip write-set recovery and row locks. UPDATE body validation still runs.
 		return interceptor
 	}
 	interceptor.recoverTransactions(param)
@@ -83,6 +81,12 @@ func (i *appendInterceptor) DoAppend(
 	appendOp interceptors.Append,
 ) (message.MessageID, error) {
 	if !i.enableCAS {
+		// With CAS enabled, write-set extraction already validates the same body.
+		if msg.MessageType() == message.MessageTypeUpdate {
+			if _, err := extractUpdatePKs(ctx, msg); err != nil {
+				return nil, err
+			}
+		}
 		return appendOp(ctx, msg)
 	}
 	switch msg.MessageType() {
@@ -184,7 +188,7 @@ func (i *appendInterceptor) appendWrite(
 	}
 
 	if msg.TxnContext() != nil {
-		// Transaction bodies are Insert and Delete, whose PKs are exact.
+		// Transaction write bodies are Insert, Update and Delete, whose PKs are exact.
 		// Collection fences and drops come from exclusive DDL, which is not
 		// transactional and fails every transaction on its vchannel.
 		txnID := msg.TxnContext().TxnID

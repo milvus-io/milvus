@@ -205,7 +205,7 @@ pub fn create_analyzer_by_json(
 }
 
 pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
-    if params.len() == 0 {
+    if params.is_empty() {
         return Ok(standard_analyzer(vec![]));
     }
 
@@ -286,9 +286,8 @@ mod tests {
         use crate::error::TantivyBindingError;
         use serde_json::json;
 
-        let directory = tempfile::tempdir().unwrap();
-        // An absolute storage_name keeps this fixture independent of other
-        // tests changing the global resource_path.
+        // As in the Go file cache, storage_name is relative to resource_path.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         set_options(&json!({"resource_path": "/tmp"}).to_string()).unwrap();
         let resource_dir = directory.path().join("10");
         std::fs::create_dir(&resource_dir).unwrap();
@@ -297,7 +296,7 @@ mod tests {
         let mut info = json!({
             "resource_map": {"dictionary": 10},
             "resource_file_names": {"dictionary": "stop.txt"},
-            "storage_name": directory.path().to_str().unwrap(),
+            "storage_name": directory.path().file_name().unwrap().to_str().unwrap(),
             "validate_resource_names": true
         });
         let params = |file_name: &str| {
@@ -316,15 +315,19 @@ mod tests {
         );
         // Even an existing file must not override the registered filename.
         std::fs::write(resource_dir.join("typo.txt"), "a\n").unwrap();
-        for file_name in ["typo.txt", "missing.txt", "../stop.txt", ""] {
+        // Malformed paths are rejected before the metadata lookup.
+        for (file_name, expected) in [
+            ("typo.txt", "does not match registered filename"),
+            ("missing.txt", "does not match registered filename"),
+            ("../stop.txt", "must be a single filename"),
+            ("", "must be a single filename"),
+        ] {
             let err = super::validate_analyzer(&params(file_name), &info.to_string()).unwrap_err();
             assert!(
                 matches!(&err, TantivyBindingError::InvalidArgument(_)),
                 "{err}"
             );
-            assert!(err
-                .to_string()
-                .contains("does not match registered filename"));
+            assert!(err.to_string().contains(expected), "{file_name}: {err}");
         }
         // A correct reference followed by disappearance is still an I/O error.
         std::fs::remove_file(&file).unwrap();

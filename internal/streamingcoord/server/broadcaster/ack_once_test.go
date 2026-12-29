@@ -97,8 +97,8 @@ func TestGenericBroadcastAckModes(t *testing.T) {
 			}
 			require.False(t, isAllDone(task.task), "both stronger modes disable FastAck")
 			ack := schemaTestAck(msg, "p_1v0", 100)
-			require.NoError(t, task.Ack(t.Context(), ack))
-			require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, "p_vcchan", 101)))
+			require.NoError(t, task.Ack(t.Context(), ack, nil))
+			require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, "p_vcchan", 101), nil))
 			require.True(t, isAllDone(task.task))
 			_, acks := task.BroadcastResult()
 			require.Nil(t, acks["p_vcchan"].AckDataVersion)
@@ -140,7 +140,7 @@ func TestAckOnceShardIODoesNotBlockControlOrDuplicateCancellation(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- task.Ack(ctx, schemaTestAck(msg, "p_1v0", 100)) }()
+	go func() { done <- task.Ack(ctx, schemaTestAck(msg, "p_1v0", 100), nil) }()
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -148,7 +148,7 @@ func TestAckOnceShardIODoesNotBlockControlOrDuplicateCancellation(t *testing.T) 
 	}
 	require.Zero(t, provider.next, "SYNC_UP must not pin a DataView")
 	control := make(chan error, 1)
-	go func() { control <- task.Ack(ctx, schemaTestAck(msg, "p_vcchan", 101)) }()
+	go func() { control <- task.Ack(ctx, schemaTestAck(msg, "p_vcchan", 101), nil) }()
 	select {
 	case err := <-control:
 		require.NoError(t, err)
@@ -157,10 +157,10 @@ func TestAckOnceShardIODoesNotBlockControlOrDuplicateCancellation(t *testing.T) 
 	}
 	duplicateCtx, stop := context.WithCancel(ctx)
 	stop()
-	require.ErrorIs(t, task.Ack(duplicateCtx, schemaTestAck(msg, "p_1v0", 100)), context.Canceled)
+	require.ErrorIs(t, task.Ack(duplicateCtx, schemaTestAck(msg, "p_1v0", 100), nil), context.Canceled)
 	close(release)
 	require.NoError(t, <-done)
-	require.NoError(t, task.Ack(ctx, schemaTestAck(msg, "p_1v0", 100)), "duplicate must not rerun callback")
+	require.NoError(t, task.Ack(ctx, schemaTestAck(msg, "p_1v0", 100), nil), "duplicate must not rerun callback")
 	require.Zero(t, provider.next)
 	require.Zero(t, provider.released)
 	require.NoError(t, task.MarkAckCallbackDone(ctx))
@@ -197,9 +197,9 @@ func TestFailedAckOnceCannotRideAnotherCheckpoint(t *testing.T) {
 		return nil
 	})
 	ack := schemaTestAck(msg, failed, 100)
-	require.ErrorIs(t, task.Ack(t.Context(), ack), merr.ErrServiceNotReady)
+	require.ErrorIs(t, task.Ack(t.Context(), ack, nil), merr.ErrServiceNotReady)
 	for _, channel := range []string{control, other} {
-		require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, channel, 101)))
+		require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, channel, 101), nil))
 	}
 	idx := findIdxOfVChannel(failed, msg.BroadcastHeader().VChannels)
 	require.Zero(t, saved.AckedVchannelBitmap[idx])
@@ -207,8 +207,8 @@ func TestFailedAckOnceCannotRideAnotherCheckpoint(t *testing.T) {
 	require.False(t, task.allAckedClosed)
 	replay := newBroadcastTaskFromProto(saved, newBroadcasterMetrics(), scheduler)
 	replay.SetLogger(mlog.With())
-	require.NoError(t, replay.Ack(t.Context(), schemaTestAck(msg, other, 102)))
-	require.NoError(t, replay.Ack(t.Context(), ack))
+	require.NoError(t, replay.Ack(t.Context(), schemaTestAck(msg, other, 102), nil))
+	require.NoError(t, replay.Ack(t.Context(), ack, nil))
 	require.True(t, replay.allAckedClosed)
 	require.Equal(t, 2, calls[failed])
 	require.Equal(t, 1, calls[other])

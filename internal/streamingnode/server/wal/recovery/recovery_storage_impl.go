@@ -386,7 +386,10 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 		idalloc.NewMAllocator(resource.Resource().IDAllocator()),
 		syncmgr.BrokerMetaWriter(broker.NewCoordBroker(coord, paramtable.GetNodeID()), paramtable.GetNodeID(), retry.Attempts(1)),
 	)
-	// The temporary L0 consumer rebuilds retained Delete handles from WAL replay.
+	// Establish the pre-Summary floor before constructing any L0 reader.
+	if summaryManager != nil {
+		summaryManager.InitLastAcked(r.checkpoint.TimeTick)
+	}
 	config := vchannel.PChannelManagerConfig{
 		InitialObservedTimeTick: r.checkpoint.TimeTick,
 		PChannel:                r.channel.Name,
@@ -402,8 +405,9 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 		),
 		SummaryManager:     summaryManager,
 		L0Materializer:     l0Writer,
+		OnFatal:            r.fatalHandler("L0 materialization stopped"),
 		L0MaterializeRows:  uint64(paramtable.Get().StreamingCfg.FlushL0MaxRowNum.GetAsInt()),
-		L0MaterializeBytes: uint64(paramtable.Get().DataNodeCfg.FlushDeleteBufferBytes.GetAsInt64()),
+		L0MaterializeBytes: uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
 	}
 	if r.queryRetention == nil {
 		config.QueryRuntimeModuleBuilders = []queryresource.QueryRuntimeModuleBuilder{
@@ -423,22 +427,26 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 	if err != nil {
 		return err
 	}
-	manager.Start()
 	r.vchannelManager = manager
 	r.summaryManager = summaryManager
 	r.installCheckpoint(r.checkpoint)
-	// Seed the summary's confirmation frontier from the restored checkpoint so
-	// the frontier never starts behind a checkpoint that was already
-	// persisted; the WAL replay re-observes messages right after.
-	if summaryManager != nil {
-		summaryManager.InitLastAcked(r.checkpoint.TimeTick)
-	}
 	if mgr := resource.Resource().PKIndexManager(); mgr != nil {
 		rec, err := snpkindex.Recover(ctx, mgr, snpkindex.RecoveryParam{
 			PChannelConfig: snpkindex.PChannelConfig{
 				PChannel: r.channel,
 				Seed:     r.checkpoint.TimeTick,
 				OnFatal:  r.fatalHandler("primary key index stopped"),
+				VChannelState: func(vch string) (snpkindex.VChannelState, bool) {
+					st, ok := r.vchannelManager.PKIndexState(vch)
+					if !ok {
+						return snpkindex.VChannelState{}, false
+					}
+					return snpkindex.VChannelState{
+						EverWritten: st.EverWritten,
+						PKIndex:     st.PKIndex,
+						Schema:      st.Schema,
+					}, true
+				},
 			},
 			Metas: vchannels,
 			Sched: r.nodeScheduler,
@@ -448,6 +456,27 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 			return merr.Wrap(err, "recover the primary key index")
 		}
 		r.pkindex = rec
+	} else if err := checkNoActivePKIndexWhenManagerNil(vchannels); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkNoActivePKIndexWhenManagerNil fails WAL open when PKIndexManager is nil
+// while any non-dropped vchannel still carries an active KV primary key index,
+// preventing silent deduplication bypass and WAL checkpoint advancement past
+// uncommitted index writes.
+func checkNoActivePKIndexWhenManagerNil(vchannels map[string]*streamingpb.VChannelMeta) error {
+	for _, vch := range vchannels {
+		if vch.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			continue
+		}
+		if pkIdx := vch.GetCollectionInfo().GetPkIndex(); pkIdx != nil {
+			return merr.WrapErrServiceInternalMsg(
+				"primary key index manager is nil while vchannel %s has active primary key index %d",
+				vch.GetVchannel(), pkIdx.GetIndexId(),
+			)
+		}
 	}
 	return nil
 }
@@ -501,8 +530,13 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		OrphanGCInterval:       paramtable.Get().StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse(),
 		IdempotencyRetention:   idempotencyview.LoadRetentionConfig(),
 		FetchDataViewRetention: r.fetchDataViewRetention,
-		Logger:                 r.Logger(),
-		OnFatal:                r.fatalHandler("WAL summary persistence stopped"),
+		RequestMaterialization: func(vc string, through uint64) {
+			if r.vchannelManager != nil {
+				r.vchannelManager.RequestL0BacklogThrough(vc, through)
+			}
+		},
+		Logger:  r.Logger(),
+		OnFatal: r.fatalHandler("WAL summary persistence stopped"),
 	}), nil
 }
 
@@ -603,7 +637,8 @@ func (r *recoveryStorageImpl) startSummaryWorkers() {
 			}
 			return r.ackTracker.CompletedPoint().TimeTick
 		}
-		r.summaryManager.Run(r.backgroundTaskNotifier.Context(), 0, pressureTarget)
+		maxAge := max(0, paramtable.Get().StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse())
+		r.summaryManager.Run(r.backgroundTaskNotifier.Context(), maxAge, pressureTarget)
 	}()
 }
 
@@ -779,7 +814,7 @@ func (r *recoveryStorageImpl) observeMessage(ctx context.Context, msg message.Im
 		return err
 	}
 	r.updatePChannelControl(msg)
-	r.broadcastAck.Accept(owner)
+	r.broadcastAck.Accept(owner, r.broadcastAckExtraLocked(msg))
 	completed := r.ackTracker.CompletedPoint()
 	r.metrics.ObServeInMemMetrics(completed.TimeTick)
 
@@ -813,7 +848,12 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 	// can request the new materialization boundary.
 	msg := retained.Message()
 	if r.summaryManager != nil {
-		r.summaryManager.ObserveMessage(ctx, msg)
+		if err := r.summaryManager.ObserveForRecovery(ctx, msg); err != nil {
+			if ctx.Err() == nil {
+				retained.IntoPoisoned()
+			}
+			return nil, merr.Wrap(err, "observe WAL summary")
+		}
 	}
 	// Ordinary confirmations are PChannel recovery progress, not VChannel
 	// resource events. Keep Tracker/Summary/PKIndex coverage without a

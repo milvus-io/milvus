@@ -119,16 +119,18 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return err
 	}
 	chunkBytes := int(request.GetStreamChunkBytes())
-	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
+	var sendErr error
+	err = searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes, func(chunk *internalpb.SearchResults) error {
+		sendErr = stream.Send(&viewpb.SearchOnViewStreamResponse{
+			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+		})
+		return sendErr
+	})
+	if sendErr != nil {
+		return sendErr
+	}
 	if err != nil {
 		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
-	}
-	for _, chunk := range chunks {
-		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
-			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
-		}); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -198,16 +200,18 @@ func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnView
 		return err
 	}
 	chunkBytes := int(request.GetStreamChunkBytes())
-	chunks, err := queryreducestream.SplitRetrieveResult(response.GetLegacyResults(), chunkBytes)
+	var sendErr error
+	err = queryreducestream.SplitRetrieveResult(response.GetLegacyResults(), chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		sendErr = stream.Send(&viewpb.QueryOnViewStreamResponse{
+			Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk},
+		})
+		return sendErr
+	})
+	if sendErr != nil {
+		return sendErr
+	}
 	if err != nil {
 		return status.Errorf(codes.Internal, "split QueryOnView result: %v", err)
-	}
-	for _, chunk := range chunks {
-		if err := stream.Send(&viewpb.QueryOnViewStreamResponse{
-			Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk},
-		}); err != nil {
-			return err
-		}
 	}
 	return nil
 }

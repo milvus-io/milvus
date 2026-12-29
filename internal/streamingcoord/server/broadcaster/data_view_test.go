@@ -70,7 +70,7 @@ func TestDataViewSourceAckRecovery(t *testing.T) {
 	idx := findIdxOfVChannel("p_7v0", msg.BroadcastHeader().VChannels)
 	id := schemaTestAck(msg, "p_7v0", 100).MessageID()
 	ack := msg.SplitIntoMutableMessage()[idx].WithTimeTick(100).WithLastConfirmed(id).IntoImmutableMessage(id)
-	require.ErrorIs(t, task.Ack(t.Context(), ack), merr.ErrServiceNotReady)
+	require.ErrorIs(t, task.Ack(t.Context(), ack, nil), merr.ErrServiceNotReady)
 	src := source.source()
 	require.NoError(t, task.attachDataViews(t.Context(), &src))
 	var durable *streamingpb.BroadcastTask
@@ -80,12 +80,12 @@ func TestDataViewSourceAckRecovery(t *testing.T) {
 		return saveErr
 	}).Build()
 	defer patch.UnPatch()
-	require.ErrorIs(t, task.Ack(t.Context(), ack), saveErr)
+	require.ErrorIs(t, task.Ack(t.Context(), ack, nil), saveErr)
 	require.Zero(t, source.released)
 	checkpoint := durable.AckedCheckpoints[findIdxOfVChannel("p_7v0", msg.BroadcastHeader().VChannels)]
 	require.EqualValues(t, 1, checkpoint.GetAckDataVersion().GetCompactVersion())
 	saveErr = nil
-	require.NoError(t, task.Ack(t.Context(), ack))
+	require.NoError(t, task.Ack(t.Context(), ack, nil))
 	require.EqualValues(t, 1, source.next, "uncertain save must not resample Latest")
 	require.Len(t, task.dataViewRefs, 1)
 	// Recover only the persisted task. A missing exact version blocks startup;
@@ -98,7 +98,7 @@ func TestDataViewSourceAckRecovery(t *testing.T) {
 	restarted.failExact = false
 	require.NoError(t, manager.AttachDataViews(t.Context(), restarted.source()))
 	require.EqualValues(t, 1, restarted.exact)
-	require.NoError(t, recovered.Ack(t.Context(), schemaTestAck(msg, "x_vcchan", 101)))
+	require.NoError(t, recovered.Ack(t.Context(), schemaTestAck(msg, "x_vcchan", 101), nil))
 	_, results := recovered.BroadcastResult()
 	require.EqualValues(t, 1, results["p_7v0"].AckDataVersion.CompactVersion)
 	results["p_7v0"].AckDataVersion.CompactVersion++
@@ -129,9 +129,9 @@ func TestDataViewSourceAckRecovery(t *testing.T) {
 	require.NoError(t, replica.attachDataViews(t.Context(), &peerSrc))
 	require.ErrorIs(t, replica.prepareAckOnce(t.Context(), func(context.Context, message.ImmutableMessage) error {
 		return merr.ErrServiceUnavailable
-	}, local), merr.ErrServiceUnavailable)
+	}, ackedMessage{msg: local}), merr.ErrServiceUnavailable)
 	require.EqualValues(t, 1, peer.released, "failed preparation must release its tentative ref")
-	require.NoError(t, replica.Ack(t.Context(), local))
+	require.NoError(t, replica.Ack(t.Context(), local, nil))
 	remote := durable.AckedCheckpoints[findIdxOfVChannel("peer_7v0", peerMessage.BroadcastHeader().VChannels)]
 	require.EqualValues(t, 500, remote.TimeTick)
 	require.EqualValues(t, 22, remote.AckDataVersion.CompactVersion)
@@ -213,7 +213,7 @@ func TestDataViewRefAckAllRetries(t *testing.T) {
 		return nil
 	}).Build().UnPatch()
 	for _, ch := range []string{"p_7v0", "x_vcchan", "q_7v1"} {
-		require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, ch, 100)))
+		require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, ch, 100), nil))
 	}
 	attempts := 0
 	registry.RegisterCreateIndexV2AckCallback(func(_ context.Context, r message.BroadcastResultCreateIndexMessageV2) error {
@@ -312,9 +312,9 @@ func TestBarrierChannelScope(t *testing.T) {
 			source := (&testViewProvider{}).source()
 			require.NoError(t, task.attachDataViews(ctx, &source))
 			ack := schemaTestAck(msg, ch, 100)
-			require.ErrorIs(t, task.Ack(ctx, ack), merr.ErrServiceInternal)
+			require.ErrorIs(t, task.Ack(ctx, ack, nil), merr.ErrServiceInternal)
 			require.Nil(t, task.task.AckedCheckpoints[0])
-			task.copyAndSetAckedCheckpoints(ack)
+			task.copyAndSetAckedCheckpoints(ackedMessage{msg: ack})
 			task.task.AckedCheckpoints[0].AckDataVersion = &viewpb.DataVersion{CompactVersion: 1}
 			replay := newBroadcastTaskFromProto(task.task, newBroadcasterMetrics(), scheduler)
 			require.ErrorIs(t, replay.attachDataViews(ctx, &source), merr.ErrServiceInternal)
@@ -332,7 +332,7 @@ func TestBarrierChannelScope(t *testing.T) {
 		task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
 		task.SetLogger(mlog.With())
 		for _, ch := range msg.BroadcastHeader().VChannels {
-			require.NoError(t, task.Ack(ctx, schemaTestAck(msg, ch, 100)))
+			require.NoError(t, task.Ack(ctx, schemaTestAck(msg, ch, 100), nil))
 		}
 		require.Empty(t, task.dataViewRefs)
 		for _, cp := range task.task.AckedCheckpoints {
@@ -360,7 +360,7 @@ func TestBarrierUsesEachLocalVChannel(t *testing.T) {
 	src := provider.source()
 	require.NoError(t, task.attachDataViews(ctx, &src))
 	for _, ch := range channels {
-		require.NoError(t, task.Ack(ctx, schemaTestAck(msg, ch, 100)))
+		require.NoError(t, task.Ack(ctx, schemaTestAck(msg, ch, 100), nil))
 	}
 	require.Equal(t, []int64{7, 81}, provider.refreshed)
 	task.releaseDataViewRefs()
@@ -393,7 +393,7 @@ func TestLegacyTruncateBarrierRetryAndRecovery(t *testing.T) {
 		MustBuildBroadcast().WithBroadcastID(42)
 	task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
 	legacy := schemaTestAck(msg, old, 100)
-	task.copyAndSetAckedCheckpoints(legacy)
+	task.copyAndSetAckedCheckpoints(ackedMessage{msg: legacy})
 	recovered := newBroadcastTaskFromProto(task.task, newBroadcasterMetrics(), scheduler)
 	recovered.SetLogger(mlog.With())
 	provider := &testViewProvider{}
@@ -402,11 +402,11 @@ func TestLegacyTruncateBarrierRetryAndRecovery(t *testing.T) {
 	callback, err := registry.ResolveMessageAckOnceCallback(ctx, message.MessageTypeTruncateCollectionV2)
 	require.NoError(t, err)
 	require.Nil(t, callback)
-	require.NoError(t, recovered.Ack(ctx, legacy))
+	require.NoError(t, recovered.Ack(ctx, legacy, nil))
 	require.Zero(t, provider.next)
 	require.Empty(t, provider.restored)
 	ack := schemaTestAck(msg, current, 101)
-	require.NoError(t, recovered.Ack(ctx, ack))
+	require.NoError(t, recovered.Ack(ctx, ack, nil))
 	recovered.releaseDataViewRefs()
 	replay := newBroadcastTaskFromProto(recovered.task, newBroadcasterMetrics(), scheduler)
 	replay.SetLogger(mlog.With())
@@ -446,7 +446,7 @@ func TestLegacyRetirementBarriersRequireRecordedVersion(t *testing.T) {
 			defer scheduler.notifier.Cancel()
 			msg = msg.WithBroadcastID(42)
 			task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
-			task.copyAndSetAckedCheckpoints(schemaTestAck(msg, ch, 100))
+			task.copyAndSetAckedCheckpoints(ackedMessage{msg: schemaTestAck(msg, ch, 100)})
 			task.task.AckedCheckpoints[0].AckDataVersion = &viewpb.DataVersion{CompactVersion: 9}
 			replay := newBroadcastTaskFromProto(task.task, newBroadcasterMetrics(), scheduler)
 			provider := &testViewProvider{failExact: true}

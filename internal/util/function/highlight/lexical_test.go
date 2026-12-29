@@ -54,7 +54,10 @@ func TestBuildFragments(t *testing.T) {
 	require.Len(t, result, 2)
 	require.Len(t, result[0].Fragments, 3)
 	require.Empty(t, result[1].Fragments)
-	for _, invalid := range []string{"negative search", "negative corpus", "text count", "result count", "negative topk", "topk count", "start offset", "end offset"} {
+	for _, invalid := range []string{
+		"negative search", "negative corpus", "text count", "result count", "negative topk",
+		"topk count", "start offset", "end offset", "zero width inside rune",
+	} {
 		t.Run(invalid, func(t *testing.T) {
 			input := proto.Clone(task).(*querypb.HighlightTask)
 			analyzed := append([][]*milvuspb.AnalyzerToken(nil), tokens...)
@@ -76,6 +79,9 @@ func TestBuildFragments(t *testing.T) {
 				analyzed[2] = []*milvuspb.AnalyzerToken{token("hello", -1, 5)}
 			case "end offset":
 				analyzed[2] = []*milvuspb.AnalyzerToken{token("hello", 0, 99)}
+			case "zero width inside rune":
+				input.Texts[2] = "中"
+				analyzed[2] = []*milvuspb.AnalyzerToken{token("hello", 1, 1)}
 			}
 			_, err := BuildFragments(input, topks, analyzed)
 			require.ErrorIs(t, err, merr.ErrServiceInternal)
@@ -88,6 +94,65 @@ func TestBuildFragments(t *testing.T) {
 	result, err = BuildFragments(task, []int64{1, 1}, tokens)
 	require.NoError(t, err)
 	require.Equal(t, []int64{6, 11}, result[0].Fragments[0].Offsets)
+}
+
+func TestBuildFragmentsZeroWidthMatches(t *testing.T) {
+	// Mapping 中 => x y in boundary mode gives x an empty span and y the full character.
+	expanded := []*milvuspb.AnalyzerToken{{Token: "x"}, {Token: "y", EndOffset: 3}}
+	literal := []*milvuspb.AnalyzerToken{{Token: "x", EndOffset: 1}}
+	task := &querypb.HighlightTask{
+		Texts:         []string{"x", "中", "中 abc x", "中", "x 中", "x"},
+		SearchTextNum: 2,
+		CorpusTextNum: 4,
+		Options:       &querypb.HighlightOptions{FragmentSize: 5, NumOfFragments: 1},
+	}
+	tokens := [][]*milvuspb.AnalyzerToken{
+		literal, expanded,
+		{
+			expanded[0], expanded[1],
+			{Token: "abc", StartOffset: 4, EndOffset: 7},
+			{Token: "x", StartOffset: 8, EndOffset: 9},
+		},
+		expanded,
+		{
+			literal[0],
+			{Token: "x", StartOffset: 2, EndOffset: 2},
+			{Token: "y", StartOffset: 2, EndOffset: 5},
+		},
+		literal,
+	}
+	results, err := BuildFragments(task, []int64{3, 1}, tokens)
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	// The first match must not consume the only fragment or produce an empty tag.
+	require.Len(t, results[0].Fragments, 1)
+	fragment := results[0].Fragments[0]
+	assert.Equal(t, int64(6), fragment.StartOffset)
+	assert.Equal(t, int64(7), fragment.EndOffset)
+	assert.Equal(t, []int64{6, 7}, fragment.Offsets)
+	assert.Empty(t, results[1].Fragments)
+	// A zero-width match inside a fragment must not add another pair of offsets.
+	require.Len(t, results[2].Fragments, 1)
+	assert.Equal(t, []int64{0, 1}, results[2].Fragments[0].Offsets)
+	// The same zero-width x on the query side still matches a visible x.
+	require.Len(t, results[3].Fragments, 1)
+	assert.Equal(t, []int64{0, 1}, results[3].Fragments[0].Offsets)
+}
+
+func TestBuildFragmentsOverlappingMatches(t *testing.T) {
+	// In source_span mode both terms from 中 => x y cover the same source character.
+	expanded := []*milvuspb.AnalyzerToken{{Token: "x", EndOffset: 3}, {Token: "y", EndOffset: 3}}
+	task := &querypb.HighlightTask{
+		Texts:         []string{"中", "中"},
+		Queries:       []*querypb.HighlightQuery{{}},
+		CorpusTextNum: 1,
+		Options:       &querypb.HighlightOptions{FragmentSize: 5, NumOfFragments: 1},
+	}
+	results, err := BuildFragments(task, []int64{1}, [][]*milvuspb.AnalyzerToken{expanded, expanded})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Len(t, results[0].Fragments, 1)
+	require.Equal(t, []int64{0, 1}, results[0].Fragments[0].Offsets)
 }
 
 func TestLexicalFragmentsAndOffsets(t *testing.T) {

@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -52,6 +53,9 @@ import (
 
 // importV1AckCallback handles the ack callback for import messages.
 func (c *Callbacks) ImportV1AckCallback(ctx context.Context, result message.BroadcastResultImportMessageV1) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.MustBody().GetCollectionID(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	// Call createImportJobFromAck directly instead of ImportV2
 	// ImportV2 is only for proxy broadcast, not for ack callback
 	importResp, err := c.CreateImportJobFromAck(ctx, result)
@@ -289,6 +293,12 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err := c.ValidateSnapshotPartitionTargets(ctx, collectionID, partitionIDs, options); err != nil {
 		return 0, false, err
 	}
+	// The imported rows do not go through the inserts of the WAL, so the
+	// primary key index would miss their keys. The check runs under the
+	// collection lock, which a CreateIndex also takes.
+	if index.HasLivePKIndex(c.IndexMeta, collectionID) {
+		return 0, false, index.ErrPKIndexRejects("import", collectionID)
+	}
 
 	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
@@ -460,6 +470,9 @@ func updateImportCommitFences(results map[string]*message.AppendResult) bulkimpo
 // Concurrency safety is guaranteed by the broadcaster framework's resource key lock
 // (exclusive collection-level lock), so no CAS is needed here.
 func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result message.BroadcastResultCommitImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	mlog.Info(ctx, "CommitImport broadcast ack received", mlog.FieldJobID(jobID))
@@ -667,6 +680,9 @@ func (c *Callbacks) publishImportDataView(ctx context.Context, collectionID int6
 // (exclusive collection-level lock), so no CAS is needed here.
 // Segment cleanup is handled by the import inspector (processFailed), not here.
 func (c *Callbacks) RollbackImportV2AckCallback(ctx context.Context, result message.BroadcastResultRollbackImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	mlog.Info(ctx, "RollbackImport broadcast ack received", mlog.FieldJobID(jobID))
@@ -700,6 +716,9 @@ func (c *Callbacks) RollbackImportV2AckCallback(ctx context.Context, result mess
 // guaranteed by the broadcaster framework's resource-key lock (exclusive collection-level
 // lock), so no CAS is needed here.
 func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.BroadcastResultUpdateImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	body := result.Message.MustBody()

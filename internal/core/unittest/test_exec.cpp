@@ -50,6 +50,7 @@
 #include "query/Utils.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/segment_c.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"

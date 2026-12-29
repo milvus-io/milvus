@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -116,8 +118,8 @@ const (
 	// SegmentIndexUpsert projects a worker result into memory and retires the
 	// etcd task row while the manifest revision publishes its artifact.
 	SegmentIndexUpsert SegmentIndexMutationType = iota + 1
-	// SegmentIndexRemove deletes the record, retiring an artifact the manifest
-	// revision retracts.
+	// SegmentIndexRemove retires an artifact. A retraction can leave a
+	// deleted record until the last reader of the old revision releases it.
 	SegmentIndexRemove
 	// SegmentIndexBackfill copies an existing finished artifact into _index,
 	// publishes its destination layout and retires its historical catalog row.
@@ -138,6 +140,9 @@ type SegmentIndexMutation struct {
 	// record from. Required for SegmentIndexUpsert, rejected for
 	// SegmentIndexRemove and SegmentIndexBackfill.
 	FinishedTask *workerpb.IndexTaskInfo
+	// Tombstone preserves the physical file inventory across restart. Only
+	// SegmentIndexRemove may stage it with the new manifest pointer.
+	Tombstone *model.SegmentIndex
 }
 
 // stagedSegmentIndexMutation carries a SegmentIndex change from its projection
@@ -223,7 +228,21 @@ type SegmentManifestCommit struct {
 // the fieldIndexLock read side are released (still under keyLock).
 func (m *Meta) CommitSegmentManifest(ctx context.Context, commit SegmentManifestCommit) error {
 	var manifestUpdates []*SegmentInfo
-	defer func() { m.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates) }()
+	defer func() {
+		// The manifest and build locks have already been released here.
+		failpoint.Inject("beforePKLookupNotify", func(value failpoint.Value) {
+			for _, segment := range manifestUpdates {
+				for _, idx := range segment.GetIndexSummaries() {
+					if idx.GetIndexId() < 0 && idx.GetHasArtifact() {
+						if err := pklookupfixture.BeforeNotify(ctx, value, segment.GetID(), idx.GetIndexId(), idx.GetBuildId(), idx.GetIndexVersion(), segment.GetManifestPath()); err != nil {
+							mlog.Warn(ctx, "failed to record PK lookup notification gate", mlog.Int64("segmentID", segment.GetID()), mlog.Err(err))
+						}
+					}
+				}
+			}
+		})
+		m.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates)
+	}()
 	if commit.SegmentID == 0 {
 		return merr.WrapErrServiceInternalMsg("segment manifest commit requires a segment ID")
 	}
@@ -567,6 +586,15 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			return err
 		}
 
+		failpoint.Inject("rejectPKLookupCommit", func(value failpoint.Value) {
+			for _, staged := range stagedIndexes {
+				if staged.PublishSummary && staged.Summary != nil && pklookupfixture.RejectPublication(value, commit.SegmentID, staged.Summary.BuildID, staged.Summary.IndexVersion) {
+					// The rewritten return exits the writer-lock func() error.
+					// Its caller releases the index lock and returns nil, err.
+					failpoint.Return(merr.WrapErrServiceInternalMsg("injected PK lookup catalog commit failure"))
+				}
+			}
+		})
 		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "publish segment manifest")
 		}

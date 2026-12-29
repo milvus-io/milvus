@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -544,6 +545,20 @@ func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	return out
 }
 
+func TestQueryHiddenAggregateOrderFeatureUsage(t *testing.T) {
+	task := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		request:         &milvuspb.QueryRequest{OutputFields: []string{"pk", "count(*)"}},
+		schema:          mustNewSchemaInfo(testSchema()),
+		queryParams:     &queryParams{groupByFields: []string{"pk"}, orderByFields: []string{"avg(val):desc"}},
+		collectFeatures: true,
+	}
+	require.NoError(t, task.createPlan(t.Context()))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggCount))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggAvg))
+	assert.False(t, task.features.Has(featureusage.FeatureQueryAggSum))
+}
+
 func TestFeatureUsageHooksBlockA(t *testing.T) {
 	featureusage.SetEnabled(true)
 	t.Cleanup(func() { featureusage.SetEnabled(true) })
@@ -644,6 +659,16 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 			"query_aggregation=avg":        1,
 			"query_aggregation=percentile": 1,
 		}, delta(before, counterSnapshot()))
+	})
+
+	t.Run("query aggregation: variance and stddev fold their pop and samp forms", func(t *testing.T) {
+		before := counterSnapshot()
+		recordQueryAggregationFeatures(aggregatesOf(t, "var_pop(age)", "var_samp(age)"))
+		assert.Equal(t, map[string]int64{"query_aggregation=variance": 1}, delta(before, counterSnapshot()))
+
+		before = counterSnapshot()
+		recordQueryAggregationFeatures(aggregatesOf(t, "stddev_pop(age)", "STDDEV_SAMP(age)"))
+		assert.Equal(t, map[string]int64{"query_aggregation=stddev": 1}, delta(before, counterSnapshot()))
 	})
 
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {

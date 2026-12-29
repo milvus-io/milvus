@@ -122,7 +122,11 @@ func (n *noopBroadcast) Append(ctx context.Context, msg message.BroadcastMutable
 	}, nil
 }
 
-func (n *noopBroadcast) Ack(ctx context.Context, msg message.ImmutableMessage) error {
+func (n *noopBroadcast) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	return nil
+}
+
+func (n *noopBroadcast) Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error {
 	return nil
 }
 
@@ -206,17 +210,11 @@ func (n *noopWALAccesser) AppendMessages(ctx context.Context, msgs ...message.Mu
 }
 
 func (n *noopWALAccesser) AppendMessagesWithOptions(ctx context.Context, msgs []message.MutableMessage, opts ...AppendOption) AppendResponses {
+	out := types.NewAppendResponseN(len(msgs))
 	if err := getExpectErr(); err != nil {
-		return AppendResponses{
-			Responses: []AppendResponse{
-				{
-					AppendResult: nil,
-					Error:        err,
-				},
-			},
-		}
+		out.FillAllError(err)
 	}
-	return AppendResponses{}
+	return out
 }
 
 func (n *noopWALAccesser) GetReplicateConfiguration(ctx context.Context) (*commonpb.ReplicateConfiguration, error) {

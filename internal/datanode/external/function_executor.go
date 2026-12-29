@@ -105,6 +105,9 @@ func ExecuteFunctionsForSegment(
 	if err != nil {
 		return "", merr.Wrap(err, "open output writer")
 	}
+	// Release native writer resources if streaming fails before Close.
+	// Destroy is idempotent and safe when Close also runs defer pw.Destroy().
+	defer writer.Destroy()
 	writer.AsNewColumnGroups()
 
 	bm25Acc := newBM25Accumulators(schema)
@@ -335,7 +338,22 @@ func streamBatches(
 	clusterID string,
 ) (int64, error) {
 	var totalRows int64
+	writeStarted := false
 	for {
+		// Only honor context cancellation before any rows have been written
+		// to the native writer. Once WriteRecordBatch has been called,
+		// milvus-storage's loon_writer_destroy does not call Abort() on
+		// SDK/GCS multipart streams, so skipping Close() mid-upload could
+		// leave un-aborted multipart parts invisible to object GC.
+		// Mid-stream errors from reader.Next(), embedding.RunAll(ctx, ...),
+		// or writeOutputBatch after writeStarted still exit without Close(),
+		// matching pre-existing behavior until milvus-storage adds native
+		// AbortMultipartUpload cleanup on S3CustomOutputStream error/destroy.
+		if !writeStarted {
+			if err := ensureContext(ctx); err != nil {
+				return totalRows, err
+			}
+		}
 		rec, err := reader.Next()
 		if err == io.EOF {
 			break
@@ -366,6 +384,7 @@ func streamBatches(
 			return totalRows, err
 		}
 
+		writeStarted = true
 		if err := writeOutputBatch(batch, outputSchema, outputArrow, writer); err != nil {
 			return totalRows, merr.Wrap(err, "write output batch")
 		}

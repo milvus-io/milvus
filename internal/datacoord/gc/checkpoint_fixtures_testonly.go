@@ -47,7 +47,7 @@ func (gc *GarbageCollector) CheckDroppedSegmentGCForTest(segment *meta.SegmentIn
 }
 
 func (gc *GarbageCollector) DataViewCompactionProtectionForTest(children map[int64][]int64) map[int64]struct{} {
-	return gc.dataViewCompactionProtection(children)
+	return gc.dataViewCompactionProtection(children).segments
 }
 
 func (gc *GarbageCollector) ContextForTest() context.Context { return gc.ctx }

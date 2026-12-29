@@ -36,6 +36,8 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/segment_c.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/index_test_utils.h"
 #include "test_utils/GenExprProto.h"
@@ -119,6 +121,12 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
     std::vector<segcore::IndexRegistration>
     IndexRegistrations(FieldId field_id) const override {
         return segment_.IndexRegistrations(field_id);
+    }
+
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return segment_.PeekIndexCapabilities(field_id);
     }
 
     const FieldMeta&

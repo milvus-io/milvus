@@ -105,7 +105,6 @@
 #include "milvus-storage/lob_column/lob_column_reader.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
-#include "storage/StatusToErrorCode.h"
 
 namespace milvus::segcore {
 
@@ -2603,6 +2602,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, infos.load_priority);
 
     std::unordered_set<FieldId> loaded_function_outputs;
+    const auto& fields = schema->get_fields();
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
         CheckCancellation(
@@ -2623,32 +2623,18 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        // Get all row groups for each file
+        auto prepared_files = PrepareGrowingParquetFiles(insert_files,
+                                                         fs,
+                                                         infos.load_priority,
+                                                         op_ctx,
+                                                         id_,
+                                                         column_group_id.get());
         std::vector<std::vector<int64_t>> row_group_lists;
-        row_group_lists.reserve(insert_files.size());
-        PreparedParquetFiles prepared_files;
-        prepared_files.reserve(insert_files.size());
-        for (const auto& file : insert_files) {
-            CheckCancellation(
-                op_ctx,
-                id_,
-                column_group_id.get(),
-                "SegmentGrowingImpl::load_column_group_data_internal()");
-            auto result = milvus_storage::PreparedParquetFile::Open(
-                fs, file, storage::GetReaderProperties());
-            if (!result.ok()) {
-                ThrowInfo(
-                    milvus::storage::ArrowStatusToErrorCode(result.status()),
-                    "[StorageV2] Failed to prepare file {}: {}",
-                    file,
-                    result.status().ToString());
-            }
-            auto prepared = std::move(result).ValueOrDie();
-            auto row_group_num = prepared->row_group_metadata().size();
-            std::vector<int64_t> all_row_groups(row_group_num);
-            std::iota(all_row_groups.begin(), all_row_groups.end(), 0);
-            row_group_lists.push_back(all_row_groups);
-            prepared_files.push_back(std::move(prepared));
+        row_group_lists.reserve(prepared_files.size());
+        for (const auto& prepared : prepared_files) {
+            auto& groups = row_group_lists.emplace_back(
+                prepared->row_group_metadata().size());
+            std::iota(groups.begin(), groups.end(), 0);
         }
 
         // create parallel degree split strategy
@@ -2721,8 +2707,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                        ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
                                        ->data());
 
-                    // Skip if field has been dropped from schema
-                    if (!schema->has_field(FieldId(field_id))) {
+                    const auto it = fields.find(FieldId(field_id));
+                    if (it == fields.end()) {
                         LOG_INFO(
                             "growing segment skips dropped field {} in column "
                             "group",
@@ -2730,28 +2716,23 @@ SegmentGrowingImpl::load_column_group_data_internal(
                         continue;
                     }
 
-                    for (auto& field : schema->get_fields()) {
-                        if (field.second.get_id().get() != field_id) {
-                            continue;
-                        }
-                        auto data_type = field.second.get_data_type();
-                        auto field_data = storage::CreateFieldData(
-                            data_type,
-                            field.second.get_element_type(),
-                            field.second.is_nullable(),
-                            IsVectorDataType(data_type) &&
-                                    !IsSparseFloatVectorDataType(data_type)
-                                ? field.second.get_dim()
-                                : 1,
-                            batch_num_rows,
-                            field.second.is_native_list_array() &&
-                                    data_type == DataType::ARRAY
-                                ? std::make_optional(
-                                      field.second.get_array_type_schema())
-                                : std::nullopt);
-                        field_data->FillFieldData(table_info.table->column(i));
-                        field_data_map[FieldId(field_id)].push_back(field_data);
-                    }
+                    const auto& field = it->second;
+                    auto data_type = field.get_data_type();
+                    auto field_data = storage::CreateFieldData(
+                        data_type,
+                        field.get_element_type(),
+                        field.is_nullable(),
+                        IsVectorDataType(data_type) &&
+                                !IsSparseFloatVectorDataType(data_type)
+                            ? field.get_dim()
+                            : 1,
+                        batch_num_rows,
+                        field.is_native_list_array() &&
+                                data_type == DataType::ARRAY
+                            ? std::make_optional(field.get_array_type_schema())
+                            : std::nullopt);
+                    field_data->FillFieldData(table_info.table->column(i));
+                    field_data_map[it->first].push_back(std::move(field_data));
                 }
             }
         }
@@ -3441,8 +3422,14 @@ SegmentGrowingImpl::bulk_subscript_text_impl(FieldId field_id,
             resolved.Add();
         }
         auto& cache = GetGlobalTextColumnCache();
+        auto schema = get_schema_snapshot();
         cache.ReadBatchInto(
-            lob_base_path, fs, properties, encoded_refs, &resolved);
+            lob_base_path,
+            fs,
+            properties,
+            encoded_refs,
+            &resolved,
+            storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
         for (size_t j = 0; j < loaded_indices.size(); ++j) {
             set_output(loaded_indices[j], std::move(*resolved.Mutable(j)));
         }
@@ -4500,13 +4487,13 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     LoadFieldDataInfo field_data_info;
 
     // Set storage version
-    field_data_info.storage_version = load_info_.storageversion();
+    field_data_info.storage_version = load_info_->storageversion();
 
     // Set load priority
-    field_data_info.load_priority = load_info_.priority();
-    field_data_info.shard = load_info_.insert_channel();
+    field_data_info.load_priority = load_info_->priority();
+    field_data_info.shard = load_info_->insert_channel();
 
-    auto manifest_path = load_info_.manifest_path();
+    auto manifest_path = load_info_->manifest_path();
     if (manifest_path != "") {
         LoadColumnsGroups(manifest_path, op_ctx);
         CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
@@ -4515,7 +4502,7 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     }
 
     // Convert binlog_paths to field_infos
-    for (const auto& field_binlog : load_info_.binlog_paths()) {
+    for (const auto& field_binlog : load_info_->binlog_paths()) {
         FieldBinlogInfo binlog_info;
         binlog_info.field_id = field_binlog.fieldid();
 
@@ -4671,7 +4658,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     LOG_INFO(
         "Loading segment {} field data with manifest {}", id_, manifest_path);
     // size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
-    auto num_rows = load_info_.num_of_rows();
+    auto num_rows = load_info_->num_of_rows();
     auto schema = get_schema_snapshot();
     auto primary_field_id =
         schema->get_primary_field_id().value_or(FieldId(-1));
@@ -4718,7 +4705,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
-    const auto load_priority = load_info_.priority();
+    const auto load_priority = load_info_->priority();
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
@@ -4847,7 +4834,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     }
 
     // Manifest bytes already include the durable prefix's validity buffers.
-    const auto& manifest_sizes = load_info_.field_uncompressed_sizes();
+    const auto& manifest_sizes = load_info_->field_uncompressed_sizes();
     // A protobuf map's Abseil hash seed can differ across shared libraries.
     const std::unordered_map<int64_t, uint64_t> sizes(manifest_sizes.begin(),
                                                       manifest_sizes.end());
@@ -5175,8 +5162,8 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
         auto it = field_usage_.find(field_id);
         if (it == field_usage_.end()) {
             FieldLogicalUsage usage;
-            const auto manifest_rows = load_info_.num_of_rows();
-            if (manifest_rows > 0 && !load_info_.manifest_path().empty()) {
+            const auto manifest_rows = load_info_->num_of_rows();
+            if (manifest_rows > 0 && !load_info_->manifest_path().empty()) {
                 const bool synthesizable =
                     field_meta.is_nullable() || field_meta.default_value() ||
                     (field_meta.is_element_nullable() &&

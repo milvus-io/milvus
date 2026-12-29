@@ -1532,6 +1532,17 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
     config.ApplyParquetReaderBackend(properties, /*external=*/true);
 }
 
+void
+InjectExternalSpecPropertiesForReader(
+    milvus_storage::api::Properties& properties,
+    int64_t collection_id,
+    const std::string& external_source,
+    const std::string& external_spec) {
+    InjectExternalSpecProperties(
+        properties, collection_id, external_source, external_spec);
+    properties.erase(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
+}
+
 std::string
 LoonFSRootPath(const std::string& storage_type, const std::string& root_path) {
     if (storage_type == "local") {

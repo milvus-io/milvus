@@ -53,6 +53,8 @@ type MetaStore interface {
 	// List returns all keys with prefix and their values. Keys are relative to
 	// the store root, in the same form as the keys passed to Load.
 	List(ctx context.Context, prefix string) (keys, values []string, err error)
+	// Remove deletes keys. A key that does not exist is not an error.
+	Remove(ctx context.Context, keys []string) error
 }
 
 // ObjectStore is the object storage of the manifest bodies and the SSTs.
@@ -155,8 +157,8 @@ func (m *Manager) CommitFlush(ctx context.Context, req *pkindexpb.CommitFlushReq
 	if err != nil {
 		return nil, err
 	}
-	sstBasePath := pkindex.SSTBasePath(m.rootPath, req.GetCollectionId(), req.GetVchannel())
-	return m.commit(ctx, req.GetCollectionId(), req.GetVchannel(), []predicates.Predicate{pchannelPred}, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+	sstBasePath := pkindex.SSTBasePath(m.rootPath, req.GetCollectionId(), req.GetIndexId(), req.GetVchannel())
+	return m.commit(ctx, req.GetCollectionId(), req.GetIndexId(), req.GetVchannel(), []predicates.Predicate{pchannelPred}, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
 		return applyFlush(cur, req, sstBasePath, maxReclaimed)
 	})
 }
@@ -165,13 +167,13 @@ func (m *Manager) CommitFlush(ctx context.Context, req *pkindexpb.CommitFlushReq
 // resulting version. A busy vchannel returns ErrUnavailable instead of waiting:
 // this call runs on the shared scheduler's polling path, which must not stall
 // behind a flush or GC holding the lock during remote I/O.
-func (m *Manager) CommitCompaction(ctx context.Context, collectionID int64, vchannel string, c Compaction) (*pkindexpb.Manifest, error) {
-	key := PointerKey(collectionID, vchannel)
+func (m *Manager) CommitCompaction(ctx context.Context, collectionID, indexID int64, vchannel string, c Compaction) (*pkindexpb.Manifest, error) {
+	key := PointerKey(collectionID, indexID, vchannel)
 	if !m.locks.TryLock(key) {
 		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
 	}
 	defer m.locks.Unlock(key)
-	return m.commitLocked(ctx, collectionID, vchannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+	return m.commitLocked(ctx, collectionID, indexID, vchannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
 		next, err := applyCompaction(cur, c)
 		if err != nil || next == nil {
 			return next, err
@@ -183,17 +185,17 @@ func (m *Manager) CommitCompaction(ctx context.Context, collectionID int64, vcha
 	})
 }
 
-// AdvanceMaxReclaimedSSTID raises the reclaimed SST ID of the pointer of a
-// vchannel to id, on the predicate that the stored pointer is still pointer.
-// Garbage collection calls it with the pointer it read and the highest SST ID
-// it is about to delete, and deletes only after a nil return. After that, no
-// flush can add one of those SSTs: a commit before the call changed the
+// AdvanceMaxReclaimedSSTID raises the reclaimed SST ID of the pointer of an
+// index on a vchannel to id, on the predicate that the stored pointer is still
+// pointer. Garbage collection calls it with the pointer it read and the highest
+// SST ID it is about to delete, and deletes only after a nil return. After that,
+// no flush can add one of those SSTs: a commit before the call changed the
 // pointer, so the call fails; a commit after the call gets ErrSSTReclaimed.
 // When the reclaimed SST ID of pointer is already at least id, it writes
 // nothing: no commit after the read can add an SST at or below id. An error
 // does not tell whether the write took effect.
-func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID int64, vchannel string, pointer string, id int64) error {
-	key := PointerKey(collectionID, vchannel)
+func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, indexID int64, vchannel string, pointer string, id int64) error {
+	key := PointerKey(collectionID, indexID, vchannel)
 	m.locks.Lock(key)
 	defer m.locks.Unlock(key)
 
@@ -225,9 +227,10 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID int
 	return nil
 }
 
-// Target names the manifest of one vchannel.
+// Target names the manifest of one primary key index on one vchannel.
 type Target struct {
 	CollectionID int64
+	IndexID      int64
 	VChannel     string
 }
 
@@ -244,7 +247,7 @@ type PointerResult struct {
 func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerResult {
 	keys := make([]string, 0, len(targets))
 	for _, t := range targets {
-		keys = append(keys, PointerKey(t.CollectionID, t.VChannel))
+		keys = append(keys, PointerKey(t.CollectionID, t.IndexID, t.VChannel))
 	}
 	values, found, err := m.meta.MultiLoad(ctx, keys)
 	if err == nil && (len(values) != len(keys) || len(found) != len(keys)) {
@@ -263,6 +266,37 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 	return results
 }
 
+// DropIndex removes the manifest pointers of the index indexID of a
+// collection, one vchannel at a time under the lock of the vchannel, forgets
+// their cache, and notifies the observer to drop its summaries. A missing
+// pointer is not an error, so a retry after a partial failure is safe. A late
+// flush can write a pointer again; the next GC round removes it.
+func (m *Manager) DropIndex(ctx context.Context, collectionID, indexID int64, vchannels []string) error {
+	for _, vchannel := range vchannels {
+		target := Target{CollectionID: collectionID, IndexID: indexID, VChannel: vchannel}
+		if err := m.dropPointer(ctx, target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) dropPointer(ctx context.Context, target Target) error {
+	key := PointerKey(target.CollectionID, target.IndexID, target.VChannel)
+	m.locks.Lock(key)
+	defer m.locks.Unlock(key)
+	// Forget the cache also when the remove fails: the remove may have
+	// taken effect.
+	defer m.forget(key)
+	if err := m.meta.Remove(ctx, []string{key}); err != nil {
+		return pkindex.MarkRemote(err, "remove manifest pointer %s", key)
+	}
+	if m.observer != nil {
+		m.observer.ManifestDropped(ctx, target)
+	}
+	return nil
+}
+
 // commit applies one edit to the current version of a vchannel. apply returns
 // the new version, or nil when the edit does not change the manifest. When the
 // edit changes the manifest, commit writes the new body under a unique key, then
@@ -272,20 +306,20 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 // SST ID of the loaded pointer, and the new pointer keeps that value.
 // When apply rejects the edit as stale, commit forgets the cached manifest,
 // so the next load reads the pointer and the body from the stores.
-func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel string, preds []predicates.Predicate,
+func (m *Manager) commit(ctx context.Context, collectionID, indexID int64, vchannel string, preds []predicates.Predicate,
 	apply func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error),
 ) (*pkindexpb.Manifest, error) {
-	key := PointerKey(collectionID, vchannel)
+	key := PointerKey(collectionID, indexID, vchannel)
 	m.locks.Lock(key)
 	defer m.locks.Unlock(key)
-	return m.commitLocked(ctx, collectionID, vchannel, preds, apply)
+	return m.commitLocked(ctx, collectionID, indexID, vchannel, preds, apply)
 }
 
 // commitLocked requires the vchannel lock through cache, body and pointer updates.
-func (m *Manager) commitLocked(ctx context.Context, collectionID int64, vchannel string, preds []predicates.Predicate,
+func (m *Manager) commitLocked(ctx context.Context, collectionID, indexID int64, vchannel string, preds []predicates.Predicate,
 	apply func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error),
 ) (*pkindexpb.Manifest, error) {
-	key := PointerKey(collectionID, vchannel)
+	key := PointerKey(collectionID, indexID, vchannel)
 	cur, err := m.load(ctx, key)
 	if err != nil {
 		return nil, err
@@ -313,7 +347,7 @@ func (m *Manager) commitLocked(ctx context.Context, collectionID int64, vchannel
 		return curManifest, nil
 	}
 
-	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(m.rootPath, collectionID, vchannel), next.GetVersion(), uuid.NewString())
+	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(m.rootPath, collectionID, indexID, vchannel), next.GetVersion(), uuid.NewString())
 	body, err := marshal.Marshal(next)
 	if err != nil {
 		return nil, errors.Wrapf(err, "marshal manifest of %s", vchannel)
@@ -358,6 +392,7 @@ func (m *Manager) commitLocked(ctx context.Context, collectionID int64, vchannel
 // observer must keep the highest version per vchannel and ignore older ones.
 type Observer interface {
 	ManifestChanged(ctx context.Context, m *pkindexpb.Manifest)
+	ManifestDropped(ctx context.Context, target Target)
 }
 
 // SetObserver sets the observer of committed manifests. Call it before
@@ -371,7 +406,7 @@ func (m *Manager) SetObserver(o Observer) { m.observer = o }
 // forever, with no write to invalidate it. Zero allows any cached version.
 // A busy vchannel returns ErrUnavailable so the serial inspector can move on.
 func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) (*pkindexpb.Manifest, error) {
-	key := PointerKey(t.CollectionID, t.VChannel)
+	key := PointerKey(t.CollectionID, t.IndexID, t.VChannel)
 	if !m.locks.TryLock(key) {
 		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
 	}
@@ -479,6 +514,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	if base == nil {
 		base = &pkindexpb.Manifest{
 			CollectionId: req.GetCollectionId(),
+			IndexId:      req.GetIndexId(),
 			Vchannel:     req.GetVchannel(),
 			SstBasePath:  sstBasePath,
 		}
@@ -490,7 +526,13 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 		}
 		return nil, nil
 	}
-	if err := checkNewSSTs(base.GetVchannel(), idSet(base.GetSsts()), req.GetAddSsts()); err != nil {
+	present := idSet(base.GetSsts())
+	if req.GetResetTimeTick() > 0 {
+		// the new SSTs replace the list, so only a repeat inside the flush
+		// is a duplicate
+		present = nil
+	}
+	if err := checkNewSSTs(base.GetVchannel(), present, req.GetAddSsts()); err != nil {
 		return nil, err
 	}
 	if err := checkReclaimedSSTs(base.GetVchannel(), req.GetAddSsts(), maxReclaimed); err != nil {
@@ -503,7 +545,11 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	for _, s := range added {
 		s.SortedRunId = 0 // a flush always creates L0 tables
 	}
-	next.Ssts = append(added, next.GetSsts()...)
+	if req.GetResetTimeTick() > 0 {
+		next.Ssts = added
+	} else {
+		next.Ssts = append(added, next.GetSsts()...)
+	}
 	return next, nil
 }
 

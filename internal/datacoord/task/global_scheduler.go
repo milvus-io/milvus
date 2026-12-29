@@ -41,6 +41,10 @@ const (
 	// that remain InProgress, while newly dispatched tasks are still checked on
 	// the first scheduler tick.
 	taskQueryPollInterval = time.Second
+	// schedulerConcurrency bounds execPool workers, checkPool workers, and
+	// concurrent async publications (publishSlots). Each bound is enforced
+	// independently; manifest I/O still has its own shared executor limit.
+	schedulerConcurrency = 128
 )
 
 type GlobalScheduler interface {
@@ -76,9 +80,12 @@ var (
 )
 
 type globalTaskScheduler struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	stopMu  sync.RWMutex
+	stopped bool
+	checkWG sync.WaitGroup
 
 	mu           *lock.KeyLock[int64]
 	pendingTasks PriorityQueue
@@ -91,6 +98,12 @@ type globalTaskScheduler struct {
 	execPool     *conc.Pool[struct{}]
 	checkPool    *conc.Pool[struct{}]
 	cluster      session.Cluster
+
+	publishSlots chan struct{}
+	publishWG    sync.WaitGroup
+	// Only the check loop reads and advances this cursor.
+	resumeCheckID int64
+
 	// backoffs delays re-dispatch of tasks that failed on a worker. Without
 	// it a task that keeps failing (e.g. its object-storage reads are being
 	// throttled) is re-sent every TaskScheduleInterval (~100ms), which turns
@@ -330,10 +343,58 @@ func (s *globalTaskScheduler) Start() {
 	}()
 }
 
+// Stop marks the scheduler stopped and cancels its context under stopMu so
+// explicit shutdown is strictly ordered against check and publication
+// admission. Callbacks admitted before Stop acquires stopMu may still run
+// during shutdown (including terminal worker cleanup) and are drained before
+// Stop returns.
 func (s *globalTaskScheduler) Stop() {
+	s.stopMu.Lock()
+	s.stopped = true
 	s.cancel()
+	s.stopMu.Unlock()
 	s.wg.Wait()
+	s.checkWG.Wait()
+	// All check callbacks have exited and stopped prevents new publications
+	// from starting.
+	s.publishWG.Wait()
 	s.localWG.Wait()
+}
+
+func (s *globalTaskScheduler) isStopped() bool {
+	s.stopMu.RLock()
+	stopped := s.stopped || s.ctx.Err() != nil
+	s.stopMu.RUnlock()
+	return stopped
+}
+
+// enterCheck admits a check round under stopMu so Stop joins every admitted
+// round via checkWG before waiting on publishWG.
+func (s *globalTaskScheduler) enterCheck() bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.checkWG.Add(1)
+	return true
+}
+
+// startPublication admits an async publication under stopMu so explicit Stop
+// cancellation cannot race ahead of admission. An already admitted callback may
+// still execute during shutdown and is drained by publishWG.Wait() in Stop.
+func (s *globalTaskScheduler) startPublication(task Task, publish func(), release func()) bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.publishWG.Go(func() {
+		defer release()
+		publish()
+		s.finishCheck(task)
+	})
+	return true
 }
 
 type nodeSlotEntry struct {
@@ -665,11 +726,24 @@ func (s *globalTaskScheduler) check() {
 	if s.runningTasks.Len() <= 0 {
 		return
 	}
+	s.checkTasks(s.runningTasks.Values())
+}
+
+func (s *globalTaskScheduler) checkTasks(tasks []Task) {
+	if !s.enterCheck() {
+		return
+	}
+	defer s.checkWG.Done()
+
 	now := time.Now()
-	tasks := s.runningTasks.Values()
-	due := make([]Task, 0, len(tasks))
+	start := 0
+	due := tasks[:0]
 	for _, task := range tasks {
-		if nextCheck, ok := s.nextChecks.Get(task.GetTaskID()); ok && now.Before(nextCheck) {
+		id := task.GetTaskID()
+		if id == s.resumeCheckID {
+			start = len(due)
+		}
+		if next, ok := s.nextChecks.Get(id); ok && now.Before(next) {
 			continue
 		}
 		due = append(due, task)
@@ -679,38 +753,112 @@ func (s *globalTaskScheduler) check() {
 	}
 	mlog.Info(s.ctx, "check running tasks", mlog.Int("num", len(due)), mlog.Int("total", len(tasks)))
 
-	futures := make([]*conc.Future[struct{}], 0, len(due))
-	for _, task := range due {
+	s.resumeCheckID = 0
+	futures := make([]*conc.Future[struct{}], 0, min(len(due), cap(s.publishSlots)))
+	for i := range due {
+		task := due[(start+i)%len(due)]
+		publisher, async := unwrapScheduledTask(task).(PublishingTask)
+		if async {
+			// Reserve before polling so a full publisher never blocks a check
+			// worker or leaves a fetched result waiting in an unbounded queue.
+			if s.resumeCheckID != 0 {
+				continue
+			}
+			select {
+			case s.publishSlots <- struct{}{}:
+			default:
+				// A stable snapshot can otherwise let the same failing tasks
+				// monopolize every round. Still visit all other task families.
+				s.resumeCheckID = task.GetTaskID()
+				continue
+			}
+		}
 		future := s.checkPool.Submit(func() (struct{}, error) {
-			s.mu.RLock(task.GetTaskID())
-			defer s.mu.RUnlock(task.GetTaskID())
-			if !s.registered(task) {
+			if async {
+				s.checkPublishingTask(task, publisher)
 				return struct{}{}, nil
 			}
-			task.QueryTaskOnWorker(s.cluster)
-			switch task.GetTaskState() {
-			case taskcommon.None:
-				s.removeTask(task.GetTaskID())
-			case taskcommon.Init, taskcommon.Retry:
-				s.recordTaskFailure(task)
-				s.indexSlots.release(task)
-				s.runningTasks.Remove(task.GetTaskID())
-				s.nextChecks.Remove(task.GetTaskID())
-				s.pendingTasks.Push(task)
-			case taskcommon.Finished, taskcommon.Failed:
-				task.SetTaskTime(taskcommon.TimeEnd, time.Now())
-				task.DropTaskOnWorker(s.cluster)
-				s.removeTask(task.GetTaskID())
-			default:
-				if s.queryPollInterval > 0 {
-					s.nextChecks.Insert(task.GetTaskID(), time.Now().Add(s.queryPollInterval))
-				}
+			s.mu.RLock(task.GetTaskID())
+			defer s.mu.RUnlock(task.GetTaskID())
+			if s.registered(task) && !s.isStopped() {
+				task.QueryTaskOnWorker(s.cluster)
+				// Already-admitted synchronous queries may have persisted a
+				// terminal state before Stop canceled the scheduler; finish
+				// terminal worker cleanup before Stop returns.
+				s.finishCheck(task)
 			}
 			return struct{}{}, nil
 		})
 		futures = append(futures, future)
 	}
-	_ = conc.AwaitAll(futures...)
+	_ = conc.BlockOnAll(futures...)
+}
+
+func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher PublishingTask) {
+	id := task.GetTaskID()
+	// A previous round may still be publishing, even with a remover waiting
+	// for the same key. Neither may hold up a shared check worker.
+	if !s.mu.TryLock(id) {
+		<-s.publishSlots
+		return
+	}
+	release := func() {
+		s.mu.Unlock(id)
+		<-s.publishSlots
+	}
+	current, running := s.runningTasks.Get(id)
+	next, _ := s.nextChecks.Get(id)
+	if s.isStopped() || !running || current != task || !s.registered(task) || time.Now().Before(next) {
+		release()
+		return
+	}
+	publish := publisher.QueryTaskForPublication(s.cluster)
+	if publish == nil {
+		defer release()
+		// A nil callback means the poll handled any state transition
+		// synchronously; finish terminal worker cleanup even if Stop canceled
+		// the scheduler while the query was in flight.
+		s.finishCheck(task)
+		return
+	}
+
+	// Transfer the lock with the result. Removal and replacement must drain
+	// publication and worker cleanup just as they drain an in-flight query.
+	if !s.startPublication(task, publish, release) {
+		release()
+	}
+}
+
+func (s *globalTaskScheduler) finishCheck(task Task) {
+	switch state := task.GetTaskState(); state {
+	case taskcommon.None:
+		s.removeTask(task.GetTaskID())
+	case taskcommon.Init, taskcommon.Retry:
+		if s.isStopped() {
+			return
+		}
+		s.recordTaskFailure(task)
+		s.indexSlots.release(task)
+		s.runningTasks.Remove(task.GetTaskID())
+		s.nextChecks.Remove(task.GetTaskID())
+		s.pendingTasks.Push(task)
+	case taskcommon.Finished, taskcommon.Failed:
+		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+		task.DropTaskOnWorker(s.cluster)
+		s.removeTask(task.GetTaskID())
+	default:
+		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
+			// Align with the index recovery cap policy: a recovered Retry build
+			// that flips back to InProgress on a transient publication failure is
+			// counted unconditionally, allowing temporary overcommit if a
+			// concurrent schedule() already took the last slot; further index
+			// dispatches stay blocked until the tracked count falls below the cap.
+			s.indexSlots.reserve(task.GetTaskID(), true)
+		}
+		if s.queryPollInterval > 0 {
+			s.nextChecks.Insert(task.GetTaskID(), time.Now().Add(s.queryPollInterval))
+		}
+	}
 }
 
 func (s *globalTaskScheduler) updateTaskTimeMetrics() {
@@ -818,8 +966,8 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 }
 
 func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) GlobalScheduler {
-	execPool := conc.NewPool[struct{}](128)
-	checkPool := conc.NewPool[struct{}](128)
+	execPool := conc.NewPool[struct{}](schedulerConcurrency)
+	checkPool := conc.NewPool[struct{}](schedulerConcurrency)
 	ctx1, cancel := context.WithCancel(ctx)
 	return &globalTaskScheduler{
 		ctx:               ctx1,
@@ -833,6 +981,7 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		localTasks:        typeutil.NewConcurrentMap[int64, Task](),
 		execPool:          execPool,
 		checkPool:         checkPool,
+		publishSlots:      make(chan struct{}, schedulerConcurrency),
 		cluster:           cluster,
 		backoffs:          typeutil.NewConcurrentMap[int64, *taskBackoff](),
 		nextChecks:        typeutil.NewConcurrentMap[int64, time.Time](),

@@ -48,6 +48,7 @@ func newDDLCallbacks(s *Server) *ddl.Callbacks {
 		ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
 		Broker:                           s.broker,
 		NotifyIndexChan:                  s.notifyIndexChan,
+		NotifyPKIndexFailed:              s.notifyPKIndexFailed,
 		CreateImportJobFromAck:           s.createImportJobFromAck,
 		StageImportChange:                s.stageImportChangeFromSource,
 		GetImportLoadDemandRecorder:      s.getImportLoadDemandRecorder,

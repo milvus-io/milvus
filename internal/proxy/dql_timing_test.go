@@ -102,7 +102,7 @@ func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	ctx, timer := startDQL(context.Background(), "Search")
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", false, func(context.Context) (bool, error) {
 		calls++
 		if calls == 1 {
 			return false, merr.Wrap(merr.ErrQueryViewNotReady, "view replaced by balance")
@@ -140,7 +140,7 @@ func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 	ctx, timing := startDQL(context.Background(), "Query")
 	defer timing.End(merr.Success(), nil)
 	executeCalls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", false, func(context.Context) (bool, error) {
 		executeCalls++
 		if executeCalls == 1 {
 			time.Sleep(20 * time.Millisecond)

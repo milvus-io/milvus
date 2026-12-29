@@ -339,8 +339,8 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64) error {
 
 func (r *reader) prepareStorageV3Manifest(manifestPath string) ([]storage.RwOption, error) {
 	// Use the same physical-ID selection as V1 backup import. Select before
-	// checking CMEK/TEXT or enabling LOB resolution: a target-only nullable TEXT
-	// field needs no source LOB reader and is filled with NULL by Import later.
+	// enabling LOB resolution: a target-only nullable TEXT field needs no
+	// source LOB reader and is filled with NULL by Import later.
 	// Keep the task's full target schema unchanged; both phases project only
 	// this reader's schema using the same exact manifest.
 	present, err := packed.GetManifestFieldIDs(manifestPath, r.storageConfig)
@@ -361,18 +361,6 @@ func (r *reader) prepareStorageV3Manifest(manifestPath string) ([]storage.RwOpti
 		storage.WithBufferSize(int64(r.bufferSize)),
 		storage.WithStorageConfig(r.storageConfig),
 		storage.WithPresentFields(present),
-	}
-
-	if r.sourceEncryption.Encrypted {
-		// TEXT is physically stored as LOB references and therefore needs
-		// SegmentReader. Its current C API cannot accept the source key-retriever
-		// context. Keep CMEK support on the existing PackedReader path until that
-		// shared API grows the required context; do not add an Import-only reader.
-		if typeutil.HasTextField(r.schema) {
-			return nil, merr.WrapErrOperationNotSupportedMsg(
-				"CMEK-protected snapshot-source import does not support TEXT/LOB fields",
-			)
-		}
 	}
 
 	// Always mark the source context as resolved, including an explicit nil.

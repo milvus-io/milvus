@@ -133,6 +133,8 @@ func UpdateTransactionStat(
 		cKey,
 		&cFiles[0],
 		C.size_t(len(files)),
+		C.int64_t(0),
+		C.int64_t(0),
 		(**C.char)(unsafe.Pointer(cMetaKeysPtr)),
 		(**C.char)(unsafe.Pointer(cMetaValuesPtr)),
 		C.size_t(len(metadata)),

@@ -1054,7 +1054,10 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 
 // WithOrderByFields sorts query results by the given scalar fields.
 // Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// A grouped query can also sort by aggregate expressions such as
+// "count(*):desc", even when they are not output fields.
+// The server requires an explicit limit unless a grouped query sorts by an
+// aggregate expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)
@@ -1179,9 +1182,7 @@ func pks2Expr(ids column.Column) string {
 		expr = fmt.Sprintf("%s in %s", pkName, strings.Join(strings.Fields(fmt.Sprint(ids.FieldData().GetScalars().GetLongData().GetData())), ","))
 	case entity.FieldTypeVarChar:
 		data := ids.FieldData().GetScalars().GetData().(*schemapb.ScalarField_StringData).StringData.GetData()
-		for i := range data {
-			data[i] = fmt.Sprintf("\"%s\"", data[i])
-		}
+		data = lo.Map(data, func(id string, _ int) string { return fmt.Sprintf("%q", id) })
 		expr = fmt.Sprintf("%s in [%s]", pkName, strings.Join(data, ","))
 	}
 	return expr

@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -194,12 +195,12 @@ func TestReplicaPromotionResults(t *testing.T) {
 		mockey.Mock((*replicaTestOpener).Open).Return(reader, nil).Build()
 
 		var promotions atomic.Int32
-		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, target types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(_ *handoffTestWAL, ctx context.Context, target types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
 			promotions.Add(1)
 			if target.Term == 7 {
 				return nil, wal.ErrWriterTermConsumed
 			}
-			if err := activate(ctx); err != nil {
+			if err := activate(ctx, message.WALNameTest); err != nil {
 				return nil, err
 			}
 			return &replicaTestWAL{channel: target}, nil
@@ -467,10 +468,10 @@ func TestReplicaLocallyReplacesWriterTerm(t *testing.T) {
 		})
 		defer c.Close()
 		mockey.Mock((*ReplicaControl).writerSource).Return(writerRegistration{}, nil, nil).Build()
-		mockey.Mock((*handoffTestWAL).Promote).To(func(side *handoffTestWAL, ctx context.Context, grant types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+		mockey.Mock((*handoffTestWAL).Promote).To(func(side *handoffTestWAL, ctx context.Context, grant types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
 			require.Same(t, reader, side)
 			require.Equal(t, want, grant)
-			require.NoError(t, activate(ctx))
+			require.NoError(t, activate(ctx, message.WALNameTest))
 			return next, nil
 		}).Build()
 		w, err := c.reconcile(context.Background(), "p", r, previous, replicaTarget{channel: want})

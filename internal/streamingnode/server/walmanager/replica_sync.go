@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -365,7 +366,7 @@ func (c *ReplicaControl) reconcile(ctx context.Context, name string, r *localRep
 			}
 		}
 		if current == nil {
-			if err := h.activate(ctx); err != nil {
+			if err := h.activate(ctx, message.WALNameUnknown); err != nil {
 				return nil, err
 			}
 		} else {

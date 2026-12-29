@@ -827,3 +827,15 @@ func TestImportTask_PreExecuteSkipsNumpySchemaCheck(t *testing.T) {
 		require.NoError(t, run("staging/pk.npy", "staging/"+name+".npy"), name)
 	}
 }
+
+func TestImportTask_PreExecuteAutoCommit(t *testing.T) {
+	paramtable.Init()
+	for _, value := range []string{"0", "f", "F", "1", "t", "T", "", "unknown", " false "} {
+		task := newImportTaskForPreExecute(t, []*commonpb.KeyValuePair{{Key: importutilv2.AutoCommitKey, Value: value}})
+		assert.ErrorIs(t, task.PreExecute(context.Background()), merr.ErrParameterInvalid, value)
+	}
+	for _, value := range []string{"true", "false", "TrUe", "FaLsE"} {
+		task := newImportTaskForPreExecute(t, []*commonpb.KeyValuePair{{Key: importutilv2.AutoCommitKey, Value: value}})
+		assert.NoError(t, task.PreExecute(context.Background()), value)
+	}
+}
