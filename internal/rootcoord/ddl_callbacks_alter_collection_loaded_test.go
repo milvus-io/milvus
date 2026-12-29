@@ -21,16 +21,13 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -215,75 +212,20 @@ func TestAlterCollectionFieldRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 	})
 	require.NoError(t, merr.CheckRPCCall(resp, err))
 	assertFieldProperties(t, ctx, core, dbName, collectionName, fieldName, "custom_key", "custom_val")
-}
 
-func TestIsCollectionLoadedForAlterFallback(t *testing.T) {
-	ctx := context.Background()
-	patch := mockey.Mock(qvresource.Resource).Return(&qvresource.Resources{}).Build()
-	t.Cleanup(func() { patch.UnPatch() })
-
-	t.Run("nil mixCoord returns not loaded", func(t *testing.T) {
-		core := &Core{}
-		loaded, err := core.isCollectionLoadedForAlter(ctx, 100)
-		require.NoError(t, err)
-		require.False(t, loaded)
-	})
-
-	t.Run("ShowLoadCollections returns loaded collection", func(t *testing.T) {
-		mixCoord := imocks.NewMixCoord(t)
-		mixCoord.EXPECT().ShowLoadCollections(mock.Anything, &querypb.ShowCollectionsRequest{
-			CollectionIDs: []int64{100},
-		}).Return(&querypb.ShowCollectionsResponse{
-			Status:        merr.Success(),
-			CollectionIDs: []int64{100},
-		}, nil).Once()
-
-		core := &Core{mixCoord: mixCoord}
-		loaded, err := core.isCollectionLoadedForAlter(ctx, 100)
-		require.NoError(t, err)
-		require.True(t, loaded)
-	})
-
-	t.Run("ShowLoadCollections returns ErrCollectionNotLoaded", func(t *testing.T) {
-		mixCoord := imocks.NewMixCoord(t)
-		mixCoord.EXPECT().ShowLoadCollections(mock.Anything, &querypb.ShowCollectionsRequest{
-			CollectionIDs: []int64{100},
-		}).Return(&querypb.ShowCollectionsResponse{
-			Status: merr.Status(merr.WrapErrCollectionNotLoaded(100)),
-		}, nil).Once()
-
-		core := &Core{mixCoord: mixCoord}
-		loaded, err := core.isCollectionLoadedForAlter(ctx, 100)
-		require.NoError(t, err)
-		require.False(t, loaded)
-	})
-
-	t.Run("ShowLoadCollections propagates error to validators", func(t *testing.T) {
-		expectedErr := merr.WrapErrServiceUnavailableMsg("querycoord unavailable")
-		mixCoord := imocks.NewMixCoord(t)
-		mixCoord.EXPECT().ShowLoadCollections(mock.Anything, &querypb.ShowCollectionsRequest{
-			CollectionIDs: []int64{100},
-		}).Return(&querypb.ShowCollectionsResponse{
-			Status: merr.Status(expectedErr),
-		}, nil).Times(2)
-
-		core := &Core{mixCoord: mixCoord}
-		err := core.validateCollectionLoadedForAlterProperties(
-			ctx,
-			100,
-			"test_coll",
-			[]*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
-			nil,
-		)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-
-		err = core.validateCollectionLoadedForAlterFieldProperties(
-			ctx,
-			100,
-			"test_coll",
-			[]*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
-			nil,
-		)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-	})
+	// Collection-level warmup keys are outside field warmup scope (common.IsFieldWarmupKey).
+	require.NoError(t, validateCollectionLoadedForAlterFieldProperties(
+		ctx,
+		coll.CollectionID,
+		collectionName,
+		[]*commonpb.KeyValuePair{{Key: common.WarmupScalarFieldKey, Value: common.WarmupSync}},
+		nil,
+	))
+	require.NoError(t, validateCollectionLoadedForAlterFieldProperties(
+		ctx,
+		coll.CollectionID,
+		collectionName,
+		nil,
+		[]string{common.WarmupVectorFieldKey},
+	))
 }

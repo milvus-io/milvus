@@ -22,7 +22,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -87,7 +86,7 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		return err
 	}
 
-	if err := c.validateCollectionLoadedForAlterProperties(ctx, coll.CollectionID, req.GetCollectionName(), req.GetProperties(), req.GetDeleteKeys()); err != nil {
+	if err := validateCollectionLoadedForAlterProperties(ctx, coll.CollectionID, req.GetCollectionName(), req.GetProperties(), req.GetDeleteKeys()); err != nil {
 		return err
 	}
 
@@ -227,57 +226,48 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 	return nil
 }
 
-func (c *Core) isCollectionLoadedForAlter(ctx context.Context, collectionID int64) (bool, error) {
-	if resources := qvresource.Resource(); resources != nil && resources.LoadConfigs != nil {
-		return resources.LoadConfigs.Contains(collectionID), nil
-	}
-	if c.mixCoord == nil {
-		return false, nil
-	}
-	resp, err := c.mixCoord.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{
-		CollectionIDs: []int64{collectionID},
-	})
-	if err = merr.CheckRPCCall(resp, err); err != nil {
-		if errors.Is(err, merr.ErrCollectionNotLoaded) {
-			return false, nil
-		}
-		return false, err
-	}
-	return funcutil.SliceContain(resp.GetCollectionIDs(), collectionID), nil
+type restrictedLoadedAlter struct {
+	hasMmap             bool
+	hasWarmup           bool
+	restrictedDeleteKey string
 }
 
-func (c *Core) validateCollectionLoadedForAlterProperties(
+func (r restrictedLoadedAlter) empty() bool {
+	return !r.hasMmap && !r.hasWarmup && r.restrictedDeleteKey == ""
+}
+
+func findRestrictedLoadedAlter(
+	properties []*commonpb.KeyValuePair,
+	deleteKeys []string,
+	isWarmupKey func(string) bool,
+) restrictedLoadedAlter {
+	var restricted restrictedLoadedAlter
+	for _, prop := range properties {
+		switch {
+		case prop.GetKey() == common.MmapEnabledKey:
+			restricted.hasMmap = true
+		case isWarmupKey(prop.GetKey()):
+			restricted.hasWarmup = true
+		}
+	}
+	for _, key := range deleteKeys {
+		if key == common.MmapEnabledKey || isWarmupKey(key) {
+			restricted.restrictedDeleteKey = key
+			break
+		}
+	}
+	return restricted
+}
+
+func validateCollectionLoadedForAlterProperties(
 	ctx context.Context,
 	collectionID int64,
 	collectionName string,
 	properties []*commonpb.KeyValuePair,
 	deleteKeys []string,
 ) error {
-	var hasMmap, hasWarmup bool
-	for _, prop := range properties {
-		switch {
-		case prop.GetKey() == common.MmapEnabledKey:
-			hasMmap = true
-		case common.IsWarmupKey(prop.GetKey()):
-			hasWarmup = true
-		}
-	}
-	var restrictedDeleteKey string
-	for _, key := range deleteKeys {
-		if key == common.MmapEnabledKey || common.IsWarmupKey(key) {
-			restrictedDeleteKey = key
-			break
-		}
-	}
-	if !hasMmap && !hasWarmup && restrictedDeleteKey == "" {
-		return nil
-	}
-
-	loaded, err := c.isCollectionLoadedForAlter(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-	if !loaded {
+	restricted := findRestrictedLoadedAlter(properties, deleteKeys, common.IsWarmupKey)
+	if restricted.empty() || !qvresource.Resource().LoadConfigs.Contains(collectionID) {
 		return nil
 	}
 
@@ -285,50 +275,27 @@ func (c *Core) validateCollectionLoadedForAlterProperties(
 		mlog.FieldCollectionID(collectionID),
 		mlog.FieldCollectionName(collectionName),
 	)
-	if hasMmap {
+	if restricted.hasMmap {
 		return merr.WrapErrCollectionLoaded(collectionName, "can not alter mmap properties if collection loaded")
 	}
-	if hasWarmup {
+	if restricted.hasWarmup {
 		return merr.WrapErrCollectionLoaded(collectionName, "can not alter warmup properties if collection loaded")
 	}
-	if restrictedDeleteKey == common.MmapEnabledKey {
+	if restricted.restrictedDeleteKey == common.MmapEnabledKey {
 		return merr.WrapErrCollectionLoaded(collectionName, "can not delete mmap properties if collection loaded")
 	}
-	return merr.WrapErrCollectionLoaded(collectionName, "can not delete %s properties if collection loaded", restrictedDeleteKey)
+	return merr.WrapErrCollectionLoaded(collectionName, "can not delete %s properties if collection loaded", restricted.restrictedDeleteKey)
 }
 
-func (c *Core) validateCollectionLoadedForAlterFieldProperties(
+func validateCollectionLoadedForAlterFieldProperties(
 	ctx context.Context,
 	collectionID int64,
 	collectionName string,
 	properties []*commonpb.KeyValuePair,
 	deleteKeys []string,
 ) error {
-	var hasMmap, hasWarmup bool
-	for _, prop := range properties {
-		switch {
-		case prop.GetKey() == common.MmapEnabledKey:
-			hasMmap = true
-		case common.IsWarmupKey(prop.GetKey()):
-			hasWarmup = true
-		}
-	}
-	var hasDeleteRestricted bool
-	for _, key := range deleteKeys {
-		if key == common.MmapEnabledKey || common.IsWarmupKey(key) {
-			hasDeleteRestricted = true
-			break
-		}
-	}
-	if !hasMmap && !hasWarmup && !hasDeleteRestricted {
-		return nil
-	}
-
-	loaded, err := c.isCollectionLoadedForAlter(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-	if !loaded {
+	restricted := findRestrictedLoadedAlter(properties, deleteKeys, common.IsFieldWarmupKey)
+	if restricted.empty() || !qvresource.Resource().LoadConfigs.Contains(collectionID) {
 		return nil
 	}
 
@@ -336,10 +303,10 @@ func (c *Core) validateCollectionLoadedForAlterFieldProperties(
 		mlog.FieldCollectionID(collectionID),
 		mlog.FieldCollectionName(collectionName),
 	)
-	if hasMmap {
+	if restricted.hasMmap {
 		return merr.WrapErrCollectionLoaded(collectionName, "can not alter collection field properties if collection loaded")
 	}
-	if hasWarmup {
+	if restricted.hasWarmup {
 		return merr.WrapErrCollectionLoaded(collectionName, "can not alter warmup if collection loaded")
 	}
 	return merr.WrapErrCollectionLoaded(collectionName, "can not drop collection field properties if collection loaded")
