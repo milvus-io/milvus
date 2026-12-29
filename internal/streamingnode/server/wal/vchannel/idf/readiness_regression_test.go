@@ -112,16 +112,16 @@ func TestReleaseAdvancesAllReadSchemasBeforeOldFilesCanDrop(t *testing.T) {
 	require.NoError(t, first.provider.chunkManager.Remove(t.Context(), path))
 	version.StreamingVersion++
 	resources = nil // advancing needs to subtract the old on-disk contribution
-	require.Error(t, module.BeforeRelease(t.Context(), version), "missing old stats must prevent Dropped")
+	require.Error(t, module.BeforeRelease(t.Context(), version, 0), "missing old stats must prevent Dropped")
 	require.Equal(t, version, module.minDataVersion, "a failed release must still fence new snapshots")
 	require.NoError(t, first.provider.chunkManager.Write(t.Context(), path, data))
-	require.NoError(t, module.BeforeRelease(t.Context(), version))
+	require.NoError(t, module.BeforeRelease(t.Context(), version, 0))
 	require.Equal(t, version, first.currentVersion)
 	require.Equal(t, version, second.currentVersion)
 	require.Empty(t, first.currentSealed)
 	require.Empty(t, second.currentSealed)
 	require.NoError(t, first.provider.chunkManager.Remove(t.Context(), path))
-	require.NoError(t, module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 10}))
+	require.NoError(t, module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 10}, 0))
 	require.Equal(t, version, module.minDataVersion)
 }
 
@@ -161,16 +161,16 @@ func TestSchemaPreparationAndReleaseShareDataViewFloor(t *testing.T) {
 		t.Fatal("schema preparation did not start")
 	}
 	floor := qviews.DataVersion{StreamingVersion: 20}
-	require.ErrorIs(t, module.BeforeRelease(t.Context(), floor), merr.ErrServiceNotReady)
+	require.ErrorIs(t, module.BeforeRelease(t.Context(), floor, 0), merr.ErrServiceNotReady)
 	unblock()
 	require.NoError(t, <-prepared)
-	require.NoError(t, module.BeforeRelease(t.Context(), floor))
+	require.NoError(t, module.BeforeRelease(t.Context(), floor, 0))
 	meta.SchemaVersion = 2
 	require.NoError(t, module.BindView(proto.Clone(meta).(*viewpb.QueryViewMeta)).Prepare(t.Context(), nil))
 	require.EqualValues(t, 10, (<-captureVersions).StreamingVersion)
 	require.Equal(t, floor, <-captureVersions, "a disabled default oracle cannot erase the release floor")
 	require.EqualValues(t, 10, meta.GetVersion().GetDataVersion().GetStreamingVersion(), "preparation must not mutate View metadata")
-	require.NoError(t, module.BeforeRelease(context.Background(), qviews.DataVersion{StreamingVersion: 15}))
+	require.NoError(t, module.BeforeRelease(context.Background(), qviews.DataVersion{StreamingVersion: 15}, 0))
 	meta.SchemaVersion = 4
 	require.NoError(t, module.BindView(proto.Clone(meta).(*viewpb.QueryViewMeta)).Prepare(t.Context(), nil))
 	require.Equal(t, floor, <-captureVersions)
@@ -198,14 +198,14 @@ func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
 		})
 		return true
 	}
-	patch := mockey.Mock((*oracleRuntime).PrepareDataVersion).To(func(_ *oracleRuntime, _ context.Context, target qviews.DataVersion) error {
+	patch := mockey.Mock((*oracleRuntime).prepareDataVersion).To(func(_ *oracleRuntime, _ context.Context, target qviews.DataVersion, _ int64) error {
 		advancing <- target
 		<-resume
 		return nil
 	}).Build()
 	defer patch.UnPatch()
 	released := make(chan error, 1)
-	go func() { released <- module.BeforeRelease(t.Context(), floor) }()
+	go func() { released <- module.BeforeRelease(t.Context(), floor, 0) }()
 	select {
 	case target := <-advancing:
 		require.Equal(t, floor, target)
@@ -244,7 +244,7 @@ func TestReleaseWaitsForCanceledLazyReaderToExit(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-queryDone, context.Canceled)
 	released := make(chan error, 1)
-	go func() { released <- module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 11}) }()
+	go func() { released <- module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 11}, 0) }()
 	<-canceled
 	require.Never(t, func() bool { return len(released) > 0 }, 20*time.Millisecond, time.Millisecond)
 	unblock()

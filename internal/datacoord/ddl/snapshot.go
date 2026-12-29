@@ -20,6 +20,8 @@ import (
 	"context"
 	"sort"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
@@ -28,13 +30,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
-// New CreateSnapshot broadcasts carry a pre-allocated snapshot_id in the header
-// so WAL replays converge on the same catalog key under KeyNotExist CAS; legacy
-// messages with snapshot_id == 0 ask the manager to allocate one.
+// CreateSnapshotV2AckCallback uses the primary ID or allocates locally for legacy messages.
 func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultCreateSnapshotMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	log := mlog.With(
 		mlog.FieldCollectionID(header.CollectionId),
@@ -42,10 +45,17 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
 
+	var acks map[string]*message.AppendResult
+	if header.GetSnapshotId() != 0 && message.IsAckBarrier(result.Message) {
+		acks = result.Results
+	}
 	positions := make([]*msgpb.MsgPosition, 0, len(result.Results))
 	for channel, fence := range result.Results {
 		if funcutil.IsControlChannel(channel) {
 			continue
+		}
+		if fence == nil || fence.LastConfirmedMessageID == nil || (acks != nil && fence.AckDataVersion == nil) {
+			return merr.WrapErrDataIntegrityMsg("incomplete snapshot checkpoint for shard %s", channel)
 		}
 		positions = append(positions, &msgpb.MsgPosition{
 			ChannelName: channel,
@@ -55,8 +65,20 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 		})
 	}
 	sort.Slice(positions, func(i, j int) bool { return positions[i].GetChannelName() < positions[j].GetChannelName() })
-	snapshotID, err := c.SnapshotManager.CreateSnapshotWithID(ctx, header.GetSnapshotId(), header.CollectionId,
-		header.Name, header.Description, header.CompactionProtectionSeconds, positions)
+	var snapshotID int64
+	var err error
+	// Pre-CDC writers allocated IDs for local SYNC_UP messages. Replicable
+	// SYNC_UP still needs its generation identity even without pinned views.
+	if header.GetSnapshotId() == 0 || (result.Message.IsUnreplicable() && !message.IsAckBarrier(result.Message)) {
+		snapshotID, err = c.SnapshotManager.CreateSnapshotWithID(ctx, header.GetSnapshotId(), header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
+	} else {
+		snapshotID, err = c.SnapshotManager.CreateSnapshotFromAck(ctx, header, positions, acks, !result.Message.IsUnreplicable())
+		// Retrying the same pinned revision cannot upgrade its storage format.
+		if errors.Is(err, merr.ErrOperationNotSupported) {
+			log.Error(ctx, "skipping snapshot with unsupported base", mlog.Int64("snapshotID", header.GetSnapshotId()), mlog.Err(err))
+			return nil
+		}
+	}
 	if err != nil {
 		log.Error(ctx, "failed to create snapshot via DDL callback", mlog.Err(err))
 		return err
@@ -66,15 +88,12 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	return nil
 }
 
-// dropSnapshotV2AckCallback handles the callback for DropSnapshot DDL message.
-//
-// Precondition: the service-layer DropSnapshot acquires the (collectionID, snapshotName)
-// exclusive resource key lock and does a pin check under that lock before broadcasting.
-// PinSnapshotData also takes the same key (shared mode), so no concurrent Pin can add
-// pins while this callback runs. Therefore snapshotManager.DropSnapshot is guaranteed
-// never to return ErrSnapshotPinned on this path — the only remaining failure modes are
-// transient (etcd/network), which are correctly retried by the ack scheduler loop.
+// DropSnapshotV2AckCallback retires the exact generation. A replica can have
+// local readers even though the primary checked its pins before broadcasting.
 func (c *Callbacks) DropSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultDropSnapshotMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	log := mlog.With(
 		mlog.String("snapshotName", header.Name),
@@ -83,7 +102,7 @@ func (c *Callbacks) DropSnapshotV2AckCallback(ctx context.Context, result messag
 	log.Info(ctx, "dropSnapshotV2AckCallback received")
 
 	// Delete snapshot using SnapshotManager interface (idempotent)
-	if err := c.SnapshotManager.DropSnapshot(ctx, header.CollectionId, header.Name); err != nil {
+	if err := c.SnapshotManager.DropSnapshotWithID(ctx, header.CollectionId, header.Name, header.GetSnapshotId()); err != nil {
 		log.Error(ctx, "failed to drop snapshot via DDL callback", mlog.Err(err))
 		return err
 	}
@@ -126,6 +145,9 @@ func (c *Callbacks) RestoreSnapshotV2AckCallback(ctx context.Context, result mes
 		return nil
 	}
 	header := result.Message.Header()
+	if skip, err := c.checkRestoreDDL(ctx, header.GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	log := mlog.With(
 		mlog.String("snapshotName", header.SnapshotName),
 		mlog.FieldCollectionID(header.CollectionId),

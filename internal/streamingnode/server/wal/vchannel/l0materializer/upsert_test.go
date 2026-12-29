@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -29,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 )
@@ -44,31 +42,34 @@ func walUpsert(tt uint64) message.ImmutableMessage {
 		}}}, &msgpb.DeleteRequest{CollectionID: 1, PartitionID: -1, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"key"}}}}})).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
 }
 
-func TestWALMaterializerUpsertChargesOnlyDeletes(t *testing.T) {
+func TestUpsertChargesOnlyDeletes(t *testing.T) {
 	for _, transaction := range []bool{false, true} {
 		name := "autocommit"
 		if transaction {
 			name = "transaction"
 		}
 		t.Run(name, func(t *testing.T) {
-			m, tasks, batches := testWALMaterializer(t, 0, 4096)
+			m, tasks, batches := testMaterializer(t, 0)
+			m.materializeMaxBytes = 4096
 			upsert := walUpsert(100)
 			raw := upsert
 			if transaction {
 				raw = walTxn(t, upsert)
 			}
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-			walObserve(m, tracker, raw)
+			owner := tracker.Track(raw)
+			summary := m.reader.(*walsummary.Manager)
+			summary.ObserveMessage(t.Context(), raw)
+			m.ObserveMessage(raw)
+			owner.Release()
 			require.Greater(t, raw.EstimateSize(), 4096)
-			deletions, err := messageutil.DeleteRequests(context.Background(), upsert)
-			require.NoError(t, err)
-			require.Len(t, deletions, 1)
-			deletion := deletions[0]
-			expected := uint64(proto.Size(deletion.GetPrimaryKeys()) + 8)
-			require.Equal(t, expected, m.pendingBytes, "vector bytes belong to L1, not L0 pressure")
+			stats := summary.TransformStats("v1", 0, raw.TimeTick())
+			require.Positive(t, stats.Bytes)
+			require.Less(t, stats.Bytes, m.materializeMaxBytes)
 			require.Empty(t, *tasks)
-			require.Zero(t, tracker.CompletedPoint().TimeTick)
-			m.RequestPersistThrough(raw.TimeTick())
+			require.Zero(t, tracker.Pending())
+			require.Empty(t, m.pendingFlushes)
+			m.RequestBacklogThrough(raw.TimeTick())
 			require.Len(t, *tasks, 1)
 			require.NoError(t, (*tasks)[0].Execute(context.Background()))
 			require.Equal(t, raw.TimeTick(), tracker.CompletedPoint().TimeTick)
@@ -77,7 +78,7 @@ func TestWALMaterializerUpsertChargesOnlyDeletes(t *testing.T) {
 			require.Equal(t, raw.TimeTick(), entry.GetTimeTick())
 			require.Equal(t, int64(-1), entry.GetDelete().GetBlocks()[0].GetPartitionId())
 			require.Equal(t, []string{"key"}, entry.GetDelete().GetBlocks()[0].GetPrimaryKeys().GetStrId().GetData())
-			require.Zero(t, m.pendingBytes)
+			require.Empty(t, m.pendingFlushes)
 		})
 	}
 }
@@ -95,4 +96,45 @@ func TestSummaryReaderMaterializerConsumesUpsert(t *testing.T) {
 	entry := (*batches)[0].Entries[0]
 	require.Equal(t, raw.TimeTick(), entry.GetTimeTick())
 	require.Equal(t, []string{"key"}, entry.GetDelete().GetBlocks()[0].GetPrimaryKeys().GetStrId().GetData())
+}
+
+func walDelete(tt uint64) message.ImmutableMessage {
+	return walDeleteOn("v1", tt)
+}
+
+func walDeleteOn(vchannel string, tt uint64) message.ImmutableMessage {
+	return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+}
+
+func walFlush(vc string, tt uint64) message.ImmutableMessage {
+	return message.NewManualFlushMessageBuilderV2().WithVChannel(vc).WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+}
+
+func walTxn(t *testing.T, children ...message.ImmutableMessage) message.ImmutableMessage {
+	txnContext := message.TxnContext{TxnID: 1}
+	id := rmq.NewRmqID(1)
+	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("v1").WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable().WithTxnContext(txnContext).WithTimeTick(1).WithLastConfirmed(id).IntoImmutableMessage(id)
+	builder := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin))
+	for _, child := range children {
+		builder.Add(child)
+	}
+	commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable().WithTxnContext(txnContext).WithTimeTick(300).WithLastConfirmed(id).IntoImmutableMessage(rmq.NewRmqID(300))
+	txn, err := builder.Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+	require.NoError(t, err)
+	return txn
+}
+
+func TestWholeTxnAndEmptyTxn(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.ObserveMessage(walTxn(t))
+	require.Zero(t, m.requestedThrough)
+	raw := walTxn(t, walDelete(100), walDelete(200))
+	m.reader.(*walsummary.Manager).ObserveMessage(t.Context(), raw)
+	m.ObserveMessage(raw)
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+	require.Len(t, (*batches)[0].Entries, 1)
+	require.Len(t, (*batches)[0].Entries[0].GetDelete().GetBlocks(), 2)
+	require.Equal(t, raw.TimeTick(), m.MaterializedTimeTick())
 }

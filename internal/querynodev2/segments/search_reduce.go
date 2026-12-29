@@ -327,7 +327,8 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 		return ret, merr.Wrap(err, "failed to construct group by output")
 	}
 	if float64(filteredCount) >= 0.3*float64(groupBound) {
-		mlog.Warn(ctx, "GroupBy reduce filtered too many results, "+
+		// Overlapping groups across segments can trigger this warning on every search.
+		mlog.RatedWarn(ctx, 0.2, "GroupBy reduce filtered too many results, "+
 			"this may influence the final result seriously",
 			mlog.Int64("filteredCount", filteredCount),
 			mlog.Int64("groupBound", groupBound))

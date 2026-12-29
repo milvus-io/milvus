@@ -312,10 +312,14 @@ func TestMigrationActivationDrainsSmallDelete(t *testing.T) {
 				materialized <- req.Entries[0].GetTimeTick()
 				return nil
 			}).Build().UnPatch()
-			stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 2), closed: make(chan struct{})}
+			stream := &blockingRecoveryStream{ch: make(chan message.ImmutableMessage, 3), closed: make(chan struct{})}
 			raw := message.MustAsImmutableDeleteMessageV1(newRecoveryTestDeleteMessage(t, "v1", 901))
 			stream.ch <- message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(raw.Header()).WithBody(raw.MustBody()).MustBuildMutable().WithTimeTick(901).WithLastConfirmed(seek.MessageID).IntoImmutableMessage(rmq.NewRmqID(11))
-			barrier := message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).MustBuildMutable().WithTimeTick(1000).WithLastConfirmed(rmq.NewRmqID(11)).IntoImmutableMessage(rmq.NewRmqID(12))
+			// The migration writer inserts an explicit local FlushAll before the barrier.
+			stream.ch <- message.NewFlushAllMessageBuilderV2().WithAllVChannel().WithUnreplicable().
+				WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+				MustBuildMutable().WithTimeTick(950).WithLastConfirmed(rmq.NewRmqID(11)).IntoImmutableMessage(rmq.NewRmqID(12))
+			barrier := message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).MustBuildMutable().WithTimeTick(1000).WithLastConfirmed(rmq.NewRmqID(12)).IntoImmutableMessage(rmq.NewRmqID(13))
 			stream.ch <- barrier
 			opened, _, err := rs.activate(ctx, &recordingRecoveryStreamBuilder{stream: stream}, barrier)
 			if cancelFlush {

@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/grep/native"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	internaltypeutil "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -40,13 +41,15 @@ import (
 )
 
 type QueryScan struct {
-	req      *querypb.QueryRequest
-	schema   *schemapb.CollectionSchema
-	prepared *chain.QueryChainPlan
-	results  []RetrieveSegmentResult
-	plan     *segcore.RetrievePlan
-	repr     *chain.ChainRepr
-	scanned  []*chain.DataFrame
+	req         *querypb.QueryRequest
+	schema      *schemapb.CollectionSchema
+	prepared    *chain.QueryChainPlan
+	results     []RetrieveSegmentResult
+	plan        *segcore.RetrievePlan
+	repr        *chain.ChainRepr
+	fieldID     int64
+	jsonPointer string
+	scanned     []*chain.DataFrame
 }
 
 func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSchema, prepared *chain.QueryChainPlan, results []RetrieveSegmentResult, plan *segcore.RetrievePlan) (*QueryScan, error) {
@@ -57,11 +60,22 @@ func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSche
 	if err != nil {
 		return nil, err
 	}
-	return &QueryScan{req: req, schema: schema, prepared: prepared, results: results, plan: plan, repr: repr, scanned: make([]*chain.DataFrame, len(results))}, nil
+	resolved := prepared.InputPlan.Inputs[0]
+	return &QueryScan{
+		req:         req,
+		schema:      schema,
+		prepared:    prepared,
+		results:     results,
+		plan:        plan,
+		repr:        repr,
+		fieldID:     resolved.SourceFieldID,
+		jsonPointer: internaltypeutil.EncodeJSONPointer(resolved.NestedPath),
+		scanned:     make([]*chain.DataFrame, len(results)),
+	}, nil
 }
 
 func (q *QueryScan) Scan(ctx context.Context, i int) error {
-	frame, err := runQueryScanSegment(ctx, q.prepared.InputPlan.Inputs[0].SourceFieldID, q.req.GetReq().GetLimit(), q.repr, q.results[i], q.plan)
+	frame, err := runQueryScanSegment(ctx, q.fieldID, q.jsonPointer, q.req.GetReq().GetLimit(), q.repr, q.results[i], q.plan)
 	q.scanned[i] = frame
 	return err
 }
@@ -307,7 +321,7 @@ func importQueryScanCandidates(input RetrieveSegmentResult) (*chain.DataFrame, e
 	return builder.Build(), nil
 }
 
-func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *chain.ChainRepr,
+func runQueryScanSegment(ctx context.Context, fieldID int64, jsonPointer string, queryLimit int64, repr *chain.ChainRepr,
 	input RetrieveSegmentResult, plan *segcore.RetrievePlan,
 ) (*chain.DataFrame, error) {
 	if err := ctx.Err(); err != nil {
@@ -318,7 +332,8 @@ func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *c
 		return nil, err
 	}
 	binding := types.FunctionBuildContext{QueryScan: &types.QueryScanBuildContext{
-		FieldID: fieldID, QueryLimit: queryLimit, Segment: &queryScanGrepSegment{
+		FieldID: fieldID, JSONPointer: jsonPointer,
+		QueryLimit: queryLimit, Segment: &queryScanGrepSegment{
 			Segment: segcore.NewGrepSegment(csegment), segmentType: segmentType,
 		},
 	}}

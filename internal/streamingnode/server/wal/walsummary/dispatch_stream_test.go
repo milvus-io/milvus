@@ -224,10 +224,9 @@ func TestDispatchStreamPagedReplayBackpressureAndTransaction(t *testing.T) {
 	h := &recordingTransformHandler{events: make(chan wal.TransformLogStreamEvent, n+4), done: make(chan struct{})}
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
-	var original func(*recordingTransformHandler, wal.TransformLogStreamEvent)
-	patch := mockey.Mock((*recordingTransformHandler).Handle).Origin(&original).To(func(h *recordingTransformHandler, e wal.TransformLogStreamEvent) {
+	patch := mockey.Mock((*recordingTransformHandler).Handle).To(func(h *recordingTransformHandler, e wal.TransformLogStreamEvent) {
 		once.Do(func() { close(entered); <-release })
-		original(h, e)
+		h.events <- e
 	}).Build()
 	defer patch.UnPatch()
 	sub, err := s.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{SubscriptionID: 42, VChannel: "v", Handler: h})
@@ -417,6 +416,7 @@ func TestDispatchStreamKeepsExistingFastForwardPolicy(t *testing.T) {
 	m, _ := newTestManagerWithStore(t)
 	m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v", 10, 1, 10))
 	require.NoError(t, persistSummary(t.Context(), m))
+	m.AdvanceGCTimeTick("v", 10)
 	m.SetDataViewRetention("v", 10)
 	m.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(t.Context(), m))

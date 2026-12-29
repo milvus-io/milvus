@@ -85,6 +85,13 @@ func WithProcessEnv(env func(role string, nodeID int64) map[string]string) MiniC
 	return func(c *MiniClusterV3) { c.processEnv = env }
 }
 
+// WithQueryAndStreamingOnProxy reduces the number of processes in dual-cluster
+// tests. Only the Proxy has a separate client for these three colocated roles.
+// MixCoord and DataNode can still be stopped and restarted independently.
+func WithQueryAndStreamingOnProxy() MiniClusterV3Option {
+	return func(c *MiniClusterV3) { c.queryAndStreamingOnProxy = true }
+}
+
 // WithMetricsPorts gives every process its own metrics/HTTP port, a free
 // one picked when the process is created, so a test can scrape one
 // (MilvusProcess.GetMetricsAddr).
@@ -133,6 +140,8 @@ func NewMiniClusterV3(
 
 type MiniClusterV3 struct {
 	mlog.Binder
+
+	queryAndStreamingOnProxy bool
 
 	ctx                   context.Context
 	mu                    sync.Mutex
@@ -190,8 +199,10 @@ func (c *MiniClusterV3) init() {
 	c.defaultMixCoord = c.AddMixCoord(WithoutWaitForReady())
 	c.defaultProxy = c.AddProxy(WithoutWaitForReady())
 	c.defaultDataNode = c.AddDataNode(WithoutWaitForReady())
-	c.defaultQueryNode = c.AddQueryNode(WithoutWaitForReady())
-	c.defaultStreamingNode = c.AddStreamingNode(WithoutWaitForReady())
+	if !c.queryAndStreamingOnProxy {
+		c.defaultQueryNode = c.AddQueryNode(WithoutWaitForReady())
+		c.defaultStreamingNode = c.AddStreamingNode(WithoutWaitForReady())
+	}
 	c.Logger().Info(c.ctx,
 
 		"set default node for mini cluster v3 done", mlog.Duration("cost", time.Since(now)))
@@ -234,8 +245,12 @@ func (c *MiniClusterV3) initMilvusClient() {
 		panic(err)
 	}
 
-	// wait for proxy ready.
-	clientConn, err := grpc.DialContext(c.ctx, "localhost:19530", getGrpcDialOpt()...)
+	// Multi-cluster tests bind independent Proxy endpoints.
+	port := c.extraEnv["PROXY_PORT"]
+	if port == "" {
+		port = "19530"
+	}
+	clientConn, err := grpc.DialContext(c.ctx, "localhost:"+port, getGrpcDialOpt()...)
 	if err != nil {
 		panic(err)
 	}
@@ -251,10 +266,10 @@ func (c *MiniClusterV3) initInternalClient() {
 	if c.DataNodeClient == nil {
 		c.DataNodeClient = c.defaultDataNode.MustGetClient(c.ctx)
 	}
-	if c.StreamingNodeClient == nil {
+	if !c.queryAndStreamingOnProxy && c.StreamingNodeClient == nil {
 		c.StreamingNodeClient = c.defaultStreamingNode.MustGetClient(c.ctx)
 	}
-	if c.QueryNodeClient == nil {
+	if !c.queryAndStreamingOnProxy && c.QueryNodeClient == nil {
 		c.QueryNodeClient = c.defaultQueryNode.MustGetClient(c.ctx)
 	}
 	if c.ProxyClient == nil {
@@ -432,11 +447,19 @@ func (c *MiniClusterV3) clearRedundantNodes() {
 	})
 	c.mu.Unlock()
 
-	wg.Add(5)
+	wg.Add(3)
 	go clearNodes(c.defaultMixCoord.MilvusProcess, mixcoords, func() { c.AddMixCoord(WithoutWaitForReady()) })
 	go clearNodes(c.defaultDataNode.MilvusProcess, datanodes, func() { c.AddDataNode(WithoutWaitForReady()) })
-	go clearNodes(c.defaultQueryNode.MilvusProcess, querynodes, func() { c.AddQueryNode(WithoutWaitForReady()) })
-	go clearNodes(c.defaultStreamingNode.MilvusProcess, streamingnodes, func() { c.AddStreamingNode(WithoutWaitForReady()) })
+	if c.queryAndStreamingOnProxy {
+		// Reset keeps these roles in the Proxy. Any standalone workers are redundant.
+		for _, node := range append(querynodes, streamingnodes...) {
+			node.Stop()
+		}
+	} else {
+		wg.Add(2)
+		go clearNodes(c.defaultQueryNode.MilvusProcess, querynodes, func() { c.AddQueryNode(WithoutWaitForReady()) })
+		go clearNodes(c.defaultStreamingNode.MilvusProcess, streamingnodes, func() { c.AddStreamingNode(WithoutWaitForReady()) })
+	}
 	go clearNodes(c.defaultProxy.MilvusProcess, proxies, func() { c.AddProxy(WithoutWaitForReady()) })
 	wg.Wait()
 }
@@ -465,7 +488,7 @@ func (c *MiniClusterV3) resetDefaultNodes() {
 		c.DataNodeClient = nil
 	}
 
-	if !c.defaultQueryNode.IsWorking() {
+	if !c.queryAndStreamingOnProxy && !c.defaultQueryNode.IsWorking() {
 		for _, node := range c.querynode {
 			if node.IsWorking() {
 				c.defaultQueryNode = node
@@ -475,7 +498,7 @@ func (c *MiniClusterV3) resetDefaultNodes() {
 		c.QueryNodeClient = nil
 	}
 
-	if !c.defaultStreamingNode.IsWorking() {
+	if !c.queryAndStreamingOnProxy && !c.defaultStreamingNode.IsWorking() {
 		for _, node := range c.streamingnode {
 			if node.IsWorking() {
 				c.defaultStreamingNode = node
@@ -717,7 +740,11 @@ func (c *MiniClusterV3) AddProxy(opts ...ClusterOperationOpt) (mp *process.Proxy
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	pn := process.NewProxyProcess(c.getOptions("proxy")...)
+	options := c.getOptions("proxy")
+	if c.queryAndStreamingOnProxy {
+		options = append(options, process.WithQueryAndStreamingOnProxy())
+	}
+	pn := process.NewProxyProcess(options...)
 	c.proxy[pn.GetNodeID()] = pn
 	return pn
 }
