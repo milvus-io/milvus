@@ -69,16 +69,16 @@ func TestParsedArrayContainmentAdmission(t *testing.T) {
 			require.NoError(t, err)
 			before := proto.Clone(source)
 			expression, err := translation.NewTranslator(helper, runtime.SharedFunctionContext()).FromExpr(source, nil)
-			require.Nil(t, expression)
-			require.ErrorContains(t, err, "predicate translation")
+			require.NoError(t, err)
+			require.Equal(t, expressions.OpaqueKind, expression.Kind())
 			validations := 0
 			validate := func(*planpb.Expr) error { validations++; return nil }
 			candidate, err := orchestration.Optimize(source, helper, validate)
-			require.Nil(t, candidate)
-			require.ErrorContains(t, err, "predicate orchestration: import")
-			require.Zero(t, validations)
+			require.NoError(t, err)
+			require.Same(t, source, candidate)
+			require.Equal(t, 1, validations)
 			require.Same(t, source, orchestration.Apply(source, helper, validate))
-			require.Zero(t, validations)
+			require.Equal(t, 2, validations)
 			require.True(t, proto.Equal(before, source))
 		})
 	}
