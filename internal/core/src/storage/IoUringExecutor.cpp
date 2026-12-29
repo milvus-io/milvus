@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <coroutine>
@@ -302,9 +303,12 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
     size_t inflight{0};
 
     ~Impl() override {
+        assert(worker.get_id() != std::this_thread::get_id());
         if (event_base) {
-            event_base->runInEventBaseThreadAndWait(
-                [this] { cancelLoopCallback(); });
+            event_base->runInEventBaseThreadAndWait([this] {
+                assert(waiting == 0 && inflight == 0);
+                cancelLoopCallback();
+            });
             event_base->terminateLoopSoon();
             stop_requested.count_down();
         }
