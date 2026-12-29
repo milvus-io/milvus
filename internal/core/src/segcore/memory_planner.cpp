@@ -48,6 +48,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadCPUQoS.h"
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
@@ -333,6 +334,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                          schema,
                          reader_memory_limit,
                          op_ctx]() {
+                            storage::ScopedUrgentLoad scope(
+                                op_ctx && op_ctx->runtime_load_priority ==
+                                              LoadSchedulingPriority::Urgent);
                             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                             auto result = prepared->MakeReader(
                                 schema,
@@ -588,8 +592,11 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      &reader_factory,
                      &finalize_cell,
                      reader_memory_limit,
+                     budget_priority,
                      token,
                      lease = std::move(lease)]() mutable {
+                        storage::ScopedUrgentLoad scope(
+                            budget_priority == LoadSchedulingPriority::Urgent);
                         const auto started =
                             milvus::monitor::QueryStageClock::now();
                         // Release before promise completion, after ReadCellBatch's

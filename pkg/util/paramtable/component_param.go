@@ -4926,6 +4926,7 @@ type queryNodeConfig struct {
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
 	// memory limit
+	LoadCPUQoS                          ParamItem `refreshable:"false"`
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
 
@@ -5890,6 +5891,26 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export: true,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
+
+	p.LoadCPUQoS = ParamItem{
+		Key:          "queryNode.segcore.load.cpuQoS",
+		Version:      "3.1.0",
+		DefaultValue: "off",
+		Export:       false,
+		Doc:          "Linux CPU scheduling for load workers. idle uses a threaded cgroup v2 child with cpu.idle=1. Requires delegation and a restart. Defaults to off.",
+		Formatter: func(v string) string {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "idle":
+				return "idle"
+			case "off":
+				return "off"
+			default:
+				mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off", mlog.String("configured", v))
+				return "off"
+			}
+		},
+	}
+	p.LoadCPUQoS.Init(base.mgr)
 
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",

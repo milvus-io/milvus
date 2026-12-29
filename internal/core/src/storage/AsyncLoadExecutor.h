@@ -26,6 +26,9 @@ namespace milvus::storage {
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor();
 
+folly::Executor::KeepAlive<>
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent);
+
 // Configures workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
 // shrinking may wait for running workers. Existing tasks and keep-alives survive.
@@ -36,7 +39,7 @@ SetAsyncLoadThreadPoolSize(int threads);
 [[nodiscard]] int
 GetAsyncLoadThreadPoolSize();
 
-// Updates only the existing default pool; used by the shared weight setter.
+// Updates existing async pools; used by the shared weight setter.
 void
 SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights);
 

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LoadScheduling.h"
+#include "storage/LoadCPUQoS.h"
 #include "storage/AsyncLoadExecutor.h"
 
 #include <algorithm>
@@ -79,7 +80,11 @@ class LoadExecutor final : public folly::Executor {
         // Coroutine continuations may use this executor after their caller returns.
         auto keep_alive = folly::Executor::getKeepAliveToken(this);
         auto task = [keep_alive = std::move(keep_alive),
-                     func = std::move(func)]() mutable { func(); };
+                     urgent = load_priority_ == LoadSchedulingPriority::Urgent,
+                     func = std::move(func)]() mutable {
+            ScopedUrgentLoad scope(urgent);
+            func();
+        };
         auto enqueue = [&]() {
             if (supports_priorities_) {
                 executor_->addWithPriority(std::move(task), priority_);
@@ -660,9 +665,8 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
         }
         executor = bound->BaseExecutor();
     }
-    if (!executor) {
-        executor = GetDefaultAsyncLoadExecutor();
-    }
+    executor = SelectAsyncLoadExecutor(
+        std::move(executor), load_priority == LoadSchedulingPriority::Urgent);
     auto priority = ExecutorPriority(load_priority);
     // Default/external queues retain the original two-class HIGH mapping.
     if (load_priority == LoadSchedulingPriority::High) {

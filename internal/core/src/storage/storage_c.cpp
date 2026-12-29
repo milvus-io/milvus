@@ -16,6 +16,7 @@
 
 #include "common/CGoCatch.h"
 #include "storage/storage_c.h"
+#include "storage/LoadCPUQoS.h"
 
 #include <algorithm>
 #include <exception>
@@ -181,6 +182,11 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+bool
+InitLoadCPUIdle(void) {
+    return milvus::storage::EnableLoadCPUIdle();
 }
 
 CStatus

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadCPUQoS.h"
 #include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
@@ -73,7 +74,9 @@ LocalFileIOPool::Configure(const int worker_count) {
             auto new_executor = MakeLoadPriorityExecutor(
                 {static_cast<size_t>(effective_worker_count),
                  static_cast<size_t>(effective_worker_count)},
-                std::make_shared<folly::NamedThreadFactory>("SEGC_IO_"));
+                milvus::storage::WithLoadCPUQoS(
+                    std::make_shared<folly::NamedThreadFactory>("SEGC_IO_"),
+                    false));
             executor_ = std::shared_ptr<Executor>(std::move(new_executor));
         } else {
             executor_to_resize = executor_;

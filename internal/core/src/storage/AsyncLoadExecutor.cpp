@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadCPUQoS.h"
 #include "log/Log.h"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ struct DefaultExecutorState {
     std::mutex executor_mutex;
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
+    std::unique_ptr<folly::CPUThreadPoolExecutor> urgent;
 };
 
 DefaultExecutorState&
@@ -72,19 +74,49 @@ GetDefaultAsyncLoadExecutor() {
              FLAGS_dynamic_cputhreadpoolexecutor
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
-            MakeAsyncLoadThreadFactory());
+            WithLoadCPUQoS(MakeAsyncLoadThreadFactory(), true));
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);
 }
 
-// Update only the existing default pool; future creation uses the shared weights.
+folly::Executor::KeepAlive<>
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor, bool urgent) {
+    if (!LoadCPUIdleEnabled()) {
+        return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
+    }
+    // Rebinding may change priority. Only redirect our own async pools,
+    // never caller-provided executors such as MIDDLE or local file IO.
+    auto& state = GetDefaultExecutorState();
+    {
+        std::lock_guard lock(state.executor_mutex);
+        if (executor && executor.get() != state.executor.get() &&
+            executor.get() != state.urgent.get()) {
+            return executor;
+        }
+        if (urgent) {
+            if (!state.urgent) {
+                state.urgent = MakeLoadPriorityExecutor(
+                    {static_cast<size_t>(std::max(1, milvus::CPU_NUM)), 1},
+                    WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>(
+                                       "SEGC_URGENT_"),
+                                   false));
+            }
+            return folly::getKeepAliveToken(state.urgent.get());
+        }
+    }
+    return GetDefaultAsyncLoadExecutor();
+}
+
 void
 SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights) {
     auto& state = GetDefaultExecutorState();
     std::lock_guard lock(state.executor_mutex);
     if (state.executor) {
         SetLoadPriorityExecutorWeights(*state.executor, weights);
+    }
+    if (state.urgent) {
+        SetLoadPriorityExecutorWeights(*state.urgent, weights);
     }
 }
 
