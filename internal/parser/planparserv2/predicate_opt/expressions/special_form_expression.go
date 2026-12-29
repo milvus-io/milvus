@@ -260,9 +260,12 @@ func exportUnionIn(column *planpb.ColumnInfo, candidates []Expression, values []
 	return result
 }
 
-// Sorts an owned homogeneous value slice, retaining duplicates and literal payloads.
+// Sorts and deduplicates an owned homogeneous value slice, retaining literal payloads.
 func exportInTerm(column *planpb.ColumnInfo, values []*planpb.GenericValue, templateVariableName string) *planpb.Expr {
 	slices.SortStableFunc(values, compareInPredicateValues)
+	values = slices.CompactFunc(values, func(left, right *planpb.GenericValue) bool {
+		return compareInPredicateValues(left, right) == 0
+	})
 	return &planpb.Expr{
 		Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
 			ColumnInfo:           column,

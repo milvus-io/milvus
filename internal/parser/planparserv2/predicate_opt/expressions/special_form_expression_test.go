@@ -13,7 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
 
-// Verify IN typing, owned operands, checked rebuilding and native duplicate preservation.
+// Verify IN typing, owned operands, checked rebuilding and native duplicate removal.
 func TestSpecialFormIn(t *testing.T) {
 	column := &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64, Nullable: true}
 	target := NewReferenceExpression(column, semantics.Int64TypeNullable, "age")
@@ -38,10 +38,9 @@ func TestSpecialFormIn(t *testing.T) {
 	native, err := expression.ToExpr()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(column, native.GetTermExpr().ColumnInfo))
-	require.Len(t, native.GetTermExpr().Values, 2)
+	require.Len(t, native.GetTermExpr().Values, 1)
 	require.Equal(t, int64(18), native.GetTermExpr().Values[0].GetInt64Val())
 	require.Same(t, candidate.Value().GetGenericValue(), native.GetTermExpr().Values[0])
-	require.Same(t, native.GetTermExpr().Values[0], native.GetTermExpr().Values[1])
 	native = proto.Clone(native).(*planpb.Expr)
 	native.GetTermExpr().ColumnInfo.FieldId = 999
 	native.GetTermExpr().Values[0].Val = nil
@@ -78,7 +77,7 @@ func TestInTemplateExport(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, native.GetTermExpr().GetTemplateVariableName())
 			require.False(t, native.GetIsTemplate())
-			require.Len(t, native.GetTermExpr().GetValues(), 2)
+			require.Len(t, native.GetTermExpr().GetValues(), 1)
 		})
 	}
 
@@ -152,37 +151,78 @@ func TestSpecialFormTyping(t *testing.T) {
 	}
 }
 
-// Sort only native IN predicate values, retaining duplicates, signed zeros and semantic candidate order.
+// Sorts and deduplicates native IN predicate values, merging signed zeros while preserving candidate ownership and order.
 func TestInPredicateExportOrdering(t *testing.T) {
 	textType := semantics.NewVarCharType(nil, false)
-	for _, values := range [][]*semantics.Value{
-		{semantics.NewInteger(semantics.Int64Type, 21), semantics.NewInteger(semantics.Int64Type, 18), semantics.NewInteger(semantics.Int64Type, 21)},
-		{semantics.NewBool(semantics.BoolType, true), semantics.NewBool(semantics.BoolType, false), semantics.NewBool(semantics.BoolType, true)},
-		{semantics.NewVarChar(textType, "z"), semantics.NewVarChar(textType, "a"), semantics.NewVarChar(textType, "z")},
-		{semantics.NewFloat(semantics.Float64Type, 1), semantics.NewFloat(semantics.Float64Type, math.Copysign(0, -1)), semantics.NewFloat(semantics.Float64Type, 0)},
+	negativeZero := math.Copysign(0, -1)
+	for _, test := range []struct {
+		values   []*semantics.Value
+		expected []*semantics.Value
+	}{
+		{
+			[]*semantics.Value{
+				semantics.NewInteger(semantics.Int64Type, 21),
+				semantics.NewInteger(semantics.Int64Type, 18),
+				semantics.NewInteger(semantics.Int64Type, 21),
+			},
+			[]*semantics.Value{
+				semantics.NewInteger(semantics.Int64Type, 18),
+				semantics.NewInteger(semantics.Int64Type, 21),
+			},
+		},
+		{
+			[]*semantics.Value{
+				semantics.NewBool(semantics.BoolType, true),
+				semantics.NewBool(semantics.BoolType, false),
+				semantics.NewBool(semantics.BoolType, true),
+			},
+			[]*semantics.Value{
+				semantics.NewBool(semantics.BoolType, false),
+				semantics.NewBool(semantics.BoolType, true),
+			},
+		},
+		{
+			[]*semantics.Value{
+				semantics.NewVarChar(textType, "z"),
+				semantics.NewVarChar(textType, "a"),
+				semantics.NewVarChar(textType, "z"),
+			},
+			[]*semantics.Value{
+				semantics.NewVarChar(textType, "a"),
+				semantics.NewVarChar(textType, "z"),
+			},
+		},
+		{
+			[]*semantics.Value{
+				semantics.NewFloat(semantics.Float64Type, 1),
+				semantics.NewFloat(semantics.Float64Type, negativeZero),
+				semantics.NewFloat(semantics.Float64Type, 0),
+			},
+			[]*semantics.Value{
+				semantics.NewFloat(semantics.Float64Type, negativeZero),
+				semantics.NewFloat(semantics.Float64Type, 1),
+			},
+		},
 	} {
-		typ := values[0].Type()
+		typ := test.values[0].Type()
 		target := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 100, DataType: typ.Kind()}, typ, "field")
 		args := []Expression{target}
-		for _, value := range values {
-			literal := NewLiteralExpression(value)
-			args = append(args, literal)
+		for _, value := range test.values {
+			args = append(args, NewLiteralExpression(value))
 		}
 		expression := NewSpecialFormExpression(In, args)
 		native, err := expression.ToExpr()
 		require.NoError(t, err)
-		order := []int{1, 0, 2}
-		if typ.Kind() == schemapb.DataType_Double {
-			order = []int{1, 2, 0}
+		require.Len(t, native.GetTermExpr().Values, len(test.expected))
+		for i, expected := range test.expected {
+			require.True(t, proto.Equal(expected.GetGenericValue(), native.GetTermExpr().Values[i]))
 		}
-		require.Len(t, native.GetTermExpr().Values, len(values))
-		for i, index := range order {
-			require.True(t, proto.Equal(values[index].GetGenericValue(), native.GetTermExpr().Values[i]))
-			require.Same(t, args[i+1], expression.ChildAt(i+1))
+		// Export must sort and dedup its own copy, never reorder the expression's children.
+		for i := 1; i < expression.ChildCount(); i++ {
+			require.Same(t, args[i], expression.ChildAt(i))
 		}
 		if typ.Kind() == schemapb.DataType_Double {
 			require.True(t, math.Signbit(native.GetTermExpr().Values[0].GetFloatVal()))
-			require.False(t, math.Signbit(native.GetTermExpr().Values[1].GetFloatVal()))
 		}
 		original := proto.Clone(native)
 		native = proto.Clone(native).(*planpb.Expr)
@@ -201,4 +241,20 @@ func TestInPredicateExportOrdering(t *testing.T) {
 	var failure *ExpressionError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, UnsupportedExpression, failure.Category())
+}
+
+// Deduplicates same-kind duplicates inside a mixed-type JSON IN, which upstream rewrites leave intact.
+func TestUnionInExportDeduplicates(t *testing.T) {
+	path := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_JSON, NestedPath: []string{"age"}}, semantics.JSONNumericDomain, "age")
+	nine := NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, 9))
+	fraction := NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 1.5))
+	expression := NewSpecialFormExpression(In, []Expression{path, nine, nine, fraction})
+	native, err := expression.ToExpr()
+	require.NoError(t, err)
+	left, right := native.GetBinaryExpr().GetLeft(), native.GetBinaryExpr().GetRight()
+	// The integer group collapses the duplicate; the float group stays a singleton.
+	require.Len(t, left.GetTermExpr().GetValues(), 1)
+	require.Equal(t, int64(9), left.GetTermExpr().GetValues()[0].GetInt64Val())
+	require.Len(t, right.GetTermExpr().GetValues(), 1)
+	require.Equal(t, 1.5, right.GetTermExpr().GetValues()[0].GetFloatVal())
 }
