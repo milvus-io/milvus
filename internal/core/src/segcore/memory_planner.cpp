@@ -169,7 +169,8 @@ ReadFileRowGroupBlock(
     tables.reserve(rg_count);
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
-        storage::ThrowIfCancelled(token, "ReadFileRowGroupBlock");
+        static const std::string operation = "ReadFileRowGroupBlock";
+        storage::ThrowIfCancelled(token, operation);
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));
     }
