@@ -106,11 +106,23 @@ class TestRestfulStructArrayTextMatch(TestBase):
         }
         rsp = self.collection_client.collection_create(payload)
         assert rsp["code"] == 0, rsp
-        self.wait_load_completed(name)
+
+        def wait_loaded(timeout=120):
+            deadline = time.monotonic() + timeout
+            last_rsp = None
+            while time.monotonic() < deadline:
+                last_rsp = self.collection_client.collection_describe(name)
+                assert last_rsp["code"] == 0, last_rsp
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if last_rsp.get("data", {}).get("load") == "LoadStateLoaded":
+                    return last_rsp
+                time.sleep(min(1, remaining))
+            pytest.fail(f"{name} did not load within {timeout}s, last describe response: {last_rsp}")
 
         # Describe must preserve __array_text_match__=true
-        desc = self.collection_client.collection_describe(name)
-        assert desc["code"] == 0, desc
+        desc = wait_loaded()
         sfs = desc["data"].get("structFields", [])
         assert len(sfs) == 1
         body_field = next(f for f in sfs[0]["fields"] if f["name"] == "body")
@@ -215,7 +227,7 @@ class TestRestfulStructArrayTextMatch(TestBase):
         assert rel_rsp["code"] == 0, rel_rsp
         load_rsp = self.collection_client.collection_load(collection_name=name)
         assert load_rsp["code"] == 0, load_rsp
-        self.wait_load_completed(name)
+        wait_loaded()
         check_queries("sealed")
 
         # Negative REST DDL: enable_match=true without enable_analyzer=true rejected with code 1100
