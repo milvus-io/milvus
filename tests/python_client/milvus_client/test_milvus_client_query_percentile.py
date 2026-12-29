@@ -386,6 +386,15 @@ class TestPercentileQuery(_PercentileBase):
             for projection in [fields, fields[::-1], *([expr] for expr in fields[6:])]:
                 self._check(client, name, rows, projection, ["service"])
 
+            # One bucket puts both of A's exact medians (2 and 3.5) inside
+            # their intervals, so the same rescan must recover both fields.
+            x50, y50 = "approx_percentile(x,.5,1)", "approx_percentile(y,.5,1)"
+            rescan = [*P50[:2], x50, *percentiles("y")[:2], y50]
+            for projection in (rescan, rescan[::-1]):
+                result = self._check(client, name, rows, projection, ["service"])
+                a = next(r for r in result if r["service"] == "A")
+                assert (a[x50], a[y50]) == (-2, 0.5)
+
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(("sealed", "indexed"), [(False, False), (True, False), (True, True)])
     def test_filter_population(self, sealed, indexed):
@@ -1097,10 +1106,13 @@ class TestPercentileRest(_PercentileBase):
                 body = self._rest(name, [*groups, *fields], groupByFields=list(groups), **kwargs)
                 assert body["code"] == 0, body
                 check_groups(body["data"], population, fields, groups, ordered_keys=ordered_keys)
+                return body["data"]
 
             check(rows[:4], percentiles(ps=("0", ".5", "1")), filter="id <= 4")
             check(rows[:-1], [*COUNTS, *P50], ["service"], filter='service != "D"')
-            check(rows, [*P50[:2], "approx_percentile(x,.5,1)", *percentiles("ts")], ["service"])
+            for p50, expected in [("approx_percentile(x,.5,1)", 10), ("approx_percentile(x,.5)", 20)]:
+                result = check(rows, [*P50[:2], p50, *percentiles("ts")], ["service"])
+                assert next(r[p50] for r in result if r["service"] == "A") == expected
             keys = [(s, r) for s in "ABC" for r in (1, 0)] + [("D", 0)]
             for offset in (0, 3, 6, 7):
                 check(
