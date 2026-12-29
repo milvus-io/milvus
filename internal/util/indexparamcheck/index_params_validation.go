@@ -19,6 +19,7 @@ package indexparamcheck
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -325,7 +326,7 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 	return indexParamsMap, true, nil
 }
 
-// Keep the original decimal tokens for the block limits. Converting through
+// Keep the original decimal tokens for integer limits. Converting through
 // float64 would turn e.g. 2097152 into 2.097152e+06 before integer validation.
 // Other parameters retain the conversions used by funcutil.JSONToMap.
 func expandJSONIndexParams(input string) (map[string]string, error) {
@@ -335,7 +336,7 @@ func expandJSONIndexParams(input string) (map[string]string, error) {
 	}
 	params := make(map[string]string, len(fields))
 	for key, raw := range fields {
-		if (key == SortBlockRowsKey || key == SortBlockBytesKey) && raw[0] != '"' {
+		if (key == SortBlockRowsKey || key == SortBlockBytesKey || key == minHashLSHBandKey) && raw[0] != '"' {
 			params[key] = string(raw)
 			continue
 		}
@@ -441,6 +442,31 @@ func ValidateArrayIndexField(field *schemapb.FieldSchema) error {
 	return nil
 }
 
+const minHashLSHBandKey = "mh_lsh_band"
+
+func validateMinHashLSHBand(field *schemapb.FieldSchema, params map[string]string) error {
+	raw, ok := params[minHashLSHBandKey]
+	if !ok {
+		return nil
+	}
+	band, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || band <= 0 {
+		return merr.WrapErrParameterInvalidMsg("mh_lsh_band must be a positive integer, got %q", raw)
+	}
+	// ValidateMinHashFunction enforces 32 bits per hash, even when num_hashes
+	// is inferred. User-supplied binary signatures can use other element widths.
+	if field.GetIsFunctionOutput() && field.GetDataType() == schemapb.DataType_BinaryVector {
+		dim, err := strconv.ParseInt(params[common.DimKey], 10, 64)
+		if err != nil || dim <= 0 || dim%32 != 0 {
+			return merr.WrapErrParameterInvalidMsg("invalid MinHash output dimension %q", params[common.DimKey])
+		}
+		if numHashes := dim / 32; band > numHashes {
+			return merr.WrapErrParameterInvalidMsg("mh_lsh_band (%d) must not exceed num_hashes (%d)", band, numHashes)
+		}
+	}
+	return nil
+}
+
 // ValidateFieldIndexParams runs the field-aware index validation that the
 // create_index path applies (params size, checker existence, dimension
 // fill+match, data-type compatibility, train-params validation), so the
@@ -488,6 +514,11 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 
 	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
 		if err := FillDimension(field, indexParamsMap); err != nil {
+			return err
+		}
+	}
+	if indexType == "MINHASH_LSH" {
+		if err := validateMinHashLSHBand(field, indexParamsMap); err != nil {
 			return err
 		}
 	}

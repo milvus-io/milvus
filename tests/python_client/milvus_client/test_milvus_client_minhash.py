@@ -486,7 +486,7 @@ class TestMilvusClientMinHashExtended(TestMilvusClientV2Base):
         assert len(results[0]) <= 5
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("mh_lsh_band", [4, 8, 16, 32])
+    @pytest.mark.parametrize("mh_lsh_band", [1, 4, 8, default_num_hashes])
     def test_minhash_index_band_variations(self, mh_lsh_band):
         """
         target: test MinHashLSH index with different band values
@@ -5502,7 +5502,6 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("band_value", [0, -1])
-    @pytest.mark.xfail(reason="Bug #47748: server does not validate mh_lsh_band values (0, -1, >num_hashes)")
     def test_minhash_invalid_lsh_band(self, band_value):
         """
         target: test MINHASH_LSH index with invalid mh_lsh_band values
@@ -5540,7 +5539,7 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             schema=schema,
             index_params=index_params,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535},
+            check_items={ct.err_code: 1100, ct.err_msg: "mh_lsh_band must be a positive integer"},
         )
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -5597,12 +5596,11 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
         )
 
     @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.xfail(reason="Bug #47748: server does not validate mh_lsh_band values (0, -1, >num_hashes)")
     def test_minhash_lsh_band_exceeds_num_hashes(self):
         """
         target: test mh_lsh_band value exceeding num_hashes
         method: create index with mh_lsh_band > num_hashes
-        expected: error raised - band must divide evenly or be valid
+        expected: index creation rejects more bands than hashes
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -5635,7 +5633,7 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             schema=schema,
             index_params=index_params,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535},
+            check_items={ct.err_code: 1100, ct.err_msg: "must not exceed num_hashes"},
         )
 
 
