@@ -228,6 +228,8 @@ detail::FileHandle::WriteAt(size_t file_offset,
         }
         WriteAll(file_offset, data, allowed_bytes);
         CheckCancelled(token);
+        empty_loops = 0;
+        total_wait_us = 0;
         file_offset += allowed_bytes;
         bytes_to_write -= allowed_bytes;
         data = static_cast<const char*>(data) + allowed_bytes;
