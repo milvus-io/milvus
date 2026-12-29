@@ -819,7 +819,7 @@ TEST(OffsetPredicateTest,
             }
             std::shared_ptr<arrow::Array> arr;
             ASSERT_TRUE(builder.Finish(&arr).ok());
-            chunks.push_back(create_chunk(meta, {arr}, false));
+            chunks.push_back(CreateChunk(meta, {arr}, false));
         }
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
             std::make_unique<TestChunkTranslator>(

@@ -138,13 +138,10 @@ Admit(size_t bytes,
       proto::common::LoadPriority priority,
       folly::CancellationToken token) {
     try {
+        const auto order = GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, priority);
         co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
-            .AcquireAsync(
-                {bytes, 1},
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                token,
-                GetLoadSequence(co_await folly::coro::co_current_executor));
+            .AcquireAsync({bytes, 1}, order.priority, token, order.sequence);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(FollyCancel, "Legacy index admission cancelled");
     }
@@ -183,7 +180,6 @@ folly::coro::Task<void>
 WriteTargetAsync(const EntryTarget& target,
                  size_t offset,
                  std::span<const uint8_t> bytes,
-                 proto::common::LoadPriority priority,
                  folly::CancellationToken token) {
     const auto* disk = std::get_if<FileEntryTarget>(&target);
     ThrowIfCancelled(token, "LegacyIndexFileIO::WriteTarget");
@@ -194,18 +190,13 @@ WriteTargetAsync(const EntryTarget& target,
         co_return;
     }
     if (disk) {
-        co_await RunLocalFileIOAsync(
-            [&] {
-                ThrowIfCancelled(token, "LegacyIndexFileIO::WriteTarget");
-                const auto start = std::chrono::steady_clock::now();
-                disk->staging->WriteAt(
-                    disk->offset + offset, bytes.data(), bytes.size());
-                monitor::internal_storage_write_disk_duration.Observe(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - start)
-                        .count());
-            },
-            priority);
+        const auto start = std::chrono::steady_clock::now();
+        co_await disk->staging->WriteAtAsync(
+            disk->offset + offset, bytes.data(), bytes.size(), token);
+        monitor::internal_storage_write_disk_duration.Observe(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
     } else {
         std::memcpy(std::get<MemoryEntryTarget>(target).data + offset,
                     bytes.data(),
@@ -242,11 +233,8 @@ ReadLegacyUnit(milvus::InputStream& input,
                            priority,
                            token);
         observe_read();
-        co_await WriteTargetAsync(target,
-                                  base_offset + offset,
-                                  {buffer.get(), bytes},
-                                  priority,
-                                  token);
+        co_await WriteTargetAsync(
+            target, base_offset + offset, {buffer.get(), bytes}, token);
     } else {
         auto buffer = std::shared_ptr<uint8_t[]>(new uint8_t[info.file_bytes]);
         co_await ReadRange(
@@ -258,7 +246,6 @@ ReadLegacyUnit(milvus::InputStream& input,
         co_await WriteTargetAsync(target,
                                   base_offset,
                                   {codec->PayloadData(), info.payload_bytes},
-                                  priority,
                                   token);
     }
     ThrowIfCancelled(token, "LegacyIndexFileIO::Consume");
@@ -646,11 +633,9 @@ StreamLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     if (files.empty()) {
         co_return;
     }
-    auto executor = ResolveLoadExecutor(
-        {},
-        ResolveLoadSchedulingPriority(co_await folly::coro::co_current_executor,
-                                      priority),
-        GetLoadSequence(co_await folly::coro::co_current_executor));
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
+    auto executor = ResolveLoadExecutor({}, order.priority, order.sequence);
     if (files.size() == 1 &&
         (!files.front().info.raw_payload ||
          files.front().info.payload_bytes <= DefaultStreamSliceSize())) {
@@ -824,6 +809,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                           const milvus_storage::ArrowFileSystemPtr& fs,
                           const EntryTarget& target,
                           proto::common::LoadPriority priority,
+                          LocalFileWriteContext writes,
                           folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
@@ -831,37 +817,27 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     std::exception_ptr failure;
     try {
         if (disk) {
-            co_await RunLocalFileIOAsync(
-                [&] {
-                    ThrowIfCancelled(token, "LegacyIndexFileIO::PrepareTarget");
-                    disk->staging->Prepare(
-                        io::GetPriorityFromLoadPriority(priority));
-                },
-                priority);
+            co_await disk->staging->PrepareAsync(priority, writes, token);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
         if (disk) {
-            co_await RunLocalFileIOAsync(
-                [&] {
-                    const auto start = std::chrono::steady_clock::now();
-                    ThrowIfCancelled(token, "LegacyIndexFileIO::FinishTarget");
-                    disk->staging->Finish();
-                    monitor::internal_storage_write_disk_duration.Observe(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start)
-                            .count());
-                },
-                priority);
+            const auto start = std::chrono::steady_clock::now();
+            co_await disk->staging->FinishAsync(token);
+            monitor::internal_storage_write_disk_duration.Observe(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
         }
         ThrowIfCancelled(token, "LegacyIndexFileIO::ReadFilesComplete");
     } catch (...) {
         failure = std::current_exception();
     }
     if (failure) {
-        if (disk) {
-            co_await RunLocalFileIOAsync([&] { disk->staging->Cleanup(); },
-                                         priority);
+        if (disk && disk->staging->Prepared()) {
+            co_await RunLocalFileWriteAsync([&] { disk->staging->Cleanup(); },
+                                            writes.order,
+                                            writes.backend);
         }
         std::rethrow_exception(failure);
     }

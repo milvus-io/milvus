@@ -43,23 +43,21 @@ struct MemoryEntryTarget {
 };
 
 // Shared by entries writing different regions of the same local file.
-// Prepare, Finish and Cleanup run on LocalFileIOPool. All writes must drain
-// before Finish, Commit or Cleanup; cleanup precedes releasing directory
-// leases.
+// All writes must drain before Finish, Commit or Cleanup. Cleanup precedes
+// releasing directory leases.
 struct IndexFileTarget {
     const std::string path;
     const size_t file_size;
     const bool retain_on_success;
     // Legacy byte concatenation can require BUFFERED writes when physical
     // payload boundaries are unaligned. Nullopt retains the global policy.
-    const std::optional<FileWriter::WriteMode> write_mode;
+    const std::optional<WriteMode> write_mode;
 
     // Describes the destination without opening it.
-    IndexFileTarget(
-        std::string path,
-        size_t file_size,
-        bool retain_on_success,
-        std::optional<FileWriter::WriteMode> write_mode = std::nullopt);
+    IndexFileTarget(std::string path,
+                    size_t file_size,
+                    bool retain_on_success,
+                    std::optional<WriteMode> write_mode = std::nullopt);
     IndexFileTarget(const IndexFileTarget&) = delete;
     IndexFileTarget&
     operator=(const IndexFileTarget&) = delete;
@@ -67,17 +65,25 @@ struct IndexFileTarget {
 
     // Opens the writer once; validates the size before touching the file.
     void
-    Prepare(io::Priority priority);
+    Prepare(io::Priority priority,
+            std::optional<LocalFileWriteContext> writes = std::nullopt);
+    folly::coro::Task<void>
+    PrepareAsync(proto::common::LoadPriority priority,
+                 LocalFileWriteContext writes,
+                 folly::CancellationToken token);
     bool
     Prepared() const noexcept {
         return writer_ != nullptr || finished_;
     }
-    // Writes a non-overlapping range using the shared write limiter.
-    void
-    WriteAt(size_t offset, const void* data, size_t bytes);
+    // Borrows data and the prepared target until submitted writes have drained.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAtAsync(size_t offset,
+                 const void* data,
+                 size_t bytes,
+                 folly::CancellationToken token = {});
     // Closes the writer, retaining ownership for failure cleanup.
-    void
-    Finish();
+    folly::coro::Task<void>
+    FinishAsync(folly::CancellationToken token);
     // Called after index finalization; preserves only retained targets.
     void
     Commit();

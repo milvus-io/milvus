@@ -202,12 +202,12 @@ class GroupByJsonGetterTest
             ASSERT_TRUE(builder.Finish(&array).ok());
             const arrow::ArrayVector arrays{array};
             JSONChunkWriter writer(nullable);
-            const auto [size, written_rows] = writer.calculate_size(arrays);
+            const auto [size, written_rows] = writer.CalculateSize(arrays);
             ASSERT_EQ(written_rows, rows);
             auto target = std::make_shared<MemChunkTarget>(size);
-            writer.write_to_target(arrays, target);
-            ASSERT_EQ(target->tell(), size);
-            auto* data = target->release();
+            writer.WriteToTarget(arrays, target);
+            ASSERT_EQ(target->Tell(), size);
+            auto* data = target->Release();
             auto guard = std::make_shared<ChunkMmapGuard>(data, size, "");
             target->TransferOwnership();
             chunk_lifetimes_.push_back(guard);
@@ -309,10 +309,10 @@ class GroupByJsonGetterTest
             EXPECT_TRUE(builder.Finish(&array).ok());
             StringChunkWriter writer(true);
             const arrow::ArrayVector arrays{array};
-            const auto [size, count] = writer.calculate_size(arrays);
+            const auto [size, count] = writer.CalculateSize(arrays);
             auto target = std::make_shared<MemChunkTarget>(size);
-            writer.write_to_target(arrays, target);
-            auto* data = target->release();
+            writer.WriteToTarget(arrays, target);
+            auto* data = target->Release();
             auto guard = std::make_shared<ChunkMmapGuard>(data, size, "");
             target->TransferOwnership();
             chunks.push_back(std::make_unique<StringChunk>(

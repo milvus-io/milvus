@@ -23,12 +23,14 @@
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
+#include "common/ChunkWriter.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "mmap/Types.h"
 #include "common/Types.h"
 #include "common/GroupChunk.h"
 #include "segcore/InsertRecord.h"
+#include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 
 namespace milvus::segcore::storagev2translator {
@@ -87,10 +89,10 @@ class GroupChunkTranslator
         const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
     std::pair<size_t, size_t>
-    get_file_and_row_group_offset(size_t global_row_group_idx) const;
+    GetFileAndRowGroupOffset(size_t global_row_group_idx) const;
 
     milvus::cachinglayer::cid_t
-    get_global_row_group_idx(size_t file_idx, size_t row_group_idx) const;
+    GetGlobalRowGroupIdx(size_t file_idx, size_t row_group_idx) const;
 
     milvus::cachinglayer::Meta*
     meta() override {
@@ -112,12 +114,13 @@ class GroupChunkTranslator
  private:
     // Load a single cell which may contain multiple row groups
     std::unique_ptr<milvus::GroupChunk>
-    load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
-                     const milvus::cachinglayer::cid_t cid,
-                     milvus::proto::common::LoadPriority priority);
+    LoadGroupChunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
+                   const milvus::cachinglayer::cid_t cid,
+                   milvus::proto::common::LoadPriority priority,
+                   const ChunkWriteContext& context);
 
-    int64_t
-    loading_overhead_bytes(int64_t cell_size) const;
+    CellSpec
+    BuildCellSpec(int64_t cid) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_{GroupChunkType::DEFAULT};
@@ -134,7 +137,7 @@ class GroupChunkTranslator
     GroupCTMeta meta_;
     bool use_mmap_;
     bool mmap_populate_;
-    bool has_array_field_{false};
+    const ChunkWriteMemoryEstimate write_memory_;
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};

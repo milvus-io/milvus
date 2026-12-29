@@ -161,13 +161,13 @@ ManifestGroupTranslator::get_cells()
   -> blockingWait(get_cells_async())
        |
        +-- enable_async_load_ == false
-       |     -> co_await get_cells_legacy()
+       |     -> co_await GetCellsLegacy()
        |     -> co_await LoadCellBatchesAsync()
        |          -> await admission and HIGH/LOW task completion
        |          -> tasks perform synchronous reads and finalization
        |
        +-- enable_async_load_ == true
-             -> co_await get_cells_via_async_pipeline()
+             -> co_await GetCellsViaAsyncPipeline()
              -> co_await LoadCellsAsync()
 ```
 
@@ -659,7 +659,8 @@ hop after the remote future completes.
 
 ### Mmap-backed fields
 
-Mmap finalization creates local files and performs blocking write syscalls.
+With the default pool backend, mmap finalization creates local files and
+performs blocking write syscalls.
 `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` defaults to one worker per effective CPU core.
 When the effective value is positive, the translator asks
 `LocalFileIOPool` for a keep-alive token only after the remote read succeeds and
@@ -675,10 +676,9 @@ disabling the local-file pool therefore does not wait for unrelated remote
 reads. Once finalization has been queued, pool shutdown drains that work before
 retiring the executor.
 
-`FileWriter` remains synchronous and executes on its calling thread. The local
-file pool limits concurrency only for tasks submitted to it; synchronous callers
-outside the pool have no additional global write-concurrency limit. The existing
-disk write rate limiter and load priority remain in effect.
+With the [io_uring backend](20261119-io-uring-positioned-writer.md),
+`FileWriter` submits requests directly to the shared ring. Both backends
+apply the disk write rate limiter and load priority.
 
 If `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` is explicitly `0`, no dedicated local-file
 executor exists and mmap finalization falls back to the async load executor.
@@ -877,7 +877,7 @@ Deployment validation and rollback:
    independently cap unfinished load work.
 2. The default `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` isolates mmap finalization on a
    local-file pool sized to the CPU count. Tune it for the local disk workload.
-   Synchronous FileWriter operations outside this pool run on the calling thread.
+   Native file writes bypass the local pool.
 3. Async reads are enabled by default. For a synchronous comparison cohort,
    explicitly set `queryNode.segcore.load.asyncReadEnabled=false`.
 4. Restart the affected QueryNodes after changing the mode so all translators
@@ -901,7 +901,7 @@ Deployment validation and rollback:
   async-read switch is enabled; the outer load interfaces still wait for
   preparation to finish before installing translators.
 - The async mode is captured per translator, avoiding a mid-load mode switch.
-- Memory and mmap finalization use the same `load_group_chunk()` implementation
+- Memory and mmap finalization use the same `LoadGroupChunk()` implementation
   as the legacy path.
 - JSON key stats use the same translator and async pipeline instead of a
   separate scheduler.
@@ -1013,7 +1013,7 @@ sealed-segment tests, and `make verifiers`.
 | cell metadata and size planning | `internal/core/src/segcore/storagev2translator/GroupCTMeta.h` |
 | bytes-and-slots load admission | `milvus-common` in `include/cachinglayer/LoadAdmissionController.h` and `src/cachinglayer/LoadAdmissionController.cpp` |
 | mmap finalization executor | `internal/core/src/storage/LocalFileIOPool.{h,cpp}` |
-| synchronous local file writer and permits | `internal/core/src/storage/FileWriter.{h,cpp}` |
+| Local file writer and rate limits | `internal/core/src/storage/FileWriter.{h,cpp}` |
 | sealed segment translator construction | `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp` |
 | JSON key-stat integration | `internal/core/src/index/json_stats/JsonKeyStats.cpp` |
 | C/Go configuration bridge | `internal/core/src/common/init_c.{h,cpp}`, `internal/util/initcore/` |

@@ -34,6 +34,7 @@
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
 #include "folly/futures/Promise.h"
 #include "folly/system/ThreadName.h"
 #include "gtest/gtest.h"
@@ -49,33 +50,20 @@ namespace milvus::storage {
 
 class FileWriterTestAccessor {
  public:
+    static void
+    SetSyncResultHook(SequentialFileWriter& writer, std::function<int()> hook) {
+        writer.file_.sync_file_data_hook_for_test_ = std::move(hook);
+    }
+
     static size_t
-    BufferSize(const FileWriter& writer) {
+    BufferSize(const SequentialFileWriter& writer) {
         return writer.capacity_;
     }
 
-    static bool
-    ShouldFdatasyncOnFinish(const FileWriter& writer) {
-        return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
-    }
-
     static void
-    SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
-        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
-            hook();
-            return 0;
-        };
-    }
-
-    static void
-    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
-        writer.sync_file_data_hook_for_test_ = std::move(hook);
-    }
-
-    static void
-    InvalidateFd(FileWriter& writer, int invalid_fd = -1) {
-        close(writer.fd_);
-        writer.fd_ = invalid_fd;
+    InvalidateFd(SequentialFileWriter& writer, int invalid_fd = -1) {
+        close(writer.file_.fd_);
+        writer.file_.fd_ = invalid_fd;
     }
 };
 
@@ -83,10 +71,16 @@ class FileWriterTestAccessor {
 
 class FileWriterTest : public testing::Test {
  protected:
+    static std::unique_ptr<SequentialFileWriter>
+    OpenSequential(std::string filename,
+                   io::Priority priority = io::Priority::MIDDLE) {
+        return SequentialFileWriter::Open(
+            std::move(filename), {priority, AsyncFileIO::GetBackend()});
+    }
+
     void
     SetUp() override {
-        old_mode_ = FileWriter::GetMode();
-        old_buffer_size_ = FileWriter::GetBufferSize();
+        old_config_ = FileWriterConfig::Get();
         test_dir_ = std::filesystem::path(TestLocalPath) / "file_writer_test";
         std::filesystem::create_directories(test_dir_);
     }
@@ -94,7 +88,7 @@ class FileWriterTest : public testing::Test {
     void
     TearDown() override {
         LocalFileIOPool::GetInstance().Configure(0);
-        FileWriter::Configure(old_mode_, old_buffer_size_);
+        FileWriterConfig::Configure(old_config_.mode, old_config_.buffer_size);
         std::filesystem::remove_all(test_dir_);
         // Reset rate limiter to disabled ratios to avoid test interference
         auto& limiter = milvus::storage::io::WriteRateLimiter::GetInstance();
@@ -107,8 +101,7 @@ class FileWriterTest : public testing::Test {
     }
 
     std::filesystem::path test_dir_;
-    FileWriter::WriteMode old_mode_;
-    size_t old_buffer_size_;
+    FileWriterConfig old_config_;
     const size_t kBufferSize = 4096;  // 4KB buffer size
 };
 
@@ -127,26 +120,26 @@ TEST_F(FileWriterTest, BothWriteModesApplyConfiguredBufferSize) {
     const CDiskWriteRateLimiterConfig limits{100000, 81920, 327680, -1, -1, -1};
     ASSERT_EQ(InitDiskFileWriterConfig({"direct", 1024, 0, limits}).error_code,
               0);
-    EXPECT_EQ(FileWriter::GetMode(), FileWriter::WriteMode::DIRECT);
-    EXPECT_EQ(FileWriter::GetBufferSize(), 1024 * 1024);
-    FileWriter writer((test_dir_ / "high_priority").string(),
-                      io::Priority::HIGH);
-    EXPECT_EQ(FileWriterTestAccessor::BufferSize(writer),
-              FileWriter::GetBufferSize());
+    EXPECT_EQ(FileWriterConfig::Get().mode, WriteMode::DIRECT);
+    EXPECT_EQ(FileWriterConfig::Get().buffer_size, 1024 * 1024);
+    auto writer = OpenSequential((test_dir_ / "high_priority").string(),
+                                 io::Priority::HIGH);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(*writer),
+              FileWriterConfig::Get().buffer_size);
     ASSERT_EQ(InitDiskFileWriterConfig({"buffered", 129, 0, limits}).error_code,
               0);
-    EXPECT_EQ(FileWriter::GetMode(), FileWriter::WriteMode::BUFFERED);
-    EXPECT_EQ(FileWriter::GetBufferSize(), 132 * 1024);
-    FileWriter buffered((test_dir_ / "buffered").string());
-    EXPECT_EQ(FileWriterTestAccessor::BufferSize(buffered), 132 * 1024);
-    EXPECT_EQ(FileWriterTestAccessor::BufferSize(writer), 1024 * 1024);
+    EXPECT_EQ(FileWriterConfig::Get().mode, WriteMode::BUFFERED);
+    EXPECT_EQ(FileWriterConfig::Get().buffer_size, 132 * 1024);
+    auto buffered = OpenSequential((test_dir_ / "buffered").string());
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(*buffered), 132 * 1024);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(*writer), 1024 * 1024);
 }
 
 TEST_F(FileWriterTest, InvalidDiskConfigDoesNotPublishState) {
-    const auto previous_mode = FileWriter::GetMode();
-    const auto previous_buffer_size = FileWriter::GetBufferSize();
-    auto restore = folly::makeGuard(
-        [&]() { FileWriter::Configure(previous_mode, previous_buffer_size); });
+    const auto [previous_mode, previous_buffer_size] = FileWriterConfig::Get();
+    auto restore = folly::makeGuard([&]() {
+        FileWriterConfig::Configure(previous_mode, previous_buffer_size);
+    });
     const std::vector<CDiskWriteRateLimiterConfig> invalid_configs = {
         {0, 1024, 2048, -1, -1, -1},
         {-1, 1024, 2048, -1, -1, -1},
@@ -155,7 +148,7 @@ TEST_F(FileWriterTest, InvalidDiskConfigDoesNotPublishState) {
         {100000, 2048, 1024, -1, -1, -1},
     };
     for (const auto& rate_config : invalid_configs) {
-        FileWriter::Configure(FileWriter::WriteMode::BUFFERED, 4096);
+        FileWriterConfig::Configure(WriteMode::BUFFERED, 4096);
         LocalFileIOPool::GetInstance().Configure(0);
         const CDiskWriteConfig config{"direct", 8, 1, rate_config};
         auto status = InitDiskFileWriterConfig(config);
@@ -166,22 +159,22 @@ TEST_F(FileWriterTest, InvalidDiskConfigDoesNotPublishState) {
         // which would make a deployment error look like the caller's fault.
         EXPECT_EQ(status.error_code, ErrorCode::ConfigInvalid);
         free(const_cast<char*>(status.error_msg));
-        EXPECT_EQ(FileWriter::GetMode(), FileWriter::WriteMode::BUFFERED);
-        EXPECT_EQ(FileWriter::GetBufferSize(), 4096);
+        EXPECT_EQ(FileWriterConfig::Get().mode, WriteMode::BUFFERED);
+        EXPECT_EQ(FileWriterConfig::Get().buffer_size, 4096);
         EXPECT_FALSE(LocalFileIOPool::GetInstance().GetExecutor());
     }
 }
 
 // Test basic file writing functionality with buffered IO
 TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename = (test_dir_ / "basic_write.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::string test_data = "Hello, World!";
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
+    writer->Write(test_data.data(), test_data.size());
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -191,153 +184,56 @@ TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
 }
 
 TEST_F(FileWriterTest, FinishReportsCloseFailure) {
-    FileWriter writer((test_dir_ / "close_failure").string());
+    auto writer = OpenSequential((test_dir_ / "close_failure").string());
     // Use an impossible descriptor so another thread cannot reuse the closed fd.
-    FileWriterTestAccessor::InvalidateFd(writer,
+    FileWriterTestAccessor::InvalidateFd(*writer,
                                          std::numeric_limits<int>::max());
     try {
-        writer.Finish();
+        writer->Finish();
         FAIL() << "expected close failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
     }
-    EXPECT_NO_THROW(writer.Finish());
+    // An already consumed descriptor cannot be closed again or report success.
+    EXPECT_THROW(writer->Finish(), SegcoreError);
 }
 
 TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    const FileWriterOptions options{.priority = io::Priority::MIDDLE,
+                                    .backend = AsyncFileIO::Backend::Pool,
+                                    .mode = WriteMode::BUFFERED,
+                                    .fdatasync_on_finish = true};
     for (int final_error : {0, EIO}) {
-        FileWriter writer((test_dir_ / "sync_retry").string());
-        writer.SetFdatasyncOnFinish();
-        writer.Write("x", 1);
+        auto writer = SequentialFileWriter::Open(
+            (test_dir_ / "sync_retry").string(), options);
+        writer->Write("x", 1);
         int attempts = 0;
-        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+        FileWriterTestAccessor::SetSyncResultHook(*writer, [&] {
             errno = ++attempts <= 2 ? EINTR : final_error;
             return errno == 0 ? 0 : -1;
         });
         if (final_error == 0) {
-            EXPECT_EQ(writer.Finish(), 1);
+            EXPECT_EQ(writer->Finish(), 1);
+            EXPECT_EQ(writer->Finish(), 1);
         } else {
-            EXPECT_THROW(writer.Finish(), std::exception);
+            EXPECT_THROW(writer->Finish(), SegcoreError);
+            EXPECT_THROW(writer->Finish(), SegcoreError);
         }
         EXPECT_EQ(attempts, 3);
     }
 }
 
-TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-
-    std::string filename = (test_dir_ / "fdatasync_writeback.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    EXPECT_TRUE(FileWriterTestAccessor::ShouldFdatasyncOnFinish(writer));
-
-    std::string test_data(kBufferSize + 17, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
-
-    EXPECT_EQ(ReadFile(filename), test_data);
-}
-
-TEST_F(FileWriterTest, FinishSkipsFdatasyncWritebackWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
-
-    std::string filename =
-        (test_dir_ / "direct_io_skips_fdatasync.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    EXPECT_FALSE(FileWriterTestAccessor::ShouldFdatasyncOnFinish(writer));
-
-    std::string test_data(kBufferSize + 17, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
-
-    EXPECT_EQ(ReadFile(filename), test_data);
-}
-
-TEST_F(FileWriterTest, SynchronousFinishDoesNotBlockOtherWriters) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-    LocalFileIOPool::GetInstance().Configure(1);
-
-    for (bool has_tail_flush : {false, true}) {
-        SCOPED_TRACE(has_tail_flush ? "with tail flush" : "without tail flush");
-
-        auto first_filename =
-            (test_dir_ /
-             (has_tail_flush ? "sync_with_tail" : "sync_without_tail"))
-                .string();
-        FileWriter first_writer(first_filename);
-        first_writer.SetFdatasyncOnFinish();
-        std::string first_data(
-            has_tail_flush ? kBufferSize + 1 : kBufferSize * 2, 'x');
-        first_writer.Write(first_data.data(), first_data.size());
-
-        std::promise<void> sync_started;
-        auto sync_started_future = sync_started.get_future();
-        std::promise<void> release_sync;
-        auto release_sync_future = release_sync.get_future().share();
-        FileWriterTestAccessor::SetSyncFileDataHook(
-            first_writer, [&sync_started, release_sync_future]() {
-                sync_started.set_value();
-                release_sync_future.wait();
-            });
-
-        auto first_finish = std::async(std::launch::async, [&first_writer]() {
-            return first_writer.Finish();
-        });
-        sync_started_future.wait();
-
-        auto second_filename =
-            (test_dir_ /
-             (has_tail_flush ? "second_with_tail" : "second_without_tail"))
-                .string();
-        FileWriter second_writer(second_filename);
-        std::string second_data(kBufferSize, 'y');
-        second_writer.Write(second_data.data(), second_data.size());
-        auto second_finish = std::async(std::launch::async, [&second_writer]() {
-            return second_writer.Finish();
-        });
-
-        EXPECT_EQ(second_finish.wait_for(std::chrono::seconds(1)),
-                  std::future_status::ready);
-
-        release_sync.set_value();
-        EXPECT_EQ(first_finish.get(), first_data.size());
-        EXPECT_EQ(second_finish.get(), second_data.size());
-    }
-
-    LocalFileIOPool::GetInstance().Configure(0);
-}
-
-TEST_F(FileWriterTest, FinishPropagatesSyncFailureWithLocalPool) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-    LocalFileIOPool::GetInstance().Configure(1);
-
-    std::string filename =
-        (test_dir_ / "write_limit_sync_failure.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    std::string test_data(kBufferSize * 2, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    FileWriterTestAccessor::SetSyncFileDataHook(
-        writer, []() { throw std::runtime_error("injected sync failure"); });
-
-    EXPECT_THROW(writer.Finish(), std::runtime_error);
-
-    LocalFileIOPool::GetInstance().Configure(0);
-}
-
 TEST_F(FileWriterTest, WritePropagatesFailureWithWriteLimit) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, kBufferSize);
     LocalFileIOPool::GetInstance().Configure(1);
 
     std::string filename =
         (test_dir_ / "write_limit_write_failure.txt").string();
-    FileWriter writer(filename);
-    FileWriterTestAccessor::InvalidateFd(writer);
+    auto writer = OpenSequential(filename);
+    FileWriterTestAccessor::InvalidateFd(*writer);
     std::string test_data(kBufferSize * 2, 'x');
 
-    EXPECT_THROW(writer.Write(test_data.data(), test_data.size()),
+    EXPECT_THROW(writer->Write(test_data.data(), test_data.size()),
                  std::runtime_error);
 
     LocalFileIOPool::GetInstance().Configure(0);
@@ -350,16 +246,16 @@ TEST_F(FileWriterTest, WriteAfterFailedWriteIsRejected) {
     if (!std::filesystem::exists("/dev/full")) {
         GTEST_SKIP() << "/dev/full is not available on this platform";
     }
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, kBufferSize);
 
     // /dev/full is seekable and fails every write with ENOSPC
-    FileWriter writer("/dev/full");
+    auto writer = OpenSequential("/dev/full");
     std::vector<char> data(kBufferSize * 4, 'x');
-    EXPECT_THROW(writer.Write(data.data(), data.size()), std::runtime_error);
+    EXPECT_THROW(writer->Write(data.data(), data.size()), std::runtime_error);
 
     // small enough to take the fast path into the freed buffer
     std::vector<char> small(16, 'y');
-    EXPECT_THROW(writer.Write(small.data(), small.size()), std::runtime_error);
+    EXPECT_THROW(writer->Write(small.data(), small.size()), std::runtime_error);
 }
 
 // With an empty buffer Finish() used to skip the flush and return the stale
@@ -368,16 +264,16 @@ TEST_F(FileWriterTest, FinishAfterFailedWriteIsRejected) {
     if (!std::filesystem::exists("/dev/full")) {
         GTEST_SKIP() << "/dev/full is not available on this platform";
     }
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, kBufferSize);
 
-    FileWriter writer("/dev/full");
+    auto writer = OpenSequential("/dev/full");
     std::vector<char> data(kBufferSize * 4, 'x');
-    EXPECT_THROW(writer.Write(data.data(), data.size()), std::runtime_error);
-    EXPECT_THROW(writer.Finish(), std::runtime_error);
+    EXPECT_THROW(writer->Write(data.data(), data.size()), std::runtime_error);
+    EXPECT_THROW(writer->Finish(), std::runtime_error);
 }
 
 TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename = (test_dir_ / "mmap_chunk_target").string();
     MmapChunkTarget target(filename,
@@ -387,8 +283,8 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
                            MmapChunkWritebackMode::FdatasyncOnFinish);
 
     std::string test_data = "mmap writeback";
-    target.write(test_data.data(), test_data.size());
-    auto* data = target.release();
+    target.WriteView(test_data.data(), test_data.size());
+    auto* data = target.Release();
     ASSERT_NE(data, nullptr);
     EXPECT_EQ(std::string(data, test_data.size()), test_data);
     target.TransferOwnership();
@@ -397,33 +293,16 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
     EXPECT_EQ(unlink(filename.c_str()), 0);
 }
 
-TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-
-    std::string filename = (test_dir_ / "mmap_release_failure").string();
-    {
-        MmapChunkTarget target(filename,
-                               /*populate=*/false,
-                               /*cap=*/0,
-                               io::Priority::LOW,
-                               MmapChunkWritebackMode::FdatasyncOnFinish);
-        ASSERT_TRUE(std::filesystem::exists(filename));
-        EXPECT_ANY_THROW(target.release());
-    }
-
-    EXPECT_FALSE(std::filesystem::exists(filename));
-}
-
 // Test basic file writing functionality with direct IO
 TEST_F(FileWriterTest, BasicWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "basic_write.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::string test_data = "Hello, World!";
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
+    writer->Write(test_data.data(), test_data.size());
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -434,17 +313,17 @@ TEST_F(FileWriterTest, BasicWriteWithDirectIO) {
 
 // Test writing data with size exactly equal to buffer size
 TEST_F(FileWriterTest, ExactBufferSizeWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "exact_buffer.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<char> exact_buffer_data(kBufferSize);
     std::generate(
         exact_buffer_data.begin(), exact_buffer_data.end(), std::rand);
 
-    writer.Write(exact_buffer_data.data(), exact_buffer_data.size());
-    writer.Finish();
+    writer->Write(exact_buffer_data.data(), exact_buffer_data.size());
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -454,15 +333,15 @@ TEST_F(FileWriterTest, ExactBufferSizeWriteWithDirectIO) {
 
 // Test writing data size with multiple of buffer size
 TEST_F(FileWriterTest, MultipleOfBufferSizeWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "multiple_of_buffer_size.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<char> data(kBufferSize * 5);
     std::generate(data.begin(), data.end(), std::rand);
-    writer.Write(data.data(), data.size());
-    writer.Finish();
+    writer->Write(data.data(), data.size());
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -473,16 +352,16 @@ TEST_F(FileWriterTest, MultipleOfBufferSizeWriteWithDirectIO) {
 
 // Test writing data size with unaligned to buffer size
 TEST_F(FileWriterTest, UnalignedToBufferSizeWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "unaligned_to_buffer_size.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<char> large_data(kBufferSize * 2 + 17);
     std::generate(large_data.begin(), large_data.end(), std::rand);
-    writer.Write(large_data.data(), large_data.size());
-    writer.Finish();
+    writer->Write(large_data.data(), large_data.size());
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -493,14 +372,14 @@ TEST_F(FileWriterTest, UnalignedToBufferSizeWriteWithDirectIO) {
 
 // Test writing data with direct IO without finishing
 TEST_F(FileWriterTest, WriteWithoutFinishWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::vector<char> data(kBufferSize * 2 + 10);
     std::generate(data.begin(), data.end(), std::rand);
     std::string filename = (test_dir_ / "write_without_finish.txt").string();
     {
-        FileWriter writer(filename);
-        writer.Write(data.data(), data.size());
+        auto writer = OpenSequential(filename);
+        writer->Write(data.data(), data.size());
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -516,16 +395,16 @@ TEST_F(FileWriterTest, WriteWithoutFinishWithDirectIO) {
 
 // Test writing data with size slightly less than buffer size
 TEST_F(FileWriterTest, SlightlyLessThanBufferSizeWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "slightly_less.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<char> data(kBufferSize - 1);
     std::generate(data.begin(), data.end(), std::rand);
 
-    writer.Write(data.data(), data.size());
-    writer.Finish();
+    writer->Write(data.data(), data.size());
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -535,11 +414,11 @@ TEST_F(FileWriterTest, SlightlyLessThanBufferSizeWriteWithDirectIO) {
 
 // Test writing data with multiple small chunks with direct IO
 TEST_F(FileWriterTest, MultipleSmallChunksWriteWithBufferedIO) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename =
         (test_dir_ / "multiple_small_chunks_buffered.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     const int num_chunks = 100;
     const size_t chunk_size = 10;  // 10 bytes per chunk
@@ -548,9 +427,9 @@ TEST_F(FileWriterTest, MultipleSmallChunksWriteWithBufferedIO) {
 
     for (auto& chunk : chunks) {
         std::generate(chunk.begin(), chunk.end(), std::rand);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -565,11 +444,11 @@ TEST_F(FileWriterTest, MultipleSmallChunksWriteWithBufferedIO) {
 
 // Test writing data with multiple small chunks with direct IO
 TEST_F(FileWriterTest, MultipleSmallChunksWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "multiple_small_chunks_direct.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     const int num_chunks = 100;
     const size_t chunk_size = 10;  // 10 bytes per chunk
@@ -578,9 +457,9 @@ TEST_F(FileWriterTest, MultipleSmallChunksWriteWithDirectIO) {
 
     for (auto& chunk : chunks) {
         std::generate(chunk.begin(), chunk.end(), std::rand);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -595,10 +474,10 @@ TEST_F(FileWriterTest, MultipleSmallChunksWriteWithDirectIO) {
 
 // Test writing memory address aligned data
 TEST_F(FileWriterTest, MemoryAddressAlignedDataWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "aligned_write.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     // Create 4KB aligned data using aligned_alloc
     void* aligned_data = std::aligned_alloc(4096, kBufferSize);
@@ -607,8 +486,8 @@ TEST_F(FileWriterTest, MemoryAddressAlignedDataWriteWithDirectIO) {
                   static_cast<char*>(aligned_data) + kBufferSize,
                   std::rand);
 
-    writer.Write(aligned_data, kBufferSize);
-    writer.Finish();
+    writer->Write(aligned_data, kBufferSize);
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -625,13 +504,13 @@ TEST_F(FileWriterTest, MemoryAddressAlignedDataWriteWithDirectIO) {
 
 // Test writing empty data
 TEST_F(FileWriterTest, EmptyDataWriteWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "empty_write.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
-    writer.Write(nullptr, 0);
-    writer.Finish();
+    writer->Write(nullptr, 0);
+    writer->Finish();
 
     // Verify file is empty
     std::ifstream file(filename, std::ios::binary);
@@ -640,7 +519,7 @@ TEST_F(FileWriterTest, EmptyDataWriteWithDirectIO) {
 
 // Test concurrent writes to different files
 TEST_F(FileWriterTest, ConcurrentWritesWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     const int num_threads = 4;
     std::vector<std::thread> threads;
@@ -656,10 +535,10 @@ TEST_F(FileWriterTest, ConcurrentWritesWithDirectIO) {
     threads.reserve(num_threads);
     for (int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&, i]() {
-            FileWriter writer(filenames[i]);
+            auto writer = OpenSequential(filenames[i]);
             std::string test_data = "Thread " + std::to_string(i) + " data";
-            writer.Write(test_data.data(), test_data.size());
-            writer.Finish();
+            writer->Write(test_data.data(), test_data.size());
+            writer->Finish();
         });
     }
 
@@ -678,31 +557,31 @@ TEST_F(FileWriterTest, ConcurrentWritesWithDirectIO) {
 
 // Test error handling for invalid file path
 TEST_F(FileWriterTest, InvalidFilePathWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string invalid_path = "/invalid/path/file.txt";
-    EXPECT_THROW(FileWriter writer(invalid_path), std::runtime_error);
+    EXPECT_THROW((void)OpenSequential(invalid_path), std::runtime_error);
 }
 
 // Test writing to a file that already exists
 TEST_F(FileWriterTest, ExistingFileWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "existing.txt").string();
 
     // Create initial file
     {
-        FileWriter writer(filename);
+        auto writer = OpenSequential(filename);
         std::string initial_data = "Initial data";
-        writer.Write(initial_data.data(), initial_data.size());
-        writer.Finish();
+        writer->Write(initial_data.data(), initial_data.size());
+        writer->Finish();
     }
 
     // Write to the same file again
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
     std::string new_data = "New data";
-    writer.Write(new_data.data(), new_data.size());
-    writer.Finish();
+    writer->Write(new_data.data(), new_data.size());
+    writer->Finish();
 
     // Verify file contains new data
     std::ifstream file(filename, std::ios::binary);
@@ -712,7 +591,7 @@ TEST_F(FileWriterTest, ExistingFileWithDirectIO) {
 }
 
 TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename =
         (test_dir_ / "positioned_buffered_out_of_order.txt").string();
@@ -720,14 +599,21 @@ TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
-        writer.WriteAt(kBufferSize * 2, data.data() + kBufferSize * 2, 17);
-        writer.WriteAt(0, data.data(), kBufferSize);
-        writer.WriteAt(kBufferSize, data.data() + kBufferSize, kBufferSize);
-        writer.WriteAt(kBufferSize * 2 + 17,
-                       data.data() + kBufferSize * 2 + 17,
-                       kBufferSize);
-        writer.Finish();
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+        folly::coro::blockingWait(writer->WriteAtAsync(
+            kBufferSize * 2, data.data() + kBufferSize * 2, 17));
+        folly::coro::blockingWait(
+            writer->WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(
+            kBufferSize, data.data() + kBufferSize, kBufferSize));
+        folly::coro::blockingWait(
+            writer->WriteAtAsync(kBufferSize * 2 + 17,
+                                 data.data() + kBufferSize * 2 + 17,
+                                 kBufferSize));
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -737,7 +623,7 @@ TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
 }
 
 TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "positioned_direct_unaligned_tail.txt").string();
@@ -747,11 +633,16 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
     const size_t data_size = kBufferSize * 2 + 17;
 
     {
-        PositionedFileWriter writer(filename, data_size);
-        writer.WriteAt(kBufferSize, data + kBufferSize, kBufferSize);
-        writer.WriteAt(0, data, kBufferSize);
-        writer.WriteAt(kBufferSize * 2, data + kBufferSize * 2, 17);
-        writer.Finish();
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data_size,
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+        folly::coro::blockingWait(
+            writer->WriteAtAsync(kBufferSize, data + kBufferSize, kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(0, data, kBufferSize));
+        folly::coro::blockingWait(
+            writer->WriteAtAsync(kBufferSize * 2, data + kBufferSize * 2, 17));
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -762,31 +653,39 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
 }
 
 TEST_F(FileWriterTest, PositionedWriterDirectIORejectsUnalignedOffset) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "positioned_direct_unaligned_offset.txt").string();
     std::vector<char> data(kBufferSize);
 
-    PositionedFileWriter writer(filename, data.size());
-    EXPECT_THROW(writer.WriteAt(1, data.data(), data.size()),
+    auto writer = PositionedFileWriter::Open(
+        filename,
+        data.size(),
+        {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+    EXPECT_THROW(folly::coro::blockingWait(
+                     writer->WriteAtAsync(1, data.data(), data.size())),
                  std::runtime_error);
 }
 
 TEST_F(FileWriterTest, PositionedWriterDirectIORejectsMiddleUnalignedWrite) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "positioned_direct_middle_tail.txt").string();
     std::vector<char> data(kBufferSize * 2 + 17);
 
-    PositionedFileWriter writer(filename, data.size());
-    EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
+    auto writer = PositionedFileWriter::Open(
+        filename,
+        data.size(),
+        {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+    EXPECT_THROW(folly::coro::blockingWait(
+                     writer->WriteAtAsync(kBufferSize, data.data(), 17)),
                  std::runtime_error);
 }
 
 TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "positioned_direct_error_recovery.txt").string();
@@ -794,12 +693,18 @@ TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
-        EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+        EXPECT_THROW(folly::coro::blockingWait(
+                         writer->WriteAtAsync(kBufferSize, data.data(), 17)),
                      std::runtime_error);
-        writer.WriteAt(0, data.data(), kBufferSize);
-        writer.WriteAt(kBufferSize, data.data() + kBufferSize, kBufferSize);
-        writer.Finish();
+        folly::coro::blockingWait(
+            writer->WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(
+            kBufferSize, data.data() + kBufferSize, kBufferSize));
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -810,7 +715,7 @@ TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
 }
 
 TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename =
         (test_dir_ / "positioned_direct_concurrent.txt").string();
@@ -818,19 +723,23 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
         std::vector<std::thread> threads;
         for (size_t i = 0; i < 8; ++i) {
             threads.emplace_back([&, i]() {
-                writer.WriteAt(i * kBufferSize,
-                               data.data() + i * kBufferSize,
-                               kBufferSize);
+                folly::coro::blockingWait(
+                    writer->WriteAtAsync(i * kBufferSize,
+                                         data.data() + i * kBufferSize,
+                                         kBufferSize));
             });
         }
         for (auto& thread : threads) {
             thread.join();
         }
-        writer.Finish();
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -873,7 +782,7 @@ TEST_F(FileWriterTest, FileWriterBufferedRateLimitedWriteCorrectness) {
     using milvus::storage::io::Priority;
     using milvus::storage::io::WriteRateLimiter;
 
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     // Configure limiter to force multiple internal chunks
     auto& limiter = WriteRateLimiter::GetInstance();
@@ -891,9 +800,9 @@ TEST_F(FileWriterTest, FileWriterBufferedRateLimitedWriteCorrectness) {
 
     std::string filename = (test_dir_ / "buffered_rate_limited.txt").string();
     {
-        FileWriter writer(filename, Priority::MIDDLE);
-        writer.Write(data.data(), data.size());
-        writer.Finish();
+        auto writer = OpenSequential(filename, Priority::MIDDLE);
+        writer->Write(data.data(), data.size());
+        writer->Finish();
     }
 
     // Verify file contents match exactly
@@ -937,39 +846,39 @@ TEST_F(FileWriterTest, RateLimiterPriorityRatioEffect) {
 // Test config FileWriterConfig with very small buffer size
 TEST_F(FileWriterTest, SmallBufferSizeWriteWithDirectIO) {
     const size_t small_buffer_size = 64;  // 64 bytes
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, small_buffer_size);
-    auto real_buffer_size = FileWriter::GetBufferSize();
+    FileWriterConfig::Configure(WriteMode::DIRECT, small_buffer_size);
+    auto real_buffer_size = FileWriterConfig::Get().buffer_size;
     EXPECT_EQ(real_buffer_size, kBufferSize);
 }
 
 // Test config FileWriterConfig with unaligned buffer size
 TEST_F(FileWriterTest, UnalignedBufferSizeWriteWithDirectIO) {
     const size_t unaligned_buffer_size = kBufferSize + 1;  // Not aligned to 4KB
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, unaligned_buffer_size);
-    auto real_buffer_size = FileWriter::GetBufferSize();
+    FileWriterConfig::Configure(WriteMode::DIRECT, unaligned_buffer_size);
+    auto real_buffer_size = FileWriterConfig::Get().buffer_size;
     EXPECT_EQ(real_buffer_size, 2 * kBufferSize);
 }
 
 // Test config FileWriterConfig with zero buffer size
 TEST_F(FileWriterTest, ZeroBufferSizeWriteWithDirectIO) {
     const size_t zero_buffer_size = 0;
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, zero_buffer_size);
-    auto real_buffer_size = FileWriter::GetBufferSize();
+    FileWriterConfig::Configure(WriteMode::DIRECT, zero_buffer_size);
+    auto real_buffer_size = FileWriterConfig::Get().buffer_size;
     EXPECT_EQ(real_buffer_size, kBufferSize);
 }
 
 // Test config FileWriterConfig with very large buffer size
 TEST_F(FileWriterTest, LargeBufferSizeWriteWithDirectIO) {
     const size_t large_buffer_size = 1024 * 1024;  // 1MB
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, large_buffer_size);
+    FileWriterConfig::Configure(WriteMode::DIRECT, large_buffer_size);
 
     std::string filename = (test_dir_ / "large_buffer.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<char> data(2 * large_buffer_size + 1);
     std::generate(data.begin(), data.end(), std::rand);
-    writer.Write(data.data(), data.size());
-    writer.Finish();
+    writer->Write(data.data(), data.size());
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -981,15 +890,14 @@ TEST_F(FileWriterTest, LargeBufferSizeWriteWithDirectIO) {
 TEST_F(FileWriterTest, UnknownModeWriteWithDirectIO) {
     uint8_t mode = 2;
     EXPECT_NO_THROW({
-        FileWriter::Configure(static_cast<FileWriter::WriteMode>(mode),
-                              kBufferSize);
+        FileWriterConfig::Configure(static_cast<WriteMode>(mode), kBufferSize);
     });
 }
 
 TEST_F(FileWriterTest, HalfAlignedDataWriteWithDirectIO) {
     const size_t aligned_buffer_size = 2 * kBufferSize;
     std::string filename = (test_dir_ / "half_aligned_buffer.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     char* aligned_buffer = static_cast<char*>(
         std::aligned_alloc(kBufferSize, aligned_buffer_size));
@@ -997,9 +905,9 @@ TEST_F(FileWriterTest, HalfAlignedDataWriteWithDirectIO) {
 
     const size_t first_half_size = kBufferSize / 2;
     const size_t rest_size = aligned_buffer_size - first_half_size;
-    writer.Write(aligned_buffer, first_half_size);
-    writer.Write(aligned_buffer + first_half_size, rest_size);
-    writer.Finish();
+    writer->Write(aligned_buffer, first_half_size);
+    writer->Write(aligned_buffer + first_half_size, rest_size);
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1014,7 +922,7 @@ TEST_F(FileWriterTest, HalfAlignedDataWriteWithDirectIO) {
 // Test writing data with alternating large and small chunks
 TEST_F(FileWriterTest, AlternatingChunksWriteWithDirectIO) {
     std::string filename = (test_dir_ / "alternating_chunks.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     const int num_chunks = 10;
     std::vector<std::vector<char>> chunks;
@@ -1024,9 +932,9 @@ TEST_F(FileWriterTest, AlternatingChunksWriteWithDirectIO) {
         std::vector<char> chunk(chunk_size);
         std::generate(chunk.begin(), chunk.end(), std::rand);
         chunks.push_back(chunk);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1042,7 +950,7 @@ TEST_F(FileWriterTest, AlternatingChunksWriteWithDirectIO) {
 // Test writing data with very large file size
 TEST_F(FileWriterTest, VeryLargeFileWriteWithDirectIO) {
     std::string filename = (test_dir_ / "very_large_file.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     const size_t large_size = 100 * 1024 * 1024;  // 100MB
     const size_t alignment = 4096;                // 4KB alignment
@@ -1051,8 +959,8 @@ TEST_F(FileWriterTest, VeryLargeFileWriteWithDirectIO) {
     ASSERT_NE(aligned_data, nullptr);
     std::generate(aligned_data, aligned_data + large_size, std::rand);
 
-    writer.Write(aligned_data, large_size);
-    writer.Finish();
+    writer->Write(aligned_data, large_size);
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1066,7 +974,7 @@ TEST_F(FileWriterTest, VeryLargeFileWriteWithDirectIO) {
 // Test writing data with different buffer sizes in the same file
 TEST_F(FileWriterTest, MixedBufferSizesWriteWithDirectIO) {
     std::string filename = (test_dir_ / "mixed_buffer_sizes.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::vector<size_t> chunk_sizes = {
         10,               // Very small
@@ -1082,9 +990,9 @@ TEST_F(FileWriterTest, MixedBufferSizesWriteWithDirectIO) {
         std::vector<char> chunk(size);
         std::generate(chunk.begin(), chunk.end(), std::rand);
         chunks.push_back(chunk);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1118,9 +1026,9 @@ TEST_F(FileWriterTest, MultiThreadedWriteWithDirectIO) {
     threads.reserve(num_threads);
     for (int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&, i]() {
-            FileWriter writer(filenames[i]);
-            writer.Write(test_data[i].data(), test_data[i].size());
-            writer.Finish();
+            auto writer = OpenSequential(filenames[i]);
+            writer->Write(test_data[i].data(), test_data[i].size());
+            writer->Finish();
         });
     }
 
@@ -1158,11 +1066,11 @@ TEST_F(FileWriterTest, WritesDoNotWaitForTheLocalFileWorkerPool) {
     auto filename = (test_dir_ / "synchronous_writer.txt").string();
     auto buffer_size = kBufferSize;
     auto write = std::async(std::launch::async, [filename, buffer_size]() {
-        FileWriter::Configure(FileWriter::WriteMode::BUFFERED, buffer_size);
-        FileWriter writer(filename);
+        FileWriterConfig::Configure(WriteMode::BUFFERED, buffer_size);
+        auto writer = OpenSequential(filename);
         std::vector<char> data(buffer_size + 1, 'x');
-        writer.Write(data.data(), data.size());
-        writer.Finish();
+        writer->Write(data.data(), data.size());
+        writer->Finish();
     });
 
     EXPECT_EQ(write.wait_for(std::chrono::milliseconds(100)),
@@ -1199,10 +1107,10 @@ TEST_F(FileWriterTest, LocalFileIOWorkerCanUseFileWriter) {
 
     executor->add([promise, filename]() {
         try {
-            FileWriter writer(filename);
+            auto writer = OpenSequential(filename);
             const char data = 'x';
-            writer.Write(&data, sizeof(data));
-            writer.Finish();
+            writer->Write(&data, sizeof(data));
+            writer->Finish();
             promise->set_value();
         } catch (...) {
             promise->set_exception(std::current_exception());
@@ -1314,12 +1222,12 @@ TEST_F(FileWriterTest, LocalPoolConfigurationPreservesWriteErrors) {
         GTEST_SKIP() << "/dev/full is unavailable";
     }
     LocalFileIOPool::GetInstance().Configure(1);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
-    FileWriter writer("/dev/full");
+    FileWriterConfig::Configure(WriteMode::BUFFERED, kBufferSize);
+    auto writer = OpenSequential("/dev/full");
     std::vector<char> data(kBufferSize + 1, 'x');
 
     try {
-        writer.Write(data.data(), data.size());
+        writer->Write(data.data(), data.size());
         FAIL() << "expected write failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
@@ -1331,13 +1239,13 @@ TEST_F(FileWriterTest, LocalPoolConfigurationPreservesFinishErrors) {
         GTEST_SKIP() << "/dev/full is unavailable";
     }
     LocalFileIOPool::GetInstance().Configure(1);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
-    FileWriter writer("/dev/full");
+    FileWriterConfig::Configure(WriteMode::BUFFERED, kBufferSize);
+    auto writer = OpenSequential("/dev/full");
     const char data = 'x';
-    writer.Write(&data, sizeof(data));
+    writer->Write(&data, sizeof(data));
 
     try {
-        writer.Finish();
+        writer->Finish();
         FAIL() << "expected finish failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
@@ -1348,10 +1256,10 @@ TEST_F(FileWriterTest, LocalPoolConfigurationPreservesFinishErrors) {
 TEST_F(FileWriterTest, LocalPoolConfigurationWithBufferedIO) {
     // Configure two local I/O workers
     LocalFileIOPool::GetInstance().Configure(2);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename = (test_dir_ / "limited_buffered.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     // Write multiple chunks
     const int num_chunks = 10;
@@ -1361,9 +1269,9 @@ TEST_F(FileWriterTest, LocalPoolConfigurationWithBufferedIO) {
 
     for (auto& chunk : chunks) {
         std::generate(chunk.begin(), chunk.end(), std::rand);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -1381,10 +1289,10 @@ TEST_F(FileWriterTest, LocalPoolConfigurationWithBufferedIO) {
 TEST_F(FileWriterTest, LocalPoolConfigurationWithDirectIO) {
     // Configure two local I/O workers
     LocalFileIOPool::GetInstance().Configure(2);
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+    FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
 
     std::string filename = (test_dir_ / "limited_direct.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     // Write multiple chunks asynchronously
     const int num_chunks = 10;
@@ -1394,9 +1302,9 @@ TEST_F(FileWriterTest, LocalPoolConfigurationWithDirectIO) {
 
     for (auto& chunk : chunks) {
         std::generate(chunk.begin(), chunk.end(), std::rand);
-        writer.Write(chunk.data(), chunk.size());
+        writer->Write(chunk.data(), chunk.size());
     }
-    writer.Finish();
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -1414,7 +1322,7 @@ TEST_F(FileWriterTest, LocalPoolConfigurationWithDirectIO) {
 TEST_F(FileWriterTest, ConcurrentSynchronousWritesWithLocalPool) {
     // Configure four local I/O workers
     LocalFileIOPool::GetInstance().Configure(4);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     const int num_files = 8;
     std::vector<std::string> filenames;
@@ -1434,9 +1342,9 @@ TEST_F(FileWriterTest, ConcurrentSynchronousWritesWithLocalPool) {
     threads.reserve(num_files);
     for (int i = 0; i < num_files; ++i) {
         threads.emplace_back([&, i]() {
-            FileWriter writer(filenames[i]);
-            writer.Write(test_data[i].data(), test_data[i].size());
-            writer.Finish();
+            auto writer = OpenSequential(filenames[i]);
+            writer->Write(test_data[i].data(), test_data[i].size());
+            writer->Finish();
         });
     }
 
@@ -1474,14 +1382,14 @@ TEST_F(FileWriterTest, LocalFileIOConfigurationChanges) {
     EXPECT_EQ(LocalFileIOPool::GetInstance().GetWorkerCount(), 4);
 
     // Verify the change doesn't break functionality
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename = (test_dir_ / "limit_change.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     std::string test_data = "Test data for executor change";
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
+    writer->Write(test_data.data(), test_data.size());
+    writer->Finish();
 
     // Verify file contents
     std::ifstream file(filename, std::ios::binary);
@@ -1496,14 +1404,14 @@ TEST_F(FileWriterTest, MixedIOWithLocalPool) {
 
     // Test buffered IO with configured limit
     {
-        FileWriter::Configure(FileWriter::WriteMode::BUFFERED,
-                              old_buffer_size_);
+        FileWriterConfig::Configure(WriteMode::BUFFERED,
+                                    old_config_.buffer_size);
         std::string filename = (test_dir_ / "mixed_buffered.txt").string();
-        FileWriter writer(filename);
+        auto writer = OpenSequential(filename);
 
         std::string test_data = "Buffered IO test data";
-        writer.Write(test_data.data(), test_data.size());
-        writer.Finish();
+        writer->Write(test_data.data(), test_data.size());
+        writer->Finish();
 
         std::ifstream file(filename, std::ios::binary);
         std::string content((std::istreambuf_iterator<char>(file)),
@@ -1513,13 +1421,13 @@ TEST_F(FileWriterTest, MixedIOWithLocalPool) {
 
     // Test direct IO with configured limit
     {
-        FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
+        FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
         std::string filename = (test_dir_ / "mixed_direct.txt").string();
-        FileWriter writer(filename);
+        auto writer = OpenSequential(filename);
 
         std::string test_data = "Direct IO test data";
-        writer.Write(test_data.data(), test_data.size());
-        writer.Finish();
+        writer->Write(test_data.data(), test_data.size());
+        writer->Finish();
 
         std::ifstream file(filename, std::ios::binary);
         std::string content((std::istreambuf_iterator<char>(file)),
@@ -1531,17 +1439,17 @@ TEST_F(FileWriterTest, MixedIOWithLocalPool) {
 // Test large data writes with configured limit
 TEST_F(FileWriterTest, LargeDataWritesWithLocalPool) {
     LocalFileIOPool::GetInstance().Configure(2);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     std::string filename = (test_dir_ / "large_data_limited.txt").string();
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
 
     const size_t large_size = 10 * 1024 * 1024;  // 10MB
     std::vector<char> large_data(large_size);
     std::generate(large_data.begin(), large_data.end(), std::rand);
 
-    writer.Write(large_data.data(), large_data.size());
-    writer.Finish();
+    writer->Write(large_data.data(), large_data.size());
+    writer->Finish();
 
     std::ifstream file(filename, std::ios::binary);
     std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1555,19 +1463,19 @@ TEST_F(FileWriterTest, LocalPoolWithDifferentBufferSizes) {
     std::vector<size_t> buffer_sizes = {4096, 8192, 16384, 32768};
 
     for (size_t buffer_size : buffer_sizes) {
-        FileWriter::Configure(FileWriter::WriteMode::DIRECT, buffer_size);
+        FileWriterConfig::Configure(WriteMode::DIRECT, buffer_size);
 
         std::string filename =
             (test_dir_ /
              ("buffer_size_" + std::to_string(buffer_size) + ".txt"))
                 .string();
-        FileWriter writer(filename);
+        auto writer = OpenSequential(filename);
 
         std::vector<char> test_data(buffer_size * 2);
         std::generate(test_data.begin(), test_data.end(), std::rand);
 
-        writer.Write(test_data.data(), test_data.size());
-        writer.Finish();
+        writer->Write(test_data.data(), test_data.size());
+        writer->Finish();
 
         std::ifstream file(filename, std::ios::binary);
         std::vector<char> read_data((std::istreambuf_iterator<char>(file)),
@@ -1579,7 +1487,7 @@ TEST_F(FileWriterTest, LocalPoolWithDifferentBufferSizes) {
 // Test error handling in configured-limit operations
 TEST_F(FileWriterTest, ErrorHandlingWithLocalPool) {
     LocalFileIOPool::GetInstance().Configure(2);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
 
     // Test with invalid file path with a configured limit
     std::string invalid_path = "/invalid/path/async_test.txt";
@@ -1587,10 +1495,10 @@ TEST_F(FileWriterTest, ErrorHandlingWithLocalPool) {
     // This should throw an exception even with a configured limit
     EXPECT_THROW(
         {
-            FileWriter writer(invalid_path);
+            auto writer = OpenSequential(invalid_path);
             std::string test_data = "Test data";
-            writer.Write(test_data.data(), test_data.size());
-            writer.Finish();
+            writer->Write(test_data.data(), test_data.size());
+            writer->Finish();
         },
         std::runtime_error);
 }
@@ -1605,9 +1513,9 @@ TEST_F(FileWriterTest, ConcurrentAccessToFileWriterConfig) {
         threads.emplace_back([i]() {
             // Each thread sets different local file I/O configurations
             LocalFileIOPool::GetInstance().Configure(i + 1);
-            FileWriter::Configure(i % 2 == 0 ? FileWriter::WriteMode::BUFFERED
-                                             : FileWriter::WriteMode::DIRECT,
-                                  4096 * (i + 1));
+            FileWriterConfig::Configure(
+                i % 2 == 0 ? WriteMode::BUFFERED : WriteMode::DIRECT,
+                4096 * (i + 1));
         });
     }
 
@@ -1617,47 +1525,47 @@ TEST_F(FileWriterTest, ConcurrentAccessToFileWriterConfig) {
     }
 
     // Verify that the configuration is still valid
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
     std::string filename = (test_dir_ / "concurrent_config_test.txt").string();
 
-    FileWriter writer(filename);
+    auto writer = OpenSequential(filename);
     std::string test_data = "Concurrent config test";
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
+    writer->Write(test_data.data(), test_data.size());
+    writer->Finish();
 }
-// Test that changing FileWriterConfig during FileWriter operations doesn't affect existing instances
+// Test that changing FileWriterConfig during PositionedFileWriter operations doesn't affect existing instances
 TEST_F(FileWriterTest, ConfigChangeDuringFileWriterOperations) {
     // Start with buffered mode
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
+    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
     LocalFileIOPool::GetInstance().Configure(2);
 
     std::string filename1 = (test_dir_ / "config_change_test1.txt").string();
     std::string filename2 = (test_dir_ / "config_change_test2.txt").string();
 
-    // Create first FileWriter
-    FileWriter writer1(filename1);
+    // Create first writer
+    auto writer1 = OpenSequential(filename1);
 
     // Start writing some data with first writer
     std::string test_data1 = "First writer data";
-    writer1.Write(test_data1.data(), test_data1.size());
+    writer1->Write(test_data1.data(), test_data1.size());
 
     // Change configuration while first writer is still active
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, 8192);
+    FileWriterConfig::Configure(WriteMode::DIRECT, 8192);
     LocalFileIOPool::GetInstance().Configure(4);
 
-    // Create second FileWriter with new configuration
-    FileWriter writer2(filename2);
+    // Create second writer with new configuration
+    auto writer2 = OpenSequential(filename2);
 
     // Continue writing with both writers
     std::string test_data2 = "Second writer data";
-    writer2.Write(test_data2.data(), test_data2.size());
+    writer2->Write(test_data2.data(), test_data2.size());
 
     std::string more_data1 = "More data for first writer";
-    writer1.Write(more_data1.data(), more_data1.size());
+    writer1->Write(more_data1.data(), more_data1.size());
 
     // Finish both writers
-    size_t size1 = writer1.Finish();
-    size_t size2 = writer2.Finish();
+    size_t size1 = writer1->Finish();
+    size_t size2 = writer2->Finish();
 
     // Verify both files were written correctly
     EXPECT_EQ(size1, test_data1.size() + more_data1.size());

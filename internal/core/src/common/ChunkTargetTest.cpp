@@ -39,7 +39,7 @@ TEST(MemChunkTarget, DiscardedTargetUnmapsItsBuffer) {
     char* data = nullptr;
     {
         MemChunkTarget target(page_size, false);
-        data = target.release();
+        data = target.Release();
         ASSERT_EQ(MappingStatus(data, page_size), 0);
     }
     errno = 0;
@@ -57,8 +57,8 @@ TEST(MemChunkTarget, GuardKeepsTransferredBufferAlive) {
     std::shared_ptr<ChunkMmapGuard> guard;
     {
         MemChunkTarget target(page_size, false);
-        target.write(value, sizeof(value));
-        data = target.release();
+        target.WriteView(value, sizeof(value));
+        data = target.Release();
         guard = std::make_shared<ChunkMmapGuard>(data, page_size, "");
         target.TransferOwnership();
     }

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -29,6 +30,7 @@
 #include "index/FieldChunkMetricsProvider.h"
 #include "log/Log.h"
 #include "segcore/CacheMetricAttribution.h"
+#include "segcore/memory_planner.h"
 
 namespace milvus::index {
 class FieldChunkMetrics;
@@ -123,6 +125,22 @@ struct GroupCTMeta : public milvus::cachinglayer::Meta {
               milvus::segcore::MetricAttributionFromShard(std::move(shard))),
           num_fields_(num_fields),
           total_row_groups_(0) {
+    }
+
+    // Memory loads need no physical file lookups or batch boundaries.
+    std::pair<int64_t, int64_t>
+    EstimateMemoryLoadBytes(const std::vector<int64_t>& ids,
+                            bool has_array) const {
+        int64_t data = 0;
+        int64_t overhead = 0;
+        for (const auto id : ids) {
+            assert(id >= 0 &&
+                   static_cast<size_t>(id) < chunk_memory_size_.size());
+            const auto bytes = chunk_memory_size_[id];
+            data += bytes;
+            overhead += CellLoadingOverhead(bytes, has_array);
+        }
+        return {data, overhead};
     }
 
     // Get the range of row groups for a cell [start, end)

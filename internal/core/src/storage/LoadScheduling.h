@@ -54,6 +54,20 @@ SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
 void
 SetLoadSchedulingWeights(int urgent, int high, int low);
 
+[[nodiscard]] std::array<size_t, 3>
+GetLoadSchedulingWeights();
+
+[[nodiscard]] LoadOrder
+GetLoadOrder(const folly::Executor* executor,
+             const OpContext* ctx,
+             proto::common::LoadPriority priority) noexcept;
+
+// A nested batch may stay on the worker only under the same load binding.
+[[nodiscard]] bool
+IsCurrentLoadExecutor(const folly::Executor* current,
+                      const folly::Executor::KeepAlive<>& target,
+                      LoadOrder order) noexcept;
+
 // Reads the immutable sequence bound to a coroutine's current executor; 0 if absent.
 [[nodiscard]] uint64_t
 GetLoadSequence(const folly::Executor* executor) noexcept;

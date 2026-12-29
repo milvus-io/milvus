@@ -111,6 +111,12 @@ class LoadExecutor final : public folly::Executor {
         return sequence_;
     }
 
+    bool
+    Matches(const folly::Executor* base, LoadOrder order) const noexcept {
+        return executor_.get() == base && load_priority_ == order.priority &&
+               sequence_ == order.sequence;
+    }
+
     folly::Executor::KeepAlive<>
     BaseExecutor() const {
         return executor_.copy();
@@ -567,6 +573,22 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
 
 }  // namespace
 
+std::array<size_t, 3>
+GetLoadSchedulingWeights() {
+    auto& state = GetSchedulingState();
+    std::lock_guard lock(state.snapshot_mutex);
+    return state.weights;
+}
+
+LoadOrder
+GetLoadOrder(const folly::Executor* executor,
+             const OpContext* ctx,
+             proto::common::LoadPriority priority) noexcept {
+    return {ResolveLoadSchedulingPriority(executor, priority, ctx),
+            ctx && ctx->sequence_id != 0 ? ctx->sequence_id
+                                         : GetLoadSequence(executor)};
+}
+
 void
 SetLoadSequenceQueueEnabled(bool enabled) {
     auto& state = GetSchedulingState();
@@ -669,10 +691,9 @@ folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     const OpContext* ctx,
                     milvus::proto::common::LoadPriority configured_priority) {
-    const auto priority =
-        ResolveLoadSchedulingPriority(executor.get(), configured_priority, ctx);
+    const auto order = GetLoadOrder(executor.get(), ctx, configured_priority);
     return ResolveLoadExecutor(
-        std::move(executor), priority, ctx ? ctx->sequence_id : 0);
+        std::move(executor), order.priority, order.sequence);
 }
 
 LoadSchedulingPriority
@@ -693,6 +714,14 @@ ResolveLoadSchedulingPriority(const folly::Executor* executor,
         return LoadSchedulingPriority::Urgent;
     }
     return fallback;
+}
+
+bool
+IsCurrentLoadExecutor(const folly::Executor* current,
+                      const folly::Executor::KeepAlive<>& target,
+                      LoadOrder order) noexcept {
+    const auto* bound = dynamic_cast<const LoadExecutor*>(current);
+    return bound && bound->Matches(target.get(), order);
 }
 
 uint64_t

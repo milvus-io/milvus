@@ -548,6 +548,8 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 	cfg := params.QueryNodeCfg.ResolveDiskWriterSettings()
 	cMode := C.CString(cfg.Mode)
 	defer C.free(unsafe.Pointer(cMode))
+	cBackend := C.CString(cfg.Backend)
+	defer C.free(unsafe.Pointer(cBackend))
 	diskWriteRateLimiterConfig := C.CDiskWriteRateLimiterConfig{
 		refill_period_us:      C.int64_t(cfg.RefillPeriodUs),
 		avg_bps:               C.int64_t(cfg.AvgKBps * 1024),
@@ -557,10 +559,13 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 		low_priority_ratio:    C.int32_t(cfg.LowPriorityRatio),
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
-		mode:                cMode,
-		buffer_size_kb:      C.uint64_t(cfg.BufferSizeKb),
-		nr_threads:          C.int(cfg.Workers),
-		rate_limiter_config: diskWriteRateLimiterConfig,
+		backend:                            cBackend,
+		io_uring_max_inflight:              C.uint64_t(cfg.IOUringMaxInflight),
+		disable_io_uring_low_priority_idle: C.bool(!cfg.LowPriorityIdle),
+		mode:                               cMode,
+		buffer_size_kb:                     C.uint64_t(cfg.BufferSizeKb),
+		nr_threads:                         C.int(cfg.Workers),
+		rate_limiter_config:                diskWriteRateLimiterConfig,
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
 	if err := HandleCStatus(&status, "InitDiskFileWriterConfig failed"); err != nil {
@@ -568,6 +573,7 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 	}
 	mlog.Info(ctx, "QueryNode applied file writer configuration",
 		mlog.String("mode", cfg.Mode),
+		mlog.Uint64("requestedIOUringMaxInflight", cfg.IOUringMaxInflight),
 		mlog.Uint64("requestedBufferSizeKiB", cfg.BufferSizeKb),
 		mlog.Int("requestedWorkers", cfg.Workers),
 		mlog.Int64("refillPeriodUs", cfg.RefillPeriodUs),

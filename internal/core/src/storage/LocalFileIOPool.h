@@ -26,6 +26,7 @@
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/coro/Task.h"
 #include "pb/common.pb.h"
+#include "storage/AsyncFileIO.h"
 
 namespace milvus::storage {
 
@@ -36,10 +37,26 @@ folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
 
+// Empty keeps native finalization on the current loading executor.
+[[nodiscard]] folly::Executor::KeepAlive<>
+GetLocalFileWriteExecutor(AsyncFileIO::Backend backend);
+
+// A nested write batch on the same worker and load order runs inline.
+// Its token stays available for cancellation checks after queueing.
+folly::coro::Task<void>
+RunLocalFileWriteAsync(folly::coro::Task<void> operation,
+                       LoadOrder order,
+                       AsyncFileIO::Backend backend);
+
+// Blocking callbacks include cleanup and always drain.
+folly::coro::Task<void>
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       LoadOrder order,
+                       AsyncFileIO::Backend backend);
+
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
-// blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter
-// remains synchronous; callers outside this pool use their own execution threads.
+// blocking syscalls. Native io_uring writes bypass this executor.
 class LocalFileIOPool {
  public:
     // Returns the process-wide local-file executor.

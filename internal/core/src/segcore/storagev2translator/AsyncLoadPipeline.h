@@ -78,6 +78,13 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                CellReadCallback consume_cell,
                AsyncLoadPipelineOptions options = {});
 
+// The token includes cancellation from a failed sibling window.
+using AsyncCellFinalizeFunc =
+    std::function<folly::coro::Task<std::unique_ptr<milvus::GroupChunk>>(
+        const std::vector<std::shared_ptr<arrow::Table>>&,
+        int64_t,
+        const folly::CancellationToken&)>;
+
 using AsyncCellResult =
     std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>;
 
@@ -93,7 +100,7 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                int64_t segment_id,
                std::vector<CellSpec> cells,
                std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
-               CellFinalizeFunc finalize_cell,
+               AsyncCellFinalizeFunc finalize_cell,
                AsyncLoadPipelineOptions options = {});
 
 }  // namespace milvus::segcore::storagev2translator

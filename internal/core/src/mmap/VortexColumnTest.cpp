@@ -3808,9 +3808,9 @@ TEST(VortexColumnTest, RecursiveArrayUsesExactTargetType) {
     for (size_t i = 0; i < invalid_types.size(); ++i) {
         SCOPED_TRACE(invalid_types[i]->ToString());
         auto invalid = arrow::MakeArrayOfNull(invalid_types[i], 1).ValueOrDie();
-        EXPECT_THROW(create_chunk(field_meta,
-                                  storage::NormalizeArrowForChunkWriter(
-                                      {invalid}, field_meta)),
+        EXPECT_THROW(CreateChunk(field_meta,
+                                 storage::NormalizeArrowForChunkWriter(
+                                     {invalid}, field_meta)),
                      SegcoreError);
         auto file = WriteSingleColumnVortexFile(
             dir / (std::to_string(i) + ".vx"), field_id, invalid, *properties);

@@ -630,13 +630,14 @@ TEST_F(LegacyIndexFileIOTest, RejectMalformedDescriptorAndRawEvent) {
 TEST_F(LegacyIndexFileIOTest,
        UnalignedConcatenationUsesExplicitBufferedTarget) {
     test::TmpPath directory;
-    const auto previous_mode = FileWriter::GetMode();
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    const auto previous_mode = FileWriterConfig::Get().mode;
+    FileWriterConfig::Configure(WriteMode::DIRECT,
+                                FileWriterConfig::Get().buffer_size);
     LocalFileIOPool::GetInstance().Configure(1);
     auto restore = folly::makeGuard([&] {
         LocalFileIOPool::GetInstance().Configure(0);
-        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+        FileWriterConfig::Configure(previous_mode,
+                                    FileWriterConfig::Get().buffer_size);
     });
     auto manager =
         std::make_shared<LocalChunkManager>(directory.get().string());
@@ -651,15 +652,17 @@ TEST_F(LegacyIndexFileIOTest,
         files.push_back(
             {path, Run(InspectLegacyIndexFileAsync(*source, kPriority))});
     }
-    auto file =
-        std::make_shared<IndexFileTarget>((directory.get() / "joined").string(),
-                                          8,
-                                          true,
-                                          FileWriter::WriteMode::BUFFERED);
+    auto file = std::make_shared<IndexFileTarget>(
+        (directory.get() / "joined").string(), 8, true, WriteMode::BUFFERED);
     const EntryTarget target = FileEntryTarget{file, 0, 8};
     // LOW uses the global DIRECT policy without the explicit target override.
     Run(ReadLegacyIndexFilesAsync(
-        files, manager, {}, target, proto::common::LoadPriority::LOW));
+        files,
+        manager,
+        {},
+        target,
+        proto::common::LoadPriority::LOW,
+        {{milvus::LoadSchedulingPriority::Low, 0}, AsyncFileIO::GetBackend()}));
     std::vector<uint8_t> actual(8);
     ASSERT_EQ(manager->Size(file->path), actual.size());
     manager->Read(file->path, actual.data(), actual.size());

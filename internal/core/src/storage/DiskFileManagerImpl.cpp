@@ -551,6 +551,9 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
              index_slices.size(),
              local_index_prefix);
 
+    const storage::FileWriterOptions options{
+        storage::io::GetPriorityFromLoadPriority(priority),
+        storage::AsyncFileIO::GetBackend()};
     for (auto& slices : index_slices) {
         auto prefix = slices.first;
         auto local_index_file_name =
@@ -565,9 +568,8 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
             uint64_t(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE.load());
 
         {
-            auto file_writer = storage::FileWriter(
-                local_index_file_name,
-                storage::io::GetPriorityFromLoadPriority(priority));
+            auto file_writer = storage::SequentialFileWriter::Open(
+                local_index_file_name, options);
             auto appendIndexFiles = [&]() {
                 auto index_chunks_futures =
                     GetObjectData(rcm_.get(),
@@ -576,8 +578,8 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
                 storage::ProcessFuturesInOrder(
                     index_chunks_futures,
                     [&](std::unique_ptr<DataCodec> chunk_codec) {
-                        file_writer.Write(chunk_codec->PayloadData(),
-                                          chunk_codec->PayloadSize());
+                        file_writer->Write(chunk_codec->PayloadData(),
+                                           chunk_codec->PayloadSize());
                     });
                 batch_remote_files.clear();
             };
@@ -593,7 +595,7 @@ DiskFileManagerImpl::CacheIndexToDiskInternal(
             if (batch_remote_files.size() > 0) {
                 appendIndexFiles();
             }
-            file_writer.Finish();
+            file_writer->Finish();
         }
 
         local_paths_.emplace_back(local_index_file_name);

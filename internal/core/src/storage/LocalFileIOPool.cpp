@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
@@ -27,22 +28,80 @@
 
 namespace milvus::storage {
 
+namespace {
+enum class FileTask { BlockingIO, WriteBatch };
+
+folly::coro::Task<void>
+RunOnFileWorker(folly::coro::Task<void> operation,
+                LoadOrder order,
+                FileTask kind) {
+    auto worker = LocalFileIOPool::GetInstance().GetExecutor();
+    if (!worker)
+        worker = GetDefaultAsyncLoadExecutor();
+    // Writes check cancellation on the worker before touching the file.
+    // Blocking callbacks include cleanup and must run even after cancellation.
+    // GCC 12 can release the token twice with co_await inside a ternary.
+    folly::CancellationToken token;
+    if (kind == FileTask::WriteBatch)
+        token = co_await folly::coro::co_current_cancellation_token;
+    if (kind == FileTask::WriteBatch &&
+        IsCurrentLoadExecutor(
+            co_await folly::coro::co_current_executor, worker, order)) {
+        co_await folly::coro::co_withCancellation(token, std::move(operation));
+        co_return;
+    }
+    co_await folly::coro::co_withCancellation(
+        token,
+        folly::coro::co_withExecutor(
+            ResolveLoadExecutor(
+                std::move(worker), order.priority, order.sequence),
+            std::move(operation)));
+}
+
+folly::coro::Task<void>
+InvokeFileCallback(std::function<void()> operation) {
+    operation();
+    co_return;
+}
+}  // namespace
+
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority) {
-    auto run = [&]() -> folly::coro::Task<void> {
-        operation();
-        co_return;
-    };
-    co_await folly::coro::co_withCancellation(
-        folly::CancellationToken{},
-        folly::coro::co_withExecutor(
-            ResolveLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                GetLoadSequence(co_await folly::coro::co_current_executor)),
-            run()));
+    co_await RunOnFileWorker(
+        InvokeFileCallback(std::move(operation)),
+        GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, priority),
+        FileTask::BlockingIO);
+}
+
+folly::Executor::KeepAlive<>
+GetLocalFileWriteExecutor(AsyncFileIO::Backend backend) {
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        return {};
+    }
+    return LocalFileIOPool::GetInstance().GetExecutor();
+}
+
+folly::coro::Task<void>
+RunLocalFileWriteAsync(folly::coro::Task<void> operation,
+                       LoadOrder order,
+                       AsyncFileIO::Backend backend) {
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        return operation;
+    }
+    return RunOnFileWorker(std::move(operation), order, FileTask::WriteBatch);
+}
+
+folly::coro::Task<void>
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       LoadOrder order,
+                       AsyncFileIO::Backend backend) {
+    auto task = InvokeFileCallback(std::move(operation));
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        return task;
+    }
+    return RunOnFileWorker(std::move(task), order, FileTask::BlockingIO);
 }
 
 LocalFileIOPool&

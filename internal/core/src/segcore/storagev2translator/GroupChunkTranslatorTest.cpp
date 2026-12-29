@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "common/ChunkWritePlan.h"
 #include <arrow/api.h>
 #include <arrow/record_batch.h>
 #include <parquet/properties.h>
@@ -209,8 +210,8 @@ TEST_P(GroupChunkTranslatorTest, FooterReuseScopedToRequestedFilesAndCall) {
     const int baseline_opens = requested->opens;
     // Keep original file_idx=1, and split the same file into two batches.
     const std::vector<cachinglayer::cid_t> cids{
-        translator->get_global_row_group_idx(1, 0),
-        translator->get_global_row_group_idx(1, 2)};
+        translator->GetGlobalRowGroupIdx(1, 0),
+        translator->GetGlobalRowGroupIdx(1, 2)};
     for (int call = 1; call <= 2; ++call) {
         auto cells = translator->get_cells(nullptr, cids);
         EXPECT_EQ(cells.size(), cids.size());
@@ -242,8 +243,8 @@ TEST_P(GroupChunkTranslatorTest,
         return path == files[1] ? failure : arrow::Status::OK();
     };
     const std::vector<cachinglayer::cid_t> cids{
-        translator->get_global_row_group_idx(0, 0),
-        translator->get_global_row_group_idx(1, 0)};
+        translator->GetGlobalRowGroupIdx(0, 0),
+        translator->GetGlobalRowGroupIdx(1, 0)};
     try {
         translator->get_cells(nullptr, cids);
         FAIL() << "expected preparation failure";
@@ -271,8 +272,8 @@ TEST_P(GroupChunkTranslatorTest,
         return arrow::Status::OK();
     };
     const std::vector<cachinglayer::cid_t> cids{
-        translator->get_global_row_group_idx(0, 0),
-        translator->get_global_row_group_idx(1, 0)};
+        translator->GetGlobalRowGroupIdx(0, 0),
+        translator->GetGlobalRowGroupIdx(1, 0)};
     try {
         translator->get_cells(&ctx, cids);
         FAIL() << "expected cancellation";
@@ -291,8 +292,8 @@ TEST_P(GroupChunkTranslatorTest,
     auto counts = fs->CountsFor(files[0]);
     counts->fail_data_reads = true;
     const std::vector<cachinglayer::cid_t> cids{
-        translator->get_global_row_group_idx(0, 0),
-        translator->get_global_row_group_idx(0, 2)};
+        translator->GetGlobalRowGroupIdx(0, 0),
+        translator->GetGlobalRowGroupIdx(0, 2)};
     try {
         translator->get_cells(nullptr, cids);
         FAIL() << "expected batch read failure";
@@ -331,9 +332,9 @@ TEST_P(GroupChunkTranslatorTest,
             return arrow::Status::OK();
         };
         const std::vector<cachinglayer::cid_t> cids{
-            translator->get_global_row_group_idx(1, 2),
-            translator->get_global_row_group_idx(0, 0),
-            translator->get_global_row_group_idx(1, 0)};
+            translator->GetGlobalRowGroupIdx(1, 2),
+            translator->GetGlobalRowGroupIdx(0, 0),
+            translator->GetGlobalRowGroupIdx(1, 0)};
         auto operation = std::async(std::launch::async, [&] {
             return folly::coro::blockingWait(folly::coro::co_withExecutor(
                 folly::getKeepAliveToken(&executor),
@@ -511,7 +512,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
         auto expected_size = 0;
         for (size_t j = start; j < end; ++j) {
             auto [file_idx, row_group_idx] =
-                translator->get_file_and_row_group_offset(j);
+                translator->GetFileAndRowGroupOffset(j);
             // Get the expected size from the file directly
             expected_size += static_cast<int64_t>(
                 row_group_metadata_vector.Get(row_group_idx).memory_size());
@@ -543,7 +544,12 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
                   : cachinglayer::ResourceUsage{expected_batch_bytes, 0}));
     // This schema contains ARRAY fields, whose memory scratch is doubled.
     const cachinglayer::ResourceUsage expected_overhead{
-        2 * expected_batch_bytes, use_mmap ? expected_batch_bytes : 0};
+        2 * expected_batch_bytes +
+            (use_mmap
+                 ? static_cast<int64_t>(estimate_cids.size()) *
+                       static_cast<int64_t>(ChunkWritePlan::kMaxBufferBytes)
+                 : 0),
+        use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
               expected_overhead);
     EXPECT_EQ(batch.shared_overhead,
@@ -699,7 +705,7 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
     }
     EXPECT_EQ(translator->num_cells(), expected_total_cells);
 
-    // Test get_file_and_row_group_offset for global row group indices across
+    // Test GetFileAndRowGroupOffset for global row group indices across
     // different files
     size_t global_rg_idx = 0;
     for (size_t file_idx = 0; file_idx < expected_row_groups_per_file.size();
@@ -708,7 +714,7 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
              row_group_idx < expected_row_groups_per_file[file_idx];
              ++row_group_idx) {
             auto [actual_file_idx, actual_row_group_idx] =
-                translator->get_file_and_row_group_offset(global_rg_idx);
+                translator->GetFileAndRowGroupOffset(global_rg_idx);
             EXPECT_EQ(actual_file_idx, file_idx);
             EXPECT_EQ(actual_row_group_idx, row_group_idx);
             global_rg_idx++;
@@ -772,7 +778,7 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
         int64_t expected_size = 0;
         for (size_t rg_idx = rg_start; rg_idx < rg_end; ++rg_idx) {
             auto [file_idx, local_rg_idx] =
-                translator->get_file_and_row_group_offset(rg_idx);
+                translator->GetFileAndRowGroupOffset(rg_idx);
             expected_size += static_cast<int64_t>(
                 all_rg_metas[file_idx].second.Get(local_rg_idx).memory_size());
         }

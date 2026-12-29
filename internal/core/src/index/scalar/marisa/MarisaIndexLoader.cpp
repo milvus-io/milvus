@@ -725,7 +725,7 @@ MarisaIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
              storage::FileEntryTarget{ids_file, 0, state->str_ids_bytes}});
         if (state->csr.complete) {
             state->csr_path = state->directory->Path() + "/marisa.csr";
-            const auto mask = storage::FileWriter::ALIGNMENT_MASK;
+            const auto mask = storage::FileWriterConfig::ALIGNMENT_MASK;
             if (state->csr.index_bytes >
                 std::numeric_limits<size_t>::max() - mask) {
                 ThrowInfo(DataFormatBroken, "marisa CSR alignment overflow");

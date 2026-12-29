@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "storage/AsyncFileIO.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
 #include <filesystem>
@@ -150,7 +151,11 @@ ChunkTranslator::estimated_loading_usage(
         memory_size += file_infos_[cid].memory_size;
     }
     if (use_mmap_) {
-        return {{0, memory_size}, {memory_size * 2, memory_size}, {}};
+        const auto write_buffers =
+            ChunkWriteMemoryEstimate::MmapBufferBytes(cids.size());
+        return {{0, memory_size},
+                {memory_size * 2 + write_buffers, memory_size},
+                {}};
     }
     return {{memory_size, 0}, {memory_size, 0}, {}};
 }
@@ -179,6 +184,9 @@ ChunkTranslator::get_cells_async(
         co_await folly::coro::co_current_cancellation_token);
     ctx = &operation.ctx;
     const auto priority = ResolveLoadPriority(ctx);
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
+        co_await folly::coro::co_current_executor, ctx, priority);
+    const ChunkWriteContext write_context{ctx->cancellation_token, writes};
     CheckCancellation(
         ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<
@@ -208,10 +216,10 @@ ChunkTranslator::get_cells_async(
                 ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
             const auto cid = cids[i];
             auto reader = codec->GetReader();
-            auto arrays = read_single_column_batches(reader->reader);
+            auto arrays = ReadSingleColumnBatches(reader->reader);
             std::unique_ptr<milvus::Chunk> chunk;
             if (!use_mmap_) {
-                chunk = create_chunk(field_meta_, arrays);
+                chunk = CreateChunk(field_meta_, arrays);
             } else {
                 const auto filepath =
                     std::filesystem::path(mmap_dir_path_) /
@@ -224,12 +232,13 @@ ChunkTranslator::get_cells_async(
                          field_id_,
                          cid,
                          filepath.string());
-                chunk = create_chunk(field_meta_,
-                                     arrays,
-                                     mmap_populate_,
-                                     filepath.string(),
-                                     priority,
-                                     writeback_mode_);
+                chunk = CreateChunk(field_meta_,
+                                    arrays,
+                                    mmap_populate_,
+                                    filepath.string(),
+                                    priority,
+                                    writeback_mode_,
+                                    write_context);
             }
             cells.emplace_back(cid, std::move(chunk));
         } catch (...) {

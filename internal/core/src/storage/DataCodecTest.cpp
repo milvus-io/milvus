@@ -453,7 +453,7 @@ TEST(storage, ExternalSparseParquetRoundTrip) {
         ASSERT_TRUE(reader->ReadTable(&restored).ok());
         auto arrays = storage::NormalizeArrowForChunkWriter(
             restored->column(0)->chunks(), meta);
-        auto chunk = create_chunk(meta, arrays);
+        auto chunk = CreateChunk(meta, arrays);
         auto* sparse_chunk = static_cast<SparseFloatVectorChunk*>(chunk.get());
         auto rows = sparse_chunk->Vec();
         ASSERT_EQ(rows[0].size(), 2);
