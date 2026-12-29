@@ -3247,10 +3247,11 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     if (schema_snapshot->is_external_collection()) {
         auto external_properties =
             std::make_shared<milvus_storage::api::Properties>(*properties);
-        InjectExternalSpecProperties(*external_properties,
-                                     segment_load_info.GetCollectionID(),
-                                     schema_snapshot->get_external_source(),
-                                     schema_snapshot->get_external_spec());
+        InjectExternalSpecPropertiesForReader(
+            *external_properties,
+            segment_load_info.GetCollectionID(),
+            schema_snapshot->get_external_source(),
+            schema_snapshot->get_external_spec());
         properties = std::move(external_properties);
     }
 

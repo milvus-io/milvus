@@ -4609,6 +4609,38 @@ TEST(InjectExtfsAllowlist, TableSnapshotIDOptional) {
     }
 }
 
+TEST(InjectExtfsAllowlist, ReaderStripsInheritedSnapshotSelector) {
+    for (
+        const std::string spec : {
+            R"({"format":"deltalake-table","snapshot_id":0})",
+            R"({"format":"deltalake-table","snapshot_id":"1"})",
+            R"({"format":"lance-table","snapshot_id":2})",
+            R"({"format":"paimon-table","snapshot_id":7,"scan_mode":"data-split"})",
+        }) {
+        SCOPED_TRACE(spec);
+        milvus_storage::api::Properties props;
+        props[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{99};
+        ::InjectExternalSpecPropertiesForReader(
+            props, 42, "s3://s3.amazonaws.com/bucket/key", spec);
+
+        EXPECT_EQ(props.count(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID), 0u);
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.use_ssl")), "true");
+        if (spec.find("paimon-table") != std::string::npos) {
+            EXPECT_EQ(
+                std::get<std::string>(props.at(PROPERTY_PAIMON_SCAN_MODE)),
+                "data-split");
+        }
+    }
+
+    milvus_storage::api::Properties invalid_props;
+    EXPECT_THROW(::InjectExternalSpecPropertiesForReader(
+                     invalid_props,
+                     42,
+                     "s3://s3.amazonaws.com/bucket/key",
+                     R"({"format":"deltalake-table","snapshot_id":-2})"),
+                 milvus::SegcoreError);
+}
+
 TEST(InjectExtfsAllowlist, PaimonScanModeIsInjected) {
     for (const auto& mode : {"auto", "direct-file", "data-split"}) {
         milvus_storage::api::Properties props;

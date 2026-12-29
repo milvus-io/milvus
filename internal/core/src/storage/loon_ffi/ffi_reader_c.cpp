@@ -175,12 +175,12 @@ MakePackedReaderProperties(CStorageConfig c_storage_config,
         MakeScanProperties(MakeStorageProperties(c_storage_config));
     SetReadBatchBytes(*properties, buffer_size);
     if (external_source != nullptr && external_source[0] != '\0') {
-        InjectExternalSpecProperties(*properties,
-                                     collection_id,
-                                     std::string(external_source),
-                                     external_spec != nullptr
-                                         ? std::string(external_spec)
-                                         : std::string());
+        InjectExternalSpecPropertiesForReader(*properties,
+                                              collection_id,
+                                              std::string(external_source),
+                                              external_spec != nullptr
+                                                  ? std::string(external_spec)
+                                                  : std::string());
     }
     return properties;
 }
