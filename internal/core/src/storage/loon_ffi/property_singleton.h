@@ -44,8 +44,8 @@ struct ExternalIopsConfig {
 // Resolved concrete V3 Parquet reader backends ("cpp" or "rust").
 // Milvus resolves "auto" before publishing the startup configuration.
 struct ParquetReaderBackends {
-    std::string internal = "rust";
-    std::string external = "rust";
+    std::string internal = "cpp";
+    std::string external = "cpp";
 
     bool
     operator==(const ParquetReaderBackends&) const = default;
