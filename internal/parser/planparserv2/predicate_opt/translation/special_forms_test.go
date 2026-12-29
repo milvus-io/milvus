@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/internal/assertions"
@@ -40,6 +41,38 @@ func TestTranslateTerm(t *testing.T) {
 		node.Values[0].Reset()
 		require.Equal(t, int64(21), inPredicate.ChildAt(1).(*expressions.LiteralExpression).Value().Integer())
 	}
+}
+
+// Present candidates share the field's byte bound without inheriting its nullability.
+func TestTranslateNullableVarCharTerm(t *testing.T) {
+	translator := referenceTranslator(t, &schemapb.FieldSchema{
+		FieldID: 100, Name: "name", DataType: schemapb.DataType_VarChar, Nullable: true,
+		TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "8"}},
+	})
+	node := &planpb.TermExpr{
+		ColumnInfo:           &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_VarChar, Nullable: true},
+		TemplateVariableName: "names",
+		Values: []*planpb.GenericValue{
+			{Val: &planpb.GenericValue_StringVal{StringVal: "alice"}},
+			{Val: &planpb.GenericValue_StringVal{StringVal: "bob"}},
+		},
+	}
+	result, err := translator.FromExpr(&planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: node}}, nil)
+	require.NoError(t, err)
+	children := result.Children()
+	require.Len(t, children, 3)
+	bound := uint64(8)
+	require.True(t, children[0].Type().Equal(semantics.NewVarCharType(&bound, true)))
+	require.True(t, children[1].Type().Equal(semantics.NewVarCharType(&bound, false)))
+	require.Same(t, children[1].Type(), children[2].Type())
+
+	exported, err := result.ToExpr()
+	require.NoError(t, err)
+	term := exported.GetTermExpr()
+	require.Equal(t, "names", term.GetTemplateVariableName())
+	require.Len(t, term.GetValues(), 2)
+	require.Equal(t, "alice", term.Values[0].GetStringVal())
+	require.Equal(t, "bob", term.Values[1].GetStringVal())
 }
 
 // A bound IN predicate uses the typed path regardless of its template name.

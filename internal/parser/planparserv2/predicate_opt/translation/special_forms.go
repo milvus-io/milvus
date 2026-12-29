@@ -24,8 +24,12 @@ func (t *Translator) translateTerm(context translatorContext, expectedType *sema
 	}
 	arguments := make([]expressions.Expression, 1, len(source.Values)+1)
 	arguments[0] = reference
+	candidateType := reference.Type()
+	if !candidateType.IsUnion() {
+		candidateType = candidateType.WithNullability(false)
+	}
 	for _, value := range source.Values {
-		literal, err := translateFieldLiteral(value, reference.Type(), source.TemplateVariableName)
+		literal, err := translateFieldLiteral(value, candidateType, source.TemplateVariableName)
 		if err != nil {
 			return nil, err
 		}
