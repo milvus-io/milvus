@@ -93,6 +93,10 @@ class LoadExecutor final : public folly::Executor {
         const bool urgent = load_priority_ == LoadSchedulingPriority::Urgent;
         const auto* existing = dynamic_cast<const LoadSequenceData*>(
             folly::RequestContext::get()->getContextData(kLoadSequenceToken));
+        if (!existing && !urgent && !group_ && sequence_ == 0) {
+            enqueue();
+            return;
+        }
         if (existing != nullptr && existing->sequence == sequence_ &&
             existing->urgent == urgent &&
             !existing->group.owner_before(group_) &&

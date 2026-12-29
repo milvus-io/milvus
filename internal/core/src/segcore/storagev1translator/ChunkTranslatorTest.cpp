@@ -21,6 +21,8 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadCPUQoS.h"
+#include <cstdlib>
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
 
@@ -119,6 +121,59 @@ TEST_P(ChunkTranslatorAwaitTest, DownloadYieldsAndDrainsBeforeCancellation) {
             }
         }
     }
+}
+
+TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!policy) {
+        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    }
+    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    auto schema = std::make_shared<Schema>();
+    const auto field = schema->AddDebugField("value", DataType::INT64);
+    const auto dataset = DataGen(schema, 16);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    const auto load_info = PrepareInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, dataset, cm);
+    const auto& info = load_info.field_infos.at(field.get());
+    ChunkTranslator translator(
+        kSegmentID,
+        (*schema)[field],
+        FieldDataInfo(field.get(), 16, TestMmapPath),
+        {{info.insert_files.front(), 16, info.memory_sizes.front()}},
+        GetParam(),
+        true,
+        proto::common::LoadPriority::HIGH,
+        "disable");
+    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::HIGH);
+    const auto previous_threads = pool.numThreads();
+    pool.setNumThreads(1);
+    auto restore =
+        folly::makeGuard([&] { pool.setNumThreads(previous_threads); });
+    std::promise<void> started, release;
+    auto released = release.get_future().share();
+    auto blocked = folly::via(&pool, [&] {
+        started.set_value();
+        released.wait();
+    });
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    const std::vector<cachinglayer::cid_t> cids{0};
+    std::future<size_t> operation;
+    auto cleanup = folly::makeGuard([&] {
+        release.set_value();
+        blocked.wait();
+    });
+    ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    operation = std::async(std::launch::async, [&] {
+        auto cells = translator.get_cells(&query, cids);
+        return static_cast<size_t>(cells.at(0).second->RowNums());
+    });
+    ASSERT_EQ(operation.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(operation.get(), 16);
 }
 
 INSTANTIATE_TEST_SUITE_P(ChunkTranslator,

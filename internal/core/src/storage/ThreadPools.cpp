@@ -266,6 +266,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     auto sampler = std::make_unique<folly::FunctionScheduler>();
     sampler->addFunction(
         [executor = pool.get(), metrics] {
+            storage::detail::EnsureSamplerPlacement();
             const auto stats = executor->getPoolStats();
             if (metrics.active) {
                 metrics.active->Set(stats.activeThreadCount);

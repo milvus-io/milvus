@@ -146,9 +146,6 @@ class V1RemoteSource final : public FileSource {
     void
     SetLoadContext(LoadSchedulingPriority priority,
                    folly::CancellationToken token);
-    void
-    SetLoadContext(proto::common::LoadPriority priority,
-                   folly::CancellationToken token);
 
     folly::coro::Task<int64_t>
     EntrySizeAsync(std::string_view name, bool use_async = true) override;

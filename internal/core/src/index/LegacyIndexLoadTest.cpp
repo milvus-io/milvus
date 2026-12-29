@@ -772,7 +772,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
             };
             const auto published = outputs();
             folly::CancellationSource cancel;
-            source.SetLoadContext(proto::common::LoadPriority::HIGH,
+            source.SetLoadContext(LoadSchedulingPriority::High,
                                   cancel.getToken());
             manager->after_read = [&](const auto&) {
                 cancel.requestCancellation();
@@ -780,7 +780,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
             ExpectError(FollyCancel, materialize);
             manager->after_read = {};
             EXPECT_EQ(outputs(), published);
-            source.SetLoadContext(proto::common::LoadPriority::HIGH, {});
+            source.SetLoadContext(LoadSchedulingPriority::High, {});
 
             const auto slice =
                 *std::find_if(paths.begin(), paths.end(), [](const auto& path) {
@@ -818,7 +818,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     for (const auto& file : stats.Files()) paths.push_back(file.file_name);
     sink.ReleaseLocalStaging();
     storage::V1RemoteSource source(context_, paths, {});
-    source.SetLoadContext(proto::common::LoadPriority::LOW, {});
+    source.SetLoadContext(LoadSchedulingPriority::Low, {});
     const auto old_mode = storage::FileWriter::GetMode();
     auto restore = folly::makeGuard([&] {
         storage::FileWriter::Configure(old_mode,
@@ -962,7 +962,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
         second->SetAutoComplete(false);
         folly::CancellationSource cancel;
         if (mode == 0)
-            source->SetLoadContext(proto::common::LoadPriority::HIGH,
+            source->SetLoadContext(LoadSchedulingPriority::High,
                                    cancel.getToken());
         auto load = std::async(std::launch::async, [&] {
             const auto names = source->EntryNames();
@@ -998,7 +998,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
         ExpectError(mode == 2 ? StorageError : FollyCancel,
                     [&] { load.get(); });
         drain.dismiss();
-        source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+        source->SetLoadContext(LoadSchedulingPriority::High, {});
         EXPECT_GT(
             Run(source->InspectLoadBytesAsync(source->EntryNames())).payload,
             0);
@@ -1017,7 +1017,7 @@ TEST_F(LegacyIndexLoadTest, SyncEnvelopeBypassesPayloadAdmission) {
     ASSERT_EQ(stats.Files().size(), 1);
     storage::V1RemoteSource source(context_, {stats.Files()[0].file_name}, {});
     folly::CancellationSource cancel;
-    source.SetLoadContext(proto::common::LoadPriority::LOW, cancel.getToken());
+    source.SetLoadContext(LoadSchedulingPriority::Low, cancel.getToken());
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     auto lease =
         Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
@@ -1056,8 +1056,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeOpenWaitsForSharedSlots) {
                 {1, 4}, LoadSchedulingPriority::High);
         }());
     folly::CancellationSource cancel;
-    source->SetLoadContext(proto::common::LoadPriority::HIGH,
-                           cancel.getToken());
+    source->SetLoadContext(LoadSchedulingPriority::High, cancel.getToken());
     auto load = std::async(std::launch::async, [&] {
         return Run(source->InspectLoadBytesAsync(source->EntryNames()));
     });
@@ -1270,7 +1269,7 @@ TEST_F(LegacyIndexLoadTest, CreateKeepsMetadataForIndependentRequestReaders) {
         auto loader = Run(loader_entry.create(
             OpenedIndexSource{LegacyIndexSource{source, true}},
             std::move(create_options)));
-        source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+        source->SetLoadContext(LoadSchedulingPriority::High, {});
         ASSERT_NE(loader, nullptr);
         EXPECT_TRUE(std::filesystem::is_empty(staging_));
         std::map<std::string, size_t> metadata_reads;
@@ -1360,7 +1359,7 @@ TEST_F(LegacyIndexLoadTest, CancelledConstructionCanRecreateLoader) {
             storage::V1SourceLayout::MemoryEntries)));
     auto loader = Run(loader_entry.create(
         OpenedIndexSource{LegacyIndexSource{source, true}}, options));
-    source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+    source->SetLoadContext(LoadSchedulingPriority::High, {});
     folly::CancellationSource cancelled;
     cancelled.requestCancellation();
     OpContext rejected(cancelled.getToken());

@@ -83,8 +83,8 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
                 storage::ArtifactStorageNamespace::Index,
                 storage::V1SourceLayout::DiskFiles);
             auto detach = folly::makeGuard([&] {
-                prepared_source_->SetLoadContext(
-                    proto::common::LoadPriority::HIGH, {});
+                prepared_source_->SetLoadContext(LoadSchedulingPriority::High,
+                                                 {});
             });
             async_load_resource_ =
                 co_await index::LegacyScalarIndexLoadResourceAsync(

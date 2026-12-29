@@ -24,6 +24,8 @@
 #include "common/SystemProperty.h"
 #include "segcore/Utils.h"
 #include "storage/LoadContext.h"
+#include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
 #include "storage/ThreadPools.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
@@ -176,24 +178,51 @@ ChunkTranslator::get_cells_async(
         load_priority_,
         co_await folly::coro::co_current_cancellation_token);
     ctx = &operation.ctx;
-    const auto priority = ResolveLoadPriority(ctx);
+    const auto runtime_priority = *ctx->runtime_load_priority;
+    const auto priority = ToIOLoadPriority(runtime_priority);
     CheckCancellation(
         ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<
         std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
         cells;
     cells.reserve(cids.size());
-    std::vector<std::string> remote_files;
-    remote_files.reserve(cids.size());
     for (const auto cid : cids) {
         AssertInfo(cid < file_infos_.size(), "cid out of range");
-        remote_files.push_back(file_infos_[cid].file_path);
     }
     auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
                    .GetRemoteChunkManager();
-    auto futures = storage::GetObjectData(
-        rcm.get(), remote_files, milvus::PriorityForLoad(priority), false);
+    auto worker = storage::BindLoadWorker(PriorityForLoad(runtime_priority),
+                                          runtime_priority);
+    storage::ForegroundReadWindow window(runtime_priority);
+    std::vector<folly::SemiFuture<std::unique_ptr<storage::DataCodec>>> futures;
+    futures.reserve(cids.size());
     std::exception_ptr first_error;
+    try {
+        for (const auto cid : cids) {
+            if (window.Enabled() && !(co_await window.Acquire())) {
+                break;
+            }
+            if (ctx->cancellation_token.isCancellationRequested()) {
+                CheckCancellation(ctx,
+                                  segment_id_,
+                                  field_id_,
+                                  "ChunkTranslator::get_cells()");
+            }
+            futures.emplace_back(
+                folly::via(worker.copy(),
+                           [permit = window.TakePermit(),
+                            manager = rcm.get(),
+                            file = file_infos_[cid].file_path,
+                            token = ctx->cancellation_token]() mutable {
+                               auto release = std::move(permit).Start();
+                               return storage::DownloadAndDeserialize(
+                                   manager, false, std::nullopt, file, token);
+                           })
+                    .semi());
+        }
+    } catch (...) {
+        first_error = std::current_exception();
+    }
     for (size_t i = 0; i < futures.size(); ++i) {
         try {
             // Cancellation cannot abandon reads borrowing the chunk manager.

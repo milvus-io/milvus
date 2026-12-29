@@ -1005,12 +1005,6 @@ class V1RemoteSource::Impl {
 };
 
 void
-V1RemoteSource::SetLoadContext(proto::common::LoadPriority priority,
-                               folly::CancellationToken token) {
-    SetLoadContext(ToLoadSchedulingPriority(priority), std::move(token));
-}
-
-void
 V1RemoteSource::SetLoadContext(LoadSchedulingPriority priority,
                                folly::CancellationToken token) {
     impl_->scheduling_priority = priority;
