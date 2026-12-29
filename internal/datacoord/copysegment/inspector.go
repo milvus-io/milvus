@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -77,8 +78,9 @@ type Inspector struct {
 	CopyMeta  CopySegmentMeta      // Copy job and task metadata
 	Scheduler task.GlobalScheduler // Task scheduler for dispatching to DataNodes
 
-	closeOnce sync.Once     // Ensures Close is idempotent
-	closeChan chan struct{} // Channel to signal inspector shutdown
+	closeOnce        sync.Once     // Ensures Close is idempotent
+	closeChan        chan struct{} // Channel to signal inspector shutdown
+	lastPrewarmJobID int64         // Rotating cursor to prevent permit starvation across jobs
 }
 
 // ===========================================================================================
@@ -170,6 +172,9 @@ func (s *Inspector) Start() {
 // Safe to call multiple times (uses sync.Once internally).
 func (s *Inspector) Close() {
 	s.closeOnce.Do(func() {
+		if m, ok := s.CopyMeta.(*Meta); ok {
+			m.CloseSnapshotCaches()
+		}
 		close(s.closeChan)
 	})
 }
@@ -204,10 +209,17 @@ func (s *Inspector) ReloadFromMeta() {
 
 	for _, job := range jobs {
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
+		hasInProgress := false
 		for _, task := range tasks {
 			// Failed tasks can retain scheduler polling for cleanup admission.
 			if task.GetTaskState() == taskcommon.InProgress {
+				hasInProgress = true
 				s.Scheduler.Enqueue(task)
+			}
+		}
+		if hasInProgress {
+			if _, started := s.prewarmSnapshotForPending(job); started {
+				s.lastPrewarmJobID = job.GetJobId()
 			}
 		}
 	}
@@ -236,17 +248,89 @@ func (s *Inspector) inspect() {
 		return jobs[i].GetJobId() < jobs[j].GetJobId()
 	})
 
-	for _, job := range jobs {
+	tasksByJob := make([][]CopySegmentTask, len(jobs))
+	hasPendingByJob := make([]bool, len(jobs))
+	for i, job := range jobs {
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
+		tasksByJob[i] = tasks
 		for _, task := range tasks {
+			if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending {
+				hasPendingByJob[i] = true
+				break
+			}
+		}
+	}
+
+	// Rotate the prewarm starting point across ticks so retrying jobs cannot
+	// monopolize copySnapshotLoadPermits and starve higher-ID healthy jobs.
+	skipPending := make([]bool, len(jobs))
+	if len(jobs) > 0 {
+		start := sort.Search(len(jobs), func(i int) bool {
+			return jobs[i].GetJobId() > s.lastPrewarmJobID
+		})
+		if start >= len(jobs) {
+			start = 0
+		}
+		for offset := 0; offset < len(jobs); offset++ {
+			idx := (start + offset) % len(jobs)
+			if !hasPendingByJob[idx] {
+				continue
+			}
+			loading, started := s.prewarmSnapshotForPending(jobs[idx])
+			skipPending[idx] = loading
+			if started {
+				s.lastPrewarmJobID = jobs[idx].GetJobId()
+			}
+		}
+	}
+
+	for i := range jobs {
+		for _, task := range tasksByJob[i] {
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
-				s.processPending(task)
+				if !skipPending[i] {
+					s.processPending(task)
+				}
 			case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
 				s.ProcessFailed(task)
 			}
 		}
 	}
+}
+
+func (s *Inspector) prewarmSnapshotForPending(job CopySegmentJob) (loading bool, started bool) {
+	if job == nil ||
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed ||
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+		return false, false
+	}
+	m, ok := s.CopyMeta.(*Meta)
+	if !ok || m.SnapshotMeta == nil {
+		return false, false
+	}
+	concreteJob, ok := job.(*Job)
+	if !ok || concreteJob.SnapshotCache == nil {
+		return false, false
+	}
+	var readIndexes snapshotstorage.ManifestIndexReader
+	var readMeta snapshotstorage.ManifestSnapshotMetaReader
+	if s.Meta != nil {
+		readIndexes = s.Meta.ReadManifestIndexesWithIO
+		readMeta = s.Meta.ReadManifestSnapshotMetaWithIO
+	}
+	loading, started, transientErr := concreteJob.SnapshotCache.prewarm(
+		s.Ctx,
+		newCopySnapshotLoader(job, m.SnapshotMeta, readIndexes, readMeta),
+	)
+	if transientErr != nil {
+		if job.GetExternal() {
+			transientErr = snapshotstorage.RedactExternalError(transientErr, job.GetExternalSpec())
+		}
+		mlog.Warn(s.Ctx, "retrying copy segment snapshot preload",
+			mlog.FieldJobID(job.GetJobId()),
+			mlog.Err(transientErr))
+	}
+	return loading, started
 }
 
 // ===========================================================================================

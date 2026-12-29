@@ -93,6 +93,10 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 		}).Build()
 		c := &Checker{CompactionTasks: taskMeta, SnapshotSource: source, Ctx: ctx, Meta: m, CopyMeta: copies, alloc: &restoreAllocatorTarget{}, Compactions: &compaction.Inspector{}}
 		ready, err := c.materializeRestoreDeletes(copies.GetJob(ctx, 100))
+		require.ErrorIs(t, err, errCopySnapshotLoading)
+		require.False(t, ready)
+		waitCopySnapshotLoadDone(t, copies.GetJob(ctx, 100))
+		ready, err = c.materializeRestoreDeletes(copies.GetJob(ctx, 100))
 		require.NoError(t, err)
 		require.False(t, ready)
 		require.Equal(t, 2, submissions)
@@ -123,6 +127,10 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 		taskMeta, err = ctask.NewCompactionTaskMeta(ctx, catalog)
 		require.NoError(t, err)
 		c.CompactionTasks = taskMeta
+		ready, err = c.materializeRestoreDeletes(copies.GetJob(ctx, 100))
+		require.ErrorIs(t, err, errCopySnapshotLoading)
+		require.False(t, ready)
+		waitCopySnapshotLoadDone(t, copies.GetJob(ctx, 100))
 		ready, err = c.materializeRestoreDeletes(copies.GetJob(ctx, 100))
 		require.NoError(t, err)
 		require.False(t, ready)

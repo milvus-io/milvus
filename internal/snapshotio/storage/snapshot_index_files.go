@@ -104,9 +104,11 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, conf
 		io := packed.NewManifestIOContext(limit)
 		defer io.Close()
 		boundRead = func(readCtx context.Context, manifestPath string) ([]packed.ManifestIndexInfo, error) {
+			opCtx, cancel := withPerObjectReadTimeout(readCtx)
+			defer cancel()
 			if readMeta != nil {
 				if segID, needStats := inlineStatsByPath[manifestPath]; needStats {
-					meta, err := readMeta(readCtx, io, manifestPath, config)
+					meta, err := readMeta(opCtx, io, manifestPath, config)
 					if err != nil {
 						return nil, err
 					}
@@ -122,7 +124,7 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, conf
 			if read == nil {
 				return nil, merr.WrapErrServiceInternalMsg("snapshot manifest index reader is not configured")
 			}
-			return read(readCtx, io, manifestPath, config)
+			return read(opCtx, io, manifestPath, config)
 		}
 	}
 	ids, err := snapshotio.ResolveManifestIndexFiles(ctx, snapshotio.ManifestIndexResolveInput{

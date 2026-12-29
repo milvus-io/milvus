@@ -170,6 +170,8 @@ func TestRestoreSegmentRegistrationResumesFromJob(t *testing.T) {
 		}
 		return original(meta, ctx, segment)
 	}).Build()
+	require.ErrorIs(t, checker.registerRestoreSegments(copies.GetJob(ctx, 100)), errCopySnapshotLoading)
+	waitCopySnapshotLoadDone(t, copies.GetJob(ctx, 100))
 	require.ErrorIs(t, checker.registerRestoreSegments(copies.GetJob(ctx, 100)), merr.ErrServiceUnavailable)
 	fail.UnPatch()
 	require.NotNil(t, m.GetSegment(ctx, 2001))
@@ -178,6 +180,8 @@ func TestRestoreSegmentRegistrationResumesFromJob(t *testing.T) {
 	copies, err = NewCopySegmentMeta(ctx, catalog, m, nil, source, nil)
 	require.NoError(t, err)
 	checker.CopyMeta = copies
+	require.ErrorIs(t, checker.registerRestoreSegments(copies.GetJob(ctx, 100)), errCopySnapshotLoading)
+	waitCopySnapshotLoadDone(t, copies.GetJob(ctx, 100))
 	require.NoError(t, checker.registerRestoreSegments(copies.GetJob(ctx, 100)))
 	require.NoError(t, checker.registerRestoreSegments(copies.GetJob(ctx, 100)))
 	for _, id := range []int64{2001, 2002} {
@@ -345,6 +349,10 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			cluster := session.NewMockCluster(t)
 			cluster.EXPECT().CreateCopySegment(int64(10), mock.Anything, int64(targetCollection), false, taskcommon.Resource{}).
 				Run(func(_ int64, req *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) { request = req }).Return(nil).Once()
+			task.CreateTaskOnWorker(10, cluster, taskcommon.Resource{})
+			require.Nil(t, request)
+			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
+			waitCopySnapshotLoadDone(t, copies.GetJob(ctx, task.GetJobId()))
 			task.CreateTaskOnWorker(10, cluster, taskcommon.Resource{})
 			require.NotNil(t, request)
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
