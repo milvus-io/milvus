@@ -383,40 +383,41 @@ TryReadGrowingRowGroups(
     std::array<std::future<void>, kMaxConcurrentFiles> pending;
     // Workers borrow the prepared files and conversion callback.
     auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
-    for (size_t first = 0; first < files.size(); first += pending.size()) {
-        const auto count = std::min(pending.size(), files.size() - first);
-        for (size_t i = 0; i < count; ++i) {
-            check_cancel();
-            const auto index = first + i;
-            const auto bytes =
-                files[index]->row_group_metadata().Get(0).memory_size();
-            if (!budget.AcquireUntil(bytes, load.ctx.cancellation_token)) {
-                ThrowInfo(ErrorCode::FollyCancel,
-                          "Growing row group admission cancelled");
-            }
-            auto release =
-                folly::makeGuard([&budget, bytes] { budget.Release(bytes); });
-            pending[i] = pool.Submit(
-                [&, index, bytes, release = std::move(release)]() mutable {
-                    // Return the reservation before the producer waits on another file.
-                    auto worker_release = std::move(release);
-                    check_cancel();
-                    auto tables =
-                        ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
-                    if (!tables.ok()) {
-                        ThrowInfo(
-                            storage::ArrowStatusToErrorCode(tables.status()),
-                            "[StorageV2] Failed to read growing file {}: {}",
-                            paths[index],
-                            tables.status().ToString());
-                    }
-                    check_cancel();
-                    consume(index, *tables.ValueOrDie().front());
-                });
+    for (size_t index = 0; index < files.size(); ++index) {
+        auto& slot = pending[index % pending.size()];
+        if (slot.valid()) {
+            slot.get();
         }
-        for (size_t i = 0; i < count; ++i) {
-            pending[i].get();
+        check_cancel();
+        const auto bytes =
+            files[index]->row_group_metadata().Get(0).memory_size();
+        if (!budget.AcquireUntil(bytes, load.ctx.cancellation_token)) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "Growing row group admission cancelled");
         }
+        auto release =
+            folly::makeGuard([&budget, bytes] { budget.Release(bytes); });
+        slot = pool.Submit(
+            [&, index, bytes, release = std::move(release)]() mutable {
+                // Return the reservation before the producer waits on another file.
+                auto worker_release = std::move(release);
+                check_cancel();
+                auto tables =
+                    ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
+                if (!tables.ok()) {
+                    ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
+                              "[StorageV2] Failed to read growing file {}: {}",
+                              paths[index],
+                              tables.status().ToString());
+                }
+                check_cancel();
+                consume(index, *tables.ValueOrDie().front());
+            });
+    }
+    for (size_t i = files.size() - std::min(files.size(), pending.size());
+         i < files.size();
+         ++i) {
+        pending[i % pending.size()].get();
     }
     check_cancel();
     return true;
