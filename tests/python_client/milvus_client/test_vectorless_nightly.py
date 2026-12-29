@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
 import re
 import ssl
@@ -66,6 +67,8 @@ from pymilvus import (
     AsyncMilvusClient,
     Collection,
     DataType,
+    Function,
+    FunctionType,
     MilvusClient,
     MilvusException,
     RRFRanker,
@@ -1030,6 +1033,7 @@ def _describe_owned_collection(client, target):
     assert (client._generate_call_context().get_db_name() or "default") == target["db"]
     info = client.describe_collection(target["name"], timeout=10)
     _check_collection_owner(target, info)
+    return info
 
 
 def _check_collection_owner(target, info):
@@ -1088,13 +1092,20 @@ def _cleanup_owned_collection(client, target):
             if (denied := _drop_denial(exc)) is not None:
                 target["drop_denied"] = denied
                 raise
-            if _busy_or_rate_limited(exc):
+            if _busy_or_rate_limited(exc) or (
+                target.get("verify_schema_absence")
+                and isinstance(exc, MilvusException)
+                and exc.compatible_code == common_pb2.RateLimit
+            ):
                 if not attempt:
                     time.sleep(max(0, started + 2 - time.monotonic()))
                     continue
                 if not lost_reply:
                     raise
             elif not _lost_reply(exc):
+                # A fixture rerun must not replay a definitively rejected Drop.
+                if target.get("verify_schema_absence"):
+                    target["drop_denied"] = exc.code() if isinstance(exc, grpc.RpcError) else exc.code
                 raise
             if not attempt:
                 lost_reply = True
@@ -1102,7 +1113,16 @@ def _cleanup_owned_collection(client, target):
                 continue
         else:
             late = time.monotonic() >= drop_deadline
-        assert not _cleanup_has_collection(client, name), name
+        if target.get("verify_schema_absence"):
+            end = time.monotonic() + 30
+            reader = _bounded_reader(
+                client, name, end, "describe_collection", before_attempt=_CleanupPoll(end).record_send
+            )
+            with pytest.raises(MilvusException) as absent:
+                _cleanup_read(partial(_describe_owned_collection, reader, target), deadline=end)
+            assert absent.value.code == ErrorCode.COLLECTION_NOT_FOUND, absent.value
+        else:
+            assert not _cleanup_has_collection(client, name), name
         target.clear()
         assert not late, (name, "Drop acknowledgement timed out")
         return
@@ -1277,12 +1297,12 @@ class VectorlessTestBase(_ScopedClient, TestMilvusClientV2Base):
         return target
 
     @staticmethod
-    def _create_owned(client, name, schema, target, **options):
+    def _create_owned(client, name, schema, target, *, return_description=False, create_timeout=120, **options):
         assert not target and schema.description and options.get("timeout") is None
         database = client._generate_call_context().get_db_name() or "default"
 
         # Inline Create, index builds and Load share the original operation budget.
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + create_timeout
         handler = _bounded_handler(client._get_connection(), name, deadline)
         reader = _bounded_reader(client, name, deadline, "describe_collection")
 
@@ -1298,6 +1318,8 @@ class VectorlessTestBase(_ScopedClient, TestMilvusClientV2Base):
                 if method == "create_collection":
                     # Before this point even an expired budget leaves no collection to reconcile.
                     target.update(name=name, db=database, owner=schema.description, create_deadline=deadline)
+                    if return_description:
+                        target["verify_schema_absence"] = True
                 result = operation(handler, collection_name, *args, timeout=min(timeout, remaining), **kwargs)
                 assert time.monotonic() < deadline, (name, method, "Creation timed out")
                 return result
@@ -1314,11 +1336,18 @@ class VectorlessTestBase(_ScopedClient, TestMilvusClientV2Base):
         )
         try:
             with patch.object(client, "_get_connection", return_value=once):
-                result = client.create_collection(name, schema=schema, timeout=120, **options)
+                result = client.create_collection(name, schema=schema, timeout=create_timeout, **options)
         except (MilvusException, grpc.RpcError) as exc:
             if target:
                 target["rejected"] = _definitive_create_rejection(exc)
             raise
+        if return_description:
+            # Pin the original schema and identity in the same read, before building any index.
+            end = time.monotonic() + 30
+            reader = _bounded_reader(
+                client, name, end, "describe_collection", before_attempt=_CleanupPoll(end).record_send
+            )
+            return _cleanup_read(partial(_describe_owned_collection, reader, target), deadline=end)
         _describe_owned_collection(reader, target)
         return result
 
@@ -1996,6 +2025,120 @@ class TestVectorlessLifecycle(VectorlessTestBase):
 
 
 class TestVectorlessSchemaConversion(VectorlessTestBase):
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_bm25_generated_vector(self, record_property, owned_collections):
+        """
+        target: classify a generated vector at collection creation
+        method: try Load before indexing, then search both documents before and after reload
+        expected: missing index returns 700 and indexed text searches find their original documents
+        """
+        dtype = DataType.SPARSE_FLOAT_VECTOR
+        function_type = FunctionType.BM25
+        client = self._client()
+        name = cf.gen_collection_name_by_testcase_name()
+        owner = uuid4().hex
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=False, description=owner)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("doc", DataType.VARCHAR, max_length=512, enable_analyzer=True)
+        schema.add_field("generated", dtype)
+        schema.add_function(
+            Function(
+                name="embed",
+                function_type=function_type,
+                input_field_names=["doc"],
+                output_field_names=["generated"],
+                params={},
+            )
+        )
+        initial = self._create_for_test(
+            client,
+            name,
+            owned=owned_collections,
+            schema=schema,
+            consistency_level="Strong",
+            return_description=True,
+            create_timeout=30,
+        )
+        identity = initial["collection_id"]
+        mutation_options = {"retry_times": 0}
+        assert not client.list_indexes(name)
+
+        with pytest.raises(MilvusException) as missing:
+            _load_once(client, name)
+        reason = f"index not found[collection={name}]"
+        assert missing.value.code == 700 and reason in missing.value.message, missing.value
+        assert client.get_load_state(name)["state"].name == "NotLoad"
+        record_property("function_missing_index", repr(("bm25", missing.value.code, missing.value.message)))
+        index = client.prepare_index_params()
+        index.add_index("generated", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
+        assert len(index) == 1
+        _wait_for_ready(client.create_index, name, index, timeout=180)
+        rows = [{"id": 1, "doc": "snowy mountain landscape"}, {"id": 2, "doc": "software database engineering"}]
+        reply = client.insert(name, [row.copy() for row in rows], **mutation_options)
+        _check_write(reply, "insert", [1, 2])
+        _flush_once(client, name)
+        for reload in (False, True):
+            if reload:
+                _release_and_verify(client, name)
+            _load_once(client, name)
+            assert client.get_load_state(name)["state"].name == "Loaded"
+            description = client.describe_collection(name)
+            assert (description["collection_name"], description["description"]) == (name, owner), name
+            assert description["collection_id"] == identity
+            [bound] = description["functions"]
+            assert bound["name"] == "embed" and bound["type"] == function_type
+            assert list(bound["input_field_names"]) == ["doc"]
+            assert list(bound["output_field_names"]) == ["generated"]
+            fields = {f["name"]: f for f in description["fields"]}
+            assert set(fields) == {"id", "doc", "generated"}
+            field = fields["generated"]
+            assert list(bound["input_field_ids"]) == [fields["doc"]["field_id"]]
+            assert list(bound["output_field_ids"]) == [field["field_id"]]
+            spec = _wait_for_index_rows(client, name, "generated", len(rows), timeout=180, reject_extra=True)
+            assert spec["field_name"] == "generated" and spec["metric_type"] == "BM25", spec
+            assert spec["index_type"] == "SPARSE_INVERTED_INDEX", spec
+            assert field["type"] == dtype and field["is_function_output"]
+            result = client.query(name, filter="id >= 0", output_fields=["id", "doc"], consistency_level="Strong")
+            assert all(type(row["id"]) is int for row in result), result
+            assert sorted(result, key=lambda item: item["id"]) == rows
+            probes = rows if reload else rows[::-1]
+            assert len(description["fields"]) == len(initial["fields"]) == 3
+            assert fields == {f["name"]: f for f in initial["fields"]}
+            assert len({f["field_id"] for f in fields.values()}) == 3, fields
+            assert fields["id"]["type"] == DataType.INT64 and fields["doc"]["type"] == DataType.VARCHAR
+            assert type(description["collection_id"]) is int
+            assert initial["auto_id"] is False and initial["enable_dynamic_field"] is False
+            assert description["auto_id"] is False and description["enable_dynamic_field"] is False
+            assert type(bound["id"]) is int and bound["id"] > 0, bound
+            for key, item in fields.items():
+                assert type(item["field_id"]) is int and item["field_id"] > 0, item
+                assert item.get("is_primary", False) is (key == "id"), item
+                if key != "generated":
+                    assert item.get("nullable", False) is False, item
+                assert item.get("is_function_output", False) is (key == "generated"), item
+            params = fields["doc"]["params"]
+            assert type(params["max_length"]) is int and params["max_length"] == 512, params
+            assert isinstance(params["enable_analyzer"], str) and params["enable_analyzer"].lower() == "true", params
+            assert initial["functions"] == description["functions"], bound
+            _check_total(client, name, len(rows))
+            hits = client.search(
+                name,
+                data=[row["doc"] for row in probes],
+                anns_field="generated",
+                search_params={"metric_type": "BM25"},
+                limit=1,
+                output_fields=["doc"],
+                consistency_level="Strong",
+            )
+            assert len(hits) == len(rows)
+            for row, group in zip(probes, hits):
+                [hit] = group
+                assert hit["id"] == row["id"] and hit["entity"]["doc"] == row["doc"]
+                assert type(hit["id"]) is int, hit
+                score = hit["distance"]
+                assert type(score) in (int, float) and math.isfinite(score) and score > 0, hit
+            record_property("embedding_control", repr((reload, [group[0]["id"] for group in hits])))
+
     @pytest.mark.tags(CaseLabel.L1)
     def test_loaded_round_trip(self, owned_collections):
         """F05/F06. Keep a scalar ledger through add, index, vector search and last-field drop."""
@@ -3641,9 +3784,15 @@ class TestVectorlessScalarTypes(VectorlessTestBase):
         record_property("text_search_rejection", repr((exc.value.code, exc.value.message)))
         assert_no_vector_error(exc.value, name)
 
-    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector_control"])
-    @pytest.mark.parametrize("kind", ["point", "ts", "both"])
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            pytest.param("point", marks=pytest.mark.tags(CaseLabel.L2)),
+            pytest.param("ts", marks=pytest.mark.tags(CaseLabel.L2)),
+            pytest.param("both", marks=pytest.mark.tags(CaseLabel.L1)),
+        ],
+    )
     def test_new_scalar_types(self, vector, kind, record_property, owned_collections):
         """Compare GEOMETRY and TIMESTAMPTZ round trips on the same build."""
         client = self._client()
@@ -4210,9 +4359,16 @@ class TestVectorlessExternal(_ScopedClient, TestMilvusClientV2Base):
             assert f"collection {name} has no vector field, search is not supported" in exc.value.message
             assert check_rows(refreshed_ids) == refreshed_keys
 
-    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
-    @pytest.mark.parametrize("layout", ["flat", "nested_parent", "mixed_parent", "explicit_child"])
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            pytest.param("flat", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("nested_parent", marks=pytest.mark.tags(CaseLabel.L2)),
+            pytest.param("mixed_parent", marks=pytest.mark.tags(CaseLabel.L2)),
+            pytest.param("explicit_child", marks=pytest.mark.tags(CaseLabel.L2)),
+        ],
+    )
     def test_directory_discovery(self, minio_env, vector, layout, request, record_property):
         """Refresh only files immediately below the configured source directory."""
         storage, config = minio_env
@@ -4275,7 +4431,7 @@ def _wait_for_index_ready(client, name, index, timeout):
     pytest.fail(f"Index {name}.{index} did not become ready within {timeout}s")
 
 
-def _wait_for_index_rows(client, name, index, rows, timeout, *, rpc_timeout=10):
+def _wait_for_index_rows(client, name, index, rows, timeout, *, rpc_timeout=10, reject_extra=False):
     """A flushed collection can report no pending work before its rows appear in index stats."""
     deadline = time.monotonic() + timeout
     reader = _bounded_reader(client, name, deadline, "describe_index")
@@ -4289,10 +4445,13 @@ def _wait_for_index_rows(client, name, index, rows, timeout, *, rpc_timeout=10):
             if (
                 info["state"] == "Finished"
                 and info["pending_index_rows"] == 0
-                and info["indexed_rows"] == info["total_rows"] == rows
+                and info["indexed_rows"] == info["total_rows"]
             ):
-                assert info["index_name"] == index, info
-                return info
+                if reject_extra:
+                    assert info["total_rows"] <= rows, info
+                if info["total_rows"] == rows:
+                    assert info["index_name"] == index, info
+                    return info
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 

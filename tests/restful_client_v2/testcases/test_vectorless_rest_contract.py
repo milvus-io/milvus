@@ -202,7 +202,107 @@ _SETTLED_CREATE_CODES = (8, 102, 105, 107, 800, 1100, 1101, 1102, 1400, 1401, 17
 _pending_rest_drop = pytest.StashKey[dict]()
 
 
+def _mix_segments(client, name, deadline):
+    from pymilvus.exceptions import MilvusException
+    from pymilvus.grpc_gen import common_pb2
+
+    # A source may retire between the proxy's ID lookup and the metadata read.
+    for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "Mix metadata deadline expired"
+        try:
+            return client.list_persistent_segments(name, timeout=min(10, remaining), retry_times=0)
+        except MilvusException as exc:
+            missing = exc.code == 600 or exc.compatible_code == common_pb2.SegmentNotFound
+            if (
+                not missing
+                or "segment not found" not in exc.message.lower()
+                or attempt == 2
+                or deadline - time.monotonic() <= 0.1
+            ):
+                raise
+            time.sleep(0.1)
+
+
+def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadline):
+    # REST exposes aggregate counters only. Read the same job and its persisted outputs via gRPC.
+
+    deadline = min(deadline, case.collection_client.case_deadline or deadline)
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        assert budget > 0, (job, "Mix observation timed out")
+        return budget
+
+    client = case._mix_observer(timeout=remaining())
+    try:
+        result = client.get_compaction_plans(job, timeout=remaining(), retry_times=0)
+        segments = _mix_segments(client, name, deadline)
+    finally:
+        client.close()
+    remaining()
+    assert result.state.name == "Completed" and len(result.plans) == completed > 0, result
+    assert len({plan.plan_id for plan in result.plans}) == completed, result
+    persisted = {segment.segment_id: segment for segment in segments}
+    sources, targets = set(), set()
+    for plan in result.plans:
+        assert plan.plan_id > 0 and plan.trigger_id == job and plan.collection_id == collection_id, plan
+        assert plan.compaction_type.name == "MixCompaction" and plan.partition_id > 0 and plan.channel, plan
+        assert plan.state.name in {"Completed", "Cleaned"} and not plan.failure_reason, plan
+        assert len(plan.sources) >= 2 and plan.targets and plan.target == plan.targets[0], plan
+        for ids, seen in ((plan.sources, sources), (plan.targets, targets)):
+            assert len(set(ids)) == len(ids) and seen.isdisjoint(ids) and min(ids) > 0, plan
+            seen.update(ids)
+        for sid in plan.targets:
+            assert sid in persisted, (plan, persisted)
+            output = persisted[sid]
+            assert output.collection_id == collection_id and output.partition_id == plan.partition_id, output
+            assert output.insert_channel == plan.channel and output.level_name == "L1", output
+            assert output.state_name == "Flushed" and sorted(output.compaction_from) == sorted(plan.sources), (
+                plan,
+                output,
+            )
+    assert sources.isdisjoint(targets) and merge_targets <= sources, (merge_targets, sources, targets)
+    merge_targets.clear()
+    merge_targets.update(targets)
+
+
 class TestVectorlessRestContract:
+    def _mix_observer(self, *, timeout=10):
+        from pymilvus import MilvusClient
+
+        return MilvusClient(
+            uri=self.endpoint, token=self.collection_client.api_key, db_name="default", dedicated=True, timeout=timeout
+        )
+
+    def _compact_mix(self, name, collection_id, compaction_ids, merge_targets, *, reject=False):
+        reply = _single_send(self.collection_client).compact(name)
+        assert _code(reply) == 0, reply
+        job = reply["data"]["compactionID"]
+        assert type(job) is int, reply
+        if reject:
+            assert job == -1, reply
+            return
+        assert job > 0 and job not in compaction_ids, (job, compaction_ids)
+        compaction_ids.add(job)
+        deadline = time.monotonic() + 90
+        reader = _read_client(self.collection_client, deadline=deadline)
+        while True:
+            reply = reader.get_compaction_state(job)
+            assert time.monotonic() < deadline and _code(reply) == 0, (job, reply)
+            data = reply["data"]
+            assert type(data["compactionID"]) is int and data["compactionID"] == job, data
+            assert all(
+                type(data[k]) is int for k in ("completedPlanNumber", "executingPlanNumber", "timeoutPlanNumber")
+            ), data
+            assert data["timeoutPlanNumber"] == 0, data
+            if data["state"] == "Completed":
+                assert data["completedPlanNumber"] > 0 and data["executingPlanNumber"] == 0, data
+                _observe_mix(self, name, collection_id, job, data["completedPlanNumber"], merge_targets, deadline)
+                return
+            assert data["state"] == "Executing", data
+            time.sleep(0.25)
+
     @pytest.fixture(autouse=True)
     @_safe_report
     def init_client(self, request):
@@ -660,32 +760,10 @@ class TestVectorlessRestContract:
 
         compaction_ids = set()
 
+        merge_targets = set()
+
         def compact(*, reject=False):
-            reply = _single_send(self.collection_client).compact(name)
-            assert _code(reply) == 0, reply
-            job = reply["data"]["compactionID"]
-            assert type(job) is int, reply
-            if reject:
-                assert job == -1, reply
-                return
-            assert job > 0 and job not in compaction_ids, (job, compaction_ids)
-            compaction_ids.add(job)
-            deadline = time.monotonic() + 90
-            reader = _read_client(self.collection_client, deadline=deadline)
-            while True:
-                reply = reader.get_compaction_state(job)
-                assert time.monotonic() < deadline and _code(reply) == 0, (job, reply)
-                data = reply["data"]
-                assert type(data["compactionID"]) is int and data["compactionID"] == job, data
-                assert all(
-                    type(data[k]) is int for k in ("completedPlanNumber", "executingPlanNumber", "timeoutPlanNumber")
-                ), data
-                assert data["timeoutPlanNumber"] == 0, data
-                if data["state"] == "Completed":
-                    assert data["completedPlanNumber"] > 0 and data["executingPlanNumber"] == 0, data
-                    return
-                assert data["state"] == "Executing", data
-                time.sleep(0.25)
+            self._compact_mix(name, collection_id, compaction_ids, merge_targets, reject=reject)
 
         def wait_loaded():
             deadline = time.monotonic() + 60

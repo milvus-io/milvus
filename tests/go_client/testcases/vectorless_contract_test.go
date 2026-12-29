@@ -1423,11 +1423,22 @@ func (name vectorlessL0) Request() *milvuspb.ManualCompactionRequest {
 	return &milvuspb.ManualCompactionRequest{CollectionName: string(name), L0Compaction: true}
 }
 
+type vectorlessSource struct {
+	partition, rows, version int64
+	sorted                   bool
+}
+
+// Local to one collection. L0 processing can overlap the PK observation window.
+type vectorlessObservation struct {
+	inputs map[int64]vectorlessSource
+	since  time.Time
+}
+
 type vectorlessMergeHistory struct {
 	jobs, plans map[int64]bool
 }
 
-func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, parent context.Context, mc *client.Client, name string, cid int64, l0 bool, ready func(context.Context)) {
+func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, parent context.Context, mc *client.Client, name string, cid int64, l0 bool, observation *vectorlessObservation, ready func(context.Context)) {
 	t.Helper()
 	// Budget one PK publication window per Mix, even if sorting replaces an input.
 	const pkWindow = 20 * time.Second
@@ -1454,11 +1465,7 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 		return serving
 	}
 	segments := func(selecting bool) []*milvuspb.PersistentSegmentInfo {
-		type input struct {
-			partition, rows int64
-			sorted          bool
-		}
-		var previous map[int64]input
+		var previous map[int64]vectorlessSource
 		var stableSince time.Time
 		for {
 			pause := 200 * time.Millisecond
@@ -1471,15 +1478,23 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 			if !missing {
 				require.Zero(t, resp.GetStatus().GetCode())
 				require.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-				current := make(map[int64]input)
+				current := make(map[int64]vectorlessSource)
 				flushed, sorted := true, true
 				for _, s := range resp.GetInfos() {
 					require.Equal(t, cid, s.GetCollectionID())
 					require.Positive(t, s.GetSegmentID())
 					require.NotContains(t, current, s.GetSegmentID())
-					current[s.GetSegmentID()] = input{s.GetPartitionID(), s.GetNumRows(), s.GetIsSorted()}
+					current[s.GetSegmentID()] = vectorlessSource{s.GetPartitionID(), s.GetNumRows(), s.GetStorageVersion(), s.GetIsSorted()}
 					flushed = flushed && s.GetLevel() == commonpb.SegmentLevel_L1 && s.GetState() == commonpb.SegmentState_Flushed
 					sorted = sorted && s.GetIsSorted()
+				}
+				if l0 && observation != nil {
+					for _, s := range resp.GetInfos() {
+						if s.GetLevel() != commonpb.SegmentLevel_L1 || s.GetState() != commonpb.SegmentState_Flushed {
+							delete(current, s.GetSegmentID())
+						}
+					}
+					observation.inputs, observation.since = current, time.Now()
 				}
 				if !selecting || l0 {
 					return resp.GetInfos()
@@ -1497,6 +1512,9 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 						previous = nil
 						if slices.Equal(servingIDs(pid), ids) {
 							stableSince = time.Now()
+							if observation != nil && maps.Equal(observation.inputs, current) {
+								stableSince = observation.since
+							}
 							ready(ctx)
 							previous = current
 						}
@@ -1513,6 +1531,8 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 			} else {
 				previous = nil
 			}
+			// Only the first selection may reuse the L0 snapshot.
+			observation = nil
 			select {
 			case <-ctx.Done():
 				t.Fatalf("source segments not ready for %s: %v", name, ctx.Err())
@@ -1853,7 +1873,7 @@ func TestVectorlessFirstVector(t *testing.T) {
 			for _, secondPass := range []bool{false, true} {
 				if secondPass && online {
 					flush()
-					history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, func(ctx context.Context) {
+					history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, nil, func(ctx context.Context) {
 						requireVectorlessIndexRows(t, ctx, mc.Client, name, "score", index.NewInvertedIndex(), scoreIndexID, 2)
 						requireVectorlessIndexRows(t, ctx, mc.Client, name, "emb", tc.idx, vectorIndexID, 2)
 					})
@@ -1956,8 +1976,9 @@ func TestVectorlessFirstVector(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 1, removed.DeleteCount)
 			flush()
-			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, true, nil)
-			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, func(ctx context.Context) {
+			var observed vectorlessObservation
+			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, true, &observed, nil)
+			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, &observed, func(ctx context.Context) {
 				requireVectorlessIndexRows(t, ctx, mc.Client, name, "score", index.NewInvertedIndex(), scoreIndexID, 3)
 			})
 			verifyDropped()
