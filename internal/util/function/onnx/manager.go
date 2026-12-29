@@ -579,7 +579,7 @@ func scanModelProto(ctx context.Context, file *os.File, offset, length int64, ki
 			pos += 4
 		case 3:
 			var err error
-			pos, err = skipModelGroup(ctx, file, pos, end, field)
+			pos, err = skipModelGroup(ctx, file, pos, end, field, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -598,8 +598,10 @@ func scanModelProto(ctx context.Context, file *os.File, offset, length int64, ki
 	return false, nil
 }
 
-func skipModelGroup(ctx context.Context, file *os.File, pos, end int64, groupField int) (int64, error) {
-	depth := 1
+func skipModelGroup(ctx context.Context, file *os.File, pos, end int64, groupField, depth int) (int64, error) {
+	if depth > maxModelProtoDepth {
+		return 0, errModelProtoTooDeep
+	}
 	for pos < end {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -629,15 +631,15 @@ func skipModelGroup(ctx context.Context, file *os.File, pos, end int64, groupFie
 			}
 			pos += size + int64(length)
 		case 3:
-			depth++
+			pos, err = skipModelGroup(ctx, file, pos, end, field, depth+1)
+			if err != nil {
+				return 0, err
+			}
 		case 4:
 			if field != groupField {
 				return 0, errMalformedModelProto
 			}
-			depth--
-			if depth == 0 {
-				return pos, nil
-			}
+			return pos, nil
 		case 5:
 			if end-pos < 4 {
 				return 0, errMalformedModelProto
@@ -827,8 +829,6 @@ func (m *Manager) removeAndCloseTimer(entry *managerEntry, timerID uint64) {
 		return
 	}
 	delete(m.entries, entry.key)
-	entry.timerID++
-	entry.timer = nil
 	m.markClosingLocked(entry)
 	m.mu.Unlock()
 	entry.close()
@@ -844,11 +844,6 @@ func (m *Manager) evictIdleLocked(want int) []*managerEntry {
 			continue
 		}
 		delete(m.entries, key)
-		entry.timerID++
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		entry.timer = nil
 		m.markClosingLocked(entry)
 		evicted = append(evicted, entry)
 	}
@@ -920,6 +915,11 @@ func (m *Manager) sessionCountLocked() int {
 }
 
 func (m *Manager) markClosingLocked(entry *managerEntry) {
+	entry.timerID++
+	if entry.timer != nil {
+		entry.timer.Stop()
+		entry.timer = nil
+	}
 	if entry.closing.CompareAndSwap(false, true) {
 		m.pendingSessions++
 		m.pendingMemory += entry.memory

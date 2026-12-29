@@ -11,6 +11,7 @@
 package onnx
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
@@ -480,15 +481,59 @@ func TestManagerRejectsExternalTensorDataInLocalFunction(t *testing.T) {
 	require.Equal(t, int32(0), backend.loads.Load())
 }
 
-func TestModelProtoInspectionRejectsUnknownGroups(t *testing.T) {
-	path := t.TempDir() + "/model.onnx"
-	// A valid unknown protobuf group must be skipped so the scanner continues
-	// to inspect later known fields.
-	graph := wrapModelProtoField(5, wrapModelProtoField(13, []byte("external")))
-	require.NoError(t, os.WriteFile(path, append([]byte{0x1b, 0x1c}, wrapModelProtoField(7, graph)...), 0o600))
-	external, err := modelHasExternalData(context.Background(), path)
+func TestManagerRejectsExternalDataAfterUnknownGroups(t *testing.T) {
+	backend := &testBackend{new: func(string) *testSession { return &testSession{} }}
+	manager, err := NewManager(backend, Config{})
 	require.NoError(t, err)
-	require.True(t, external)
+	defer manager.Close()
+
+	graph := wrapModelProtoField(5, wrapModelProtoField(13, []byte("external")))
+	for _, tc := range []struct {
+		name  string
+		group []byte
+	}{
+		{"single", []byte{0x1b, 0x1c}},
+		// Field 100 contains field 101. Each ends with its own field number.
+		{"nested", []byte{0xa3, 0x06, 0xab, 0x06, 0xac, 0x06, 0xa4, 0x06}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir() + "/model.onnx"
+			require.NoError(t, os.WriteFile(path, append(tc.group, wrapModelProtoField(7, graph)...), 0o600))
+			external, err := modelHasExternalData(context.Background(), path)
+			require.NoError(t, err)
+			require.True(t, external)
+			_, err = manager.Acquire(context.Background(), path)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Zero(t, backend.loads.Load())
+		})
+	}
+}
+
+func TestModelGroupNestingLimit(t *testing.T) {
+	path := t.TempDir() + "/model.onnx"
+	starts := bytes.Repeat([]byte{0x1b}, maxModelProtoDepth)
+	ends := bytes.Repeat([]byte{0x1c}, maxModelProtoDepth)
+	group := append(starts, ends...)
+	require.NoError(t, os.WriteFile(path, group, 0o600))
+	_, err := modelHasExternalData(context.Background(), path)
+	require.NoError(t, err)
+
+	// Wrapping the same groups in a graph consumes one additional level.
+	require.NoError(t, os.WriteFile(path, wrapModelProtoField(7, group), 0o600))
+	_, err = modelHasExternalData(context.Background(), path)
+	require.ErrorIs(t, err, errModelProtoTooDeep)
+}
+
+func TestSkipModelGroupRejectsMismatchedInnerTag(t *testing.T) {
+	path := t.TempDir() + "/group.onnx"
+	// Inside field 3, field 4 incorrectly ends with another field 3 tag.
+	require.NoError(t, os.WriteFile(path, []byte{0x23, 0x1c, 0x1c}, 0o600))
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer file.Close()
+
+	_, err = skipModelGroup(context.Background(), file, 0, 3, 3, 1)
+	require.ErrorIs(t, err, errMalformedModelProto)
 }
 
 func TestModelProtoScanBoundsNesting(t *testing.T) {
@@ -824,11 +869,7 @@ func TestManagerKeepsPendingCloseWithinLimits(t *testing.T) {
 	first, err := manager.Acquire(context.Background(), firstModel)
 	require.NoError(t, err)
 
-	closeDone := make(chan struct{})
-	go func() {
-		first.Release()
-		close(closeDone)
-	}()
+	first.Release()
 	<-closeStarted
 	secondModel := t.TempDir() + "/second.onnx"
 	require.NoError(t, os.WriteFile(secondModel, []byte("second model"), 0o600))
@@ -837,10 +878,27 @@ func TestManagerKeepsPendingCloseWithinLimits(t *testing.T) {
 	require.Equal(t, merr.Code(merr.ErrServiceResourceInsufficient), merr.Code(err))
 
 	close(closeRelease)
-	<-closeDone
+	<-first.entry.closeDone
 	second, err := manager.Acquire(context.Background(), secondModel)
 	require.NoError(t, err)
 	second.Release()
+}
+
+func TestManagerCloseStopsIdleTimer(t *testing.T) {
+	session := &testSession{}
+	backend := &testBackend{new: func(string) *testSession { return session }}
+	manager, err := NewManager(backend, Config{IdleTTL: time.Hour})
+	require.NoError(t, err)
+	lease, err := manager.Acquire(context.Background(), newTestModel(t))
+	require.NoError(t, err)
+	lease.Release()
+	timer := lease.entry.timer
+	require.NotNil(t, timer)
+
+	manager.Close()
+	require.False(t, timer.Stop(), "Close must stop the idle timer")
+	require.Nil(t, lease.entry.timer)
+	require.Equal(t, int32(1), session.close.Load())
 }
 
 func TestManagerIgnoresStaleIdleTimer(t *testing.T) {
@@ -876,7 +934,7 @@ func TestSkipModelGroupHonorsCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = skipModelGroup(ctx, file, 0, 3, 3)
+	_, err = skipModelGroup(ctx, file, 0, 3, 3, 1)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
