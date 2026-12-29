@@ -175,6 +175,23 @@ class SegmentInterface {
  public:
     virtual ~SegmentInterface() = default;
 
+    // A scheduling hint only. A subsequent read still pins its own cells.
+    virtual bool
+    PrimaryKeyCellsLoaded(const query::Plan*, const int64_t*, size_t) const {
+        return true;
+    }
+
+    // On success the caller owns the bytes backing views in slab. Returning
+    // false leaves the batch untouched for the usual FillPrimaryKeys path.
+    virtual bool
+    TryFillPrimaryKeysVarchar(const query::Plan*,
+                              SearchResult&,
+                              milvus::OpContext*,
+                              std::vector<char>&,
+                              std::string_view*) const {
+        return false;
+    }
+
     virtual void
     FillPrimaryKeys(const query::Plan* plan,
                     SearchResult& results,

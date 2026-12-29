@@ -318,6 +318,18 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     Contain(const PkType& pk,
             milvus::OpContext* op_ctx = nullptr) const override;
 
+    bool
+    PrimaryKeyCellsLoaded(const query::Plan* plan,
+                          const int64_t* seg_offsets,
+                          size_t size) const override;
+
+    bool
+    TryFillPrimaryKeysVarchar(const query::Plan* plan,
+                              SearchResult& results,
+                              milvus::OpContext* op_ctx,
+                              std::vector<char>& slab,
+                              std::string_view* views) const override;
+
     void
     FillPrimaryKeys(const query::Plan* plan,
                     SearchResult& results,

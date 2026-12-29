@@ -76,7 +76,7 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 	r := newStageRequest(b.ctx, "search", len(b.parts))
 	r.gpu = !plan.GetFilterOnly() && b.reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: b.reads, req: plan, state: b}
-	r.search.prepare()
+	r.search.prepare(b.prepared.Schedule)
 	r.release = b.release
 	r.visit = func(ctx context.Context, i int) error {
 		return b.parts[i].Scan(ctx, b.prepared, []segments.Segment{b.reads.Segments[i].Segment}, r.search.deferRefine)

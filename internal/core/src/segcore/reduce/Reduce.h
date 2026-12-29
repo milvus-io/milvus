@@ -28,6 +28,17 @@ namespace milvus::segcore {
 // shortcut: PK/filldata row counts ignore width/skew; retune with end-to-end data.
 inline constexpr int64_t kSearchFanoutMinRows = 16 * 1024;
 
+// Probing cells is only useful for small batches when eviction is enabled.
+template <typename AllLoaded>
+bool
+ShouldFanoutFastPKs(size_t active_segments,
+                    size_t rows,
+                    bool eviction_enabled,
+                    AllLoaded&& all_loaded) {
+    return active_segments > 1 && (rows >= kSearchFanoutMinRows ||
+                                   (eviction_enabled && !all_loaded()));
+}
+
 class ReduceHelper {
  public:
     explicit ReduceHelper(
@@ -55,7 +66,7 @@ class ReduceHelper {
     // pipeline: filter invalid rows, optionally apply Global Refine
     // (truncate + refine), and fill primary keys.
     virtual void
-    PreReduce();
+    PreReduce(bool fill_primary_key = true);
 
     // Selects candidates across this worker's segments and compacts the results.
     // The caller retains the individual results across scheduler stages.
