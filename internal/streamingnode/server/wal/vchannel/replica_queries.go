@@ -93,21 +93,28 @@ type queryChannel struct {
 
 	// SplitSource cross-PChannel shadow growing state (guarded by splitMu;
 	// leaf lock never held across follower Close() or manager locks).
-	splitMu               sync.Mutex
-	splitRefs             map[qviews.QueryViewKey]struct{}
-	splitSource           *viewpb.SplitSource
-	lastParentVC          string
-	latestSwitchTick      uint64
-	switchReached         bool
-	hasPostDrain          bool
-	postDrainVersion      qviews.DataVersion
-	hasDrainedEmit        bool
-	minDrainedEmitVersion qviews.DataVersion
-	splitThrough          uint64
-	splitTaps             map[*splitSourceTap]struct{}
-	splitFollower         *splitSourceFollower
-	preDrainSealedAt      map[int64]qviews.DataVersion
-	splitTrackedSegments  map[int64]struct{}
+	splitMu                 sync.Mutex
+	splitRefs               map[qviews.QueryViewKey]struct{}
+	splitSource             *viewpb.SplitSource
+	lastParentVC            string
+	latestSwitchTick        uint64
+	switchReached           bool
+	hasPostDrain            bool
+	postDrainVersion        qviews.DataVersion
+	hasDrainedEmit          bool
+	minDrainedEmitVersion   qviews.DataVersion
+	splitThrough            uint64
+	splitTaps               map[*splitSourceTap]struct{}
+	splitFollower           *splitSourceFollower
+	preDrainSealedAt        map[int64]qviews.DataVersion
+	splitTrackedSegments    map[int64]struct{}
+	splitStartFrom          message.MessageID
+	splitStartFromTick      uint64
+	splitStartFromIsPrepare bool
+	knownParentFrontier     uint64
+	splitHistory            []message.ImmutableMessage
+	splitHistoryStart       uint64
+	hasSplitHistory         bool
 }
 
 func NewReplicaQueries(ctx context.Context, channel string, b *replica.Buffer, through uint64) *ReplicaQueries {
@@ -303,6 +310,7 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 			ch.splitMu.Lock()
 			closeFollower = ch.splitFollower
 			ch.splitFollower = nil
+			ch.clearSplitHistoryLocked()
 			ch.splitMu.Unlock()
 			q.active.Remove(req.Key.ShardID.VChannel)
 		}
@@ -349,6 +357,7 @@ func (q *ReplicaQueries) Close() {
 		ch.splitMu.Lock()
 		closeFollower := ch.splitFollower
 		ch.splitFollower = nil
+		ch.clearSplitHistoryLocked()
 		ch.splitMu.Unlock()
 		if closeFollower != nil {
 			closeFollower.Close()
@@ -473,6 +482,8 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 	}
 	var splitTap *splitSourceTap
 	var snapSplitThrough uint64
+	var boundedParentTail []message.ImmutableMessage
+	var historyCovered bool
 	q.events.Lock()
 	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
 		q.events.Unlock()
@@ -481,7 +492,12 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 	target := q.through
 	if splitParentSummary != nil && splitParentSummary.needLiveParentTail {
 		if ch, ok := q.active.Get(meta.Vchannel); ok {
-			snapSplitThrough, splitTap = q.installSplitTapLocked(ch)
+			boundedParentTail, historyCovered, snapSplitThrough, splitTap = q.installSplitTapWithHistoryLocked(
+				ch,
+				splitParentSummary.tailStart,
+				splitParentSummary.dataStartAfter,
+				splitParentSummary.switchTick,
+			)
 		}
 	}
 	q.events.Unlock()
@@ -494,13 +510,13 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 	if err != nil {
 		return err
 	}
-	var boundedParentTail []message.ImmutableMessage
-	if splitParentSummary != nil && splitParentSummary.needLiveParentTail && snapSplitThrough > splitParentSummary.tailStart {
-		boundedParentTail, err = q.readSplitParentTailWithTracked(
+	if splitParentSummary != nil && splitParentSummary.needLiveParentTail && !historyCovered && snapSplitThrough > splitParentSummary.tailStart {
+		boundedParentTail, err = q.readSplitParentTailWithAnchor(
 			ctx,
 			splitParentSummary.parentPC,
 			splitParentSummary.parentVC,
 			meta.Vchannel,
+			splitParentSummary.startFrom,
 			splitParentSummary.tailStart,
 			snapSplitThrough,
 			splitParentSummary.trackedSegments,
@@ -511,7 +527,13 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 	}
 	if scope == captureGrowing && splitParentSummary != nil && splitParentSummary.needLiveParentTail &&
 		(splitParentSummary.hasUnsealedParent || hasCreateSegmentMessage(boundedParentTail)) {
-		parentSummary, parentEnd, sumErr := q.readParentSummary(ctx, splitParentSummary.parentPC, splitParentSummary.parentVC, splitParentSummary.switchTick, snapSplitThrough)
+		parentSummary, parentEnd, sumErr := q.readParentSummary(
+			ctx,
+			splitParentSummary.parentPC,
+			splitParentSummary.parentVC,
+			splitParentSummary.switchTick,
+			max(snapSplitThrough, splitParentSummary.checkpointTick),
+		)
 		if sumErr != nil {
 			return sumErr
 		}
@@ -529,7 +551,13 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 			splitParentSummary.summary == nil && resource.Resource().ChunkManager() != nil &&
 			q.tapHasCreateSegmentLocked(meta.Vchannel, splitTap) {
 			q.events.Unlock()
-			parentSummary, parentEnd, sumErr := q.readParentSummary(ctx, splitParentSummary.parentPC, splitParentSummary.parentVC, splitParentSummary.switchTick, snapSplitThrough)
+			parentSummary, parentEnd, sumErr := q.readParentSummary(
+				ctx,
+				splitParentSummary.parentPC,
+				splitParentSummary.parentVC,
+				splitParentSummary.switchTick,
+				max(snapSplitThrough, splitParentSummary.checkpointTick),
+			)
 			if sumErr != nil {
 				return sumErr
 			}
@@ -578,6 +606,8 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 				view.BaseSplitSourceTimeTick = switchTick + 1
 			} else if !startFollower {
 				view.BaseSplitSourceTimeTick = liveSplitThrough
+			} else if startFollower && scope == captureGrowing && switchTick == 0 && parentTailThrough > 0 {
+				view.BaseSplitSourceTimeTick = parentTailThrough
 			}
 		} else if !startFollower && q.channelHadSplitHistoryLocked(meta.Vchannel) {
 			view.BaseSplitSourceTimeTick = math.MaxUint64 - 1
@@ -586,7 +616,7 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 	if scope == captureGrowing {
 		view.TransformLogStream = splitParentSummary.wrapStream(ctx, base.summary.NewStream(ctx, tail, q.through))
 	}
-	return q.installReplicaViewWithModeLocked(ctx, meta, scope, startFollower, view, parentTailThrough, install)
+	return q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, parentTailThrough, splitParentSummary, install)
 }
 
 func scopeFilter(scope captureScope, vc string) replica.WindowFilter {
@@ -708,6 +738,19 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 }
 
 func (q *ReplicaQueries) installReplicaViewWithModeLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, view walview.VChannelWALView, parentTailThrough uint64, install func(walview.VChannelWALView)) error {
+	return q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, parentTailThrough, nil, install)
+}
+
+func (q *ReplicaQueries) installReplicaViewWithSplitParentLocked(
+	ctx context.Context,
+	meta *viewpb.QueryViewMeta,
+	scope captureScope,
+	startFollower bool,
+	view walview.VChannelWALView,
+	parentTailThrough uint64,
+	splitParentSummary *splitParentCapture,
+	install func(walview.VChannelWALView),
+) error {
 	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
@@ -766,11 +809,19 @@ func (q *ReplicaQueries) installReplicaViewWithModeLocked(ctx context.Context, m
 		return q.captureReadSchema(ctx, m, cb) == nil
 	}
 	if startFollower && scope == captureGrowing {
-		q.resetRuntimeSplitTrackingLocked(vchannel, view.BaseSplitSourceTimeTick)
+		q.resetRuntimeSplitTrackingLocked(vchannel, max(view.BaseSplitSourceTimeTick, parentTailThrough))
 	}
 	install(view)
 	if startFollower && scope == captureGrowing {
-		q.startSplitSourceFollowerLocked(meta, parentTailThrough, collectSplitSourceSegmentsFromView(view))
+		var seededHistory []message.ImmutableMessage
+		var seededHistoryStart uint64
+		var hasSeededStart bool
+		if splitParentSummary != nil {
+			seededHistory = splitParentSummary.parentTail
+			seededHistoryStart = splitParentSummary.dataStartAfter
+			hasSeededStart = true
+		}
+		q.startSplitSourceFollowerWithHistoryLocked(meta, parentTailThrough, collectSplitSourceSegmentsFromView(view), seededHistory, seededHistoryStart, hasSeededStart)
 	}
 	return nil
 }

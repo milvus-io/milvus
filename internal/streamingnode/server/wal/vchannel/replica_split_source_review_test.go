@@ -24,12 +24,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -253,6 +256,8 @@ func TestH6CheckpointFloorTransformStartAfterIsolationAndSkipParentSummary(t *te
 
 	var assignments []*streamingpb.SegmentAssignmentMeta
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		return assignments, nil
 	})
@@ -366,6 +371,8 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 	// only an untagged Flush(501) at tick 110; unpersisted segment 502 has CreateSegment at tick == gs(100),
 	// plus a stale Delete at tick == gs(100) that must be filtered out when scanning from gs-1(99).
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return([]*streamingpb.SegmentAssignmentMeta{{
 		SegmentId:           501,
 		CollectionId:        21,
@@ -509,15 +516,13 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 	q.updateSplitSource(ch, &req)
 	require.True(t, mgr.TryAcquireLocked(req, nil))
 	<-ready
+	require.EqualValues(t, 2, followerAttempt.Load(), "Prewarming readiness must detect attempt 1 failure and rebuild attempt 2 before Ready")
 
-	// Cutover arrives (SwitchTimetick = 150); attempt 1 failed during prewarm and waitSplitSourceSwitch rebuilds on retry.
+	// Cutover arrives (SwitchTimetick = 150); rebuilt attempt 2 already opened from gs-1 (99) and reaches 150 cleanly.
 	q.updateSplitSource(ch, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 2}},
 		Meta: drainingMeta,
 	})
-
-	// Attempt 1 fails and triggers rebuild; attempt 2 succeeds.
-	require.ErrorIs(t, q.waitSplitSourceSwitch(ctx, t1), merr.ErrServiceUnavailable)
 	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
 
 	require.Eventually(t, func() bool {
@@ -556,7 +561,16 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	defer buf.Close()
 	buf.Observe([]message.ImmutableMessage{prep}, 50)
 
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	baseCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	var injectDuringUnlockedRead atomic.Pointer[func()]
+	cm := &readHookChunkManager{
+		ChunkManager: baseCM,
+		onRead: func() {
+			if fn := injectDuringUnlockedRead.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		},
+	}
 	require.NoError(t, walsummary.NewStore(cm, "p1", 1).WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
 		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 50, Term: 1},
 	}))
@@ -565,6 +579,8 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	}))
 
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListVChannel(mock.Anything, "p1").Return(nil, nil)
 	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil)
 	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return(nil, nil)
@@ -703,9 +719,9 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	require.True(t, followerHandle(i701))
 
 	// Inject live CreateSegment(702, ts=130) + Insert(702, ts=135) on the running follower
-	// WHILE secondary recapture has unlocked q.events to run readSplitParentTail!
+	// WHILE secondary recapture has unlocked q.events to read WALSummary!
 	var injectedOnce sync.Once
-	injectDuringTailScan = func() {
+	injectFn := func() {
 		injectedOnce.Do(func() {
 			c702 := mkParentCreate(702, 3, 130)
 			i702 := mkParentInsert(702, 3, 135)
@@ -716,6 +732,7 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 			require.True(t, followerHandle(i702))
 		})
 	}
+	injectDuringUnlockedRead.Store(&injectFn)
 
 	// 1. Secondary CaptureQueryViewWithContext (PreparePartitions) during Prewarming (switchTick == 0):
 	var recapturedGrowing walview.VChannelWALView
@@ -729,15 +746,17 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	ch.splitMu.Lock()
 	require.Same(t, origFollower, ch.splitFollower, "secondary recapture must preserve the original splitSourceFollower")
 	ch.splitMu.Unlock()
+	require.EqualValues(t, 1, scanCalls.Load(), "secondary growing recapture must reuse ch.splitHistory + splitTap without opening a second WAL scanner")
 	require.EqualValues(t, 135, recapturedGrowing.BaseSplitSourceTimeTick)
-	require.Len(t, recapturedGrowing.SegmentSnapshot.Segments, 2, "must materialize both bounded tail (701) and atomic tap (702)")
+	require.Len(t, recapturedGrowing.SegmentSnapshot.Segments, 2, "must materialize both splitHistory (701) and atomic tap (702)")
 
 	// 2. Secondary CaptureQueryMetadata (idf) during Prewarming (switchTick == 0):
-	injectDuringTailScan = nil
+	injectDuringUnlockedRead.Store(nil)
 	var recapturedMeta walview.VChannelWALView
 	require.True(t, initialView.CaptureQueryMetadata(ctx, prewarmMeta, func(v walview.VChannelWALView) {
 		recapturedMeta = v
 	}))
+	require.EqualValues(t, 1, scanCalls.Load(), "secondary metadata recapture during prewarm must reuse ch.splitHistory without opening a second WAL scanner")
 	require.EqualValues(t, 135, recapturedMeta.BaseSplitSourceTimeTick)
 	require.Len(t, recapturedMeta.SegmentSnapshot.Segments, 2)
 
@@ -1109,6 +1128,8 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 	dv2 := qviews.DataVersion{StreamingVersion: 2}
 
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return([]*streamingpb.SegmentAssignmentMeta{{
 		SegmentId:           601,
 		CollectionId:        60,
@@ -1233,4 +1254,541 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 		}
 	}()
 	wg.Wait()
+}
+
+type readHookChunkManager struct {
+	storage.ChunkManager
+	onRead func()
+}
+
+func (m *readHookChunkManager) Read(ctx context.Context, filePath string) ([]byte, error) {
+	if m.onRead != nil {
+		m.onRead()
+	}
+	return m.ChunkManager.Read(ctx, filePath)
+}
+
+type fakeStreamingScanner struct {
+	doneCh chan struct{}
+	closed atomic.Bool
+	err    error
+}
+
+func (s *fakeStreamingScanner) Done() <-chan struct{} { return s.doneCh }
+func (s *fakeStreamingScanner) Error() error          { return s.err }
+func (s *fakeStreamingScanner) Close()                { s.closed.Store(true) }
+
+func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_70v0"
+	t1 := "p1_70v1"
+	t2 := "p2_70v2"
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	require.NoError(t, walsummary.NewStore(cm, "p1", 1).WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 50, Term: 1},
+	}))
+	// Parent summary manifest ends at 110 (no new deletes occurred in (110, 140]).
+	require.NoError(t, walsummary.NewStore(cm, "p0", 1).WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 110, Term: 1},
+	}))
+
+	var cpPtr atomic.Pointer[streamingpb.WALCheckpoint]
+	var cpErrPtr atomic.Pointer[error]
+	var basePtr atomic.Pointer[streamingpb.VChannelMeta]
+	var baseErrPtr atomic.Pointer[error]
+	var parentSegs atomic.Pointer[[]*streamingpb.SegmentAssignmentMeta]
+	var callOrderMu sync.Mutex
+	var callOrder []string
+
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").RunAndReturn(func(context.Context, string) (*streamingpb.WALCheckpoint, error) {
+		if ep := cpErrPtr.Load(); ep != nil {
+			return nil, *ep
+		}
+		callOrderMu.Lock()
+		callOrder = append(callOrder, "GetConsumeCheckpoint")
+		callOrderMu.Unlock()
+		return cpPtr.Load(), nil
+	})
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).RunAndReturn(func(context.Context, string, string) (*streamingpb.VChannelMeta, error) {
+		if ep := baseErrPtr.Load(); ep != nil {
+			return nil, *ep
+		}
+		callOrderMu.Lock()
+		callOrder = append(callOrder, "GetVChannelBase")
+		callOrderMu.Unlock()
+		return basePtr.Load(), nil
+	})
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		callOrderMu.Lock()
+		callOrder = append(callOrder, "ListSegmentAssignment")
+		callOrderMu.Unlock()
+		if p := parentSegs.Load(); p != nil {
+			return *p, nil
+		}
+		return nil, nil
+	})
+	cat.EXPECT().ListVChannel(mock.Anything, "p1").Return(nil, nil).Maybe()
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil).Maybe()
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat), resource.OptChunkManager(cm))
+
+	mockWAL := mock_streaming.NewMockWALAccesser(t)
+	mockWALPatch := mockey.Mock(streaming.WAL).Return(mockWAL).Build()
+	defer mockWALPatch.UnPatch()
+
+	var readOptsMu sync.Mutex
+	var readOpts []streaming.ReadOption
+	var onRead func(streaming.ReadOption) streaming.Scanner
+	mockWAL.EXPECT().Read(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, opts streaming.ReadOption) streaming.Scanner {
+		readOptsMu.Lock()
+		readOpts = append(readOpts, opts)
+		fn := onRead
+		readOptsMu.Unlock()
+		if fn != nil {
+			return fn(opts)
+		}
+		return &fakeStreamingScanner{doneCh: make(chan struct{})}
+	}).Maybe()
+
+	id := rmq.NewRmqID(1)
+	prepTarget := message.NewPrepareShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    70,
+			SplitTaskId:     11,
+			SourceVchannel:  srcVC,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{
+			Schema:       &schemapb.CollectionSchema{Name: "c", Version: 1},
+			PartitionIds: []int64{2},
+		}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(50).IntoImmutableMessage(id)
+	buf := replica.NewBuffer(0)
+	defer buf.Close()
+	buf.Observe([]message.ImmutableMessage{prepTarget}, 50)
+
+	q := NewReplicaQueries(ctx, "p1", buf, 50)
+	defer q.Close()
+
+	// Case A: ConsumeCheckpoint on p0 is pinned at tick 20 (< PrepareTimeTick 80).
+	// Both Draining tail capture and live follower must seek to PrepareLastConfirmedMessageId (rmq 80), NEVER DeliverPolicyAll().
+	cp20 := &streamingpb.WALCheckpoint{
+		MessageId:     rmq.NewRmqID(20).IntoProto(),
+		TimeTick:      20,
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+	}
+	prep80ID := rmq.NewRmqID(80)
+	base80 := &streamingpb.VChannelMeta{
+		Vchannel:           srcVC,
+		CheckpointTimeTick: 80,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:                   11,
+			SourceVchannel:                srcVC,
+			TargetVchannels:               []string{t1, t2},
+			PrepareLastConfirmedMessageId: prep80ID.IntoProto(),
+			PrepareTimeTick:               80,
+		},
+	}
+	cpPtr.Store(cp20)
+	basePtr.Store(base80)
+
+	onRead = func(opts streaming.ReadOption) streaming.Scanner {
+		sc := &fakeStreamingScanner{doneCh: make(chan struct{})}
+		go func() {
+			tt150 := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+				WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+				MustBuildMutable().WithTimeTick(150).WithLastConfirmed(rmq.NewRmqID(150)).IntoImmutableMessage(rmq.NewRmqID(150))
+			_ = opts.MessageHandler.Handle(message.HandleParam{Ctx: ctx, Message: tt150})
+		}()
+		return sc
+	}
+
+	dv1 := qviews.DataVersion{StreamingVersion: 1}
+	drainingMetaA := &viewpb.QueryViewMeta{
+		CollectionId:  70,
+		Vchannel:      t1,
+		SchemaVersion: 1,
+		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
+	}
+	segsA := map[int64]*streamingpb.SegmentAssignmentMeta{}
+	capA, err := q.captureSplitParent(ctx, drainingMetaA, captureGrowing, segsA)
+	require.NoError(t, err)
+	require.NotNil(t, capA)
+
+	callOrderMu.Lock()
+	require.Equal(t, []string{"GetConsumeCheckpoint", "GetVChannelBase", "ListSegmentAssignment"}, callOrder)
+	callOrder = nil
+	callOrderMu.Unlock()
+
+	readOptsMu.Lock()
+	require.Len(t, readOpts, 1)
+	require.NotNil(t, readOpts[0].DeliverPolicy.GetStartFrom(), "must use DeliverPolicyStartFrom(prepareLCMID), not DeliverPolicyAll")
+	require.Equal(t, prep80ID.IntoProto().GetId(), readOpts[0].DeliverPolicy.GetStartFrom().GetId())
+	require.Len(t, readOpts[0].DeliverFilters, 1)
+	require.EqualValues(t, 99, readOpts[0].DeliverFilters[0].GetTimeTickGt().GetTimeTick())
+	readOpts = nil
+	readOptsMu.Unlock()
+
+	// Also verify catalog read errors propagate from resolveParentSplitAnchor, and follower selectStartFromLocked uses prepare80ID.
+	catErr := merr.WrapErrServiceUnavailableMsg("catalog unavailable")
+	cpErrPtr.Store(&catErr)
+	_, err = q.captureSplitParent(ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	cpErrPtr.Store(nil)
+	baseErrPtr.Store(&catErr)
+	_, err = q.captureSplitParent(ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	baseErrPtr.Store(nil)
+
+	chPrep := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, chPrep)
+	prewarmMetaA := &viewpb.QueryViewMeta{
+		CollectionId:  70,
+		Vchannel:      t1,
+		SchemaVersion: 1,
+		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
+	}
+	q.updateSplitSource(chPrep, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
+		Meta: prewarmMetaA,
+	})
+	_, err = q.captureSplitParent(ctx, prewarmMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	require.NoError(t, err)
+	q.startSplitSourceFollower(prewarmMetaA)
+	require.Eventually(t, func() bool {
+		readOptsMu.Lock()
+		defer readOptsMu.Unlock()
+		return len(readOpts) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	readOptsMu.Lock()
+	require.Equal(t, prep80ID.IntoProto().GetId(), readOpts[0].DeliverPolicy.GetStartFrom().GetId())
+	readOpts = nil
+	readOptsMu.Unlock()
+	chPrep.splitFollower.Close()
+	q.active.Remove(t1)
+
+	// Case B: ConsumeCheckpoint on p0 has advanced to tick 140 (>= PrepareTimeTick 80, >= gs 100) while an idle
+	// unsealed segment 701 sits at CheckpointTimeTick=110. Prewarming capture advances startFrom to rmq(140),
+	// sets DeliverFilterTimeTickGT(140), advances parentEnd to 140, and sets BaseSplitSourceTimeTick=140!
+	readOptsMu.Lock()
+	onRead = nil
+	readOptsMu.Unlock()
+	cp140ID := rmq.NewRmqID(140)
+	cpPtr.Store(&streamingpb.WALCheckpoint{
+		MessageId:     cp140ID.IntoProto(),
+		TimeTick:      140,
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+	})
+	segsSlice := []*streamingpb.SegmentAssignmentMeta{{
+		SegmentId:           701,
+		CollectionId:        70,
+		PartitionId:         2,
+		Vchannel:            srcVC,
+		SplitTargetVchannel: t1,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+		CheckpointTimeTick:  110,
+		Stat:                &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 105},
+	}}
+	parentSegs.Store(&segsSlice)
+
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+	prewarmMetaB := &viewpb.QueryViewMeta{
+		CollectionId:  70,
+		Vchannel:      t1,
+		SchemaVersion: 1,
+		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
+		Meta: prewarmMetaB,
+	})
+
+	var capturedB walview.VChannelWALView
+	require.NoError(t, q.capture(ctx, prewarmMetaB, func(v walview.VChannelWALView) {
+		capturedB = v
+	}))
+	if capturedB.TransformLogStream != nil {
+		defer capturedB.TransformLogStream.Close()
+	}
+	require.EqualValues(t, 140, capturedB.BaseSplitSourceTimeTick)
+	require.Eventually(t, func() bool {
+		readOptsMu.Lock()
+		defer readOptsMu.Unlock()
+		return len(readOpts) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	readOptsMu.Lock()
+	require.NotNil(t, readOpts[0].DeliverPolicy.GetStartFrom())
+	require.Equal(t, cp140ID.IntoProto().GetId(), readOpts[0].DeliverPolicy.GetStartFrom().GetId())
+	require.Len(t, readOpts[0].DeliverFilters, 1)
+	require.EqualValues(t, 140, readOpts[0].DeliverFilters[0].GetTimeTickGt().GetTimeTick())
+	liveHandler := readOpts[0].MessageHandler
+	readOpts = nil
+	readOptsMu.Unlock()
+
+	// Real-WAL Prewarming waitSplitSourceSwitch gates on DataStartAfter()+1 (141), handles context cancel & rebuilds on scanner failure.
+	shortCtx, cancelShort := context.WithTimeout(ctx, 25*time.Millisecond)
+	require.ErrorIs(t, q.waitSplitSourceSwitch(shortCtx, t1), context.DeadlineExceeded)
+	cancelShort()
+	liveTT141 := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+		MustBuildMutable().WithTimeTick(141).WithLastConfirmed(rmq.NewRmqID(141)).IntoImmutableMessage(rmq.NewRmqID(141))
+	_ = liveHandler.Handle(message.HandleParam{Ctx: ctx, Message: liveTT141})
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
+
+	// Trigger scanner close during Prewarming on real WAL -> waitSplitSourceSwitch refreshes parent anchor and rebuilds follower.
+	liveHandler.Close()
+	require.ErrorIs(t, q.waitSplitSourceSwitch(ctx, t1), merr.ErrServiceUnavailable)
+	require.Eventually(t, func() bool {
+		readOptsMu.Lock()
+		defer readOptsMu.Unlock()
+		return len(readOpts) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	readOptsMu.Lock()
+	readOpts = nil
+	readOptsMu.Unlock()
+
+	// Case C: ConsumeCheckpoint on p0 has already passed SwitchTimetick (160 >= 150) -> ZERO WAL scans!
+	cpPtr.Store(&streamingpb.WALCheckpoint{
+		MessageId:     rmq.NewRmqID(160).IntoProto(),
+		TimeTick:      160,
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+	})
+	prepTarget2 := message.NewPrepareShardSplitMessageBuilderV2().
+		WithVChannel(t2).
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    70,
+			SplitTaskId:     11,
+			SourceVchannel:  srcVC,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{
+			Schema:       &schemapb.CollectionSchema{Name: "c", Version: 1},
+			PartitionIds: []int64{2},
+		}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(51).IntoImmutableMessage(id)
+	buf.Observe([]message.ImmutableMessage{prepTarget2}, 51)
+	q.through = 51
+	t2Ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t2, t2Ch)
+
+	drainingMetaC := &viewpb.QueryViewMeta{
+		CollectionId:  70,
+		Vchannel:      t2,
+		SchemaVersion: 1,
+		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
+	}
+	q.updateSplitSource(t2Ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
+		Meta: drainingMetaC,
+	})
+	var capturedC walview.VChannelWALView
+	require.NoError(t, q.capture(ctx, drainingMetaC, func(v walview.VChannelWALView) {
+		capturedC = v
+	}))
+	if capturedC.TransformLogStream != nil {
+		defer capturedC.TransformLogStream.Close()
+	}
+	require.EqualValues(t, 151, capturedC.BaseSplitSourceTimeTick)
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t2))
+	readOptsMu.Lock()
+	require.Empty(t, readOpts, "when ConsumeCheckpoint >= SwitchTimetick, neither capture nor follower may open a WAL scanner")
+	readOptsMu.Unlock()
+}
+
+func TestPrewarmingReadinessGatedOnFollowerCatchUpAndZeroDuplicateCutoverScans(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_80v0"
+	t1 := "p1_80v1"
+	t2 := "p2_80v2"
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	require.NoError(t, walsummary.NewStore(cm, "p1", 1).WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 50, Term: 1},
+	}))
+	require.NoError(t, walsummary.NewStore(cm, "p0", 1).WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 140, Term: 1},
+	}))
+
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(&streamingpb.WALCheckpoint{
+		MessageId:     rmq.NewRmqID(140).IntoProto(),
+		TimeTick:      140,
+		RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2,
+	}, nil)
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(&streamingpb.VChannelMeta{
+		Vchannel:           srcVC,
+		CheckpointTimeTick: 180,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:                   12,
+			SourceVchannel:                srcVC,
+			TargetVchannels:               []string{t1, t2},
+			PrepareLastConfirmedMessageId: rmq.NewRmqID(80).IntoProto(),
+			PrepareTimeTick:               80,
+		},
+	}, nil)
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return(nil, nil)
+	cat.EXPECT().ListVChannel(mock.Anything, "p1").Return(nil, nil)
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat), resource.OptChunkManager(cm))
+
+	id := rmq.NewRmqID(1)
+	prep := message.NewPrepareShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    80,
+			SplitTaskId:     12,
+			SourceVchannel:  srcVC,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{
+			Schema:       &schemapb.CollectionSchema{Name: "c", Version: 1},
+			PartitionIds: []int64{2},
+		}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(50).IntoImmutableMessage(id)
+	buf := replica.NewBuffer(0)
+	defer buf.Close()
+	buf.Observe([]message.ImmutableMessage{prep}, 50)
+
+	q := NewReplicaQueries(ctx, "p1", buf, 50)
+	defer q.Close()
+	// Writer replica (!RetryFailedPreparation): transient prewarm follower errors must still retry, never fire OnUnrecoverable.
+	q.SetWriter(true)
+
+	sched := nodescheduler.New(2)
+	defer sched.Close()
+	var initialViewMu sync.Mutex
+	var initialView walview.VChannelWALView
+	mgr := queryresource.NewManager(queryresource.Config{
+		RetryFailedPreparation: q.RetryFailedPreparation,
+		Scheduler:              sched,
+		Dispatcher:             q.dispatch,
+		CaptureView: func(cctx context.Context, m *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+			return q.capture(cctx, m, func(v walview.VChannelWALView) {
+				initialViewMu.Lock()
+				initialView = v
+				initialViewMu.Unlock()
+				install(v)
+			})
+		},
+		Builders: []queryresource.QueryRuntimeModuleBuilder{
+			splitTestRuntimeBuilder{build: func() queryresource.QueryRuntimeModule {
+				return &splitTestRuntimeModule{prepare: func(context.Context, walview.VChannelWALView) error { return nil }}
+			}},
+		},
+	})
+	defer mgr.Close()
+	ch := &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+
+	var scanAttempts atomic.Int32
+	handleCh := make(chan func(message.ImmutableMessage) bool, 1)
+	q.splitSourceScanner = func(_ context.Context, _, _ string, startAfter uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		require.EqualValues(t, 140, startAfter)
+		if scanAttempts.Add(1) == 1 {
+			return nil, errors.New("transient prewarm dial failure")
+		}
+		handleCh <- h
+		return &fakeSplitCloser{}, nil
+	}
+
+	dv1 := qviews.DataVersion{StreamingVersion: 1}
+	prewarmKey := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}}
+	prewarmMeta := &viewpb.QueryViewMeta{
+		CollectionId:  80,
+		Vchannel:      t1,
+		SchemaVersion: 1,
+		Version:       prewarmKey.QueryViewVersion.IntoProto(),
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
+	}
+	ready := make(chan struct{})
+	unrecoverable := make(chan struct{})
+	q.Acquire(snview.AcquireResource{
+		Key:             prewarmKey,
+		Meta:            prewarmMeta,
+		OnReady:         func() { close(ready) },
+		OnUnrecoverable: func() { close(unrecoverable) },
+	})
+
+	// Attempt 1 failed and waitSplitSourceSwitch rebuilt attempt 2; handleCh receives attempt 2's handler.
+	var followerHandle func(message.ImmutableMessage) bool
+	select {
+	case followerHandle = <-handleCh:
+	case <-unrecoverable:
+		t.Fatal("transient prewarm follower failure on writer must retry, not fail unrecoverably")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rebuilt prewarm follower")
+	}
+
+	// Deliver tick 160 (< knownParentFrontier 180): Prewarming OnReady MUST still be blocked!
+	c801 := message.NewCreateSegmentMessageBuilderV2().
+		WithVChannel(srcVC).
+		WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: t1}).
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 80, PartitionId: 2, SegmentId: 801}).
+		WithBody(&message.CreateSegmentMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(160).IntoImmutableMessage(id)
+	require.True(t, followerHandle(c801))
+	select {
+	case <-ready:
+		t.Fatal("Prewarming view reported Ready before follower caught up to knownParentFrontier (180)")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Deliver tick 180 (>= knownParentFrontier 180): Prewarming OnReady unblocks immediately!
+	i801 := buildTestSplitInsertMsg(srcVC, t1, 801, 180, nil)
+	require.True(t, followerHandle(i801))
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Prewarming view did not report Ready after follower reached knownParentFrontier (180)")
+	}
+	require.EqualValues(t, 2, scanAttempts.Load())
+
+	// Cutover at SwitchTimetick = 200: follower reaches 200, and BOTH growing & metadata Draining recaptures
+	// materialize segment 801 directly from ch.splitHistory with ZERO additional scanner opens!
+	dv2 := qviews.DataVersion{StreamingVersion: 1, CompactVersion: 1}
+	drainingKey := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv2, QueryVersion: 1}}
+	drainingMeta := &viewpb.QueryViewMeta{
+		CollectionId:  80,
+		Vchannel:      t1,
+		SchemaVersion: 1,
+		Version:       drainingKey.QueryViewVersion.IntoProto(),
+		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 200},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{Key: drainingKey, Meta: drainingMeta})
+	tt200 := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+		MustBuildMutable().WithTimeTick(200).WithLastConfirmed(id).IntoImmutableMessage(id)
+	require.False(t, followerHandle(tt200))
+	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
+
+	initialViewMu.Lock()
+	capturedInitial := initialView
+	initialViewMu.Unlock()
+	if capturedInitial.TransformLogStream != nil {
+		defer capturedInitial.TransformLogStream.Close()
+	}
+
+	var drainingGrowing, drainingMetadata walview.VChannelWALView
+	require.True(t, capturedInitial.CaptureQueryViewWithContext(ctx, drainingMeta, func(v walview.VChannelWALView) {
+		drainingGrowing = v
+	}))
+	if drainingGrowing.TransformLogStream != nil {
+		defer drainingGrowing.TransformLogStream.Close()
+	}
+	require.True(t, capturedInitial.CaptureQueryMetadata(ctx, drainingMeta, func(v walview.VChannelWALView) {
+		drainingMetadata = v
+	}))
+	require.EqualValues(t, 2, scanAttempts.Load(), "Draining growing and metadata recaptures must not spawn any additional WAL scanners")
+	require.Len(t, drainingGrowing.SegmentSnapshot.Segments, 1)
+	require.EqualValues(t, 801, drainingGrowing.SegmentSnapshot.Segments[0].SegmentID)
+	require.EqualValues(t, 200, drainingGrowing.BaseSplitSourceTimeTick)
+	require.Len(t, drainingMetadata.SegmentSnapshot.Segments, 1)
+	require.EqualValues(t, 201, drainingMetadata.BaseSplitSourceTimeTick)
 }

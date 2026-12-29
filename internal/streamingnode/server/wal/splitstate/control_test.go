@@ -97,9 +97,10 @@ func TestSourceControlRedelivery(t *testing.T) {
 func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Name: "c"}
 	id := walimplstest.NewTestMessageID(10)
+	lcmID := walimplstest.NewTestMessageID(8)
 	prepMut := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel("a").
 		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 7, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).
-		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{100}}).MustBuildMutable().WithTimeTick(10).WithLastConfirmed(id)
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{100}}).MustBuildMutable().WithTimeTick(10).WithLastConfirmed(lcmID)
 	actMut := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel("s").
 		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 4, SplitTaskId: 7, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 20}).
 		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().WithTimeTick(20).WithLastConfirmed(id)
@@ -114,7 +115,33 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 		require.EqualValues(t, 7, ic.GetSplitTaskId())
 	}
 
-	genesis := TargetGenesis(prepMut.IntoImmutableMessage(id))
+	// Source shard persists PrepareLastConfirmedMessageId and PrepareTimeTick across Switch and Retire;
+	// target shards never record a P_target MessageID as the source prepare anchor.
+	prepImm := prepMut.IntoImmutableMessage(id)
+	prepCtrl := Immutable(prepImm)
+	require.True(t, proto.Equal(lcmID.IntoProto(), prepCtrl.PrepareLastConfirmedMessageID))
+
+	srcState, err := prepCtrl.Next(message.MessageTypePrepareShardSplit, "s", 10, State{})
+	require.NoError(t, err)
+	require.EqualValues(t, 10, srcState.Split.GetPrepareTimeTick())
+	require.True(t, proto.Equal(lcmID.IntoProto(), srcState.Split.GetPrepareLastConfirmedMessageId()))
+
+	swState, err := Immutable(actMut.IntoImmutableMessage(id)).Next(message.MessageTypeSwitchShardSplit, "s", 20, srcState)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, swState.Split.GetPrepareTimeTick())
+	require.True(t, proto.Equal(lcmID.IntoProto(), swState.Split.GetPrepareLastConfirmedMessageId()))
+
+	retState, err := Immutable(retMut.IntoImmutableMessage(id)).Next(message.MessageTypeRetireSplitSource, "s", 30, swState)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, retState.Split.GetPrepareTimeTick())
+	require.True(t, proto.Equal(lcmID.IntoProto(), retState.Split.GetPrepareLastConfirmedMessageId()))
+
+	tgtState, err := prepCtrl.Next(message.MessageTypePrepareShardSplit, "a", 12, State{})
+	require.NoError(t, err)
+	require.Zero(t, tgtState.Split.GetPrepareTimeTick())
+	require.Nil(t, tgtState.Split.GetPrepareLastConfirmedMessageId())
+
+	genesis := TargetGenesis(prepImm)
 	require.Equal(t, "a", genesis.VChannel())
 	require.EqualValues(t, 4, genesis.Header().GetCollectionId())
 	require.Equal(t, []int64{100}, genesis.Header().GetPartitionIds())

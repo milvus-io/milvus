@@ -3,6 +3,9 @@ package splitstate
 import (
 	"slices"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -32,8 +35,9 @@ type Header interface {
 
 type Control struct {
 	Header
-	Targets        []string
-	SwitchTimeTick uint64
+	Targets                       []string
+	SwitchTimeTick                uint64
+	PrepareLastConfirmedMessageID *commonpb.MessageID
 }
 
 func control(h Header) Control {
@@ -63,7 +67,11 @@ func Mutable(msg message.MutableMessage) Control {
 func Immutable(msg message.ImmutableMessage) Control {
 	switch msg.MessageType() {
 	case message.MessageTypePrepareShardSplit:
-		return control(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
+		c := control(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
+		if id := msg.LastConfirmedMessageID(); id != nil {
+			c.PrepareLastConfirmedMessageID = id.IntoProto()
+		}
+		return c
 	case message.MessageTypeSwitchShardSplit:
 		return control(message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header())
 	case message.MessageTypeRetireSplitSource:
@@ -94,26 +102,31 @@ func (c Control) Next(kind message.MessageType, local string, tt uint64, old Sta
 			return State{}, status.NewUnrecoverableError("shard %s already has split task %d", local, old.Split.GetSplitTaskId())
 		}
 		nextState := streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
+		split := &streamingpb.VChannelSplitState{
+			SplitTaskId:     c.GetSplitTaskId(),
+			SourceVchannel:  c.GetSourceVchannel(),
+			TargetVchannels: slices.Clone(c.Targets),
+		}
 		if source {
 			nextState = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING
+			split.PrepareLastConfirmedMessageId = proto.CloneOf(c.PrepareLastConfirmedMessageID)
+			split.PrepareTimeTick = tt
 		}
 		return State{
 			VChannelState: nextState,
-			Split: &streamingpb.VChannelSplitState{
-				SplitTaskId:     c.GetSplitTaskId(),
-				SourceVchannel:  c.GetSourceVchannel(),
-				TargetVchannels: slices.Clone(c.Targets),
-			},
+			Split:         split,
 		}, nil
 	}
 	if !same || old.Split.SourceVchannel != c.GetSourceVchannel() || (kind != message.MessageTypeRetireSplitSource && !slices.Equal(c.Targets, old.Split.TargetVchannels)) {
 		return State{}, status.NewUnrecoverableError("split task %d does not own shard %s", c.GetSplitTaskId(), local)
 	}
 	nextSplit := &streamingpb.VChannelSplitState{
-		SplitTaskId:     old.Split.SplitTaskId,
-		SourceVchannel:  old.Split.SourceVchannel,
-		TargetVchannels: old.Split.TargetVchannels,
-		SwitchTimeTick:  old.Split.SwitchTimeTick,
+		SplitTaskId:                   old.Split.SplitTaskId,
+		SourceVchannel:                old.Split.SourceVchannel,
+		TargetVchannels:               old.Split.TargetVchannels,
+		SwitchTimeTick:                old.Split.SwitchTimeTick,
+		PrepareLastConfirmedMessageId: proto.CloneOf(old.Split.PrepareLastConfirmedMessageId),
+		PrepareTimeTick:               old.Split.PrepareTimeTick,
 	}
 	switch kind {
 	case message.MessageTypeSwitchShardSplit:

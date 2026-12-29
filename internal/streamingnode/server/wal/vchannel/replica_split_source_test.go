@@ -174,6 +174,8 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 	t2 := "p2_10v2"
 
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").Return([]*streamingpb.SegmentAssignmentMeta{
 		{
 			SegmentId:           501,
@@ -288,6 +290,8 @@ func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing
 		},
 	}
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		return assignments, nil
 	})
@@ -824,6 +828,8 @@ func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
 		},
 	}
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		return parentAssignments, nil
 	})
@@ -1241,6 +1247,8 @@ func TestCaptureSplitParentCreateSegmentAtGrowingStartAfter(t *testing.T) {
 	t2 := "p2_12v2"
 
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().GetConsumeCheckpoint(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().GetVChannelBase(mock.Anything, "p0", srcVC).Return(nil, nil).Maybe()
 	// Unpersisted pending L1 segment 910 is not yet in etcd catalog when Draining capture runs.
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").Return(nil, nil)
 	cat.EXPECT().ListSegmentAssignment(ctx, "p1").Return(nil, nil).Maybe()

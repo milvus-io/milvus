@@ -20,8 +20,10 @@ import (
 	"context"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
@@ -38,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
 type splitSourceCloser interface {
@@ -59,6 +62,7 @@ type splitSourceScannerFunc func(
 func openDefaultSplitSourceScanner(
 	ctx context.Context,
 	parentPC, parentVC string,
+	startFrom message.MessageID,
 	startAfter uint64,
 	handle func(message.ImmutableMessage) bool,
 	onClose func(),
@@ -66,6 +70,10 @@ func openDefaultSplitSourceScanner(
 	w := streaming.WAL()
 	if w == nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("streaming WAL client is not initialized")
+	}
+	policy := options.DeliverPolicyAll()
+	if startFrom != nil {
+		policy = options.DeliverPolicyStartFrom(startFrom)
 	}
 	var filters []options.DeliverFilter
 	if startAfter > 0 {
@@ -75,7 +83,7 @@ func openDefaultSplitSourceScanner(
 	return w.Read(ctx, streaming.ReadOption{
 		PChannel:               parentPC,
 		VChannel:               parentVC,
-		DeliverPolicy:          options.DeliverPolicyAll(),
+		DeliverPolicy:          policy,
 		DeliverFilters:         filters,
 		MessageHandler:         handler,
 		IgnorePauseConsumption: true,
@@ -132,6 +140,7 @@ type splitSourceFollower struct {
 	parentPC       string
 	parentVC       string
 	targetVC       string
+	startFrom      message.MessageID
 	startAfter     uint64
 	dataStartAfter uint64
 	observe        func(context.Context, walview.VChannelResourceEvent)
@@ -147,6 +156,9 @@ type splitSourceFollower struct {
 	reachedSwitch    bool
 	pendingFlushTick uint64
 	trackedSegments  map[int64]struct{}
+	openedCh         chan struct{}
+	openedOnce       sync.Once
+	progressCh       chan struct{}
 	doneCh           chan struct{}
 	done             bool
 	err              error
@@ -154,6 +166,7 @@ type splitSourceFollower struct {
 }
 
 type splitSourceFollowerConfig struct {
+	startFrom      message.MessageID
 	dataStartAfter uint64
 	hasDataFilter  bool
 	initialTracked map[int64]struct{}
@@ -192,6 +205,7 @@ func newSplitSourceFollowerInactive(
 		parentPC:        funcutil.ToPhysicalChannel(parentVC),
 		parentVC:        parentVC,
 		targetVC:        targetVC,
+		startFrom:       cfg.startFrom,
 		startAfter:      startAfter,
 		dataStartAfter:  dataStartAfter,
 		observe:         observe,
@@ -201,8 +215,25 @@ func newSplitSourceFollowerInactive(
 		cancel:          cancel,
 		switchTick:      switchTick,
 		trackedSegments: tracked,
+		openedCh:        make(chan struct{}),
+		progressCh:      make(chan struct{}),
 		doneCh:          make(chan struct{}),
 	}
+}
+
+func (f *splitSourceFollower) markOpened() {
+	f.openedOnce.Do(func() {
+		close(f.openedCh)
+	})
+}
+
+func (f *splitSourceFollower) notifyProgressLocked() {
+	close(f.progressCh)
+	f.progressCh = make(chan struct{})
+}
+
+func (f *splitSourceFollower) DataStartAfter() uint64 {
+	return f.dataStartAfter
 }
 
 func (f *splitSourceFollower) start() {
@@ -217,7 +248,9 @@ func (f *splitSourceFollower) start() {
 		f.reached = max(dataStartAfter, switchTick)
 		f.reachedSwitch = true
 		f.done = true
+		f.notifyProgressLocked()
 		f.mu.Unlock()
+		f.markOpened()
 		if f.observe != nil {
 			f.observe(f.parentCtx, walview.VChannelResourceEvent{
 				QueryBarrier:    &walview.QueryBarrierEvent{TimeTick: switchTick + 1},
@@ -270,7 +303,7 @@ func (f *splitSourceFollower) run() {
 	if f.openScan != nil {
 		scanner, err = f.openScan(f.ctx, f.parentPC, f.parentVC, f.startAfter, f.handleMessage)
 	} else {
-		scanner, err = openDefaultSplitSourceScanner(f.ctx, f.parentPC, f.parentVC, f.startAfter, f.handleMessage, func() {
+		scanner, err = openDefaultSplitSourceScanner(f.ctx, f.parentPC, f.parentVC, f.startFrom, f.startAfter, f.handleMessage, func() {
 			f.fail(merr.WrapErrServiceUnavailableMsg("split source scanner for %s closed before reaching switch tick", f.parentVC))
 		})
 	}
@@ -286,6 +319,7 @@ func (f *splitSourceFollower) run() {
 	}
 	f.scanner = scanner
 	f.mu.Unlock()
+	f.markOpened()
 	if st, ok := scanner.(splitSourceScannerStatus); ok {
 		select {
 		case <-f.doneCh:
@@ -344,6 +378,35 @@ func (f *splitSourceFollower) WaitSwitch(ctx context.Context) error {
 	}
 }
 
+func (f *splitSourceFollower) WaitReached(ctx context.Context, targetTick uint64) error {
+	select {
+	case <-f.openedCh:
+	case <-f.doneCh:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	for {
+		f.mu.Lock()
+		if f.err != nil {
+			err := f.err
+			f.mu.Unlock()
+			return err
+		}
+		if f.done || f.reachedSwitch || targetTick <= f.dataStartAfter || f.reached >= targetTick {
+			f.mu.Unlock()
+			return nil
+		}
+		ch := f.progressCh
+		f.mu.Unlock()
+		select {
+		case <-ch:
+		case <-f.doneCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (f *splitSourceFollower) Close() {
 	var toClose splitSourceCloser
 	f.mu.Lock()
@@ -374,6 +437,7 @@ func (f *splitSourceFollower) handleMessage(msg message.ImmutableMessage) bool {
 	if switchTick > 0 && ts > switchTick {
 		if ts > f.reached {
 			f.reached = ts
+			f.notifyProgressLocked()
 		}
 		f.pendingFlushTick = 0
 		f.reachedSwitch = true
@@ -431,6 +495,7 @@ func (f *splitSourceFollower) handleMessage(msg message.ImmutableMessage) bool {
 	f.mu.Lock()
 	if ts > f.reached {
 		f.reached = ts
+		f.notifyProgressLocked()
 	}
 	if f.switchTick > 0 && f.reached >= f.switchTick && !f.done {
 		f.pendingFlushTick = 0
@@ -583,6 +648,7 @@ func (q *ReplicaQueries) updateSplitSourceDeferred(ch *queryChannel, req *snview
 			ch.splitThrough = 0
 			ch.preDrainSealedAt = nil
 			ch.splitTrackedSegments = nil
+			ch.clearSplitHistoryLocked()
 		}
 		if len(req.SealedSegmentIDs) > 0 {
 			if ch.preDrainSealedAt == nil {
@@ -641,6 +707,16 @@ func (q *ReplicaQueries) hasQueuedSplitRefLocked(ch *queryChannel) bool {
 	return false
 }
 
+func (ch *queryChannel) clearSplitHistoryLocked() {
+	ch.splitStartFrom = nil
+	ch.splitStartFromTick = 0
+	ch.splitStartFromIsPrepare = false
+	ch.knownParentFrontier = 0
+	ch.splitHistory = nil
+	ch.splitHistoryStart = 0
+	ch.hasSplitHistory = false
+}
+
 func (q *ReplicaQueries) takeDrainedSplitFollowerLocked(ch *queryChannel) *splitSourceFollower {
 	if ch == nil {
 		return nil
@@ -657,6 +733,7 @@ func (q *ReplicaQueries) takeDrainedSplitFollowerLocked(ch *queryChannel) *split
 	ch.lastParentVC = ""
 	ch.preDrainSealedAt = nil
 	ch.splitTrackedSegments = nil
+	ch.clearSplitHistoryLocked()
 	return toClose
 }
 
@@ -704,18 +781,37 @@ func (q *ReplicaQueries) channelHadSplitHistoryLocked(vc string) bool {
 }
 
 func (q *ReplicaQueries) installSplitTapLocked(ch *queryChannel) (uint64, *splitSourceTap) {
+	_, _, snapThrough, tap := q.installSplitTapWithHistoryLocked(ch, 0, math.MaxUint64, 0)
+	return snapThrough, tap
+}
+
+func (q *ReplicaQueries) installSplitTapWithHistoryLocked(
+	ch *queryChannel,
+	tailStart, dataStartAfter, switchTick uint64,
+) ([]message.ImmutableMessage, bool, uint64, *splitSourceTap) {
 	ch.splitMu.Lock()
 	defer ch.splitMu.Unlock()
+	effSwitch := max(switchTick, ch.latestSwitchTick)
 	snapThrough := ch.splitThrough
-	if ch.latestSwitchTick > 0 && snapThrough > ch.latestSwitchTick {
-		snapThrough = ch.latestSwitchTick
+	if effSwitch > 0 && snapThrough > effSwitch {
+		snapThrough = effSwitch
 	}
 	tap := &splitSourceTap{}
 	if ch.splitTaps == nil {
 		ch.splitTaps = make(map[*splitSourceTap]struct{})
 	}
 	ch.splitTaps[tap] = struct{}{}
-	return snapThrough, tap
+	if dataStartAfter == math.MaxUint64 || !ch.hasSplitHistory || dataStartAfter < ch.splitHistoryStart {
+		return nil, false, snapThrough, tap
+	}
+	var bounded []message.ImmutableMessage
+	for _, m := range ch.splitHistory {
+		ts := m.TimeTick()
+		if ts > tailStart && ts <= snapThrough {
+			bounded = append(bounded, m)
+		}
+	}
+	return bounded, true, snapThrough, tap
 }
 
 func (q *ReplicaQueries) removeSplitTap(vc string, tap *splitSourceTap) {
@@ -802,6 +898,9 @@ func (q *ReplicaQueries) recordSplitFollowerEventLocked(
 	var tick uint64
 	if ev.Message != nil {
 		tick = ev.Message.TimeTick()
+		if ch.hasSplitHistory && (len(ch.splitHistory) == 0 || tick > ch.splitHistory[len(ch.splitHistory)-1].TimeTick()) {
+			ch.splitHistory = append(ch.splitHistory, ev.Message)
+		}
 		for tap := range ch.splitTaps {
 			tap.messages = append(tap.messages, ev.Message)
 		}
@@ -814,9 +913,26 @@ func (q *ReplicaQueries) recordSplitFollowerEventLocked(
 	ch.splitMu.Unlock()
 }
 
+func (ch *queryChannel) selectStartFromLocked(scanStartAfter, dataStartAfter uint64) message.MessageID {
+	if ch.splitStartFrom == nil {
+		return nil
+	}
+	if ch.splitStartFromIsPrepare {
+		if ch.splitStartFromTick <= dataStartAfter {
+			return ch.splitStartFrom
+		}
+		return nil
+	}
+	if ch.splitStartFromTick <= scanStartAfter {
+		return ch.splitStartFrom
+	}
+	return nil
+}
+
 func (q *ReplicaQueries) newManagedSplitFollowerLocked(
 	ch *queryChannel,
 	parentVC, targetVC string,
+	startFrom message.MessageID,
 	scanStartAfter, dataStartAfter, switchTick uint64,
 	seeded map[int64]struct{},
 	rawObserve func(context.Context, walview.VChannelResourceEvent) bool,
@@ -842,6 +958,7 @@ func (q *ReplicaQueries) newManagedSplitFollowerLocked(
 		obs,
 		q.splitSourceScanner,
 		splitSourceFollowerConfig{
+			startFrom:      startFrom,
 			dataStartAfter: dataStartAfter,
 			hasDataFilter:  true,
 			initialTracked: seeded,
@@ -860,17 +977,31 @@ func (q *ReplicaQueries) startSplitSourceFollower(meta *viewpb.QueryViewMeta) {
 }
 
 func (q *ReplicaQueries) startSplitSourceFollowerFrom(meta *viewpb.QueryViewMeta, alreadyThrough uint64) {
-	q.startSplitSourceFollowerInternal(meta, alreadyThrough, nil, false)
+	q.startSplitSourceFollowerInternal(meta, alreadyThrough, nil, nil, 0, false, false)
 }
 
 func (q *ReplicaQueries) startSplitSourceFollowerLocked(meta *viewpb.QueryViewMeta, alreadyThrough uint64, initialTracked map[int64]struct{}) {
-	q.startSplitSourceFollowerInternal(meta, alreadyThrough, initialTracked, true)
+	q.startSplitSourceFollowerInternal(meta, alreadyThrough, initialTracked, nil, 0, false, true)
+}
+
+func (q *ReplicaQueries) startSplitSourceFollowerWithHistoryLocked(
+	meta *viewpb.QueryViewMeta,
+	alreadyThrough uint64,
+	initialTracked map[int64]struct{},
+	seededHistory []message.ImmutableMessage,
+	seededHistoryStart uint64,
+	hasSeededStart bool,
+) {
+	q.startSplitSourceFollowerInternal(meta, alreadyThrough, initialTracked, seededHistory, seededHistoryStart, hasSeededStart, true)
 }
 
 func (q *ReplicaQueries) startSplitSourceFollowerInternal(
 	meta *viewpb.QueryViewMeta,
 	alreadyThrough uint64,
 	initialTracked map[int64]struct{},
+	seededHistory []message.ImmutableMessage,
+	seededHistoryStart uint64,
+	hasSeededStart bool,
 	eventsHeld bool,
 ) {
 	ch, _ := q.active.Get(meta.GetVchannel())
@@ -913,11 +1044,23 @@ func (q *ReplicaQueries) startSplitSourceFollowerInternal(
 		if alreadyThrough < gs && gs > 0 {
 			scanStartAfter = gs - 1
 		}
+		histStart := dataStartAfter
+		if hasSeededStart {
+			histStart = seededHistoryStart
+		}
+		ch.splitHistory = slices.Clone(seededHistory)
+		ch.splitHistoryStart = histStart
+		ch.hasSplitHistory = true
+		if alreadyThrough > ch.splitThrough {
+			ch.splitThrough = alreadyThrough
+		}
+		startFrom := ch.selectStartFromLocked(scanStartAfter, dataStartAfter)
 		seeded := maps.Clone(ch.splitTrackedSegments)
 		toStart = q.newManagedSplitFollowerLocked(
 			ch,
 			ss.GetParentVchannel(),
 			meta.GetVchannel(),
+			startFrom,
 			scanStartAfter,
 			dataStartAfter,
 			switchTick,
@@ -931,6 +1074,69 @@ func (q *ReplicaQueries) startSplitSourceFollowerInternal(
 	if old != nil {
 		old.Close()
 	}
+	if toStart != nil {
+		toStart.start()
+	}
+}
+
+func (q *ReplicaQueries) rebuildFailedSplitFollower(ctx context.Context, ch *queryChannel, follower *splitSourceFollower, vc string) {
+	alreadyThrough := follower.Reached()
+	prevTracked := follower.trackedSnapshot()
+	var parentVC string
+	var gs uint64
+	ch.splitMu.Lock()
+	if ch.splitFollower == follower && ch.splitSource != nil {
+		parentVC = ch.splitSource.GetParentVchannel()
+		gs = ch.splitSource.GetGrowingStartAfterTimetick()
+	}
+	ch.splitMu.Unlock()
+	if parentVC != "" && q.splitSourceScanner == nil && streaming.WAL() != nil {
+		if anchor, err := q.resolveParentSplitAnchor(ctx, funcutil.ToPhysicalChannel(parentVC), parentVC, gs, resource.Resource().ChunkManager() != nil); err == nil {
+			ch.splitMu.Lock()
+			ch.applyParentSplitAnchorLocked(parentVC, anchor)
+			ch.splitMu.Unlock()
+		}
+	}
+	var toStart *splitSourceFollower
+	ch.splitMu.Lock()
+	if ch.splitFollower == follower && ch.splitSource != nil && ch.splitSource.GetParentVchannel() != "" {
+		var rawObserve func(context.Context, walview.VChannelResourceEvent) bool
+		if ch.resources != nil {
+			rawObserve, _ = ch.resources.CurrentObserver()
+		}
+		if len(prevTracked) > 0 {
+			if ch.splitTrackedSegments == nil {
+				ch.splitTrackedSegments = make(map[int64]struct{}, len(prevTracked))
+			}
+			for id := range prevTracked {
+				ch.splitTrackedSegments[id] = struct{}{}
+			}
+		}
+		seeded := maps.Clone(ch.splitTrackedSegments)
+		rebuildSwitch := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+		gs = ch.splitSource.GetGrowingStartAfterTimetick()
+		coveredThrough := max(alreadyThrough, ch.splitThrough)
+		dataStartAfter := max(gs, coveredThrough)
+		scanStartAfter := dataStartAfter
+		if coveredThrough < gs && gs > 0 {
+			scanStartAfter = gs - 1
+		}
+		startFrom := ch.selectStartFromLocked(scanStartAfter, dataStartAfter)
+		toStart = q.newManagedSplitFollowerLocked(
+			ch,
+			ch.splitSource.GetParentVchannel(),
+			vc,
+			startFrom,
+			scanStartAfter,
+			dataStartAfter,
+			rebuildSwitch,
+			seeded,
+			rawObserve,
+			false,
+		)
+		ch.splitFollower = toStart
+	}
+	ch.splitMu.Unlock()
 	if toStart != nil {
 		toStart.start()
 	}
@@ -950,6 +1156,7 @@ func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) e
 	switchTick := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
 	parentVC := ch.lastParentVC
 	hasPostDrain := ch.hasPostDrain
+	knownFrontier := ch.knownParentFrontier
 	ch.splitMu.Unlock()
 
 	if follower == nil {
@@ -984,6 +1191,22 @@ func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) e
 		}
 	}
 	if switchTick == 0 {
+		// Gate Prewarming readiness on the follower opening cleanly and catching up
+		// to parentPC's known/live frontier so DataCoord enters Switching only once
+		// T1/T2 followers are tailing parentPC's WAB.
+		targetTick := knownFrontier
+		if q.splitSourceScanner == nil && streaming.WAL() != nil {
+			if ds := follower.DataStartAfter(); ds < math.MaxUint64 && ds+1 > targetTick {
+				targetTick = ds + 1
+			}
+		}
+		if err := follower.WaitReached(ctx, targetTick); err != nil {
+			if ctx.Err() == nil {
+				q.rebuildFailedSplitFollower(ctx, ch, follower, vc)
+				return errors.Mark(err, nodescheduler.ErrDelay)
+			}
+			return err
+		}
 		return nil
 	}
 	if err := follower.WaitSwitch(ctx); err != nil {
@@ -991,48 +1214,8 @@ func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) e
 		// from the retained splitSource metadata on the next retry instead of
 		// returning a permanently cached error.
 		if ctx.Err() == nil {
-			alreadyThrough := follower.Reached()
-			prevTracked := follower.trackedSnapshot()
-			var toStart *splitSourceFollower
-			ch.splitMu.Lock()
-			if ch.splitFollower == follower && ch.splitSource != nil && ch.splitSource.GetParentVchannel() != "" {
-				var rawObserve func(context.Context, walview.VChannelResourceEvent) bool
-				if ch.resources != nil {
-					rawObserve, _ = ch.resources.CurrentObserver()
-				}
-				if len(prevTracked) > 0 {
-					if ch.splitTrackedSegments == nil {
-						ch.splitTrackedSegments = make(map[int64]struct{}, len(prevTracked))
-					}
-					for id := range prevTracked {
-						ch.splitTrackedSegments[id] = struct{}{}
-					}
-				}
-				seeded := maps.Clone(ch.splitTrackedSegments)
-				rebuildSwitch := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
-				gs := ch.splitSource.GetGrowingStartAfterTimetick()
-				dataStartAfter := max(gs, alreadyThrough)
-				scanStartAfter := dataStartAfter
-				if alreadyThrough < gs && gs > 0 {
-					scanStartAfter = gs - 1
-				}
-				toStart = q.newManagedSplitFollowerLocked(
-					ch,
-					ch.splitSource.GetParentVchannel(),
-					vc,
-					scanStartAfter,
-					dataStartAfter,
-					rebuildSwitch,
-					seeded,
-					rawObserve,
-					false,
-				)
-				ch.splitFollower = toStart
-			}
-			ch.splitMu.Unlock()
-			if toStart != nil {
-				toStart.start()
-			}
+			q.rebuildFailedSplitFollower(ctx, ch, follower, vc)
+			return errors.Mark(err, nodescheduler.ErrDelay)
 		}
 		return err
 	}
@@ -1198,9 +1381,94 @@ func (q *ReplicaQueries) syncSplitSourceSealsForTarget(
 	return nil
 }
 
+type splitSourceAnchor struct {
+	startFrom       message.MessageID
+	startFromTick   uint64
+	isPrepare       bool
+	checkpointTick  uint64
+	knownParentTick uint64
+}
+
+func (ch *queryChannel) applyParentSplitAnchorLocked(parentVC string, anchor splitSourceAnchor) {
+	if ch.lastParentVC != "" && ch.lastParentVC != parentVC {
+		return
+	}
+	if anchor.knownParentTick > ch.knownParentFrontier {
+		ch.knownParentFrontier = anchor.knownParentTick
+	}
+	if anchor.startFrom != nil && (ch.splitStartFrom == nil || anchor.startFromTick >= ch.splitStartFromTick) {
+		ch.splitStartFrom = anchor.startFrom
+		ch.splitStartFromTick = anchor.startFromTick
+		ch.splitStartFromIsPrepare = anchor.isPrepare
+	}
+}
+
+func (q *ReplicaQueries) resolveParentSplitAnchor(
+	ctx context.Context,
+	parentPC, parentVC string,
+	gs uint64,
+	canAdvanceToCP bool,
+) (splitSourceAnchor, error) {
+	var anchor splitSourceAnchor
+	anchor.knownParentTick = gs
+	r := resource.Resource()
+	if r == nil || r.StreamingNodeCatalog() == nil {
+		return anchor, nil
+	}
+	cat := r.StreamingNodeCatalog()
+	// Read ConsumeCheckpoint and VChannelBase strictly BEFORE ListSegmentAssignment
+	// and WALSummary so every CreateSegment, Insert L1 pack, Flush, and Delete at
+	// <= parentCP.TimeTick is guaranteed to be present in the subsequent catalog
+	// and summary snapshots.
+	parentCP, err := cat.GetConsumeCheckpoint(ctx, parentPC)
+	if err != nil {
+		return anchor, err
+	}
+	parentBase, err := cat.GetVChannelBase(ctx, parentPC, parentVC)
+	if err != nil {
+		return anchor, err
+	}
+
+	prepareTick := parentBase.GetSplit().GetPrepareTimeTick()
+	anchor.knownParentTick = max(anchor.knownParentTick, parentBase.GetCheckpointTimeTick(), prepareTick)
+	var prepareMsgID message.MessageID
+	if raw := parentBase.GetSplit().GetPrepareLastConfirmedMessageId(); raw != nil {
+		if id, uerr := message.UnmarshalMessageID(raw); uerr == nil {
+			prepareMsgID = id
+		}
+	}
+
+	var cpMsgID message.MessageID
+	var cpTick uint64
+	if parentCP != nil &&
+		parentCP.GetRecoveryMagic() == streamingpb.RecoveryMagicRecoveryStorageV2 &&
+		parentCP.GetTimeTick() > 0 &&
+		parentCP.GetMessageId() != nil {
+		if id, uerr := message.UnmarshalMessageID(parentCP.GetMessageId()); uerr == nil && id != nil {
+			cpMsgID = id
+			cpTick = parentCP.GetTimeTick()
+			anchor.knownParentTick = max(anchor.knownParentTick, cpTick)
+		}
+	}
+
+	if canAdvanceToCP && cpMsgID != nil && cpTick >= prepareTick {
+		anchor.startFrom = cpMsgID
+		anchor.startFromTick = cpTick
+		anchor.isPrepare = false
+		anchor.checkpointTick = cpTick
+	} else if prepareMsgID != nil && (gs == 0 || prepareTick <= gs) {
+		anchor.startFrom = prepareMsgID
+		anchor.startFromTick = prepareTick
+		anchor.isPrepare = true
+	}
+	return anchor, nil
+}
+
 type splitParentCapture struct {
 	parentPC          string
 	parentVC          string
+	startFrom         message.MessageID
+	checkpointTick    uint64
 	parentStartAfter  uint64
 	parentEnd         uint64
 	switchTick        uint64
@@ -1327,10 +1595,13 @@ func (p *splitParentCapture) finalizeLiveParentTail(
 	if !p.hasUnsealedParent {
 		p.summary = nil
 		p.parentEnd = 0
-	} else if p.summary != nil && liveSplitThrough > 0 {
-		p.parentEnd = liveSplitThrough
-		if p.switchTick > 0 && p.parentEnd > p.switchTick {
-			p.parentEnd = p.switchTick
+	} else if p.summary != nil {
+		end := max(liveSplitThrough, p.checkpointTick)
+		if end > 0 {
+			p.parentEnd = max(p.parentEnd, end)
+			if p.switchTick > 0 && p.parentEnd > p.switchTick {
+				p.parentEnd = p.switchTick
+			}
 		}
 	}
 	return nil
@@ -1345,12 +1616,22 @@ func (q *ReplicaQueries) readSplitParentTail(
 	parentPC, parentVC, targetVC string,
 	startAfter, switchTick uint64,
 ) ([]message.ImmutableMessage, error) {
-	return q.readSplitParentTailWithTracked(ctx, parentPC, parentVC, targetVC, startAfter, switchTick, nil)
+	return q.readSplitParentTailWithAnchor(ctx, parentPC, parentVC, targetVC, nil, startAfter, switchTick, nil)
 }
 
 func (q *ReplicaQueries) readSplitParentTailWithTracked(
 	ctx context.Context,
 	parentPC, parentVC, targetVC string,
+	startAfter, switchTick uint64,
+	initialTracked map[int64]struct{},
+) ([]message.ImmutableMessage, error) {
+	return q.readSplitParentTailWithAnchor(ctx, parentPC, parentVC, targetVC, nil, startAfter, switchTick, initialTracked)
+}
+
+func (q *ReplicaQueries) readSplitParentTailWithAnchor(
+	ctx context.Context,
+	parentPC, parentVC, targetVC string,
+	startFrom message.MessageID,
 	startAfter, switchTick uint64,
 	initialTracked map[int64]struct{},
 ) ([]message.ImmutableMessage, error) {
@@ -1409,7 +1690,7 @@ func (q *ReplicaQueries) readSplitParentTailWithTracked(
 	if q.splitSourceScanner != nil {
 		scanner, err = q.splitSourceScanner(scanCtx, parentPC, parentVC, startAfter, handle)
 	} else {
-		scanner, err = openDefaultSplitSourceScanner(scanCtx, parentPC, parentVC, startAfter, handle, func() {
+		scanner, err = openDefaultSplitSourceScanner(scanCtx, parentPC, parentVC, startFrom, startAfter, handle, func() {
 			finish(merr.WrapErrServiceUnavailableMsg("split parent tail scanner for %s closed before reaching switch tick", parentVC))
 		})
 	}
@@ -1458,14 +1739,13 @@ func (q *ReplicaQueries) readParentSummary(
 	}
 	parentSummary := snap.QuerySnapshots(store, []string{parentVC})[parentVC]
 	parentEnd := parentSummary.EndTimeTick()
+	if parentTailThrough > parentEnd {
+		parentEnd = parentTailThrough
+	}
 	if switchTick > 0 {
-		if parentTailThrough >= switchTick {
-			parentEnd = switchTick
-		} else if switchTick < parentEnd {
+		if parentTailThrough >= switchTick || parentEnd > switchTick {
 			parentEnd = switchTick
 		}
-	} else if parentTailThrough > 0 {
-		parentEnd = parentTailThrough
 	}
 	return parentSummary, parentEnd, nil
 }
@@ -1496,6 +1776,12 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		return nil, nil
 	}
 	parentPC := funcutil.ToPhysicalChannel(parentVC)
+	gs := ss.GetGrowingStartAfterTimetick()
+	canAdvanceToCP := scope != captureGrowing || resource.Resource().ChunkManager() != nil
+	anchor, err := q.resolveParentSplitAnchor(ctx, parentPC, parentVC, gs, canAdvanceToCP)
+	if err != nil {
+		return nil, err
+	}
 	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, parentPC)
 	if err != nil {
 		return nil, err
@@ -1504,6 +1790,11 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 	var preDrainSealedAt map[int64]qviews.DataVersion
 	var knownSwitchTick uint64
 	var followerBeforeSwitch bool
+	var hasHistory bool
+	var historyStart uint64
+	var historyThrough uint64
+	var historyReachedSwitch bool
+	var cachedHistory []message.ImmutableMessage
 	if ch != nil {
 		ch.splitMu.Lock()
 		if len(ch.preDrainSealedAt) > 0 {
@@ -1516,6 +1807,15 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		if effSwitch > 0 && ch.splitFollower != nil && ch.splitThrough < effSwitch {
 			followerBeforeSwitch = true
 		}
+		if ch.lastParentVC == "" || ch.lastParentVC == parentVC {
+			hasHistory = ch.hasSplitHistory
+			historyStart = ch.splitHistoryStart
+			historyThrough = ch.splitThrough
+			historyReachedSwitch = ch.switchReached
+			if hasHistory && !startFollower {
+				cachedHistory = slices.Clone(ch.splitHistory)
+			}
+		}
 		ch.splitMu.Unlock()
 	}
 
@@ -1525,6 +1825,9 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 	minParentCheckpoint := uint64(math.MaxUint64)
 	trackedSegments := make(map[int64]struct{})
 	for _, s := range assignments {
+		if s.Vchannel == parentVC {
+			anchor.knownParentTick = max(anchor.knownParentTick, s.GetCheckpointTimeTick(), s.GetStat().GetCreateSegmentTimeTick())
+		}
 		if s.Vchannel != parentVC || s.GetSplitTargetVchannel() != meta.GetVchannel() {
 			continue
 		}
@@ -1558,20 +1861,40 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		segments[cloned.SegmentId] = cloned
 	}
 
-	gs := ss.GetGrowingStartAfterTimetick()
 	dataStartAfter := gs
 	if minParentCheckpoint < math.MaxUint64 && (dataStartAfter == 0 || minParentCheckpoint < dataStartAfter) {
 		dataStartAfter = minParentCheckpoint
 	}
+	if anchor.checkpointTick > dataStartAfter {
+		dataStartAfter = anchor.checkpointTick
+	}
 	tailStart := dataStartAfter
-	if gs > 0 && tailStart == gs {
+	if gs > 0 && tailStart == gs && anchor.checkpointTick < gs {
 		tailStart = gs - 1
+	}
+	var scanAnchor message.MessageID
+	if anchor.startFrom != nil {
+		if anchor.isPrepare && anchor.startFromTick <= dataStartAfter {
+			scanAnchor = anchor.startFrom
+		} else if !anchor.isPrepare && anchor.startFromTick <= tailStart {
+			scanAnchor = anchor.startFrom
+		}
+	}
+
+	if ch != nil {
+		ch.splitMu.Lock()
+		ch.applyParentSplitAnchorLocked(parentVC, anchor)
+		ch.splitMu.Unlock()
 	}
 
 	switchTick := max(ss.GetSwitchTimetick(), knownSwitchTick)
-	useLiveParentTap := !startFollower && (switchTick == 0 || (scope == captureGrowing && followerBeforeSwitch))
+	followerCoveredSwitch := hasHistory && dataStartAfter >= historyStart && switchTick > 0 && (historyThrough >= switchTick || historyReachedSwitch)
+	useLiveParentTap := !startFollower && (switchTick == 0 || followerCoveredSwitch || (scope == captureGrowing && (followerBeforeSwitch || (hasHistory && dataStartAfter >= historyStart))))
 	var parentTail []message.ImmutableMessage
 	var parentTailThrough uint64
+	if switchTick == 0 && anchor.checkpointTick > 0 {
+		parentTailThrough = anchor.checkpointTick
+	}
 	if switchTick > 0 && !useLiveParentTap {
 		// GrowingTransformStartAfterTimeTick caps W_S at min(queryObservedTimeTick,
 		// createSegmentTimeTick) over pending L1 segments, so an unpersisted
@@ -1581,15 +1904,31 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		// CreateSegment at TimeTick == GrowingStartAfterTimetick, while filtering
 		// non-CreateSegment records at <= dataStartAfter to avoid replaying
 		// already-persisted data or deletes.
-		if tailStart < switchTick {
-			tail, err := q.readSplitParentTailWithTracked(ctx, parentPC, parentVC, meta.GetVchannel(), tailStart, switchTick, trackedSegments)
+		scanStart := tailStart
+		var histPrefix []message.ImmutableMessage
+		if !startFollower && hasHistory && dataStartAfter >= historyStart && historyThrough > scanStart {
+			cappedThrough := min(historyThrough, switchTick)
+			for _, m := range cachedHistory {
+				ts := m.TimeTick()
+				if ts > scanStart && ts <= cappedThrough {
+					histPrefix = append(histPrefix, m)
+					if m.MessageType() == message.MessageTypeCreateSegment {
+						trackedSegments[message.MustAsImmutableCreateSegmentMessageV2(m).Header().GetSegmentId()] = struct{}{}
+					}
+				}
+			}
+			scanStart = cappedThrough
+		}
+		if scanStart < switchTick {
+			tail, err := q.readSplitParentTailWithAnchor(ctx, parentPC, parentVC, meta.GetVchannel(), scanAnchor, scanStart, switchTick, trackedSegments)
 			if err != nil {
 				return nil, err
 			}
-			if tail != nil || q.splitSourceScanner != nil || streaming.WAL() != nil {
-				if len(tail) > 0 && (tailStart < dataStartAfter || tailStart < gs) {
-					filtered := tail[:0]
-					for _, msg := range tail {
+			if len(histPrefix) > 0 || tail != nil || q.splitSourceScanner != nil || streaming.WAL() != nil {
+				combined := append(histPrefix, tail...)
+				if len(combined) > 0 && (tailStart < dataStartAfter || tailStart < gs) {
+					filtered := combined[:0]
+					for _, msg := range combined {
 						if msg.TimeTick() <= dataStartAfter && msg.MessageType() != message.MessageTypeCreateSegment {
 							continue
 						}
@@ -1599,9 +1938,9 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 						}
 						filtered = append(filtered, msg)
 					}
-					tail = filtered
+					combined = filtered
 				}
-				parentTail = tail
+				parentTail = combined
 				parentTailThrough = switchTick
 				for _, msg := range parentTail {
 					if msg.MessageType() == message.MessageTypeCreateSegment {
@@ -1646,6 +1985,8 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		return &splitParentCapture{
 			parentPC:            parentPC,
 			parentVC:            parentVC,
+			startFrom:           scanAnchor,
+			checkpointTick:      anchor.checkpointTick,
 			switchTick:          switchTick,
 			needLiveParentTail:  true,
 			hasUnsealedParent:   hasUnsealedParent,
@@ -1666,6 +2007,8 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 		return &splitParentCapture{
 			parentPC:          parentPC,
 			parentVC:          parentVC,
+			startFrom:         scanAnchor,
+			checkpointTick:    anchor.checkpointTick,
 			switchTick:        switchTick,
 			parentTail:        parentTail,
 			parentTailThrough: parentTailThrough,
@@ -1683,7 +2026,7 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 	var parentSummary *walsummary.QuerySnapshot
 	var parentEnd uint64
 	if hasUnsealedParent {
-		parentSummary, parentEnd, err = q.readParentSummary(ctx, parentPC, parentVC, switchTick, parentTailThrough)
+		parentSummary, parentEnd, err = q.readParentSummary(ctx, parentPC, parentVC, switchTick, max(parentTailThrough, anchor.checkpointTick))
 		if err != nil {
 			return nil, err
 		}
@@ -1691,6 +2034,9 @@ func (q *ReplicaQueries) captureSplitParentForMode(
 	return &splitParentCapture{
 		parentPC:          parentPC,
 		parentVC:          parentVC,
+		startFrom:         scanAnchor,
+		checkpointTick:    anchor.checkpointTick,
+		dataStartAfter:    dataStartAfter,
 		parentStartAfter:  parentStartAfter,
 		parentEnd:         parentEnd,
 		switchTick:        switchTick,
