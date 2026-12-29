@@ -489,6 +489,10 @@ func ValidateImportSourceRequest(options Options) error {
 	for _, option := range options {
 		// GetKey tolerates nil entries; the common validator rejects them below.
 		switch option.GetKey() {
+		case AutoCommitKey:
+			if err := ValidateAutoCommit(option.GetValue()); err != nil {
+				return err
+			}
 		case "source_partition_name":
 			return merr.WrapErrImportFailedMsg("source_partition_name is not supported; snapshot import reads all source partitions")
 		case SnapshotSourceURI, SnapshotLayout:
@@ -586,6 +590,16 @@ func GetEZK(options Options) (string, error) {
 		return "", nil
 	}
 	return ezk, nil
+}
+
+// ValidateAutoCommit checks explicit values on new import requests.
+func ValidateAutoCommit(value string) error {
+	switch strings.ToLower(value) {
+	case "true", "false":
+		return nil
+	default:
+		return merr.WrapErrParameterInvalidMsg("options.%s must be one of %q or %q", AutoCommitKey, "true", "false")
+	}
 }
 
 // IsAutoCommit parses the auto_commit option. Defaults to true if absent.

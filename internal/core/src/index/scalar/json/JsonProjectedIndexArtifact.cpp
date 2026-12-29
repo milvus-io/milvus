@@ -47,12 +47,14 @@ JsonProjectedIndexArtifact::JsonProjectedIndexArtifact(
     int64_t row_count,
     std::vector<size_t> non_exist_offsets,
     bool emit_legacy_non_exist_sidecar,
-    std::optional<JsonPresentEmptyOffsets> present_empty_offsets)
+    std::optional<JsonPresentEmptyOffsets> present_empty_offsets,
+    ValidityVersion validity_version)
     : inner_(std::move(inner)),
       spec_(std::move(json_path), cast_type, row_count),
       non_exist_offsets_(std::move(non_exist_offsets)),
       emit_legacy_non_exist_sidecar_(emit_legacy_non_exist_sidecar),
-      present_empty_offsets_(std::move(present_empty_offsets)) {
+      present_empty_offsets_(std::move(present_empty_offsets)),
+      validity_version_(validity_version) {
     AssertInfo(inner_ != nullptr,
                "typed JSON projection artifact requires an inner artifact");
     spec_.ValidateNonExistOffsets(non_exist_offsets_);
@@ -83,6 +85,10 @@ JsonProjectedIndexArtifact::SerializeImpl(Output& sink) const {
     inner_->Serialize(sink);
 
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
+        // V1 certifies projection validity and, for arrays, On-Demand key lookup.
+        if (validity_version_ == ValidityVersion::V1) {
+            sink.PutMeta(JSON_PROJECTION_VALIDITY_VERSION, nlohmann::json(1));
+        }
         const auto has_non_exist = !non_exist_offsets_.empty();
         sink.PutMeta(std::string(kHasNonExistMeta),
                      nlohmann::json(has_non_exist));

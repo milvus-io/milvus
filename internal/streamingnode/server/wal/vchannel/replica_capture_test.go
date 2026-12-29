@@ -16,6 +16,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -333,5 +335,38 @@ func TestReplicaCaptureCancellation(t *testing.T) {
 				require.EqualValues(t, 40, floor)
 			})
 		})
+	}
+}
+
+func TestReplicaCaptureUnpersistedSegmentBeforeSchemaCheckpoint(t *testing.T) {
+	source := mockReplicaCaptureSource(t)
+	// The DDL at 30 is durable. The assignment at 21 is still missing and
+	// the only known live segment would otherwise suppress inserts through 40.
+	known := replicaTestSegment(2, 10, 0)
+	known.CheckpointTimeTick = 40
+	source.segments = []*streamingpb.SegmentAssignmentMeta{known}
+	create := message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 1, SchemaVersion: 1}).
+		WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(21).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(21))
+	rows := []message.ImmutableMessage{replicaInsert(22, 1), replicaInsert(29, 1), replicaTxn(t), replicaInsert(41, 1)}
+	b := replica.NewBuffer(10)
+	defer b.Close()
+	b.Observe(append([]message.ImmutableMessage{create}, rows...), 41)
+	q := NewReplicaQueries(t.Context(), "p", b, 41)
+	defer q.Close()
+	for _, scope := range []captureScope{captureMetadata, captureGrowing} {
+		got := <-startScopedCapture(t.Context(), q, "v1", 1, scope)
+		require.NoError(t, got.err)
+		require.Len(t, got.view.SegmentSnapshot.Segments, 2)
+		for _, seg := range got.view.SegmentSnapshot.Segments {
+			if seg.SegmentID == 1 {
+				require.Equal(t, rows, seg.Data.InsertMessages)
+				require.EqualValues(t, 21, seg.Assignment.GetStat().GetCreateSegmentTimeTick())
+			} else {
+				require.EqualValues(t, 2, seg.SegmentID)
+				require.Empty(t, seg.Data.InsertMessages)
+			}
+		}
 	}
 }

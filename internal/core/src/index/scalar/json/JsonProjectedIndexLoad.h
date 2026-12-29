@@ -126,6 +126,14 @@ LoadJsonExists(bool use_async,
 bool
 IsJsonArrayProjection(const Config& params);
 
+// Only persisted evidence counts. Legacy V1/V2 sources have no packed metadata.
+bool
+HasIncompatibleJsonProjectionValidity(std::string_view requested_family,
+                                      std::string_view resolved_family,
+                                      const Config& params,
+                                      const nlohmann::json* packed_metadata,
+                                      bool has_valid_bitset);
+
 /**
  * @brief Adjust inner capabilities using the verified completeness annotation.
  */

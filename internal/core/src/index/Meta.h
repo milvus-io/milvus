@@ -48,6 +48,8 @@ constexpr const char* BITMAP_INDEX_LENGTH = "bitmap_index_length";
 constexpr const char* BITMAP_INDEX_NUM_ROWS = "bitmap_index_num_rows";
 constexpr const char* BITMAP_INDEX_VALID_BITSET = "valid_bitset";
 
+constexpr const char* JSON_PROJECTION_VALIDITY_VERSION =
+    "json_projection_validity_version";
 constexpr const char* INDEX_TYPE = "index_type";
 constexpr const char* METRIC_TYPE = "metric_type";
 constexpr const char* EMB_LIST = "embedding_list";

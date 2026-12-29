@@ -533,6 +533,18 @@ func TestMinioMultipartCopyWaitsBeforeAbort(t *testing.T) {
 }
 
 func TestRetryMultipartCopyError(t *testing.T) {
+	// A response header timeout from the HTTP transport: it matches
+	// context.DeadlineExceeded through errors.Is, but the caller's context is
+	// still alive.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	timeoutClient := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
+	_, transportTimeout := timeoutClient.Get(srv.URL) //nolint:bodyclose // the request fails, there is no body
+	require.ErrorIs(t, transportTimeout, context.DeadlineExceeded)
+	require.True(t, objectstorage.IsTransportTimeout(transportTimeout))
+
 	for _, tc := range []struct {
 		name  string
 		err   error
@@ -541,6 +553,8 @@ func TestRetryMultipartCopyError(t *testing.T) {
 		{"canceled", context.Canceled, false},
 		{"deadline", context.DeadlineExceeded, false},
 		{"wrapped_cancel", merr.Wrap(context.Canceled, "copy"), false},
+		{"transport_timeout", transportTimeout, true},
+		{"wrapped_transport_timeout", merr.Wrap(transportTimeout, "copy"), true},
 		{"network", io.ErrUnexpectedEOF, true},
 		{"empty_etag", merr.WrapErrIoFailedMsg("empty ETag"), true},
 		{"permission", minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}, false},

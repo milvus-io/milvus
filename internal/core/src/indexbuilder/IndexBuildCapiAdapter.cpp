@@ -136,10 +136,10 @@ ConfigureManifestContext(
 
     auto properties = MakeInternalProperties(storage_config);
     if (!info.external_source().empty()) {
-        InjectExternalSpecProperties(*properties,
-                                     info.collectionid(),
-                                     info.external_source(),
-                                     info.external_spec());
+        InjectExternalSpecPropertiesForReader(*properties,
+                                              info.collectionid(),
+                                              info.external_source(),
+                                              info.external_spec());
     }
     SetReadBatchBytes(*properties, info.read_batch_bytes());
     context.set_loon_ffi_properties(std::move(properties));

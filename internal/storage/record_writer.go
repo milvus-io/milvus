@@ -505,7 +505,7 @@ func newPackedRecordBatchWriter(
 	}
 	writer, err := packed.NewFFIPackedWriter(basePath, arrowSchema, columnGroups, storageConfig, storagePluginContext, extraProperties)
 	if err != nil {
-		return nil, merr.WrapErrStorage(err, "can not new packed record writer")
+		return nil, merr.Wrap(err, "can not new packed record writer")
 	}
 	columnGroupUncompressed := make(map[typeutil.UniqueID]uint64)
 	columnGroupCompressed := make(map[typeutil.UniqueID]uint64)
@@ -740,7 +740,7 @@ func NewPackedTextBatchWriter(
 
 	writer, err := packed.NewFFISegmentWriter(arrowSchema, config, storageConfig, storagePluginContext)
 	if err != nil {
-		return nil, merr.WrapErrStorage(err, "can not new segment writer")
+		return nil, merr.Wrap(err, "can not new segment writer")
 	}
 
 	columnGroupUncompressed := make(map[typeutil.UniqueID]uint64)

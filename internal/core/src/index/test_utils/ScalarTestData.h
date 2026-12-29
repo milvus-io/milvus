@@ -175,7 +175,7 @@ ScalarTestHasNulls(const ScalarTestData<T>& data) {
     if constexpr (std::is_same_v<T, JsonProjectedString>) {
         return std::any_of(
             data.values.begin(), data.values.end(), [](const auto& value) {
-                return value.state == JsonProjectedStringState::FieldNull;
+                return value.state != JsonProjectedStringState::Value;
             });
     }
     return data.validity.count() != data.values.size();

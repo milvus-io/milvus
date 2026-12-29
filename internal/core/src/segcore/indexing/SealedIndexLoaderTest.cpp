@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/Consts.h"
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/LoadResource.h"
@@ -31,6 +32,7 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "nlohmann/json.hpp"
 #include "segcore/Types.h"
@@ -350,6 +352,81 @@ TEST_F(SealedIndexLoaderTest, MarisaCreatesIndexBeforeLoadingRequestStorage) {
         EXPECT_TRUE(hits[1]);
         EXPECT_TRUE(hits[2]);
     }
+}
+
+// Only a persisted integer version of 1 proves compatibility, regardless of request parameters.
+TEST(JsonProjectionValidityTest, OnlyVersionOneIsCompatible) {
+    using namespace index::families;
+    struct Case {
+        std::string_view requested;
+        std::string_view resolved;
+    };
+    for (const auto& [requested, resolved] : {Case{kInverted, kInverted},
+                                              Case{kSort, kSort},
+                                              Case{kHybrid, kInverted},
+                                              Case{kHybrid, kSort},
+                                              Case{kHybrid, kBitmap},
+                                              Case{kNgram, kNgram}}) {
+        SCOPED_TRACE(::testing::Message() << requested << "/" << resolved);
+        const Config params{
+            {"field_type", DataType::JSON},
+            {JSON_CAST_TYPE, requested == kNgram ? "VARCHAR" : "ARRAY_DOUBLE"},
+            {index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+        auto is_incompatible = [&](const nlohmann::json* metadata) {
+            return index::HasIncompatibleJsonProjectionValidity(
+                requested, resolved, params, metadata, resolved == kBitmap);
+        };
+        EXPECT_TRUE(is_incompatible(nullptr));
+        auto metadata = nlohmann::json::object();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        auto& version = metadata[index::JSON_PROJECTION_VALIDITY_VERSION];
+        version = 1;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 1u;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 2;
+        EXPECT_TRUE(is_incompatible(&metadata));
+        version = std::numeric_limits<uint64_t>::max();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        for (const auto& invalid :
+             nlohmann::json::array({nullptr, true, "1", 1.0, 0, 0u, -1})) {
+            version = invalid;
+            EXPECT_THROW(is_incompatible(&metadata), SegcoreError);
+        }
+    }
+}
+
+// A missing BITMAP validity entry disqualifies even V1 and must not hide malformed metadata.
+TEST(JsonProjectionValidityTest, ArrayBitmapRequiresExplicitValidity) {
+    using namespace index::families;
+    const Config params{{"field_type", DataType::JSON},
+                        {JSON_CAST_TYPE, "ARRAY_DOUBLE"}};
+    nlohmann::json metadata{{index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+    EXPECT_TRUE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, &metadata, false));
+    metadata[index::JSON_PROJECTION_VALIDITY_VERSION] = "1";
+    EXPECT_THROW(index::HasIncompatibleJsonProjectionValidity(
+                     kHybrid, kBitmap, params, &metadata, false),
+                 SegcoreError);
+}
+
+// Scalar JSON predicates and native fields do not require the array lookup marker.
+TEST(JsonProjectionValidityTest, UnaffectedProjectionsRemainEligible) {
+    using namespace index::families;
+    Config params{{"field_type", DataType::JSON}, {JSON_CAST_TYPE, "DOUBLE"}};
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kInverted, kInverted, params, nullptr, false));
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kSort, kSort, params, nullptr, false));
+    params[JSON_CAST_TYPE] = "VARCHAR";
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
+    params["field_type"] = DataType::ARRAY;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
+    params["field_type"] = DataType::VARCHAR;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kNgram, kNgram, params, nullptr, false));
 }
 
 TEST_F(SealedIndexLoaderTest, PackedScalarLoadRequiresActualFileMetadata) {

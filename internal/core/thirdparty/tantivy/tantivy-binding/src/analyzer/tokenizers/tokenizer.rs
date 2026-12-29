@@ -4,6 +4,9 @@ use serde_json as json;
 use tantivy::tokenizer::*;
 use tantivy::tokenizer::{TextAnalyzer, TextAnalyzerBuilder};
 
+use super::kiwi_tokenizer::KiwiTokenizer;
+use super::morphology::MorphTokenizer;
+use super::sudachi_tokenizer::SudachiTokenizer;
 use super::{
     CharGroupTokenizer, IcuTokenizer, JiebaTokenizer, LangIdentTokenizer, LinderaTokenizer,
     StandardTokenizer, ThaiTokenizer,
@@ -156,11 +159,27 @@ pub fn get_builder_with_tokenizer(
         params_map = Some(m);
     }
 
+    if matches!(name, "lindera" | "sudachi" | "kiwi")
+        && params_map.is_some_and(|params| params.contains_key("on_error"))
+    {
+        return Err(TantivyBindingError::InvalidArgument(
+            "set function.analyzer.on_error in milvus.yaml, not in tokenizer parameters".into(),
+        ));
+    }
+
     match name {
         "standard" => standard_builder_with_params(params_map),
         "whitespace" => Ok(whitespace_builder()),
         "jieba" => jieba_builder(params_map, helper),
         "lindera" => lindera_builder(params_map, helper),
+        "sudachi" => {
+            let tokenizer = SudachiTokenizer::from_json(params_map, helper)?;
+            Ok(TextAnalyzer::builder(MorphTokenizer(tokenizer)).dynamic())
+        }
+        "kiwi" => {
+            let tokenizer = KiwiTokenizer::from_json(params_map, helper)?;
+            Ok(TextAnalyzer::builder(MorphTokenizer(tokenizer)).dynamic())
+        }
         "char_group" => char_group_builder(params_map),
         "icu" => icu_builder(params_map),
         "thai" => thai_builder(params_map),

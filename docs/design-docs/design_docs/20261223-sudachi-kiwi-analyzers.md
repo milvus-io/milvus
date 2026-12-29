@@ -1,0 +1,319 @@
+# MEP: Sudachi and Kiwi tokenizers for Milvus
+
+- **Created:** 2026-12-23
+- **Status:** Draft
+- **Component:** Text analysis, BM25, text indexes
+- **Tracking issue:** [milvus-io/milvus#57360](https://github.com/milvus-io/milvus/issues/57360)
+
+## Summary
+
+Add two opt-in tokenizers to the existing analyzer JSON. Sudachi.rs provides
+Japanese segmentation and normalization. Kiwi provides Korean morphological
+analysis. Both work behind the existing analyzer ABI. There is no new RPC,
+schema field, index format, service, or automatic language selector.
+
+## Motivation
+
+A dictionary's best segmentation for indexing an entity can differ from the
+best one for finding its components. Japanese queries for a verb should find
+inflected forms. Korean queries should be able to omit particles without
+discarding a meaning-bearing prefix. Existing configurations must continue to
+produce the tokens on which their indexes depend.
+
+## Public interfaces
+
+### Runtime error policy
+
+Set `function.analyzer.on_error` in `milvus.yaml` for Lindera, Sudachi
+and Kiwi. It applies to every analyzer in the process, including existing
+index writers and query analyzers. The default `panic` unwraps an analysis
+error, preserving Lindera's behavior. A panic can terminate a worker or
+abort the process at the native C boundary. To return an empty stream on
+runtime tokenization failure, use the following setting.
+
+```yaml
+function:
+  analyzer:
+    on_error: empty
+```
+
+Only `panic` and `empty` are supported. The native runtime rejects an
+invalid setting at initialization. A rejected refresh keeps the previous
+policy. Once a process receives a valid update, existing analyzers read
+the new value on their next input. An in-flight value keeps its original
+policy across all chunks. Use the same setting on all participating nodes.
+The policy lives outside the collection schema. Per-tokenizer `on_error`
+parameters are rejected.
+
+With `empty`, a segmentation error, a Lindera tokenizer filter failure,
+or a caught Rust panic logs a diagnostic and yields zero tokens for that
+entire input. A failure in any chunk discards all earlier tokens and stops
+processing that value. A failed query contributes no terms. The failed
+field value or array element contributes no terms to the index or BM25,
+while the row and other elements remain available. Successful writes may
+therefore miss terms until the text is processed again.
+
+Configuration, dictionary loading and model initialization errors still
+reject construction. This setting covers runtime tokenization only.
+It cannot recover from process aborts or native crashes. The gRPC tokenizer
+retains its own `default_tokens` fallback.
+
+### Sudachi options
+
+The tokenizer string `"sudachi"` keeps the original defaults. For text that
+combines floor areas and prices, use the same settings for indexing and queries.
+
+```json
+{
+  "tokenizer": {
+    "type": "sudachi",
+    "mode": "A",
+    "input_normalization": "default",
+    "nfkc_exclude": ["㎡", "℃", "℉"],
+    "form": "normalized",
+    "filter_pos": true,
+    "stop_tags": ["接頭辞"],
+    "join_numeric": true,
+    "normalize_numeric": true,
+    "join_katakana": true
+  }
+}
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `mode` | `A` | Segmentation granularity. With Core 20261015, 選挙管理委員会 yields 選挙 / 管理 / 委員 / 会 in A, 選挙 / 管理 / 委員会 in B, and one term in C. |
+| `input_normalization` | `default` | Use the pinned input plugins, including lowercasing and compatibility folding. `width_only` folds full-width ASCII, ideographic space and half-width Japanese punctuation and kana, including voiced pairs. `none` skips the input plugins. |
+| `nfkc_exclude` | `[]` | Protect individual Unicode characters during input folding, including from a multi-character rewrite that would cross one. A nonempty list requires `default` or `width_only`. |
+| `form` | `normalized` | Choose the output term. `normalized` applies NFKC and lowercase to Sudachi's normalized form. `surface` emits the input substring. `dictionary` emits the lemma. `reading` emits the pronunciation in katakana with dictionary form as fallback for missing readings. |
+| `filter_pos` | `true` | Drop symbols, particles, auxiliary verbs, conjunctions and interjections. |
+| `stop_tags` | `[]` | Drop additional POS categories or comma-separated prefixes, such as `名詞,数詞`. Set `filter_pos` to false to use just this list. Unknown prefixes fail validation. |
+| `join_numeric` | `true` | Combine adjacent numeric morphemes. Turning this off also disables numeric normalization. |
+| `normalize_numeric` | `true` when joining | Emit 100000 for 10万 in normalized output. Set to false to retain 10万 as one term. Explicit true requires joining. |
+| `join_katakana` | `true` | Enable Sudachi's grouping of unknown katakana sequences. For example, disabling it splits ミルバス into ミル and バス. |
+| `user_dictionary` | absent | A registered Sudachi CSV resource. See [User dictionaries](#user-dictionaries). |
+
+Input folding happens before dictionary lookup. Output normalization happens
+after segmentation and never changes the source offsets. Excluding ㎡ keeps
+the 2 in its expansion from joining the following price. For example,
+`30㎡10万円` yields `30 / m2 / 100000 / 円` with the settings above. An
+unconfigured tokenizer retains the original Sudachi behavior. Turning off
+input normalization can change word boundaries for half-width katakana.
+
+In surface mode, a single character that expands to several morphemes keeps
+its original bytes once. With default POS filtering, 注文⑴明細 yields
+注文 / ⑴ / 明細 in surface mode and 注文 / 1 / 明細 in normalized mode.
+Whitespace leaves no position gap. In all input modes the adapter maps
+U+000C, U+0085, U+1680, U+2028 and U+2029 to spaces of the same UTF-8 width
+to preserve original offsets.
+
+### Kiwi options
+
+Use `"kiwi"` for the default Korean morphemes. For searches where a prefix
+changes meaning, join just the noun prefix. With this example 비급여 produces
+one term instead of 비 and 급여. The outer lowercase filter handles Latin words.
+
+```json
+{
+  "tokenizer": {
+    "type": "kiwi",
+    "form": "morpheme",
+    "join_affix": ["noun_prefix"],
+    "filter_pos": true
+  },
+  "filter": ["lowercase"]
+}
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `form` | `morpheme` | Emit the analyzed form or select `surface` for source text. Surface mode skips inferred zero-length tokens and emits identical consecutive spans once. Distinct spans can overlap. |
+| `filter_pos` | `true` | Skip punctuation and symbols except SL, SH and SN. Leave gaps for particles and endings. |
+| `stop_tags` | `[]` | Drop additional exact POS tags, such as `["NNP"]`. |
+| `keep_tags` | absent | Use a nonempty allowlist of exact POS tags, such as `["NNG","NNP"]`, instead of the default filter. The keep and stop lists cannot overlap. |
+| `match` | all six | Choose any subset of `url`, `email`, `hashtag`, `mention`, `serial`, `emoji`. An empty array disables special pattern matching. |
+| `join_affix` | `false` | True joins all supported affixes. An array selects `noun_prefix`, `noun_suffix`, `verb_suffix`, `adj_suffix` or `adv_suffix`. |
+| `split_complex` | `false` | Split supported complex morphemes. |
+| `saisiot` | `default` | Let Kiwi decide how to treat intervening ㅅ, or choose `split` or `merge`. |
+| `z_coda` | `true` | Recognize appended final consonants as separate Z_CODA tokens. |
+| `normalize_coda` | `false` | Normalize informal Korean endings followed by repeated consonants. |
+| `compatible_jamo` | `false` | Emit compatibility jamo for isolated consonants and vowels. |
+| `join_particle_yo` | `false` | Join the polite particle 요 to the preceding ending where supported. |
+| `open_ending` | `false` | Allow analysis of unfinished input. |
+| `user_dictionary` | absent | Inline noun list or a registered UTF-8 word list. |
+
+Kiwi receives the original string without implicit NFKC. The flags above
+map to the [Kiwi 0.26.0 C API](https://github.com/bab2min/Kiwi/blob/v0.26.0/include/kiwi/capi.h).
+Each call uses its own analysis options. The model is immutable after creation.
+POS matching uses [Kiwi's exact output tags](https://github.com/bab2min/Kiwi/blob/v0.26.0/src/Utils.cpp#L306-L345).
+To retain verbs including regular and irregular variants, use
+`"keep_tags": ["VV", "VV-R", "VV-I"]`. For example, splitting 도와줬다
+can produce 돕 tagged VV-I. An unknown POS tag is an error.
+
+### User dictionaries
+
+Register the file as a Milvus file resource and supply its exact name and
+filename. Neither tokenizer accepts a local path, arbitrary URL, native binary
+dictionary or dynamic plugin setting. An analyzer references a specific resource
+ID in its schema snapshot. Both V5 and V7 text writers forward that
+snapshot to the analyzer. Ensure the resource is available before use.
+
+```json
+{
+  "tokenizer": {
+    "type": "sudachi",
+    "user_dictionary": {"type": "remote", "resource_name": "products_ja", "file_name": "products.csv"}
+  }
+}
+```
+
+Sudachi compiles the registered UTF-8 CSV against the pinned Core dictionary.
+Use the Sudachi lexicon columns and supply the index form as it appears after
+input normalization. For example, the following row maps ミルバス東京 to 検索製品.
+
+```csv
+ミルバス東京,0,0,-20000,ミルバス東京,名詞,普通名詞,一般,*,*,*,ミルバストウキョウ,検索製品,*,A,*,*,*,*
+```
+
+Indexed entries require valid connection IDs. A/B splits must cover the
+entire index form on UTF-8 character boundaries and require matching headword
+and index form. Sudachi's automatic cost calculation uses the base dictionary.
+Set the cost explicitly when changing input rules.
+
+Kiwi accepts `{"tokenizer":{"type":"kiwi","user_dictionary":["벡터검색엔진"]}}`
+or the same registered resource object with a `.txt` or `.tsv` filename. Each
+line contains a term followed by an optional tab-separated POS (NNP or NNG)
+and optional finite score. An inline string or a line containing just the
+term defaults to NNP with score 0. Reject duplicate term/POS pairs, empty
+lines, terms over 255 UTF-8 bytes, more than 65,536 entries or over 4 MiB.
+
+A process shares verified Core bytes among Japanese analyzers. Kiwi builds a
+separate model for each distinct active user vocabulary. Tokenizer clones
+share their dictionary or model. Each backend caches by vocabulary content,
+keeps one recent custom build warm and reuses other builds while in use.
+The first compilation of a new vocabulary can consume substantial CPU and
+memory. Resolve the registered resource and check its contents on each
+analyzer construction, including cache hits.
+
+## Design details
+
+1. The binding validates the options and opens the operator-installed resources
+   when building an analyzer. An analyzer clone shares the immutable model.
+   The binding uses operator-provisioned base models and the file-resource
+   cache. Failed builds are never cached.
+2. Sudachi uses the embedded configuration and a verified owned dictionary
+   snapshot. Kiwi uses the versioned C API loaded from the absolute path in the
+   process environment. The library must remain installed at a trusted location.
+   The wrapper owns the library, model and per-call results, checks the runtime
+   version, and translates UTF-16 offsets to UTF-8 byte boundaries. Interior
+   NULs are separators for Kiwi. Overlapping offsets and elided, zero-width
+   morphemes can occur. A position is independent of a byte offset.
+3. Both tokenizers emit unit position lengths. Filtered particles and other
+   linguistic tokens leave position gaps. Dropped punctuation and spaces do
+   not. Input normalization expansions may share a source span. An outer
+   mapping char filter remaps offsets to the original string once.
+
+   Sudachi takes the longest prefix that fits both 32,768 Unicode scalar
+   values and the library's 49,149-byte UTF-8 input limit. It cuts at that
+   character boundary regardless of punctuation or whitespace and continues
+   with the suffix. If input rewriting exceeds the library's internal limit,
+   the tokenizer halves the character count and retries the prefix until
+   it succeeds or only one character remains. A word spanning a cut can be
+   indexed as separate terms. Kiwi's separate byte budget accounts for the
+   postings limit.
+4. V5 and V7 use the same per-value token stream. Both tokenizers finish
+   analysis before exposing tokens. Sudachi retries recoverable input length
+   errors before applying the [runtime error policy](#runtime-error-policy).
+   A successful hard cut preserves byte offsets and adds no position gap.
+   The writer stores no tokenizer error state across threads. Storage and
+   index commit errors still propagate.
+5. The gRPC tokenizer retains its existing fallback. An RPC failure emits
+   the configured `default_tokens` or an empty stream if none were supplied.
+   A successful RPC returning zero tokens leaves the stream empty.
+6. Individual terms can be skipped when their boundaries are known.
+   A successfully analyzed term can exceed 65,530 UTF-8 bytes after
+   normalization. The postings writer skips that term, retains the row and
+   preserves the positions of subsequent terms in the same value. This limit
+   applies only to the text index. The analyzer can still emit the term.
+7. Unknown options are invalid arguments. Missing or incompatible system
+   resources are deployment errors. No fallback to a different linguistic
+   analyzer is allowed when resources fail to initialize.
+
+## Deployment and compatibility
+
+The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi.rs/tree/v0.7.0).
+Provision the relevant assets on **every** participant that constructs an
+analyzer, including recovery, indexing and standby clusters. The following
+is an example for a Linux image with an explicitly configured resource root.
+The script arguments are operator paths, never schema parameters.
+
+```sh
+# Set function.analyzer.local_resource_path to this value in milvus.yaml.
+DICT_ROOT=/var/lib/milvus/analyzer
+LIB_DIR=/opt/milvus/kiwi
+scripts/prepare_sudachi.sh "$DICT_ROOT"
+scripts/prepare_kiwi.sh "$DICT_ROOT" "$LIB_DIR"
+# Apply in the service's deployment environment before starting Milvus.
+export MILVUS_KIWI_LIBRARY="$LIB_DIR/libkiwi.so.0.26.0"
+```
+
+For an offline installation supply the wheel as the second Sudachi argument
+and a directory containing the six pinned archives as the third Kiwi
+argument. On macOS use `libkiwi.0.26.0.dylib`. Run the installers during
+image preparation. Ship the resulting directories read-only. The Kiwi
+library directory must not be writable by tenants or file-resource uploads.
+The Kiwi installer needs a library directory that supports hard links.
+Each script refuses to overwrite an installation. After an interrupted
+install check for a partially published pair and provision into clean paths.
+
+| Dependency | Path or requirement | Distribution |
+| --- | --- | --- |
+| [SudachiDict Core](https://github.com/WorksApplications/SudachiDict#licenses) | `sudachi/20261015/system.dic` under the root, about 193 MiB | Apache-2.0, retain attribution and dictionary notices |
+| [Kiwi v0.26.0](https://github.com/bab2min/Kiwi/tree/v0.26.0) | Shared library and `kiwi/0.26.0/` CoNGram model, about 121 MiB model files | Apache-2.0, preserve [third-party notices](https://github.com/bab2min/Kiwi/blob/v0.26.0/NOTICE), including Eigen MPL-2.0 and its source availability requirements |
+
+These are pinned system assets like the Lindera installation, independent of
+request-supplied resource files and their upload limits. If the resource
+root is unset in yaml, Milvus derives it from `localStorage.path/analyzer`.
+The current logical names must retain their dictionary and ABI semantics.
+An incompatible upgrade requires new versioned semantics and reindexing.
+The analyzer JSON follows normal collection DDL and WAL replication.
+Provisioning assets is cluster-local. CDC does not transfer the models.
+Upgrade and provision all participants before using either name. Older
+binaries cannot serve a schema using an unknown tokenizer. Before rollback,
+move traffic back to a compatible schema. Rebuild text and BM25 data when
+changing tokenization. Existing analyzers and their stored data do not need
+migration.
+
+## Test plan
+
+Use the resource root and `MILVUS_KIWI_LIBRARY` from the deployment example.
+After the usual protobuf bootstrap, run the following from the Milvus root.
+
+```sh
+export MILVUS_TEST_MORPHOLOGY_ROOT="$DICT_ROOT"
+export SUDACHI_TEST_DICT_DIR="$DICT_ROOT/sudachi/20261015"
+export MILVUS_KIWI_TEST_MODEL="$DICT_ROOT/kiwi/0.26.0"
+# This directory must contain the prebuilt lindera/lindera-ipadic dictionary.
+export MILVUS_TEST_LINDERA_ROOT="$DICT_ROOT"
+cd internal/core/thirdparty/tantivy/tantivy-binding
+cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
+```
+
+Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
+affix grouping, missing and corrupt assets, raw and normalized
+text, emoji, input expansion, long tokens, Sudachi length retries,
+default panics in Rust, whole-value fallback on chunk failures, continued
+writes with `function.analyzer.on_error` set to `empty`, policy refresh on
+existing analyzers and clones, the native token view, nested
+language selection and V5/V7 index reopen with registered dictionaries.
+Before release also exercise server-side RunAnalyzer, BM25 insert and search,
+text and phrase filters, highlighting, rolling upgrades, failover, and
+concurrent throughput and memory on release images.
+
+## Alternatives
+
+Charabia uses Lindera for Japanese and Korean. It does not provide these
+morphological backends. A separate design could add script-aware routing,
+language hints and non-overlapping dictionary-based splits. The two new
+tokenizers work independently of that routing decision.

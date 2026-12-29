@@ -51,11 +51,16 @@ namespace {
 
 constexpr size_t kChunkRows = 64 * 1024;
 
+using ProjectionValidityVersion =
+    index::JsonProjectedIndexArtifact::ValidityVersion;
+
 struct ProjectionParams {
     std::string json_path;
     JsonCastType cast_type;
     JsonCastFunction cast_function;
     bool emit_legacy_non_exist_sidecar{true};
+    ProjectionValidityVersion validity_version{
+        ProjectionValidityVersion::Unverified};
 };
 
 enum class RowPresence {
@@ -446,7 +451,8 @@ class ProjectedBase : public BuildInputMaterializer {
                 row_count_,
                 std::move(offsets_.non_exist),
                 params_.emit_legacy_non_exist_sidecar,
-                std::move(offsets_.present_empty));
+                std::move(offsets_.present_empty),
+                params_.validity_version);
         } catch (...) {
             builder.reset();
             throw;
@@ -717,11 +723,9 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                                    index::ScalarBuildInput<ArrayView>>> builder,
                                ProjectionParams params,
                                int64_t expected_rows,
-                               DataType element_type,
-                               bool require_array)
+                               DataType element_type)
         : ProjectedBase(std::move(builder), std::move(params), expected_rows),
-          element_type_(element_type),
-          require_array_(require_array) {
+          element_type_(element_type) {
     }
 
     void
@@ -739,17 +743,13 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                 const auto row = begin + i;
                 const auto located = Locate(source, row, Params());
                 offsets.Record(i, located.presence);
-                batch->validity[i] = located.presence != RowPresence::FieldNull;
                 if (located.presence == RowPresence::Present ||
                     located.presence == RowPresence::EmptyContainer) {
-                    const bool is_array =
+                    // CONTAINS is unknown for missing, null and non-array
+                    // paths, but valid for empty/all-uncastable arrays.
+                    batch->validity[i] =
                         ExtractArray(*located.element, batch->rows[i]);
-                    if (require_array_) {
-                        // CONTAINS is unknown for missing, null and non-array
-                        // paths, but valid for empty/all-uncastable arrays.
-                        batch->validity[i] = is_array;
-                    }
-                } else if (require_array_) {
+                } else {
                     batch->validity[i] = false;
                 }
             }
@@ -847,7 +847,6 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
     }
 
     DataType element_type_{DataType::NONE};
-    bool require_array_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -901,15 +900,15 @@ MakeJsonBuildMaterializer(DataType value_type,
     auto inner_params =
         MakeInnerParams(family, projection.cast_type, value_type, params);
     if (projection.cast_type.data_type() == JsonCastType::DataType::ARRAY) {
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<ArrayProjectedMaterializer>(
             CreateBuilder<ArrayView>(family, inner_params, value_type),
             std::move(projection),
             expected_rows,
-            value_type,
-            family == index::families::kHybrid ||
-                family == index::families::kSort);
+            value_type);
     }
     if (family == index::families::kNgram) {
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<NgramProjectedMaterializer>(
             CreateBuilder<index::JsonProjectedString>(
                 family, inner_params, value_type),

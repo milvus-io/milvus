@@ -23,12 +23,15 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 #include <variant>
 #include "cachinglayer/CacheSlot.h"
+#include "folly/Function.h"
 
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
@@ -355,14 +358,17 @@ class SortedStorageView<std::string_view> {
                    const std::string_view* values,
                    bool match) const;
 
+    // `keys` is a contiguous range, strictly increasing and inside
+    // [first value, last value]; the blocked reader passes each key block
+    // the keys between its bounds. Calls visit(i, i + 1) for each unique
+    // ordinal i whose value equals a key, in increasing order.
     template <typename Queries, typename Visit>
     void
     VisitMatches(const Queries& keys, Visit visit) const {
-        detail::VisitOrderedMatches(
-            layout_->UniqueCount(),
-            keys,
-            [&](size_t i) { return layout_->Value(i); },
-            [&](size_t i, auto) { visit(i, i + 1); });
+        VisitMatchedOrdinals(
+            std::span<const std::string_view>(std::ranges::data(keys),
+                                              std::ranges::size(keys)),
+            [&](size_t i) { visit(i, i + 1); });
     }
 
     size_t
@@ -433,6 +439,15 @@ class SortedStorageView<std::string_view> {
                 PatternOp op) const;
 
  private:
+    // The search runs in SortedIndexReader.cpp, where the concrete layouts
+    // are visible, so that the probes of a packed layout are direct calls
+    // that the compiler inlines instead of a virtual Value() call per probe.
+    // The visitor is type-erased: it runs once per matched ordinal, while
+    // the probes run once per level and key.
+    void
+    VisitMatchedOrdinals(std::span<const std::string_view> keys,
+                         folly::FunctionRef<void(size_t)> visit) const;
+
     std::shared_ptr<const SortedStringLayout> layout_;
 };
 
