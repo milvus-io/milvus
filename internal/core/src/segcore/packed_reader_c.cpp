@@ -235,6 +235,14 @@ ReadNext(CPackedReader c_packed_reader,
             // end of file
             return milvus::SuccessCStatus();
         }
+        // The packed reader projects by field ID using the requested schema.
+        // Reject a mismatched physical type before exporting buffers under
+        // that schema to Go. Validate checks the layout without scanning rows.
+        auto validation = record_batch->Validate();
+        if (!validation.ok()) {
+            return milvus::FailureCStatus(milvus::ErrorCode::DataFormatBroken,
+                                          validation.ToString());
+        }
         auto export_status =
             arrow::ExportRecordBatch(*record_batch, out_array, out_schema);
         if (!export_status.ok()) {

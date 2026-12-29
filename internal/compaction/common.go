@@ -57,7 +57,10 @@ func readDeltalogsV1(
 	option ...storage.RwOption,
 ) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
 	data := &storage.DeleteData{}
-	if err := visitLegacyDeletes(ctx, pkType, deltalogs, collectDeletes(data), option...); err != nil {
+	open := func(path string) (storage.RecordReader, error) {
+		return storage.NewDeltalogReader(ctx, pkType, []string{path}, option...)
+	}
+	if err := visitDeleteFiles(ctx, pkType, deltalogs, collectDeletes(data), open); err != nil {
 		return nil, nil, err
 	}
 	return data.Pks, data.Tss, nil
@@ -70,20 +73,25 @@ func collectDeletes(data *storage.DeleteData) func(*storage.DeleteBatch) error {
 	}
 }
 
-func visitLegacyDeletes(ctx context.Context, pkType schemapb.DataType, deltalogs []*datapb.FieldBinlog, visit func(*storage.DeleteBatch) error, option ...storage.RwOption) error {
+func visitDeleteFiles(ctx context.Context, pkType schemapb.DataType, deltalogs []*datapb.FieldBinlog,
+	visit func(*storage.DeleteBatch) error, open func(string) (storage.RecordReader, error),
+) error {
 	for _, field := range deltalogs {
 		for _, binlog := range field.GetBinlogs() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			reader, err := storage.NewDeltalogReader(ctx, pkType, []string{binlog.GetLogPath()}, option...)
+			reader, err := open(binlog.GetLogPath())
 			if err != nil {
 				return err
 			}
 			err = storage.VisitDeltalog(ctx, reader, pkType, visit)
-			reader.Close()
+			closeErr := reader.Close()
 			if err != nil {
 				return err
+			}
+			if closeErr != nil {
+				return closeErr
 			}
 		}
 	}
@@ -145,7 +153,7 @@ func ComposeDeleteDataFromDeltalogs(
 }
 
 // VisitDeleteBatches shares a packed reader across manifests and opens one
-// legacy log at a time. Each batch is borrowed only for the duration of visit.
+// explicit L0 file at a time. Each batch is borrowed only for the duration of visit.
 func VisitDeleteBatches(
 	ctx context.Context,
 	pkType schemapb.DataType,
@@ -154,13 +162,13 @@ func VisitDeleteBatches(
 	option ...storage.RwOption,
 ) error {
 	var files []*datapb.Binlog
-	var legacy []*datapb.FieldBinlog
+	var explicit []*datapb.FieldBinlog
 	for _, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if segment.GetManifest() == "" {
-			legacy = append(legacy, segment.GetDeltalogs()...)
+			explicit = append(explicit, segment.GetDeltalogs()...)
 			continue
 		}
 		fields, err := packed.GetDeltaLogsFromManifestWithExtfs(segment.GetManifest(), storage.GetStorageConfig(option...), packed.ExternalSpecContext{})
@@ -186,7 +194,9 @@ func VisitDeleteBatches(
 			return err
 		}
 	}
-	return visitLegacyDeletes(ctx, pkType, legacy, visit, option...)
+	return visitDeleteFiles(ctx, pkType, explicit, visit, func(path string) (storage.RecordReader, error) {
+		return storage.NewL0DeltalogReader(ctx, pkType, path, option...)
+	})
 }
 
 // ComposeDeleteFromDeltalogsV1 reads V1 deltalogs and returns a map of pk to timestamp.

@@ -163,7 +163,7 @@ func (dl *DeleteLog) Parse(val string) error {
 
 // A batch decoder supplies stable slots for integer keys.
 func (dl *DeleteLog) parse(val string, key *Int64PrimaryKey) error {
-	// Try JSON parse first (single parse, no double validation)
+	// Parse numeric fields exactly. Coercion can change which row is deleted.
 	result := gjson.Parse(val)
 	if result.Type == gjson.JSON {
 		tsRes := result.Get("ts")
@@ -172,14 +172,20 @@ func (dl *DeleteLog) parse(val string, key *Int64PrimaryKey) error {
 		if !tsRes.Exists() || !pkRes.Exists() || !pkTypeRes.Exists() {
 			return merr.WrapErrDataIntegrityMsg("invalid delete log json: missing required fields in %s", val)
 		}
-		dl.Ts = tsRes.Uint()
-		dl.PkType = pkTypeRes.Int()
+		ts, tsErr := strconv.ParseUint(tsRes.Raw, 10, 64)
+		pkType, typeErr := strconv.ParseInt(pkTypeRes.Raw, 10, 64)
+		if tsErr != nil || typeErr != nil || !gjson.Valid(val) {
+			return merr.WrapErrDataIntegrityMsg("invalid delete log timestamp, key type or JSON encoding")
+		}
+		dl.Ts = ts
+		dl.PkType = pkType
 		switch dl.PkType {
 		case int64(schemapb.DataType_Int64):
-			if pkRes.Type != gjson.Number {
-				return merr.WrapErrDataIntegrityMsg("invalid delete log: pkType is Int64 but pk is not a number in %s", val)
+			pk, err := strconv.ParseInt(pkRes.Raw, 10, 64)
+			if err != nil {
+				return merr.WrapErrDataIntegrity(err, "invalid Int64 delete key")
 			}
-			dl.setInt64Key(key, pkRes.Int())
+			dl.setInt64Key(key, pk)
 		case int64(schemapb.DataType_VarChar):
 			if pkRes.Type != gjson.String {
 				return merr.WrapErrDataIntegrityMsg("invalid delete log: pkType is VarChar but pk is not a string in %s", val)

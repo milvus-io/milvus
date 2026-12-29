@@ -34,6 +34,23 @@ const (
 )
 
 var (
+	L0DeltalogReadFiles = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: "storage",
+			Name:      "l0_deltalog_read_files_total",
+			Help:      "Explicit L0 file reads by decoder. Success requires reaching EOF and closing the reader.",
+		}, []string{"format", statusLabelName})
+
+	L0DeltalogProbeLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: "storage",
+			Name:      "l0_deltalog_probe_duration_seconds",
+			Help:      "Time to obtain and classify the leading magic of an explicit L0 file, including I/O.",
+			Buckets:   prometheus.ExponentialBuckets(0.00001, 2, 20),
+		}, []string{statusLabelName})
+
 	PersistentDataKvSize = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -253,6 +270,7 @@ func PublishFilesystemMetrics(fs string, readCount, writeCount, readBytes, write
 
 // RegisterStorageMetrics registers storage metrics
 func RegisterStorageMetrics(registry *prometheus.Registry) {
+	registry.MustRegister(L0DeltalogReadFiles, L0DeltalogProbeLatency)
 	registry.MustRegister(PersistentDataKvSize)
 	registry.MustRegister(PersistentDataRequestLatency)
 	registry.MustRegister(PersistentDataOpCounter)

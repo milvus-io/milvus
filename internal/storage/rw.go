@@ -63,6 +63,7 @@ type rwOptions struct {
 	bufferSize           int64
 	chunkReadConcurrency int
 	downloader           downloaderFn
+	deltalogReadAt       func(context.Context, string, int64, int64) ([]byte, error)
 	uploader             uploaderFn
 	multiPartUploadSize  int64
 	columnGroups         []storagecommon.ColumnGroup
@@ -860,6 +861,10 @@ func NewDeltalogReader(
 	for _, opt := range option {
 		opt(rwOptions)
 	}
+	return newDeltalogReader(ctx, pkType, paths, rwOptions)
+}
+
+func newDeltalogReader(ctx context.Context, pkType schemapb.DataType, paths []string, rwOptions *rwOptions) (RecordReader, error) {
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}

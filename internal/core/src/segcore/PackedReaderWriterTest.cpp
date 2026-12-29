@@ -424,6 +424,28 @@ TEST_F(CPackedImportTest,
         VerifyPackedFileReadable(path, written_schema, nullptr, 3));
 }
 
+TEST(CPackedTest, RejectMismatchedColumnTypeBeforeExport) {
+    auto path = TestLocalPath + "mismatched_column_type";
+    std::shared_ptr<arrow::Schema> written;
+    ASSERT_NO_FATAL_FAILURE(WriteInt64File(path, 3, &written));
+    auto requested =
+        arrow::schema({written->field(0)->WithType(arrow::utf8())});
+    ArrowSchema schema{};
+    ASSERT_TRUE(arrow::ExportSchema(*requested, &schema).ok());
+    char* paths[] = {path.data()};
+    CPackedReader reader = nullptr;
+    ASSERT_TRUE(CheckStatus(
+        NewPackedReader(paths, 1, &schema, 1 << 20, false, &reader, nullptr)));
+    auto close_reader = folly::makeGuard([&] { CloseReader(reader); });
+    ArrowArray batch{};
+    auto status = ReadNext(reader, &batch, &schema);
+    EXPECT_EQ(status.error_code,
+              static_cast<int>(milvus::ErrorCode::DataFormatBroken));
+    EXPECT_FALSE(CheckStatus(status));
+    EXPECT_EQ(batch.release, nullptr);
+    EXPECT_EQ(schema.release, nullptr);
+}
+
 // The eager mode must return the same rows, in the same order, as the lazy
 // mode. The last mode uses a read buffer smaller than the data, so the reader
 // takes the file in more than one round.

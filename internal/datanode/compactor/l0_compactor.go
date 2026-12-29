@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -540,11 +541,25 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, 
 	budget := taskcost.NewBudget(l0MemSize)
 	mlog.Info(ctx, "L0 compaction process start")
 	scan := func(pkType schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
-		return compaction.VisitDeleteBatches(ctx, pkType, l0Segments, visit,
+		opts := []storage.RwOption{
 			storage.WithBufferSize(budget.ReadBatchBytes(1)),
 			storage.WithDownloader(t.Download),
 			storage.WithPluginContext(t.pluginContext),
-			storage.WithStorageConfig(t.compactionParams.StorageConfig))
+			storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		}
+		if t.cm != nil {
+			// Match BinlogIO.Download's retries, confined to the range read.
+			opts = append(opts, storage.WithDeltalogReadAt(func(ctx context.Context, path string, off, length int64) ([]byte, error) {
+				var header []byte
+				err := retry.Do(ctx, func() error {
+					var err error
+					header, err = t.cm.ReadAt(ctx, path, off, length)
+					return err
+				})
+				return header, err
+			}))
+		}
+		return compaction.VisitDeleteBatches(ctx, pkType, l0Segments, visit, opts...)
 	}
 	segmentBFs, err := t.loadBF(ctx, targetSegments)
 	if err != nil {

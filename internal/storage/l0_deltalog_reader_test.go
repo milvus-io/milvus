@@ -1,0 +1,234 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package storage
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"math"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func writeL0File(t *testing.T, cfg *indexpb.StorageConfig, cm ChunkManager, format string, pk PrimaryKey) string {
+	t.Helper()
+	path := filepath.Join(cfg.RootPath, "delta_log/1/2/3", format)
+	layout := &paramtable.Get().DataNodeCfg.DeltalogFormat
+	defer layout.SwapTempValue(layout.SwapTempValue(format))
+	v := StorageV1
+	if format == l0Packed {
+		v = StorageV2
+	}
+	writer, err := NewDeltalogWriter(t.Context(), 1, 2, 3, 4, pk.Type(), path,
+		WithVersion(v), WithStorageConfig(cfg), WithUploader(cm.MultiWrite))
+	require.NoError(t, err)
+	record, _, _, err := BuildDeleteRecord([]PrimaryKey{pk, pk}, []Timestamp{100, 120})
+	require.NoError(t, err)
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+	return path
+}
+
+func TestL0DeltalogReader(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	for _, pk := range []PrimaryKey{NewInt64PrimaryKey(-42), NewVarCharPrimaryKey("key-42")} {
+		t.Run(pk.Type().String(), func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
+			for _, tc := range []struct{ writer, format string }{
+				{"json", l0Single}, {"parquet", l0Multi}, {l0Packed, l0Packed},
+			} {
+				t.Run(tc.format, func(t *testing.T) {
+					path := writeL0File(t, cfg, cm, tc.writer, pk)
+					reads, probes := 0, 0
+					options := []RwOption{WithVersion(StorageV3), WithStorageConfig(cfg),
+						WithDeltalogReadAt(func(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+							probes++
+							require.Equal(t, path, key)
+							require.Zero(t, offset)
+							require.EqualValues(t, 4, length)
+							return cm.ReadAt(ctx, key, offset, length)
+						}),
+						WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
+							reads++
+							return cm.MultiRead(ctx, paths)
+						}),
+					}
+					counter := metrics.L0DeltalogReadFiles.WithLabelValues(tc.format, metrics.SuccessLabel)
+					before := testutil.ToFloat64(counter)
+					reader, err := NewL0DeltalogReader(ctx, pk.Type(), path, options...)
+					require.NoError(t, err)
+					record, err := reader.Next()
+					require.NoError(t, err)
+					require.Equal(t, []int64{100, 120}, record.Column(1).(*array.Int64).Int64Values())
+					if pk.Type() == schemapb.DataType_Int64 {
+						require.Equal(t, pk.GetValue(), record.Column(0).(*array.Int64).Value(0))
+					} else {
+						require.Equal(t, pk.GetValue(), record.Column(0).(*array.String).Value(0))
+					}
+					_, err = reader.Next()
+					require.ErrorIs(t, err, io.EOF)
+					require.NoError(t, reader.Close())
+					require.Equal(t, before+1, testutil.ToFloat64(counter))
+					require.Equal(t, 1, probes)
+					if tc.format == l0Packed {
+						require.Zero(t, reads)
+					} else {
+						require.Equal(t, 1, reads)
+					}
+
+					wrongType := schemapb.DataType_Int64
+					if pk.Type() == wrongType {
+						wrongType = schemapb.DataType_VarChar
+					}
+					reader, err = NewL0DeltalogReader(ctx, wrongType, path, options...)
+					if err == nil {
+						_, err = reader.Next()
+						require.NoError(t, reader.Close())
+					}
+					require.Error(t, err)
+					require.NotErrorIs(t, err, io.EOF)
+				})
+			}
+		})
+	}
+}
+
+func singleFieldL0Blob(t *testing.T, values ...string) []byte {
+	t.Helper()
+	writer := newDeltalogStreamWriter(1, 2, 3)
+	_, err := writer.GetRecordWriter()
+	require.NoError(t, err)
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	defer builder.Release()
+	builder.AppendValues(values, nil)
+	raw := builder.NewStringArray()
+	defer raw.Release()
+	require.NoError(t, writer.writeJSON(raw, nil))
+	blob, err := writer.Finalize()
+	require.NoError(t, err)
+	return blob.Value
+}
+
+func TestL0DeltalogLegacyValidation(t *testing.T) {
+	ctx := t.Context()
+	good := singleFieldL0Blob(t, "42,100")
+	br, err := NewBinlogReader(good)
+	require.NoError(t, err)
+	defer br.Close()
+	eventStart := len(good) - br.buffer.Len()
+	typeOffset := binary.Size(Timestamp(0))
+	change := func(offset int, value byte) []byte {
+		data := bytes.Clone(good)
+		data[offset] = value
+		return data
+	}
+	invalidExtras := bytes.Clone(good)
+	common.Endian.PutUint32(invalidExtras[eventStart-int(br.ExtraLength)-4:], math.MaxUint32)
+	for name, data := range map[string][]byte{
+		"short":                 good[:3],
+		"unknown":               []byte("bad!"),
+		"no descriptor":         good[:4],
+		"wrong descriptor":      change(4+typeOffset, byte(InsertEventType)),
+		"invalid extras":        invalidExtras,
+		"no event":              good[:eventStart],
+		"non delete":            change(eventStart+typeOffset, byte(InsertEventType)),
+		"truncated":             good[:len(good)-4],
+		"trailing bytes":        append(bytes.Clone(good), 0),
+		"non numeric timestamp": singleFieldL0Blob(t, `{"pkType":5,"ts":"100","pk":42}`),
+		"invalid JSON":          singleFieldL0Blob(t, `{"pkType":5,"ts":100,"pk":42`),
+		"wrong key":             singleFieldL0Blob(t, `{"pkType":21,"ts":100,"pk":"42"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			reads := 0
+			reader, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, "source",
+				WithDownloader(func(context.Context, []string) ([][]byte, error) {
+					reads++
+					return [][]byte{data}, nil
+				}))
+			if err == nil {
+				err = VisitDeltalog(ctx, reader, schemapb.DataType_Int64, func(*DeleteBatch) error {
+					t.Fatal("corrupt file yielded deletes")
+					return nil
+				})
+				require.NoError(t, reader.Close())
+			}
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.Equal(t, 1, reads)
+		})
+	}
+}
+
+func TestL0DeltalogFailureAfterBatch(t *testing.T) {
+	ctx := t.Context()
+	rows := slices.Repeat([]string{"42,100"}, 1024)
+	blob := singleFieldL0Blob(t, append(rows, "invalid")...)
+	reads, seen := 0, 0
+	reader, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, "source", WithDownloader(
+		func(context.Context, []string) ([][]byte, error) {
+			reads++
+			return [][]byte{blob}, nil
+		}))
+	require.NoError(t, err)
+	err = VisitDeltalog(ctx, reader, schemapb.DataType_Int64, func(batch *DeleteBatch) error {
+		require.Nil(t, batch.raw)
+		require.EqualValues(t, 42, batch.Pks[0].GetValue())
+		require.EqualValues(t, 100, batch.Tss[0])
+		seen += len(batch.Pks)
+		return nil
+	})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.NoError(t, reader.Close())
+	require.Equal(t, 1024, seen)
+	require.Equal(t, 1, reads)
+}
+
+func TestL0DeltalogProbeFailure(t *testing.T) {
+	for _, cause := range []error{merr.WrapErrIoKeyNotFound("missing"), context.Canceled, io.ErrUnexpectedEOF} {
+		counter := metrics.L0DeltalogReadFiles.WithLabelValues(l0Unknown, metrics.FailLabel)
+		before := testutil.ToFloat64(counter)
+		reader, err := NewL0DeltalogReader(t.Context(), schemapb.DataType_Int64, "source",
+			WithDeltalogReadAt(func(context.Context, string, int64, int64) ([]byte, error) {
+				return []byte("PAR1"), cause
+			}),
+			WithDownloader(func(context.Context, []string) ([][]byte, error) {
+				t.Fatal("probe failure must not open another reader")
+				return nil, nil
+			}))
+		require.ErrorIs(t, err, cause)
+		require.Nil(t, reader)
+		require.Equal(t, before+1, testutil.ToFloat64(counter))
+	}
+}
