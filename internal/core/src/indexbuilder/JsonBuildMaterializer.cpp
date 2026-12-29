@@ -612,11 +612,9 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                                    index::ScalarBuildInput<ArrayView>>> builder,
                                ProjectionParams params,
                                int64_t expected_rows,
-                               DataType element_type,
-                               bool require_array)
+                               DataType element_type)
         : ProjectedBase(std::move(builder), std::move(params), expected_rows),
-          element_type_(element_type),
-          require_array_(require_array) {
+          element_type_(element_type) {
     }
 
     void
@@ -646,9 +644,7 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                 if (!exists)
                     non_exist.push_back(i);
                 // Empty arrays are valid for CONTAINS even when EXISTS is false.
-                const bool is_array = (require_array_ || exists) &&
-                                      ExtractArray(doc, batch->rows[i]);
-                batch->validity[i] = !require_array_ || is_array;
+                batch->validity[i] = ExtractArray(doc, batch->rows[i]);
             }
             for (auto& row : batch->rows) batch->views.push_back(MakeView(row));
             AddRows(count, non_exist);
@@ -745,7 +741,6 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
     }
 
     DataType element_type_{DataType::NONE};
-    bool require_array_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -780,10 +775,7 @@ MakeJsonBuildMaterializer(DataType value_type,
             CreateBuilder<ArrayView>(family, inner_params, value_type),
             std::move(projection),
             expected_rows,
-            value_type,
-            family == index::families::kInverted ||
-                family == index::families::kHybrid ||
-                family == index::families::kSort);
+            value_type);
     }
     if (family == index::families::kNgram) {
         projection.validity_version = ProjectionValidityVersion::V1;
