@@ -48,6 +48,16 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
                            int64_t segment_id,
                            int64_t column_group_id);
 
+// For small single-row-group files, consume each table under its load lease.
+// Calls may overlap. Each index has a single writer and the table is borrowed
+// only for the call. False selects the existing reader without issuing any I/O.
+bool
+TryReadGrowingRowGroups(
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume);
+
 struct RowGroupBlock {
     int64_t offset;  // Start offset of the row group block
     int64_t count;   // Number of row groups in this block
