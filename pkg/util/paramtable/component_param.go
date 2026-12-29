@@ -5578,7 +5578,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 				(key == "cpu.weight.nice" && value >= -20 && value <= 19)) {
 				return key + "=" + strconv.Itoa(value)
 			}
-			mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off", mlog.String("configured", v))
+			mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off")
 			return "off"
 		},
 	}

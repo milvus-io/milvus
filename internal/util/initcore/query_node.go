@@ -75,7 +75,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	}
 
 	// Standalone and QueryNode share this setup with dedicated StreamingNodes.
-	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" && paramtable.GetRole() != typeutil.StreamingNodeRole {
+	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" && useQueryNodeLoadCPUQoS(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
 		if policy == "idle" {
 			policy = "cpu.idle=1"
 		}
