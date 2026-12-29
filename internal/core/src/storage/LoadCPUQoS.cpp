@@ -178,10 +178,15 @@ Prepare(Groups& groups,
             break;
         }
     }
-    if (!line.starts_with("0::/") || line.find("..") != std::string::npos) {
+    if (!line.starts_with("0::/")) {
         return false;
     }
     const auto root = fs::path("/sys/fs/cgroup" + line.substr(3));
+    for (const auto& component : root) {
+        if (component == "..") {
+            return false;
+        }
+    }
     const auto load = root / "milvus-load";
     struct statfs info {};
     // Validate the mount against the calling thread. A bind mount and the

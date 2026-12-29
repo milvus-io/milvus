@@ -55,6 +55,8 @@
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
 #include "cachinglayer/LoadOverheadController.h"
+#include <cstdlib>
+#include "storage/LoadCPUQoS.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -308,6 +310,10 @@ TEST_P(GroupChunkTranslatorTest,
 
 TEST_P(GroupChunkTranslatorTest,
        AsyncPreparationYieldsAndPreservesRequestedOrder) {
+    // Run this test in isolation for the opt-in, process-wide policy.
+    if (const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS")) {
+        ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    }
     for (const auto priority : {LoadSchedulingPriority::High,
                                 LoadSchedulingPriority::Low,
                                 LoadSchedulingPriority::Urgent}) {
@@ -342,7 +348,10 @@ TEST_P(GroupChunkTranslatorTest,
         auto unblock = folly::makeGuard([&] { release.set_value(); });
         ASSERT_EQ(opened_future.wait_for(std::chrono::seconds(3)),
                   std::future_status::ready);
-        const auto prefix = priority != LoadSchedulingPriority::Low
+        const auto prefix = priority == LoadSchedulingPriority::Urgent &&
+                                    storage::LoadCPUQoSEnabled()
+                                ? "SEGC_QREAD_"
+                            : priority != LoadSchedulingPriority::Low
                                 ? "HIGH_SEGC_POOL"
                                 : "LOW_SEGC_POOL";
         EXPECT_TRUE(opened_future.get().starts_with(prefix));

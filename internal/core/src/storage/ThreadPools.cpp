@@ -245,10 +245,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
             ? storage::MakeLoadPriorityExecutor(
                   threads, factory, 1, storage::LoadWorker::Shared)
                   .release()
-            : storage::MakeLoadFIFOExecutor(
-                  threads,
-                  storage::WithLoadCPUQoS(factory, storage::LoadWorker::Shared))
-                  .release(),
+            : storage::MakeLoadFIFOExecutor(threads, factory).release(),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);

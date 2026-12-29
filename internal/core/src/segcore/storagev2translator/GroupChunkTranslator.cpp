@@ -449,6 +449,10 @@ GroupChunkTranslator::get_cells_async(
                     }
                     prepared_files[file] = std::move(result).ValueOrDie();
                     if (foreground) {
+                        while (next < cell_specs.size() &&
+                               prepared_files[cell_specs[next].file_idx]) {
+                            ++next;
+                        }
                         break;
                     }
                 }

@@ -589,8 +589,11 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             if (window.Failed()) {
                 break;
             }
-            OpContext admission_context(token);
-            CheckCancellation(&admission_context, -1, "LoadCellBatchesAsync");
+            if (token.isCancellationRequested()) {
+                OpContext admission_context(token);
+                CheckCancellation(
+                    &admission_context, -1, "LoadCellBatchesAsync");
+            }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);
             const auto submitted = milvus::monitor::QueryStageClock::now();

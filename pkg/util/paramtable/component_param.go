@@ -5893,6 +5893,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
 
 	p.LoadCPUQoS = ParamItem{
+		Forbidden:    true,
 		Key:          "queryNode.segcore.load.cpuQoS",
 		Version:      "3.1.0",
 		DefaultValue: "off",

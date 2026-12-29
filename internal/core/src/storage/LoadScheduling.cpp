@@ -635,12 +635,6 @@ class RetryPlacement final : public folly::ThreadPoolExecutor::TaskObserver {
     }
 };
 
-template <typename Base, typename... Args>
-std::unique_ptr<folly::CPUThreadPoolExecutor>
-MakeExecutor(Args&&... args) {
-    return std::make_unique<PlacedExecutor<Base>>(std::forward<Args>(args)...);
-}
-
 }  // namespace
 
 folly::Executor::KeepAlive<>
@@ -675,8 +669,8 @@ CurrentLoadIsUrgent() {
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
                      std::shared_ptr<folly::ThreadFactory> thread_factory) {
-    return MakeExecutor<folly::CPUThreadPoolExecutor>(
-        threads, std::move(thread_factory));
+    return std::make_unique<PlacedExecutor<folly::CPUThreadPoolExecutor>>(
+        threads, WithLoadCPUQoS(std::move(thread_factory), LoadWorker::Shared));
 }
 
 void
@@ -710,11 +704,12 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         pool->addTaskObserver(std::make_unique<RetryPlacement>());
         return pool;
     }
-    return MakeExecutor<PriorityThreadPoolExecutor>(threads,
-                                                    weights,
-                                                    std::move(thread_factory),
-                                                    use_sequence_queue,
-                                                    default_num_priorities);
+    return std::make_unique<PlacedExecutor<PriorityThreadPoolExecutor>>(
+        threads,
+        weights,
+        std::move(thread_factory),
+        use_sequence_queue,
+        default_num_priorities);
 }
 
 void
