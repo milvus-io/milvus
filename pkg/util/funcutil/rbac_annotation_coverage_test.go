@@ -64,8 +64,8 @@ var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	"DumpMessages": "stream-authenticated CDC/salvage dump",
 	// ExecuteDQL checks the Search privilege for each item in its resolved database and collection.
 	"ExecuteDQL": "per-item Search authorization in the proxy",
-	// GetCompactionState hides compactions outside the caller's collection Compaction grants in Proxy.
-	"GetCompactionState": "collection Compaction authorization in Proxy.GetCompactionState",
+	// GetCompactionState reports a state and task counts, and names no collection, segment or plan.
+	"GetCompactionState": "compaction state and task counts only",
 	// GetCompactionStateWithPlans authorizes the named collection and the tasks' collections in Proxy.
 	"GetCompactionStateWithPlans": "collection Compaction authorization in Proxy.GetCompactionStateWithPlans",
 	// GetComponentStates reports component liveness and does not access user objects.

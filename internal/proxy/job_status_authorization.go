@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -65,9 +66,9 @@ func restoreJobDenied() error {
 // for a job restored from an external snapshot, the global
 // RestoreExternalSnapshot.
 // targetVisible reports whether the caller may also see which collection the
-// job restores into: only a caller authorized on the target or at database "*" may. target is
-// that collection as resolved for the check, nil for a caller that is not
-// checked per object.
+// job restores into: only a caller authorized on the target or at database "*"
+// may. target is that collection as resolved for the check, nil for a caller
+// that is not checked per object.
 func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) (targetVisible bool, target *collectionResource, err error) {
 	restore := commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String()
 	subject, err := resourceSubject(ctx, restore)
@@ -148,54 +149,42 @@ func (a *refreshJobAuthorizer) permits(ctx context.Context, job *datapb.External
 	return allowed, nil
 }
 
-func compactionDenied() error {
-	// Do not reveal whether a compaction exists or the database/collection that owns it.
-	// It reaches the owner of a compaction too, once its collection was dropped
-	// or its tasks were cleaned up.
-	return merr.WrapErrPrivilegeNotPermitted("compaction does not exist or is not accessible")
-}
-
-// compactionSubject is the caller to authorize for compaction status. A
-// caller that is not checked per object needs no task lookup.
-func compactionSubject(ctx context.Context) (rbacSubject, error) {
-	return resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeCompaction.String())
-}
-
-// authorizeCompactionID lets subject see what a compaction ID selected. An ID
-// DataCoord has nothing for is denied like a compaction outside the caller's
-// grants. The denial is an error, not the UndefiedState DataCoord reports for
-// an unknown ID: clients wait for a compaction by polling until it completes,
-// so a caller that lost access to it, for one because its collection was
-// dropped, would never stop waiting. An ID that has a state but no tasks is
-// returned as is: -1 (a manual compaction that planned nothing), or a manual
-// rewrite target before its tasks are generated or after they are cleaned up.
-func (node *Proxy) authorizeCompactionID(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) error {
-	if !subject.bypass && len(plans.GetMergeInfos()) == 0 && plans.GetState() == commonpb.CompactionState_UndefiedState {
-		return compactionDenied()
-	}
-	return node.authorizeCompactionPlans(ctx, subject, plans)
-}
-
 // authorizeCompactionPlans requires Compaction, the privilege that starts a
-// manual compaction, on every collection the tasks belong to.
-func (node *Proxy) authorizeCompactionPlans(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) error {
-	if subject.bypass {
-		return nil
-	}
-	checked := make(map[int64]struct{})
+// manual compaction, on every collection the plans belong to.
+func (node *Proxy) authorizeCompactionPlans(ctx context.Context, plans *milvuspb.GetCompactionPlansResponse) error {
+	owners := make([]int64, 0, len(plans.GetMergeInfos()))
 	for _, info := range plans.GetMergeInfos() {
-		collectionID := info.GetCollectionId()
-		if _, ok := checked[collectionID]; ok {
-			continue
-		}
-		checked[collectionID] = struct{}{}
-		_, allowed, err := node.authorizeCollectionID(ctx, collectionID, subject,
-			commonpb.ObjectPrivilege_PrivilegeCompaction.String(), "compaction")
+		owners = append(owners, info.GetCollectionId())
+	}
+	return node.authorizeOwners(ctx, owners, commonpb.ObjectPrivilege_PrivilegeCompaction.String(), "compaction")
+}
+
+// authorizeSegments requires GetStatistics, the privilege
+// GetPersistentSegmentInfo requires for the same metadata, on the collection
+// each segment belongs to. Segments are named by ID only, so the
+// caller-supplied database and collection say nothing about whose they are.
+func (node *Proxy) authorizeSegments(ctx context.Context, segments []*datapb.SegmentInfo) error {
+	owners := make([]int64, 0, len(segments))
+	for _, info := range segments {
+		owners = append(owners, info.GetCollectionID())
+	}
+	return node.authorizeOwners(ctx, owners, commonpb.ObjectPrivilege_PrivilegeGetStatistics.String(), "segment")
+}
+
+// authorizeOwners requires privilege on every collection in owners, which may
+// repeat. kind names what the collections own in errors.
+func (node *Proxy) authorizeOwners(ctx context.Context, owners []int64, privilege string, kind string) error {
+	subject, err := resourceSubject(ctx, privilege)
+	if err != nil || subject.bypass {
+		return err
+	}
+	for _, collectionID := range lo.Uniq(owners) {
+		_, allowed, err := node.authorizeCollectionID(ctx, collectionID, subject, privilege, kind)
 		if err != nil {
 			return err
 		}
 		if !allowed {
-			return compactionDenied()
+			return merr.WrapErrPrivilegeNotPermitted("not allowed to access %s", kind)
 		}
 	}
 	return nil
