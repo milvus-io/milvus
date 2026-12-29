@@ -92,8 +92,8 @@ func TestQueryPlanNodeMismatchCancellation(t *testing.T) {
 func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	paramtable.Init()
 	fixture := newNodeMismatchFixture(t, true)
-	plans := &recordingQueryPlanClient{QueryViewClient: fixture.client.QueryViewClient()}
-	service := queryclient.NewCompositeViewQueryServiceClient(fixture.client.QueryViewClient(), noQueryNodes{})
+	plans := &recordingQueryPlanClient{SNClient: queryclient.NewSNClient(fixture.client.QueryViewClient(), nil)}
+	service := queryclient.NewCompositeViewQueryServiceClient(plans.SNClient, noQueryNodes{})
 	query := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, plans, service,
 		&retryShardResolver{vchannel: fixture.vchannel})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -132,7 +132,7 @@ func TestQueryPlanOrdinaryErrorsBypassAssignmentRecovery(t *testing.T) {
 					return nil, rpcErr
 				},
 			}, nil, nil)
-			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), "p0", &viewpb.GetQueryPlanRequest{})
+			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), queryTestRoutes()[0], &viewpb.GetQueryPlanRequest{})
 			require.Equal(t, status.Code(rpcErr), status.Code(err))
 			require.Equal(t, 1, calls)
 		})
@@ -229,10 +229,10 @@ func (f *nodeMismatchFixture) waitForReport(t *testing.T, ctx context.Context) {
 func (f *nodeMismatchFixture) read(ctx context.Context, method string) error {
 	shard := qviews.ShardID{VChannel: f.vchannel, ReplicaID: qviews.UnknownReplicaID}
 	if method == "GetMVCCTimestamp" {
-		_, err := f.client.QueryViewClient().GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
+		_, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
 		return err
 	}
-	_, err := f.client.QueryViewClient().GetQueryPlan(ctx, shard.VChannel, &viewpb.GetQueryPlanRequest{Vchannel: shard.VChannel})
+	_, _, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetQueryPlan(ctx, shard.VChannel, &viewpb.GetQueryPlanRequest{Vchannel: shard.VChannel}, queryclient.PlanOptions{})
 	return err
 }
 
@@ -275,14 +275,14 @@ func (s *nodeMismatchQueryServer) SearchOnView(ctx context.Context, req *viewpb.
 }
 
 type recordingQueryPlanClient struct {
-	QueryViewClient
+	*queryclient.SNClient
 	codes []codes.Code
 }
 
-func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	resp, err := c.QueryViewClient.GetQueryPlan(ctx, shard, req)
+func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	resp, source, err := c.SNClient.GetQueryPlan(ctx, shard, req, opts)
 	c.codes = append(c.codes, status.Code(err))
-	return resp, err
+	return resp, source, err
 }
 
 type retryShardResolver struct{ vchannel string }

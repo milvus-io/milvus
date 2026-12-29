@@ -15,7 +15,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -30,13 +29,15 @@ type testPhysicalReads struct {
 	reads       int
 	fetched     [][]int64
 	readReplica *types.PChannelInfoAssigned
+	attempt     *routingAttempt
 }
 
-func (c *testPhysicalReads) ReadHitsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+func (c *testPhysicalReads) ReadHitsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
-	c.readReplica = contextutil.QueryWALReplica(ctx)
+	c.readReplica = sourceWAL(node)
+	c.attempt, _ = ctx.Value(routingAttemptKey{}).(*routingAttempt)
 	values := []int64{}
 	for _, group := range req.Segments {
 		for _, offset := range group.Offsets {
@@ -81,7 +82,7 @@ func TestSearchHitRoutesValidateResponse(t *testing.T) {
 
 func TestSearchHitRoutesReadLocationsInOrder(t *testing.T) {
 	paramtable.Init()
-	ctx := t.Context()
+	ctx := context.WithValue(t.Context(), routingAttemptKey{}, &routingAttempt{hasDifferentReplica: true})
 	rpc := &testPhysicalReads{}
 	s := &searchHitRoutes{client: rpc}
 	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "s"}, Version: &viewpb.QueryViewVersion{}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 99}, LegacyReq: &internalpb.SearchRequest{CollectionID: 3}}
@@ -104,6 +105,10 @@ func TestSearchHitRoutesReadLocationsInOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{107, 207, 301, 108, 107, 107}, data[0].GetScalars().GetLongData().Data)
 	require.Equal(t, 2, rpc.reads)
+	require.NotNil(t, rpc.attempt)
+	require.True(t, rpc.attempt.hasDifferentReplica)
+	require.EqualValues(t, 3, rpc.attempt.collectionID)
+	require.Nil(t, rpc.attempt.pickerChanged)
 	// Both sources own (1, 7). Only the repeat within the first source is shared.
 	require.ElementsMatch(t, [][]int64{{107, 108, 207}, {301, 107}}, rpc.fetched)
 	limit := &paramtable.Get().QuotaConfig.MaxOutputSize
@@ -155,13 +160,13 @@ func TestSearchHitRPCsKeepIssuingWALReplica(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()
 	source := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p0", WALReplicaID: 101}}
-	other := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p0", WALReplicaID: 102}}
+
 	rpc := &testPhysicalReads{}
 	s := &searchHitRoutes{client: rpc}
 	loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}}
 	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "v"}}
-	require.NoError(t, s.recorder(contextutil.WithQueryWALReplica(ctx, source), qviews.StreamingNode{PChannel: "p0"}, req)(&internalpb.SearchResults{HitLocations: loc}))
-	ctx = contextutil.WithQueryWALReplica(ctx, other)
+	require.NoError(t, s.recorder(ctx, targetNode(qviews.StreamingNode{PChannel: "p0"}, source), req)(&internalpb.SearchResults{HitLocations: loc}))
+
 	_, err := s.Read(ctx, loc, []int64{101}, nil)
 	require.NoError(t, err)
 	require.Same(t, source, rpc.readReplica)
@@ -192,6 +197,7 @@ func (s *fakeLocationStream) Recv() (*internalpb.SearchResults, error) {
 	s.chunk = nil
 	return c, nil
 }
+
 func (*fakeLocationStream) Interrupt() (*internalpb.SearchResults, error) { return nil, nil }
 func (*fakeLocationStream) Close() error                                  { return nil }
 
@@ -201,15 +207,15 @@ type recordingLocationViewClient struct {
 	reads    *testPhysicalReads
 }
 
-func (c *recordingLocationViewClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	contextutil.RecordQueryWALReplica(ctx, c.executed)
+func (c *recordingLocationViewClient) SearchOnView(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	node.(*WALTarget).Executed = c.executed
 	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
 		HitLocations: &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}},
 	}}, nil
 }
 
-func (c *recordingLocationViewClient) SearchOnViewStream(ctx context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
-	contextutil.RecordQueryWALReplica(ctx, c.executed)
+func (c *recordingLocationViewClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+	node.(*WALTarget).Executed = c.executed
 	return &fakeLocationStream{chunk: &internalpb.SearchResults{
 		HitLocations: &internalpb.SearchHitLocations{SegmentIds: []int64{9}, SegmentOffsets: []int64{4}},
 	}}, nil
@@ -231,8 +237,8 @@ func TestSearchHitLocationClientTracksExecutingWALReplica(t *testing.T) {
 	inner := &recordingLocationViewClient{executed: executed, reads: reads}
 	routes := &searchHitRoutes{client: inner}
 	client := &locationSearchClient{ViewQueryServiceClient: inner, routes: routes}
-	ctx := contextutil.WithQueryWALReplica(t.Context(), planned)
-	node := qviews.StreamingNode{PChannel: "p0"}
+	ctx := t.Context()
+	node := targetNode(qviews.StreamingNode{PChannel: "p0"}, planned)
 	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "v0"}}
 
 	resp, err := client.SearchOnView(ctx, node, req)
@@ -333,4 +339,32 @@ func TestSearchHitRoutesCircuitBreakerAndRetryContext(t *testing.T) {
 			require.Equal(t, tc.wantNodeExcl, len(attempt.constraints.GetExcludedQueryNodeIds()) > 0)
 		})
 	}
+}
+
+func TestSearchHitRoutesRejectInvalidWorkerSources(t *testing.T) {
+	ctx := t.Context()
+	routes := &searchHitRoutes{}
+	node := qviews.NewQueryNode(1)
+	req := &viewpb.SearchOnViewRequest{}
+	record := routes.recorder(ctx, node, req)
+	foreign := &internalpb.SearchHitLocations{SegmentIds: []int64{1}, SegmentOffsets: []int64{2}, SourceIndices: []uint32{7}}
+	require.Error(t, record(&internalpb.SearchResults{HitLocations: foreign}))
+	require.Error(t, record(&internalpb.SearchResults{SubResults: []*internalpb.SubSearchResults{{HitLocations: foreign}}}))
+	require.Empty(t, routes.owners)
+	for _, loc := range []*internalpb.SearchHitLocations{
+		nil, foreign, {SegmentIds: []int64{1}}, {SegmentIds: []int64{1}, SegmentOffsets: []int64{2}},
+	} {
+		_, err := routes.Read(ctx, loc, []int64{101}, nil)
+		require.Error(t, err)
+	}
+	_, err := routes.Read(ctx, &internalpb.SearchHitLocations{}, nil, nil)
+	require.NoError(t, err)
+	client := &locationSearchClient{routes: routes, ViewQueryServiceClient: &legacyServiceClient{
+		searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+			return nil, merr.ErrServiceUnavailable
+		},
+	}}
+	_, err = client.SearchOnViewStream(ctx, node, req)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Empty(t, routes.owners)
 }

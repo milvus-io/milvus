@@ -35,7 +35,7 @@ func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
 		plans := 0
 		lateFinished := false
 		started := make(chan struct{})
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			require.Equal(t, "p_1v0", shard)
 			require.True(t, req.PrimaryOnly)
 			require.IsType(t, &viewpb.GetQueryPlanRequest_BarrierMvcc{}, req.GetMvcc())
@@ -128,7 +128,7 @@ func TestStatisticsLocalSwitchResetsInlineAndWorkers(t *testing.T) {
 	older.DataVersion.StreamingVersion = 0
 	older.Routes[0].ReplicaId = 4
 	resp.Groups = append(resp.Groups, older)
-	planner := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).Return(resp, nil).Build()
+	planner := mockey.Mock((*fakeQueryPlanClient).getPlan).Return(resp, nil).Build()
 	defer planner.UnPatch()
 	defer mockey.Mock((*fakeViewQueryServiceClient).StatisticsOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, _ *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 		if node.(qviews.QueryNode).ID == 11 {

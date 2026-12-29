@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -28,10 +29,10 @@ func TestQNStoreBoundsAndLifetime(t *testing.T) {
 		s.record(t.Context(), qnKey{id, 7}, now.Add(-time.Second), now, decay, queryOK)
 		s.recordShard(id, now, time.Second, decay)
 	}
-	require.Len(t, s.fine[7].entries, finePerShard)
-	require.Len(t, s.collections[0].entries, collectionsPerShard)
+	require.Len(t, s.fine[7].Entries, finePerShard)
+	require.Len(t, s.collections[0].Entries, collectionsPerShard)
 	id := int64((finePerShard + 10) * qnShardCount)
-	require.Nil(t, s.collections[0].entries[id].value.outcomes)
+	require.Nil(t, s.collections[0].Entries[id].Value.Outcomes)
 	require.True(t, s.AllowHedge(id, now, 0.9))
 	for range 10 {
 		s.RecordHedge(id, now, false, decay)
@@ -41,18 +42,18 @@ func TestQNStoreBoundsAndLifetime(t *testing.T) {
 	require.True(t, s.AllowHedge(id, now.Add(time.Minute), 0.9))
 	require.True(t, s.estimate(qnKey{1, 7}, now, decay).known)
 	s.maybeCleanup(now.Add(4*time.Minute), decay)
-	require.Empty(t, s.fine[7].entries)
-	require.Empty(t, s.collections[0].entries)
+	require.Empty(t, s.fine[7].Entries)
+	require.Empty(t, s.collections[0].Entries)
 	require.Equal(t, 1, s.estimate(qnKey{1, 7}, now, decay).inflight)
 	end()
 	s.maybeCleanup(now.Add(4*time.Minute+time.Second), decay)
-	require.Contains(t, s.nodes[7].entries, int64(7))
+	require.Contains(t, s.nodes[7].Entries, int64(7))
 	s.maybeCleanup(now.Add(5*time.Minute), decay)
-	require.Empty(t, s.nodes[7].entries)
-	require.Equal(t, 6*time.Minute, idleTTL(time.Minute))
+	require.Empty(t, s.nodes[7].Entries)
+	require.Equal(t, 6*time.Minute, lbstats.IdleTTL(time.Minute))
 	ctx, cancel := context.WithDeadline(t.Context(), now.Add(time.Second))
 	defer cancel()
-	require.Equal(t, time.Second, replicaAttemptPenalty(ctx, now, now))
+	require.Equal(t, time.Second, lbstats.AttemptPenalty(ctx, now, now))
 }
 
 func TestQNConcurrentCleanup(t *testing.T) {
@@ -114,7 +115,7 @@ func TestQNSingleHopAttribution(t *testing.T) {
 	inner.resp.LegacyResults.Status = merr.Success()
 	require.NoError(t, read(0))
 	require.True(t, client.stats.estimate(qnKey{0, 5}, time.Now(), decay).known)
-	require.Empty(t, client.stats.fineShard(qnKey{0, 5}).entries)
+	require.Empty(t, client.stats.fineShard(qnKey{0, 5}).Entries)
 	require.NoError(t, read(9))
 	require.True(t, client.stats.estimate(k, time.Now(), decay).known)
 }
@@ -200,14 +201,14 @@ func TestQNStatsIgnoreOverload(t *testing.T) {
 		s.record(t.Context(), k, now.Add(-elapsed), now, decay, class)
 	}
 	record(queryQNOverload, time.Millisecond)
-	require.Empty(t, s.nodes[1].entries)
-	require.Empty(t, s.fineShard(k).entries)
+	require.Empty(t, s.nodes[1].Entries)
+	require.Empty(t, s.fineShard(k).Entries)
 
 	record(queryOK, 2*time.Millisecond)
 	record(queryNodeFailure, 0)
 	// Check both tiers independently because estimate merges their penalties.
-	node := &s.nodes[1].entries[1].value.latency
-	fine := &s.fineShard(k).entries[k].value
+	node := &s.nodes[1].Entries[1].Value.latency
+	fine := &s.fineShard(k).Entries[k].Value
 	beforeNode, beforeFine := *node, *fine
 	record(queryQNOverload, time.Second)
 	require.Equal(t, beforeNode, *node)

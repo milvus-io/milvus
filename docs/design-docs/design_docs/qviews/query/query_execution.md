@@ -7,6 +7,26 @@ barrier production and ordered delivery are provided by master. The plan's QN
 workers use the existing ViewQueryService protocol through the client's injected
 ViewQueryServiceClient.
 
+## Worker transport and first chunk
+
+The SN and QN `QueryViewClient` transports issue one RPC per explicit
+destination. Policy resides in `internal/views/queryclient`. The SN executor
+uses the plan source as a fallback and primes the first stream chunk before
+committing to a replica. Once a Search returns offsets, physical reads stay
+on the worker that produced them.
+
+Batch and streaming QN hedges share `lbstats.RaceHedge` with SN planning.
+The stream race commits at the first chunk or clean EOF. The QN latency
+sample adds time spent opening that QN stream and receiving its first chunk.
+Waiting for peers to open, including SN priming, contributes no QN latency.
+The winner keeps its stream lifetime and losing streams are closed.
+
+After all streams close, ordinary receive retries require worker attribution
+on the terminal error itself. HybridSearch checks every independent failure
+against `canRestartStream` before admitting the round. A successful but
+truncated optimized Search or HybridSearch gets one unoptimized correctness
+pass under the [request budget rules](query_client.md#layered-retries-and-hedging).
+
 ## StreamingNode task acquisition
 
 `SNQueryViewHandler` acquires the exact plan version in Ready or Up.

@@ -14,17 +14,28 @@ Proxy Search, Query, Delete, Upsert and Iterator use the legacy QueryView
 client. Coordinator publication and the SN/QN resources are wired in this
 branch. The generic staged client API is not the production entry.
 
-The injected QN transport must opt into `contextutil.WithFailFastPick`, disable
-hidden same-node gRPC retries (`WithDisableRetry()` and `waitForReady=false`),
-and report structured per-worker failure context (`workNodeFailure`) covering
-`viewerror.NodeSessionUnavailable`, `VIEW_CODE_ON_SHUTDOWN`, in-flight
-`codes.Unavailable`, and `ErrSubConnNotReady`. The QN handler captures the picker revision before
-dispatch. Proxy wires the same picker's availability snapshot into planning so
-a racing connectivity update can wake the shard.
-Inject `streaming.WAL().QueryViewClient()` as QueryPlanClient for owner-routed
-query RPCs. `HandlerClient.QueryViewClient()` implements the same planning
-contract. Clients own no replica discovery subscriptions and do not close the
-shared WALAccesser or HandlerClient.
+Proxy passes its SN and QN transports, shard resolver and configuration to
+`queryclient.NewProxyViewQueryClient` once. Both handlers expose discovery
+and a single fail-fast RPC to an explicit destination. Each call selects the
+server ID and disables wait-for-ready and buffered retries. Neither transport
+chooses a replica, retries, hedges, samples latency or reads Proxy policy.
+The SN handler retains the shared assignment watcher, availability snapshot,
+rebalance trigger and connection. Query clients do not close these resources.
+
+`queryclient.SNClient` implements planning and WAL execution. It receives
+`PlanOptions` directly and returns the winning assignment alongside the plan.
+Each WAL worker receives its own `WALTarget` with the plan source and records
+the actual executor for pinned reads. No `contextutil` switch selects a replica,
+changes retry policy or publishes the winner. The QN picker revision and
+availability snapshot let a racing connectivity update wake a shard.
+
+The SN and QN paths share `lbstats` sharding, eviction, inverse-cost draws and
+`RaceHedge` coordination. They maintain independent latency, P99, hedge outcome
+and retry-token state. SN observations use PChannel and SN ID, while QN
+observations use collection and QN ID. A planning hedge, batch execution hedge
+and first-chunk stream hedge follow the same delay, admission, cancellation
+and outcome rules. Concurrent losing calls to the same QN count once.
+
 Both client constructors also require `ViewQueryClientConfig.LoadInfoClient`
 to be supplied by the Coordinator client. This is a separate dependency from
 the streaming transport; parent Proxy wiring must inject its MixCoord client.
@@ -92,9 +103,9 @@ scope capable of resolving that failure, eliminating multiplicative retries:
    `ErrQueryViewNotReady` whose Layer 2 shard budget is already exhausted,
    retries overload only for an eligible Hybrid receive failure, rejects Q1 terminal errors, and
    **never** mutates an Iterator's first-chosen logical `BarrierMVCC` (`B`) or
-   TTL baseline. Existing Proxy outer paths (`ErrInconsistentRequery`,
-   unoptimized Search fallback, recall ground truth) are bounded under the same
-   `maxWholeAttempts` accounting.
+   TTL baseline. `ErrInconsistentRequery` and recall ground truth consume
+   ordinary whole attempts. The unoptimized TopK correctness pass has a
+   separate, single-use allowance.
 
 ### Unified `QueryRetryBudget` and error normalization boundary
 
@@ -124,6 +135,17 @@ committed mutations):
   never retries an exhausted `ALL_CANDIDATES_EXCLUDED` wait, a local
   resolver/reducer error, or a collection where any required shard has zero
   remaining budget.
+
+On first entry the shard client binds its configured attempt and routing-wait
+limits to the request, including contexts created earlier by Proxy. Later
+entries preserve the remaining budget. When TopK reduction returns fewer hits
+than requested and result-limit checking is enabled, Search and HybridSearch
+run once with the optimization disabled. This correctness fallback permits
+one dispatch per logical shard even after whole attempts, shard attempts or
+routing wait have run out. It preserves the deadline, exclusions and overload
+switch state. It grants no ordinary retries, additional waits or hedges.
+AutoLoad handles a recoverable `ErrCollectionNotLoaded` before rejecting other
+input errors, subject to ordinary retry admission.
 
 Inside Layer 1 and Layer 2, raw `ViewError`, `workNodeFailure`, and transport
 errors remain intact for accurate four-quadrant classification. Collection-level
@@ -172,7 +194,7 @@ explicit MVCC pairs, Layer 1-A orders healthy WAL replicas per PChannel.
 The default `latency_weighted` policy samples the first choice using inverse
 cost derived from decayed latency, penalties and in-flight work, with a
 minimum share for exploration. Other policies fall back to round robin. Local picker readiness filters unavailable SNs when any
-are ready. During cold startup the handler can retry the full set. Assignment
+are ready. During cold startup the SN planner can retry the full set. Assignment
 and picker revisions captured before dispatch can both interrupt the retry backoff.
 
 In Layer 1-A Phase 1 planning, an unavailable connection, shutdown, overload
@@ -183,9 +205,11 @@ View recovery, WAL coverage or runtime visibility returns `NotPrimary`, and
 `WALReplicaExecutor` immediately tries the next route, ending with the RW. An RO
 can lag the writer and have fewer serving Views: if it reports `ViewNotFound` or
 `ALL_CANDIDATES_EXCLUDED`, `WALReplicaExecutor` continues through the remaining
-routes, including the RW, with the same exclusions. Either error from the writer
-returns immediately. If every route is an RO reporting one of these two errors,
-the handler returns the last error without waiting for an assignment change.
+routes, including the RW, with the same exclusions. The writer returns either error
+immediately. If an RO reported `ALL_CANDIDATES_EXCLUDED` and no candidate
+succeeded or overloaded, the planner returns that exclusion as soon as the
+round ends, even when another route requested a wait. The shard client can
+refresh QN constraints before trying the next snapshot.
 If a snapshot exhausts its routes with both overload and transient View or MVCC
 lag, Layer 1-A returns the lag error immediately so Layer 2 can replan without
 waiting for an assignment change. If every reachable, serving WAL replica is
@@ -301,11 +325,9 @@ A response completing after cancellation therefore cannot leak into the next
 attempt. Other shards retain their results. The caller context bounds foreground
 attempts; non-retryable errors are returned to the caller.
 
-`handler.QueryViewClient` owns SN assignment lookup and RPC readiness handling.
-Phase 1 can wait for WAL readiness. A failure at the MVCC source during Phase 2 returns
-to query orchestration. SN services retain WAL readiness handling. The injected QN transport is required to use
-an explicit fail-fast picker mode and disable hidden same-node gRPC retries;
-ordinary WAL RPCs keep their existing picker behavior.
+The SN planner in `queryclient` can wait on WAL revisions and picker changes.
+Phase 2 uses a single ready snapshot. SN services retain local WAL readiness
+checks. Ordinary WAL RPCs keep their existing picker behavior.
 `UpRecovering` waits inside SN candidate discovery for local state notifications, under
 the same caller deadline, rather than repeatedly generating plans.
 
@@ -629,6 +651,8 @@ without replanning. See [plan and MVCC contracts](query_plan.md) and
 ## Key packages and tests
 
 - `internal/views/queryclient/{shard_client,legacy_client,legacy_reduce,requery}.go`
+- `internal/views/queryclient/{sn_planner,sn_executor,sn_stats,qn_stats}.go`
+- `internal/views/lbstats/{store,weight,hedge}.go`
 - `internal/streamingnode/client/handler/query_view_client.go`
 - `internal/views/qviews/query_payload.go`
 - `legacy_reduce_test.go`: reduction, fixed MVCC/barrier retries, late-response

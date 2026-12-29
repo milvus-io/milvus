@@ -434,6 +434,31 @@ func TestStreamHedgeSNOpenBarrier(t *testing.T) {
 		resp := streamPlan(req, "p_100v0", true)
 		a := resp.Groups[0].Routes[0]
 		a.WorkNodes = append(a.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
+		s := hedgeTestClient(t, resp, &legacyServiceClient{searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+			if node.NodeType() == qviews.NodeTypeStreamingNode {
+				time.Sleep(120 * time.Millisecond)
+			} else {
+				time.Sleep(2 * time.Millisecond)
+			}
+			return &fakeSearchStream{}, nil
+		}})
+		s.config = func() SelectionConfig { return SelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Second} }
+		streams, plan, err := s.SearchStreams(t.Context(), &ShardSearchRequest{Req: req, VChannel: "p_100v0"}, 128)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, plan.ShardID.ReplicaID)
+		for _, stream := range streams {
+			require.NoError(t, stream.Close())
+		}
+		synctest.Wait()
+		est := s.stats.estimate(qnKey{100, 11}, time.Now(), time.Second)
+		require.True(t, est.known)
+		require.Equal(t, 2*time.Millisecond, est.mean)
+	})
+	synctest.Test(t, func(t *testing.T) {
+		req := newTestSearchRequest(1)
+		resp := streamPlan(req, "p_100v0", true)
+		a := resp.Groups[0].Routes[0]
+		a.WorkNodes = append(a.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
 		s := hedgeTestClient(t, resp, &legacyServiceClient{searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
 			if node.NodeType() == qviews.NodeTypeStreamingNode {
 				<-ctx.Done()

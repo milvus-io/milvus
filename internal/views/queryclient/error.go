@@ -46,8 +46,18 @@ func (r *QueryRetryContext) publicError(err error) error {
 	return ToMilvusError(err)
 }
 
-// publicStreamError records worker attribution across concurrent sub-streams
-// without letting sibling cancellation clear an earlier worker failure.
+// Preserve attribution on the terminal receive error across public conversion.
+// A previous worker failure may already have recovered on this same request.
+type streamWorkerError struct{ error }
+
+func (e *streamWorkerError) Unwrap() error { return e.error }
+
+// IsStreamWorkerError reports whether this receive failure came from a worker.
+func IsStreamWorkerError(err error) bool {
+	var worker *streamWorkerError
+	return errors.As(err, &worker)
+}
+
 func (r *QueryRetryContext) publicStreamError(err error) error {
 	var worker *workNodeFailure
 	if errors.As(err, &worker) && classifyQueryError(err) != queryCanceled {
@@ -55,6 +65,7 @@ func (r *QueryRetryContext) publicStreamError(err error) error {
 		r.workerAttributedFailure = true
 		r.markWholeChargeLocked(worker)
 		r.mu.Unlock()
+		return &streamWorkerError{ToMilvusError(err)}
 	}
 	return ToMilvusError(err)
 }

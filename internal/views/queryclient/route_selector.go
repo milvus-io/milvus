@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -357,27 +358,16 @@ func (s latencyWeightedSelector) pickReplica(collectionID int64, pool candidateP
 	if known > 0 {
 		fallback = time.Duration(total / float64(known))
 	}
-	weights := make([]float64, len(pool.ids))
-	sum := 0.0
+	costs := make([]float64, len(pool.ids))
 	for i, id := range pool.ids {
-		routes := costRoutes(pool.live[id], f.BypassHandoff)
-		weights[i] = 1 / replicaCost(routes, nodes, fallback)
-		sum += weights[i]
+		costs[i] = replicaCost(costRoutes(pool.live[id], f.BypassHandoff), nodes, fallback)
 	}
-	n := float64(len(pool.ids))
-	floor := min(f.selection.MinShare, 1/n)
-	draw := rand.Float64()
-	for i, w := range weights[:len(weights)-1] {
-		draw -= floor + (1-floor*n)*w/sum
-		if draw < 0 {
-			return pool.ids[i]
-		}
-	}
-	return pool.ids[len(pool.ids)-1]
+	return pool.ids[lbstats.PickCost(costs, func(cost float64) float64 { return cost }, f.selection.MinShare, rand.Float64())]
 }
 
 // executionPlan owns a branch's mutable tuning state before FilterOnly or ANN.
 type executionPlan struct {
+	source *types.PChannelInfoAssigned
 	*viewpb.QueryPlanGroup
 	WorkNodes []*viewpb.QueryPlanWorkNode
 	Version   *viewpb.QueryViewVersion
@@ -403,5 +393,12 @@ func (r *CandidateRoute) prepare(routing *routingAttempt) *plannedShard {
 	default:
 		group.Request = &viewpb.QueryPlanGroup_StatisticsRequest{StatisticsRequest: proto.CloneOf(g.StatisticsReq)}
 	}
-	return &plannedShard{plan: retained, routing: routing, response: &executionPlan{QueryPlanGroup: group, WorkNodes: r.RawNodes, Version: retained.Version, Mvcc: retained.Mvcc}}
+	return &plannedShard{plan: retained, routing: routing, response: &executionPlan{source: retained.walReplica, QueryPlanGroup: group, WorkNodes: r.RawNodes, Version: retained.Version, Mvcc: retained.Mvcc}}
+}
+
+func (r *CandidateRoute) prepareAttempt(routing *routingAttempt, collectionID int64, alternative bool) *plannedShard {
+	routing.collectionID, routing.hasDifferentReplica = collectionID, alternative
+	shard := r.prepare(routing)
+	shard.hasDifferentReplica = alternative
+	return shard
 }

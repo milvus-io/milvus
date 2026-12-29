@@ -16,7 +16,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -29,7 +28,7 @@ import (
 func TestHybridReceiveArbitration(t *testing.T) {
 	overload := merr.ErrServiceTooManyRequests
 	unavailable := status.Error(codes.Unavailable, "gone")
-	wal := contextutil.MarkWALGroupOverload(overload)
+	wal := markWALGroupOverload(overload)
 	for _, tc := range []struct {
 		name  string
 		a, b  error
@@ -44,6 +43,11 @@ func TestHybridReceiveArbitration(t *testing.T) {
 		{"wal unavailable", wal, unavailable, false},
 		{"input", overload, merr.ErrParameterInvalid, false},
 		{"excluded", unavailable, viewerror.NewAllCandidatesExcluded(), false},
+		{"rate limit", unavailable, merr.ErrServiceRateLimit, false},
+		{"local", unavailable, &viewerror.LocalClientError{Cause: unavailable}, false},
+		{"schema", unavailable, merr.ErrQueryViewSchemaMismatch, false},
+		{"not loaded", unavailable, merr.ErrCollectionNotLoaded, false},
+		{"bad input", unavailable, merr.WrapErrAsInputError(merr.ErrServiceUnavailable), false},
 		{"exhausted", overload, unavailable, false},
 		{"unavailable only", unavailable, context.Canceled, true},
 	} {
@@ -132,7 +136,7 @@ func TestHybridReceiveRejectUnattributed(t *testing.T) {
 }
 
 func TestHybridReceiveForcedSwitch(t *testing.T) {
-	for _, mode := range []string{"writer fallback", "no token", "same replica", "switched unavailable", "late hedge overload"} {
+	for _, mode := range []string{"writer fallback", "no token", "same replica", "planning failure", "switched unavailable", "late hedge overload"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := NewQueryRetryContext()
@@ -140,7 +144,7 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 				key := logicalShard{100, "p_100v0"}
 				var plans atomic.Int32
 				var calls [5]atomic.Int32
-				planner := &legacyPlanClient{getQueryPlan: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				planner := &legacyPlanClient{planWithOptions: func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 					pass := plans.Add(1)
 					onlyOld := pass == 2 && (mode == "writer fallback" || mode == "same replica")
 					resp := streamPlan(req.GetLegacySearchRequest(), vc, !onlyOld)
@@ -149,11 +153,16 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 						addAlternative(resp, 3, 13)
 						addAlternative(resp, 4, 14)
 					}
-					if mode == "writer fallback" && pass == 2 {
-						contextutil.RecordQueryWALReplica(ctx, &types.PChannelInfoAssigned{Channel: types.PChannelInfo{AccessMode: types.AccessModeRO}})
+					var source *types.PChannelInfoAssigned
+					assert.Equal(t, pass > 1, opts.FailFast)
+					if mode == "planning failure" && pass == 2 {
+						return nil, nil, status.Error(codes.Unavailable, "writer unavailable")
 					}
-					assert.Equal(t, pass == 3, contextutil.WriterFirstQueryPlan(ctx))
-					return resp, nil
+					if mode == "writer fallback" && pass == 2 {
+						source = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{AccessMode: types.AccessModeRO}}
+					}
+					assert.Equal(t, pass == 3, opts.WriterFirst)
+					return resp, source, nil
 				}}
 				service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
 					id := req.ShardId.ReplicaId
@@ -211,7 +220,7 @@ func TestHybridReceiveForcedSwitch(t *testing.T) {
 				result, err = c.Search(ctx, request)
 				require.Nil(t, r.takeOverload(key))
 				require.EqualValues(t, 2, calls[1].Load())
-				if mode == "no token" || mode == "same replica" {
+				if mode == "no token" || mode == "same replica" || mode == "planning failure" {
 					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 					require.Zero(t, calls[2].Load())
 					require.False(t, r.shards[key].overloadSwitched)
@@ -263,7 +272,7 @@ func TestHybridReceiveSameReducerVeto(t *testing.T) {
 					close(start)
 				}
 				if isWAL {
-					return contextutil.MarkWALGroupOverload(merr.ErrServiceTooManyRequests)
+					return markWALGroupOverload(merr.ErrServiceTooManyRequests)
 				}
 				return status.Error(codes.Unavailable, "down")
 			}}, nil

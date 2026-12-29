@@ -28,6 +28,7 @@ type logicalShard struct {
 }
 
 type shardBudget struct {
+	fallbackUsed     bool
 	deposited        bool
 	planHedgeUsed    bool
 	execHedgeUsed    bool
@@ -48,11 +49,13 @@ type transientRetry struct {
 // QueryRetryContext belongs to one public request. Attach it before resolving
 // shards and keep it across whole-request retries, including retained refills.
 type QueryRetryContext struct {
-	mu               sync.Mutex
-	maxWholeAttempts int
-	wholeAttempts    int
-	maxShardAttempts int
-	shards           map[logicalShard]shardBudget
+	mu                  sync.Mutex
+	configured          bool
+	correctnessFallback bool
+	maxWholeAttempts    int
+	wholeAttempts       int
+	maxShardAttempts    int
+	shards              map[logicalShard]shardBudget
 
 	// Charge the union of concurrent admission waits, once per wall-clock
 	// interval. Time spent executing healthy work does not spend this budget.
@@ -98,19 +101,59 @@ func EnsureQueryRetryContext(ctx context.Context) context.Context {
 }
 
 func (s *shardViewQueryClient) withRetryContext(ctx context.Context) context.Context {
-	if QueryRetryContextFromContext(ctx) != nil {
-		return ctx
+	ctx = EnsureQueryRetryContext(ctx)
+	r := QueryRetryContextFromContext(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.configured {
+		r.configured = true
+		if s.maxRetries > 0 {
+			r.maxShardAttempts = s.maxRetries
+		}
+		if !r.routingWaitExhausted {
+			r.routingWaitBudget = s.breaker.cfg.MaxRoutingWait
+		}
 	}
-	retry := NewQueryRetryContext()
-	if s.maxRetries > 0 {
-		retry.maxShardAttempts = s.maxRetries
+	return ctx
+}
+
+// BeginCorrectnessFallback switches the public request to its final, unoptimized
+// pass. Each logical shard gets exactly one dispatch, including shards that have
+// exhausted ordinary attempts. No observations, limits or switch flags reset.
+func (r *QueryRetryContext) BeginCorrectnessFallback() func() {
+	if r == nil {
+		return func() {}
 	}
-	retry.routingWaitBudget = s.breaker.cfg.MaxRoutingWait
-	return WithQueryRetryContext(ctx, retry)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.correctnessFallback = true
+	// AutoLoad may still use a previously unspent ordinary retry after a
+	// failed fallback. Ending this scope never restores any consumed budget.
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.correctnessFallback = false
+	}
+}
+
+func (r *QueryRetryContext) inCorrectnessFallback() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.correctnessFallback
+}
+
+func (r *QueryRetryContext) exhausted(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	if r.correctnessFallback {
+		return b.fallbackUsed
+	}
+	return b.attempts >= r.maxShardAttempts
 }
 
 func (r *QueryRetryContext) canRetryWholeLocked(vchannels []string, collectionID *int64) bool {
-	if r.wholeAttempts >= r.maxWholeAttempts || r.routingWaitExhausted {
+	if r.correctnessFallback || r.wholeAttempts >= r.maxWholeAttempts || r.routingWaitExhausted {
 		return false
 	}
 	for key, budget := range r.shards {
@@ -223,6 +266,16 @@ func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, buc
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	budget := r.shards[key]
+	if r.correctnessFallback {
+		if budget.fallbackUsed || (switchReplica && budget.overloadSwitched) {
+			return false, nil
+		}
+		budget.fallbackUsed = true
+		budget.attempts++
+		budget.overloadSwitched = budget.overloadSwitched || switchReplica
+		r.shards[key] = budget
+		return true, nil
+	}
 	if budget.attempts >= r.maxShardAttempts || (switchReplica && budget.overloadSwitched) {
 		return false, nil
 	}
@@ -264,7 +317,7 @@ func (r *QueryRetryContext) takeTransient(key logicalShard) *transientRetry {
 func (r *QueryRetryContext) bypassHandoff(key logicalShard) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.wholeAttempts > 1 || r.shards[key].attempts > 0
+	return r.correctnessFallback || r.wholeAttempts > 1 || r.shards[key].attempts > 0
 }
 
 func (r *QueryRetryContext) beginWait() time.Duration {
@@ -292,14 +345,14 @@ func (r *QueryRetryContext) endWait() bool {
 func (r *QueryRetryContext) CanClaimPlanHedge(key logicalShard) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.shards[key].planHedgeUsed
+	return !r.correctnessFallback && !r.shards[key].planHedgeUsed
 }
 
 func (r *QueryRetryContext) TryClaimPlanHedge(key logicalShard) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	b := r.shards[key]
-	if b.planHedgeUsed {
+	if r.correctnessFallback || b.planHedgeUsed {
 		return false
 	}
 	b.planHedgeUsed = true
@@ -310,14 +363,14 @@ func (r *QueryRetryContext) TryClaimPlanHedge(key logicalShard) bool {
 func (r *QueryRetryContext) CanClaimExecHedge(key logicalShard) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.shards[key].execHedgeUsed
+	return !r.correctnessFallback && !r.shards[key].execHedgeUsed
 }
 
 func (r *QueryRetryContext) TryClaimExecHedge(key logicalShard) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	b := r.shards[key]
-	if b.execHedgeUsed {
+	if r.correctnessFallback || b.execHedgeUsed {
 		return false
 	}
 	b.execHedgeUsed = true
@@ -380,7 +433,7 @@ func (r *QueryRetryContext) AdmitStreamReceiveRetry(collectionID int64, result *
 		return false
 	}
 	if result == nil || result.round == nil {
-		return unavailable && r.WorkerAttributedFailure() && r.TryBeginWholeRetry(collectionID, nil)
+		return unavailable && IsStreamWorkerError(err) && r.TryBeginWholeRetry(collectionID, nil)
 	}
 	if !unavailable && !errors.Is(err, merr.ErrServiceTooManyRequests) {
 		return false
@@ -392,7 +445,7 @@ func (r *QueryRetryContext) AdmitStreamReceiveRetry(collectionID int64, result *
 	var workers []*workNodeFailure
 	for _, f := range result.round.failures {
 		class := classifyQueryError(f.err)
-		if f.wasOverloadSwitch || class == queryWALOverload || isQueryInputError(f.err) || IsAllCandidatesExcluded(f.err) {
+		if f.wasOverloadSwitch || !canRestartStream(f.err) {
 			return false
 		}
 		var worker *workNodeFailure

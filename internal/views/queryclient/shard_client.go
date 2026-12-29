@@ -42,9 +42,13 @@ type SelectionConfig struct {
 }
 
 func (s *shardViewQueryClient) selectionConfig() SelectionConfig {
+	return selectionConfig(s.config)
+}
+
+func selectionConfig(config func() SelectionConfig) SelectionConfig {
 	var cfg SelectionConfig
-	if s.config != nil {
-		cfg = s.config()
+	if config != nil {
+		cfg = config()
 	}
 	if cfg.Decay <= 0 {
 		cfg.Decay = 10 * time.Second
@@ -261,7 +265,7 @@ type plannedShard struct {
 }
 
 func (p *plannedShard) executionContext(ctx context.Context) context.Context {
-	return context.WithValue(contextutil.WithQueryWALReplica(ctx, p.plan.walReplica), routingAttemptKey{}, p.routing)
+	return context.WithValue(ctx, routingAttemptKey{}, p.routing)
 }
 
 // This state follows one shard across stream setup and pre-output restarts.
@@ -322,7 +326,7 @@ func (r *shardRetryState) prepareRetry(ctx context.Context, err error) error {
 		return selectFailure(ctx, []error{err})
 	}
 	class := classifyQueryError(err)
-	exhausted := r.retry.ShardAttempts(r.key.collectionID, r.key.vchannel) >= r.retry.maxShardAttempts
+	exhausted := r.retry.exhausted(r.key)
 	retry, charge := decideRetry(class, r.overload != nil, r.hasDifferentReplica, exhausted)
 	if !retry {
 		if r.overload != nil && (class == queryQNOverload || retryableQueryError(err)) {
@@ -368,7 +372,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 			r.fromOverloadSwitch = true
 		}
 	}
-	if r.overload == nil && r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
+	if r.overload == nil && r.retry.exhausted(r.key) {
 		return nil, merr.WrapErrServiceUnavailableMsg("query shard attempt budget exhausted for %s", vchannel)
 	}
 	started := time.Now()
@@ -414,7 +418,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 			}
 			return plan, nil
 		}
-		if r.denied {
+		if r.denied || r.retry.inCorrectnessFallback() {
 			return nil, err
 		}
 		if plan != nil || r.overload != nil {
@@ -453,7 +457,7 @@ func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string
 					return nil, loadErr
 				}
 			} else {
-				if !r.retry.consumeShard(r.key, false) || r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
+				if !r.retry.consumeShard(r.key, false) || r.retry.exhausted(r.key) {
 					return nil, err
 				}
 				if class == queryNodeFailure {
@@ -487,7 +491,7 @@ func (s *shardViewQueryClient) selectLocal(ctx context.Context, r *shardRetrySta
 	})
 }
 
-func (s *shardViewQueryClient) planShard(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, r *shardRetryState, bypass bool) error {
+func (s *shardViewQueryClient) planShard(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, r *shardRetryState, bypass bool, opts PlanOptions) error {
 	req := params.buildPlanReq(vchannel)
 	req.PrimaryOnly = bypass || !params.allowMirror
 	req.RoutingConstraints = routing.constraints
@@ -498,7 +502,7 @@ func (s *shardViewQueryClient) planShard(ctx context.Context, vchannel string, p
 		}
 	}
 	timer := clientPlan.Begin()
-	resp, source, err := s.executeGetQueryPlan(ctx, vchannel, req, params)
+	resp, source, err := s.executeGetQueryPlan(ctx, vchannel, req, params, opts)
 	timer.End(err)
 	if err != nil {
 		return err
@@ -532,8 +536,12 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	}
 	if !ok {
 		r.resolved = nil
+		opts := PlanOptions{FailFast: r.overload != nil || r.retry.inCorrectnessFallback()}
 		for pass := 0; pass < 2; pass++ {
-			if err := s.planShard(ctx, vchannel, params, routing, r, bypass); err != nil {
+			if err := s.planShard(ctx, vchannel, params, routing, r, bypass, opts); err != nil {
+				if r.overload != nil && ctx.Err() == nil {
+					return nil, r.overload
+				}
 				return nil, err
 			}
 			if routing.stale() {
@@ -550,7 +558,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 				return nil, viewerror.NewAllCandidatesExcluded()
 			}
 			if source != nil && source.Channel.AccessMode == types.AccessModeRO {
-				ctx = contextutil.WithWriterFirstQueryPlan(ctx, source)
+				opts = PlanOptions{WriterFirst: true, FailFast: true, PreviousReplica: source}
 			} else if bypass {
 				return nil, errStaleRouting
 			}
@@ -577,11 +585,8 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 		r.tried[pick.Mirror.key()] = struct{}{}
 	}
 	r.previous = routing
-	primary := pick.Primary.prepare(routing)
+	primary := pick.Primary.prepareAttempt(routing, params.collectionID, pick.HasDifferentReplica)
 	primary.mirror, primary.warmupTimeoutMs = pick.Mirror, pick.WarmupTimeoutMs
-	primary.hasDifferentReplica = pick.HasDifferentReplica
-
-	routing.collectionID, routing.hasDifferentReplica = params.collectionID, pick.HasDifferentReplica
 	plan, err := params.execute(ctx, primary)
 	if err == nil {
 		plan.hasDifferentReplica = primary.hasDifferentReplica
@@ -609,7 +614,7 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 	ctx context.Context,
 	vchannel string,
 	planReq *viewpb.GetQueryPlanRequest,
-	params *shardExecParams,
+	params *shardExecParams, opts PlanOptions,
 ) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
 	if params.mvcc != nil && params.barrierMVCC != 0 {
 		return nil, nil, merr.WrapErrServiceInternalMsg("query specifies both executor MVCC and BarrierMVCC")
@@ -631,15 +636,12 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 	if planReq.GetStatisticsRequest() == nil {
 		slot = planHedgeSlot{QueryRetryContextFromContext(ctx), logicalShard{params.collectionID, vchannel}}
 	}
-	ctx = contextutil.WithQueryPlanHedgeSlot(ctx, slot)
-	var source *types.PChannelInfoAssigned
-	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), vchannel, planReq)
-	return resp, source, err
+	opts.hedgeSlot = slot
+	return s.queryPlanClient.GetQueryPlan(ctx, vchannel, planReq, opts)
 }
 
 // fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.
-// QN connection failures return promptly for replica reselection. SN assignment
-// readiness remains owned by its WAL handler.
+// QN connection failures return promptly for replica reselection. SN failover stays local to the WAL group.
 func (s *shardViewQueryClient) fanOutToWorkNodes(
 	ctx context.Context,
 	workNodes []qviews.WorkNode,

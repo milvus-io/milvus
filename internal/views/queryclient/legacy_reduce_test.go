@@ -417,7 +417,7 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 		fail.Store(true)
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempts.Add(1)
 			require.True(t, proto.Equal(fixed, req.GetQueryPlanMvcc()))
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
@@ -462,7 +462,7 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 		fail.Store(true)
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempts.Add(1)
 			require.EqualValues(t, 100, req.GetBarrierMvcc())
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
@@ -496,7 +496,7 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 		started := make(chan struct{})
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempt := attempts.Add(1)
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetConsistencyLevel())
 			require.EqualValues(t, 3, req.GetLegacyRetrieveRequest().GetSchemaVersion())

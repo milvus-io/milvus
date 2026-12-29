@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -140,115 +139,43 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardViewQuery
 	primary *plannedShard, open streamOpener[T],
 ) attemptResult[streamResult[T]] {
 	r, cfg := params.retryState, params.selection
-	id := r.key.collectionID
-	p99, _ := s.stats.P99(id, time.Now())
-	timer := time.NewTimer(max(cfg.HedgeMinDelay, p99))
-	defer timer.Stop()
 
-	type completion struct {
-		index int
-		first []firstChunk[T]
-		err   error
-	}
-	done := make(chan completion, 2)
-	shards := [2]*plannedShard{primary}
 	var branches [2]*streamBranch[T]
-	tracker := &pendingQNTracker{}
-	launch := func(i int) {
-		shard := shards[i]
+	discard := func(i int) {
+		b := branches[i]
+		b.gate.freezeAndReplay(s.breaker)
+		b.discard()
+	}
+	first, shard, winner, sent, err := raceQN(execCtx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() ([]firstChunk[T], error) {
 		b := &streamBranch[T]{}
 		branches[i] = b
 		bind := func(parent context.Context) (context.Context, context.CancelFunc) {
 			ctx := context.WithValue(parent, mirrorRaceKey{}, true)
 			ctx = context.WithValue(ctx, breakerGateKey{}, &b.gate)
-			if i == 0 {
+			if tracker := branch.Value(pendingQNKey{}); tracker != nil {
 				ctx = context.WithValue(ctx, pendingQNKey{}, tracker)
 			}
 			return context.WithCancel(ctx)
 		}
 		var plan, stream context.Context
-		plan, b.planCancel = bind(execCtx)
+		plan, b.planCancel = bind(branch)
 		stream, b.streamCancel = bind(streamCtx)
-		go func() {
-			first, err := b.prime(execCtx, plan, stream, shard, open)
-			done <- completion{i, first, err}
-		}()
+
+		return func() ([]firstChunk[T], error) { return b.prime(execCtx, plan, stream, shard, open) }
+	}, discard)
+	result := attemptResult[streamResult[T]]{plan: shard.plan, err: err}
+	if err != nil {
+		return result
 	}
-	defer func() {
-		for _, b := range branches {
-			if b != nil {
-				b.gate.freezeAndReplay(s.breaker)
-				b.discard()
-			}
-		}
-	}()
-	launch(0)
-	result := attemptResult[streamResult[T]]{plan: primary.plan}
-	var failures [2]error
-	for remaining := 1; remaining > 0; {
-		select {
-		case <-execCtx.Done():
-			result.err = execCtx.Err()
-			return result
-		case <-timer.C:
-			if len(done) != 0 {
-				continue
-			}
-			shards[1] = s.selectHedge(execCtx, r, cfg, tracker, func() bool { return len(done) != 0 })
-			if shards[1] != nil {
-				launch(1)
-				remaining++
-			}
-		case c := <-done:
-			timer.Stop()
-			remaining--
-			if c.err != nil {
-				failures[c.index] = c.err
-				continue
-			}
-			b := branches[c.index]
-			streams, err := b.claim(execCtx)
-			if err != nil {
-				result.err = err
-				return result
-			}
-			sent := shards[1] != nil
-			if sent {
-				now := time.Now()
-				if c.index == 1 {
-					seen := make(map[int64]bool)
-					for _, call := range tracker.MarkPendingOvertaken() {
-						if !seen[call.nodeID] {
-							seen[call.nodeID] = true
-							s.stats.record(execCtx, qnKey{id, call.nodeID}, call.start, now, cfg.Decay, queryNodeFailure)
-						}
-					}
-					countHedge("won")
-				}
-				loser := branches[1-c.index]
-				loser.gate.freezeAndReplay(s.breaker)
-				loser.discard()
-				s.stats.RecordHedge(id, now, c.index == 1, cfg.Decay)
-			}
-			b.gate.activate(s.breaker)
-			result.plan = shards[c.index].plan
-			result.value = streamResult[T]{
-				streamCancel: b.streamCancel, replicaID: result.plan.ShardID.ReplicaID,
-				hedgeSent: sent, hasAlternative: primary.hasDifferentReplica,
-			}
-			result.value.publish(streams, c.first, params, result.plan)
-			return result
-		}
+	b := branches[winner]
+	streams, err := b.claim(execCtx)
+	if err != nil {
+		discard(winner)
+		result.err = err
+		return result
 	}
-	result.err = selectFailure(execCtx, failures[:])
-	if shards[1] != nil && execCtx.Err() == nil {
-		if classifyQueryError(result.err) == queryQNOverload {
-			primary.hasDifferentReplica = false
-			r.retry.markOverloadSwitched(r.key)
-		}
-		if !isQueryInputError(result.err) {
-			s.stats.RecordHedge(id, time.Now(), false, cfg.Decay)
-		}
-	}
+	b.gate.activate(s.breaker)
+	result.value = streamResult[T]{streamCancel: b.streamCancel, replicaID: result.plan.ShardID.ReplicaID, hedgeSent: sent, hasAlternative: shard.hasDifferentReplica}
+	result.value.publish(streams, first, params, result.plan)
 	return result
 }

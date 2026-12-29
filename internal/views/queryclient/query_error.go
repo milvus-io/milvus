@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -92,7 +91,7 @@ func classifyQueryError(err error) queryErrorClass {
 	var missing *viewerror.NodeSessionUnavailable
 	switch {
 	case errors.Is(cause, merr.ErrServiceTooManyRequests):
-		if contextutil.IsWALGroupOverload(err) || (attributed && worker.node.NodeType() == qviews.NodeTypeStreamingNode) {
+		if isWALGroupOverload(err) || (attributed && worker.node.NodeType() == qviews.NodeTypeStreamingNode) {
 			return queryWALOverload
 		}
 		return queryQNOverload
@@ -203,4 +202,19 @@ func fanOut(ctx context.Context, count int, run func(context.Context, int) error
 	}
 	workers.Wait()
 	return selectFailure(ctx, errs)
+}
+
+type walGroupOverload struct{ error }
+
+func (e *walGroupOverload) Unwrap() error { return e.error }
+
+// markWALGroupOverload preserves the worker status while identifying backpressure
+// shared by every QueryView replica on the same PChannel.
+func markWALGroupOverload(err error) error {
+	return &walGroupOverload{err}
+}
+
+func isWALGroupOverload(err error) bool {
+	var overload *walGroupOverload
+	return errors.As(err, &overload)
 }

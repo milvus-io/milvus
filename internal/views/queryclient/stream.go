@@ -213,7 +213,7 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			subStage := &stage.stages[i]
 			workerRequest := proto.Clone(planned[i]).(*internalpb.SearchRequest)
 			workerRequest.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-			stream, err := s.queryServiceClient.SearchOnViewStream(ctx, node, &viewpb.SearchOnViewRequest{
+			stream, err := s.queryServiceClient.SearchOnViewStream(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
 				LegacyReq: workerRequest, SegmentSelection: segments, ShardId: a.plan.ShardID.IntoProto(),
 				Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 			})
@@ -262,7 +262,7 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 		defer timer.EndError(&err)
 		plan := a.response
 		return openWorkerStreams(a.executionContext(ctx), s, a, 1, nil, func(ctx context.Context, node qviews.WorkNode, _ int) (queryreducestream.ReduceStream, error) {
-			stream, err := s.queryServiceClient.QueryOnViewStream(ctx, node, &viewpb.QueryOnViewRequest{
+			stream, err := s.queryServiceClient.QueryOnViewStream(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
 				LegacyReq: legacyRetrieveRequestForNode(plan, node), SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
 				ShardId: a.plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc, StreamChunkBytes: int64(chunkBytes),
 			})

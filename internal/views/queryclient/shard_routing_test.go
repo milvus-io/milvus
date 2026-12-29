@@ -22,7 +22,7 @@ import (
 
 func TestShardRoutingUsesServerSelectedReplicaAndSkipsKnownDeadNode(t *testing.T) {
 	plans, calls := 0, 0
-	planPatch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	planPatch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		require.Equal(t, vchannel, req.Vchannel)
 		require.Equal(t, plans > 1, req.GetPrimaryOnly())
@@ -80,7 +80,7 @@ func TestShardRoutingReconsidersNodeAfterSessionUpdate(t *testing.T) {
 func TestShardRoutingPreservesFailureAtRetryLimit(t *testing.T) {
 	failure := status.Error(codes.Unavailable, "owner unreachable")
 	calls := 0
-	patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(*fakeQueryPlanClient, context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(*fakeQueryPlanClient, context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		calls++
 		return nil, failure
 	}).Build()
@@ -94,7 +94,7 @@ func TestShardRoutingPreservesFailureAtRetryLimit(t *testing.T) {
 
 func TestShardRoutingWaitsForLoadedCollectionAndRechecksRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).Return(nil, viewerror.NewViewNotFound("no view")).Build()
+		patch := mockey.Mock((*fakeQueryPlanClient).getPlan).Return(nil, viewerror.NewViewNotFound("no view")).Build()
 		defer patch.UnPatch()
 		checks := 0
 		loadChecks := patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
@@ -118,7 +118,7 @@ func TestShardRoutingWaitsForLoadedCollectionAndRechecksRelease(t *testing.T) {
 
 func TestShardRoutingCloseCancelsOutstandingPlanning(t *testing.T) {
 	entered := make(chan struct{})
-	patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, ctx context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, ctx context.Context, _ string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		close(entered)
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -145,7 +145,7 @@ func TestPlanningFailuresDoNotCreateExclusions(t *testing.T) {
 		status.Error(codes.Unavailable, "WAL owner unavailable"),
 	} {
 		t.Run(failure.Error(), func(t *testing.T) {
-			patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).Return(nil, failure).Build()
+			patch := mockey.Mock((*fakeQueryPlanClient).getPlan).Return(nil, failure).Build()
 			defer patch.UnPatch()
 			client := newShardViewQueryClient(1, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
 			defer client.Close()
@@ -168,7 +168,7 @@ func TestPlanningFailuresDoNotCreateExclusions(t *testing.T) {
 func TestShardRoutingSharesActualViewExclusionAcrossRequests(t *testing.T) {
 	id := qviews.ShardID{ReplicaID: 22, VChannel: "p_1v0"}
 	plans := 0
-	patchPlan := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patchPlan := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		require.Equal(t, id.VChannel, channel)
 		plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})
@@ -203,7 +203,7 @@ func TestShardRoutingSharesActualViewExclusionAcrossRequests(t *testing.T) {
 func TestShardRoutingAllExcludedHasSeparateBoundedWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(*fakeQueryPlanClient, context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(*fakeQueryPlanClient, context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			calls++
 			return nil, viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(viewerror.NewAllCandidatesExcluded()).Err())
 		}).Build()
@@ -250,7 +250,7 @@ func TestShardRoutingRefreshesConstraintsAfterWireExclusion(t *testing.T) {
 		defer availability.UnPatch()
 		time.AfterFunc(30*time.Millisecond, func() { close(changed) })
 		calls := 0
-		patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			calls++
 			if qviews.NewQueryRoutingExclusions(channel, req.RoutingConstraints).ExcludesNode(11) {
 				return nil, viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(viewerror.NewAllCandidatesExcluded()).Err())
@@ -268,7 +268,7 @@ func TestShardRoutingRefreshesConstraintsAfterWireExclusion(t *testing.T) {
 
 func TestShardRoutingReturnsSchemaMismatchOnFirstAttempt(t *testing.T) {
 	failure := viewerror.ConvertViewError("GetQueryPlan", viewerror.NewGRPCStatusFromError(viewerror.NewSchemaMismatch("schema retired")).Err())
-	patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).Return(nil, failure).Build()
+	patch := mockey.Mock((*fakeQueryPlanClient).getPlan).Return(nil, failure).Build()
 	defer patch.UnPatch()
 	client := newShardViewQueryClient(defaultMaxRetries, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
 	defer client.Close()
@@ -291,7 +291,7 @@ func TestPickerChangesDuringPlanning(t *testing.T) {
 	}).Build()
 	defer availability.UnPatch()
 	plans := 0
-	patch := mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	patch := mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, channel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		plans++
 		plan := newTestSearchQueryPlan(qviews.ShardID{ReplicaID: 1, VChannel: channel}, &viewpb.QueryPlanMVCC{})
 		if plans == 1 {
@@ -320,7 +320,7 @@ func TestShardRoutingStalePlanRetriesImmediately(t *testing.T) {
 		client := newShardViewQueryClient(1, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
 		defer client.Close()
 		calls := 0
-		defer mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		defer mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			calls++
 			id := qviews.ShardID{ReplicaID: int64(calls), VChannel: vc}
 			plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})

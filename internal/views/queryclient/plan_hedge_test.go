@@ -1,4 +1,4 @@
-package handler
+package queryclient
 
 import (
 	"context"
@@ -11,7 +11,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -23,22 +22,21 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func hedgePlanClient(n int, call func(context.Context, int64) error) *queryViewClient {
-	owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func hedgePlanClient(n int, call func(context.Context, int64) error) *SNClient {
+	owner := newSNFixture(&snPlanFixture{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		id, _ := contextutil.GetPickServerID(ctx)
 		if err := call(ctx, id); err != nil {
 			return nil, err
 		}
 		return &viewpb.GetQueryPlanResponse{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(id * 10)}}, nil
-	}}, nil, nil)
-	owner.watcher = fakeAssignmentWatcher{replicas: queryTestRoutes()[:n]}
-	client := owner.QueryViewClient().(*queryViewClient)
+	}}, nil)
+	owner.watcher = snRoutes{replicas: queryTestRoutes()[:n]}
+	client := NewSNClient(owner, nil)
 	client.stats = &snStatsStore{}
-	client.config = func() snSelectionConfig {
-		return snSelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Millisecond}
+	client.config = func() SelectionConfig {
+		return SelectionConfig{HedgeEnabled: true, HedgeMinDelay: time.Millisecond}
 	}
 	client.retryBudget = lbstats.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
 	return client
@@ -67,15 +65,15 @@ func TestPlanHedgePublishesOnlyWinningWAL(t *testing.T) {
 					return tc.late
 				})
 				var source *types.PChannelInfoAssigned
-				ctx := contextutil.WithQueryWALReplicaSink(t.Context(), &source)
+				ctx := t.Context()
 				begin := time.Now()
-				resp, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 2}})
+				resp, source, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 2}}, PlanOptions{})
 				require.NoError(t, err)
 				require.Equal(t, time.Millisecond, time.Since(begin))
 				require.Equal(t, uint64(tc.winner*10), resp.Mvcc.GrowingTimetick)
 				require.Equal(t, tc.winner, source.Node.ServerID)
 				require.EqualValues(t, tc.winner+10, source.Channel.WALReplicaID)
-				require.Zero(t, source.Channel.Term)
+				require.Equal(t, queryTestRoutes()[tc.winner-1].Channel, source.Channel)
 				require.False(t, client.retryBudget.TryConsume(time.Now()))
 				require.Equal(t, 1, client.stats.estimate("p0", 3-tc.winner, time.Now(), snTestDecay).inflight)
 				close(release)
@@ -128,18 +126,18 @@ func TestPlanHedgeFailureOrder(t *testing.T) {
 						}
 						return []error{tc.a, tc.b, nil}[id-1]
 					})
-					client.owner.rebalanceTrigger = &analyzerTrigger{}
-					reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).To(func(_ *analyzerTrigger, _ context.Context, channel types.PChannelInfo, err error) error {
+
+					reports := mockey.Mock((*snFixture).ReportAssignmentError).To(func(_ *snFixture, _ context.Context, channel types.PChannelInfo, err error) error {
 						assert.Equal(t, queryTestRoutes()[0].Channel, channel)
 						assert.Same(t, moved, err)
 						return nil
 					}).Build()
 					defer reports.UnPatch()
-					watch := mockey.Mock(fakeAssignmentWatcher.WatchRevision).Return(context.Canceled).Build()
+					watch := mockey.Mock((*snFixture).WatchWALRevision).Return(context.Canceled).Build()
 					defer watch.UnPatch()
-					_, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{})
+					_, _, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
 					require.ErrorIs(t, err, tc.want)
-					require.Equal(t, tc.want == overload, contextutil.IsWALGroupOverload(err))
+					require.Equal(t, tc.want == overload, isWALGroupOverload(err))
 					require.EqualValues(t, tc.calls, calls.Load())
 					require.Equal(t, tc.reports, reports.Times())
 					if tc.name == "watch" {
@@ -189,7 +187,7 @@ func TestPlanHedgeAdmission(t *testing.T) {
 				req := &viewpb.GetQueryPlanRequest{}
 				switch mode {
 				case "failFast":
-					ctx = contextutil.WithFailFastQueryPlan(ctx)
+
 				case "claimed":
 					slot.claimed = true
 				case "statistics":
@@ -208,15 +206,15 @@ func TestPlanHedgeAdmission(t *testing.T) {
 				case "p99":
 					client.stats.recordPlan("p0", time.Now(), 5*time.Millisecond, snTestDecay)
 				case "closed":
-					client.owner.lifetime.SetState(typeutil.LifetimeStateStopped)
+					client.transport.(*snFixture).closed = true
 				}
-				ctx = contextutil.WithQueryPlanHedgeSlot(ctx, slot)
-				_, err := client.planOnReplica(ctx, "p0", req)
+
+				_, _, err := client.planOnReplica(ctx, "p0", req, PlanOptions{FailFast: mode == "failFast", hedgeSlot: slot})
 				switch mode {
 				case "cancel":
 					require.ErrorIs(t, err, context.Canceled)
 				case "closed":
-					require.ErrorIs(t, err, ErrClientClosed)
+					require.ErrorIs(t, err, merr.ErrServiceNotReady)
 					return
 				case "success":
 					require.NoError(t, err)
@@ -229,24 +227,6 @@ func TestPlanHedgeAdmission(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestPlanHedgeRPCOptions(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		client := hedgePlanClient(2, nil)
-		m := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetQueryPlanRequest, opts ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
-			assert.Equal(t, []grpc.CallOption{grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0)}, opts)
-			id, _ := contextutil.GetPickServerID(ctx)
-			if id == 1 {
-				time.Sleep(2 * time.Millisecond)
-			}
-			return nil, merr.ErrServiceTooManyRequests
-		}).Build()
-		defer m.UnPatch()
-		_, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{})
-		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-		require.Equal(t, 2, m.Times())
-	})
 }
 
 func TestPlanHedgeAcrossWatch(t *testing.T) {
@@ -271,11 +251,11 @@ func TestPlanHedgeAcrossWatch(t *testing.T) {
 				return nil
 			})
 			client.retryBudget = nil
-			defer mockey.Mock(fakeAssignmentWatcher.WatchRevision).To(func(fakeAssignmentWatcher, context.Context, uint64) error {
+			defer mockey.Mock((*snFixture).WatchWALRevision).To(func(*snFixture, context.Context, uint64) error {
 				round.Add(1)
 				return nil
 			}).Build().UnPatch()
-			resp, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{})
+			resp, _, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
 			require.NoError(t, err)
 			require.EqualValues(t, 1, round.Load())
 			if fast {
@@ -300,7 +280,7 @@ func TestPlanHedgeNilStats(t *testing.T) {
 		})
 		client.stats = nil
 		var source *types.PChannelInfoAssigned
-		resp, err := client.planOnReplica(contextutil.WithQueryWALReplicaSink(t.Context(), &source), "p0", &viewpb.GetQueryPlanRequest{})
+		resp, source, err := client.planOnReplica(t.Context(), "p0", &viewpb.GetQueryPlanRequest{}, PlanOptions{})
 		require.NoError(t, err)
 		require.EqualValues(t, 20, resp.Mvcc.GrowingTimetick)
 		require.NotNil(t, source)

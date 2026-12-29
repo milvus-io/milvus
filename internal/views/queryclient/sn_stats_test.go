@@ -1,4 +1,4 @@
-package handler
+package queryclient
 
 import (
 	"context"
@@ -12,7 +12,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -40,7 +42,7 @@ func TestSNStatsLagScopeAndRecovery(t *testing.T) {
 	require.Equal(t, 2*time.Second, s.estimate("p0", 2, now, snTestDecay).penalty)
 	record(now, nil)
 	require.Equal(t, snEstimate{mean: time.Millisecond, known: true}, s.estimate("p0", 2, now, snTestDecay))
-	require.Empty(t, s.lagShard(lagKey{"p0", 2}).entries)
+	require.Empty(t, s.lagShard(lagKey{"p0", 2}).Entries)
 }
 
 func TestSNStatsRPCClassification(t *testing.T) {
@@ -78,9 +80,9 @@ func TestSNStatsRPCClassification(t *testing.T) {
 	require.Equal(t, failed, estimate())
 	deadline, stop := context.WithDeadline(ctx, now.Add(5*time.Second))
 	defer stop()
-	require.Equal(t, 5*time.Second, attemptPenalty(deadline, now, now))
-	require.Equal(t, 9*time.Second, attemptPenalty(deadline, now, now.Add(9*time.Second)))
-	require.Equal(t, time.Hour, attemptPenalty(ctx, now, now.Add(2*time.Hour)))
+	require.Equal(t, 5*time.Second, lbstats.AttemptPenalty(deadline, now, now))
+	require.Equal(t, 9*time.Second, lbstats.AttemptPenalty(deadline, now, now.Add(9*time.Second)))
+	require.Equal(t, time.Hour, lbstats.AttemptPenalty(ctx, now, now.Add(2*time.Hour)))
 }
 
 func TestSNStatsBoundedTables(t *testing.T) {
@@ -95,18 +97,18 @@ func TestSNStatsBoundedTables(t *testing.T) {
 		s.recordPlan(channel, now, time.Millisecond, snTestDecay)
 	}
 	for i := range snShardCount {
-		require.Len(t, s.lag[i].entries, lagPerShard)
-		require.Len(t, s.channels[i].entries, channelsPerShard)
+		require.Len(t, s.lag[i].Entries, lagPerShard)
+		require.Len(t, s.channels[i].Entries, channelsPerShard)
 	}
 	s.maybeCleanup(now.Add(4*time.Minute), time.Minute)
 	for i := range snShardCount {
-		require.Len(t, s.lag[i].entries, lagPerShard)
-		require.Len(t, s.channels[i].entries, channelsPerShard)
+		require.Len(t, s.lag[i].Entries, lagPerShard)
+		require.Len(t, s.channels[i].Entries, channelsPerShard)
 	}
 	s.maybeCleanup(now.Add(7*time.Minute), time.Minute)
 	for i := range snShardCount {
-		require.Empty(t, s.lag[i].entries)
-		require.Empty(t, s.channels[i].entries)
+		require.Empty(t, s.lag[i].Entries)
+		require.Empty(t, s.channels[i].Entries)
 	}
 }
 
@@ -121,7 +123,7 @@ func TestSNStatsPlanSamples(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 5*time.Millisecond, p99)
 	require.True(t, s.AllowHedge("p0", now, 0.5))
-	require.Nil(t, s.channelShard("p0").entries["p0"].value.outcomes)
+	require.Nil(t, s.channelShard("p0").Entries["p0"].Value.Outcomes)
 	for range 10 {
 		s.RecordHedge("p0", now, false, snTestDecay)
 	}
@@ -152,5 +154,13 @@ func TestSNStatsConcurrentCleanup(t *testing.T) {
 	wg.Wait()
 	require.Zero(t, s.estimate("p0", 1, now, snTestDecay).inflight)
 	s.maybeCleanup(now.Add(24*time.Hour), snTestDecay)
-	require.Empty(t, s.nodes[1].entries)
+	require.Empty(t, s.nodes[1].Entries)
+}
+
+func queryTestRoutes() []types.PChannelInfoAssigned {
+	return []types.PChannelInfoAssigned{
+		{Node: types.StreamingNodeInfo{ServerID: 1}, Channel: types.PChannelInfo{Name: "p0", Term: 9, AccessMode: types.AccessModeRW, WALReplicaID: 11}},
+		{Node: types.StreamingNodeInfo{ServerID: 2}, Channel: types.PChannelInfo{Name: "p0", AccessMode: types.AccessModeRO, WALReplicaID: 12}},
+		{Node: types.StreamingNodeInfo{ServerID: 3}, Channel: types.PChannelInfo{Name: "p0", AccessMode: types.AccessModeRO, WALReplicaID: 13}},
+	}
 }

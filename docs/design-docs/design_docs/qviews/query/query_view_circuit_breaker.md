@@ -11,7 +11,26 @@ The first planning request carries only confirmed Gone QN IDs, omitting empty
 constraints. Local selection and replanning use fresh picker, Tier 1 and Tier 2
 observations and exact View identities including DataVersion. A QN overload
 permits one fail-fast switch to a different eligible ReplicaID in the response.
-Phase 1 and Phase 2 WAL failover stays inside Layer 1-A (`WALReplicaExecutor`).
+The SN planner and executor in `queryclient` handle WAL failover independently
+of the QN breaker. A forced Hybrid switch uses fail-fast planning on pass zero.
+An RO exclusion survives a sibling's transient failure and immediately returns
+to the shard after an unsuccessful round without overload. Replanning then
+uses updated QN observations.
+
+Primary and hedge dispatches attach a routing attempt with the collection,
+picker revision and presence of a different replica. A hedge always has an
+alternative. Pinned hit reads carry the original alternative information even
+when there is no picker notification channel. A winning hedge records at
+most one overtaken failure per distinct pending QN.
+
+For ordinary streams, only the terminal receive error's own worker attribution
+can authorize a whole retry. A prior recovered QN failure cannot authorize
+retrying a later Coordinator outage. Hybrid admission requires every independent
+failure to pass `canRestartStream` and rejects a failed overload switch. WAL
+overload, rate limits, local client errors, schema or load errors, exclusions
+and invalid input all stop the round. The TopK correctness pass preserves
+the request's node and View exclusions and spent overload switches.
+
 Neither overload nor `excluded_replica_ids` enters the shared tables.
 See [four-quadrant error handling and overload policy](query_client.md#four-quadrant-error-handling-and-overload-policy).
 
