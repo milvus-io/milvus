@@ -126,7 +126,9 @@ struct CountingIndex final : inverted::BackendIndex<Key> {
     }
     InvertedCapabilities
     Caps() const noexcept override {
-        return {};
+        if constexpr (std::same_as<Key, Bytes>)
+            return {.pattern = true, .prefixed_utf8_pattern = true};
+        return {.phrase = true};
     }
     std::unique_ptr<inverted::Searcher<Key>>
     CreateSearcher(milvus::OpContext*, const SearchConfig&) const override {
@@ -251,6 +253,38 @@ TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
         ASSERT_FALSE(stopped);
         EXPECT_EQ(stopped.error().Code(), ErrorCode::Cancelled);
     }
+}
+
+TEST(InvertedSearcher, RejectsUnsupportedQueriesBeforeDispatch) {
+    int calls = 0;
+    auto index = InvertedIndex<Utf8>::Impl::Wrap(
+        std::make_shared<CountingIndex<Utf8>>(calls), 0, nullptr);
+    auto searcher = index->CreateSearcher(nullptr).value();
+    const std::array<std::string_view, 2> terms{"red", "fox"};
+    const std::array<uint32_t, 2> offsets{0, 1};
+    const BitmapCollector out{{{}, 0}};
+    const std::array<InvertedQuery<Utf8>, 2> unsupported{
+        Phrase{terms, offsets}, Match{terms}};
+    const auto check = [](const auto& result) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().Code(), ErrorCode::Unsupported);
+        EXPECT_EQ(result.error().NativeCode(), milvus::Unsupported);
+    };
+    for (const auto& query : unsupported) {
+        EXPECT_FALSE(index->Supports(query));
+        check(searcher->Search(query, out));
+        check(searcher->Search(query, CountCollector{}));
+        check(folly::coro::blockingWait(searcher->SearchAsync(query, out)));
+        check(folly::coro::blockingWait(
+            searcher->SearchAsync(query, CountCollector{})));
+    }
+    EXPECT_EQ(calls, 0);
+
+    // A single term needs phrase support but no stored positions.
+    const Phrase single{{terms.data(), 1}, {offsets.data(), 1}};
+    EXPECT_TRUE(searcher->Search(single, out));
+    EXPECT_TRUE(searcher->Search(single, CountCollector{}));
+    EXPECT_EQ(calls, 2);
 }
 
 TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {

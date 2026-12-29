@@ -50,7 +50,8 @@ CheckUtf8QueryTerms(std::span<const std::string_view> terms,
 
 template <ScalarKey Key>
 void
-ValidateQuery(const InvertedQuery<Key>& query,
+ValidateQuery(const InvertedIndex<Key>& index,
+              const InvertedQuery<Key>& query,
               const milvus::OpContext* context) {
     std::visit(
         [&]<typename Q>(const Q& q) {
@@ -91,6 +92,9 @@ ValidateQuery(const InvertedQuery<Key>& query,
             }
         },
         query);
+    if (!index.Supports(query))
+        throw milvus::SegcoreError(milvus::Unsupported,
+                                   "Avocet index does not support this query");
 }
 
 }  // namespace
@@ -110,7 +114,7 @@ InvertedSearcher<Key>::Search(const InvertedQuery<Key>& query,
     return internal::Capture([&] {
         internal::CheckCancelled(impl_->context);
         internal::CheckBitmapOutput(collector, impl_->rows);
-        ValidateQuery<Key>(query, impl_->context);
+        ValidateQuery(*impl_->index, query, impl_->context);
         internal::CheckCancelled(impl_->context);
         impl_->backend->DoSearch(query, collector);
         internal::CheckCancelled(impl_->context);
@@ -123,7 +127,7 @@ InvertedSearcher<Key>::Search(const InvertedQuery<Key>& query,
                               std::same_as<CountCollector> auto) noexcept {
     return internal::Capture([&] {
         internal::CheckCancelled(impl_->context);
-        ValidateQuery<Key>(query, impl_->context);
+        ValidateQuery(*impl_->index, query, impl_->context);
         internal::CheckCancelled(impl_->context);
         const auto count = impl_->backend->DoCount(query);
         internal::CheckCancelled(impl_->context);
@@ -139,7 +143,7 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
         const auto token = co_await folly::coro::co_current_cancellation_token;
         internal::CheckSearchCancellation(impl_->context, token);
         internal::CheckBitmapOutput(collector, impl_->rows);
-        ValidateQuery<Key>(query, impl_->context);
+        ValidateQuery(*impl_->index, query, impl_->context);
         internal::CheckSearchCancellation(impl_->context, token);
         co_await impl_->backend->DoSearchAsync(query, collector);
         internal::CheckSearchCancellation(impl_->context, token);
@@ -156,7 +160,7 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
         internal::CheckSearchCancellation(impl_->context, token);
-        ValidateQuery<Key>(query, impl_->context);
+        ValidateQuery(*impl_->index, query, impl_->context);
         internal::CheckSearchCancellation(impl_->context, token);
         const auto count = co_await impl_->backend->DoCountAsync(query);
         internal::CheckSearchCancellation(impl_->context, token);

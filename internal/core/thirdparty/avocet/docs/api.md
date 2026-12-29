@@ -402,7 +402,9 @@ Both open methods return the same family type on success.
 | [`CreateSearcher`](#createsearcher) | Create a request for [Search](#search) or [SearchAsync](#searchasync). |
 
 Use `Supports` for planning. It skips input validation, cancellation
-checks and scratch accounting.
+checks and scratch accounting. Both search modes validate the query first,
+then return `Unsupported` without calling the backend searcher if
+`Supports(query)` is false. This applies to both collectors.
 
 #### CreateSearcher
 
