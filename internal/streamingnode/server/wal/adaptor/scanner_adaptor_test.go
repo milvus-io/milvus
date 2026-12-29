@@ -1,6 +1,7 @@
 package adaptor
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/mock_walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -349,4 +351,154 @@ func TestMVCCBarrierConfirmsBufferedMessages(t *testing.T) {
 	assert.Equal(t, msg, scanner.pendingQueue.Next())
 	scanner.pendingQueue.UnsafeAdvance()
 	assert.Equal(t, barrier, scanner.pendingQueue.Next())
+}
+
+func TestScannerAdaptorBypassWriteAheadBuffer(t *testing.T) {
+	buildEncryptedInsert := func(t *testing.T, id int64, timetick uint64, ezID, collectionID int64) message.ImmutableMessage {
+		t.Helper()
+		plain := message.NewInsertMessageBuilderV1().
+			WithVChannel("test-bypass-v1").
+			WithHeader(&message.InsertMessageHeader{CollectionId: collectionID}).
+			WithBody(&msgpb.InsertRequest{CollectionName: "cmek_col", CollectionID: collectionID}).
+			MustBuildMutable().
+			WithTimeTick(timetick).
+			WithLastConfirmedUseMessageID()
+		pre, err := message.EncryptBodyForWAL(plain, ezID, collectionID)
+		require.NoError(t, err)
+		outbound, err := message.AssembleEncryptedWALMessage(plain, pre)
+		require.NoError(t, err)
+		return outbound.IntoImmutableMessage(walimplstest.NewTestMessageID(id))
+	}
+
+	subcases := []struct {
+		name              string
+		injectWAB         bool
+		registerInspector bool
+	}{
+		{
+			name:      "injected_wab_is_ignored",
+			injectWAB: true,
+		},
+		{
+			name:              "inspector_wab_is_ignored",
+			registerInspector: true,
+		},
+		{
+			name: "no_timetick_operator_does_not_block",
+		},
+	}
+
+	for _, tc := range subcases {
+		t.Run(tc.name, func(t *testing.T) {
+			resource.InitForTest(t)
+
+			cipherStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x42}, 32)}}
+			useAdaptorTestCipher(t, cipherStub)
+
+			pchannel := types.PChannelInfo{Name: "test-bypass-wab-" + tc.name, AccessMode: types.AccessModeRW}
+
+			var cfg scannerConfig
+			var persistedSynced chan struct{}
+			if tc.injectWAB {
+				// No mock expectations on wb: any ReadFromExclusiveTimeTick call fails the test.
+				cfg.writeAheadBuffer = mock_wab.NewMockROWriteAheadBuffer(t)
+			}
+			if tc.registerInspector {
+				// Persisted sync must be triggered to advance durable TimeTick on idle RW
+				// channels, while WriteAheadBuffer must never be called (no expectation).
+				persistedSynced = make(chan struct{}, 1)
+				operator := mock_inspector.NewMockTimeTickSyncOperator(t)
+				operator.EXPECT().Channel().Return(pchannel)
+				operator.EXPECT().Sync(mock.Anything, true).Run(func(_ context.Context, _ bool) {
+					select {
+					case persistedSynced <- struct{}{}:
+					default:
+					}
+				})
+				operator.EXPECT().Sync(mock.Anything, false).Maybe()
+				resource.Resource().TimeTickInspector().RegisterSyncOperator(operator)
+				defer resource.Resource().TimeTickInspector().UnregisterSyncOperator(operator)
+			}
+
+			enc1 := buildEncryptedInsert(t, 1, 10, 77, 1001)
+			tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+			enc2 := buildEncryptedInsert(t, 3, 30, 77, 1001)
+			tt2 := newScannerTestMessage(t, 40, "", message.MessageTypeTimeTick, true)
+
+			upstream := make(chan message.ImmutableMessage, 4)
+			upstream <- enc1
+			upstream <- tt1
+			upstream <- enc2
+			upstream <- tt2
+
+			innerScanner := mock_walimpls.NewMockScannerImpls(t)
+			innerScanner.EXPECT().Chan().Return(upstream)
+			innerScanner.EXPECT().Close().Return(nil).Once()
+
+			l := mock_walimpls.NewMockWALImpls(t)
+			l.EXPECT().Channel().Return(pchannel)
+			l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+			s := newScannerAdaptor("scanner-bypass-wab", l,
+				wal.ReadOption{
+					DeliverPolicy:          options.DeliverPolicyAll(),
+					IgnorePauseConsumption: true,
+					BypassWriteAheadBuffer: true,
+				},
+				metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+				func() {}, cfg)
+			defer s.Close()
+
+			readMsg := func() message.ImmutableMessage {
+				t.Helper()
+				select {
+				case msg, ok := <-s.Chan():
+					if !ok {
+						t.Fatalf("scanner closed unexpectedly: %v", s.Error())
+					}
+					return msg
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for scanner message")
+					return nil
+				}
+			}
+
+			assertEncryptedWire := func(expected, got message.ImmutableMessage) {
+				t.Helper()
+				require.True(t, message.HasCipherHeader(got))
+				expProto := expected.IntoImmutableMessageProto()
+				gotProto := got.IntoImmutableMessageProto()
+				assert.Equal(t, expProto.GetPayload(), gotProto.GetPayload())
+				assert.Equal(t, expProto.GetProperties()["_ch"], gotProto.GetProperties()["_ch"])
+				ch := &messagespb.CipherHeader{}
+				require.NoError(t, message.DecodeProto(gotProto.GetProperties()["_ch"], ch))
+				assert.Equal(t, int64(77), ch.GetEzId())
+				assert.Equal(t, int64(1001), ch.GetCollectionId())
+			}
+
+			// First encrypted message confirmed by tt1 (at which point a normal RW
+			// scanner would attempt to switch to WAB tailing).
+			assertEncryptedWire(enc1, readMsg())
+			gotTT1 := readMsg()
+			assert.Equal(t, message.MessageTypeTimeTick, gotTT1.MessageType())
+			assert.Equal(t, uint64(20), gotTT1.TimeTick())
+
+			// Second encrypted message delivered AFTER tt1 proves the scanner stayed
+			// in catchup mode on innerWAL and never switched to WAB.
+			assertEncryptedWire(enc2, readMsg())
+			gotTT2 := readMsg()
+			assert.Equal(t, message.MessageTypeTimeTick, gotTT2.MessageType())
+			assert.Equal(t, uint64(40), gotTT2.TimeTick())
+
+			assert.Zero(t, cipherStub.getDecryptorCnt.Load(), "bypass scanner must not decrypt durable wire bytes")
+			if persistedSynced != nil {
+				select {
+				case <-persistedSynced:
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for persisted timetick sync trigger")
+				}
+			}
+			require.NoError(t, s.Close())
+		})
+	}
 }

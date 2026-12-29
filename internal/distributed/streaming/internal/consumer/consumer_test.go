@@ -27,6 +27,7 @@ func TestResumableConsumer(t *testing.T) {
 	c.EXPECT().Error().Return(errors.New("test"))
 	c.EXPECT().Close().Return(nil)
 	rc := NewResumableConsumer(func(ctx context.Context, opts *handler.ConsumerOptions) (consumer.Consumer, error) {
+		assert.True(t, opts.BypassWriteAheadBuffer)
 		switch i {
 		case 0:
 			i++
@@ -61,7 +62,8 @@ func TestResumableConsumer(t *testing.T) {
 		DeliverFilters: []options.DeliverFilter{
 			options.DeliverFilterTimeTickGT(1),
 		},
-		MessageHandler: adaptor.ChanMessageHandler(make(chan message.ImmutableMessage, 2)),
+		MessageHandler:         adaptor.ChanMessageHandler(make(chan message.ImmutableMessage, 2)),
+		BypassWriteAheadBuffer: true,
 	})
 
 	select {

@@ -67,6 +67,7 @@ func CreateConsumeServer(walManager walmanager.Manager, streamServer streamingpb
 		DeliverPolicy:          createVChannelReq.GetDeliverPolicy(),
 		MessageFilter:          createVChannelReq.GetDeliverFilters(),
 		IgnorePauseConsumption: createVChannelReq.GetIgnorePauseConsumption(),
+		BypassWriteAheadBuffer: createVChannelReq.GetBypassWriteAheadBuffer(),
 	})
 	if err != nil {
 		return nil, err

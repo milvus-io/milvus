@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type failoverCipherCall struct {
@@ -324,4 +325,76 @@ func TestResumableProducerFallbackCipherFailover(t *testing.T) {
 		require.True(t, errors.Is(err, errs.ErrUnrecoverable))
 		require.True(t, status.IsAppendOutcomeUnknown(err), "uncertain prior attempt must not be reported as definite failure: %v", err)
 	})
+}
+
+func TestResumableProducerUnavailableRejection(t *testing.T) {
+	buildInsert := func() message.MutableMessage {
+		return message.NewInsertMessageBuilderV1().
+			WithVChannel("test-pchannel_55v0").
+			WithHeader(&message.InsertMessageHeader{CollectionId: 55}).
+			WithBody(&msgpb.InsertRequest{
+				CollectionID:   55,
+				CollectionName: "cmek_coll",
+				NumRows:        1,
+			}).
+			MustBuildMutable()
+	}
+
+	sources := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "wal_boundary",
+			err:  status.NewUnavailableRejection("transient cipher error when encrypting message at WAL boundary: kms throttled"),
+		},
+		{
+			name: "legacy_fallback",
+			err:  status.MarkAppendNotSubmitted(status.NewUnavailableRejection("transient cipher error when encrypting message for legacy streamingnode: kms throttled")),
+		},
+	}
+
+	for _, src := range sources {
+		t.Run("first_attempt_"+src.name+"_projects_retriable_service_unavailable", func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			// Must stop immediately without retrying.
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, src.err).Once()
+
+			_, err := casTestProducer(t, p).produceInternal(context.Background(), buildInsert())
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.True(t, merr.IsRetryableErr(err))
+			require.True(t, merr.Status(err).GetRetriable())
+			require.False(t, status.IsAppendOutcomeUnknown(err))
+			require.Contains(t, err.Error(), "kms throttled")
+		})
+
+		t.Run("uncertain_attempt_then_"+src.name+"_marks_outcome_unknown_non_retriable", func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, io.ErrUnexpectedEOF).Once()
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, src.err).Once().NotBefore(first)
+
+			_, err := casTestProducer(t, p).produceInternal(context.Background(), buildInsert())
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+			require.True(t, status.IsAppendOutcomeUnknown(err))
+			require.False(t, merr.IsRetryableErr(err))
+			require.False(t, merr.Status(err).GetRetriable())
+			require.NotErrorIs(t, err, merr.ErrServiceUnavailable)
+		})
+
+		t.Run("local_cas_first_attempt_"+src.name+"_definite_rejection_retriable", func(t *testing.T) {
+			p := mock_producer.NewMockProducer(t)
+			p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, src.err).Once()
+
+			_, err := casTestProducer(t, p).produceInternal(context.Background(), producerCASUpsert(t))
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.True(t, merr.IsRetryableErr(err))
+			require.True(t, merr.Status(err).GetRetriable())
+			require.False(t, status.IsAppendOutcomeUnknown(err))
+		})
+	}
 }

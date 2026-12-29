@@ -68,6 +68,10 @@ type ConsumerOptions struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
+
+	// BypassWriteAheadBuffer skips write-ahead buffer tailing and reads durable
+	// WAL records directly.
+	BypassWriteAheadBuffer bool
 }
 
 // HandlerClient is the interface that wraps streamingpb.StreamingNodeHandlerServiceClient.

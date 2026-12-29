@@ -26,6 +26,10 @@ type ConsumerOptions struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
+
+	// BypassWriteAheadBuffer skips write-ahead buffer tailing and reads durable
+	// WAL records directly.
+	BypassWriteAheadBuffer bool
 }
 
 // ResumableConsumer is the interface for consuming message to log service.

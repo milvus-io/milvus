@@ -402,21 +402,30 @@ func TestShardInterceptorPrepareWALCipherErrorClassification(t *testing.T) {
 		require.NotErrorIs(t, err, context.Canceled, "must wrap as OnShutdownError, not raw ctx.Err()")
 	})
 
-	t.Run("ErrKmsKeyInvalid and retriable plugin merr fail unrecoverable without leaking retriable merr", func(t *testing.T) {
+	t.Run("ErrKmsKeyInvalid, transient ErrServiceUnavailable, and permanent errors classify cleanly", func(t *testing.T) {
 		for _, tc := range []struct {
-			name          string
-			pluginErr     error
-			expectKmsCode bool
+			name                     string
+			pluginErr                error
+			expectKmsCode            bool
+			expectUnavailableRejCode bool
 		}{
 			{
-				name:          "ErrKmsKeyInvalid joined with ErrServiceUnavailable",
-				pluginErr:     errors.Join(merr.ErrServiceUnavailable, errors.Wrap(message.ErrKmsKeyInvalid, "revoked")),
-				expectKmsCode: true,
+				name:                     "ErrKmsKeyInvalid joined with ErrServiceUnavailable",
+				pluginErr:                errors.Join(merr.ErrServiceUnavailable, errors.Wrap(message.ErrKmsKeyInvalid, "revoked")),
+				expectKmsCode:            true,
+				expectUnavailableRejCode: false,
 			},
 			{
-				name:          "transient ErrServiceUnavailable",
-				pluginErr:     merr.ErrServiceUnavailable,
-				expectKmsCode: false,
+				name:                     "transient ErrServiceUnavailable",
+				pluginErr:                merr.ErrServiceUnavailable,
+				expectKmsCode:            false,
+				expectUnavailableRejCode: true,
+			},
+			{
+				name:                     "permanent plugin error",
+				pluginErr:                errors.New("corrupt cipher payload"),
+				expectKmsCode:            false,
+				expectUnavailableRejCode: false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -434,10 +443,12 @@ func TestShardInterceptorPrepareWALCipherErrorClassification(t *testing.T) {
 					return nil, nil
 				})
 				require.Error(t, err)
-				require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+				sErr := status.AsStreamingError(err)
+				require.True(t, sErr.IsUnrecoverable())
+				require.Equal(t, tc.expectUnavailableRejCode, sErr.IsUnavailableRejection())
 				require.Equal(t, tc.expectKmsCode, message.IsKmsKeyInvalidError(err))
-				require.False(t, merr.IsRetryableErr(err), "must not leak retriable merr")
-				require.False(t, merr.Status(err).GetRetriable(), "merr.Status must report Retriable=false")
+				require.False(t, merr.IsRetryableErr(err), "must not leak retriable merr directly")
+				require.False(t, merr.Status(err).GetRetriable(), "raw streaming error must not carry retriable merr")
 			})
 		}
 	})

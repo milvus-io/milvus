@@ -27,6 +27,10 @@ type ReadOption struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the scanner.
 	IgnorePauseConsumption bool
+
+	// BypassWriteAheadBuffer skips write-ahead buffer tailing and reads durable
+	// WAL records directly.
+	BypassWriteAheadBuffer bool
 }
 
 // Scanner is the interface for reading records from the wal.

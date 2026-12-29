@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
@@ -87,5 +88,28 @@ func TestPartialUpdateCASErrors(t *testing.T) {
 	unrecoverable := NewUnrecoverableError("bad metadata")
 	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE, unrecoverable.Code)
 	require.False(t, unrecoverable.IsPartialUpdateRetryableCAS())
+	require.False(t, unrecoverable.IsUnavailableRejection())
 	require.True(t, unrecoverable.IsUnrecoverable())
+}
+
+func TestUnavailableRejectionError(t *testing.T) {
+	err := NewUnavailableRejection("kms throttled: %s", "rate limit")
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNAVAILABLE_REJECTION, err.Code)
+	require.Equal(t, "kms throttled: rate limit", err.Cause)
+	require.True(t, err.IsUnavailableRejection())
+	require.True(t, err.IsUnrecoverable())
+	require.False(t, err.IsWrongStreamingNode())
+	require.False(t, err.IsPartialUpdateRetryableCAS())
+
+	pbErr := err.AsPBError()
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNAVAILABLE_REJECTION, pbErr.GetCode())
+	require.Equal(t, err.Cause, pbErr.GetCause())
+
+	st := NewGRPCStatusFromStreamingError(err)
+	require.Equal(t, codes.Unavailable, st.Code())
+	roundTrip := AsStreamingError(ConvertStreamingError("Append", st.Err()))
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNAVAILABLE_REJECTION, roundTrip.Code)
+	require.Equal(t, err.Cause, roundTrip.Cause)
+	require.True(t, roundTrip.IsUnavailableRejection())
+	require.True(t, roundTrip.IsUnrecoverable())
 }

@@ -307,25 +307,41 @@ func TestProducerFallbackCipher(t *testing.T) {
 
 	t.Run("legacy_sn_kms_and_encrypt_failures_fail_closed", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			getErr      error
-			encryptErr  error
-			wantKMSCode bool
+			name                   string
+			getErr                 error
+			encryptErr             error
+			wantKMSCode            bool
+			wantUnavailableRejCode bool
 		}{
 			{
-				name:        "kms_key_invalid",
-				getErr:      errors.Wrap(message.ErrKmsKeyInvalid, "revoked"),
-				wantKMSCode: true,
+				name:                   "kms_key_invalid",
+				getErr:                 errors.Wrap(message.ErrKmsKeyInvalid, "revoked"),
+				wantKMSCode:            true,
+				wantUnavailableRejCode: false,
 			},
 			{
-				name:        "retriable_merr_from_plugin_must_not_leak_retriable",
-				getErr:      merr.WrapErrServiceUnavailable("kms throttled"),
-				wantKMSCode: false,
+				name:                   "kms_key_invalid_joined_with_service_unavailable",
+				getErr:                 errors.Join(merr.ErrServiceUnavailable, errors.Wrap(message.ErrKmsKeyInvalid, "revoked")),
+				wantKMSCode:            true,
+				wantUnavailableRejCode: false,
 			},
 			{
-				name:        "encrypt_failure",
-				encryptErr:  merr.WrapErrServiceUnavailable("cipher failed"),
-				wantKMSCode: false,
+				name:                   "transient_get_encryptor_service_unavailable",
+				getErr:                 merr.WrapErrServiceUnavailable("kms throttled"),
+				wantKMSCode:            false,
+				wantUnavailableRejCode: true,
+			},
+			{
+				name:                   "transient_encrypt_service_unavailable",
+				encryptErr:             merr.WrapErrServiceUnavailable("cipher failed"),
+				wantKMSCode:            false,
+				wantUnavailableRejCode: true,
+			},
+			{
+				name:                   "permanent_encrypt_error",
+				encryptErr:             errors.New("corrupt key material"),
+				wantKMSCode:            false,
+				wantUnavailableRejCode: false,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -338,7 +354,9 @@ func TestProducerFallbackCipher(t *testing.T) {
 				require.Nil(t, res)
 				require.Error(t, err)
 				require.True(t, status.IsAppendNotSubmitted(err))
-				require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+				sErr := status.AsStreamingError(err)
+				require.True(t, sErr.IsUnrecoverable())
+				require.Equal(t, tc.wantUnavailableRejCode, sErr.IsUnavailableRejection())
 				require.Equal(t, tc.wantKMSCode, message.IsKmsKeyInvalidError(err))
 				require.False(t, merr.IsRetryableErr(err))
 				require.False(t, merr.Status(err).GetRetriable())

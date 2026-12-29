@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
@@ -981,4 +982,121 @@ func TestDumpMessages_ChannelClosed(t *testing.T) {
 		StartMessageId: testStartMessageID(),
 	}, stream)
 	assert.NoError(t, err)
+}
+
+func TestDumpMessages_BypassWriteAheadBufferAndPreservesEncryptedWire(t *testing.T) {
+	chEncoded, err := message.EncodeProto(&messagespb.CipherHeader{
+		EzId:         42,
+		CollectionId: 1001,
+		SafeKey:      []byte("safe-key"),
+		PayloadBytes: 128,
+	})
+	require.NoError(t, err)
+
+	standaloneWirePayload := []byte("encrypted-standalone-insert-wire-frame")
+	standaloneMsgID := testPulsarMessageID(10)
+	standaloneBase := message.NewInsertMessageBuilderV1().
+		WithHeader(&message.InsertMessageHeader{}).
+		WithBody(&msgpb.InsertRequest{CollectionName: "cmek_col"}).
+		WithVChannel("test-channel_v0").
+		MustBuildMutable().
+		WithTimeTick(50).
+		WithLastConfirmed(standaloneMsgID).
+		IntoImmutableMessage(standaloneMsgID)
+	standaloneProps := standaloneBase.IntoImmutableMessageProto().GetProperties()
+	standaloneProps["_ch"] = chEncoded
+	standaloneMsg := message.NewImmutableMesasge(standaloneMsgID, standaloneWirePayload, standaloneProps)
+
+	txnResumeMsgID := testPulsarMessageID(11)
+	txnBeginMsgID := testPulsarMessageID(12)
+	txnBodyMsgID := testPulsarMessageID(13)
+	txnCommitMsgID := testPulsarMessageID(14)
+	txnCtx := message.TxnContext{TxnID: 7, Keepalive: time.Second}
+	begin, err := message.AsImmutableBeginTxnMessageV2(
+		message.NewBeginTxnMessageBuilderV2().
+			WithHeader(&message.BeginTxnMessageHeader{}).
+			WithBody(&message.BeginTxnMessageBody{}).
+			WithVChannel("test-channel_v0").
+			MustBuildMutable().
+			WithTxnContext(txnCtx).
+			WithTimeTick(60).
+			WithLastConfirmed(txnResumeMsgID).
+			IntoImmutableMessage(txnBeginMsgID),
+	)
+	require.NoError(t, err)
+
+	txnBodyWirePayload := []byte("encrypted-txn-insert-wire-frame")
+	txnBodyBase := message.NewInsertMessageBuilderV1().
+		WithHeader(&message.InsertMessageHeader{}).
+		WithBody(&msgpb.InsertRequest{CollectionName: "cmek_col"}).
+		WithVChannel("test-channel_v0").
+		MustBuildMutable().
+		WithTxnContext(txnCtx).
+		WithTimeTick(60).
+		WithLastConfirmed(txnResumeMsgID).
+		IntoImmutableMessage(txnBodyMsgID)
+	txnBodyProps := txnBodyBase.IntoImmutableMessageProto().GetProperties()
+	txnBodyProps["_ch"] = chEncoded
+	txnEncryptedBody := message.NewImmutableMesasge(txnBodyMsgID, txnBodyWirePayload, txnBodyProps)
+
+	commit, err := message.AsImmutableCommitTxnMessageV2(
+		message.NewCommitTxnMessageBuilderV2().
+			WithHeader(&message.CommitTxnMessageHeader{}).
+			WithBody(&message.CommitTxnMessageBody{}).
+			WithVChannel("test-channel_v0").
+			MustBuildMutable().
+			WithTxnContext(txnCtx).
+			WithTimeTick(60).
+			WithLastConfirmed(txnResumeMsgID).
+			IntoImmutableMessage(txnCommitMsgID),
+	)
+	require.NoError(t, err)
+
+	txnMsg, err := message.NewImmutableTxnMessageBuilder(begin).
+		Add(txnEncryptedBody).
+		Build(commit)
+	require.NoError(t, err)
+
+	mockScanner := mock_streaming.NewMockScanner(t)
+	mockScanner.EXPECT().Done().Return(make(chan struct{}))
+	mockScanner.EXPECT().Close()
+
+	mockWAL := mock_streaming.NewMockWALAccesser(t)
+	mockWAL.EXPECT().Read(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, opts streaming.ReadOption) streaming.Scanner {
+			assert.True(t, opts.BypassWriteAheadBuffer, "DumpMessages must bypass WAB to read durable encrypted WAL bytes")
+			ch, ok := opts.MessageHandler.(adaptor.ChanMessageHandler)
+			require.True(t, ok)
+			ch <- standaloneMsg
+			ch <- txnMsg
+			ch <- buildTestImmutableMessage(200) // > endTimetick (100), stops loop
+			return mockScanner
+		})
+	prevWAL := streaming.WAL()
+	streaming.SetWALForTest(mockWAL)
+	defer streaming.SetWALForTest(prevWAL)
+
+	stream := &mockDumpMessagesServer{ctx: context.Background()}
+	node := &Proxy{}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	err = node.DumpMessages(&milvuspb.DumpMessagesRequest{
+		Pchannel:       "test-channel",
+		StartMessageId: testStartMessageID(),
+		EndTimetick:    100,
+	}, stream)
+	require.NoError(t, err)
+
+	sent := stream.getSent()
+	require.Len(t, sent, 4)
+
+	// Standalone encrypted message preserves wire payload and _ch unchanged.
+	assert.Equal(t, standaloneWirePayload, sent[0].GetMessage().GetPayload())
+	assert.Equal(t, chEncoded, sent[0].GetMessage().GetProperties()["_ch"])
+
+	// Expanded transaction preserves encrypted body wire payload and _ch unchanged.
+	assert.Equal(t, message.MessageTypeBeginTxn, dumpResponseMessageType(t, sent[1]))
+	assert.Equal(t, txnBodyWirePayload, sent[2].GetMessage().GetPayload())
+	assert.Equal(t, chEncoded, sent[2].GetMessage().GetProperties()["_ch"])
+	assert.Equal(t, message.MessageTypeCommitTxn, dumpResponseMessageType(t, sent[3]))
 }

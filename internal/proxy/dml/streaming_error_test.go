@@ -224,7 +224,7 @@ func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
 	}
 
 	for _, errCase := range retriableErrors {
-		for _, operation := range []string{"insert", "insert_idempotent", "upsert", "delete"} {
+		for _, operation := range []string{"insert", "insert_idempotent", "upsert", "delete", "update"} {
 			t.Run(fmt.Sprintf("%s/%s", operation, errCase.name), func(t *testing.T) {
 				fakeWAL := newPartialUpdateCASTestWAL(t, 1)
 				fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
@@ -269,6 +269,12 @@ func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
 					defer patch.UnPatch()
 					task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1, 2]"}, vChannels: []string{"delete-v1", "delete-v2"}}
 					st = merr.Status(task.Execute(context.Background()))
+				case "update":
+					task := &UpdateTask{
+						info: &collectionInfo{CollID: 1},
+						msgs: newStreamingErrorTestMessages("update-v1", "update-v2"),
+					}
+					st = merr.Status(task.Execute(context.Background()))
 				}
 				if operation == "insert_idempotent" {
 					require.True(t, st.GetRetriable())
@@ -282,5 +288,59 @@ func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
 				require.Equal(t, 1, fakeWAL.appendCalls)
 			})
 		}
+	}
+}
+
+func TestZeroCommitRetriableErrorPreservedAcrossDMLTasks(t *testing.T) {
+	retriableErr := merr.WrapErrServiceUnavailable("transient cipher error: kms throttled")
+	for _, operation := range []string{"insert", "upsert", "delete", "update"} {
+		t.Run(operation, func(t *testing.T) {
+			fakeWAL := newPartialUpdateCASTestWAL(t, 1)
+			fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				require.Len(t, msgs, 1)
+				return streaming.AppendResponses{
+					Responses: []streaming.AppendResponse{{Error: retriableErr}},
+				}
+			}
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(fakeWAL)
+			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
+
+			var st *commonpb.Status
+			switch operation {
+			case "insert":
+				patch := mockey.Mock(packInsertOrUpsertMessages).Return(newStreamingErrorTestMessages("insert-v1"), nil).Build()
+				defer patch.UnPatch()
+				task := &InsertTask{
+					ctx: context.Background(), vChannels: []string{"insert-v1"},
+					insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
+					result:    &milvuspb.MutationResult{},
+					schema:    &schemapb.CollectionSchema{},
+				}
+				require.NoError(t, task.Execute(context.Background()))
+				st = task.result.Status
+			case "upsert":
+				task, _, _ := partialUpdateCASTestTask(t, false, []int64{10}, []int64{10}, []int64{10})
+				packPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(newStreamingErrorTestMessages("upsert-v1"), nil).Build()
+				defer packPatch.UnPatch()
+				st = merr.Status(task.Execute(context.Background()))
+			case "delete":
+				patch := mockey.Mock(packDeleteMessages).Return([]*msgstream.DeleteMsg{
+					{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}},
+				}, int64(1), nil).Build()
+				defer patch.UnPatch()
+				task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1]"}, vChannels: []string{"delete-v1"}}
+				st = merr.Status(task.Execute(context.Background()))
+			case "update":
+				task := &UpdateTask{
+					info: &collectionInfo{CollID: 1},
+					msgs: newStreamingErrorTestMessages("update-v1"),
+				}
+				st = merr.Status(task.Execute(context.Background()))
+			}
+			require.True(t, st.GetRetriable(), "status=%v", st)
+			require.ErrorIs(t, merr.Error(st), merr.ErrServiceUnavailable)
+			require.Equal(t, 1, fakeWAL.appendCalls)
+		})
 	}
 }

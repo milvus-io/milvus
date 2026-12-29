@@ -7336,9 +7336,10 @@ func (node *Proxy) dumpMessages(req *milvuspb.DumpMessagesRequest, stream milvus
 
 	// Open scanner
 	scanner := streaming.WAL().Read(ctx, streaming.ReadOption{
-		PChannel:       req.GetPchannel(),
-		DeliverPolicy:  deliverPolicy,
-		MessageHandler: msgCh,
+		PChannel:               req.GetPchannel(),
+		DeliverPolicy:          deliverPolicy,
+		MessageHandler:         msgCh,
+		BypassWriteAheadBuffer: true,
 	})
 	defer scanner.Close()
 

@@ -903,10 +903,13 @@ func classifyWALCipherAppendError(ctx context.Context, err error) error {
 		return status.NewOnShutdownError("wal is on shutdown while encrypting message at WAL boundary: %s", err.Error())
 	}
 	// Do not errors.Join the raw plugin error: a retriable merr (such as
-	// merr.ErrServiceUnavailable) would leak through errors.As to merr.Status
-	// on the local WAL path and mark a partial multi-shard write retriable.
+	// merr.ErrServiceUnavailable) must be carried via STREAMING_CODE_UNAVAILABLE_REJECTION
+	// and projected only by ResumableProducer when no prior uncertain attempt occurred.
 	if message.IsKmsKeyInvalidError(err) {
 		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
+	}
+	if message.IsRetryableCipherError(err) {
+		return status.NewUnavailableRejection("transient cipher error when encrypting message at WAL boundary: %s", err.Error())
 	}
 	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
 }

@@ -216,13 +216,27 @@ func (s *scannerAdaptorImpl) execute() {
 	}
 }
 
+const bypassWABPersistedSyncInterval = time.Second
+
 // produceEventLoop produces the message from the wal and write ahead buffer.
 func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMessage) error {
-	wb := s.writeAheadBuffer
+	var wb wab.ROWriteAheadBuffer
 	var err error
-	if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
-		if wb, err = s.waitWriteAheadBuffer(); err != nil {
-			return err
+	if s.readOption.BypassWriteAheadBuffer {
+		if s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
+			syncCtx, cancelSync := context.WithCancel(s.Context())
+			syncDone := s.startBypassPersistedTimeTickLoop(syncCtx)
+			defer func() {
+				cancelSync()
+				<-syncDone
+			}()
+		}
+	} else {
+		wb = s.writeAheadBuffer
+		if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
+			if wb, err = s.waitWriteAheadBuffer(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -237,6 +251,35 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 		s.metrics.SwitchModel(m)
 		s.logger.Info(context.TODO(), "switch scanner model", mlog.String("model", m))
 	}
+}
+
+func (s *scannerAdaptorImpl) startBypassPersistedTimeTickLoop(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	inspector := resource.Resource().TimeTickInspector()
+	if inspector == nil {
+		close(done)
+		return done
+	}
+	trigger := func() {
+		if _, ok := inspector.GetOperator(s.Channel()); ok {
+			inspector.TriggerSync(s.Channel(), true)
+		}
+	}
+	go func() {
+		defer close(done)
+		trigger()
+		ticker := time.NewTicker(bypassWABPersistedSyncInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				trigger()
+			}
+		}
+	}()
+	return done
 }
 
 func (s *scannerAdaptorImpl) waitWriteAheadBuffer() (wab.ROWriteAheadBuffer, error) {

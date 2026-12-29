@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -189,6 +190,8 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				// earlier attempt aborted.
 				if commitsOnAppend && hadUncertainAttempt {
 					err = status.MarkAppendOutcomeUnknown(err)
+				} else if sErr.IsUnavailableRejection() {
+					err = merr.WrapErrServiceUnavailable(sErr.Cause)
 				}
 				return nil, errors.Mark(err, errs.ErrUnrecoverable)
 			}
