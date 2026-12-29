@@ -19,6 +19,7 @@ const blockSize = 4 << 20
 type spillBatch struct {
 	after    uint64
 	messages []message.ImmutableMessage
+	classes  []MessageClass
 	size     int64
 }
 
@@ -49,11 +50,12 @@ type diskSegment struct {
 	vchannels []string
 	// Only the single flush worker writes the dictionary. Readers snapshot
 	// the published vchannels slice header under Buffer.mu.
-	dict      map[string]uint32
-	newVC     []string
-	refs      atomic.Int32
-	held      []message.ImmutableMessage // pinned records without a safe WAL fallback
-	heldBytes int64
+	dict        map[string]uint32
+	newVC       []string
+	refs        atomic.Int32
+	held        []message.ImmutableMessage // pinned records without a safe WAL fallback
+	heldClasses []MessageClass
+	heldBytes   int64
 }
 
 func (s *diskSegment) after() uint64 { return s.blocks[0].after }
@@ -138,12 +140,14 @@ func (b *Buffer) protectLocked(batch spillBatch) {
 	}
 	held := make([]message.ImmutableMessage, 0)
 	var heldBytes int64
-	for _, m := range batch.messages {
+	var heldClasses []MessageClass
+	for i, m := range batch.messages {
 		if m.TimeTick() > b.checkpoint {
 			break
 		}
 		if m.TimeTick() > b.floor {
 			held = append(held, m)
+			heldClasses = append(heldClasses, messageClassAt(batch.messages, batch.classes, i))
 			heldBytes += messageBytes(m)
 		}
 	}
@@ -151,7 +155,10 @@ func (b *Buffer) protectLocked(batch spillBatch) {
 	if len(held) > 0 && held[len(held)-1].TimeTick() == end {
 		confirmed = endConfirmedID(held)
 	}
-	s := &diskSegment{owner: b, held: held, heldBytes: heldBytes, through: end, blocks: []blockIndex{{after: batch.after, through: end, endConfirmed: confirmed}}}
+	s := &diskSegment{
+		owner: b, held: held, heldClasses: heldClasses, heldBytes: heldBytes, through: end,
+		blocks: []blockIndex{{after: batch.after, through: end, endConfirmed: confirmed}},
+	}
 	s.refs.Store(1)
 	b.disk.segments = append(b.disk.segments, s)
 	b.memoryBytes += heldBytes

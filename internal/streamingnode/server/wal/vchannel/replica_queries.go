@@ -720,6 +720,11 @@ func forEachInsertAssignment(msg message.ImmutableMessage, visit func(segmentID 
 	return txn.RangeOver(visitMessage)
 }
 
+// Keep message types handled here in sync with replica.classifyMessage.
+// Loaded-shard readSchema and IDF hits skip this catalog replay. They rely on
+// the active runtime's latestDataVersion floor, CheckWriteSchemaVersion,
+// and Coordinator teardown on DropLoadConfig.
+//
 // A nil segment map requests only schema history. Replay the same lifecycle
 // and schema DDL and enforce the same admission floor as a full capture.
 func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {

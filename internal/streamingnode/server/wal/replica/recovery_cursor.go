@@ -72,12 +72,16 @@ func (c *RecoveryCursor) TryWindowRangeL1WithFilter(after, through uint64, filte
 	if after < min(through, b.l1From) {
 		return nil, false, nil
 	}
+	return b.windowL1Locked(after, through, filter), true, nil
+}
+
+func (b *Buffer) windowL1Locked(after, through uint64, filter WindowFilter) []message.ImmutableMessage {
 	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
 	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
 	if filter.VChannel == "" && filter.Classes == 0 {
-		return slices.Clone(b.tail[start:end]), true, nil
+		return slices.Clone(b.tail[start:end])
 	}
-	return filterMessagesWithFilter(b.tail[start:end], after, through, filter), true, nil
+	return filterMessagesWithClasses(b.tail[start:end], b.tailClassRangeLocked(start, end), after, through, filter)
 }
 
 // readLocked takes an immutable snapshot of the index and L1 references.
@@ -90,14 +94,7 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 		return nil, err
 	}
 	coldEnd := min(through, b.l1From)
-	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
-	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
-	var hot []message.ImmutableMessage
-	if filter.VChannel == "" && filter.Classes == 0 {
-		hot = slices.Clone(b.tail[start:end])
-	} else {
-		hot = filterMessagesWithFilter(b.tail[start:end], after, through, filter)
-	}
+	hot := b.windowL1Locked(after, through, filter)
 	if after >= coldEnd {
 		if advance {
 			c.through = through
@@ -115,9 +112,10 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 				confirmed = endConfirmedID(batch.messages)
 			}
 			reads = append(reads, diskRead{
-				blockIndex: blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd), endConfirmed: confirmed},
-				held:       batch.messages,
-				filter:     filter,
+				blockIndex:  blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd), endConfirmed: confirmed},
+				held:        batch.messages,
+				heldClasses: batch.classes,
+				filter:      filter,
 			})
 		}
 	}

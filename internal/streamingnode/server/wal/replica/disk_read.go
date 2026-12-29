@@ -22,6 +22,7 @@ type diskRead struct {
 	seg *diskSegment
 	blockIndex
 	held        []message.ImmutableMessage
+	heldClasses []MessageClass
 	filter      WindowFilter
 	targetFound bool
 	target      uint32
@@ -45,7 +46,10 @@ func snapshotSegments(reads []diskRead, segments []*diskSegment, after, through 
 				idx.endConfirmed = nil
 			}
 			s.refs.Add(1)
-			reads = append(reads, diskRead{seg: s, blockIndex: idx, held: s.held, filter: filter, target: uint32(target), targetFound: target >= 0})
+			reads = append(reads, diskRead{
+				seg: s, blockIndex: idx, held: s.held, heldClasses: s.heldClasses,
+				filter: filter, target: uint32(target), targetFound: target >= 0,
+			})
 		}
 	}
 	return reads
@@ -82,7 +86,7 @@ func (r *diskRead) canSkip() bool {
 
 func (r diskRead) read(ctx context.Context) ([]message.ImmutableMessage, error) {
 	if r.held != nil {
-		return filterMessagesWithFilter(r.held, r.after, r.through, r.filter), nil
+		return filterMessagesWithClasses(r.held, r.heldClasses, r.after, r.through, r.filter), nil
 	}
 	if r.canSkip() {
 		return nil, nil
@@ -138,15 +142,19 @@ func filterMessages(msgs []message.ImmutableMessage, after, through uint64, vc s
 }
 
 func filterMessagesWithFilter(msgs []message.ImmutableMessage, after, through uint64, filter WindowFilter) []message.ImmutableMessage {
+	return filterMessagesWithClasses(msgs, nil, after, through, filter)
+}
+
+func filterMessagesWithClasses(msgs []message.ImmutableMessage, classes []MessageClass, after, through uint64, filter WindowFilter) []message.ImmutableMessage {
 	var result []message.ImmutableMessage
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if tick := m.TimeTick(); tick <= after || tick > through {
 			continue
 		}
 		if filter.VChannel != "" && m.VChannel() != filter.VChannel && (filter.ExactVChannel || m.VChannel() != "") {
 			continue
 		}
-		if filter.Classes == 0 || classifyMessage(m)&filter.Classes != 0 {
+		if filter.Classes == 0 || messageClassAt(msgs, classes, i)&filter.Classes != 0 {
 			result = append(result, m)
 		}
 	}

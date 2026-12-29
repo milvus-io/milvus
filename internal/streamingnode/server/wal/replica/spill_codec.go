@@ -41,7 +41,23 @@ const (
 	MessageClassOther
 )
 
+func classifyBatch(batch []message.ImmutableMessage) []MessageClass {
+	classes := make([]MessageClass, len(batch))
+	for i, m := range batch {
+		classes[i] = classifyMessage(m)
+	}
+	return classes
+}
+
+func messageClassAt(msgs []message.ImmutableMessage, classes []MessageClass, i int) MessageClass {
+	if len(classes) == len(msgs) {
+		return classes[i]
+	}
+	return classifyMessage(msgs[i])
+}
+
 // Inspect headers only. Never materialize DML bodies for the spill index.
+// Keep these classes in sync with vchannel.buildReplicaView and its scope filters.
 func classifyMessage(msg message.ImmutableMessage) MessageClass {
 	switch msg.MessageType() {
 	case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot,
@@ -101,7 +117,7 @@ func (s *diskSegment) encodeBlock(batch spillBatch, data []byte) ([]byte, blockI
 	if hint := batch.size + int64(len(batch.messages))*64; int64(cap(data)) < hint {
 		data = make([]byte, 0, hint)
 	}
-	for _, m := range batch.messages {
+	for i, m := range batch.messages {
 		name := m.VChannel()
 		vc, ok := s.dict[name]
 		if !ok {
@@ -109,7 +125,7 @@ func (s *diskSegment) encodeBlock(batch spillBatch, data []byte) ([]byte, blockI
 			s.dict[name] = vc
 			s.newVC = append(s.newVC, name)
 		}
-		class := classifyMessage(m)
+		class := messageClassAt(batch.messages, batch.classes, i)
 		idx.classes |= class
 		if vc == 0 {
 			idx.hasGlobal = true

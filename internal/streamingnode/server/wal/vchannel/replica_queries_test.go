@@ -13,11 +13,13 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	sncatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -1255,5 +1257,131 @@ func TestReplicaGrowingSkipsInsertBeforeSegmentCheckpoint(t *testing.T) {
 	for _, baseline := range []captureBaseline{{}, {meta: base.meta, segments: []*streamingpb.SegmentAssignmentMeta{replicaTestSegment(2, 10, 0)}}} {
 		_, err = readCaptureTail(t.Context(), cursor, meta, captureGrowing, baseline, nil, floor, 41)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}
+}
+
+func replicaScopeMessages(t *testing.T) []message.ImmutableMessage {
+	t.Helper()
+	at := func(tick uint64, msg message.MutableMessage) message.ImmutableMessage {
+		return msg.WithTimeTick(tick).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+	}
+	keys := &schemapb.LongArray{Data: []int64{42}}
+	pks := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: keys}}
+	noiseID := walimplstest.NewTestMessageID(40)
+	return []message.ImmutableMessage{
+		at(10, message.NewCreateCollectionMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1, PartitionIds: []int64{10}}).
+			WithBody(&message.CreateCollectionRequest{CollectionID: 1, PartitionIDs: []int64{10}, CollectionSchema: &schemapb.CollectionSchema{Name: "created", Version: 1}}).MustBuildMutable()),
+		at(11, message.NewRestoreSnapshotMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 1}).WithBody(&message.RestoreSnapshotMessageBody{}).MustBuildMutable()),
+		at(12, message.NewAlterCollectionMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionName}}}).
+			WithBody(&message.AlterCollectionMessageBody{Updates: &message.AlterCollectionMessageUpdates{CollectionName: "renamed"}}).MustBuildMutable()),
+		at(13, message.NewSchemaChangeMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.SchemaChangeMessageHeader{CollectionId: 1}).WithBody(&message.SchemaChangeMessageBody{Schema: &schemapb.CollectionSchema{Version: 2}}).MustBuildMutable()),
+		at(14, message.NewCreatePartitionMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1, PartitionId: 20}).WithBody(&message.CreatePartitionRequest{}).MustBuildMutable()),
+		at(15, message.NewDropPartitionMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: 20}).WithBody(&message.DropPartitionRequest{}).MustBuildMutable()),
+		at(30, message.NewCreateSegmentMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 1, SchemaVersion: 2}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable()),
+		replicaInsert(31, 1),
+		at(32, message.NewUpsertMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: []*message.PartitionSegmentAssignment{
+				{PartitionId: 10, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 1}},
+			}}).WithBody(&message.UpsertMessageBody{Rows: &messagespb.InsertRows{
+			RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: keys}, PrimaryKeys: pks,
+		}}).MustBuildMutable()),
+		replicaTxn(t),
+		at(39, message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+			WithBody(&message.DeleteRequest{CollectionID: 1, PartitionID: 10, Timestamps: []uint64{39}, PrimaryKeys: pks}).MustBuildMutable()),
+		message.CreateTestTimeTickSyncMessage(t, 1, 40, noiseID).IntoImmutableMessage(noiseID),
+		at(41, message.NewDropCollectionMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).WithBody(&message.DropCollectionRequest{}).MustBuildMutable()),
+	}
+}
+
+func replicaScopeReplay(t *testing.T, view walview.VChannelWALView, tail []message.ImmutableMessage) []wal.TransformLogStreamEvent {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	snapshot := (&walsummary.Snapshot{}).QuerySnapshots(nil, []string{view.VChannel})[view.VChannel]
+	stream := snapshot.NewStream(ctx, tail, view.BaseTransformTimeTick)
+	handler := &replicaReplayEvents{done: make(chan struct{})}
+	sub, err := stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel: view.VChannel, StartAfterTimeTick: view.DeleteReplayStartAfterTimeTick, EndTimeTick: view.BaseTransformTimeTick, Handler: handler,
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	select {
+	case <-handler.done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, stream.Error())
+	return handler.events
+}
+
+func TestReplicaScopeFilterEquivalence(t *testing.T) {
+	b := replica.NewBuffer(0)
+	defer b.Close()
+	cursor, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer cursor.Close()
+	b.Observe(replicaScopeMessages(t), 41)
+	all, err := cursor.Window(t.Context(), 41, "")
+	require.NoError(t, err)
+	require.Len(t, all, 13)
+	meta := replicaCaptureMeta("v1", 1)
+	for _, tc := range []struct {
+		name  string
+		scope captureScope
+		ticks []uint64
+	}{
+		{"schema", captureSchema, []uint64{10, 11, 12, 13, 14, 15, 41}},
+		{"metadata", captureMetadata, []uint64{10, 11, 12, 13, 14, 15, 30, 31, 32, 38, 41}},
+		{"growing", captureGrowing, []uint64{10, 11, 12, 13, 14, 15, 30, 31, 32, 38, 39, 41}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filtered, err := cursor.WindowAfterWithFilter(t.Context(), 0, 41, scopeFilter(tc.scope, meta.Vchannel))
+			require.NoError(t, err)
+			var ticks []uint64
+			for _, m := range filtered {
+				ticks = append(ticks, m.TimeTick())
+			}
+			require.Equal(t, tc.ticks, ticks)
+			build := func(tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
+				var segments map[int64]*streamingpb.SegmentAssignmentMeta
+				if tc.scope != captureSchema {
+					segments = make(map[int64]*streamingpb.SegmentAssignmentMeta)
+				}
+				return buildReplicaView(t.Context(), meta, nil, segments, tail, through)
+			}
+			// Compare the live view first so the final drop cannot hide lost DDL or rows.
+			fullTail, filteredTail := all[:len(all)-1], filtered[:len(filtered)-1]
+			want, err := build(fullTail, 40)
+			require.NoError(t, err)
+			got, err := build(filteredTail, 40)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			require.Equal(t, "renamed", got.Schema.Name)
+			if tc.scope != captureSchema {
+				require.EqualValues(t, 2, got.WriteSchema.Version)
+				require.Len(t, got.SegmentSnapshot.Segments, 1)
+				require.Equal(t, all[7:10], got.SegmentSnapshot.Segments[0].Data.InsertMessages)
+			}
+			if tc.scope == captureGrowing {
+				events := replicaScopeReplay(t, want, fullTail)
+				require.Len(t, events, 2)
+				require.EqualValues(t, 39, events[0].Entry.GetTimeTick())
+				require.EqualValues(t, 40, events[1].SyncUp.TimeTick)
+				require.Equal(t, events, replicaScopeReplay(t, got, filteredTail))
+			}
+			_, err = build(all, 41)
+			require.ErrorIs(t, err, merr.ErrServiceNotReady)
+			_, err = build(filtered, 41)
+			require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		})
 	}
 }
