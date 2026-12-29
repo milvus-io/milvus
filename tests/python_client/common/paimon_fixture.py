@@ -33,6 +33,17 @@ def _safe_path(value):
     return value
 
 
+def _paimon_version(artifacts):
+    prefix = "org/apache/paimon/paimon-bundle/"
+    jars = [path for path in artifacts if path.startswith(prefix)]
+    if len(jars) != 1:
+        raise ValueError("Expected exactly one pinned Paimon bundle")
+    version = PurePosixPath(jars[0]).parent.name
+    if jars[0] != f"{prefix}{version}/paimon-bundle-{version}.jar":
+        raise ValueError("Paimon bundle filename does not match its version")
+    return version
+
+
 class FixtureBundle:
     """Read and validate an entire content-addressed package before uploading."""
 
@@ -64,6 +75,7 @@ class FixtureBundle:
             self.manifest = json.loads(archive.read("manifest.json"))
         if self.manifest.get("version") != 1 or self.manifest.get("producer") != "PaimonFixtures.java":
             raise ValueError("unsupported fixture manifest or producer")
+        version_pin = _paimon_version(self.manifest["artifacts"])
         self.fixtures = self.manifest["fixtures"]
         self._oracles = {}
         normalized_rows = {}
@@ -84,8 +96,11 @@ class FixtureBundle:
                 if source_snapshot.get("id") != snapshot:
                     raise ValueError("source snapshot ID does not match manifest")
                 oracle = json.loads(self.blob(metadata["oracle"]))
-                if oracle.get("reader") != "Paimon Java 1.2.0 pinned batch reader":
-                    raise ValueError("fixture has no independent pinned batch-reader oracle")
+                if (
+                    oracle.get("writer") != f"org.apache.paimon:paimon-bundle:{version_pin}"
+                    or oracle.get("reader") != f"Paimon Java {version_pin} pinned batch reader"
+                ):
+                    raise ValueError(f"fixture writer or reader does not match pinned Paimon {version_pin}")
                 if oracle.get("snapshot_id") != snapshot:
                     raise ValueError("oracle snapshot does not match source snapshot")
                 # Equal content-addressed GT is immutable and need only be decoded
