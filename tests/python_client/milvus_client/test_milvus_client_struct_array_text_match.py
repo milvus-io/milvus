@@ -137,6 +137,8 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 ('MATCH_MOST(reviews, TEXT_MATCH($[body], "york"), threshold=0)', {3}),
                 ('MATCH_EXACT(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=2), threshold=1)', {5}),
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', {1, 5, 6}),
+                # PK 1 has the phrase and the French label on different elements.
+                ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "fr")', set()),
                 ("MATCH_ANY(reviews, $[body] IS NULL)", {5}),
             ]
             for expr, expected_pks in checks:
@@ -150,29 +152,31 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 got = {r["pk"] for r in res}
                 assert got == expected_pks, f"{stage} expr={expr} want={expected_pks} got={got}"
 
-            expected_hits = [(1, 0), (5, 1), (6, 0), (6, 1)]
-            for hints in [None, "iterative_filter"]:
-                search_params = {"hints": hints} if hints else {}
-                sres = client.search(
-                    coll_name,
-                    data=[_vec(11)],
-                    anns_field="reviews[vec]",
-                    filter='ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "en")',
-                    limit=10,
-                    search_params=search_params,
-                    output_fields=["pk"],
-                    consistency_level="Strong",
-                    ignore_growing=sealed,
-                )
-                raw_hits = []
-                for h in sres[0]:
-                    off = h.get("offset", h.get("element_offset"))
-                    assert off is not None, f"{stage} hints={hints} missing element offset in hit={h}"
-                    raw_hits.append((h["entity"]["pk"], int(off)))
-                assert len(raw_hits) == len(set(raw_hits)), f"{stage} hints={hints} duplicate hits={raw_hits}"
-                assert sorted(raw_hits) == expected_hits, (
-                    f"{stage} hints={hints} want={expected_hits} got={sorted(raw_hits)}"
-                )
+            for lang, expected_hits in [("en", [(1, 0), (5, 1), (6, 0), (6, 1)]), ("fr", [])]:
+                for hints in [None, "iterative_filter"]:
+                    search_params = {"hints": hints} if hints else {}
+                    sres = client.search(
+                        coll_name,
+                        data=[_vec(11)],
+                        anns_field="reviews[vec]",
+                        filter=f'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "{lang}")',
+                        limit=10,
+                        search_params=search_params,
+                        output_fields=["pk"],
+                        consistency_level="Strong",
+                        ignore_growing=sealed,
+                    )
+                    raw_hits = []
+                    for h in sres[0]:
+                        off = h.get("offset", h.get("element_offset"))
+                        assert off is not None, f"{stage} lang={lang} hints={hints} missing element offset in hit={h}"
+                        raw_hits.append((h["entity"]["pk"], int(off)))
+                    assert len(raw_hits) == len(set(raw_hits)), (
+                        f"{stage} lang={lang} hints={hints} duplicate hits={raw_hits}"
+                    )
+                    assert sorted(raw_hits) == expected_hits, (
+                        f"{stage} lang={lang} hints={hints} want={expected_hits} got={sorted(raw_hits)}"
+                    )
 
         assert_queries("growing")
         client.flush(coll_name)

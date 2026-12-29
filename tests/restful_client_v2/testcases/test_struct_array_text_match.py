@@ -169,6 +169,8 @@ class TestRestfulStructArrayTextMatch(TestBase):
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 99))', {1, 5, 6}),
                 ('MATCH_EXACT(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=2), threshold=1)', {5}),
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', {1, 5, 6}),
+                # PK 1 has the phrase and the French label on different elements.
+                ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "fr")', set()),
             ]:
                 qr = self.vector_client.vector_query(
                     {
@@ -176,31 +178,35 @@ class TestRestfulStructArrayTextMatch(TestBase):
                         "filter": expr,
                         "outputFields": ["pk"],
                         "consistencyLevel": "Strong",
-                    }
+                    },
+                    timeout=5 if expected else 0,
                 )
                 assert qr["code"] == 0, f"{stage} {expr} -> {qr}"
                 got = {row["pk"] for row in qr["data"]}
                 assert got == expected, f"{stage} {expr} want={expected} got={got}"
 
-            sr = self.vector_client.vector_search(
-                {
-                    "collectionName": name,
-                    "annsField": "reviews[vec]",
-                    "data": [_vec(11)],
-                    "filter": 'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "en")',
-                    "limit": 10,
-                    "outputFields": ["pk"],
-                    "consistencyLevel": "Strong",
-                }
-            )
-            assert sr["code"] == 0, sr
-            raw_hits = []
-            for row in sr["data"]:
-                assert "offset" in row and row["offset"] is not None, f"{stage} missing offset in {row}"
-                raw_hits.append((row["pk"], int(row["offset"])))
-            assert len(raw_hits) == len(set(raw_hits)), f"{stage} duplicate hits={raw_hits}"
-            expected_hits = [(1, 0), (5, 1), (6, 0), (6, 1)]
-            assert sorted(raw_hits) == expected_hits, f"{stage} want={expected_hits} got={sorted(raw_hits)}"
+            for lang, expected_hits in [("en", [(1, 0), (5, 1), (6, 0), (6, 1)]), ("fr", [])]:
+                sr = self.vector_client.vector_search(
+                    {
+                        "collectionName": name,
+                        "annsField": "reviews[vec]",
+                        "data": [_vec(11)],
+                        "filter": f'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "{lang}")',
+                        "limit": 10,
+                        "outputFields": ["pk"],
+                        "consistencyLevel": "Strong",
+                    },
+                    timeout=10 if expected_hits else 0,
+                )
+                assert sr["code"] == 0, sr
+                raw_hits = []
+                for row in sr["data"]:
+                    assert "offset" in row and row["offset"] is not None, f"{stage} lang={lang} missing offset in {row}"
+                    raw_hits.append((row["pk"], int(row["offset"])))
+                assert len(raw_hits) == len(set(raw_hits)), f"{stage} lang={lang} duplicate hits={raw_hits}"
+                assert sorted(raw_hits) == expected_hits, (
+                    f"{stage} lang={lang} want={expected_hits} got={sorted(raw_hits)}"
+                )
 
         check_queries("growing")
         flush_rsp = self.collection_client.flush(name)
