@@ -353,3 +353,24 @@ func TestDelegatorPipelineCountWithEmptyWorkerResult(t *testing.T) {
 	require.Len(t, countVal, 1)
 	assert.Equal(t, int64(5), countVal[0], "should sum counts from both workers")
 }
+
+// Both segments contribute candidates. Truncating by PK before sorting would
+// select 1 and 2, and failing to reverse the tie breaker would put 3 first.
+func TestContextNeighborsWorkerTopK(t *testing.T) {
+	order := []*planpb.OrderByField{{FieldId: 101, Ascending: false}, {FieldId: 100, Ascending: false}}
+	req := buildQueryReqForDelegator(2, []int64{100, 101}, order, nil, nil)
+	plan := &planpb.PlanNode{}
+	require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), plan))
+	segment := func(ids, ages []int64) *segcorepb.RetrieveResults {
+		return &segcorepb.RetrieveResults{Ids: makeInternalIntIDs(ids), FieldsData: []*schemapb.FieldData{
+			makeInt64Field(100, "pk", ids), makeInt64Field(101, "age", ages),
+		}}
+	}
+	rows := []*segcorepb.RetrieveResults{
+		segment([]int64{3, 1}, []int64{90, 40}),
+		segment([]int64{4, 2}, []int64{90, 50}),
+	}
+	out, _, err := RunQNQueryPipeline(t.Context(), req, testQueryPipelineSchema(), plan, rows, nil, nil, nil, &segcore.RetrievePlan{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{4, 3}, out.GetIds().GetIntId().GetData())
+}
