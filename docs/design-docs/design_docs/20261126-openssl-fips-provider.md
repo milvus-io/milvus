@@ -83,6 +83,9 @@ provider to fall back to.
 ## Startup and TLS
 
 The bundled build loads `openssl-fips.cnf` and requires version 3.1.2.
+The milvus binary first sets `OPENSSL_CONF` to that file and restarts itself,
+because libcurl draws random bytes in a static constructor, before `main`.
+The system `openssl.cnf` and a deployment's own `OPENSSL_CONF` do not apply.
 The system build loads the system configuration first and requires it to
 enable `fips=yes`. Both use the packaged `/milvus/configs/ssl/openssl-tls.cnf`
 for native TLS defaults. The Milvus profile replaces the OpenSSL
