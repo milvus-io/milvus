@@ -13,7 +13,6 @@
 
 #include "avocet/inverted_index.h"
 #include "common/OpContext.h"
-#include "inverted/recording_index.h"
 
 #if __has_include("avocet/component.h") ||                            \
                   __has_include(                                      \
@@ -34,9 +33,6 @@
 namespace {
 using namespace avocet;
 
-using test::IndexState;
-using test::RecordingIndex;
-
 static_assert(ScalarKey<int64_t> && ScalarKey<Utf8>);
 static_assert(!ScalarKey<std::vector<int64_t>>);
 using Family = InvertedIndex<int64_t>;
@@ -52,21 +48,67 @@ static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::has_virtual_destructor_v<avocet::Index> &&
               !std::copy_constructible<avocet::Index>);
 static_assert(std::is_abstract_v<IndexWriter<Family>>);
-static_assert(std::is_abstract_v<Family::Searcher>);
+static_assert(std::is_final_v<Family> && !std::is_constructible_v<Family>);
+static_assert(std::is_final_v<Family::Searcher> &&
+              !std::is_constructible_v<Family::Searcher>);
+template <class T>
+concept CompleteType = requires { sizeof(T); };
+static_assert(!CompleteType<Family::Impl>);
+static_assert(!CompleteType<Family::Searcher::Impl>);
+static_assert(!CompleteType<FileKey::Access>);
 
-struct MissingFactory : Family {
+struct ContractBase : avocet::Index {
+    using Query = InvertedQuery<int64_t>;
+    using Source = IndexFile;
+    struct Searcher {
+        Result<void>
+        Search(const Query&, BitmapCollector) noexcept;
+        Result<uint64_t>
+        Search(const Query&, CountCollector) noexcept;
+        folly::coro::Task<Result<void>>
+        SearchAsync(Query, BitmapCollector) &;
+        folly::coro::Task<Result<uint64_t>>
+        SearchAsync(Query, CountCollector) &;
+    };
+    Result<std::unique_ptr<Searcher>>
+    CreateSearcher(milvus::OpContext*, const SearchConfig& = {}) const noexcept;
+};
+
+struct MissingFactory : ContractBase {
     struct Writer : IndexWriter<MissingFactory> {
         using Config = InvertedBuildConfig;
     };
 };
-struct WrongBuildConfig : Family {
+struct WrongBuildConfig : ContractBase {
     struct Writer : IndexWriter<WrongBuildConfig> {
         struct Config {};
         static Result<std::unique_ptr<Writer>>
         Create(const InvertedBuildConfig&) noexcept;
     };
 };
-struct WrongOpen : Family {
+struct RvalueAsyncSearcher : avocet::Index {
+    using Query = InvertedQuery<int64_t>;
+    struct Writer : IndexWriter<RvalueAsyncSearcher> {
+        using Config = InvertedBuildConfig;
+        static Result<std::unique_ptr<Writer>>
+        Create(const Config&) noexcept;
+    };
+    struct Searcher {
+        Result<void>
+        Search(const Query&, BitmapCollector) noexcept;
+        Result<uint64_t>
+        Search(const Query&, CountCollector) noexcept;
+        folly::coro::Task<Result<void>>
+        SearchAsync(Query, BitmapCollector);
+        folly::coro::Task<Result<uint64_t>>
+        SearchAsync(Query, CountCollector);
+    };
+    Result<std::unique_ptr<Searcher>>
+    CreateSearcher(milvus::OpContext*, const SearchConfig& = {}) const noexcept;
+};
+struct WrongOpen : ContractBase {
+    static Result<LoadingResourceUsage>
+    EstimateResources(const Properties&, const LoadConfig&) noexcept;
     static Result<std::shared_ptr<avocet::Index>>
     Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
     static folly::coro::Task<Result<std::shared_ptr<WrongOpen>>>
@@ -88,6 +130,7 @@ struct WrongAsync : SyncOnly {
 struct MissingSource : avocet::Index {};
 static_assert(!IndexContract<MissingFactory>);
 static_assert(!IndexContract<WrongBuildConfig>);
+static_assert(!IndexContract<RvalueAsyncSearcher>);
 static_assert(!LoadableIndex<MissingSource>);
 static_assert(!LoadableIndex<WrongOpen>);
 static_assert(!LoadableIndex<SyncOnly>);
@@ -143,56 +186,12 @@ using Text = TextIndex<TextQuery>;
 using Terms = InvertedIndex<Utf8>;
 static_assert(IndexContract<Text> && !LoadableIndex<Text>);
 static_assert(std::same_as<Terms::Writer::Config, InvertedBuildConfig>);
-static_assert(std::same_as<Terms::Writer::Config, BuildConfig>);
 static_assert(!std::same_as<Text::Writer::Config, Terms::Writer::Config>);
 static_assert(IndexContract<Terms> && LoadableIndex<Terms>);
 static_assert(!IndexContract<TextIndex<Terms::Query>>);
 static_assert(!AcceptsQuery<Terms, TextQuery>);
 static_assert(!AcceptsQuery<Text, Terms::Query>);
 static_assert(!AcceptsQuery<avocet::Index, TextQuery>);
-
-TEST(AvocetIndex, ShareOwnershipAcrossFamiliesAndKeepQueriesTyped) {
-    IndexState state;
-    state.caps = {.match = true};
-    auto terms = std::make_shared<RecordingIndex<Utf8>>(state);
-    auto text = std::make_shared<Text>();
-    std::weak_ptr<Text> weak_text = text;
-    std::vector<std::shared_ptr<avocet::Index>> indexes{terms, text};
-    terms.reset();
-    text.reset();
-    EXPECT_EQ(state.indexes, 1);
-    EXPECT_FALSE(weak_text.expired());
-
-    EXPECT_FALSE(std::dynamic_pointer_cast<Terms>(indexes.back()));
-    auto selected = std::dynamic_pointer_cast<Terms>(indexes.front());
-    ASSERT_TRUE(selected);
-    auto request = selected->CreateSearcher(nullptr).value();
-    selected.reset();
-    indexes.clear();
-    EXPECT_TRUE(weak_text.expired());
-    EXPECT_EQ(state.indexes, 1);
-    const Terms::Query query = Match{};
-    EXPECT_TRUE(request->Search(query, BitmapCollector{{{}, 0}}));
-    request.reset();
-    EXPECT_EQ(state.indexes, 0);
-}
-
-TEST(AvocetIndex, PhraseSupportDependsOnTheInvertedIndex) {
-    const std::array<std::string_view, 2> terms{"red", "fox"};
-    const std::array<uint32_t, 2> offsets{0, 1};
-    const Terms::Query phrase = Phrase{terms, offsets};
-    IndexState state;
-    state.caps = {.phrase = true};
-    RecordingIndex<Utf8> unpositioned(state);
-    EXPECT_TRUE(
-        unpositioned.Supports(Phrase{{terms.data(), 1}, {offsets.data(), 1}}));
-    EXPECT_FALSE(unpositioned.Supports(phrase));
-    IndexState with_positions;
-    with_positions.caps = {.phrase = true, .positions = true};
-    RecordingIndex<Utf8> positioned(with_positions);
-    EXPECT_TRUE(positioned.Supports(phrase));
-    EXPECT_FALSE(positioned.Supports(Match{terms}));
-}
 
 TEST(AvocetValidity, RequiresStorageForEveryRow) {
     const std::array<uint8_t, 1> bitmap{0x80};

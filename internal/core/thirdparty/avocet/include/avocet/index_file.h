@@ -27,6 +27,9 @@ namespace avocet {
  */
 class FileKey final {
  public:
+    // Opaque internal accessor defined only inside the library implementation.
+    struct Access;
+
     /** @brief Copy 16, 24 or 32 bytes of binary key material. */
     [[nodiscard]] static Result<std::shared_ptr<const FileKey>>
     FromBytes(std::string_view bytes) noexcept;

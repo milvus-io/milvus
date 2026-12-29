@@ -3,26 +3,28 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
+#include "avocet/inverted/backend.h"
 #include "avocet/inverted_index.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/WithCancellation.h"
+#include "inverted/index_impl.h"
 
 namespace {
 using namespace avocet;
 
-struct FailingSearch final : InvertedSearcher<int64_t> {
-    FailingSearch(const InvertedIndex<int64_t>& index,
-                  milvus::OpContext* context,
-                  folly::CancellationSource* cancel)
-        : InvertedSearcher(index, context), cancel_on_resume(cancel) {
+struct FailingSearch final : inverted::Searcher<int64_t> {
+    explicit FailingSearch(folly::CancellationSource* cancel)
+        : cancel_on_resume(cancel) {
     }
 
     folly::coro::Task<void>
@@ -41,8 +43,6 @@ struct FailingSearch final : InvertedSearcher<int64_t> {
     folly::coro::Task<uint64_t>
     DoCountAsync(const InvertedQuery<int64_t>& query) override {
         co_await folly::coro::co_reschedule_on_current_executor;
-        if (cancel_on_resume)
-            cancel_on_resume->requestCancellation();
         co_return DoCount(query);
     }
 
@@ -50,6 +50,8 @@ struct FailingSearch final : InvertedSearcher<int64_t> {
 
     void
     DoSearch(const InvertedQuery<int64_t>& query, BitmapCollector) override {
+        if (cancel_on_resume)
+            cancel_on_resume->requestCancellation();
         switch (std::get<In<int64_t>>(query).values.front()) {
             case 0:
                 throw milvus::SegcoreError(milvus::FollyCancel, "cancelled");
@@ -71,7 +73,7 @@ struct FailingSearch final : InvertedSearcher<int64_t> {
     }
 };
 
-struct FailureIndex final : InvertedIndex<int64_t> {
+struct FailureIndex final : inverted::BackendIndex<int64_t> {
     int64_t rows = 0;
     int64_t
     Count() const noexcept override {
@@ -86,14 +88,57 @@ struct FailureIndex final : InvertedIndex<int64_t> {
         return {.in = true};
     }
 
-    std::unique_ptr<Searcher>
-    DoCreateSearcher(milvus::OpContext* context,
-                     const SearchConfig&) const override {
-        return std::make_unique<FailingSearch>(
-            *this, context, cancel_on_resume);
+    std::unique_ptr<inverted::Searcher<int64_t>>
+    CreateSearcher(milvus::OpContext*, const SearchConfig&) const override {
+        return std::make_unique<FailingSearch>(cancel_on_resume);
     }
     folly::CancellationSource* cancel_on_resume = nullptr;
 };
+
+template <ScalarKey Key>
+struct CountingSearcher final : inverted::Searcher<Key> {
+    explicit CountingSearcher(int& calls) : calls_(calls) {
+    }
+    void
+    DoSearch(const InvertedQuery<Key>&, BitmapCollector) override {
+        ++calls_;
+    }
+    uint64_t
+    DoCount(const InvertedQuery<Key>&) override {
+        ++calls_;
+        return 0;
+    }
+    int& calls_;
+};
+
+template <ScalarKey Key>
+struct CountingIndex final : inverted::BackendIndex<Key> {
+    int& calls;
+    explicit CountingIndex(int& c) : calls(c) {
+    }
+    int64_t
+    Count() const noexcept override {
+        return 0;
+    }
+    uint64_t
+    TermCount() const noexcept override {
+        return 0;
+    }
+    InvertedCapabilities
+    Caps() const noexcept override {
+        return {};
+    }
+    std::unique_ptr<inverted::Searcher<Key>>
+    CreateSearcher(milvus::OpContext*, const SearchConfig&) const override {
+        return std::make_unique<CountingSearcher<Key>>(calls);
+    }
+};
+
+std::shared_ptr<InvertedIndex<int64_t>>
+WrapFailureIndex(std::shared_ptr<FailureIndex> backend) {
+    const auto rows = static_cast<uint64_t>(backend->rows);
+    return InvertedIndex<int64_t>::Impl::Wrap(std::move(backend), rows, nullptr);
+}
 
 TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
     struct Failure {
@@ -109,7 +154,7 @@ TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
         {ErrorCode::CorruptData, milvus::DataFormatBroken},
     };
     for (bool async : {false, true}) {
-        auto index = std::make_shared<FailureIndex>();
+        auto index = WrapFailureIndex(std::make_shared<FailureIndex>());
         auto s = index->CreateSearcher(nullptr).value();
         int64_t key = 0;
         const In<int64_t> query{{&key, 1}};
@@ -135,7 +180,7 @@ TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
 }
 
 TEST(InvertedSearcher, RejectsMoreHitsThanRows) {
-    auto index = std::make_shared<FailureIndex>();
+    auto index = WrapFailureIndex(std::make_shared<FailureIndex>());
     auto s = index->CreateSearcher(nullptr).value();
     const int64_t key = 6;
     const In<int64_t> query{{&key, 1}};
@@ -150,8 +195,9 @@ TEST(InvertedSearcher, RejectsMoreHitsThanRows) {
 }
 
 TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
-    auto index = std::make_shared<FailureIndex>();
-    index->rows = int64_t{1} << 32;
+    auto backend = std::make_shared<FailureIndex>();
+    backend->rows = int64_t{1} << 32;
+    auto index = WrapFailureIndex(backend);
     auto s = index->CreateSearcher(nullptr).value();
     // Empty braces still mean an empty bitmap descriptor.
     static_assert(
@@ -169,15 +215,109 @@ TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
         if (early)
             cancel.requestCancellation();
         else
-            index->cancel_on_resume = &cancel;
+            backend->cancel_on_resume = &cancel;
         auto request = index->CreateSearcher(nullptr).value();
         auto stopped =
             folly::coro::blockingWait(folly::coro::co_withCancellation(
                 cancel.getToken(),
                 request->SearchAsync(query, CountCollector{})));
-        index->cancel_on_resume = nullptr;
+        backend->cancel_on_resume = nullptr;
         ASSERT_FALSE(stopped);
         EXPECT_EQ(stopped.error().Code(), ErrorCode::Cancelled);
     }
+
+    // Synchronous search also discards results cancelled during execution.
+    {
+        folly::CancellationSource cancel;
+        milvus::OpContext ctx;
+        ctx.cancellation_token = cancel.getToken();
+        backend->cancel_on_resume = &cancel;
+        auto request = index->CreateSearcher(&ctx).value();
+        auto stopped = request->Search(query, CountCollector{});
+        backend->cancel_on_resume = nullptr;
+        ASSERT_FALSE(stopped);
+        EXPECT_EQ(stopped.error().Code(), ErrorCode::Cancelled);
+    }
+    {
+        auto empty_backend = std::make_shared<FailureIndex>();
+        folly::CancellationSource cancel;
+        milvus::OpContext ctx;
+        ctx.cancellation_token = cancel.getToken();
+        empty_backend->cancel_on_resume = &cancel;
+        auto empty_index = WrapFailureIndex(empty_backend);
+        auto request = empty_index->CreateSearcher(&ctx).value();
+        auto stopped = request->Search(query, BitmapCollector{{{}, 0}});
+        empty_backend->cancel_on_resume = nullptr;
+        ASSERT_FALSE(stopped);
+        EXPECT_EQ(stopped.error().Code(), ErrorCode::Cancelled);
+    }
+}
+
+TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {
+    int utf8_calls = 0;
+    auto utf8_index = InvertedIndex<Utf8>::Impl::Wrap(
+        std::make_shared<CountingIndex<Utf8>>(utf8_calls), 0, nullptr);
+    auto utf8 = utf8_index->CreateSearcher(nullptr).value();
+
+    const std::array<std::string_view, 2> good_terms{"red", "fox"};
+    const std::array<uint32_t, 1> short_offsets{0};
+    const std::array<std::string_view, 1> bad_utf8{"\xff"};
+    const std::array<uint32_t, 1> one_offset{0};
+    const auto bad_kind = static_cast<PatternKind>(99);
+    const auto bad_mode = static_cast<BitmapMode>(99);
+
+    const std::array<InvertedQuery<Utf8>, 9> invalid_utf8_queries{
+        Phrase{good_terms, short_offsets, 0},
+        Phrase{bad_utf8, one_offset, 0},
+        Fuzzy{good_terms, 3},
+        Fuzzy{bad_utf8, 1},
+        Match{bad_utf8, 1},
+        In<Utf8>{bad_utf8},
+        Range<Utf8>{RangeBound<Utf8>{"\xff"}, std::nullopt},
+        Pattern{PatternKind::Prefix, "\xff"},
+        Pattern{bad_kind, "ok"},
+    };
+    for (const auto& q : invalid_utf8_queries) {
+        auto sync = utf8->Search(q, BitmapCollector{{{}, 0}});
+        auto sync_count = utf8->Search(q, CountCollector{});
+        auto async =
+            folly::coro::blockingWait(utf8->SearchAsync(q, BitmapCollector{{{}, 0}}));
+        auto async_count =
+            folly::coro::blockingWait(utf8->SearchAsync(q, CountCollector{}));
+        ASSERT_FALSE(sync);
+        ASSERT_FALSE(sync_count);
+        ASSERT_FALSE(async);
+        ASSERT_FALSE(async_count);
+        EXPECT_EQ(sync.error().Code(), ErrorCode::InvalidParameter);
+        EXPECT_EQ(sync_count.error().Code(), ErrorCode::InvalidParameter);
+        EXPECT_EQ(async.error().Code(), ErrorCode::InvalidParameter);
+        EXPECT_EQ(async_count.error().Code(), ErrorCode::InvalidParameter);
+    }
+    auto bad_collector =
+        utf8->Search(Match{good_terms, 1}, BitmapCollector{{{}, 0}, bad_mode});
+    ASSERT_FALSE(bad_collector);
+    EXPECT_EQ(bad_collector.error().Code(), ErrorCode::InvalidParameter);
+    EXPECT_EQ(utf8_calls, 0);
+
+    // Bytes queries permit arbitrary binary payloads except in PrefixedUtf8Pattern suffix.
+    int bytes_calls = 0;
+    auto bytes_index = InvertedIndex<Bytes>::Impl::Wrap(
+        std::make_shared<CountingIndex<Bytes>>(bytes_calls), 0, nullptr);
+    auto bytes = bytes_index->CreateSearcher(nullptr).value();
+    EXPECT_TRUE(bytes->Search(Pattern{PatternKind::Prefix, "\xff"},
+                              BitmapCollector{{{}, 0}}));
+    EXPECT_EQ(bytes_calls, 1);
+
+    auto bad_suffix = bytes->Search(
+        PrefixedUtf8Pattern{"\xff", Pattern{PatternKind::Prefix, "\xff"}},
+        BitmapCollector{{{}, 0}});
+    ASSERT_FALSE(bad_suffix);
+    EXPECT_EQ(bad_suffix.error().Code(), ErrorCode::InvalidParameter);
+    EXPECT_EQ(bytes_calls, 1);
+
+    EXPECT_TRUE(bytes->Search(
+        PrefixedUtf8Pattern{"\xff", Pattern{PatternKind::Prefix, "valid"}},
+        BitmapCollector{{{}, 0}}));
+    EXPECT_EQ(bytes_calls, 2);
 }
 }  // namespace

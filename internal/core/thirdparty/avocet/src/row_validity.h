@@ -26,6 +26,10 @@ class RowValidity final {
         : rows_(rows), bytes_(BitmapBytes(rows)) {
     }
 
+    RowValidity(uint64_t rows, std::vector<uint8_t> bytes) noexcept
+        : rows_(rows), bytes_(std::move(bytes)) {
+    }
+
     void
     Append(const arrow::Array& rows, uint64_t remaining_rows);
 
@@ -47,5 +51,9 @@ void
 EncodeValidity(milvus::OutputStream& output,
                ValidityView validity,
                milvus::OpContext* context);
+
+// Decode a v1 validity payload and verify its header, length and row count.
+[[nodiscard]] std::unique_ptr<RowValidity>
+DecodeValidity(std::span<const uint8_t> encoded, uint64_t expected_rows);
 
 }  // namespace avocet::internal

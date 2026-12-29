@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -10,6 +11,66 @@
 #include "avocet/inverted_index.h"
 
 namespace avocet::inverted {
+
+/** @brief Backend per-request search state pinned by InvertedSearcher.
+ * Backends implement DoSearch and may add DoCount and asynchronous hooks.
+ */
+template <ScalarKey Key>
+class Searcher {
+ public:
+    virtual ~Searcher() = default;
+    Searcher(const Searcher&) = delete;
+    Searcher&
+    operator=(const Searcher&) = delete;
+
+    virtual void
+    DoSearch(const InvertedQuery<Key>& query, BitmapCollector collector) = 0;
+
+    // A backend that can suspend overrides this hook.
+    virtual folly::coro::Task<void>
+    DoSearchAsync(const InvertedQuery<Key>& query, BitmapCollector collector) {
+        DoSearch(query, collector);
+        co_return;
+    }
+
+    // Backends without a count implementation report Unsupported.
+    virtual uint64_t
+    DoCount(const InvertedQuery<Key>& query);
+
+    virtual folly::coro::Task<uint64_t>
+    DoCountAsync(const InvertedQuery<Key>& query) {
+        co_return DoCount(query);
+    }
+
+ protected:
+    Searcher() = default;
+};
+
+/** @brief Backend immutable index state owned by InvertedIndex. */
+template <ScalarKey Key>
+class BackendIndex {
+ public:
+    virtual ~BackendIndex() = default;
+    BackendIndex(const BackendIndex&) = delete;
+    BackendIndex&
+    operator=(const BackendIndex&) = delete;
+
+    [[nodiscard]] virtual int64_t
+    Count() const noexcept = 0;
+
+    [[nodiscard]] virtual InvertedCapabilities
+    Caps() const noexcept = 0;
+
+    [[nodiscard]] virtual uint64_t
+    TermCount() const noexcept = 0;
+
+    [[nodiscard]] virtual std::unique_ptr<Searcher<Key>>
+    CreateSearcher(milvus::OpContext* context,
+                   const SearchConfig& config) const = 0;
+
+ protected:
+    BackendIndex() = default;
+};
 
 /** @brief Encoded components owned by a finished writer. */
 template <ScalarKey Key>
@@ -22,7 +83,7 @@ class BuildResult {
     Describe() const;
     virtual void
     WritePayload(const ComponentSink&, milvus::OpContext*) const = 0;
-    virtual std::shared_ptr<InvertedIndex<Key>>
+    virtual std::shared_ptr<BackendIndex<Key>>
     OpenBuilt(milvus::OpContext*) && = 0;
 };
 
@@ -69,12 +130,12 @@ class Backend {
     [[nodiscard]] virtual LoadingResourceUsage
     EstimateResources(const ComponentStats&, const LoadConfig&) const;
 
-    [[nodiscard]] virtual std::shared_ptr<InvertedIndex<Key>>
+    [[nodiscard]] virtual std::shared_ptr<BackendIndex<Key>>
     Open(Components source,
          const LoadConfig& config,
          milvus::OpContext* context) const = 0;
 
-    virtual folly::coro::Task<std::shared_ptr<InvertedIndex<Key>>>
+    virtual folly::coro::Task<std::shared_ptr<BackendIndex<Key>>>
     OpenAsync(Components source,
               LoadConfig config,
               milvus::OpContext* context) const = 0;

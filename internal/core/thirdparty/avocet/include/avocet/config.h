@@ -38,9 +38,6 @@ struct InvertedBuildConfig {
     Properties options;
 };
 
-// Retain the original spelling for existing inverted index callers.
-using BuildConfig = InvertedBuildConfig;
-
 using LoadingResourceUsage = milvus::cachinglayer::LoadingResourceUsage;
 
 enum class IndexFamily { Inverted };

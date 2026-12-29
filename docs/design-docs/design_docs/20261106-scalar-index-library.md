@@ -144,9 +144,9 @@ associates four names with `InvertedIndex<Key>`.
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for every supported key. `IndexContract<I>` checks the
-writer factory with `I::Writer::Config`, the searcher factory and both
-search methods with `I::Query`
-and each collector. `LoadableIndex<I>` separately checks
+writer factory with `I::Writer::Config`, the searcher factory, both
+search methods with `I::Query` and each collector, and lvalue-only
+`SearchAsync` invocation. `LoadableIndex<I>` separately checks
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods take
 the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/index_contract_test.cpp)
 call both methods to catch missing definitions at link time.
@@ -234,12 +234,18 @@ validates batches and owns the optional row bitmap. It retains the bitmap
 across `Finish` and serialization retries, then checks the row count when
 transferring the bitmap to the index. `Open` accepts the same family formats.
 
-| Family class | Backend hooks |
+| Family SPI class | Backend hooks |
 | --- | --- |
 | `inverted::Builder` | `AddRows` appends validated rows. `Finish` produces the encoded components. |
-| [`inverted::BuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
-| `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
-| `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
+| [`inverted::BuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to a `BackendIndex`. |
+| `inverted::BackendIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `CreateSearcher` binds request state. |
+| `inverted::Searcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
+
+The public `InvertedIndex` and `InvertedSearcher` classes are `final`
+facades backed by opaque `Impl` types so internal backend hooks stay out of
+the SDK header. `Open` and `OpenAsync` extract and decode the family-owned
+validity component before dispatching the remaining component sources to the
+backend.
 
 The default count hook returns `Unsupported`. The asynchronous hooks call
 their synchronous counterparts unless the backend overrides them.

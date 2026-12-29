@@ -8,6 +8,10 @@
 
 #include "avocet/inverted/backend.h"
 
+namespace avocet::internal {
+class RowValidity;
+}  // namespace avocet::internal
+
 namespace avocet::inverted {
 
 template <ScalarKey Key>

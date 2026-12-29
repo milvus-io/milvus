@@ -15,15 +15,6 @@
 
 namespace avocet {
 
-namespace internal {
-class RowValidity;
-}  // namespace internal
-
-namespace inverted {
-template <ScalarKey Key>
-class Writer;
-}  // namespace inverted
-
 template <ScalarKey Key>
 class InvertedIndex;
 template <ScalarKey Key>
@@ -41,12 +32,14 @@ using InvertedQuery = std::conditional_t<
 
 /** @brief Execute one query at a time with a borrowed request context.
  * Pins its index until destruction. Keep the searcher alive through completion.
- * Backends implement DoSearch and may add DoCount and asynchronous hooks.
  */
 template <ScalarKey Key>
-class InvertedSearcher {
+class InvertedSearcher final {
  public:
-    virtual ~InvertedSearcher() = default;
+    // Opaque implementation defined only inside the library.
+    struct Impl;
+
+    ~InvertedSearcher();
     InvertedSearcher(const InvertedSearcher&) = delete;
     InvertedSearcher&
     operator=(const InvertedSearcher&) = delete;
@@ -72,37 +65,10 @@ class InvertedSearcher {
     [[nodiscard]] folly::coro::Task<Result<uint64_t>>
     SearchAsync(InvertedQuery<Key> query, std::same_as<CountCollector> auto) &;
 
- protected:
-    InvertedSearcher(const InvertedIndex<Key>& index,
-                     milvus::OpContext* context)
-        : index_(index.shared_from_this()),
-          context_(context),
-          rows_(index.Count()) {
-    }
-
-    virtual void
-    DoSearch(const InvertedQuery<Key>& query, BitmapCollector collector) = 0;
-
-    // A backend that can suspend overrides this hook.
-    virtual folly::coro::Task<void>
-    DoSearchAsync(const InvertedQuery<Key>& query, BitmapCollector collector) {
-        DoSearch(query, collector);
-        co_return;
-    }
-
-    // Backends without a count implementation report Unsupported.
-    virtual uint64_t
-    DoCount(const InvertedQuery<Key>& query);
-
-    virtual folly::coro::Task<uint64_t>
-    DoCountAsync(const InvertedQuery<Key>& query) {
-        co_return DoCount(query);
-    }
-
  private:
-    std::shared_ptr<const InvertedIndex<Key>> index_;
-    const milvus::OpContext* context_;
-    const int64_t rows_;
+    explicit InvertedSearcher(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_;
 };
 
 /** @brief Query families available on a particular open index.
@@ -120,11 +86,15 @@ struct InvertedCapabilities {
     bool positions = false;
 };
 
-/** @brief Immutable inverted index. Backends implement the index directly. */
+/** @brief Immutable inverted index shared across concurrent requests. */
 template <ScalarKey Key>
-class InvertedIndex : public Index,
-                      public std::enable_shared_from_this<InvertedIndex<Key>> {
+class InvertedIndex final
+    : public Index,
+      public std::enable_shared_from_this<InvertedIndex<Key>> {
  public:
+    // Opaque implementation defined only inside the library.
+    struct Impl;
+
     using Writer = InvertedIndexWriter<Key>;
     using Searcher = InvertedSearcher<Key>;
     using Query = InvertedQuery<Key>;
@@ -142,6 +112,7 @@ class InvertedIndex : public Index,
     Open(Source source,
          const LoadConfig& config,
          milvus::OpContext* context) noexcept;
+
     /** @brief The task owns its inputs and borrows context until completion. */
     [[nodiscard]] static folly::coro::Task<
         Result<std::shared_ptr<InvertedIndex>>>
@@ -150,12 +121,12 @@ class InvertedIndex : public Index,
     ~InvertedIndex() override;
 
     /** @brief Number of input rows, including rows with no indexed keys. */
-    [[nodiscard]] virtual int64_t
-    Count() const noexcept = 0;
+    [[nodiscard]] int64_t
+    Count() const noexcept;
 
     /** @brief Operations available on this open index. */
-    [[nodiscard]] virtual InvertedCapabilities
-    Caps() const noexcept = 0;
+    [[nodiscard]] InvertedCapabilities
+    Caps() const noexcept;
 
     /** @brief Check capabilities for planning. Search still validates inputs
      * and resource limits. Multi-term phrases also require stored positions.
@@ -164,8 +135,8 @@ class InvertedIndex : public Index,
     Supports(const Query& query) const noexcept;
 
     /** @brief Number of distinct terms in the dictionary. */
-    [[nodiscard]] virtual uint64_t
-    TermCount() const noexcept = 0;
+    [[nodiscard]] uint64_t
+    TermCount() const noexcept;
 
     /** @brief Borrow row validity until the index is destroyed.
      * Absent when validity was omitted at build or open.
@@ -180,22 +151,10 @@ class InvertedIndex : public Index,
     CreateSearcher(milvus::OpContext* context,
                    const SearchConfig& config = {}) const noexcept;
 
- protected:
-    InvertedIndex();
-
-    virtual std::unique_ptr<Searcher>
-    DoCreateSearcher(milvus::OpContext* context,
-                     const SearchConfig& config) const = 0;
-
  private:
-    friend class inverted::Writer<Key>;
+    explicit InvertedIndex(std::unique_ptr<Impl> impl) noexcept;
 
-    static std::shared_ptr<InvertedIndex>
-    CheckAndAttachValidity(std::shared_ptr<InvertedIndex> index,
-                           uint64_t expected_rows,
-                           std::unique_ptr<internal::RowValidity> validity);
-
-    std::unique_ptr<internal::RowValidity> validity_;
+    std::unique_ptr<Impl> impl_;
 };
 
 /** @brief Build an inverted index from consecutive Arrow batches.

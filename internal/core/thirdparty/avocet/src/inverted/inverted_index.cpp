@@ -2,23 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "avocet/inverted_index.h"
-#include "row_validity.h"
-#include "inverted/backend_registry.h"
-#include "inverted/writer.h"
 
+#include <cstdint>
 #include <utility>
 #include <variant>
 
 #include "avocet/cancellation.h"
 #include "avocet/component.h"
-#include "common/EasyAssert.h"
-
 #include "capture.h"
+#include "common/EasyAssert.h"
+#include "inverted/backend_registry.h"
+#include "inverted/index_file.h"
+#include "inverted/index_impl.h"
+#include "inverted/writer.h"
 #include "loading.h"
 #include "metadata.h"
-#include "scalar_key.h"
 #include "properties_convert.h"
-#include "inverted/index_file.h"
+#include "row_validity.h"
+#include "scalar_key.h"
+#include "search.h"
 
 namespace avocet {
 
@@ -36,6 +38,16 @@ SelectedBackend(const Properties& options) {
         throw milvus::SegcoreError(milvus::ConfigInvalid,
                                    "Inverted backend selector is empty");
     return selected->second;
+}
+
+void
+CheckIndexFile(const IndexFile& file) {
+    if (!file.input)
+        throw milvus::SegcoreError(milvus::InvalidParameter,
+                                   "Avocet index file input stream is null");
+    if (file.length && file.offset > UINT64_MAX - *file.length)
+        throw milvus::SegcoreError(milvus::InvalidParameter,
+                                   "Avocet index file range overflows");
 }
 
 // Check family requirements before asking the selected backend about codecs.
@@ -87,6 +99,13 @@ ReadStats(const Properties& m) {
 namespace inverted {
 
 template <ScalarKey Key>
+uint64_t
+Searcher<Key>::DoCount(const InvertedQuery<Key>&) {
+    throw milvus::SegcoreError(milvus::Unsupported,
+                               "Avocet searcher does not support counting");
+}
+
+template <ScalarKey Key>
 ComponentStats
 BuildResult<Key>::Describe() const {
     InvalidBackend("Avocet backend does not provide load metadata");
@@ -133,28 +152,29 @@ InvertedIndex<Key>::EstimateResources(const Properties& metadata,
 }
 
 template <ScalarKey Key>
-InvertedIndex<Key>::InvertedIndex() = default;
+InvertedIndex<Key>::InvertedIndex(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {
+}
 
 template <ScalarKey Key>
 InvertedIndex<Key>::~InvertedIndex() = default;
 
 template <ScalarKey Key>
-std::shared_ptr<InvertedIndex<Key>>
-InvertedIndex<Key>::CheckAndAttachValidity(
-    std::shared_ptr<InvertedIndex<Key>> index,
-    uint64_t expected_rows,
-    std::unique_ptr<avocet::internal::RowValidity> validity) {
-    if (!index)
-        internal::InvalidState("Avocet backend returned a null index");
-    if (!std::cmp_equal(expected_rows, index->Count()))
-        internal::InvalidState(
-            "Avocet backend count disagrees with the declared row count");
-    if (validity) {
-        if (validity->View().RowCount() != expected_rows)
-            internal::InvalidState("Avocet validity has the wrong row count");
-        index->validity_ = std::move(validity);
-    }
-    return index;
+int64_t
+InvertedIndex<Key>::Count() const noexcept {
+    return impl_->backend->Count();
+}
+
+template <ScalarKey Key>
+InvertedCapabilities
+InvertedIndex<Key>::Caps() const noexcept {
+    return impl_->backend->Caps();
+}
+
+template <ScalarKey Key>
+uint64_t
+InvertedIndex<Key>::TermCount() const noexcept {
+    return impl_->backend->TermCount();
 }
 
 template <ScalarKey Key>
@@ -188,9 +208,9 @@ InvertedIndex<Key>::Supports(const Query& query) const noexcept {
 template <ScalarKey Key>
 std::optional<ValidityView>
 InvertedIndex<Key>::Validity() const noexcept {
-    if (!validity_)
+    if (!impl_->validity)
         return std::nullopt;
-    return validity_->View();
+    return impl_->validity->View();
 }
 
 template <ScalarKey Key>
@@ -199,10 +219,9 @@ InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
                                    const SearchConfig& config) const noexcept {
     return avocet::internal::Capture([&] {
         internal::CheckCancelled(context);
-        auto searcher = DoCreateSearcher(context, config);
-        if (!searcher)
-            internal::InvalidState("Avocet backend returned a null searcher");
-        return searcher;
+        auto searcher = impl_->backend->CreateSearcher(context, config);
+        return InvertedSearcher<Key>::Impl::Wrap(
+            this->shared_from_this(), std::move(searcher), context);
     });
 }
 
@@ -232,14 +251,20 @@ InvertedIndex<Key>::Open(Source input,
         internal::CheckCancelled(context);
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
+        CheckIndexFile(input);
         auto source = inverted::ReadFile(std::move(input), context);
         const auto info = inverted::ReadInfo(source, context);
         CheckFormats(*backend, info);
 
-        return CheckAndAttachValidity(
-            backend->Open(std::move(source), config, context),
-            info.row_count,
-            nullptr);
+        auto validity_source = std::exchange(source.validity, std::nullopt);
+        std::unique_ptr<internal::RowValidity> validity;
+        if (validity_source)
+            validity = inverted::ReadValidity(
+                *validity_source, info.row_count, context);
+        auto opened = backend->Open(std::move(source), config, context);
+        internal::CheckCancelled(context);
+        return Impl::Wrap(
+            std::move(opened), info.row_count, std::move(validity));
     });
 }
 
@@ -250,20 +275,25 @@ InvertedIndex<Key>::OpenAsync(Source input,
                               milvus::OpContext* context) {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
-        if (token.isCancellationRequested())
-            avocet::internal::ThrowCancelled();
-        internal::CheckCancelled(context);
+        internal::CheckSearchCancellation(context, token);
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
+        CheckIndexFile(input);
         auto source =
             co_await inverted::ReadFileAsync(std::move(input), context);
         const auto info = co_await inverted::ReadInfoAsync(source, context);
         CheckFormats(*backend, info);
 
-        auto index = co_await backend->OpenAsync(
+        auto validity_source = std::exchange(source.validity, std::nullopt);
+        std::unique_ptr<internal::RowValidity> validity;
+        if (validity_source)
+            validity = co_await inverted::ReadValidityAsync(
+                *validity_source, info.row_count, context);
+        auto opened = co_await backend->OpenAsync(
             std::move(source), std::move(config), context);
-        co_return CheckAndAttachValidity(
-            std::move(index), info.row_count, nullptr);
+        internal::CheckSearchCancellation(context, token);
+        co_return Impl::Wrap(
+            std::move(opened), info.row_count, std::move(validity));
     } catch (...) {
         co_return avocet::internal::CurrentFailure();
     }
@@ -272,6 +302,8 @@ InvertedIndex<Key>::OpenAsync(Source input,
 #define AVOCET_INSTANTIATE_INDEX(Key)                  \
     template class InvertedIndex<Key>;                 \
     template class InvertedIndexWriter<Key>;           \
+    template class inverted::Searcher<Key>;            \
+    template class inverted::BackendIndex<Key>;        \
     template class inverted::Backend<Key>;             \
     template class inverted::BuildResult<Key>;         \
     static_assert(IndexContract<InvertedIndex<Key>> && \

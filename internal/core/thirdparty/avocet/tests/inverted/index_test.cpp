@@ -195,5 +195,51 @@ TEST(InvertedIndex, QueryCancellationFollowsTheRequest) {
     EXPECT_EQ(state->indexes, 0);
 }
 
+TEST(InvertedIndex, ShareOwnershipAcrossFamiliesAndKeepQueriesTyped) {
+    struct OtherFamily final : avocet::Index {};
+
+    IndexState state;
+    state.caps = {.match = true};
+    auto terms = WrapRecordingIndex<Utf8>(state);
+    auto other = std::make_shared<OtherFamily>();
+    std::weak_ptr<OtherFamily> weak_other = other;
+    std::vector<std::shared_ptr<avocet::Index>> indexes{terms, other};
+    terms.reset();
+    other.reset();
+    EXPECT_EQ(state.indexes, 1);
+    EXPECT_FALSE(weak_other.expired());
+
+    EXPECT_FALSE(std::dynamic_pointer_cast<InvertedIndex<Utf8>>(indexes.back()));
+    auto selected =
+        std::dynamic_pointer_cast<InvertedIndex<Utf8>>(indexes.front());
+    ASSERT_TRUE(selected);
+    auto request = selected->CreateSearcher(nullptr).value();
+    selected.reset();
+    indexes.clear();
+    EXPECT_TRUE(weak_other.expired());
+    EXPECT_EQ(state.indexes, 1);
+    const InvertedIndex<Utf8>::Query query = Match{};
+    EXPECT_TRUE(request->Search(query, BitmapCollector{{{}, 0}}));
+    request.reset();
+    EXPECT_EQ(state.indexes, 0);
+}
+
+TEST(InvertedIndex, PhraseSupportDependsOnTheInvertedIndex) {
+    const std::array<std::string_view, 2> terms{"red", "fox"};
+    const std::array<uint32_t, 2> offsets{0, 1};
+    const InvertedIndex<Utf8>::Query phrase = Phrase{terms, offsets};
+    IndexState state;
+    state.caps = {.phrase = true};
+    auto unpositioned = WrapRecordingIndex<Utf8>(state);
+    EXPECT_TRUE(unpositioned->Supports(
+        Phrase{{terms.data(), 1}, {offsets.data(), 1}}));
+    EXPECT_FALSE(unpositioned->Supports(phrase));
+    IndexState with_positions;
+    with_positions.caps = {.phrase = true, .positions = true};
+    auto positioned = WrapRecordingIndex<Utf8>(with_positions);
+    EXPECT_TRUE(positioned->Supports(phrase));
+    EXPECT_FALSE(positioned->Supports(Match{terms}));
+}
+
 }  // namespace
 }  // namespace avocet::test

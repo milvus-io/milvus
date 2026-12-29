@@ -19,7 +19,10 @@ LoadingResourceUsage
 FileOverhead(std::string_view format) {
     if (format == "plain.v1")
         return {};
-    MissingStorage(nullptr);
+    if (format == "encrypted.v1")
+        MissingStorage(nullptr);
+    throw milvus::SegcoreError(milvus::Unsupported,
+                               "Unsupported Avocet file format");
 }
 
 uint64_t
@@ -47,8 +50,22 @@ ReadInfo(const Components&, milvus::OpContext* context) {
 }
 
 folly::coro::Task<IndexInfo>
-ReadInfoAsync(Components source, milvus::OpContext* context) {
+ReadInfoAsync(const Components& source, milvus::OpContext* context) {
     co_return ReadInfo(source, context);
+}
+
+std::unique_ptr<internal::RowValidity>
+ReadValidity(const internal::ComponentSource&,
+             uint64_t,
+             milvus::OpContext* context) {
+    MissingStorage(context);
+}
+
+folly::coro::Task<std::unique_ptr<internal::RowValidity>>
+ReadValidityAsync(const internal::ComponentSource& source,
+                  uint64_t expected_rows,
+                  milvus::OpContext* context) {
+    co_return ReadValidity(source, expected_rows, context);
 }
 
 }  // namespace avocet::inverted

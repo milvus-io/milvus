@@ -41,5 +41,17 @@ TEST(ArrowInput, AcceptsLargeOffsetsOnlyForTheSameKeyType) {
         MatchesArrowType(arrow::Type::UINT32, ArrowKeyType<int32_t>()));
 }
 
+TEST(ArrowInput, RejectsSingleElementReversedOffsets) {
+    auto child = arrow::StringBuilder();
+    ASSERT_TRUE(child.AppendValues({"a", "b"}).ok());
+    auto values = child.Finish().ValueOrDie();
+    auto offsets = arrow::Buffer::FromVector<int32_t>({2, 1});
+    auto data = arrow::ArrayData::Make(
+        arrow::list(arrow::utf8()), 1, {nullptr, offsets}, {values->data()});
+    auto list = std::static_pointer_cast<arrow::ListArray>(
+        arrow::MakeArray(std::move(data)));
+    EXPECT_THROW((void)ValidateArrowList(*list, nullptr), milvus::SegcoreError);
+}
+
 }  // namespace
 }  // namespace avocet::internal

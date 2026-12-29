@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <folly/coro/BlockingWait.h>
+#include <limits>
 
 #include "common/OpContext.h"
+#include "filemanager/impl/MemoryInputStream.h"
 #include "inverted/backend_registry.h"
 #include "recording_backend.h"
 
@@ -143,6 +145,34 @@ TEST(InvertedBackend, RejectsPositionsForIntegerKeys) {
         InvertedIndexWriter<int64_t>::Create(
             {.row_count = 0, .with_positions = true, .options = kOptions}),
         milvus::InvalidParameter);
+}
+
+TEST(InvertedBackend, RejectsInvalidIndexFileBeforeStorageRead) {
+    auto state = StartRecording<int64_t>();
+    LoadConfig load{.options = kOptions};
+    ExpectNativeCode(Family::Open(IndexFile{nullptr}, load, nullptr),
+                     milvus::InvalidParameter);
+    ExpectNativeCode(folly::coro::blockingWait(
+                         Family::OpenAsync(IndexFile{nullptr}, load, nullptr)),
+                     milvus::InvalidParameter);
+
+    auto input = std::make_shared<milvus::MemoryInputStream>(nullptr, 0);
+    IndexFile overflow{input};
+    overflow.offset = std::numeric_limits<uint64_t>::max();
+    overflow.length = 1;
+    ExpectNativeCode(Family::Open(overflow, load, nullptr),
+                     milvus::InvalidParameter);
+    ExpectNativeCode(folly::coro::blockingWait(
+                         Family::OpenAsync(overflow, load, nullptr)),
+                     milvus::InvalidParameter);
+
+    IndexFile valid{input};
+    ExpectNativeCode(Family::Open(valid, load, nullptr),
+                     milvus::NotImplemented);
+    ExpectNativeCode(
+        folly::coro::blockingWait(Family::OpenAsync(valid, load, nullptr)),
+        milvus::NotImplemented);
+    EXPECT_TRUE(state->calls.empty());
 }
 
 }  // namespace

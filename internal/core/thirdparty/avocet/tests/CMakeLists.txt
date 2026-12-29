@@ -7,8 +7,7 @@ find_package(GTest CONFIG REQUIRED)
 add_executable(avocet_sdk_test
     index_contract_test.cpp
     metadata_test.cpp
-    result_test.cpp
-    inverted/searcher_test.cpp)
+    result_test.cpp)
 target_link_libraries(avocet_sdk_test PRIVATE avocet::avocet GTest::gtest_main)
 add_test(NAME avocet_sdk_test COMMAND avocet_sdk_test)
 
@@ -32,6 +31,7 @@ add_executable(avocet_internal_test
     inverted/backend_test.cpp
     inverted/index_test.cpp
     inverted/metadata_test.cpp
+    inverted/searcher_test.cpp
     inverted/validity_test.cpp
     inverted/writer_test.cpp
     "${PROJECT_SOURCE_DIR}/src/inverted/backend_registration.cpp")

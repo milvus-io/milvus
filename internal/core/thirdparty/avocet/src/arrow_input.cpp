@@ -65,6 +65,10 @@ ValidateOffsets(const Array& values, milvus::OpContext* context) {
         return;
     auto previous = values.value_offset(0);
     const auto last = values.value_offset(values.length());
+    if (previous > last)
+        throw milvus::SegcoreError(
+            milvus::InvalidParameter,
+            "Invalid Avocet Arrow input: offsets must be nondecreasing");
     for (int64_t i = 1; i < values.length(); ++i) {
         if ((i & 4095) == 0)
             CheckCancelled(context);
@@ -80,7 +84,7 @@ ValidateOffsets(const Array& values, milvus::OpContext* context) {
 // One LargeString can span gigabytes. Split only at UTF-8 code point
 // boundaries and leave malformed sequences for Arrow to reject.
 bool
-ValidUtf8(std::string_view text, milvus::OpContext* context) {
+ValidUtf8Chunked(std::string_view text, const milvus::OpContext* context) {
     constexpr size_t chunk = 1 << 20;
     while (text.size() > chunk) {
         size_t end = chunk;
@@ -100,7 +104,7 @@ ValidateStrings(const Strings& values, milvus::OpContext* context) {
     arrow::util::InitializeUTF8();
     for (int64_t i = 0; i < values.length(); ++i) {
         CheckCancelled(context);
-        if (values.IsValid(i) && !ValidUtf8(values.GetView(i), context))
+        if (values.IsValid(i) && !ValidUtf8Chunked(values.GetView(i), context))
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
                 "Invalid Avocet Arrow input: invalid UTF-8");
@@ -145,6 +149,12 @@ MatchesArrowType(arrow::Type::type actual, arrow::Type::type expected) {
             actual == arrow::Type::LARGE_BINARY) ||
            (expected == arrow::Type::STRING &&
             actual == arrow::Type::LARGE_STRING);
+}
+
+bool
+IsValidUtf8(std::string_view text, const milvus::OpContext* context) {
+    arrow::util::InitializeUTF8();
+    return ValidUtf8Chunked(text, context);
 }
 
 void

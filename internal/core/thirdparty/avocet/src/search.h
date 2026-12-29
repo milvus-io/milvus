@@ -13,6 +13,15 @@ namespace avocet::internal {
 
 inline void
 CheckBitmapOutput(const BitmapCollector& collector, int64_t rows) {
+    switch (collector.mode) {
+        case BitmapMode::Overwrite:
+        case BitmapMode::Intersect:
+        case BitmapMode::Union:
+            break;
+        default:
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Invalid Avocet bitmap collector mode");
+    }
     const auto& output = collector.output;
     if (rows < 0)
         throw milvus::SegcoreError(

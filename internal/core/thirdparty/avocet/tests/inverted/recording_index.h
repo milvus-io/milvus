@@ -11,7 +11,8 @@
 
 #include <gtest/gtest.h>
 
-#include "avocet/inverted_index.h"
+#include "avocet/inverted/backend.h"
+#include "inverted/index_impl.h"
 
 namespace avocet::test {
 
@@ -27,15 +28,10 @@ struct IndexState {
 };
 
 template <ScalarKey Key>
-class RequestState final : public avocet::InvertedSearcher<Key> {
+class RequestState final : public inverted::Searcher<Key> {
  public:
-    RequestState(const InvertedIndex<Key>& index,
-                 milvus::OpContext* context,
-                 IndexState& state,
-                 std::weak_ptr<int> owner_lifetime)
-        : InvertedSearcher<Key>(index, context),
-          state_(state),
-          owner_lifetime_(std::move(owner_lifetime)) {
+    RequestState(IndexState& state, std::weak_ptr<int> owner_lifetime)
+        : state_(state), owner_lifetime_(std::move(owner_lifetime)) {
     }
 
     ~RequestState() override {
@@ -55,7 +51,7 @@ class RequestState final : public avocet::InvertedSearcher<Key> {
 };
 
 template <ScalarKey Key>
-class RecordingIndex final : public InvertedIndex<Key> {
+class RecordingIndex final : public inverted::BackendIndex<Key> {
  public:
     explicit RecordingIndex(IndexState& state) : state_(state) {
         ++state_.indexes;
@@ -74,25 +70,32 @@ class RecordingIndex final : public InvertedIndex<Key> {
     Caps() const noexcept override {
         return state_.caps;
     }
+
     uint64_t
     TermCount() const noexcept override {
         return state_.keys.size();
     }
 
-    std::unique_ptr<avocet::InvertedSearcher<Key>>
-    DoCreateSearcher(milvus::OpContext* context,
-                     const SearchConfig& config) const override {
+    std::unique_ptr<inverted::Searcher<Key>>
+    CreateSearcher(milvus::OpContext*,
+                   const SearchConfig& config) const override {
         state_.search = config;
         state_.calls.push_back("searcher");
         if (state_.null_searcher)
             return nullptr;
-        return std::make_unique<RequestState<Key>>(
-            *this, context, state_, lifetime_);
+        return std::make_unique<RequestState<Key>>(state_, lifetime_);
     }
 
  private:
     IndexState& state_;
     std::shared_ptr<int> lifetime_ = std::make_shared<int>();
 };
+
+template <ScalarKey Key>
+std::shared_ptr<InvertedIndex<Key>>
+WrapRecordingIndex(IndexState& state) {
+    return InvertedIndex<Key>::Impl::Wrap(
+        std::make_shared<RecordingIndex<Key>>(state), state.documents, nullptr);
+}
 
 }  // namespace avocet::test

@@ -7,7 +7,7 @@ public header. For usage and integration guidance, see the
 | Interface | Types and functions |
 | --- | --- |
 | [Common types](#common-types) | [ScalarKey](#scalarkey), [Result](#result), [Status](#status), [Properties](#properties) |
-| [Configuration](#configuration) | [BuildConfig](#buildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
+| [Configuration](#configuration) | [InvertedBuildConfig](#invertedbuildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
 | [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [InvertedQuery](#invertedquery), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
@@ -95,11 +95,10 @@ of both maps.
 
 ## Configuration
 
-### BuildConfig
+### InvertedBuildConfig
 
 Each family chooses its own `Writer::Config`. The inverted writer uses
-`InvertedBuildConfig`. The name `avocet::BuildConfig` remains an alias
-for this type. Other families can define different settings.
+`InvertedBuildConfig`. Other families can define different settings.
 
 [`avocet/config.h`](../include/avocet/config.h) · Used by [Create](#create)
 
@@ -342,7 +341,7 @@ A failed or cancelled call returns an error with no count.
 A backend ID selects an implementation already available in the library.
 Registration and component formats are internal to the inverted family.
 
-`BuildConfig::options` and `LoadConfig::options` accept `"inverted_backend"`.
+`InvertedBuildConfig::options` and `LoadConfig::options` accept `"inverted_backend"`.
 Omitting the key selects `"default"`. Selection is exact. An unavailable
 ID returns `Unsupported`. An empty ID or incompatible component formats
 return `InvalidConfiguration`. Other options, including `index_type`,
@@ -359,7 +358,7 @@ pass through unchanged.
 Create(const InvertedBuildConfig& config) noexcept;
 ```
 
-Borrows [BuildConfig](#buildconfig) for construction and returns an
+Borrows [InvertedBuildConfig](#invertedbuildconfig) for construction and returns an
 exclusively owned writer. Requesting positions for a key other than `Utf8`
 returns `InvalidParameter`. See [AddRows](#addrows) for the accepted
 input and [Finish](#finish) for the transition to a finished build.
@@ -416,11 +415,11 @@ EstimateResources(const Properties& metadata,
 Estimates a load from [WrittenIndex::metadata](#writtenindex) without
 opening a stream, resolving a key or reserving resources. Use the same
 artifact and configuration for [Open](#open) or `OpenAsync`. The estimate
-includes stored validity and file-format overhead. The required
-`avocet.file` property identifies the format (`plain.v1` or `encrypted.v1`)
-so the estimate can account for decryption buffers. This framework revision
-only implements file overhead for `plain.v1`. For `encrypted.v1` the file
-overhead calculation returns `NotImplemented`. Opening still checks the
+includes stored validity and file-format overhead. The required `avocet.file` property identifies the format (`plain.v1` or
+`encrypted.v1`) so the estimate can account for decryption buffers. This
+framework revision only implements file overhead for `plain.v1`. For
+`encrypted.v1` the file overhead calculation returns `NotImplemented`;
+unknown file formats return `Unsupported`. Opening still checks the
 stored data when the codec is available.
 
 `LoadingResourceUsage` aliases `milvus::cachinglayer::LoadingResourceUsage`.
@@ -486,7 +485,10 @@ Search(const InvertedQuery<Key>& query, BitmapCollector collector) noexcept;
 Search(const InvertedQuery<Key>& query, std::same_as<CountCollector> auto) noexcept;
 ```
 
-Checks host cancellation and borrows the query until return. Pass a
+Checks host cancellation before and after execution, validates query
+invariants (equal `Phrase` term/offset lengths, `Fuzzy` edit distance at
+most two, valid UTF-8 on `Utf8` queries and `PrefixedUtf8Pattern` suffixes,
+and valid enum values), and borrows the query until return. Pass a
 [BitmapCollector](#bitmapcollector) to write hits to borrowed words or
 [CountCollector](#countcollector) to receive the number of matching rows.
 

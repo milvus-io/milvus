@@ -70,7 +70,7 @@ class RecordingBuild final : public inverted::BuildResult<Key> {
                                        "injected write cancellation");
     }
 
-    std::shared_ptr<InvertedIndex<Key>>
+    std::shared_ptr<inverted::BackendIndex<Key>>
         OpenBuilt(milvus::OpContext*) && override {
         state_.calls.push_back("index");
         if (state_.fail_into)
@@ -88,7 +88,7 @@ class RecordingBuild final : public inverted::BuildResult<Key> {
 template <ScalarKey Key>
 class RecordingBuilder final : public inverted::Builder<Key> {
  public:
-    RecordingBuilder(const BuildConfig& config, RecordingState& state)
+    RecordingBuilder(const InvertedBuildConfig& config, RecordingState& state)
         : inverted::Builder<Key>(config.row_count, config.with_positions),
           state_(state) {
         ++state_.live_builders;
@@ -132,7 +132,7 @@ class RecordingBuilder final : public inverted::Builder<Key> {
 
 template <ScalarKey Key>
 inverted::Writer<Key>
-MakeWriter(const BuildConfig& config, RecordingState& state) {
+MakeWriter(const InvertedBuildConfig& config, RecordingState& state) {
     return inverted::Writer<Key>(
         config, std::make_unique<RecordingBuilder<Key>>(config, state));
 }
@@ -145,7 +145,7 @@ class RecordingBackend final : public inverted::Backend<Key> {
     }
 
     std::unique_ptr<inverted::Builder<Key>>
-    CreateBuilder(const BuildConfig& config) const override {
+    CreateBuilder(const InvertedBuildConfig& config) const override {
         state_->calls.push_back("builder");
         state_->build = config.options;
         state_->documents = config.row_count;
@@ -153,7 +153,8 @@ class RecordingBackend final : public inverted::Backend<Key> {
             return nullptr;
         if (state_->wrong_rows)
             return std::make_unique<RecordingBuilder<Key>>(
-                BuildConfig{.row_count = config.row_count + 1}, *state_);
+                InvertedBuildConfig{.row_count = config.row_count + 1},
+                *state_);
         return std::make_unique<RecordingBuilder<Key>>(config, *state_);
     }
 
@@ -171,14 +172,14 @@ class RecordingBackend final : public inverted::Backend<Key> {
         return state_->estimate;
     }
 
-    std::shared_ptr<InvertedIndex<Key>>
+    std::shared_ptr<inverted::BackendIndex<Key>>
     Open(inverted::Components,
          const LoadConfig&,
          milvus::OpContext*) const override {
         throw std::logic_error("unexpected Open call");
     }
 
-    folly::coro::Task<std::shared_ptr<InvertedIndex<Key>>>
+    folly::coro::Task<std::shared_ptr<inverted::BackendIndex<Key>>>
     OpenAsync(inverted::Components source,
               LoadConfig config,
               milvus::OpContext* context) const override {

@@ -160,7 +160,16 @@ concept IndexContract =
         {
             request.SearchAsync(query, CountCollector{})
         } -> std::same_as<folly::coro::Task<Result<uint64_t>>>;
-    };
+    } &&
+    (!requires(typename I::Searcher&& temporary,
+               const typename I::Query& query,
+               BitmapCollector bitmap) {
+        std::move(temporary).SearchAsync(query, bitmap);
+    }) &&
+    (!requires(typename I::Searcher&& temporary,
+               const typename I::Query& query) {
+        std::move(temporary).SearchAsync(query, CountCollector{});
+    });
 
 /** @brief Estimate without I/O and support both synchronous and asynchronous
  * open from a family-specific source. Both return the same index type.

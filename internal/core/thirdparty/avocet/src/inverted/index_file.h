@@ -3,11 +3,14 @@
 
 #pragma once
 
-#include "avocet/index_file.h"
+#include <memory>
+
 #include "avocet/config.h"
+#include "avocet/index_file.h"
 #include "avocet/inverted/component.h"
 #include "folly/Function.h"
 #include "folly/coro/Task.h"
+#include "row_validity.h"
 
 namespace milvus {
 struct OpContext;
@@ -34,6 +37,17 @@ IndexInfo
 ReadInfo(const Components& source, milvus::OpContext* context);
 
 folly::coro::Task<IndexInfo>
-ReadInfoAsync(Components source, milvus::OpContext* context);
+ReadInfoAsync(const Components& source, milvus::OpContext* context);
+
+// Read and verify the optional family-owned row validity component.
+std::unique_ptr<internal::RowValidity>
+ReadValidity(const internal::ComponentSource& source,
+             uint64_t expected_rows,
+             milvus::OpContext* context);
+
+folly::coro::Task<std::unique_ptr<internal::RowValidity>>
+ReadValidityAsync(const internal::ComponentSource& source,
+                  uint64_t expected_rows,
+                  milvus::OpContext* context);
 
 }  // namespace avocet::inverted

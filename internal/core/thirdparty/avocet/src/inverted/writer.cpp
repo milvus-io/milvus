@@ -13,6 +13,7 @@
 #include "arrow_input.h"
 #include "inverted/build_serializer.h"
 #include "inverted/index_file.h"
+#include "inverted/index_impl.h"
 #include "row_validity.h"
 #include "scalar_key.h"
 
@@ -309,7 +310,7 @@ Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
                 "Cannot consume an Avocet build during serialization");
         auto built = std::move(built_);
         auto validity = std::move(validity_);
-        return InvertedIndex<Key>::CheckAndAttachValidity(
+        return InvertedIndex<Key>::Impl::Wrap(
             std::move(*built).OpenBuilt(context),
             expected_rows_,
             std::move(validity));

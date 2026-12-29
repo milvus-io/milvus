@@ -77,5 +77,40 @@ EncodeValidity(milvus::OutputStream& output,
     }
 }
 
+std::unique_ptr<RowValidity>
+DecodeValidity(std::span<const uint8_t> encoded, uint64_t expected_rows) {
+    constexpr std::array<uint8_t, 8> kMagic{
+        'A', 'V', 'V', 'A', 'L', 'I', 'D', 1};
+    if (encoded.size() < 16)
+        throw milvus::SegcoreError(milvus::DataFormatBroken,
+                                   "Avocet validity component is truncated");
+    for (size_t i = 0; i < kMagic.size(); ++i) {
+        if (encoded[i] != kMagic[i])
+            throw milvus::SegcoreError(
+                milvus::DataFormatBroken,
+                "Invalid Avocet validity component header");
+    }
+    uint64_t rows = 0;
+    for (size_t i = 0; i < sizeof(uint64_t); ++i)
+        rows |= static_cast<uint64_t>(encoded[8 + i]) << (8 * i);
+    if (rows != expected_rows)
+        throw milvus::SegcoreError(
+            milvus::DataFormatBroken,
+            "Avocet validity row count disagrees with index metadata");
+    const auto payload = encoded.subspan(16);
+    const auto expected_bytes = RowValidity::BitmapBytes(rows);
+    if (payload.size() != expected_bytes)
+        throw milvus::SegcoreError(
+            milvus::DataFormatBroken,
+            "Avocet validity bitmap length disagrees with row count");
+    const auto tail = rows % 8;
+    if (tail && (payload.back() >> tail))
+        throw milvus::SegcoreError(
+            milvus::DataFormatBroken,
+            "Avocet validity bitmap has non-zero padding bits");
+    return std::make_unique<RowValidity>(
+        rows, std::vector<uint8_t>(payload.begin(), payload.end()));
+}
+
 }  // namespace internal
 }  // namespace avocet

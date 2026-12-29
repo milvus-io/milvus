@@ -66,6 +66,8 @@ TEST(InvertedMetadata, RequiresConsistentFormatsAndSizes) {
     auto invalid = metadata;
     invalid["avocet.file"] = "encrypted.v1";
     EXPECT_EQ(estimate(invalid).error().Code(), ErrorCode::NotImplemented);
+    invalid["avocet.file"] = "unknown.v9";
+    EXPECT_EQ(estimate(invalid).error().Code(), ErrorCode::Unsupported);
     invalid = metadata;
     invalid["avocet.family"] = "other";
     EXPECT_EQ(GetIndexFamily(invalid).error().Code(), ErrorCode::Unsupported);

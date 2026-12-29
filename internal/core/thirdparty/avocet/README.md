@@ -57,13 +57,13 @@ reach `include/internal` through that target. The [test targets](tests/CMakeList
 check the SDK and internal headers separately.
 
 - `avocet_sdk_test` compiles against the public library. Its
-  [index contracts](tests/index_contract_test.cpp) check the application API
-  and exercise mixed index ownership.
+  [index contracts](tests/index_contract_test.cpp) check the application API,
+  SDK header isolation and opaque handle boundaries.
 - `avocet_internal_test` links the recording backend and registration code.
   The [shared tests](tests/internal) cover Arrow slices, component dispatch, validity
-  encoding and bounded writes. The [inverted tests](tests/inverted) cover
-  Arrow input, the writer, validity, load metadata, backend selection and
-  query dispatch.
+  encoding/decoding, internal file-key access and bounded writes. The [inverted tests](tests/inverted) cover
+  Arrow input, the writer, validity, load metadata, backend selection, mixed index
+  ownership and query validation/dispatch.
 - [`avocet_module_dependencies`](tests/check_dependencies.cmake) checks
   direct includes. Shared code must stay independent of the inverted
   family, and storage must stay independent of the component contract.
