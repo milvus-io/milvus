@@ -48,6 +48,15 @@ func TestJSONIdentifierKeyContainingBracketPair(t *testing.T) {
 		{`JSONField["a"]["b"] == 1`, []string{"a", "b"}},
 		{`JSONField["a\"][b"] == 1`, []string{`a\"][b`}},
 		{`ArrayField[0] == 1`, []string{"0"}},
+		{`JSONField["a\\"]["b"] == 1`, []string{`a\\`, "b"}},
+		{`JSONField[r"a\\"]["b"] == 1`, []string{`a\\`, "b"}},
+		{`JSONField["]["] == 1`, []string{"]["}},
+		{`dyn["a][b"] == 1`, []string{"dyn", "a][b"}},
+		{`JSONField['a\'][b'] == 1`, []string{`a\'][b`}},
+		{`JSONField[R'a][b'] == 1`, []string{"a][b"}},
+		{`JSONField["中文][b"] == 1`, []string{"中文][b"}},
+		{`JSONField[r"\u0041][b"] == 1`, []string{`\u0041][b`}},
+		{`JSONField["a][b"] is null`, []string{"a][b"}},
 	}
 
 	for _, tc := range cases {
@@ -84,6 +93,7 @@ func TestSplitJSONIdentifierKeys(t *testing.T) {
 		`JSONField[]`,
 		`JSONField["a"]x`,
 		`JSONField["a"`,
+		`JSONField["a"b]`,
 		`JSONField["a\"]`,
 		"JSONField[\"abc\\",
 	}
