@@ -181,3 +181,31 @@ func TestFastReduceValidationAndNativeFailure(t *testing.T) {
 	_, err = segcore.ReduceSearchResultsFast(t.Context(), plan, placeholder, []*segcore.SearchResult{{}}, []int64{1}, []int64{1})
 	require.ErrorContains(t, err, "null search result")
 }
+
+func TestFastReduceAggregatesSegmentMetadata(t *testing.T) {
+	collection, segment, req := newBoostScoreTestContext(t)
+	defer collection.Release()
+	defer segment.Release()
+	defer req.Delete()
+
+	var inputs []*segcore.SearchResult
+	for range 2 {
+		result, err := segment.Search(t.Context(), req)
+		require.NoError(t, err)
+		defer result.Release()
+		inputs = append(inputs, result)
+	}
+	out, err := segcore.ReduceSearchResultsFast(t.Context(), req.Plan(), req.PlaceholderGroup(), inputs, []int64{1}, []int64{10})
+	require.NoError(t, err)
+	var total segcore.StorageCost
+	var bits uint64
+	for _, result := range inputs {
+		cost := result.GetMetadata().StorageCost
+		total.ScannedRemoteBytes += cost.ScannedRemoteBytes
+		total.ScannedTotalBytes += cost.ScannedTotalBytes
+		bits |= result.ScanFeatureBits()
+	}
+	require.Equal(t, total, out.StorageCost)
+	require.Equal(t, bits, out.ScanFeatureBits)
+	require.EqualValues(t, 20, out.AllSearchCount)
+}

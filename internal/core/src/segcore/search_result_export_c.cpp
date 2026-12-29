@@ -35,9 +35,10 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "ankerl/unordered_dense.h"
 #include "cachinglayer/Manager.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
@@ -1833,38 +1834,57 @@ struct FastHit {
     int32_t segment;
     int64_t offset;
     int32_t element;
-    milvus::PkType pk;
+    int64_t int_pk = 0;
+    std::string_view str_pk{};
 };
+
+// Moving a slab transfers its buffer without invalidating any hit or set key.
+struct FastStringArena {
+    std::vector<std::vector<char>> slabs;
+};
+
+template <typename PK>
+struct FastKeyHash {
+    using is_avalanching = void;
+
+    uint64_t
+    operator()(const std::pair<PK, int32_t>& key) const noexcept {
+        return folly::Hash{}(key);
+    }
+};
+
+template <typename PK>
+using FastKeySet =
+    ankerl::unordered_dense::set<std::pair<PK, int32_t>, FastKeyHash<PK>>;
 
 struct FastQuery {
     size_t topk = 0;
-    unsigned refill_shift = 0;
+    size_t refill_batch = 0;
     std::priority_queue<FastCursor> heap;
     std::vector<FastHit> round;
     std::vector<FastHit> winners;
     // A row-level hit uses element zero.
-    std::unordered_set<std::pair<int64_t, int32_t>, folly::Hash> seen_ints;
-    // Views borrow strings in winners, whose storage is reserved up front.
-    std::unordered_set<std::pair<std::string_view, int32_t>, folly::Hash>
-        seen_strings;
+    FastKeySet<int64_t> seen_ints;
+    FastKeySet<std::string_view> seen_strings;
 };
 
 void
 PullFastCandidates(FastQuery& query,
-                   const std::vector<SearchResult*>& original) {
-    auto need = query.topk - query.winners.size();
+                   const std::vector<SearchResult*>& original,
+                   const folly::CancellationToken& token) {
+    const auto need = query.topk - query.winners.size();
     if (need == 0) {
         return;
     }
-    const auto max_size = std::numeric_limits<size_t>::max();
-    const auto target = need > (max_size >> query.refill_shift)
-                            ? max_size
-                            : need << query.refill_shift;
+    const auto target = std::max(need, query.refill_batch);
     while (!query.heap.empty()) {
         auto cursor = query.heap.top();
         if (query.round.size() >= target &&
             cursor.score != query.round.back().score) {
             break;
+        }
+        if (query.round.size() % 4096 == 0) {
+            milvus::futures::throwIfCancelled(token);
         }
         query.heap.pop();
         auto* sr = original[cursor.segment];
@@ -1872,11 +1892,49 @@ PullFastCandidates(FastQuery& query,
             {cursor.score,
              cursor.segment,
              sr->seg_offsets_[cursor.row],
-             sr->element_level_ ? sr->element_indices_[cursor.row] : 0,
-             {}});
+             sr->element_level_ ? sr->element_indices_[cursor.row] : 0});
         if (++cursor.row < cursor.end) {
             cursor.score = sr->distances_[cursor.row];
             query.heap.push(cursor);
+        }
+    }
+}
+
+struct FastPKBatch {
+    std::vector<FastHit*> hits;
+    std::vector<int64_t> offsets;
+};
+
+void
+FillFastStringPKs(milvus::segcore::SegmentInterface* segment,
+                  milvus::query::Plan* plan,
+                  SearchResult& batch,
+                  milvus::OpContext& op_ctx,
+                  const std::vector<FastHit*>& hits,
+                  std::vector<char>& slab) {
+    std::vector<std::string_view> views(hits.size());
+    if (segment->TryFillPrimaryKeysVarchar(
+            plan, batch, &op_ctx, slab, views.data())) {
+        for (size_t i = 0; i < hits.size(); ++i) {
+            hits[i]->str_pk = views[i];
+        }
+        return;
+    }
+    // Growing and index-backed segments use their normal virtual PK reader.
+    batch.distances_.resize(hits.size());
+    segment->FillPrimaryKeys(plan, batch, &op_ctx);
+    size_t bytes = 0;
+    for (const auto& pk : batch.primary_keys_) {
+        bytes += std::get<std::string>(pk).size();
+    }
+    slab.resize(bytes);
+    size_t pos = 0;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        const auto& pk = std::get<std::string>(batch.primary_keys_[i]);
+        if (!pk.empty()) {
+            memcpy(slab.data() + pos, pk.data(), pk.size());
+            hits[i]->str_pk = std::string_view(slab.data() + pos, pk.size());
+            pos += pk.size();
         }
     }
 }
@@ -1885,88 +1943,113 @@ void
 FillFastCandidatePKs(std::vector<FastQuery>& queries,
                      const std::vector<SearchResult*>& original,
                      milvus::query::Plan* plan,
-                     milvus::OpContext& op_ctx) {
-    std::vector<std::vector<FastHit*>> batches(original.size());
+                     milvus::OpContext& op_ctx,
+                     FastStringArena* arena) {
+    std::vector<FastPKBatch> batches(original.size());
     size_t active_segments = 0;
     size_t rows = 0;
     for (auto& query : queries) {
+        milvus::futures::throwIfCancelled(op_ctx.cancellation_token);
         for (auto& hit : query.round) {
             auto& batch = batches[hit.segment];
-            active_segments += batch.empty();
-            batch.push_back(&hit);
+            active_segments += batch.hits.empty();
+            batch.hits.push_back(&hit);
+            batch.offsets.push_back(hit.offset);
             ++rows;
         }
     }
-    auto fill = [&](int32_t index, const std::vector<FastHit*>& hits) {
+    auto segment_at = [&](size_t i) {
+        return static_cast<milvus::segcore::SegmentInterface*>(
+            original[i]->segment_);
+    };
+    auto all_loaded = [&] {
+        for (size_t i = 0; i < batches.size(); ++i) {
+            const auto& offsets = batches[i].offsets;
+            if (!offsets.empty() && !segment_at(i)->PrimaryKeyCellsLoaded(
+                                        plan, offsets.data(), offsets.size())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // Workers write to disjoint buffers. Publish slabs only after all joins.
+    std::vector<std::vector<char>> round_slabs(arena ? original.size() : 0);
+    auto fill = [&](size_t index) {
         milvus::futures::throwIfCancelled(op_ctx.cancellation_token);
         auto* sr = original[index];
+        auto* segment = segment_at(index);
+        auto& hits = batches[index].hits;
         SearchResult batch;
         batch.segment_ = sr->segment_;
         batch.read_snapshot_ = sr->read_snapshot_;
-        batch.distances_.resize(hits.size());
-        batch.seg_offsets_.reserve(hits.size());
-        for (auto* hit : hits) {
-            batch.seg_offsets_.push_back(hit->offset);
+        batch.seg_offsets_ = std::move(batches[index].offsets);
+        if (arena) {
+            FillFastStringPKs(
+                segment, plan, batch, op_ctx, hits, round_slabs[index]);
+        } else {
+            batch.distances_.resize(hits.size());
+            segment->FillPrimaryKeys(plan, batch, &op_ctx);
+            for (size_t i = 0; i < hits.size(); ++i) {
+                hits[i]->int_pk = std::get<int64_t>(batch.primary_keys_[i]);
+            }
         }
-        auto* segment =
-            static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
-        segment->FillPrimaryKeys(plan, batch, &op_ctx);
         sr->search_storage_cost_.scanned_remote_bytes +=
             batch.search_storage_cost_.scanned_remote_bytes;
         sr->search_storage_cost_.scanned_total_bytes +=
             batch.search_storage_cost_.scanned_total_bytes;
-        for (size_t i = 0; i < hits.size(); ++i) {
-            hits[i]->pk = std::move(batch.primary_keys_[i]);
-        }
     };
-    if (active_segments <= 1 ||
-        (!milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled() &&
-         rows < milvus::segcore::kSearchFanoutMinRows)) {
+    if (milvus::segcore::ShouldFanoutFastPKs(
+            active_segments,
+            rows,
+            milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled(),
+            all_loaded)) {
+        auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
+        std::vector<std::future<void>> futures;
+        futures.reserve(active_segments);
+        auto guard =
+            folly::makeGuard([&] { milvus::storage::DrainFutures(futures); });
         for (size_t i = 0; i < batches.size(); ++i) {
-            if (!batches[i].empty()) {
-                fill(i, batches[i]);
+            if (batches[i].hits.empty()) {
+                continue;
+            }
+            auto task = std::make_shared<std::packaged_task<void()>>(
+                [&fill, i] { fill(i); });
+            futures.push_back(task->get_future());
+            executor->add([task] { (*task)(); });
+        }
+        for (auto& future : futures) {
+            future.get();
+        }
+    } else {
+        for (size_t i = 0; i < batches.size(); ++i) {
+            if (!batches[i].hits.empty()) {
+                fill(i);
             }
         }
-        return;
     }
-    auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
-    std::vector<std::future<void>> futures;
-    futures.reserve(active_segments);
-    auto guard =
-        folly::makeGuard([&] { milvus::storage::DrainFutures(futures); });
-    for (size_t i = 0; i < batches.size(); ++i) {
-        if (batches[i].empty()) {
-            continue;
+    for (auto& slab : round_slabs) {
+        if (!slab.empty()) {
+            arena->slabs.push_back(std::move(slab));
         }
-        auto task = std::make_shared<std::packaged_task<void()>>(
-            [&fill, &batches, i] { fill(i, batches[i]); });
-        futures.push_back(task->get_future());
-        executor->add([task] { (*task)(); });
-    }
-    for (auto& future : futures) {
-        future.get();
     }
 }
 
+template <typename PK>
 void
-SelectFastWinners(FastQuery& query) {
-    const auto less = [](const FastHit& a, const FastHit& b) {
-        return std::tie(a.pk, a.element, a.segment, a.offset) <
-               std::tie(b.pk, b.element, b.segment, b.offset);
+SelectFastWinners(FastQuery& query,
+                  PK FastHit::*key,
+                  FastKeySet<PK>& seen,
+                  const folly::CancellationToken& token) {
+    milvus::futures::throwIfCancelled(token);
+    const auto less = [key](const FastHit& a, const FastHit& b) {
+        return std::tie(a.*key, a.element, a.segment, a.offset) <
+               std::tie(b.*key, b.element, b.segment, b.offset);
     };
     const auto append_unique = [&](auto begin, auto end) {
         for (auto it = begin; it != end && query.winners.size() < query.topk;
              ++it) {
-            if (auto* pk = std::get_if<std::string>(&it->pk)) {
-                if (!query.seen_strings.contains({*pk, it->element})) {
-                    auto& winner = query.winners.emplace_back(std::move(*it));
-                    query.seen_strings.emplace(std::get<std::string>(winner.pk),
-                                               winner.element);
-                }
-            } else if (query.seen_ints
-                           .emplace(std::get<int64_t>(it->pk), it->element)
-                           .second) {
-                query.winners.push_back(std::move(*it));
+            if (seen.emplace((*it).*key, it->element).second) {
+                query.winners.push_back(*it);
             }
         }
     };
@@ -1993,7 +2076,11 @@ SelectFastWinners(FastQuery& query) {
     }
     query.round.clear();
     if (query.winners.size() < query.topk && !query.heap.empty()) {
-        query.refill_shift = std::min(query.refill_shift + 1, 3u);
+        // Once started, the refill window grows even as the deficit shrinks.
+        auto window = query.refill_batch ? query.refill_batch
+                                         : query.topk - query.winners.size();
+        constexpr auto limit = std::numeric_limits<size_t>::max();
+        query.refill_batch = window > limit / 2 ? limit : window * 2;
     }
 }
 
@@ -2023,7 +2110,7 @@ PackFastResult(const std::vector<FastQuery>& queries, CFastReduceResult& out) {
         out.total_rows += hits.size();
         if (out.is_string_pk) {
             for (const auto& hit : hits) {
-                out.str_id_data_len += std::get<std::string>(hit.pk).size();
+                out.str_id_data_len += hit.str_pk.size();
             }
         }
     }
@@ -2048,14 +2135,14 @@ PackFastResult(const std::vector<FastQuery>& queries, CFastReduceResult& out) {
         for (const auto& hit : query.winners) {
             out.scores[i] = hit.score;
             if (out.is_string_pk) {
-                const auto& pk = std::get<std::string>(hit.pk);
+                const auto& pk = hit.str_pk;
                 auto offset = out.str_id_offsets[i];
                 if (!pk.empty()) {
                     memcpy(out.str_id_data + offset, pk.data(), pk.size());
                 }
                 out.str_id_offsets[i + 1] = offset + pk.size();
             } else {
-                out.int64_ids[i] = std::get<int64_t>(hit.pk);
+                out.int64_ids[i] = hit.int_pk;
             }
             if (out.element_level) {
                 out.element_indices[i] = hit.element;
@@ -2132,7 +2219,7 @@ ReduceSearchResultsFast(CTraceContext trace,
         }
         auto surviving = original;
         milvus::OpContext op_ctx(token);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         milvus::tracer::TraceContext trace_ctx{
             trace.traceID, trace.spanID, trace.traceFlags};
         for (int64_t s = 0; s < num_slices; ++s) {
@@ -2150,6 +2237,7 @@ ReduceSearchResultsFast(CTraceContext trace,
             &op_ctx);
         helper.PreReduce(false);
         out->all_search_count = helper.GetAllSearchCount();
+        FastStringArena arena;
         std::vector<FastQuery> queries(nq);
         std::vector<size_t> available(nq);
         // PreReduce preserves the order of surviving pointers but compacts their indices.
@@ -2182,8 +2270,7 @@ ReduceSearchResultsFast(CTraceContext trace,
             for (int64_t j = 0; j < slice_nqs[s]; ++j, ++qi) {
                 auto& query = queries[qi];
                 query.topk = slice_topks[s];
-                // Winners cannot exceed either bound, so borrowed string keys
-                // stay valid even for a sparse query with a large topK.
+                // Bound allocations for sparse queries with a large topK.
                 const auto cap = std::min(query.topk, available[qi]);
                 if (cap == 0) {
                     continue;
@@ -2200,16 +2287,35 @@ ReduceSearchResultsFast(CTraceContext trace,
             milvus::futures::throwIfCancelled(token);
             bool pulled = false;
             for (auto& query : queries) {
-                PullFastCandidates(query, original);
+                PullFastCandidates(query, original, token);
                 pulled |= !query.round.empty();
             }
             if (!pulled) {
                 break;
             }
-            FillFastCandidatePKs(queries, original, plan, op_ctx);
+            FillFastCandidatePKs(queries,
+                                 original,
+                                 plan,
+                                 op_ctx,
+                                 out->is_string_pk ? &arena : nullptr);
             for (auto& query : queries) {
-                SelectFastWinners(query);
+                if (out->is_string_pk) {
+                    SelectFastWinners(
+                        query, &FastHit::str_pk, query.seen_strings, token);
+                } else {
+                    SelectFastWinners(
+                        query, &FastHit::int_pk, query.seen_ints, token);
+                }
             }
+        }
+        // PreReduce compacts surviving results. Even filtered-out segments
+        // contributed scan bytes and features to the logical request.
+        for (const auto* sr : original) {
+            out->scanned_remote_bytes +=
+                sr->search_storage_cost_.scanned_remote_bytes;
+            out->scanned_total_bytes +=
+                sr->search_storage_cost_.scanned_total_bytes;
+            out->scan_feature_bits |= sr->scan_feature_bits_;
         }
         PackFastResult(queries, *out);
         guard.dismiss();

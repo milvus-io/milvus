@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
@@ -498,4 +499,107 @@ func TestSearchHitLocationsFollowWinningSources(t *testing.T) {
 	require.Error(t, err)
 	_, err = searchPlacementColumns([][]segmentSource{{{InputIdx: 2}}}, selected, 1)
 	require.Error(t, err)
+}
+
+func TestViewFastReduceMetadataAfterFetch(t *testing.T) {
+	for _, fields := range []bool{false, true} {
+		t.Run("fields="+strconv.FormatBool(fields), func(t *testing.T) {
+			opts := executiontest.Options{NQ: 1, TopK: 1}
+			if fields {
+				opts.OutputFieldIDs = []int64{103}
+			}
+			ts := executiontest.NewSegments(t, 2, 10, opts)
+			defer ts.Cleanup()
+			ctx := t.Context()
+			task := &Search{originNqs: []int64{1}, originTopks: []int64{1}, tr: timerecord.NewTimeRecorder("fast-metadata")}
+			prepared := &PreparedViewSearch{search: task, request: ts.SearchReq, fastReduce: true}
+			parts := make([]*ViewSearchPart, len(ts.Segments))
+			for i, seg := range ts.Segments {
+				parts[i] = &ViewSearchPart{PreparedViewSearch: prepared, segment: seg, result: ts.SearchResults[i]}
+			}
+			parts[1].sharedColdRead = segments.ColdReadFeatureBit(1)
+			reduced := &segcore.FastReduceResult{
+				Topks: []int64{1}, Scores: []float32{1}, Int64IDs: []int64{42},
+				HasTargetEntries: fields, SegIndices: []int32{0}, SegOffsets: []int64{0},
+				StorageCost: segcore.StorageCost{ScannedTotalBytes: 19}, ScanFeatureBits: 0x4000,
+			}
+			reduce := mockey.Mock(segcore.ReduceSearchResultsFast).Return(reduced, nil).Build()
+			defer reduce.UnPatch()
+			meta := mockey.Mock((*segcore.SearchResult).GetMetadata).Return(segcore.SearchResultMetadata{
+				StorageCost: segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 17},
+			}).Build()
+			defer meta.UnPatch()
+			scan := mockey.Mock((*segcore.SearchResult).ScanFeatureBits).Return(uint64(0x2000)).Build()
+			defer scan.UnPatch()
+
+			hits, err := ReduceViewSearch(ctx, parts)
+			require.NoError(t, err)
+			defer hits.Release()
+			if fields {
+				require.Nil(t, hits.fastStorageCost)
+				require.Equal(t, 1, hits.FetchCount())
+				require.NoError(t, hits.Fetch(ctx, 0))
+				require.NoError(t, hits.AssembleFields(ctx))
+				require.Len(t, hits.Fields(0), 1)
+			} else {
+				require.Zero(t, hits.FetchCount())
+			}
+			require.Zero(t, meta.Times())
+			out, err := hits.Results(ctx)
+			require.NoError(t, err)
+			require.Zero(t, scan.Times())
+			require.Equal(t, reduced.ScanFeatureBits|parts[1].sharedColdRead, out[0].FeatureBits)
+			if fields {
+				require.Equal(t, len(parts), meta.Times())
+				require.EqualValues(t, 6, out[0].ScannedRemoteBytes)
+				require.EqualValues(t, 34, out[0].ScannedTotalBytes)
+			} else {
+				require.Zero(t, meta.Times())
+				require.Zero(t, out[0].ScannedRemoteBytes)
+				require.EqualValues(t, 19, out[0].ScannedTotalBytes)
+			}
+		})
+	}
+}
+
+func TestCollectHitLocationsUsesArrowWinningRows(t *testing.T) {
+	ts := executiontest.NewSegments(t, 2, 8, executiontest.Options{
+		SkipSearchReq: true,
+		MutateInsertData: func(seg int, data *storage.InsertData) {
+			keys := data.Data[109].(*storage.Int64FieldData).Data
+			for i := range keys {
+				keys[i] = int64((seg+1)*100 + i)
+			}
+		},
+	})
+	defer ts.Cleanup()
+	ctx := t.Context()
+	req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 2, 12, ts.Collection.ID())
+	require.NoError(t, err)
+	prepared, err := PrepareViewSearch(ctx, ts.Collection, req, ts.Segments, 1)
+	require.NoError(t, err)
+	defer prepared.Release()
+	require.True(t, prepared.fastReduce)
+	prepared.CollectHitLocations()
+	require.False(t, prepared.fastReduce)
+
+	parts := make([]*ViewSearchPart, len(ts.Segments))
+	for i, seg := range ts.Segments {
+		parts[i] = &ViewSearchPart{}
+		defer parts[i].Release()
+		require.NoError(t, parts[i].Scan(ctx, prepared, []segments.Segment{seg}, false))
+		require.NotNil(t, parts[i].frame)
+	}
+	out := finishViewSearchStages(t, ctx, parts)
+	decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{out})
+	require.NoError(t, err)
+	ids := decoded[0].GetIds().GetIntId().GetData()
+	require.Len(t, ids, 24)
+	loc := out.GetHitLocations()
+	require.Len(t, loc.GetSegmentIds(), len(ids))
+	require.Len(t, loc.GetSegmentOffsets(), len(ids))
+	for i, pk := range ids {
+		require.Equal(t, pk/100, loc.SegmentIds[i])
+		require.Equal(t, pk%100, loc.SegmentOffsets[i])
+	}
 }

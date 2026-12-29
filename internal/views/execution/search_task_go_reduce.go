@@ -175,28 +175,27 @@ func resolveGroupSizeFromMetadata(metadata []segcore.SearchResultMetadata) int64
 	return 1
 }
 
-// attributeStorageCost splits the total storage cost across sub-tasks
-// proportionally to NQ. Must run AFTER every slice's Late Mat finishes —
-// FillOutputFieldsOrdered accumulates bytes on the C++ SearchResult, so
-// GetMetadata().StorageCost is only final after late mat completes.
-//
-// Every sub-task also gets the execution feature bits of the shared plan,
-// whole rather than split: a feature one merged request used is reported to
-// each. A cold read is added from the total before the split, since the
-// split rounds a small byte count down to zero.
+// Fetch accumulates bytes on the native results. Read their final cost only
+// after all output fields have been materialized.
 func (t *Search) attributeStorageCost(results []*segments.SearchResult, featureBits uint64) {
+	var totalCost segcore.StorageCost
+	for _, r := range results {
+		c := r.GetMetadata().StorageCost
+		totalCost.ScannedRemoteBytes += c.ScannedRemoteBytes
+		totalCost.ScannedTotalBytes += c.ScannedTotalBytes
+	}
+	t.attributeStorageCostTotal(totalCost, featureBits)
+}
+
+// Split storage cost proportionally to NQ. Detect cold reads before rounding
+// the byte counts down, and preserve the same feature bits on every member.
+func (t *Search) attributeStorageCostTotal(totalCost segcore.StorageCost, featureBits uint64) {
 	var totalNq int64
 	for _, n := range t.originNqs {
 		totalNq += n
 	}
 	if totalNq == 0 {
 		return
-	}
-	var totalCost segcore.StorageCost
-	for _, r := range results {
-		c := r.GetMetadata().StorageCost
-		totalCost.ScannedRemoteBytes += c.ScannedRemoteBytes
-		totalCost.ScannedTotalBytes += c.ScannedTotalBytes
 	}
 	featureBits |= segments.ColdReadFeatureBit(totalCost.ScannedRemoteBytes)
 	for i, sliceNq := range t.originNqs {

@@ -37,6 +37,8 @@ import (
 // FastReduceResult stores each query's winners consecutively, in request order.
 type FastReduceResult struct {
 	AllSearchCount   int64
+	StorageCost      StorageCost
+	ScanFeatureBits  uint64
 	IsStringPK       bool
 	ElementLevel     bool
 	HasTargetEntries bool
@@ -85,7 +87,12 @@ func ReduceSearchResultsFast(ctx context.Context, plan *SearchPlan, placeholderG
 func copyFastResult(out *C.CFastReduceResult) *FastReduceResult {
 	rows := int(out.total_rows)
 	r := &FastReduceResult{
-		AllSearchCount:   int64(out.all_search_count),
+		AllSearchCount: int64(out.all_search_count),
+		StorageCost: StorageCost{
+			ScannedRemoteBytes: int64(out.scanned_remote_bytes),
+			ScannedTotalBytes:  int64(out.scanned_total_bytes),
+		},
+		ScanFeatureBits:  uint64(out.scan_feature_bits),
 		IsStringPK:       bool(out.is_string_pk),
 		ElementLevel:     bool(out.element_level),
 		HasTargetEntries: bool(out.has_target_entries),

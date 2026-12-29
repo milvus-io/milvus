@@ -312,15 +312,18 @@ func (p *ViewSearchPart) export(ctx context.Context) error {
 // ViewSearchHits keeps the global output position of each selected offset.
 // Each physical segment is read by at most one worker in the fetch phase.
 type ViewSearchHits struct {
-	parts           []*ViewSearchPart
-	outputs         []*schemapb.SearchResultData
-	rows            [][]viewHit
-	fields          [][]*schemapb.FieldData
-	segments        []int
-	locations       []*internalpb.SearchHitLocations
-	relatedDataSize int64
-	count           int64
-	l1              *viewL1Inputs
+	parts              []*ViewSearchPart
+	outputs            []*schemapb.SearchResultData
+	rows               [][]viewHit
+	fields             [][]*schemapb.FieldData
+	segments           []int
+	locations          []*internalpb.SearchHitLocations
+	relatedDataSize    int64
+	fastStorageCost    *segcore.StorageCost
+	hasFastFeatureBits bool
+	fastFeatureBits    uint64
+	count              int64
+	l1                 *viewL1Inputs
 }
 type viewHit struct {
 	member, row int
@@ -410,6 +413,13 @@ func (hits *ViewSearchHits) reduceFast(results []*segments.SearchResult) error {
 		return err
 	}
 	hits.count = reduced.AllSearchCount
+	hits.hasFastFeatureBits = true
+	hits.fastFeatureBits = reduced.ScanFeatureBits
+	// Fetch can still charge storage reads, but cannot change scan features.
+	if !reduced.HasTargetEntries {
+		cost := reduced.StorageCost
+		hits.fastStorageCost = &cost
+	}
 	var q, row int64
 	for i, nq := range t.originNqs {
 		if err := t.ctx.Err(); err != nil {
@@ -658,13 +668,22 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 			return nil, err
 		}
 	}
-	results := make([]*segments.SearchResult, len(h.parts))
-	var bits uint64
-	for i, part := range h.parts {
-		results[i] = part.result
-		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
+	bits := h.fastFeatureBits
+	for _, part := range h.parts {
+		bits |= part.sharedColdRead
+		if !h.hasFastFeatureBits {
+			bits |= part.result.ScanFeatureBits()
+		}
 	}
-	t.attributeStorageCost(results, bits)
+	if h.fastStorageCost != nil {
+		t.attributeStorageCostTotal(*h.fastStorageCost, bits)
+	} else {
+		results := make([]*segments.SearchResult, len(h.parts))
+		for i, part := range h.parts {
+			results[i] = part.result
+		}
+		t.attributeStorageCost(results, bits)
+	}
 	p.attachReadUsage()
 	outputs := make([]*internalpb.SearchResults, len(t.originNqs))
 	for i := range outputs {

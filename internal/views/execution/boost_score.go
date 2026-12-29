@@ -53,6 +53,7 @@ const (
 	planNodeFieldQuery                   = 4
 	vectorAnnsFieldQueryInfo             = 4
 	planNodeFieldScorers                 = 6
+	planNodeFieldPlanOptions             = 7
 	planNodeFieldScoreOption             = 8
 	planNodeFieldQuerynodeFunctionChains = 10
 )
@@ -143,6 +144,23 @@ func scanSearchPlan(serializedPlan []byte, withQueryInfo bool) (*planpb.PlanNode
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	// Only chain filters need the resolved timezone. Revisit top-level fields
+	// for these requests so options can precede or follow the chain, without
+	// allocating a PlanOption for ordinary searches.
+	if len(plan.GetQuerynodeFunctionChains()) > 0 {
+		err = visitPlanFields(serializedPlan, func(num protowire.Number, value []byte) error {
+			if num != planNodeFieldPlanOptions {
+				return nil
+			}
+			if plan.PlanOptions == nil {
+				plan.PlanOptions = &planpb.PlanOption{}
+			}
+			return proto.UnmarshalOptions{Merge: true}.Unmarshal(value, plan.PlanOptions)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return plan, info, nil
 }

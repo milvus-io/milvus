@@ -148,6 +148,10 @@ GetSearchResultFeatureBits(CSearchResult result);
 // Caller supplies a zero-initialized result and releases it with FreeFastReduceResult.
 typedef struct {
     int64_t all_search_count;
+    // Costs include PK reads, but not subsequent output field materialization.
+    int64_t scanned_remote_bytes;
+    int64_t scanned_total_bytes;
+    uint64_t scan_feature_bits;
     bool is_string_pk;
     bool element_level;
     bool has_target_entries;

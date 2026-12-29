@@ -994,13 +994,16 @@ func TestScanSearchPlan(t *testing.T) {
 	fields := (&planpb.PlanNode{}).ProtoReflect().Descriptor().Fields()
 	for name, num := range map[protoreflect.Name]protoreflect.FieldNumber{
 		"vector_anns": planNodeFieldVectorAnns, "predicates": planNodeFieldPredicates, "query": planNodeFieldQuery,
-		"scorers": planNodeFieldScorers, "score_option": planNodeFieldScoreOption, "querynode_function_chains": planNodeFieldQuerynodeFunctionChains,
+		"plan_options": planNodeFieldPlanOptions,
+		"scorers":      planNodeFieldScorers, "score_option": planNodeFieldScoreOption, "querynode_function_chains": planNodeFieldQuerynodeFunctionChains,
 	} {
 		require.Equal(t, num, fields.ByName(name).Number())
 	}
 	require.EqualValues(t, vectorAnnsFieldQueryInfo, (&planpb.VectorANNS{}).ProtoReflect().Descriptor().Fields().ByName("query_info").Number())
 	wrongType := protowire.AppendVarint(protowire.AppendTag(nil, planNodeFieldQuerynodeFunctionChains, protowire.VarintType), 1)
-	for _, blob := range [][]byte{nil, {}, largeSearchPlan(t), wrongType} {
+	options, err := proto.Marshal(&planpb.PlanNode{PlanOptions: &planpb.PlanOption{ResolvedTimezone: "Asia/Shanghai"}})
+	require.NoError(t, err)
+	for _, blob := range [][]byte{nil, {}, largeSearchPlan(t), wrongType, options} {
 		allocations := testing.AllocsPerRun(100, func() {
 			plan, err := extractPlanWithScorers(blob)
 			scorers, info, scanErr := scanSearchPlan(blob, true)
@@ -1032,6 +1035,25 @@ func TestScanSearchPlan(t *testing.T) {
 		require.Error(t, err)
 	}
 	_, err = extractPlanWithScorers([]byte{0x32, 1, 0xff})
+	require.Error(t, err)
+}
+
+func TestScanSearchPlanMergesChainOptions(t *testing.T) {
+	encode := func(plan *planpb.PlanNode) []byte {
+		t.Helper()
+		data, err := proto.Marshal(plan)
+		require.NoError(t, err)
+		return data
+	}
+	blob := encode(&planpb.PlanNode{PlanOptions: &planpb.PlanOption{ResolvedTimezone: "Asia/Shanghai"}})
+	blob = append(blob, encode(&planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{{}}})...)
+	blob = append(blob, encode(&planpb.PlanNode{PlanOptions: &planpb.PlanOption{CollectFeatureBits: true}})...)
+	plan, _, err := scanSearchPlan(blob, true)
+	require.NoError(t, err)
+	require.Equal(t, "Asia/Shanghai", plan.GetPlanOptions().GetResolvedTimezone())
+	require.True(t, plan.GetPlanOptions().GetCollectFeatureBits())
+	blob = protowire.AppendBytes(protowire.AppendTag(blob, planNodeFieldPlanOptions, protowire.BytesType), []byte{0xff})
+	_, err = extractPlanWithScorers(blob)
 	require.Error(t, err)
 }
 

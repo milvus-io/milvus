@@ -7620,6 +7620,74 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     storage::WaitAllFutures(load_index_futures);
 }
 
+bool
+ChunkedSegmentSealedImpl::PrimaryKeyCellsLoaded(const query::Plan* plan,
+                                                const int64_t* seg_offsets,
+                                                size_t size) const {
+    if (size == 0) {
+        return true;
+    }
+    std::shared_lock lck(mutex_);
+    auto snapshot = CapturePublishedState();
+    auto pk = plan->schema_->get_primary_field_id().value();
+    auto column = get_column(snapshot->runtime, pk);
+    return column &&
+           column->CellsLoaded(seg_offsets, static_cast<int64_t>(size));
+}
+
+bool
+ChunkedSegmentSealedImpl::TryFillPrimaryKeysVarchar(
+    const query::Plan* plan,
+    SearchResult& results,
+    milvus::OpContext* op_ctx,
+    std::vector<char>& slab,
+    std::string_view* views) const {
+    std::shared_lock lck(mutex_);
+    auto snapshot = CapturePublishedState();
+    auto pk = plan->schema_->get_primary_field_id().value();
+    auto column = get_column(snapshot->runtime, pk);
+    if (!column || plan->schema_->GetFieldType(pk) != DataType::VARCHAR) {
+        return false;
+    }
+    segcore::CheckCancellation(op_ctx, get_segment_id(), "FillPrimaryKeys");
+    storage::LoadContext read(op_ctx);
+    auto& local_ctx = read.ctx;
+    // Keep the batch pins alive for both passes. No view escapes the Take
+    // until its bytes have been copied into the caller's fixed-size slab.
+    auto take = TakeColumnData(&local_ctx,
+                               column.get(),
+                               TargetType::StringView,
+                               results.seg_offsets_.data(),
+                               results.seg_offsets_.size(),
+                               TakePinPolicy::Batch);
+    size_t bytes = 0;
+    CopyTakenValues<std::string_view>(
+        *take,
+        [&](int64_t, std::string_view value) { bytes += value.size(); },
+        [](int64_t, bool valid) {
+            AssertInfo(valid, "primary key must not be null");
+        });
+    slab.resize(bytes);
+    size_t pos = 0;
+    CopyTakenValues<std::string_view>(
+        *take,
+        [&](int64_t i, std::string_view value) {
+            if (value.empty()) {
+                views[i] = {};
+                return;
+            }
+            memcpy(slab.data() + pos, value.data(), value.size());
+            views[i] = std::string_view(slab.data() + pos, value.size());
+            pos += value.size();
+        },
+        [](int64_t, bool) {});
+    results.search_storage_cost_.scanned_remote_bytes +=
+        local_ctx.storage_usage.scanned_cold_bytes.load();
+    results.search_storage_cost_.scanned_total_bytes +=
+        local_ctx.storage_usage.scanned_total_bytes.load();
+    return true;
+}
+
 void
 ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
                                           SearchResult& results,
