@@ -141,13 +141,19 @@ func TestKeyPropagationIndex(t *testing.T) {
 }
 
 func TestKeyPropagationSchema(t *testing.T) {
-	for _, rewrite := range []bool{false, true} {
-		stages := []string{"none", "schema"}
-		if !rewrite {
-			stages = append(stages, "text")
-		}
-		for _, stage := range stages {
-			t.Run(fmt.Sprintf("rewrite=%t/fault=%s", rewrite, stage), func(t *testing.T) { suite.Run(t, &propagationSchemaSuite{rewrite: rewrite, faultStage: stage}) })
+	for _, tc := range []struct {
+		name               string
+		dropField, rewrite bool
+		stages             []string
+	}{
+		{"append", false, false, []string{"none", "schema", "text"}},
+		{"metadata_drop", true, false, []string{"none", "schema"}},
+		{"rewrite_group", true, true, []string{"none", "schema"}},
+	} {
+		for _, stage := range tc.stages {
+			t.Run(tc.name+"/fault="+stage, func(t *testing.T) {
+				suite.Run(t, &propagationSchemaSuite{dropField: tc.dropField, rewrite: tc.rewrite, faultStage: stage})
+			})
 		}
 	}
 }

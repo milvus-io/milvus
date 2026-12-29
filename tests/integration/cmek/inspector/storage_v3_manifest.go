@@ -29,6 +29,7 @@ import (
 	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type ManifestLocatorV3 struct {
@@ -119,8 +120,16 @@ func (file manifestV3File) checkColumnSizes(columns []string) error {
 		return nil
 	}
 	var sizes map[string]*uint64
-	if err := json.Unmarshal([]byte(*raw), &sizes); err != nil || len(sizes) != len(columns) {
+	if err := json.Unmarshal([]byte(*raw), &sizes); err != nil {
 		return errors.New("invalid column_uncompressed_sizes")
+	}
+	// Metadata-only drops narrow the visible group. The retained Parquet
+	// file still reports byte counts for all its physical columns.
+	for column, size := range sizes {
+		id, err := strconv.ParseInt(column, 10, 64)
+		if err != nil || id < 0 || strconv.FormatInt(id, 10) != column || size == nil {
+			return merr.WrapErrDataIntegrityMsg("invalid column_uncompressed_sizes entry")
+		}
 	}
 	for _, column := range columns {
 		if sizes[column] == nil {

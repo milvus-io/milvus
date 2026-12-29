@@ -2790,6 +2790,11 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 }
 
 func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, *SegMetricMutation, error) {
+	// Prepare the new manifest outside SegMu, then compare and swap the
+	// inspected pointer under the same lock as other compaction mutations.
+	if t.GetType() == datapb.CompactionType_BumpSchemaVersionCompaction && len(result.GetSegments()) == 1 && len(result.GetSegments()[0].GetManifestDelta().GetDroppedFieldIds()) > 0 {
+		return m.completeSchemaDrop(ctx, t, result.GetSegments()[0])
+	}
 	m.SegMu.Lock()
 	defer m.SegMu.Unlock()
 	switch t.GetType() {

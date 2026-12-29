@@ -198,6 +198,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 	s.NotNil(plan)
 
 	// Verify plan
+	s.Require().NotNil(plan.RewriteDroppedFieldGroups)
+	s.False(plan.GetRewriteDroppedFieldGroups())
 	s.Equal(int64(1), plan.GetPlanID())
 	s.Equal(datapb.CompactionType_BumpSchemaVersionCompaction, plan.GetType())
 	s.Equal("ch-1", plan.GetChannel())

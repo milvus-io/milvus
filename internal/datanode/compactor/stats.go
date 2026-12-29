@@ -58,8 +58,8 @@ func buildCompactionOutputStats(insertLogs, deltalogs []*datapb.FieldBinlog, sta
 // fields are populated. Everything else is deliberately left zero, which is
 // what tells the receiver to leave those aggregates alone.
 //
-// memorySizes and nullCounts are keyed by output field ID, which equals
-// ColumnGroup.GroupID for the one-field-per-group layout setupWriter builds.
+// memorySizes and nullCounts are keyed by physical field ID. Survivor groups
+// can contain multiple fields, so only the byte total is aggregated by group.
 // A group with no recorded memory size still counts as one binlog and still
 // gets a null_counts entry: the field is physically present in the segment,
 // and the presence contract in storage.BuildStatsFromFieldBinlogs requires an
@@ -83,7 +83,7 @@ func buildMaterializationStatsDelta(
 		if s.LoadResource == nil {
 			s.LoadResource = &datapb.LoadResourceStatistics{}
 		}
-		size := int64(memorySizes[group.GroupID])
+		size := materializedGroupSize(group, memorySizes)
 		s.LoadResource.ColumnGroups = append(s.LoadResource.ColumnGroups, &datapb.ColumnGroupStatistics{
 			GroupId: group.GroupID, FieldIds: slices.Clone(group.Fields), MemorySize: size,
 		})
@@ -92,14 +92,24 @@ func buildMaterializationStatsDelta(
 		}
 		s.InsertBinlogSize += size
 		s.InsertBinlogCount++
-		s.NullCounts[group.GroupID] = nullCounts[group.GroupID]
-		if n, ok := validElementCounts[group.GroupID]; ok {
-			if s.ValidElementCounts == nil {
-				s.ValidElementCounts = make(map[int64]int64)
+		for _, id := range group.Fields {
+			s.NullCounts[id] = nullCounts[id]
+			if n, ok := validElementCounts[id]; ok {
+				if s.ValidElementCounts == nil {
+					s.ValidElementCounts = make(map[int64]int64)
+				}
+				s.ValidElementCounts[id] = n
 			}
-			s.ValidElementCounts[group.GroupID] = n
 		}
 	}
 	slices.Sort(s.Formats)
 	return s
+}
+
+func materializedGroupSize(group storagecommon.ColumnGroup, sizes map[int64]int) int64 {
+	var size int64
+	for _, id := range group.Fields {
+		size += int64(sizes[id])
+	}
+	return size
 }

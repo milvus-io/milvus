@@ -133,6 +133,7 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		MaxSize:                   taskProto.GetMaxSize(),
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
+		RewriteDroppedFieldGroups: proto.Bool(paramtable.Get().DataCoordCfg.BumpSchemaVersionRewriteDroppedFieldGroups.GetAsBool()),
 	}
 	segments := make([]*meta.SegmentInfo, 0, len(taskProto.GetInputSegments()))
 	for _, segID := range taskProto.GetInputSegments() {

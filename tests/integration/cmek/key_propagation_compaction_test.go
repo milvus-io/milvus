@@ -366,6 +366,7 @@ func propagationTextField(name string) *schemapb.FieldSchema {
 type propagationSchemaSuite struct {
 	rawDataSuite
 	fixture    propagationFixture
+	dropField  bool
 	rewrite    bool
 	faultStage string
 }
@@ -375,7 +376,10 @@ func (s *propagationSchemaSuite) SetupSuite() {
 	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.dir)
 	s.configurePropagationCompaction()
 	s.setupRawData(3)
-	s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.enableCompaction": "false"})
+	s.Cluster.MustModifyMilvusConfig(map[string]string{
+		"dataCoord.enableCompaction":                                       "false",
+		"dataCoord.compaction.bumpSchemaVersion.rewriteDroppedFieldGroups": strconv.FormatBool(s.rewrite),
+	})
 }
 
 func (s *rawDataSuite) propagationColumns(ctx context.Context, segments []*datapb.SegmentInfo, collectionID int64) map[string][]string {
@@ -415,13 +419,16 @@ func (s *propagationSchemaSuite) TestBackfill() {
 	s.WaitForIndexBuiltWithDB(ctx, s.dbName, collection, "float_vector")
 	s.inspectPropagationRaw(ctx, inputs, collectionID)
 	oldColumns := s.propagationColumns(ctx, inputs, collectionID)
-	oldHasB := false
+	oldField := strconv.FormatInt(oldFieldID, 10)
+	shared := false
 	for _, columns := range oldColumns {
-		oldHasB = oldHasB || slices.Contains(columns, strconv.FormatInt(oldFieldID, 10))
+		if slices.Contains(columns, oldField) && len(columns) > 1 {
+			shared = true
+		}
 	}
-	s.Require().True(oldHasB, "rewrite input must physically contain the removed field")
+	s.Require().True(shared, "the obsolete column must share a file with surviving columns")
 	baseline := s.propagationPlans(ctx, collectionID, datapb.CompactionType_BumpSchemaVersionCompaction)
-	if s.rewrite {
+	if s.dropField {
 		response, err := s.Cluster.MilvusClient.AlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{
 			DbName: s.dbName, CollectionName: collection,
 			Action: &milvuspb.AlterCollectionSchemaRequest_Action{Op: &milvuspb.AlterCollectionSchemaRequest_Action_DropRequest{
@@ -432,7 +439,7 @@ func (s *propagationSchemaSuite) TestBackfill() {
 		s.Require().NoError(merr.Error(response.GetAlterStatus()))
 	}
 	field := propagationTextField("backfilled")
-	if s.rewrite {
+	if s.dropField {
 		field = &schemapb.FieldSchema{Name: "backfilled", DataType: schemapb.DataType_Int64, Nullable: true, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 77}}}
 	}
 	encoded, err := proto.Marshal(field)
@@ -474,7 +481,7 @@ func (s *propagationSchemaSuite) TestBackfill() {
 	}, 2*time.Minute, 100*time.Millisecond)
 	s.Require().NotNil(plan)
 	s.Require().Equal([]int64{inputs[0].GetID()}, plan.GetInputSegments())
-	s.T().Logf("stage=schema rewrite=%t plan=%d node=%d inputs=%v outputs=%v state=%s", s.rewrite, plan.GetPlanID(), plan.GetNodeID(), plan.GetInputSegments(), plan.GetResultSegments(), plan.GetState())
+	s.T().Logf("stage=schema drop=%t rewrite=%t plan=%d node=%d inputs=%v outputs=%v state=%s", s.dropField, s.rewrite, plan.GetPlanID(), plan.GetNodeID(), plan.GetInputSegments(), plan.GetResultSegments(), plan.GetState())
 	if s.faultStage == "schema" {
 		s.Require().NotEmpty(s.fixture.faultHits(s.T(), fault))
 		s.Require().Empty(plan.GetResultSegments())
@@ -489,30 +496,40 @@ func (s *propagationSchemaSuite) TestBackfill() {
 	s.Require().Equal(description.GetSchema().GetVersion(), outputs[0].GetSchemaVersion())
 	s.inspectPropagationRaw(ctx, outputs, collectionID)
 	columns := s.propagationColumns(ctx, outputs, collectionID)
-	newHasC := false
-	for object, fields := range columns {
-		newHasC = newHasC || slices.Contains(fields, strconv.FormatInt(newFieldID, 10))
-		if s.rewrite {
-			s.Require().NotContains(fields, strconv.FormatInt(oldFieldID, 10))
-			s.Require().NotContains(oldColumns, object, "full rewrite retained an old physical data file")
+	s.Require().Equal(inputs[0].GetID(), outputs[0].GetID())
+	s.Require().Equal(plan.GetInputSegments(), plan.GetResultSegments())
+	s.Require().NotEqual(inputs[0].GetManifestPath(), outputs[0].GetManifestPath())
+	newField := strconv.FormatInt(newFieldID, 10)
+	visible := make(map[string]bool)
+	for _, fields := range columns {
+		for _, field := range fields {
+			visible[field] = true
 		}
 	}
-	s.Require().True(newHasC, "backfill did not materialize the new column")
-	if s.rewrite {
-		s.Require().NotEqual(inputs[0].GetID(), outputs[0].GetID())
-	} else {
-		s.Require().Equal(inputs[0].GetID(), outputs[0].GetID())
-		for object, fields := range oldColumns {
-			s.Require().Equal(fields, columns[object], "append must retain old column groups")
+	s.Require().True(visible[newField], "backfill did not materialize the new column")
+	s.Require().Equal(!s.dropField, visible[oldField])
+	for object, fields := range oldColumns {
+		if !s.dropField || !slices.Contains(fields, oldField) {
+			s.Require().Equal(fields, columns[object], "unchanged file %s", object)
+			continue
+		}
+		survivors := slices.DeleteFunc(slices.Clone(fields), func(field string) bool { return field == oldField })
+		for _, field := range survivors {
+			s.Require().True(visible[field], "lost surviving column %s", field)
+		}
+		if s.rewrite || len(survivors) == 0 {
+			s.Require().NotContains(columns, object, "retired file %s", object)
+		} else {
+			s.Require().Equal(survivors, columns[object], "projected file %s", object)
 		}
 	}
 	s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "write_keyset")
-	if s.rewrite {
+	if s.dropField {
 		s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "read_keyset")
 	}
 	// Disable further schema work before proving the independent Stats entry.
 	s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.compaction.bumpSchemaVersion.enabled": "false"})
-	if !s.rewrite {
+	if !s.dropField {
 		s.Require().Nil(outputs[0].GetTextStatsLogs()[newFieldID])
 		nodeID = s.coldDataNode(s.fixture)
 		tasks := s.runPropagationStats(ctx, s.fixture, collectionID, nodeID, indexpb.StatsSubJob_TextIndexJob, s.faultStage == "text")
@@ -531,7 +548,7 @@ func (s *propagationSchemaSuite) TestBackfill() {
 	for id := range expected {
 		ids = append(ids, id)
 	}
-	if s.rewrite {
+	if s.dropField {
 		s.assertPropagationQuery(ctx, collection, "backfilled == 77", ids)
 	} else {
 		s.assertPropagationQuery(ctx, collection, `backfilled == "propagationtoken"`, ids)
