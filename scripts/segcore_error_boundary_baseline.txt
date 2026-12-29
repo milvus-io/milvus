@@ -15,8 +15,6 @@ knowhere	internal/core/src/common/Types.h
 knowhere	internal/core/src/common/TypeTraits.h
 knowhere	internal/core/src/common/Utils.h
 knowhere	internal/core/src/config/ConfigKnowhere.cpp
-knowhere	internal/core/src/exec/operator/IterativeElementFilterNode.cpp
-knowhere	internal/core/src/exec/operator/IterativeFilterNode.cpp
 knowhere	internal/core/src/exec/operator/RescoresNode.cpp
 knowhere	internal/core/src/exec/operator/search-groupby/StrictGroupFilteredSearch.cpp
 knowhere	internal/core/src/exec/operator/Utils.h

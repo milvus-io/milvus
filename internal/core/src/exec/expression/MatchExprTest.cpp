@@ -1717,41 +1717,36 @@ TEST_P(ElementFilterTTLTest, RetrieveFiltersRowsBeforeElements) {
 
 TEST_P(ElementFilterTTLTest, SearchFiltersRowsBeforeElements) {
     ScopedSchemaHandle handle(*schema_);
-    for (const std::string hints : {"", "iterative_filter"}) {
-        for (bool row_predicate : {false, true}) {
-            SCOPED_TRACE(hints + std::to_string(row_predicate));
-            auto bytes = handle.ParseSearch(
-                std::string(row_predicate ? "id != 1 && " : "") +
-                    "element_filter(struct_array, $[value] >= 0)",
-                "struct_array[vec]",
-                10,
-                knowhere::metric::L2,
-                "{}",
-                -1,
-                hints);
-            auto plan =
-                CreateSearchPlanByExpr(schema_, bytes.data(), bytes.size());
-            ASSERT_EQ(plan->plan_node_->search_info_.iterative_filter_execution,
-                      !hints.empty());
-            auto raw = CreatePlaceholderGroup(1, 4, 42, true);
-            auto placeholders =
-                ParsePlaceholderGroup(plan.get(), raw.SerializeAsString());
-            auto result = segment_->Search(plan.get(),
-                                           placeholders.get(),
-                                           MAX_TIMESTAMP,
-                                           folly::CancellationToken(),
-                                           0,
-                                           0,
-                                           kNow);
-            std::multiset<int64_t> rows;
-            for (auto row : result->seg_offsets_) {
-                if (row != INVALID_SEG_OFFSET)
-                    rows.insert(row);
-            }
-            EXPECT_EQ(rows,
-                      row_predicate ? (std::multiset<int64_t>{0, 3})
-                                    : (std::multiset<int64_t>{0, 1, 1, 3}));
+    for (bool row_predicate : {false, true}) {
+        SCOPED_TRACE(std::to_string(row_predicate));
+        auto bytes = handle.ParseSearch(
+            std::string(row_predicate ? "id != 1 && " : "") +
+                "element_filter(struct_array, $[value] >= 0)",
+            "struct_array[vec]",
+            10,
+            knowhere::metric::L2,
+            "{}",
+            -1,
+            "");
+        auto plan = CreateSearchPlanByExpr(schema_, bytes.data(), bytes.size());
+        auto raw = CreatePlaceholderGroup(1, 4, 42, true);
+        auto placeholders =
+            ParsePlaceholderGroup(plan.get(), raw.SerializeAsString());
+        auto result = segment_->Search(plan.get(),
+                                       placeholders.get(),
+                                       MAX_TIMESTAMP,
+                                       folly::CancellationToken(),
+                                       0,
+                                       0,
+                                       kNow);
+        std::multiset<int64_t> rows;
+        for (auto row : result->seg_offsets_) {
+            if (row != INVALID_SEG_OFFSET)
+                rows.insert(row);
         }
+        EXPECT_EQ(rows,
+                  row_predicate ? (std::multiset<int64_t>{0, 3})
+                                : (std::multiset<int64_t>{0, 1, 1, 3}));
     }
 }
 

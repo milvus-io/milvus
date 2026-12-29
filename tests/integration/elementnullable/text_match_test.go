@@ -197,23 +197,18 @@ func (s *ElementNullableSuite) TestArrayTextMatchLifecycle() {
 			}
 			require.ElementsMatch(t, want, got, tc.expr)
 
-			for _, hint := range []string{"", "iterative_filter"} {
-				var params []*commonpb.KeyValuePair
-				if hint != "" {
-					params = append(params, kv(common.HintsKey, hint))
-				}
-				if ignoreGrowing {
-					params = append(params, kv("ignore_growing", "true"))
-				}
-				request := vsSearchRequest(name, "reviews[vec]", tc.expr, true, vsLimit, nil, params...)
-				resp, err := s.Cluster.MilvusClient.Search(ctx, request)
-				require.NoError(t, merr.CheckRPCCall(resp, err), "%s hint=%q", tc.expr, hint)
-				var found []hit
-				for _, h := range vsHits(resp.GetResults()) {
-					found = append(found, hit{h.pk, h.offset})
-				}
-				require.ElementsMatch(t, want, found, "%s hint=%q", tc.expr, hint)
+			var params []*commonpb.KeyValuePair
+			if ignoreGrowing {
+				params = append(params, kv("ignore_growing", "true"))
 			}
+			request := vsSearchRequest(name, "reviews[vec]", tc.expr, true, vsLimit, nil, params...)
+			resp, err := s.Cluster.MilvusClient.Search(ctx, request)
+			require.NoError(t, merr.CheckRPCCall(resp, err), "%s", tc.expr)
+			var found []hit
+			for _, h := range vsHits(resp.GetResults()) {
+				found = append(found, hit{h.pk, h.offset})
+			}
+			require.ElementsMatch(t, want, found, "%s", tc.expr)
 		}
 	}
 	insert([]int64{1, 2, 3},

@@ -182,7 +182,6 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         query_context_->get_segment()->type() == SegmentType::Sealed &&
         placeholders->size() == 1 && !placeholders->front().element_level_ &&
         !schema->get_ttl_field_id().has_value() && supported_vec_type &&
-        !info.iterative_filter_execution &&
         !info.iterator_v2_info_.has_value() &&
         info.group_by_field_ids_.empty() && !info.materialized_view_involved &&
         filter_expr_ != nullptr;

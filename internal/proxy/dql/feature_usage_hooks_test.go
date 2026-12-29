@@ -45,7 +45,7 @@ func recordSearchRequestFeatures(req *milvuspb.SearchRequest) {
 
 func recordSearchInfoFeatures(isIterator, isRangeSearch bool, groupByFieldID int64, isIteratorV2 bool) {
 	hitViaSet(func(set *featureusage.FeatureSet) {
-		collectSearchInfoFeatures(isIterator, isRangeSearch, groupByFieldID, isIteratorV2, false, set)
+		collectSearchInfoFeatures(isIterator, isRangeSearch, groupByFieldID, isIteratorV2, set)
 	})
 }
 
@@ -291,7 +291,7 @@ func TestFeatureUsageHooks(t *testing.T) {
 		params := []*commonpb.KeyValuePair{
 			{Key: GroupSizeKey, Value: "3"},
 			{Key: OrderByFieldsKey, Value: "price:desc"},
-			{Key: "hints", Value: "iterative_filter"},
+			{Key: "hints", Value: "in_filter"},
 			{Key: AnalyzerKey, Value: "en"},
 			{Key: IgnoreGrowingKey, Value: "true"},
 		}
@@ -300,16 +300,43 @@ func TestFeatureUsageHooks(t *testing.T) {
 		assert.Equal(t, map[string]int64{"group_size": 1, "order_by_fields": 1}, delta(before, counterSnapshot()), "rank_params: grouping and ordering only")
 		before = counterSnapshot()
 		hitViaSet(func(set *featureusage.FeatureSet) { collectSearchParamKeyFeatures(params, scopeHybridSub, set) })
-		assert.Equal(t, map[string]int64{"hints=iterative_filter": 1, "analyzer_name": 1, "ignore_growing": 1}, delta(before, counterSnapshot()), "sub-request: per-ANN keys only")
+		assert.Equal(t, map[string]int64{"hints=in_filter": 1, "analyzer_name": 1, "ignore_growing": 1}, delta(before, counterSnapshot()), "sub-request: per-ANN keys only")
 	})
 
-	t.Run("search info: hints from the params JSON, range only outside an iterator", func(t *testing.T) {
+	t.Run("hints from top-level key and nested params JSON", func(t *testing.T) {
 		before := counterSnapshot()
-		hitViaSet(func(set *featureusage.FeatureSet) { collectSearchInfoFeatures(false, true, 0, false, true, set) })
-		assert.Equal(t, map[string]int64{"range_search": 1, "hints=iterative_filter": 1}, delta(before, counterSnapshot()))
+		recordSearchParamKeyFeatures([]*commonpb.KeyValuePair{{Key: "hints", Value: ""}})
+		hitViaSet(func(set *featureusage.FeatureSet) {
+			require.NoError(t, validateSearchHints(&planpb.QueryInfo{SearchParams: `{"ef": 64, "hints": ""}`}, set))
+		})
+		assert.Empty(t, delta(before, counterSnapshot()), "empty hints count nothing")
+
+		before = counterSnapshot()
+		hitViaSet(func(set *featureusage.FeatureSet) {
+			require.NoError(t, validateSearchHints(&planpb.QueryInfo{SearchParams: `{"ef": 64, "hints": "in_filter"}`}, set))
+		})
+		assert.Equal(t, map[string]int64{"hints=in_filter": 1}, delta(before, counterSnapshot()))
+
+		before = counterSnapshot()
+		hitViaSet(func(set *featureusage.FeatureSet) {
+			require.ErrorContains(t, validateSearchHints(&planpb.QueryInfo{SearchParams: `{"ef": 64, "hints": "iterative_filter"}`}, set), "hints: iterative_filter not supported")
+		})
+		assert.Equal(t, map[string]int64{"hints=_other": 1}, delta(before, counterSnapshot()))
+
+		before = counterSnapshot()
+		hitViaSet(func(set *featureusage.FeatureSet) {
+			require.ErrorContains(t, validateSearchHints(&planpb.QueryInfo{SearchParams: `{"ef": 64, "hints": 123}`}, set), "hints: 123 not supported")
+		})
+		assert.Equal(t, map[string]int64{"hints=_other": 1}, delta(before, counterSnapshot()))
+	})
+
+	t.Run("search info: range only outside an iterator", func(t *testing.T) {
+		before := counterSnapshot()
+		hitViaSet(func(set *featureusage.FeatureSet) { collectSearchInfoFeatures(false, true, 0, false, set) })
+		assert.Equal(t, map[string]int64{"range_search": 1}, delta(before, counterSnapshot()))
 		before = counterSnapshot()
 		// The v1 iterator sends radius on every page after the first.
-		hitViaSet(func(set *featureusage.FeatureSet) { collectSearchInfoFeatures(true, true, 0, false, false, set) })
+		hitViaSet(func(set *featureusage.FeatureSet) { collectSearchInfoFeatures(true, true, 0, false, set) })
 		assert.Equal(t, map[string]int64{"search_iterator=v1": 1}, delta(before, counterSnapshot()))
 	})
 
@@ -338,14 +365,14 @@ func TestFeatureUsageHooks(t *testing.T) {
 			{Key: GroupSizeKey, Value: "3"},
 			{Key: StrictGroupSize, Value: "true"},
 			{Key: RankGroupScorer, Value: "max"},
-			{Key: "hints", Value: "iterative_filter"},
+			{Key: "hints", Value: "custom_hint"},
 			{Key: AnalyzerKey, Value: "en"},
 			{Key: IgnoreGrowingKey, Value: "False"}, // pymilvus default: must not count
 			{Key: "topk", Value: "10"},
 		})
 		recordSearchParamKeyFeatures([]*commonpb.KeyValuePair{{Key: IgnoreGrowingKey, Value: "true"}})
 		assert.Equal(t, map[string]int64{
-			"group_size": 1, "strict_group_size": 1, "rank_group_scorer": 1, "hints=iterative_filter": 1, "analyzer_name": 1, "ignore_growing": 1,
+			"group_size": 1, "strict_group_size": 1, "rank_group_scorer": 1, "hints=_other": 1, "analyzer_name": 1, "ignore_growing": 1,
 		}, delta(before, counterSnapshot()))
 	})
 

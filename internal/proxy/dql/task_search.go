@@ -64,10 +64,9 @@ const (
 	// If the number of estimated search results exceeds this threshold,
 	// a second query request will be initiated to retrieve output fields data.
 	// In this case, the first search will not return any output field from QueryNodes.
-	requeryThreshold   = 0.5 * 1024 * 1024
-	radiusKey          = "radius"
-	rangeFilterKey     = "range_filter"
-	iterativeFilterKey = "iterative_filter"
+	requeryThreshold = 0.5 * 1024 * 1024
+	radiusKey        = "radius"
+	rangeFilterKey   = "range_filter"
 )
 
 // type requery func(span trace.Span, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, error)
@@ -1539,13 +1538,16 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 	collectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
 		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
-		searchInfo.iterativeFilter, t.featureSink())
+		t.featureSink())
 	collectSearchParamUnits(searchInfo.planInfo.GetSearchParams(), searchInfo.requestedLimit, t.unitSink())
 	// Only the sub-request's own keys here; PreExecute already scanned the
 	// request-level list. On the plain path params is that same list, so this
 	// would be a second scan of it for nothing.
 	if t.IsAdvanced {
 		collectSearchParamKeyFeatures(params, scopeHybridSub, t.featureSink())
+	}
+	if err := validateSearchHints(searchInfo.planInfo, t.featureSink()); err != nil {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
 	}
 	if searchInfo.collectionID > 0 && searchInfo.collectionID != t.GetCollectionID() {
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("collection id:%d in the request is not consistent to that in the search context,"+
