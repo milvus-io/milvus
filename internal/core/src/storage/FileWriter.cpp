@@ -25,6 +25,7 @@
 #include "common/FastMem.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/FileWriter.h"
@@ -46,7 +47,7 @@ WorkerPriority(io::Priority priority) {
                                          : proto::common::LoadPriority::HIGH;
 }
 
-// Submit the whole operation once. Rate waits suspend on the same executor.
+// Rate waits and cooperative yields resume on the selected executor.
 template <typename T>
 folly::coro::Task<T>
 RunOnWorker(io::Priority priority, folly::coro::Task<T> operation) {
@@ -388,11 +389,19 @@ folly::coro::Task<void>
 SequentialFileWriter::WriteBlocks(std::span<const char> input) {
     // Guard the whole append, including allocation of each coroutine frame.
     auto fail = folly::makeGuard([&] { FailAppend(); });
+    constexpr size_t kBlocksPerTurn = 256;
+    size_t blocks = 0;
     while (!input.empty()) {
         auto block = NextBlock(input);
         if (block.empty())
             break;
         co_await AppendBlock(block.data(), block.size());
+        // GCC can retain a native stack frame per ready await at -O0.
+        if (++blocks == kBlocksPerTurn && !input.empty()) {
+            blocks = 0;
+            co_await folly::coro::co_reschedule_on_current_executor;
+            CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+        }
     }
     fail.dismiss();
 }

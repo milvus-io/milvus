@@ -780,6 +780,28 @@ TEST_F(FileWriterTest, AsyncAppendsPreserveOrderAndTail) {
     }
 }
 
+TEST_F(FileWriterTest, LargeAppendBoundsStackWithSmallBlocks) {
+    LocalFileIOPool::GetInstance().Configure(1);
+    const std::string data(96 * 1024 * 1024, 's');
+    const auto path = (test_dir_ / "large_append").string();
+    for (bool async : {true, false}) {
+        SequentialFileWriter writer(path, io::Priority::HIGH, kBufferSize);
+        if (async) {
+            folly::coro::blockingWait(
+                writer.WriteAsync(data.data(), data.size()));
+        } else {
+            // Exercise the coroutine path without waiting between blocks.
+            constexpr int64_t rate = 128LL * 1024 * 1024 * 1000;
+            io::WriteRateLimiter::GetInstance().Configure(
+                1000, rate, rate, 1, 1, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            writer.Write(data.data(), data.size());
+        }
+        EXPECT_EQ(writer.Finish(), data.size());
+        EXPECT_EQ(std::filesystem::file_size(path), data.size());
+    }
+}
+
 TEST_F(FileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
     using folly::coro::blockingWait;
     LocalFileIOPool::GetInstance().Configure(2);
