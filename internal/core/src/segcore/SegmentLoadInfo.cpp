@@ -591,6 +591,11 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
         return true;
     };
 
+    const auto has_resident_column = [&](FieldId id) {
+        return fields_filled_with_default_.contains(id) ||
+               existing.stored_fields.contains(id) ||
+               existing.raw_ready_fields.contains(id);
+    };
     std::map<int64_t, int64_t> new_binlog_fields;
     for (int i = 0; i < new_info.GetBinlogPathCount(); i++) {
         auto& new_field_binlog = new_info.GetBinlogPath(i);
@@ -623,6 +628,9 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             // field groups (whose group id is not itself a map key) and
             // spuriously classifies unchanged groups as moved.
             auto iter = current_fields.find(child_id);
+            const bool was_in_current = iter != current_fields.end();
+            const bool had_resident_column =
+                !was_in_current && has_resident_column(child_field_id);
             // A binlog entry needs (re)loading when
             //   (a) the group this child belongs to differs between
             //       current and new,
@@ -631,9 +639,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             //   (c) the field previously relied on index raw data and no longer
             //       does (index dropped, replaced by non-raw, or joined by a
             //       second index).
-            bool group_mapping_differs =
-                iter == current_fields.end() ||
-                iter->second != new_field_binlog.fieldid();
+            const bool group_mapping_differs =
+                !was_in_current || iter->second != new_field_binlog.fieldid();
             const bool skipped_before =
                 IndexSkipsRawFieldData(child_field_id, old_fields);
             const bool skips_now =
@@ -641,7 +648,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             can_drop_vector_group = can_drop_vector_group && skips_now &&
                                     (*fields)[child_field_id].is_vector();
             gained_skippable_index |=
-                iter != current_fields.end() && !skipped_before && skips_now;
+                ((was_in_current && !skipped_before) || had_resident_column) &&
+                skips_now;
             const bool restore_raw =
                 !prefer_field_data && skipped_before && !skips_now;
             if (!group_mapping_differs && !group_files_changed &&
@@ -650,15 +658,23 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             }
             // Pre-existing children go to replace (to evict stale cached
             // columns); genuinely new children go to load.
-            if (current_fields.find(child_id) != current_fields.end() ||
-                fields_filled_with_default_.count(child_field_id) > 0 ||
-                existing.stored_fields.contains(child_field_id) ||
-                existing.raw_ready_fields.contains(child_field_id) ||
-                restore_raw) {
+            if (was_in_current || had_resident_column || restore_raw) {
                 ids_to_replace.emplace_back(child_id);
             } else {
                 ids_to_load.emplace_back(child_id);
             }
+        }
+        // Release resident columns only when the whole vector group can go.
+        if (can_drop_vector_group && gained_skippable_index) {
+            for (auto child_id : child_fields) {
+                const FieldId id(child_id);
+                if (new_info.HasFieldInSchema(id) &&
+                    (current_fields.contains(child_id) ||
+                     has_resident_column(id))) {
+                    diff.field_data_to_drop.insert(id);
+                }
+            }
+            continue;
         }
         if (!ids_to_load.empty()) {
             diff.binlogs_to_load.emplace_back(ids_to_load, new_field_binlog);
@@ -666,14 +682,6 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
         if (!ids_to_replace.empty()) {
             diff.binlogs_to_replace.emplace_back(ids_to_replace,
                                                  new_field_binlog);
-        }
-        // Release resident columns only when the whole vector group can go.
-        if (can_drop_vector_group && gained_skippable_index) {
-            for (auto child_id : child_fields) {
-                if (current_fields.contains(child_id)) {
-                    diff.field_data_to_drop.emplace(child_id);
-                }
-            }
         }
     }
 
@@ -1053,8 +1061,10 @@ SegmentLoadInfo::GetDefaultFilledFieldsForNewInfo(
         return {};
     }
 
-    // A scalar index with raw data leaves the default column resident.
-    // Keep its marker until a binlog or manifest column replaces it.
+    // On reopen, carry a default-filled column's marker only while that
+    // column stays in runtime->fields. A raw scalar index leaves it resident.
+    // Clear the marker when a binlog or manifest group replaces it or lets
+    // a vector index drop it, or when the field leaves the schema.
     auto new_info_fields = new_info.CollectRowColumnFields();
     std::set<FieldId> fields;
     for (const auto& field_id : fields_filled_with_default_) {

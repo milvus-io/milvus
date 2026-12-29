@@ -42,6 +42,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -80,6 +81,7 @@
 #include "common/TypesPlanPb.h"
 #include "common/TypesArrow.h"
 #include "common/Utils.h"
+#include "common/ValidityView.h"
 #include "common/VirtualPK.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
@@ -1862,8 +1864,9 @@ namespace {
 void
 AddBackfillSortIndex(proto::segcore::SegmentLoadInfo& info,
                      FieldId field,
-                     const std::vector<int64_t>& values) {
-    const index::ScalarBuildBatch<int64_t> batch{values, {}};
+                     const std::vector<int64_t>& values,
+                     ValidityView validity = {}) {
+    const index::ScalarBuildBatch<int64_t> batch{values, validity};
     const Config params{{"field_type", DataType::INT64},
                         {"value_type", DataType::INT64},
                         {"nested", false},
@@ -1913,7 +1916,181 @@ AddBackfillSortIndex(proto::segcore::SegmentLoadInfo& info,
     }
 }
 
+// Read the physical column directly so the index cannot mask a stale default.
+void
+ExpectBackfillColumn(ChunkedSegmentSealedImpl& sealed,
+                     FieldId field,
+                     const std::vector<int64_t>& expected,
+                     bool filled,
+                     ValidityView validity = {}) {
+    auto state = sealed.TestGetPublishedStateSnapshot();
+    EXPECT_EQ(state->load_info->IsFieldFilledWithDefault(field), filled);
+    ASSERT_TRUE(state->runtime->fields.contains(field));
+    auto take = state->runtime->fields.at(field)->Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::Range(0, expected.size()),
+            ColumnInterface::TargetType::Int64});
+    ASSERT_NE(take, nullptr);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto item = take->Get<int64_t>(i);
+        const bool valid = !validity || validity[i];
+        EXPECT_EQ(item.is_valid, valid);
+        if (valid) {
+            EXPECT_EQ(item.value, expected[i]);
+        } else {
+            EXPECT_FALSE(item.value.has_value());
+        }
+    }
+}
+
 }  // namespace
+
+TEST(ChunkedSegmentSealedStorageV2, RawIndexSkipsOnlyUnneededBinlogActions) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto field = schema->AddDebugField("added", DataType::INT64, true);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(STORAGE_V2);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(1);
+    group->add_child_fields(field.get());
+    group->add_binlogs()->set_log_path("/backfill");
+    SegmentLoadInfo target(info, schema);
+    ChunkedSegmentSealedImpl sealed(schema, nullptr, config, 3293);
+    LoadDiffInputState existing;
+    existing.ready_index_raw_data.emplace(field, true);
+    LoadDiff diff;
+    diff.binlogs_to_replace.emplace_back(std::vector<FieldId>{field}, *group);
+    auto prepare = [&] {
+        return sealed.TestPrepareLoadActions(target, diff, schema, existing);
+    };
+    EXPECT_TRUE(prepare().binlogs_to_replace.empty());
+    existing.raw_ready_fields.insert(field);
+    EXPECT_EQ(prepare().binlogs_to_replace.size(), 1u);
+    existing.raw_ready_fields.clear();
+    existing.stored_fields.insert(field);
+    EXPECT_EQ(prepare().binlogs_to_replace.size(), 1u);
+    diff.field_data_to_drop.insert(field);
+    EXPECT_TRUE(prepare().binlogs_to_replace.empty());
+    diff.field_data_to_drop.clear();
+    diff.binlogs_to_load.swap(diff.binlogs_to_replace);
+    EXPECT_TRUE(prepare().binlogs_to_load.empty());
+}
+
+TEST(ChunkedSegmentSealedStorageV2,
+     PreparedBinlogBackfillReplacesIndexedDefault) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(0);
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(1);
+    DefaultValueType default_value;
+    default_value.set_long_data(7);
+    const auto added = evolved->AddDebugFieldWithDefaultValue(
+        "added", DataType::INT64, default_value);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        evolved, LoadScope::FromLegacySchema(*evolved));
+
+    // Write the PK and timestamp separately from the nullable backfill group.
+    auto fs = GetDefaultArrowFileSystem();
+    const auto root = UniqueManifestTestPath("prepared_binlog_backfill");
+    StorageV2TempDirGuard dir_guard(fs, root);
+    ASSERT_TRUE(fs->CreateDir(root).ok());
+    std::vector<std::string> paths{root + "/1.parquet", root + "/2.parquet"};
+    std::vector<std::vector<int>> groups{{0, 1}, {2}};
+    auto storage_config = milvus_storage::StorageConfig();
+    auto arrow_schema = evolved->ConvertToArrowSchema();
+    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+                      fs, paths, arrow_schema, storage_config, groups)
+                      .ValueOrDie();
+    const std::vector<int64_t> values{31, 0, 23, 44};
+    const bool valid[] = {true, false, true, true};
+    const auto validity = ValidityView::FromExpanded(valid);
+    arrow::Int64Builder ids;
+    arrow::Int64Builder backfill;
+    ASSERT_TRUE(ids.AppendValues({1, 2, 3, 4}).ok());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto status =
+            valid[i] ? backfill.Append(values[i]) : backfill.AppendNull();
+        ASSERT_TRUE(status.ok());
+    }
+    auto rows = ids.Finish().ValueOrDie();
+    auto batch =
+        arrow::RecordBatch::Make(arrow_schema,
+                                 values.size(),
+                                 {rows, rows, backfill.Finish().ValueOrDie()});
+    ASSERT_TRUE(writer->Write(batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3292);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_storageversion(STORAGE_V2);
+    info.set_num_of_rows(values.size());
+    auto add_group = [&](int group_id,
+                         std::initializer_list<FieldId> children) {
+        auto* group = info.add_binlog_paths();
+        group->set_fieldid(group_id);
+        for (const auto child : children) {
+            group->add_child_fields(child.get());
+        }
+        auto* log = group->add_binlogs();
+        log->set_log_path(paths[group_id]);
+        log->set_entries_num(values.size());
+        log->set_memory_size(values.size() * children.size() * sizeof(int64_t));
+    };
+    add_group(0, {pk, TimestampFieldID});
+    ChunkedSegmentSealedImpl sealed(schema, nullptr, config, info.segmentid());
+    sealed.SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed.PrepareLoadPlan(&ctx);
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed.HasFieldData(pk));
+
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    const std::vector<int64_t> defaults(values.size(), 7);
+    ExpectBackfillColumn(sealed, added, defaults, true);
+
+    AddBackfillSortIndex(info, added, values, validity);
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_TRUE(plan->diff.indexes_to_load.contains(added));
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed.IndexHasRawData(added));
+    ExpectBackfillColumn(sealed, added, defaults, true);
+
+    add_group(1, {added});
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    EXPECT_TRUE(plan->diff.binlogs_to_load.empty());
+    EXPECT_TRUE(plan->diff.field_data_to_drop.empty());
+    ASSERT_EQ(plan->diff.binlogs_to_replace.size(), 1u);
+    EXPECT_EQ(plan->diff.binlogs_to_replace.front().first,
+              std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    EXPECT_TRUE(sealed.IndexHasRawData(added));
+    ExpectBackfillColumn(sealed, added, values, false, validity);
+}
 
 TEST_P(TestLazyManifest, PreparedBackfillReplacesDefaultAfterScalarIndex) {
     auto& config = SegcoreConfig::default_config();
@@ -1946,37 +2123,18 @@ TEST_P(TestLazyManifest, PreparedBackfillReplacesDefaultAfterScalarIndex) {
         "added", DataType::INT64, default_value);
     auto layout = std::make_shared<const SealedFieldLayout>(
         evolved, LoadScope::FromLegacySchema(*evolved));
-    // Read the physical column directly so the index cannot mask a stale default.
-    auto check_column = [&](const std::vector<int64_t>& expected, bool filled) {
-        auto state = sealed->TestGetPublishedStateSnapshot();
-        EXPECT_EQ(state->load_info->IsFieldFilledWithDefault(added), filled);
-        ASSERT_TRUE(state->runtime->fields.contains(added));
-        std::vector<int64_t> offsets(expected.size());
-        std::iota(offsets.begin(), offsets.end(), 0);
-        auto take = state->runtime->fields.at(added)->Take(
-            &ctx,
-            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
-                                             offsets.data(), offsets.size()),
-                                         ColumnInterface::TargetType::Int64});
-        ASSERT_NE(take, nullptr);
-        for (size_t i = 0; i < expected.size(); ++i) {
-            const auto item = take->Get<int64_t>(i);
-            ASSERT_TRUE(item.is_valid);
-            EXPECT_EQ(item.value, expected[i]);
-        }
-    };
     plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
     ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{added});
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     const std::vector<int64_t> defaults(values.size(), 7);
-    check_column(defaults, true);
+    ExpectBackfillColumn(*sealed, added, defaults, true);
 
     AddBackfillSortIndex(info, added, values);
     plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
     ASSERT_TRUE(plan->diff.indexes_to_load.contains(added));
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     ASSERT_TRUE(sealed->IndexHasRawData(added));
-    check_column(defaults, true);
+    ExpectBackfillColumn(*sealed, added, defaults, true);
 
     // Commit just the new group, retaining every file from the first revision.
     auto extra = std::make_shared<Schema>();
@@ -2011,7 +2169,7 @@ TEST_P(TestLazyManifest, PreparedBackfillReplacesDefaultAfterScalarIndex) {
     EXPECT_EQ(plan->diff.column_groups_to_lazyreplace.size(), 1u);
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     EXPECT_TRUE(sealed->IndexHasRawData(added));
-    check_column(values, false);
+    ExpectBackfillColumn(*sealed, added, values, false);
 }
 
 TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {

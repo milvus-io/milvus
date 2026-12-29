@@ -4816,6 +4816,62 @@ TEST_F(SegmentLoadInfoTest, ResidentColumnsWithoutDefaultMarkersAreReplaced) {
     }
 }
 
+TEST_F(SegmentLoadInfoTest, RawVectorIndexDropsDefaultOnBinlogBackfill) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 128, knowhere::metric::L2, true);
+    const auto fields = LoadFieldsFor(schema);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(STORAGE_V2);
+    info.set_num_of_rows(1000);
+    auto* base = info.add_binlog_paths();
+    base->set_fieldid(0);
+    base->add_child_fields(pk.get());
+    base->add_binlogs()->set_log_path("/pk");
+    SegmentLoadInfo current(info, fields);
+    current.SetFieldFilledWithDefault(vec);
+
+    auto* idx = info.add_index_infos();
+    idx->set_fieldid(vec.get());
+    idx->set_indexid(6001);
+    idx->add_index_file_paths("/idx/vec");
+    auto* type = idx->add_index_params();
+    type->set_key("index_type");
+    type->set_value(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    SegmentLoadInfo indexed(info, fields);
+    ASSERT_TRUE(indexed.FieldIndexHasRawData(vec));
+    const auto add = current.ComputeDiff(indexed, fields);
+    ASSERT_TRUE(add.indexes_to_load.contains(vec));
+    EXPECT_TRUE(add.field_data_to_drop.empty());
+    indexed.SetFieldsFilledWithDefault(
+        current.GetDefaultFilledFieldsForNewInfo(indexed));
+    ASSERT_TRUE(indexed.IsFieldFilledWithDefault(vec));
+
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(1);
+    group->add_child_fields(vec.get());
+    group->add_binlogs()->set_log_path("/backfill");
+    SegmentLoadInfo backfilled(info, fields);
+    for (bool index_first : {false, true}) {
+        SCOPED_TRACE(index_first);
+        auto& before = index_first ? indexed : current;
+        const auto diff = before.ComputeDiff(backfilled, fields);
+        EXPECT_EQ(diff.indexes_to_load.contains(vec), !index_first);
+        EXPECT_TRUE(diff.field_data_to_drop.contains(vec));
+        EXPECT_TRUE(diff.binlogs_to_load.empty());
+        EXPECT_TRUE(diff.binlogs_to_replace.empty());
+        EXPECT_TRUE(
+            before.GetDefaultFilledFieldsForNewInfo(backfilled).empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, RawVectorIndexDropsDefaultOnManifestBackfill) {
     auto& config = SegcoreConfig::default_config();
     const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
