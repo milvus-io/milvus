@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -88,10 +89,14 @@ class WriteRateLimiter {
               int32_t low_priority_ratio) {
         ValidateConfig(refill_period_us, avg_bps, max_burst_bps);
         refill_period_us = std::max<int64_t>(1000, refill_period_us);
-        const auto refill_bytes =
-            std::max<int64_t>(1, avg_bps * refill_period_us / 1000000);
-        const auto expire_periods = std::max<int64_t>(
-            1, max_burst_bps * refill_period_us / 1000000 / refill_bytes);
+        const auto per_period = [refill_period_us](int64_t rate) {
+            const auto bytes =
+                static_cast<__int128>(rate) * refill_period_us / 1000000;
+            return static_cast<int64_t>(std::clamp<__int128>(
+                bytes, 1, std::numeric_limits<int64_t>::max()));
+        };
+        const auto refill_bytes = per_period(avg_bps);
+        const auto expire_periods = per_period(max_burst_bps) / refill_bytes;
         const std::array<int32_t, 3> ratios = {
             high_priority_ratio, middle_priority_ratio, low_priority_ratio};
 
@@ -106,7 +111,9 @@ class WriteRateLimiter {
         refill_period_us_ = refill_period_us;
         refill_bytes_per_period_ = refill_bytes;
         expire_periods_ = expire_periods;
+        capacity_ = refill_bytes * expire_periods;
         available_bytes_ = 0;
+        advance_bytes_ = 0;
         last_refill_time_ = std::chrono::steady_clock::now();
         for (size_t i = 0; i < ratios.size(); ++i) {
             priority_ratio_[i].store(ratios[i], std::memory_order_relaxed);
@@ -132,57 +139,55 @@ class WriteRateLimiter {
             Priority priority = Priority::MIDDLE) {
         // Disabled priorities read no bucket state. Recheck under the lock
         // before consuming credit from a possibly reconfigured bucket.
-        const auto& ratio = priority_ratio_[static_cast<size_t>(priority)];
-        if (ratio.load(std::memory_order_relaxed) <= 0) {
+        const auto& configured_ratio =
+            priority_ratio_[static_cast<size_t>(priority)];
+        if (configured_ratio.load(std::memory_order_relaxed) <= 0) {
             return bytes;
         }
 
         std::lock_guard lock(mutex_);
-        const auto amplification_ratio = ratio.load(std::memory_order_relaxed);
+        const auto amplification_ratio =
+            configured_ratio.load(std::memory_order_relaxed);
         if (amplification_ratio <= 0) {
             return bytes;
         }
 
-        // calculate the available bytes by delta periods
-        std::chrono::steady_clock::time_point now =
-            std::chrono::steady_clock::now();
-        // steady_clock is monotonic, so the time delta is always >= 0
-        auto delta_periods = static_cast<int>(
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 now - last_refill_time_)
-                .count() /
-            refill_period_us_);
-        // early return if the time delta is less than the refill period and
-        // the available bytes is less than the alignment bytes
-        if (delta_periods == 0 && available_bytes_ < alignment_bytes) {
-            return 0;
+                .count();
+        const uint64_t periods = elapsed / refill_period_us_;
+        const size_t ratio = amplification_ratio;
+        // Buffered refills must preserve enough room for the largest aligned
+        // charge seen since Configure, even with a smaller burst setting.
+        capacity_ =
+            std::max(capacity_,
+                     alignment_bytes / ratio + (alignment_bytes % ratio != 0));
+        if (periods > 0) {
+            const size_t refill = refill_bytes_per_period_;
+            const size_t needed = capacity_ + advance_bytes_;
+            // Cap elapsed credit before multiplication, including after a long idle.
+            const auto credit =
+                periods > needed / refill ? needed : periods * refill;
+            const auto repayment = std::min(credit, advance_bytes_);
+            advance_bytes_ -= repayment;
+            available_bytes_ =
+                std::min(capacity_, available_bytes_ + (credit - repayment));
+            last_refill_time_ +=
+                std::chrono::microseconds(periods * refill_period_us_);
         }
-        if (delta_periods > expire_periods_) {
-            available_bytes_ += expire_periods_ * refill_bytes_per_period_;
-        } else {
-            available_bytes_ += delta_periods * refill_bytes_per_period_;
-        }
-        // keep the available bytes in the range of [0, refill_bytes_per_period_ *
-        // expire_periods_]
-        available_bytes_ = std::min(
-            available_bytes_,
-            static_cast<size_t>(refill_bytes_per_period_ * expire_periods_));
-
-        // calculate the allowed bytes with amplification ratio
-        auto ret = std::min(bytes, available_bytes_ * amplification_ratio);
-        // align the allowed bytes to the alignment bytes
-        ret = (ret / alignment_bytes) * alignment_bytes;
-        // update available_bytes_ by removing the amplification ratio, the updated
-        // value is always >= 0
-        available_bytes_ -= ret / amplification_ratio;
-
-        // update the last refill time only if delta_periods > 0
-        if (delta_periods > 0) {
-            last_refill_time_ = now;
-        }
-
+        auto ret =
+            available_bytes_ > bytes / ratio ? bytes : available_bytes_ * ratio;
+        ret -= ret % alignment_bytes;
+        available_bytes_ -= ret / ratio + (ret % ratio != 0);
         return ret;
     }
+
+    // After repeated misses, borrow one refill or one aligned block.
+    // All limited priorities repay the same outstanding advance.
+    size_t
+    TryAdvance(size_t bytes, size_t alignment, Priority priority);
 
     size_t
     GetRateLimitPeriod() const {
@@ -208,6 +213,8 @@ class WriteRateLimiter {
     std::chrono::steady_clock::time_point last_refill_time_ =
         std::chrono::steady_clock::now();
     size_t available_bytes_ = 0;
+    size_t capacity_ = refill_bytes_per_period_ * expire_periods_;
+    size_t advance_bytes_ = 0;
     std::array<std::atomic<int32_t>, 3> priority_ratio_ = {-1, -1, -1};
     mutable std::mutex mutex_;
 };

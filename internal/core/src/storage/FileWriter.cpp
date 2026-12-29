@@ -74,9 +74,12 @@ PositionedWriteWithRateLimit(int fd,
             ++empty_loops;
             if (empty_loops > FileWriter::MAX_EMPTY_LOOPS ||
                 total_wait_us > FileWriter::MAX_WAIT_US) {
-                allowed_bytes = bytes_to_write;
+                allowed_bytes = rate_limiter.TryAdvance(
+                    bytes_to_write, alignment_bytes, priority);
                 empty_loops = 0;
                 total_wait_us = 0;
+                if (!allowed_bytes)
+                    continue;
             } else {
                 int64_t wait_us = (1 << (empty_loops / 10)) *
                                   rate_limiter.GetRateLimitPeriod();
@@ -103,6 +106,29 @@ RoundUpToAlignment(size_t size) {
 }
 
 }  // namespace
+
+size_t
+io::WriteRateLimiter::TryAdvance(size_t bytes,
+                                 size_t alignment,
+                                 Priority priority) {
+    std::lock_guard lock(mutex_);
+    const auto ratio = priority_ratio_[static_cast<int>(priority)].load(
+        std::memory_order_relaxed);
+    if (ratio <= 0)
+        return bytes;
+    if (advance_bytes_ != 0)
+        return 0;
+    // Borrow at most one refill, or one aligned block if a refill is smaller.
+    const size_t refill = refill_bytes_per_period_;
+    const auto limit =
+        std::max(alignment, refill > bytes / ratio ? bytes : refill * ratio);
+    const auto grant = std::min(bytes, limit) / alignment * alignment;
+    const auto charge = grant / ratio + (grant % ratio != 0);
+    const auto paid = std::min(available_bytes_, charge);
+    available_bytes_ -= paid;
+    advance_bytes_ = charge - paid;
+    return grant;
+}
 
 FileWriter::FileWriter(std::string filename,
                        io::Priority priority,

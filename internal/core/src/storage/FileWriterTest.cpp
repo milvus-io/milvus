@@ -866,6 +866,23 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
     EXPECT_EQ(read_data, data);
 }
 
+TEST_F(FileWriterTest, DirectWritesCanAccumulateOneAlignedBlock) {
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    // A 1 KiB burst used to prevent a 4 KiB write from ever getting credit.
+    limiter.Configure(1000, 1024000, 1024000, 1, 1, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    EXPECT_EQ(limiter.Acquire(8192, 4096), 4096);
+}
+
+TEST_F(FileWriterTest, ExcessWaitersShareOneAdvance) {
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    limiter.Configure(60000000, 1024, 1024, 1, 1, 1);
+    EXPECT_EQ(limiter.TryAdvance(1 << 20, 4096, io::Priority::LOW), 60 * 1024);
+    limiter.Configure(60000000, 1024, 1024, 1, 1, 1);
+    EXPECT_EQ(limiter.TryAdvance(4096, 4096, io::Priority::HIGH), 0);
+    EXPECT_EQ(limiter.Acquire(4096, 4096), 0);
+}
+
 // Test rate limiter basic behavior: alignment and refill period
 TEST_F(FileWriterTest, RateLimiterAlignmentAndPeriods) {
     using milvus::storage::io::Priority;
