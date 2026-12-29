@@ -37,7 +37,6 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                          const storage::FileManagerContext& context,
                          storage::ArtifactStorageNamespace storage_namespace,
                          bool use_async_load,
-                         proto::common::LoadPriority priority,
                          LoadSchedulingPriority runtime_priority,
                          folly::CancellationToken token) {
     storage::ThrowIfCancelled(token, "inspect packed index metadata");
@@ -49,8 +48,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
     folly::Try<std::shared_ptr<InputStream>> opened;
     int64_t sync_size = 0;
     if (use_async_load) {
-        auto metadata_lease =
-            co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
+        auto metadata_lease = co_await storage::AcquireMetadataLoadSlotAsync(
+            runtime_priority, token);
         storage::ThrowIfCancelled(token, "open packed index metadata");
         opened =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
@@ -59,8 +58,9 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
     } else {
         auto open =
             folly::via(
-                storage::BindLoadWorker(milvus::PriorityForLoad(priority),
-                                        runtime_priority),
+                storage::BindLoadWorker(
+                    milvus::PriorityForLoad(runtime_priority),
+                    runtime_priority),
                 [&] {
                     storage::ThrowIfCancelled(token, "open packed index");
                     auto input =
@@ -87,6 +87,9 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }
+    const auto priority = runtime_priority == LoadSchedulingPriority::Low
+                              ? proto::common::LoadPriority::LOW
+                              : proto::common::LoadPriority::HIGH;
     auto reader = co_await storage::AsyncIndexEntryReader::Open(
         std::move(input), context.fieldDataMeta.collection_id, priority, token);
     co_return PackedIndexSource{
@@ -102,13 +105,11 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
                        milvus::OpContext* op_ctx) {
     const bool use_async = context.use_async_load.value_or(
         milvus::storage::LoadAsyncReadEnabled());
-    const auto priority = milvus::ResolveLoadPriority(op_ctx);
     auto task = InspectPackedScalarIndex(
         files,
         context,
         storage_namespace,
         use_async,
-        priority,
         cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx),
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
     return use_async

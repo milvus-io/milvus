@@ -227,6 +227,9 @@ Prepare(Groups& groups,
                         error);
                     break;
                 }
+                if (gate) {
+                    gate(detail::SetupStage::RetryRemoval);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }

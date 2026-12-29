@@ -114,16 +114,22 @@ TEST(LoadCPUQoSTest, Placement) {
         ASSERT_GE(fd, 0);
         auto close_fd = folly::makeGuard([fd] { close(fd); });
         std::promise<void> resume;
+        std::promise<void> release_retry;
+        const bool busy = !early && !reused;
         using Stage = detail::SetupStage;
         const auto stop = early ? Stage::BeforeChanges : Stage::InChild;
         auto last = std::make_shared<std::atomic<int>>(-1);
         EXPECT_FALSE(detail::EnableWithProbeGate(
             std::string("cpu.weight=") + requested,
-            [last, stop, wait = resume.get_future().share()](
-                Stage stage) noexcept {
+            [last,
+             stop,
+             wait = resume.get_future().share(),
+             retry = release_retry.get_future().share()](Stage stage) noexcept {
                 last->store(static_cast<int>(stage));
                 if (stage == stop) {
                     wait.wait();
+                } else if (stage == Stage::RetryRemoval) {
+                    retry.wait();
                 }
             }));
         EXPECT_EQ(last->load(), static_cast<int>(stop));
@@ -138,7 +144,27 @@ TEST(LoadCPUQoSTest, Placement) {
             EXPECT_TRUE(std::ifstream(leaf + "/cgroup.threads") >> tid);
             EXPECT_NE(read_weight(), requested);
         }
+        // Hold the newly created child busy after the probe exits. The
+        // supervisor must keep its lock across the failed rmdir and retry.
+        if (busy) {
+            EXPECT_TRUE(std::ofstream(leaf + "/cgroup.threads")
+                        << "0" << std::flush);
+        }
         resume.set_value();
+        if (busy) {
+            const auto limit =
+                std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (last->load() != static_cast<int>(Stage::RetryRemoval) &&
+                   std::chrono::steady_clock::now() < limit) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXPECT_EQ(last->load(), static_cast<int>(Stage::RetryRemoval));
+            EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
+            EXPECT_EQ(errno, EWOULDBLOCK);
+            EXPECT_TRUE(std::ofstream(root + "/cgroup.threads")
+                        << "0" << std::flush);
+        }
+        release_retry.set_value();
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -147,7 +173,8 @@ TEST(LoadCPUQoSTest, Placement) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_EQ(std::filesystem::exists(leaf), reused);
-        EXPECT_EQ(last->load(), static_cast<int>(stop));
+        EXPECT_EQ(last->load(),
+                  static_cast<int>(busy ? Stage::RetryRemoval : stop));
         if (reused) {
             EXPECT_EQ(read_weight(), previous);
         }

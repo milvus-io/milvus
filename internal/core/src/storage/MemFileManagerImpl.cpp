@@ -47,7 +47,8 @@
 #include "storage/LegacyIndexFileIO.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadScheduling.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/ForegroundReadWindow.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 
@@ -156,15 +157,18 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         co_await folly::coro::co_current_cancellation_token;
     token = folly::cancellation_token_merge(token, caller_token);
     std::map<std::string, std::unique_ptr<DataCodec>> result;
-    auto parallel_degree =
+    const auto parallel_degree =
         std::max<size_t>(1,
                          DEFAULT_FIELD_MAX_MEMORY_LIMIT /
                              std::max<int64_t>(1, FILE_SLICE_SIZE.load()));
-    if (scheduling_priority == LoadSchedulingPriority::Urgent &&
-        LoadCPUQoSEnabled()) {
-        parallel_degree = std::min(
-            parallel_degree, std::max<size_t>(1, GetQueryReadWorkerLimit()));
-    }
+    ForegroundReadWindow window(scheduling_priority);
+    auto read_foreground = [&](size_t index,
+                               ForegroundReadWindow::Permit permit)
+        -> folly::coro::Task<std::unique_ptr<DataCodec>> {
+        auto release = std::move(permit).Start();
+        co_return co_await ReadLegacyIndexFileAsync(
+            *rcm_, files[index], priority, token);
+    };
     auto worker = BindLoadWorker(PriorityForLoad(scheduling_priority),
                                  scheduling_priority);
     for (size_t begin = 0; begin < files.size();) {
@@ -174,11 +178,17 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         std::exception_ptr error;
         try {
             for (size_t i = 0; i < count; ++i) {
+                if (window.Enabled() && !(co_await window.Acquire())) {
+                    break;
+                }
+                ThrowIfCancelled(token, "legacy index download");
+                auto read =
+                    window.Enabled()
+                        ? read_foreground(begin + i, window.TakePermit())
+                        : ReadLegacyIndexFileAsync(
+                              *rcm_, files[begin + i], priority, token);
                 futures.push_back(
-                    folly::coro::co_withExecutor(
-                        worker.copy(),
-                        ReadLegacyIndexFileAsync(
-                            *rcm_, files[begin + i], priority, token))
+                    folly::coro::co_withExecutor(worker.copy(), std::move(read))
                         .start());
             }
         } catch (...) {
