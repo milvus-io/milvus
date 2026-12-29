@@ -1451,6 +1451,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
 
+    const auto& fields = schema->get_fields();
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
         CheckCancellation(
@@ -1467,9 +1468,6 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        // Get all row groups for each file
-        std::vector<std::vector<int64_t>> row_group_lists;
-        row_group_lists.reserve(insert_files.size());
         PreparedParquetFiles prepared_files;
         prepared_files.reserve(insert_files.size());
         for (const auto& file : insert_files) {
@@ -1487,15 +1485,11 @@ SegmentGrowingImpl::load_column_group_data_internal(
                     file,
                     result.status().ToString());
             }
-            auto prepared = std::move(result).ValueOrDie();
-            auto row_group_num = prepared->row_group_metadata().size();
-            std::vector<int64_t> all_row_groups(row_group_num);
-            std::iota(all_row_groups.begin(), all_row_groups.end(), 0);
-            row_group_lists.push_back(all_row_groups);
-            prepared_files.push_back(std::move(prepared));
+            prepared_files.push_back(std::move(result).ValueOrDie());
         }
 
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
+        std::mutex scratch_mutex;
         auto convert = [&](const arrow::Table& table, auto&& append) {
             size_t batch_num_rows = table.num_rows();
             for (int i = 0; i < table.schema()->num_fields(); ++i) {
@@ -1512,8 +1506,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                    ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
                                    ->data());
 
-                // Skip if field has been dropped from schema
-                if (!schema->has_field(FieldId(field_id))) {
+                const auto it = fields.find(FieldId(field_id));
+                if (it == fields.end()) {
                     LOG_INFO(
                         "growing segment skips dropped field {} in column "
                         "group",
@@ -1521,60 +1515,84 @@ SegmentGrowingImpl::load_column_group_data_internal(
                     continue;
                 }
 
-                for (auto& field : schema->get_fields()) {
-                    if (field.second.get_id().get() != field_id) {
-                        continue;
-                    }
-                    auto data_type = field.second.get_data_type();
-                    auto field_data = storage::CreateFieldData(
-                        data_type,
-                        field.second.get_element_type(),
-                        field.second.is_nullable(),
-                        IsVectorDataType(data_type) &&
-                                !IsSparseFloatVectorDataType(data_type)
-                            ? field.second.get_dim()
-                            : 1,
-                        batch_num_rows,
-                        field.second.is_native_list_array() &&
-                                data_type == DataType::ARRAY
-                            ? std::make_optional(
-                                  field.second.get_array_type_schema())
-                            : std::nullopt);
+                const auto& field = it->second;
+                auto data_type = field.get_data_type();
+                auto field_data = storage::CreateFieldData(
+                    data_type,
+                    field.get_element_type(),
+                    field.is_nullable(),
+                    IsVectorDataType(data_type) &&
+                            !IsSparseFloatVectorDataType(data_type)
+                        ? field.get_dim()
+                        : 1,
+                    batch_num_rows,
+                    field.is_native_list_array() && data_type == DataType::ARRAY
+                        ? std::make_optional(field.get_array_type_schema())
+                        : std::nullopt);
+                // Bound temporary decoded buffers to one column per group.
+                if (IsArrayDataType(data_type) ||
+                    IsGeometryDataType(data_type) ||
+                    IsSparseFloatVectorDataType(data_type) ||
+                    data_type == DataType::BOOL) {
+                    std::lock_guard lock(scratch_mutex);
                     field_data->FillFieldData(table.column(i));
-                    append(FieldId(field_id), std::move(field_data));
+                } else {
+                    field_data->FillFieldData(table.column(i));
                 }
+                append(it->first, std::move(field_data));
             }
         };
 
-        // Workers write disjoint slots. Publish fields only in sorted binlog order.
-        std::vector<std::vector<std::pair<FieldId, FieldDataPtr>>> by_file(
-            prepared_files.size());
-        auto consume = [&](size_t index, const arrow::Table& table) {
-            auto& values = by_file[index];
-            values.reserve(table.num_columns());
-            convert(table, [&](FieldId id, FieldDataPtr data) {
-                values.emplace_back(id, std::move(data));
-            });
-        };
         auto append = [&](FieldId id, FieldDataPtr data) {
             field_data_map[id].push_back(std::move(data));
         };
-        if (TryReadGrowingRowGroups(insert_files,
-                                    prepared_files,
-                                    infos.load_priority,
-                                    op_ctx,
-                                    consume)) {
-            for (auto& values : by_file) {
-                for (auto& [id, data] : values) {
+
+        // Keep only out-of-order results. Never wait for an earlier file under admission.
+        using Columns = std::vector<std::pair<FieldId, FieldDataPtr>>;
+        std::mutex merge_mutex;
+        size_t next = 0;
+        std::unordered_map<size_t, Columns> pending;
+        auto consume = [&](size_t index, const arrow::Table& table) {
+            Columns columns;
+            columns.reserve(table.num_columns());
+            convert(table, [&](FieldId id, FieldDataPtr data) {
+                columns.emplace_back(id, std::move(data));
+            });
+
+            std::lock_guard lock(merge_mutex);
+            if (index != next) {
+                pending.emplace(index, std::move(columns));
+                return;
+            }
+            for (;;) {
+                for (auto& [id, data] : columns) {
                     append(id, std::move(data));
                 }
+                auto it = pending.find(++next);
+                if (it == pending.end()) {
+                    break;
+                }
+                columns = std::move(it->second);
+                pending.erase(it);
             }
-        } else {
+        };
+        if (!TryReadGrowingRowGroups(insert_files,
+                                     prepared_files,
+                                     infos.load_priority,
+                                     op_ctx,
+                                     consume)) {
             auto column_group_info = FieldDataInfo(
                 column_group_id.get(), num_rows, "", false, infos.shard);
             column_group_info.arrow_reader_channel->set_capacity(
                 parallel_degree);
 
+            std::vector<std::vector<int64_t>> row_group_lists;
+            row_group_lists.reserve(prepared_files.size());
+            for (const auto& prepared : prepared_files) {
+                auto& groups = row_group_lists.emplace_back(
+                    prepared->row_group_metadata().size());
+                std::iota(groups.begin(), groups.end(), 0);
+            }
             // create parallel degree split strategy
             auto strategy =
                 std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
