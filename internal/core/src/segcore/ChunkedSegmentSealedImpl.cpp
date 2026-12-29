@@ -8962,11 +8962,13 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         auto engine_slot =
             milvus::cachinglayer::Manager::GetInstance()
                 .CreateCacheSlot<index::KnowhereEngine>(std::move(translator));
-        auto interim_index =
-            std::make_shared<index::VectorIndex>(std::move(engine_slot),
-                                                 value_type,
-                                                 interim_index_type,
-                                                 index_metric);
+        auto interim_index = std::make_shared<index::VectorIndex>(
+            std::move(engine_slot),
+            value_type,
+            interim_index_type,
+            index_metric,
+            std::nullopt,
+            [vec_data](OpContext* ctx) { vec_data->Prepare(ctx); });
         bool has_raw_data = false;
         if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
             has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(

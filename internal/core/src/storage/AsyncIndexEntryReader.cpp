@@ -571,9 +571,8 @@ TryReadContiguous(
     std::vector<uint8_t> buffer(bytes);
     folly::Executor::KeepAlive<> worker;
     if (!async_priority) {
-        worker = BindLoadWorker(
-            ThreadPools::GetExecutor(PriorityForLoad(admission_priority)),
-            admission_priority);
+        worker = BindLoadWorker(PriorityForLoad(admission_priority),
+                                admission_priority);
     }
     for (size_t i = 0; i < pieces.size();) {
         const auto& first = pieces[i++];

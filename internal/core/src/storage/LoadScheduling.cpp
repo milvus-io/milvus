@@ -645,15 +645,23 @@ MakeExecutor(Args&&... args) {
 }  // namespace
 
 folly::Executor::KeepAlive<>
-BindLoadWorker(folly::CPUThreadPoolExecutor& pool,
-               LoadSchedulingPriority priority) {
-    folly::Executor::KeepAlive<> executor = folly::getKeepAliveToken(&pool);
-    if (!LoadCPUQoSEnabled()) {
-        return executor;
+BindLoadWorker(ThreadPoolPriority fallback,
+               LoadSchedulingPriority priority,
+               size_t* concurrency) {
+    const bool enabled = LoadCPUQoSEnabled();
+    if (enabled && priority == LoadSchedulingPriority::Urgent) {
+        if (concurrency) {
+            *concurrency = GetQueryReadWorkerLimit();
+        }
+        return ResolveLoadExecutor(GetQueryReadExecutor(), priority);
     }
-    // A foreground read cannot wait for an idle worker to dequeue it.
-    if (priority == LoadSchedulingPriority::Urgent) {
-        executor = GetQueryReadExecutor();
+    auto& pool = ThreadPools::GetExecutor(fallback);
+    if (concurrency) {
+        *concurrency = pool.numThreads();
+    }
+    folly::Executor::KeepAlive<> executor = folly::getKeepAliveToken(&pool);
+    if (!enabled) {
+        return executor;
     }
     return ResolveLoadExecutor(std::move(executor), priority);
 }

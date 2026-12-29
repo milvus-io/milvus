@@ -24,6 +24,7 @@
 
 #include "folly/Executor.h"
 #include "storage/LoadPriority.h"
+#include "storage/ThreadPools.h"
 
 namespace milvus {
 struct OpContext;
@@ -54,8 +55,9 @@ CurrentLoadIsUrgent();
 // Preserve the runtime priority on direct HIGH/LOW submissions. Leave
 // the raw queue and its submission behavior unchanged when QoS is off.
 [[nodiscard]] folly::Executor::KeepAlive<>
-BindLoadWorker(folly::CPUThreadPoolExecutor& pool,
-               LoadSchedulingPriority priority);
+BindLoadWorker(ThreadPoolPriority fallback,
+               LoadSchedulingPriority priority,
+               size_t* concurrency = nullptr);
 
 // For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
 // Callers serialize resizes and handle disabling the pool separately.

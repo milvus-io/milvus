@@ -229,7 +229,7 @@ TEST(LoadCPUQoSTest, Placement) {
     for (auto priority : {HIGH, MIDDLE, LOW}) {
         auto& pool = ThreadPools::GetExecutor(priority);
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
-        auto bound = BindLoadWorker(pool, LoadSchedulingPriority::Urgent);
+        auto bound = BindLoadWorker(priority, LoadSchedulingPriority::Urgent);
         EXPECT_EQ(folly::via(bound.get(), &Membership).get(), parent);
         EXPECT_TRUE(folly::via(bound.get(), worker_name)
                         .get()

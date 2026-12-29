@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -50,7 +51,8 @@ class VectorIndex final : public IIndex,
                 DataType physical_type,
                 IndexType index_type,
                 MetricType metric,
-                std::optional<uint32_t> disk_ann_beamwidth = std::nullopt);
+                std::optional<uint32_t> disk_ann_beamwidth = std::nullopt,
+                std::function<void(OpContext*)> prepare_source = {});
     VectorIndex(uint32_t disk_ann_beamwidth, KnowhereEngine engine);
     VectorIndex(KnowhereEngine engine,
                 int64_t logical_count,
@@ -76,6 +78,7 @@ class VectorIndex final : public IIndex,
         DataType physical_type;
         IndexType index_type;
         MetricType metric;
+        std::function<void(OpContext*)> prepare_source;
     };
     // Keeps the exact engine cell alive through a reader or iterator.
     std::shared_ptr<const KnowhereEngine>

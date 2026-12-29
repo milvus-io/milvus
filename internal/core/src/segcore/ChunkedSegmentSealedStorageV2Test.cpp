@@ -993,6 +993,20 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
             ASSERT_NE(slot, nullptr);
             if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 EXPECT_FALSE(column->IsMaterialized());
+                folly::CancellationSource cancel;
+                cancel.requestCancellation();
+                OpContext cancelled(cancel.getToken());
+                cancelled.runtime_load_priority =
+                    LoadSchedulingPriority::Urgent;
+                try {
+                    (void)slot->CreateReader(&cancelled)->Count();
+                    FAIL() << "cancelled interim reader must not materialize "
+                              "the source";
+                } catch (const SegcoreError& err) {
+                    EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+                }
+                EXPECT_FALSE(column->IsMaterialized());
+                op_ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
             } else if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
                 EXPECT_TRUE(column->IsMaterialized());
             }

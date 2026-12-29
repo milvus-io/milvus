@@ -283,11 +283,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         AssertInfo(prepared_files.empty() ||
                        prepared_files.size() == remote_files.size(),
                    "[StorageV2] Prepared files must match remote files");
-        auto& pool =
-            ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
 
         auto worker = storage::BindLoadWorker(
-            pool,
+            milvus::PriorityForLoad(priority),
             cachinglayer::LoadAdmissionController::ResolvePriority(
                 op_ctx, ToLoadSchedulingPriority(priority)));
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
@@ -564,9 +562,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             op_ctx, ToLoadSchedulingPriority(priority));
     const auto sequence_id = op_ctx ? op_ctx->sequence_id : 0;
     // Only the worker pool is limited to two classes.
-    auto& pool =
-        ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
-    auto worker = storage::BindLoadWorker(pool, budget_priority);
+
+    auto worker = storage::BindLoadWorker(
+        milvus::PriorityForLoad(budget_priority), budget_priority);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());

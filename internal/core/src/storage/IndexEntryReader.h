@@ -242,8 +242,9 @@ class IndexEntryReader {
                          const EntryMeta& meta);
 
     // Submit download tasks for an entry to the futures vector (does not wait)
-    void
+    folly::coro::Task<void>
     SubmitEntryDownloadTasks(
+        const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryDownloadState& state,
         std::vector<folly::SemiFuture<folly::Unit>>& futures);
@@ -268,6 +269,7 @@ class IndexEntryReader {
 
     folly::coro::Task<void>
     SubmitEntryStreamDownloadTasks(
+        const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryStreamDownloadState& state,
         std::vector<folly::SemiFuture<folly::Unit>>& futures,

@@ -416,10 +416,11 @@ GroupChunkTranslator::get_cells_async(
     // Submit cell-batch loading tasks
     // Preserve file_idx while preparing only files touched by this operation.
     // Batch tasks share the contexts, but the translator never retains them.
-    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
+
     auto prepare =
         folly::via(
-            storage::BindLoadWorker(pool, *ctx->runtime_load_priority),
+            storage::BindLoadWorker(PriorityForLoad(priority),
+                                    *ctx->runtime_load_priority),
             [this, ctx, &cell_specs] {
                 PreparedParquetFiles prepared_files(insert_files_.size());
                 for (const auto& spec : cell_specs) {

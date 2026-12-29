@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -92,8 +93,13 @@ Write(const fs::path& path, std::string_view value) noexcept {
         return false;
     }
     const auto written = write(fd, value.data(), value.size());
+    const int error = written < 0 ? errno : EIO;
     close(fd);
-    return written == static_cast<ssize_t>(value.size());
+    if (written != static_cast<ssize_t>(value.size())) {
+        errno = error;
+        return false;
+    }
+    return true;
 }
 
 bool
@@ -193,18 +199,26 @@ Prepare(Groups& groups,
         return false;
     }
     auto unlock = folly::makeGuard([fd] { close(fd); });
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (finished.test() || flock(fd, LOCK_EX | LOCK_NB) != 0) {
         return false;
     }
     bool created = false;
     bool enabled_cpu = false;
     const auto control = root / "cgroup.subtree_control";
     auto rollback = folly::makeGuard([&] {
-        if (created) {
-            rmdir(load.c_str());
+        if (created && rmdir(load.c_str()) != 0) {
+            const auto error = errno;
+            LOG_WARN("Cannot remove load cgroup {} during rollback (errno {})",
+                     load.c_str(),
+                     error);
         }
-        if (enabled_cpu) {
-            Write(control, "-cpu");
+        if (enabled_cpu && !Write(control, "-cpu")) {
+            const auto error = errno;
+            LOG_WARN(
+                "Cannot disable CPU controller at {} during rollback (errno "
+                "{})",
+                control.c_str(),
+                error);
         }
     });
     // Never roll back a controller whose original state is unknown.
@@ -222,15 +236,27 @@ Prepare(Groups& groups,
             }
         }
     }
+    if (finished.test()) {
+        return false;
+    }
     if (create) {
         created = fs::create_directory(load);
         if (!created || !Write(load / "cgroup.type", "threaded")) {
             return false;
         }
     }
-    if (!HasToken(load / "cgroup.type", "threaded") ||
-        (fs::exists(load / "cgroup.freeze") &&
-         !HasToken(load / "cgroup.freeze", "0"))) {
+    if (!HasToken(load / "cgroup.type", "threaded")) {
+        // The parent lock cannot establish ownership of a pre-existing
+        // domain. Converting it to threaded mode is irreversible.
+        LOG_WARN(
+            "Cannot verify threaded cgroup at {}. Check cgroup.type and "
+            "permissions. If this is an empty domain left by an interrupted "
+            "Milvus startup, remove it before restarting QueryNode.",
+            load.string());
+        return false;
+    }
+    if (fs::exists(load / "cgroup.freeze") &&
+        !HasToken(load / "cgroup.freeze", "0")) {
         return false;
     }
     // Only reuse a leaf without any existing workers.
@@ -247,6 +273,9 @@ Prepare(Groups& groups,
         return false;
     }
     // A previous startup may have exited just after creating the leaf.
+    if (finished.test()) {
+        return false;
+    }
     if (enable_cpu) {
         enabled_cpu = Write(control, "+cpu");
         if (!enabled_cpu) {
@@ -255,9 +284,12 @@ Prepare(Groups& groups,
     }
     // The supervisor retains the lock and rollback guards until the
     // probe has exited, even if startup has already timed out.
+    if (finished.test()) {
+        return false;
+    }
     bool moved = false;
     std::thread probe([&] {
-        if (Move(groups.load_threads)) {
+        if (!finished.test() && Move(groups.load_threads)) {
             if (gate.valid()) {
                 gate.wait();
             }

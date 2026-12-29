@@ -59,8 +59,7 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
     } else {
         auto open =
             folly::via(
-                storage::BindLoadWorker(milvus::ThreadPools::GetExecutor(
-                                            milvus::PriorityForLoad(priority)),
+                storage::BindLoadWorker(milvus::PriorityForLoad(priority),
                                         runtime_priority),
                 [&] {
                     auto input =
