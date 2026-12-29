@@ -313,6 +313,7 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
                 return;
             }
             folly::EventBase::Options options;
+            options.setSkipTimeMeasurement(true);
             options.setBackendFactory([&io] { return std::move(io); });
             base = std::make_unique<folly::EventBase>(std::move(options));
             folly::EventBaseManager::get()->setEventBase(base.get(), false);
