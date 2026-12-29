@@ -136,9 +136,9 @@ class RecordingBuilder final : public inverted::Builder<Key> {
 };
 
 template <ScalarKey Key>
-inverted::Writer<Key>
+std::unique_ptr<InvertedIndexWriter<Key>>
 MakeWriter(const InvertedBuildConfig& config, RecordingState& state) {
-    return inverted::Writer<Key>(
+    return InvertedIndexWriter<Key>::Impl::Wrap(
         config, std::make_unique<RecordingBuilder<Key>>(config, state));
 }
 

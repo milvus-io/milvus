@@ -198,7 +198,8 @@ TEST(InvertedBackend, DirectoryCodecIsPendingInTheApplicationArchive) {
     ExpectNativeCode(
         folly::coro::blockingWait(Family::OpenAsync(dir, config, nullptr)),
         milvus::NotImplemented);
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     ExpectNativeCode(writer.WriteTo(*dir, nullptr), milvus::NotImplemented);
     EXPECT_TRUE(writer.IsUsable());

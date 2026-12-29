@@ -175,7 +175,8 @@ EmitPayload(const inverted::ComponentSink& sink) {
 
 TEST(Directory, SameBuildAndBackendAcrossLayouts) {
     auto state = StartRecording<int64_t>();
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     const IndexWriterBase& base = writer;
     state->emit = EmitPayload;
@@ -239,7 +240,8 @@ TEST(Directory, SameBuildAndBackendAcrossLayouts) {
 
 TEST(Directory, RejectsUnpublishableSetsAndProtectsTheFinishedBuild) {
     auto state = StartRecording<int64_t>();
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     Outputs empty;
     ExpectNativeCode(writer.WriteTo(empty, nullptr), milvus::UnexpectedError);
@@ -292,7 +294,8 @@ TEST(Directory, PreflightAndLookupFailures) {
         folly::coro::blockingWait(Family::OpenAsync(dir, config, &ctx)),
         milvus::FollyCancel);
     Outputs output;
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, *state);
+    auto& writer = *writer_owner;
     EXPECT_FALSE(writer.WriteTo(output, nullptr));
     writer.Finish(nullptr).value();
     ExpectNativeCode(writer.WriteTo(output, &ctx), milvus::FollyCancel);

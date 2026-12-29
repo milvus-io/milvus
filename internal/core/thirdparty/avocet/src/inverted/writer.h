@@ -5,12 +5,14 @@
 
 #include <atomic>
 #include <memory>
+#include <utility>
 
+#include <folly/ScopeGuard.h>
+
+#include "avocet/cancellation.h"
 #include "avocet/inverted/backend.h"
-
-namespace avocet::internal {
-class RowValidity;
-}  // namespace avocet::internal
+#include "capture.h"
+#include "row_validity.h"
 
 namespace avocet::inverted {
 
@@ -20,52 +22,56 @@ AcceptsPositions(bool positioned) noexcept {
     return !positioned || std::same_as<Key, Utf8>;
 }
 
-template <ScalarKey Key>
-class BuildSerializer;
+}  // namespace avocet::inverted
+
+namespace avocet {
 
 template <ScalarKey Key>
-class Writer final : public InvertedIndexWriter<Key> {
- public:
-    Writer(const InvertedBuildConfig& config,
-           std::unique_ptr<Builder<Key>> builder);
-    ~Writer() override;
+struct InvertedIndexWriter<Key>::Impl {
+    Impl(const Config& config, std::unique_ptr<inverted::Builder<Key>> builder);
 
-    bool
-    IsUsable() const noexcept override {
-        return builder_ || built_;
+    [[nodiscard]] static std::unique_ptr<InvertedIndexWriter>
+    Wrap(const Config& config,
+         std::unique_ptr<inverted::Builder<Key>> builder) {
+        return std::unique_ptr<InvertedIndexWriter>(new InvertedIndexWriter(
+            std::make_unique<Impl>(config, std::move(builder))));
     }
-    Result<void>
-    AddRows(const arrow::Array& rows,
-            milvus::OpContext* context) noexcept override;
-    Result<void>
-    Finish(milvus::OpContext* context) & noexcept override;
-    size_t
-    MemoryUsage() const noexcept override;
-    Result<WrittenIndex>
-    WriteTo(milvus::OutputStream& output,
-            milvus::OpContext* context,
-            const FileKey* key = nullptr) const noexcept override;
-    Result<WrittenDirectory>
-    WriteTo(WriteDirectory& directory,
-            milvus::OpContext* context) const noexcept override;
-    Result<std::shared_ptr<InvertedIndex<Key>>>
-    IntoIndex(milvus::OpContext* context) && noexcept override;
 
- private:
-    friend class BuildSerializer<Key>;
+    static const Impl&
+    Get(const InvertedIndexWriter& writer) noexcept {
+        return *writer.impl_;
+    }
 
     void
     CheckFinished() const;
 
-    // Finish replaces the encoder with its payload. If both are null, a
-    // backend operation failed or IntoIndex consumed the finished build.
-    std::unique_ptr<Builder<Key>> builder_;
-    std::unique_ptr<BuildResult<Key>> built_;
-    std::unique_ptr<internal::RowValidity> validity_;
-    const uint64_t expected_rows_;
-    uint64_t remaining_rows_;
-    const bool with_positions_;
-    mutable std::atomic_flag writing_{};
+    // Hold the guard through metadata collection, including callbacks that can
+    // re-enter WriteTo or IntoIndex. Only the successful acquisition clears it.
+    [[nodiscard]] auto
+    BeginWrite(milvus::OpContext* context) const {
+        CheckFinished();
+        internal::CheckCancelled(context);
+        if (writing.test_and_set())
+            internal::InvalidState(
+                "Avocet serialization is already in progress");
+        return folly::makeGuard([this]() noexcept { writing.clear(); });
+    }
+
+    void
+    WriteComponents(const inverted::ComponentSink& sink,
+                    milvus::OpContext* context) const;
+    Properties
+    MakeMetadata(bool encrypted) const;
+
+    // Finish replaces the encoder with its payload. Both are null after
+    // a backend failure or transfer to IntoIndex.
+    std::unique_ptr<inverted::Builder<Key>> builder;
+    std::unique_ptr<inverted::BuildResult<Key>> built;
+    std::unique_ptr<internal::RowValidity> validity;
+    const uint64_t expected_rows;
+    uint64_t remaining_rows;
+    const bool with_positions;
+    mutable std::atomic_flag writing{};
 };
 
-}  // namespace avocet::inverted
+}  // namespace avocet

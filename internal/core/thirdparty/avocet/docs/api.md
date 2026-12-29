@@ -225,10 +225,10 @@ attempt at a time and wait for it to return before calling [IntoIndex](#intoinde
 The [directory overload](#directories) writes named files. A finished
 inverted writer can use either overload on each attempt. Other families
 inherit an `Unsupported` result until they implement directory output.
-Rebuild C++ consumers and replace references to `IndexWriter<I>` with
-`typename I::Writer` or, for input and storage only, `IndexWriterBase`.
 
-#### IntoIndex
+### IntoIndex
+
+The family writer provides this operation for its index type `I`.
 
 ```cpp
 [[nodiscard]] Result<std::shared_ptr<I>>
@@ -240,7 +240,7 @@ serialization. The result has the same index type as [Open](#open) for
 a loadable family. Cancellation before
 dispatch preserves the finished build. Dispatch consumes it even on failure.
 
-#### Failure recovery
+### Failure recovery
 
 Check `writer->IsUsable()` after failure. For example,
 `Cancelled` can occur before append or after a partial append.
@@ -361,6 +361,10 @@ pass through unchanged.
 ### InvertedIndexWriter
 
 [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndexWriter<Key>` derives from [IndexWriterBase](#indexwriterbase)
+
+The writer is `final` and owns its state through an opaque implementation.
+Rebuild C++ consumers and replace references to `IndexWriter<I>` with
+`typename I::Writer` or, for input and storage only, `IndexWriterBase`.
 
 #### Create
 

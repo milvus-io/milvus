@@ -24,7 +24,7 @@ Index
 
 IndexWriterBase
 └── InvertedIndexWriter<Key>
-    └── inverted::Writer<Key>
+    └── Impl (builder or finished payload, optional validity)
 
 InvertedSearcher<Key>
 └── backend searcher
@@ -187,7 +187,7 @@ The storage helpers only see bytes.
 
 | Layer | Read | Write |
 | --- | --- | --- |
-| `avocet::inverted` | `Components` maps named slots to sources. | The serializer selects a `ComponentKind` for each payload. |
+| `avocet::inverted` | `Components` maps named slots to sources. | The writer selects a `ComponentKind` for each payload. |
 | [`avocet::internal`](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h) | `ComponentSource` pairs a plaintext range with its CRC32C. | `ComponentSink<Kind>` supplies the selected stream to a `ComponentProducer`. |
 | `avocet::internal::storage` | [`FileRange`](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/file_range.h) retains the stream, offset and exact byte length. | [`WriteBytes`](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/write_bytes.h) writes a span to a borrowed stream. |
 
@@ -244,9 +244,9 @@ transferring the bitmap to the index. `Open` accepts the same family formats.
 | `inverted::BackendIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `CreateSearcher` binds request state. |
 | `inverted::Searcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
 
-The public `InvertedIndex` and `InvertedSearcher` classes are `final`
-facades backed by opaque `Impl` types so internal backend hooks stay out of
-the SDK header. `Open` and `OpenAsync` extract and decode the family-owned
+The public `InvertedIndexWriter`, `InvertedIndex` and `InvertedSearcher`
+classes are `final`. Each owns an opaque `Impl` so backend hooks stay out
+of the SDK header. `Open` and `OpenAsync` extract and decode the family-owned
 validity component before dispatching the remaining component sources to the
 backend.
 

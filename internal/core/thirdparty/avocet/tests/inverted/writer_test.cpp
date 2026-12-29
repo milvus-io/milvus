@@ -15,7 +15,7 @@ using Family = InvertedIndex<int64_t>;
 TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     RecordingState state;
     auto concrete = MakeWriter<int64_t>({.row_count = 0}, state);
-    Family::Writer& writer = concrete;
+    Family::Writer& writer = *concrete;
     milvus::MemoryOutputStream output;
 
     EXPECT_EQ(state.live_builders, 1);
@@ -48,7 +48,8 @@ TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
 TEST(InvertedWriter, TerminalFailuresReleaseBuildResources) {
     RecordingState state;
     state.fail_finish = true;
-    auto first = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto first_owner = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto& first = *first_owner;
     EXPECT_FALSE(first.Finish(nullptr));
     EXPECT_FALSE(first.IsUsable());
     EXPECT_EQ(state.live_builders, 0);
@@ -56,7 +57,8 @@ TEST(InvertedWriter, TerminalFailuresReleaseBuildResources) {
 
     state.fail_finish = false;
     state.fail_into = true;
-    auto second = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto second_owner = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto& second = *second_owner;
     ASSERT_TRUE(second.Finish(nullptr));
     EXPECT_FALSE(std::move(second).IntoIndex(nullptr));
     EXPECT_FALSE(second.IsUsable());
@@ -66,23 +68,26 @@ TEST(InvertedWriter, TerminalFailuresReleaseBuildResources) {
 
 TEST(InvertedWriter, SerializationGuardsReleaseOnFailure) {
     RecordingState state;
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto writer_owner = MakeWriter<int64_t>({.row_count = 0}, state);
+    auto& writer = *writer_owner;
     writer.Finish(nullptr).value();
     milvus::MemoryOutputStream output;
-    {
-        inverted::BuildSerializer<int64_t> in_progress(writer, nullptr);
-        EXPECT_FALSE(writer.WriteTo(output, nullptr));
-        EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
+    state.emit = [&](const inverted::ComponentSink&) {
+        ExpectNativeCode(writer.WriteTo(output, nullptr),
+                         milvus::UnexpectedError);
+        ExpectNativeCode(std::move(writer).IntoIndex(nullptr),
+                         milvus::UnexpectedError);
         EXPECT_TRUE(writer.IsUsable());
-        EXPECT_EQ(state.calls, (std::vector<std::string>{"finish"}));
-    }
+    };
     state.fail_write = true;
     const inverted::ComponentSink sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     auto failed = EmitComponents(writer, sink, nullptr);
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
+    EXPECT_EQ(state.calls, (std::vector<std::string>{"finish", "write"}));
     state.fail_write = false;
+    state.emit = {};
     EXPECT_TRUE(EmitComponents(writer, sink, nullptr));
     EXPECT_TRUE(writer.IsUsable());
 }

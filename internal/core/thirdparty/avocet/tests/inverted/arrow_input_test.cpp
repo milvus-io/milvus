@@ -53,8 +53,9 @@ TEST(InvertedArrowInput, CancellableValidationKeepsUtf8Boundaries) {
     };
     for (bool positioned : {false, true}) {
         RecordingState state;
-        auto writer = MakeWriter<Utf8>(
+        auto writer_owner = MakeWriter<Utf8>(
             {.row_count = 1, .with_positions = positioned}, state);
+        auto& writer = *writer_owner;
         for (const auto& text : {prefix + "\xf0\x9f", valid + "\xff"}) {
             auto bad = writer.AddRows(*make_rows(text, positioned), &context);
             ASSERT_FALSE(bad);
@@ -72,7 +73,8 @@ TEST(InvertedArrowInput, CancellableValidationChecksOffsetsAndNullCounts) {
     milvus::OpContext context;
     context.cancellation_token = source.getToken();
     RecordingState state;
-    auto writer = MakeWriter<Bytes>({.row_count = 3}, state);
+    auto writer_owner = MakeWriter<Bytes>({.row_count = 3}, state);
+    auto& writer = *writer_owner;
     auto input = Array<arrow::BinaryBuilder, std::string>({"a", "b", "c"});
     auto offsets = input->data()->Copy();
     offsets->buffers[1] = arrow::Buffer::FromVector<int32_t>({0, 2, 1, 3});

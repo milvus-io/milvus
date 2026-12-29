@@ -206,19 +206,47 @@ class InvertedIndex final
  * discard the writer and replay all batches with a new one.
  */
 template <ScalarKey Key>
-class InvertedIndexWriter : public IndexWriterBase {
+class InvertedIndexWriter final : public IndexWriterBase {
  public:
     using Config = InvertedBuildConfig;
+    struct Impl;
+
+    ~InvertedIndexWriter() override;
+    InvertedIndexWriter(const InvertedIndexWriter&) = delete;
+    InvertedIndexWriter&
+    operator=(const InvertedIndexWriter&) = delete;
 
     [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
     Create(const Config& config) noexcept;
+
+    [[nodiscard]] bool
+    IsUsable() const noexcept override;
+    [[nodiscard]] Result<void>
+    AddRows(const arrow::Array& rows,
+            milvus::OpContext* context) noexcept override;
+    [[nodiscard]] Result<void>
+    Finish(milvus::OpContext* context) & noexcept override;
+    [[nodiscard]] size_t
+    MemoryUsage() const noexcept override;
+    [[nodiscard]] Result<WrittenIndex>
+    WriteTo(milvus::OutputStream& output,
+            milvus::OpContext* context,
+            const FileKey* key = nullptr) const noexcept override;
+    [[nodiscard]] Result<WrittenDirectory>
+    WriteTo(WriteDirectory& directory,
+            milvus::OpContext* context) const noexcept override;
 
     /** @brief Transfer the finished build for immediate search.
      * Cancellation before dispatch preserves the build. Dispatch consumes it
      * even if opening the index fails.
      */
-    [[nodiscard]] virtual Result<std::shared_ptr<InvertedIndex<Key>>>
-    IntoIndex(milvus::OpContext* context) && noexcept = 0;
+    [[nodiscard]] Result<std::shared_ptr<InvertedIndex<Key>>>
+    IntoIndex(milvus::OpContext* context) && noexcept;
+
+ private:
+    explicit InvertedIndexWriter(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace avocet

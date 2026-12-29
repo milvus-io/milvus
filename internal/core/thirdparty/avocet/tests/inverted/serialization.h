@@ -4,7 +4,7 @@
 #pragma once
 
 #include "capture.h"
-#include "inverted/build_serializer.h"
+#include "inverted/writer.h"
 
 namespace avocet::test {
 
@@ -15,9 +15,9 @@ EmitComponents(const InvertedIndexWriter<Key>& source,
                const inverted::ComponentSink& sink,
                milvus::OpContext* context) {
     return avocet::internal::Capture([&] {
-        inverted::BuildSerializer<Key> serializer(
-            dynamic_cast<const inverted::Writer<Key>&>(source), context);
-        serializer.Write(sink);
+        const auto& impl = InvertedIndexWriter<Key>::Impl::Get(source);
+        auto guard = impl.BeginWrite(context);
+        impl.WriteComponents(sink, context);
     });
 }
 
@@ -25,9 +25,9 @@ template <ScalarKey Key>
 Result<Properties>
 DescribeBuild(const InvertedIndexWriter<Key>& source) {
     return avocet::internal::Capture([&] {
-        inverted::BuildSerializer<Key> serializer(
-            dynamic_cast<const inverted::Writer<Key>&>(source), nullptr);
-        return serializer.Metadata(false);
+        const auto& impl = InvertedIndexWriter<Key>::Impl::Get(source);
+        auto guard = impl.BeginWrite(nullptr);
+        return impl.MakeMetadata(false);
     });
 }
 

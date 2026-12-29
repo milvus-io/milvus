@@ -245,8 +245,7 @@ InvertedIndexWriter<Key>::Create(const InvertedBuildConfig& config) noexcept {
                                        "Avocet positions require Utf8 keys");
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        return std::make_unique<inverted::Writer<Key>>(
-            config, backend->CreateBuilder(config));
+        return Impl::Wrap(config, backend->CreateBuilder(config));
     });
 }
 
@@ -353,14 +352,15 @@ InvertedIndex<Key>::OpenAsync(DirectorySource input,
     return OpenIndexAsync<Key>(std::move(input), std::move(config), context);
 }
 
-#define AVOCET_INSTANTIATE_INDEX(Key)                  \
-    template class InvertedIndex<Key>;                 \
-    template class InvertedIndexWriter<Key>;           \
-    template class inverted::Searcher<Key>;            \
-    template class inverted::BackendIndex<Key>;        \
-    template class inverted::Backend<Key>;             \
-    template class inverted::BuildResult<Key>;         \
-    static_assert(IndexContract<InvertedIndex<Key>> && \
+#define AVOCET_INSTANTIATE_INDEX(Key)                                      \
+    template class InvertedIndex<Key>;                                     \
+    template Result<std::unique_ptr<InvertedIndexWriter<Key>>>             \
+    InvertedIndexWriter<Key>::Create(const InvertedBuildConfig&) noexcept; \
+    template class inverted::Searcher<Key>;                                \
+    template class inverted::BackendIndex<Key>;                            \
+    template class inverted::Backend<Key>;                                 \
+    template class inverted::BuildResult<Key>;                             \
+    static_assert(IndexContract<InvertedIndex<Key>> &&                     \
                   LoadableIndex<InvertedIndex<Key>>)
 
 AVOCET_FOR_EACH_SCALAR_KEY(AVOCET_INSTANTIATE_INDEX);

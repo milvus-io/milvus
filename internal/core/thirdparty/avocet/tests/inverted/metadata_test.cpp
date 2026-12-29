@@ -13,8 +13,9 @@ using Family = InvertedIndex<int64_t>;
 TEST(InvertedMetadata, EmptyIndexPreservesRequestedPositionMode) {
     for (bool positioned : {false, true}) {
         RecordingState state;
-        auto writer = MakeWriter<Utf8>(
+        auto writer_owner = MakeWriter<Utf8>(
             {.row_count = 0, .with_positions = positioned}, state);
+        auto& writer = *writer_owner;
         writer.Finish(nullptr).value();
         for (bool reported : {false, true}) {
             state.position_format.reset();

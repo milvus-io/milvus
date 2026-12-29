@@ -60,13 +60,18 @@ static_assert(!ExposesBuildResult<Family>);
 static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::has_virtual_destructor_v<avocet::Index> &&
               !std::copy_constructible<avocet::Index>);
-static_assert(std::derived_from<Family::Writer, IndexWriterBase>);
+static_assert(std::is_abstract_v<IndexWriterBase>);
+static_assert(std::is_final_v<Family::Writer> &&
+              !std::is_abstract_v<Family::Writer> &&
+              !std::is_constructible_v<Family::Writer> &&
+              !std::copy_constructible<Family::Writer>);
 static_assert(std::is_final_v<Family> && !std::is_constructible_v<Family>);
 static_assert(std::is_final_v<Family::Searcher> &&
               !std::is_constructible_v<Family::Searcher>);
 template <class T>
 concept CompleteType = requires { sizeof(T); };
 static_assert(!CompleteType<Family::Impl>);
+static_assert(!CompleteType<Family::Writer::Impl>);
 static_assert(!CompleteType<Family::Searcher::Impl>);
 static_assert(!CompleteType<FileKey::Access>);
 
