@@ -44,7 +44,7 @@ TEST(InvertedValidity, WritesOnlyWhenRequestedAndAllowsRetry) {
         ASSERT_TRUE(input.IsUsable());
         input.Finish(nullptr).value();
         ASSERT_TRUE(input.IsUsable());
-        const IndexWriterBase& storage = input;
+        const IndexWriter& storage = input;
         EXPECT_GE(storage.MemoryUsage(), 123);
         if (validity) {
             auto failed = EmitComponents(

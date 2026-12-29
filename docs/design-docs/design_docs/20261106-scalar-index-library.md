@@ -22,7 +22,7 @@ Index
 └── InvertedIndex<Key>
     └── backend index
 
-IndexWriterBase
+IndexWriter
 └── InvertedIndexWriter<Key>
     └── Impl (builder or finished payload, optional validity)
 
@@ -73,7 +73,7 @@ files + properties ─────────── Open ───► shared In
 The host resolves the family and key type. For an inverted index over
 64-bit integers it calls `InvertedIndex<int64_t>::Writer::Create(config)`.
 The returned `unique_ptr` owns the writer. Shared code can borrow it
-as an `IndexWriterBase&` for batch input and storage. The typed writer
+as an `IndexWriter&` for batch input and storage. The typed writer
 returns the same index type as the family's `Open` function.
 
 If the host receives a family name at runtime, it dispatches to the
@@ -106,7 +106,7 @@ to open the resulting buffers. The public write path still needs a codec.
 
 `writer->Finish(ctx)` returns `Result<void>`. On success the writer releases
 the backend encoder and keeps the finished payload. A storage worker can
-borrow `const IndexWriterBase&` and call `WriteTo` without knowing the key
+borrow `const IndexWriter&` and call `WriteTo` without knowing the key
 type. If a write fails, discard its output and retry on a fresh stream
 or directory without analyzing or encoding the input rows again.
 
@@ -361,7 +361,7 @@ with a recording backend. The directory reader is still unavailable.
 Milvus                                              Avocet
   Arrow batches ───────────────────────────────────► AddRows → Finish
   Collection key service → file key + wrapped key        │
-  Unpublished output stream + file key ─────────────► IndexWriterBase::WriteTo
+  Unpublished output stream + file key ─────────────► IndexWriter::WriteTo
   Stored size, encryption state, properties ◄────────────┘
   Commit the stream
   Publish file identity + properties + wrapped key

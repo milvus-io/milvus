@@ -163,7 +163,7 @@ struct Publication {
 };
 
 avocet::Result<Publication>
-WriteText(const avocet::IndexWriterBase& writer, milvus::OutputStream& raw,
+WriteText(const avocet::IndexWriter& writer, milvus::OutputStream& raw,
           const CPluginContext& collection, milvus::OpContext* ctx) {
     using namespace milvus::storage;
     auto plugin = PluginLoader::GetInstance().getCipherPlugin();

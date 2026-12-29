@@ -8,7 +8,7 @@ public header. For usage and integration guidance, see the
 | --- | --- |
 | [Common types](#common-types) | [ScalarKey](#scalarkey), [Result](#result), [Status](#status), [Properties](#properties) |
 | [Configuration](#configuration) | [InvertedBuildConfig](#invertedbuildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
-| [Index construction](#index-construction) | [IndexWriterBase](#indexwriterbase), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
+| [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [InvertedQuery](#invertedquery), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
 | [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile), [Directories](#directories) |
@@ -132,12 +132,12 @@ Each family chooses its own `Writer::Config`. The inverted writer uses
 
 ## Index construction
 
-### IndexWriterBase
+### IndexWriter
 
-[`avocet/index.h`](../include/avocet/index.h) · `IndexWriterBase`
+[`avocet/index.h`](../include/avocet/index.h) · `IndexWriter`
 
 Create a writer with [InvertedIndexWriter](#invertedindexwriter). It owns
-one batch build. Run one operation at a time. Pass `IndexWriterBase&` to
+one batch build. Run one operation at a time. Pass `IndexWriter&` to
 batch and storage code. Keep `I::Writer` to call `IntoIndex`. This operation
 requires an rvalue writer and returns `Result<std::shared_ptr<I>>`.
 
@@ -192,7 +192,7 @@ Finish(milvus::OpContext* context) & noexcept = 0;
 
 Call `writer->Finish(context)` after appending exactly `row_count` rows.
 On success the writer releases the row encoder and keeps the completed
-build. Storage code can borrow `const IndexWriterBase&` to write it without
+build. Storage code can borrow `const IndexWriter&` to write it without
 knowing the key type or family.
 
 Missing rows (`InvalidParameter`) and cancellation before dispatch leave
@@ -360,11 +360,11 @@ pass through unchanged.
 
 ### InvertedIndexWriter
 
-[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndexWriter<Key>` derives from [IndexWriterBase](#indexwriterbase)
+[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndexWriter<Key>` derives from [IndexWriter](#indexwriter)
 
 The writer is `final` and owns its state through an opaque implementation.
 Rebuild C++ consumers and replace references to `IndexWriter<I>` with
-`typename I::Writer` or, for input and storage only, `IndexWriterBase`.
+`typename I::Writer` or, for input and storage only, `IndexWriter`.
 
 #### Create
 

@@ -206,7 +206,7 @@ class InvertedIndex final
  * discard the writer and replay all batches with a new one.
  */
 template <ScalarKey Key>
-class InvertedIndexWriter final : public IndexWriterBase {
+class InvertedIndexWriter final : public IndexWriter {
  public:
     using Config = InvertedBuildConfig;
     struct Impl;

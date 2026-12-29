@@ -61,7 +61,7 @@ properties with this version of the file.
 ```cpp
 using KeyHandle = std::shared_ptr<const avocet::FileKey>;
 
-avocet::WrittenIndex Save(const avocet::IndexWriterBase& writer,
+avocet::WrittenIndex Save(const avocet::IndexWriter& writer,
                           milvus::MemoryOutputStream& output,
                           const KeyHandle& key) {
     auto saved = writer.WriteTo(output, nullptr, key.get()).value();

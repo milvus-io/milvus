@@ -8,7 +8,7 @@
 namespace avocet {
 
 Result<WrittenDirectory>
-IndexWriterBase::WriteTo(WriteDirectory&, milvus::OpContext*) const noexcept {
+IndexWriter::WriteTo(WriteDirectory&, milvus::OpContext*) const noexcept {
     return folly::makeUnexpected(
         Status(ErrorCode::Unsupported,
                "Index does not support directory output",

@@ -42,7 +42,7 @@ static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
 static_assert(std::same_as<Family::Source, IndexFile>);
 static_assert(requires(Family::DirectorySource dir,
                        WriteDirectory& output,
-                       const IndexWriterBase& writer) {
+                       const IndexWriter& writer) {
     {
         Family::Open(dir, {}, nullptr)
     } noexcept -> std::same_as<Result<std::shared_ptr<Family>>>;
@@ -60,7 +60,7 @@ static_assert(!ExposesBuildResult<Family>);
 static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::has_virtual_destructor_v<avocet::Index> &&
               !std::copy_constructible<avocet::Index>);
-static_assert(std::is_abstract_v<IndexWriterBase>);
+static_assert(std::is_abstract_v<IndexWriter>);
 static_assert(std::is_final_v<Family::Writer> &&
               !std::is_abstract_v<Family::Writer> &&
               !std::is_constructible_v<Family::Writer> &&
@@ -95,7 +95,7 @@ struct ContractBase : avocet::Index {
 // Vary just the transfer operation so the factory and search checks still pass.
 template <class Transfer>
 struct TransferFamily : ContractBase {
-    struct Writer : IndexWriterBase, Transfer {
+    struct Writer : IndexWriter, Transfer {
         using Config = InvertedBuildConfig;
         static Result<std::unique_ptr<Writer>>
         Create(const Config&) noexcept;
@@ -125,14 +125,14 @@ static_assert(!IndexContract<TransferFamily<ThrowingTransfer>>);
 static_assert(!IndexContract<TransferFamily<LvalueTransfer>>);
 
 struct MissingFactory : ContractBase {
-    struct Writer : IndexWriterBase {
+    struct Writer : IndexWriter {
         Result<std::shared_ptr<MissingFactory>>
         IntoIndex(milvus::OpContext*) && noexcept;
         using Config = InvertedBuildConfig;
     };
 };
 struct WrongBuildConfig : ContractBase {
-    struct Writer : IndexWriterBase {
+    struct Writer : IndexWriter {
         Result<std::shared_ptr<WrongBuildConfig>>
         IntoIndex(milvus::OpContext*) && noexcept;
         struct Config {};
@@ -142,7 +142,7 @@ struct WrongBuildConfig : ContractBase {
 };
 struct RvalueAsyncSearcher : avocet::Index {
     using Query = InvertedQuery<int64_t>;
-    struct Writer : IndexWriterBase {
+    struct Writer : IndexWriter {
         Result<std::shared_ptr<RvalueAsyncSearcher>>
         IntoIndex(milvus::OpContext*) && noexcept;
         using Config = InvertedBuildConfig;
@@ -208,7 +208,7 @@ struct TextQuery {
 template <class Q>
 struct TextIndex : avocet::Index {
     using Query = Q;
-    struct Writer : IndexWriterBase {
+    struct Writer : IndexWriter {
         Result<std::shared_ptr<TextIndex>>
         IntoIndex(milvus::OpContext*) && noexcept;
         struct Config {

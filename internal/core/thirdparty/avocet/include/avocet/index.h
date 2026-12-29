@@ -76,9 +76,9 @@ class Index {
  * Use one operation at a time. After Finish, storage code can borrow the
  * writer without knowing its key type or index family.
  */
-class IndexWriterBase {
+class IndexWriter {
  public:
-    virtual ~IndexWriterBase() = default;
+    virtual ~IndexWriter() = default;
 
     /** @brief True while accepting rows or holding a finished build.
      * Check after failure to decide whether the operation can be retried.
@@ -128,7 +128,7 @@ class IndexWriterBase {
 template <class I>
 concept IndexContract =
     std::derived_from<I, Index> &&
-    std::derived_from<typename I::Writer, IndexWriterBase> &&
+    std::derived_from<typename I::Writer, IndexWriter> &&
     requires(const I& index,
              typename I::Writer& writer,
              const typename I::Writer::Config& build,
