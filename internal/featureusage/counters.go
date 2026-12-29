@@ -237,6 +237,7 @@ const (
 	FeatureImportNumpy
 	FeatureImportParquet
 	FeatureImportCSV
+	FeatureImportLance
 	// A restore from milvus-backup or an L0 import: the files are binlog path
 	// prefixes, which carry no file type of their own.
 	FeatureImportBinlog
@@ -468,6 +469,7 @@ var featureNames = [numFeatures]string{
 	FeatureImportNumpy:     "import_file_type=NumPy",
 	FeatureImportParquet:   "import_file_type=Parquet",
 	FeatureImportCSV:       "import_file_type=CSV",
+	FeatureImportLance:     "import_file_type=Lance",
 	FeatureImportBinlog:    "import_file_type=binlog",
 
 	FeatureCompactionMix:                        "compaction=mix",
@@ -542,6 +544,7 @@ var featureRoles = [numFeatures]Role{
 	FeatureImportNumpy:     RoleMixCoord,
 	FeatureImportParquet:   RoleMixCoord,
 	FeatureImportCSV:       RoleMixCoord,
+	FeatureImportLance:     RoleMixCoord,
 	FeatureImportBinlog:    RoleMixCoord,
 
 	FeatureCompactionMix:                        RoleMixCoord,

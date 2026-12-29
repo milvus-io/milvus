@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -125,7 +126,7 @@ func checkFileIDRanges(files []*datapb.ImportFileStats) error {
 		if reserved < fileStat.GetTotalRows() {
 			return merr.Mark(merr.WrapErrImportSysFailedMsg(
 				"file %v row count does not match the exactly reserved ID range: %d rows, %d ids reserved",
-				f.GetPaths(), fileStat.GetTotalRows(), reserved), ErrIDRangeTooSmall)
+				importutilv2.FileName(f), fileStat.GetTotalRows(), reserved), ErrIDRangeTooSmall)
 		}
 	}
 	return nil

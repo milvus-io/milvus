@@ -20,7 +20,14 @@ filesystem root so a complete key is not joined to the storage root twice.
 
 Explore is a separate layout: local temporary manifests live under
 `localStorage.path/__explore_temp__/`; remote manifests live under
-`__explore_temp__/` at the bucket root, without `minio.rootPath`.
+`__explore_temp__/` at the bucket root, without `minio.rootPath`. Each external
+collection refresh job owns `coord_<jobID>/` there and removes it once its tasks
+are done or it has failed; its GC is only the fallback.
+
+A Lance import keeps its explore manifests under the storage root instead, as
+every other key: `<root>/__explore_temp__/import_<jobID>/<uuid>/`. The clusters of
+a CDC topology import under the same job ID, so the directory must be inside each
+cluster's own root when they share a bucket. The job's GC removes it.
 
 ## Path ownership
 

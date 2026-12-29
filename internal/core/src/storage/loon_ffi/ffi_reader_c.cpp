@@ -30,6 +30,7 @@
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/bridge.h"
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
@@ -69,16 +70,26 @@ GetLoonReader(
     int64_t needed_columns_size,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     CPluginContext* c_plugin_context) {
-    auto result = arrow::ImportSchema(schema);
-    if (!result.ok()) {
-        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
-                  "Import arrow schema failed");
+    // A null schema lets milvus-storage take each column's type from the
+    // source format itself (Lance import reads native Arrow types this way).
+    std::shared_ptr<arrow::Schema> arrow_schema = nullptr;
+    if (schema != nullptr) {
+        auto result = arrow::ImportSchema(schema);
+        if (!result.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
+                      "Import arrow schema failed");
+        }
+        arrow_schema = result.ValueOrDie();
     }
-    auto arrow_schema = result.ValueOrDie();
     auto bound_columns = std::make_shared<std::vector<std::string>>(
         needed_columns, needed_columns + needed_columns_size);
     const auto mapping = ReadMilvusTableFieldIdMapping(*column_groups);
     if (mapping != nullptr) {
+        if (arrow_schema == nullptr) {
+            ThrowInfo(milvus::ErrorCode::UnexpectedError,
+                      "A field ID mapped column group requires an Arrow "
+                      "schema");
+        }
         std::vector<std::shared_ptr<arrow::Field>> projected_fields;
         std::unordered_set<std::string> seen_physical;
         if (bound_columns->empty()) {
@@ -185,6 +196,32 @@ MakePackedReaderProperties(CStorageConfig c_storage_config,
     return properties;
 }
 
+// The rows milvus-storage reads of a Lance fragment at a time. It is also the
+// default row group size of Lance's old file format, whose row groups a chunk
+// must not cross.
+constexpr const char* kLanceChunkRows = "1024";
+
+// Properties for files the caller lists itself instead of taking from a
+// manifest.
+std::shared_ptr<milvus_storage::api::Properties>
+MakeColumnGroupsReaderProperties(CStorageConfig c_storage_config,
+                                 int64_t collection_id,
+                                 const char* external_source,
+                                 const char* external_spec,
+                                 int64_t buffer_size) {
+    auto properties = MakePackedReaderProperties(c_storage_config,
+                                                 collection_id,
+                                                 external_source,
+                                                 external_spec,
+                                                 buffer_size);
+    if (external_source == nullptr || external_source[0] == '\0') {
+        // Lance fragments in Milvus's own storage carry absolute URIs
+        // (scheme://address/bucket/key), which resolve only through extfs.
+        MirrorInternalFsAsExtfs(*properties);
+    }
+    return properties;
+}
+
 }  // namespace
 
 CStatus
@@ -244,11 +281,11 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
     SCOPE_CGO_CALL_METRIC();
 
     try {
-        auto properties = MakePackedReaderProperties(c_storage_config,
-                                                     collection_id,
-                                                     external_source,
-                                                     external_spec,
-                                                     buffer_size);
+        auto properties = MakeColumnGroupsReaderProperties(c_storage_config,
+                                                           collection_id,
+                                                           external_source,
+                                                           external_spec,
+                                                           buffer_size);
         auto imported_column_groups =
             std::make_shared<milvus_storage::api::ColumnGroups>();
         auto status = milvus_storage::column_groups_import(
@@ -256,6 +293,17 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
         if (!status.ok()) {
             auto error = milvus_storage::ToSegcoreError(status);
             return milvus::FailureCStatus(&error);
+        }
+        if (!imported_column_groups->empty() &&
+            imported_column_groups->front()->format ==
+                LOON_FORMAT_LANCE_TABLE) {
+            // Lance has no row groups. milvus-storage reads it in chunks of a
+            // fixed number of rows, and never less than a chunk, so the chunk
+            // bounds the memory of a read however wide the rows are. Rows
+            // deleted between those of a chunk are decoded with it.
+            milvus_storage::api::SetValue(*properties,
+                                          PROPERTY_READER_LOGICAL_CHUNK_ROWS,
+                                          kLanceChunkRows);
         }
 
         auto reader = GetLoonReader(imported_column_groups,
@@ -266,6 +314,58 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
                                     c_plugin_context);
 
         *c_loon_reader = static_cast<CFFIPackedReader>(reader.release());
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+FindFFIFileColumns(const LoonColumnGroups* c_column_groups,
+                   CStorageConfig c_storage_config,
+                   int64_t collection_id,
+                   const char* external_source,
+                   const char* external_spec,
+                   bool* exists) {
+    SCOPE_CGO_CALL_METRIC();
+
+    try {
+        auto column_groups =
+            std::make_shared<milvus_storage::api::ColumnGroups>();
+        auto status = milvus_storage::column_groups_import(c_column_groups,
+                                                           column_groups.get());
+        if (!status.ok()) {
+            auto error = milvus_storage::ToSegcoreError(status);
+            return milvus::FailureCStatus(&error);
+        }
+        AssertInfo(column_groups->size() == 1 &&
+                       column_groups->front()->files.size() == 1,
+                   "finding the columns of a file needs exactly one file");
+        const auto& group = *column_groups->front();
+
+        // No schema and no needed columns: the reader opens the file with its
+        // own schema, so a column it lacks is not an error.
+        auto reader = milvus_storage::FormatReader::create(
+            nullptr,
+            group.format,
+            group.files.front(),
+            MakeColumnGroupsReaderProperties(c_storage_config,
+                                             collection_id,
+                                             external_source,
+                                             external_spec,
+                                             0),
+            {},
+            nullptr);
+        if (!reader.ok()) {
+            auto error = milvus_storage::ToSegcoreError(reader.status());
+            return milvus::FailureCStatus(&error);
+        }
+        const auto file_schema = (*reader)->get_schema();
+        AssertInfo(file_schema != nullptr,
+                   "file {} has no schema",
+                   group.files.front().path);
+        for (size_t i = 0; i < group.columns.size(); ++i) {
+            exists[i] = file_schema->GetFieldIndex(group.columns[i]) >= 0;
+        }
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

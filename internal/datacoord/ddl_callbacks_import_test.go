@@ -1718,6 +1718,40 @@ func validIDRangeFileRanges() map[int64]*commonpb.IDRange {
 	}
 }
 
+// The ranges of a Lance job are those of the files its dataset is split into. A
+// cluster that has not split its own copy of the job yet must neither fail it on
+// the file count nor drop the ranges: the callback is retried after the split.
+func TestUpdateImportAckCallback_WaitsForLanceSplit(t *testing.T) {
+	ctx := context.Background()
+	var saved []*datapb.ImportJob
+	importMeta := bulkimport.NewCapturingImportMeta(t, &saved)
+	job := newIDRangeTestJob(20, internalpb.ImportJobState_Pending)
+	job.Options = []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "3"}}
+	job.Files = []*internalpb.ImportFile{{Id: 100, Paths: []string{"ds.lance"}}}
+	require.NoError(t, importMeta.AddJob(ctx, job))
+	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	result := buildUpdateImportBroadcastResult(20, validIDRangeFileRanges(), 0)
+
+	require.ErrorIs(t, callbacks.UpdateImportAckCallback(ctx, result), merr.ErrServiceUnavailable)
+	require.Equal(t, internalpb.ImportJobState_Pending, importMeta.GetJob(ctx, 20).GetState())
+
+	split := importMeta.GetJob(ctx, 20).(*bulkimport.Job)
+	split.Files = []*internalpb.ImportFile{
+		{Id: 101, LanceSource: &internalpb.LanceImportSource{DatasetPath: "ds.lance", RowBegin: 0, RowEnd: 1}},
+		{Id: 102, LanceSource: &internalpb.LanceImportSource{DatasetPath: "ds.lance", RowBegin: 1, RowEnd: 2}},
+	}
+	require.NoError(t, importMeta.AddJob(ctx, split))
+	require.NoError(t, callbacks.UpdateImportAckCallback(ctx, result))
+	require.True(t, bulkimport.JobIDRangesSet(importMeta.GetJob(ctx, 20)))
+
+	// A job that left Pending without a split, under a DataCoord that did not
+	// split, is never split: waiting for it would hold the collection's lock for good.
+	old := newIDRangeTestJob(21, internalpb.ImportJobState_PreImporting)
+	old.Options, old.Files = job.Options, []*internalpb.ImportFile{{Id: 100, Paths: []string{"ds.lance"}}}
+	require.NoError(t, importMeta.AddJob(ctx, old))
+	require.NoError(t, callbacks.UpdateImportAckCallback(ctx, buildUpdateImportBroadcastResult(21, validIDRangeFileRanges(), 0)))
+}
+
 // First delivery applies the ranges by Index and persists the updated job
 // through the catalog.
 func TestUpdateImportAckCallback_FirstApply(t *testing.T) {

@@ -575,9 +575,9 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 			t.Fatal("snapshot preparation did not start")
 		}
 	}
-	checker.prepareMu.Lock()
-	preparing := len(checker.preparing)
-	checker.prepareMu.Unlock()
+	checker.snapshotPreparer.mu.Lock()
+	preparing := len(checker.snapshotPreparer.running)
+	checker.snapshotPreparer.mu.Unlock()
 	require.Equal(t, 4, preparing)
 	// Saturated source I/O must not prevent the same checker from scheduling
 	// ordinary imports. Stop at the task-creation dependency, before catalog I/O.
@@ -592,14 +592,14 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	m.Mu.Lock()
 	delete(m.Jobs, 1)
 	m.Mu.Unlock()
-	checker.cancelInactiveSnapshotPreparations()
+	checker.snapshotPreparer.cancelInactive(checker.Ctx, checker.ImportMeta)
 	checker.Close()
-	checker.prepareWG.Wait()
-	require.Empty(t, checker.preparing)
+	checker.snapshotPreparer.wg.Wait()
+	require.Empty(t, checker.snapshotPreparer.running)
 	require.Empty(t, m.tasks.listTasks())
 	// A closed checker cannot start a late attempt.
-	checker.scheduleSnapshotPreparation(m.Jobs[5])
-	require.Empty(t, checker.preparing)
+	checker.CheckPendingJob(m.Jobs[5])
+	require.Empty(t, checker.snapshotPreparer.running)
 }
 
 func TestSnapshotPreparationDeadline(t *testing.T) {
@@ -619,8 +619,8 @@ func TestSnapshotPreparationDeadline(t *testing.T) {
 	}}
 	checker := &Checker{Ctx: context.Background(), Meta: &meta.Meta{ChunkManager: &sourceCM{}}, closeChan: make(chan struct{})}
 	defer checker.Close()
-	checker.scheduleSnapshotPreparation(job)
-	checker.prepareWG.Wait()
+	checker.CheckPendingJob(job)
+	checker.snapshotPreparer.wg.Wait()
 	require.True(t, importutilv2.IsSnapshotPreparation(job.GetFiles()))
 	require.Equal(t, internalpb.ImportJobState_Pending, job.GetState(), "the existing timeout/GC loop owns the terminal transition")
 }

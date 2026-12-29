@@ -19,6 +19,7 @@ package importutilv2
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/samber/lo"
 
@@ -33,11 +34,13 @@ const (
 	NumpyFileExt   = ".npy"
 	ParquetFileExt = ".parquet"
 	CSVFileExt     = ".csv"
+	LanceFileExt   = ".lance"
 )
 
-// FileType is the reader format of an import file, derived from its path suffix
-// by GetFileType. It is a Go enum, not a wire type: DataCoord and the DataNode
-// both derive it from the file path, so it never travels in a plan.
+// FileType is the reader format of an import file. GetFileType derives it from the
+// path suffix, or from lance_source for a part of a Lance dataset. It is a Go enum,
+// not a wire type: DataCoord and the DataNode both derive it, so it never travels in
+// a plan.
 type FileType int
 
 const (
@@ -48,6 +51,7 @@ const (
 	FileTypeParquet
 	FileTypeCsv
 	FileTypeBackupBinlog
+	FileTypeLance
 )
 
 func (t FileType) String() string {
@@ -62,6 +66,8 @@ func (t FileType) String() string {
 		return "Parquet"
 	case FileTypeCsv:
 		return "Csv"
+	case FileTypeLance:
+		return "Lance"
 	case FileTypeBackupBinlog:
 		return "BackupBinlog"
 	default:
@@ -89,12 +95,61 @@ func PreImportV3Metadata(files []*internalpb.ImportFile, options Options) (metad
 	return len(files) > 0, hasParquet
 }
 
+// importFileExt returns the extension that decides the reader of an import path.
+// A Lance source is a dataset directory, not a file, so its path is the dataset
+// directory and must end with ".lance"; a trailing "/" is allowed. Other formats
+// keep using the plain file extension.
+func importFileExt(path string) string {
+	if ext := filepath.Ext(strings.TrimRight(path, "/")); ext == LanceFileExt {
+		return ext
+	}
+	return filepath.Ext(path)
+}
+
+// urlPathPunctuation is what RFC 3986 allows unescaped in a URL path besides
+// letters and digits.
+const urlPathPunctuation = "-._~!$&'()*+,;=:@/"
+
+// opensOwnKey reports whether Lance opens exactly the key that path names. Lance
+// and milvus-storage put a dataset path into a URL without escaping it, and a URL
+// parser ends the path at '#' or '?', decodes '%', and resolves "." and ".."
+// segments. Any of these opens another key, possibly one that a check of the path
+// as written has refused. A URL cannot hold a space or a non-ASCII character, Lance
+// rejects an empty segment, and a ':' in the first one makes it a URL scheme.
+func opensOwnKey(path string) bool {
+	if strings.ContainsFunc(path, func(r rune) bool {
+		isAlnum := 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
+		return !isAlnum && !strings.ContainsRune(urlPathPunctuation, r)
+	}) {
+		return false
+	}
+	segments := strings.Split(strings.TrimPrefix(strings.TrimRight(path, "/"), "/"), "/")
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return strings.HasPrefix(path, "/") || !strings.Contains(segments[0], ":")
+}
+
+// FileName names an import file in messages and in the progress of its job. The
+// files a Lance dataset was split into all have the name of the dataset.
+func FileName(file *internalpb.ImportFile) string {
+	if source := file.GetLanceSource(); source != nil {
+		return fmt.Sprintf("%v", []string{source.GetDatasetPath()})
+	}
+	return fmt.Sprintf("%v", file.GetPaths())
+}
+
 func GetFileType(file *internalpb.ImportFile) (FileType, error) {
+	if file.GetLanceSource() != nil {
+		return FileTypeLance, nil
+	}
 	if len(file.GetPaths()) == 0 {
 		return FileTypeUnspecified, merr.WrapErrImportFailed("no file to import")
 	}
 	exts := lo.Map(file.GetPaths(), func(path string, _ int) string {
-		return filepath.Ext(path)
+		return importFileExt(path)
 	})
 
 	ext := exts[0]
@@ -132,6 +187,16 @@ func GetFileType(file *internalpb.ImportFile) (FileType, error) {
 			return FileTypeUnspecified, merr.WrapErrImportFailed("for CSV import, accepts only one file")
 		}
 		return FileTypeCsv, nil
+	case LanceFileExt:
+		if len(file.GetPaths()) != 1 {
+			return FileTypeUnspecified, merr.WrapErrImportFailed("for Lance import, accepts only one dataset directory")
+		}
+		if path := file.GetPaths()[0]; !opensOwnKey(path) {
+			return FileTypeUnspecified, merr.WrapErrImportFailedMsg(
+				"invalid Lance dataset path %q: use only ASCII letters, digits and %s, no empty, \".\" or \"..\" segment, "+
+					"and no ':' in the first segment", path, urlPathPunctuation)
+		}
+		return FileTypeLance, nil
 	}
 	return FileTypeUnspecified, merr.WrapErrImportFailedMsg("unexpected file type, files=%v", file.GetPaths())
 }

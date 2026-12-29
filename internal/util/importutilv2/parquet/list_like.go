@@ -413,17 +413,13 @@ func appendFlatNullableFloatListLikeDataAsFloat32(field *schemapb.FieldSchema, l
 	if err := checkFloatListValueType(field, valueReader); err != nil {
 		return flat, validData, err
 	}
-	_, fixedSize := listReader.FixedSize()
 	for i := 0; i < listReader.Len(); i++ {
-		start, end := listReader.ValueOffsets(i)
-		valid := start != end
-		if fixedSize {
-			valid = !listReader.IsNull(i)
-		}
+		valid := !listReader.IsNull(i)
 		validData = append(validData, valid)
 		if !valid {
 			continue
 		}
+		start, end := listReader.ValueOffsets(i)
 		var err error
 		if flat, err = appendFloatListRangeAsFloat32(field, valueReader, flat, start, end); err != nil {
 			return flat, validData, err

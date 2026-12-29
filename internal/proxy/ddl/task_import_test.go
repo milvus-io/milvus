@@ -802,6 +802,28 @@ func TestImportTask_PreExecuteAcceptsNativeListArraySchema(t *testing.T) {
 	})
 }
 
+// TestImportTask_PreExecuteLanceImportsOneDataset pins that a job with a Lance
+// dataset names its version and imports nothing else, because lance_version applies
+// to the whole job.
+func TestImportTask_PreExecuteLanceImportsOneDataset(t *testing.T) {
+	paramtable.Init()
+	version := []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "3"}}
+	run := func(options []*commonpb.KeyValuePair, paths ...string) error {
+		it := newImportTaskForPreExecute(t, options)
+		it.req.Files = nil
+		for i, p := range paths {
+			it.req.Files = append(it.req.Files, &internalpb.ImportFile{Id: int64(i + 1), Paths: []string{p}})
+		}
+		return it.PreExecute(context.Background())
+	}
+
+	require.NoError(t, run(version, "staging/ds.lance/"))
+	require.NoError(t, run(version, "staging/a.parquet", "staging/b.parquet"))
+	require.ErrorContains(t, run(nil, "staging/ds.lance"), importutilv2.LanceVersion)
+	require.ErrorIs(t, run(version, "staging/a.lance", "staging/b.lance"), merr.ErrImportFailed)
+	require.ErrorIs(t, run(version, "staging/a.parquet", "staging/b.lance"), merr.ErrImportFailed)
+}
+
 // TestImportTask_PreExecuteSkipsNumpySchemaCheck pins that the NumPy schema
 // rules run in the datanode: a nullable struct is accepted, and a file named
 // after the struct or one of its sub-fields reaches the import job, which

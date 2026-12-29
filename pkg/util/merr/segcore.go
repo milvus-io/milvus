@@ -386,6 +386,18 @@ func IsPermanentSegcoreErr(err error) bool {
 	return ok && cls.permanent
 }
 
+// IsTransientSegcoreErr reports whether err carries a C++ segcore code of a
+// transient failure, such as throttled object storage. Unlike IsRetryableErr, it
+// also finds the code below a wrapper that has a code of its own.
+func IsTransientSegcoreErr(err error) bool {
+	var segcoreErr *segcoreErrorCode
+	if !errors.As(err, &segcoreErr) {
+		return false
+	}
+	cls, ok := classForCode(SegcoreCode(segcoreErr.code))
+	return ok && cls.retriable
+}
+
 // IsSegcoreSignal reports whether a segcore error code is a control-flow signal
 // (pretend-finished / cluster-skip) that callers treat as a normal outcome
 // rather than a failure.

@@ -70,6 +70,10 @@ func collectImportV3JobGC(jc *importV3JobContext) {
 	if !time.Now().After(tsoutil.PhysicalTime(jc.job.GetCleanupTs())) {
 		return
 	}
+	if err := removeLanceManifests(jc.ctx, jc.meta.ChunkManager, jc.job); err != nil {
+		jc.log.Warn(jc.ctx, "remove lance explore manifests failed, will retry", mlog.Err(err))
+		return
+	}
 	if !rollbackFailedReplicateImportV3JobGC(jc) {
 		return
 	}

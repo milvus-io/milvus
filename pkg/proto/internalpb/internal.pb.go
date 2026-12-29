@@ -4075,6 +4075,12 @@ type ImportFile struct {
 	// Mutually exclusive with paths. Empty legacy paths make old consumers fail
 	// closed instead of importing rows without the snapshot's L0 deletes.
 	SnapshotSource *SnapshotImportSource `protobuf:"bytes,5,opt,name=snapshot_source,json=snapshotSource,proto3" json:"snapshot_source,omitempty"`
+	// Set on every file of a Lance import once DataCoord has split the dataset. A
+	// job starts with one file without it, the dataset directory in paths, which
+	// no task may read. Mutually exclusive with paths, so that code that reads
+	// paths cannot take a range for the whole dataset, and a DataNode that does not
+	// know this field finds no file and fails.
+	LanceSource *LanceImportSource `protobuf:"bytes,6,opt,name=lance_source,json=lanceSource,proto3" json:"lance_source,omitempty"`
 }
 
 func (x *ImportFile) Reset() {
@@ -4137,6 +4143,92 @@ func (x *ImportFile) GetSnapshotSource() *SnapshotImportSource {
 	return nil
 }
 
+func (x *ImportFile) GetLanceSource() *LanceImportSource {
+	if x != nil {
+		return x.LanceSource
+	}
+	return nil
+}
+
+// LanceImportSource is the part of a Lance dataset that one import file reads.
+// DataCoord explores the pinned version once per job and splits its rows over
+// the job's import files.
+type LanceImportSource struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	// The dataset directory.
+	DatasetPath string `protobuf:"bytes,1,opt,name=dataset_path,json=datasetPath,proto3" json:"dataset_path,omitempty"`
+	// The manifest explore wrote, which lists the fragments of the version.
+	ExploreManifestPath string `protobuf:"bytes,2,opt,name=explore_manifest_path,json=exploreManifestPath,proto3" json:"explore_manifest_path,omitempty"`
+	// The rows [row_begin, row_end) of the version, without its deleted rows,
+	// numbered through the fragments of that list in the order of their paths. Both
+	// are 0 when the version has no row.
+	RowBegin int64 `protobuf:"varint,3,opt,name=row_begin,json=rowBegin,proto3" json:"row_begin,omitempty"`
+	RowEnd   int64 `protobuf:"varint,4,opt,name=row_end,json=rowEnd,proto3" json:"row_end,omitempty"`
+}
+
+func (x *LanceImportSource) Reset() {
+	*x = LanceImportSource{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_internal_proto_msgTypes[41]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *LanceImportSource) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LanceImportSource) ProtoMessage() {}
+
+func (x *LanceImportSource) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[41]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LanceImportSource.ProtoReflect.Descriptor instead.
+func (*LanceImportSource) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *LanceImportSource) GetDatasetPath() string {
+	if x != nil {
+		return x.DatasetPath
+	}
+	return ""
+}
+
+func (x *LanceImportSource) GetExploreManifestPath() string {
+	if x != nil {
+		return x.ExploreManifestPath
+	}
+	return ""
+}
+
+func (x *LanceImportSource) GetRowBegin() int64 {
+	if x != nil {
+		return x.RowBegin
+	}
+	return 0
+}
+
+func (x *LanceImportSource) GetRowEnd() int64 {
+	if x != nil {
+		return x.RowEnd
+	}
+	return 0
+}
+
 type ImportRequestInternal struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -4163,7 +4255,7 @@ type ImportRequestInternal struct {
 func (x *ImportRequestInternal) Reset() {
 	*x = ImportRequestInternal{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[41]
+		mi := &file_internal_proto_msgTypes[42]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4176,7 +4268,7 @@ func (x *ImportRequestInternal) String() string {
 func (*ImportRequestInternal) ProtoMessage() {}
 
 func (x *ImportRequestInternal) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[41]
+	mi := &file_internal_proto_msgTypes[42]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4189,7 +4281,7 @@ func (x *ImportRequestInternal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportRequestInternal.ProtoReflect.Descriptor instead.
 func (*ImportRequestInternal) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{41}
+	return file_internal_proto_rawDescGZIP(), []int{42}
 }
 
 // Deprecated: Marked as deprecated in internal.proto.
@@ -4299,7 +4391,7 @@ type ImportRequest struct {
 func (x *ImportRequest) Reset() {
 	*x = ImportRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[42]
+		mi := &file_internal_proto_msgTypes[43]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4312,7 +4404,7 @@ func (x *ImportRequest) String() string {
 func (*ImportRequest) ProtoMessage() {}
 
 func (x *ImportRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[42]
+	mi := &file_internal_proto_msgTypes[43]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4325,7 +4417,7 @@ func (x *ImportRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportRequest.ProtoReflect.Descriptor instead.
 func (*ImportRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{42}
+	return file_internal_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ImportRequest) GetDbName() string {
@@ -4375,7 +4467,7 @@ type ImportResponse struct {
 func (x *ImportResponse) Reset() {
 	*x = ImportResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[43]
+		mi := &file_internal_proto_msgTypes[44]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4388,7 +4480,7 @@ func (x *ImportResponse) String() string {
 func (*ImportResponse) ProtoMessage() {}
 
 func (x *ImportResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[43]
+	mi := &file_internal_proto_msgTypes[44]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4401,7 +4493,7 @@ func (x *ImportResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportResponse.ProtoReflect.Descriptor instead.
 func (*ImportResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{43}
+	return file_internal_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ImportResponse) GetStatus() *commonpb.Status {
@@ -4430,7 +4522,7 @@ type GetImportProgressRequest struct {
 func (x *GetImportProgressRequest) Reset() {
 	*x = GetImportProgressRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[44]
+		mi := &file_internal_proto_msgTypes[45]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4443,7 +4535,7 @@ func (x *GetImportProgressRequest) String() string {
 func (*GetImportProgressRequest) ProtoMessage() {}
 
 func (x *GetImportProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[44]
+	mi := &file_internal_proto_msgTypes[45]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4456,7 +4548,7 @@ func (x *GetImportProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetImportProgressRequest.ProtoReflect.Descriptor instead.
 func (*GetImportProgressRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{44}
+	return file_internal_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *GetImportProgressRequest) GetDbName() string {
@@ -4491,7 +4583,7 @@ type ImportTaskProgress struct {
 func (x *ImportTaskProgress) Reset() {
 	*x = ImportTaskProgress{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[45]
+		mi := &file_internal_proto_msgTypes[46]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4504,7 +4596,7 @@ func (x *ImportTaskProgress) String() string {
 func (*ImportTaskProgress) ProtoMessage() {}
 
 func (x *ImportTaskProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[45]
+	mi := &file_internal_proto_msgTypes[46]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4517,7 +4609,7 @@ func (x *ImportTaskProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportTaskProgress.ProtoReflect.Descriptor instead.
 func (*ImportTaskProgress) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{45}
+	return file_internal_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ImportTaskProgress) GetFileName() string {
@@ -4599,7 +4691,7 @@ type GetImportProgressResponse struct {
 func (x *GetImportProgressResponse) Reset() {
 	*x = GetImportProgressResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[46]
+		mi := &file_internal_proto_msgTypes[47]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4612,7 +4704,7 @@ func (x *GetImportProgressResponse) String() string {
 func (*GetImportProgressResponse) ProtoMessage() {}
 
 func (x *GetImportProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[46]
+	mi := &file_internal_proto_msgTypes[47]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4625,7 +4717,7 @@ func (x *GetImportProgressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetImportProgressResponse.ProtoReflect.Descriptor instead.
 func (*GetImportProgressResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{46}
+	return file_internal_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *GetImportProgressResponse) GetStatus() *commonpb.Status {
@@ -4724,7 +4816,7 @@ type ListImportsRequestInternal struct {
 func (x *ListImportsRequestInternal) Reset() {
 	*x = ListImportsRequestInternal{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[47]
+		mi := &file_internal_proto_msgTypes[48]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4737,7 +4829,7 @@ func (x *ListImportsRequestInternal) String() string {
 func (*ListImportsRequestInternal) ProtoMessage() {}
 
 func (x *ListImportsRequestInternal) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[47]
+	mi := &file_internal_proto_msgTypes[48]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4750,7 +4842,7 @@ func (x *ListImportsRequestInternal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListImportsRequestInternal.ProtoReflect.Descriptor instead.
 func (*ListImportsRequestInternal) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{47}
+	return file_internal_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ListImportsRequestInternal) GetDbID() int64 {
@@ -4779,7 +4871,7 @@ type ListImportsRequest struct {
 func (x *ListImportsRequest) Reset() {
 	*x = ListImportsRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[48]
+		mi := &file_internal_proto_msgTypes[49]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4792,7 +4884,7 @@ func (x *ListImportsRequest) String() string {
 func (*ListImportsRequest) ProtoMessage() {}
 
 func (x *ListImportsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[48]
+	mi := &file_internal_proto_msgTypes[49]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4805,7 +4897,7 @@ func (x *ListImportsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListImportsRequest.ProtoReflect.Descriptor instead.
 func (*ListImportsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{48}
+	return file_internal_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *ListImportsRequest) GetDbName() string {
@@ -4840,7 +4932,7 @@ type ListImportsResponse struct {
 func (x *ListImportsResponse) Reset() {
 	*x = ListImportsResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[49]
+		mi := &file_internal_proto_msgTypes[50]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4853,7 +4945,7 @@ func (x *ListImportsResponse) String() string {
 func (*ListImportsResponse) ProtoMessage() {}
 
 func (x *ListImportsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[49]
+	mi := &file_internal_proto_msgTypes[50]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4866,7 +4958,7 @@ func (x *ListImportsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListImportsResponse.ProtoReflect.Descriptor instead.
 func (*ListImportsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{49}
+	return file_internal_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ListImportsResponse) GetStatus() *commonpb.Status {
@@ -4931,7 +5023,7 @@ type GetSegmentsInfoRequest struct {
 func (x *GetSegmentsInfoRequest) Reset() {
 	*x = GetSegmentsInfoRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[50]
+		mi := &file_internal_proto_msgTypes[51]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -4944,7 +5036,7 @@ func (x *GetSegmentsInfoRequest) String() string {
 func (*GetSegmentsInfoRequest) ProtoMessage() {}
 
 func (x *GetSegmentsInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[50]
+	mi := &file_internal_proto_msgTypes[51]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4957,7 +5049,7 @@ func (x *GetSegmentsInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSegmentsInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetSegmentsInfoRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{50}
+	return file_internal_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *GetSegmentsInfoRequest) GetDbName() string {
@@ -4993,7 +5085,7 @@ type FieldBinlog struct {
 func (x *FieldBinlog) Reset() {
 	*x = FieldBinlog{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[51]
+		mi := &file_internal_proto_msgTypes[52]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5006,7 +5098,7 @@ func (x *FieldBinlog) String() string {
 func (*FieldBinlog) ProtoMessage() {}
 
 func (x *FieldBinlog) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[51]
+	mi := &file_internal_proto_msgTypes[52]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5019,7 +5111,7 @@ func (x *FieldBinlog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FieldBinlog.ProtoReflect.Descriptor instead.
 func (*FieldBinlog) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{51}
+	return file_internal_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *FieldBinlog) GetFieldID() int64 {
@@ -5057,7 +5149,7 @@ type SegmentInfo struct {
 func (x *SegmentInfo) Reset() {
 	*x = SegmentInfo{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[52]
+		mi := &file_internal_proto_msgTypes[53]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5070,7 +5162,7 @@ func (x *SegmentInfo) String() string {
 func (*SegmentInfo) ProtoMessage() {}
 
 func (x *SegmentInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[52]
+	mi := &file_internal_proto_msgTypes[53]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5083,7 +5175,7 @@ func (x *SegmentInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SegmentInfo.ProtoReflect.Descriptor instead.
 func (*SegmentInfo) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{52}
+	return file_internal_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *SegmentInfo) GetSegmentID() int64 {
@@ -5175,7 +5267,7 @@ type GetSegmentsInfoResponse struct {
 func (x *GetSegmentsInfoResponse) Reset() {
 	*x = GetSegmentsInfoResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[53]
+		mi := &file_internal_proto_msgTypes[54]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5188,7 +5280,7 @@ func (x *GetSegmentsInfoResponse) String() string {
 func (*GetSegmentsInfoResponse) ProtoMessage() {}
 
 func (x *GetSegmentsInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[53]
+	mi := &file_internal_proto_msgTypes[54]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5201,7 +5293,7 @@ func (x *GetSegmentsInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSegmentsInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetSegmentsInfoResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{53}
+	return file_internal_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *GetSegmentsInfoResponse) GetStatus() *commonpb.Status {
@@ -5229,7 +5321,7 @@ type GetQuotaMetricsRequest struct {
 func (x *GetQuotaMetricsRequest) Reset() {
 	*x = GetQuotaMetricsRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[54]
+		mi := &file_internal_proto_msgTypes[55]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5242,7 +5334,7 @@ func (x *GetQuotaMetricsRequest) String() string {
 func (*GetQuotaMetricsRequest) ProtoMessage() {}
 
 func (x *GetQuotaMetricsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[54]
+	mi := &file_internal_proto_msgTypes[55]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5255,7 +5347,7 @@ func (x *GetQuotaMetricsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQuotaMetricsRequest.ProtoReflect.Descriptor instead.
 func (*GetQuotaMetricsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{54}
+	return file_internal_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *GetQuotaMetricsRequest) GetBase() *commonpb.MsgBase {
@@ -5277,7 +5369,7 @@ type GetQuotaMetricsResponse struct {
 func (x *GetQuotaMetricsResponse) Reset() {
 	*x = GetQuotaMetricsResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[55]
+		mi := &file_internal_proto_msgTypes[56]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5290,7 +5382,7 @@ func (x *GetQuotaMetricsResponse) String() string {
 func (*GetQuotaMetricsResponse) ProtoMessage() {}
 
 func (x *GetQuotaMetricsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[55]
+	mi := &file_internal_proto_msgTypes[56]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5303,7 +5395,7 @@ func (x *GetQuotaMetricsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQuotaMetricsResponse.ProtoReflect.Descriptor instead.
 func (*GetQuotaMetricsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{55}
+	return file_internal_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *GetQuotaMetricsResponse) GetStatus() *commonpb.Status {
@@ -5331,7 +5423,7 @@ type GetFeatureUsageRequest struct {
 func (x *GetFeatureUsageRequest) Reset() {
 	*x = GetFeatureUsageRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[56]
+		mi := &file_internal_proto_msgTypes[57]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5344,7 +5436,7 @@ func (x *GetFeatureUsageRequest) String() string {
 func (*GetFeatureUsageRequest) ProtoMessage() {}
 
 func (x *GetFeatureUsageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[56]
+	mi := &file_internal_proto_msgTypes[57]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5357,7 +5449,7 @@ func (x *GetFeatureUsageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFeatureUsageRequest.ProtoReflect.Descriptor instead.
 func (*GetFeatureUsageRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{56}
+	return file_internal_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *GetFeatureUsageRequest) GetBase() *commonpb.MsgBase {
@@ -5387,7 +5479,7 @@ type FeatureEntry struct {
 func (x *FeatureEntry) Reset() {
 	*x = FeatureEntry{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[57]
+		mi := &file_internal_proto_msgTypes[58]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5400,7 +5492,7 @@ func (x *FeatureEntry) String() string {
 func (*FeatureEntry) ProtoMessage() {}
 
 func (x *FeatureEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[57]
+	mi := &file_internal_proto_msgTypes[58]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5413,7 +5505,7 @@ func (x *FeatureEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FeatureEntry.ProtoReflect.Descriptor instead.
 func (*FeatureEntry) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{57}
+	return file_internal_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *FeatureEntry) GetGroup() string {
@@ -5469,7 +5561,7 @@ type GetFeatureUsageResponse struct {
 func (x *GetFeatureUsageResponse) Reset() {
 	*x = GetFeatureUsageResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[58]
+		mi := &file_internal_proto_msgTypes[59]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5482,7 +5574,7 @@ func (x *GetFeatureUsageResponse) String() string {
 func (*GetFeatureUsageResponse) ProtoMessage() {}
 
 func (x *GetFeatureUsageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[58]
+	mi := &file_internal_proto_msgTypes[59]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5495,7 +5587,7 @@ func (x *GetFeatureUsageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFeatureUsageResponse.ProtoReflect.Descriptor instead.
 func (*GetFeatureUsageResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{58}
+	return file_internal_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *GetFeatureUsageResponse) GetStatus() *commonpb.Status {
@@ -5565,7 +5657,7 @@ type FeatureUsageNode struct {
 func (x *FeatureUsageNode) Reset() {
 	*x = FeatureUsageNode{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[59]
+		mi := &file_internal_proto_msgTypes[60]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5578,7 +5670,7 @@ func (x *FeatureUsageNode) String() string {
 func (*FeatureUsageNode) ProtoMessage() {}
 
 func (x *FeatureUsageNode) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[59]
+	mi := &file_internal_proto_msgTypes[60]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5591,7 +5683,7 @@ func (x *FeatureUsageNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FeatureUsageNode.ProtoReflect.Descriptor instead.
 func (*FeatureUsageNode) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{59}
+	return file_internal_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *FeatureUsageNode) GetRole() string {
@@ -5659,7 +5751,7 @@ type FeatureUsageReport struct {
 func (x *FeatureUsageReport) Reset() {
 	*x = FeatureUsageReport{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[60]
+		mi := &file_internal_proto_msgTypes[61]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5672,7 +5764,7 @@ func (x *FeatureUsageReport) String() string {
 func (*FeatureUsageReport) ProtoMessage() {}
 
 func (x *FeatureUsageReport) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[60]
+	mi := &file_internal_proto_msgTypes[61]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5685,7 +5777,7 @@ func (x *FeatureUsageReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FeatureUsageReport.ProtoReflect.Descriptor instead.
 func (*FeatureUsageReport) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{60}
+	return file_internal_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *FeatureUsageReport) GetStatus() *commonpb.Status {
@@ -5737,7 +5829,7 @@ type FileResourceInfo struct {
 func (x *FileResourceInfo) Reset() {
 	*x = FileResourceInfo{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[61]
+		mi := &file_internal_proto_msgTypes[62]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5750,7 +5842,7 @@ func (x *FileResourceInfo) String() string {
 func (*FileResourceInfo) ProtoMessage() {}
 
 func (x *FileResourceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[61]
+	mi := &file_internal_proto_msgTypes[62]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5763,7 +5855,7 @@ func (x *FileResourceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileResourceInfo.ProtoReflect.Descriptor instead.
 func (*FileResourceInfo) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{61}
+	return file_internal_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *FileResourceInfo) GetName() string {
@@ -5806,7 +5898,7 @@ type SyncFileResourceRequest struct {
 func (x *SyncFileResourceRequest) Reset() {
 	*x = SyncFileResourceRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[62]
+		mi := &file_internal_proto_msgTypes[63]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5819,7 +5911,7 @@ func (x *SyncFileResourceRequest) String() string {
 func (*SyncFileResourceRequest) ProtoMessage() {}
 
 func (x *SyncFileResourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[62]
+	mi := &file_internal_proto_msgTypes[63]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5832,7 +5924,7 @@ func (x *SyncFileResourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncFileResourceRequest.ProtoReflect.Descriptor instead.
 func (*SyncFileResourceRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{62}
+	return file_internal_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *SyncFileResourceRequest) GetResources() []*FileResourceInfo {
@@ -5861,7 +5953,7 @@ type BackupEzkRequest struct {
 func (x *BackupEzkRequest) Reset() {
 	*x = BackupEzkRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[63]
+		mi := &file_internal_proto_msgTypes[64]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5874,7 +5966,7 @@ func (x *BackupEzkRequest) String() string {
 func (*BackupEzkRequest) ProtoMessage() {}
 
 func (x *BackupEzkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[63]
+	mi := &file_internal_proto_msgTypes[64]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5887,7 +5979,7 @@ func (x *BackupEzkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupEzkRequest.ProtoReflect.Descriptor instead.
 func (*BackupEzkRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{63}
+	return file_internal_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *BackupEzkRequest) GetBase() *commonpb.MsgBase {
@@ -5916,7 +6008,7 @@ type BackupEzkResponse struct {
 func (x *BackupEzkResponse) Reset() {
 	*x = BackupEzkResponse{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[64]
+		mi := &file_internal_proto_msgTypes[65]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5929,7 +6021,7 @@ func (x *BackupEzkResponse) String() string {
 func (*BackupEzkResponse) ProtoMessage() {}
 
 func (x *BackupEzkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[64]
+	mi := &file_internal_proto_msgTypes[65]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5942,7 +6034,7 @@ func (x *BackupEzkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupEzkResponse.ProtoReflect.Descriptor instead.
 func (*BackupEzkResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{64}
+	return file_internal_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *BackupEzkResponse) GetStatus() *commonpb.Status {
@@ -5973,7 +6065,7 @@ type CollectionVisibilitySnapshot struct {
 func (x *CollectionVisibilitySnapshot) Reset() {
 	*x = CollectionVisibilitySnapshot{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[65]
+		mi := &file_internal_proto_msgTypes[66]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -5986,7 +6078,7 @@ func (x *CollectionVisibilitySnapshot) String() string {
 func (*CollectionVisibilitySnapshot) ProtoMessage() {}
 
 func (x *CollectionVisibilitySnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[65]
+	mi := &file_internal_proto_msgTypes[66]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5999,7 +6091,7 @@ func (x *CollectionVisibilitySnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectionVisibilitySnapshot.ProtoReflect.Descriptor instead.
 func (*CollectionVisibilitySnapshot) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{65}
+	return file_internal_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *CollectionVisibilitySnapshot) GetFormatVersion() uint32 {
@@ -6029,7 +6121,7 @@ type RoleCollectionVisibility struct {
 func (x *RoleCollectionVisibility) Reset() {
 	*x = RoleCollectionVisibility{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[66]
+		mi := &file_internal_proto_msgTypes[67]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -6042,7 +6134,7 @@ func (x *RoleCollectionVisibility) String() string {
 func (*RoleCollectionVisibility) ProtoMessage() {}
 
 func (x *RoleCollectionVisibility) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[66]
+	mi := &file_internal_proto_msgTypes[67]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6055,7 +6147,7 @@ func (x *RoleCollectionVisibility) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoleCollectionVisibility.ProtoReflect.Descriptor instead.
 func (*RoleCollectionVisibility) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{66}
+	return file_internal_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *RoleCollectionVisibility) GetRole() string {
@@ -6084,7 +6176,7 @@ type CollectionVisibilityRule struct {
 func (x *CollectionVisibilityRule) Reset() {
 	*x = CollectionVisibilityRule{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[67]
+		mi := &file_internal_proto_msgTypes[68]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -6097,7 +6189,7 @@ func (x *CollectionVisibilityRule) String() string {
 func (*CollectionVisibilityRule) ProtoMessage() {}
 
 func (x *CollectionVisibilityRule) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[67]
+	mi := &file_internal_proto_msgTypes[68]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6110,7 +6202,7 @@ func (x *CollectionVisibilityRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectionVisibilityRule.ProtoReflect.Descriptor instead.
 func (*CollectionVisibilityRule) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{67}
+	return file_internal_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *CollectionVisibilityRule) GetDbName() string {
@@ -6143,7 +6235,7 @@ type SnapshotImportV2Reference struct {
 func (x *SnapshotImportV2Reference) Reset() {
 	*x = SnapshotImportV2Reference{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_internal_proto_msgTypes[68]
+		mi := &file_internal_proto_msgTypes[69]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -6156,7 +6248,7 @@ func (x *SnapshotImportV2Reference) String() string {
 func (*SnapshotImportV2Reference) ProtoMessage() {}
 
 func (x *SnapshotImportV2Reference) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[68]
+	mi := &file_internal_proto_msgTypes[69]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6169,7 +6261,7 @@ func (x *SnapshotImportV2Reference) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotImportV2Reference.ProtoReflect.Descriptor instead.
 func (*SnapshotImportV2Reference) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{68}
+	return file_internal_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *SnapshotImportV2Reference) GetSegmentId() int64 {
@@ -6981,7 +7073,7 @@ var file_internal_proto_rawDesc = []byte{
 	0x6c, 0x65, 0x67, 0x61, 0x63, 0x79, 0x4c, 0x30, 0x44, 0x65, 0x6c, 0x74, 0x61, 0x6c, 0x6f, 0x67,
 	0x73, 0x12, 0x2a, 0x0a, 0x11, 0x6d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x5f, 0x6c, 0x30,
 	0x5f, 0x70, 0x61, 0x74, 0x68, 0x73, 0x18, 0x04, 0x20, 0x03, 0x28, 0x09, 0x52, 0x0f, 0x6d, 0x61,
-	0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x4c, 0x30, 0x50, 0x61, 0x74, 0x68, 0x73, 0x22, 0xc7, 0x01,
+	0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x4c, 0x30, 0x50, 0x61, 0x74, 0x68, 0x73, 0x22, 0x94, 0x02,
 	0x0a, 0x0a, 0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x46, 0x69, 0x6c, 0x65, 0x12, 0x0e, 0x0a, 0x02,
 	0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x03, 0x52, 0x02, 0x69, 0x64, 0x12, 0x14, 0x0a, 0x05,
 	0x70, 0x61, 0x74, 0x68, 0x73, 0x18, 0x02, 0x20, 0x03, 0x28, 0x09, 0x52, 0x05, 0x70, 0x61, 0x74,
@@ -6994,7 +7086,22 @@ var file_internal_proto_rawDesc = []byte{
 	0x6f, 0x74, 0x6f, 0x2e, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2e, 0x53, 0x6e, 0x61,
 	0x70, 0x73, 0x68, 0x6f, 0x74, 0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x53, 0x6f, 0x75, 0x72, 0x63,
 	0x65, 0x52, 0x0e, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x53, 0x6f, 0x75, 0x72, 0x63,
-	0x65, 0x4a, 0x04, 0x08, 0x03, 0x10, 0x04, 0x22, 0xb7, 0x04, 0x0a, 0x15, 0x49, 0x6d, 0x70, 0x6f,
+	0x65, 0x12, 0x4b, 0x0a, 0x0c, 0x6c, 0x61, 0x6e, 0x63, 0x65, 0x5f, 0x73, 0x6f, 0x75, 0x72, 0x63,
+	0x65, 0x18, 0x06, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x28, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73,
+	0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2e,
+	0x4c, 0x61, 0x6e, 0x63, 0x65, 0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x53, 0x6f, 0x75, 0x72, 0x63,
+	0x65, 0x52, 0x0b, 0x6c, 0x61, 0x6e, 0x63, 0x65, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x4a, 0x04,
+	0x08, 0x03, 0x10, 0x04, 0x22, 0xa0, 0x01, 0x0a, 0x11, 0x4c, 0x61, 0x6e, 0x63, 0x65, 0x49, 0x6d,
+	0x70, 0x6f, 0x72, 0x74, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x12, 0x21, 0x0a, 0x0c, 0x64, 0x61,
+	0x74, 0x61, 0x73, 0x65, 0x74, 0x5f, 0x70, 0x61, 0x74, 0x68, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09,
+	0x52, 0x0b, 0x64, 0x61, 0x74, 0x61, 0x73, 0x65, 0x74, 0x50, 0x61, 0x74, 0x68, 0x12, 0x32, 0x0a,
+	0x15, 0x65, 0x78, 0x70, 0x6c, 0x6f, 0x72, 0x65, 0x5f, 0x6d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73,
+	0x74, 0x5f, 0x70, 0x61, 0x74, 0x68, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x13, 0x65, 0x78,
+	0x70, 0x6c, 0x6f, 0x72, 0x65, 0x4d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x50, 0x61, 0x74,
+	0x68, 0x12, 0x1b, 0x0a, 0x09, 0x72, 0x6f, 0x77, 0x5f, 0x62, 0x65, 0x67, 0x69, 0x6e, 0x18, 0x03,
+	0x20, 0x01, 0x28, 0x03, 0x52, 0x08, 0x72, 0x6f, 0x77, 0x42, 0x65, 0x67, 0x69, 0x6e, 0x12, 0x17,
+	0x0a, 0x07, 0x72, 0x6f, 0x77, 0x5f, 0x65, 0x6e, 0x64, 0x18, 0x04, 0x20, 0x01, 0x28, 0x03, 0x52,
+	0x06, 0x72, 0x6f, 0x77, 0x45, 0x6e, 0x64, 0x22, 0xb7, 0x04, 0x0a, 0x15, 0x49, 0x6d, 0x70, 0x6f,
 	0x72, 0x74, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x49, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61,
 	0x6c, 0x12, 0x16, 0x0a, 0x04, 0x64, 0x62, 0x49, 0x44, 0x18, 0x01, 0x20, 0x01, 0x28, 0x03, 0x42,
 	0x02, 0x18, 0x01, 0x52, 0x04, 0x64, 0x62, 0x49, 0x44, 0x12, 0x22, 0x0a, 0x0c, 0x63, 0x6f, 0x6c,
@@ -7391,7 +7498,7 @@ func file_internal_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 71)
+var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 72)
 var file_internal_proto_goTypes = []interface{}{
 	(SearchType)(0),                           // 0: milvus.proto.internal.SearchType
 	(RateScope)(0),                            // 1: milvus.proto.internal.RateScope
@@ -7439,156 +7546,158 @@ var file_internal_proto_goTypes = []interface{}{
 	(*SnapshotImportSource)(nil),              // 43: milvus.proto.internal.SnapshotImportSource
 	(*SnapshotImportL0Source)(nil),            // 44: milvus.proto.internal.SnapshotImportL0Source
 	(*ImportFile)(nil),                        // 45: milvus.proto.internal.ImportFile
-	(*ImportRequestInternal)(nil),             // 46: milvus.proto.internal.ImportRequestInternal
-	(*ImportRequest)(nil),                     // 47: milvus.proto.internal.ImportRequest
-	(*ImportResponse)(nil),                    // 48: milvus.proto.internal.ImportResponse
-	(*GetImportProgressRequest)(nil),          // 49: milvus.proto.internal.GetImportProgressRequest
-	(*ImportTaskProgress)(nil),                // 50: milvus.proto.internal.ImportTaskProgress
-	(*GetImportProgressResponse)(nil),         // 51: milvus.proto.internal.GetImportProgressResponse
-	(*ListImportsRequestInternal)(nil),        // 52: milvus.proto.internal.ListImportsRequestInternal
-	(*ListImportsRequest)(nil),                // 53: milvus.proto.internal.ListImportsRequest
-	(*ListImportsResponse)(nil),               // 54: milvus.proto.internal.ListImportsResponse
-	(*GetSegmentsInfoRequest)(nil),            // 55: milvus.proto.internal.GetSegmentsInfoRequest
-	(*FieldBinlog)(nil),                       // 56: milvus.proto.internal.FieldBinlog
-	(*SegmentInfo)(nil),                       // 57: milvus.proto.internal.SegmentInfo
-	(*GetSegmentsInfoResponse)(nil),           // 58: milvus.proto.internal.GetSegmentsInfoResponse
-	(*GetQuotaMetricsRequest)(nil),            // 59: milvus.proto.internal.GetQuotaMetricsRequest
-	(*GetQuotaMetricsResponse)(nil),           // 60: milvus.proto.internal.GetQuotaMetricsResponse
-	(*GetFeatureUsageRequest)(nil),            // 61: milvus.proto.internal.GetFeatureUsageRequest
-	(*FeatureEntry)(nil),                      // 62: milvus.proto.internal.FeatureEntry
-	(*GetFeatureUsageResponse)(nil),           // 63: milvus.proto.internal.GetFeatureUsageResponse
-	(*FeatureUsageNode)(nil),                  // 64: milvus.proto.internal.FeatureUsageNode
-	(*FeatureUsageReport)(nil),                // 65: milvus.proto.internal.FeatureUsageReport
-	(*FileResourceInfo)(nil),                  // 66: milvus.proto.internal.FileResourceInfo
-	(*SyncFileResourceRequest)(nil),           // 67: milvus.proto.internal.SyncFileResourceRequest
-	(*BackupEzkRequest)(nil),                  // 68: milvus.proto.internal.BackupEzkRequest
-	(*BackupEzkResponse)(nil),                 // 69: milvus.proto.internal.BackupEzkResponse
-	(*CollectionVisibilitySnapshot)(nil),      // 70: milvus.proto.internal.CollectionVisibilitySnapshot
-	(*RoleCollectionVisibility)(nil),          // 71: milvus.proto.internal.RoleCollectionVisibility
-	(*CollectionVisibilityRule)(nil),          // 72: milvus.proto.internal.CollectionVisibilityRule
-	(*SnapshotImportV2Reference)(nil),         // 73: milvus.proto.internal.SnapshotImportV2Reference
-	nil,                                       // 74: milvus.proto.internal.SearchResults.ChannelsMvccEntry
-	nil,                                       // 75: milvus.proto.internal.QueryReadUsage.ValidityBitsEntry
-	(*commonpb.Address)(nil),                  // 76: milvus.proto.common.Address
-	(*commonpb.MsgBase)(nil),                  // 77: milvus.proto.common.MsgBase
-	(*commonpb.Status)(nil),                   // 78: milvus.proto.common.Status
-	(*commonpb.KeyValuePair)(nil),             // 79: milvus.proto.common.KeyValuePair
-	(commonpb.DslType)(0),                     // 80: milvus.proto.common.DslType
-	(commonpb.ConsistencyLevel)(0),            // 81: milvus.proto.common.ConsistencyLevel
-	(*schemapb.SearchResultData)(nil),         // 82: milvus.proto.schema.SearchResultData
-	(*planpb.Aggregate)(nil),                  // 83: milvus.proto.plan.Aggregate
-	(*planpb.OrderByField)(nil),               // 84: milvus.proto.plan.OrderByField
-	(*schemapb.IDs)(nil),                      // 85: milvus.proto.schema.IDs
-	(*schemapb.FieldData)(nil),                // 86: milvus.proto.schema.FieldData
-	(*milvuspb.PrivilegeGroupInfo)(nil),       // 87: milvus.proto.milvus.PrivilegeGroupInfo
-	(*commonpb.IDRange)(nil),                  // 88: milvus.proto.common.IDRange
-	(*schemapb.CollectionSchema)(nil),         // 89: milvus.proto.schema.CollectionSchema
-	(commonpb.SegmentState)(0),                // 90: milvus.proto.common.SegmentState
-	(commonpb.SegmentLevel)(0),                // 91: milvus.proto.common.SegmentLevel
+	(*LanceImportSource)(nil),                 // 46: milvus.proto.internal.LanceImportSource
+	(*ImportRequestInternal)(nil),             // 47: milvus.proto.internal.ImportRequestInternal
+	(*ImportRequest)(nil),                     // 48: milvus.proto.internal.ImportRequest
+	(*ImportResponse)(nil),                    // 49: milvus.proto.internal.ImportResponse
+	(*GetImportProgressRequest)(nil),          // 50: milvus.proto.internal.GetImportProgressRequest
+	(*ImportTaskProgress)(nil),                // 51: milvus.proto.internal.ImportTaskProgress
+	(*GetImportProgressResponse)(nil),         // 52: milvus.proto.internal.GetImportProgressResponse
+	(*ListImportsRequestInternal)(nil),        // 53: milvus.proto.internal.ListImportsRequestInternal
+	(*ListImportsRequest)(nil),                // 54: milvus.proto.internal.ListImportsRequest
+	(*ListImportsResponse)(nil),               // 55: milvus.proto.internal.ListImportsResponse
+	(*GetSegmentsInfoRequest)(nil),            // 56: milvus.proto.internal.GetSegmentsInfoRequest
+	(*FieldBinlog)(nil),                       // 57: milvus.proto.internal.FieldBinlog
+	(*SegmentInfo)(nil),                       // 58: milvus.proto.internal.SegmentInfo
+	(*GetSegmentsInfoResponse)(nil),           // 59: milvus.proto.internal.GetSegmentsInfoResponse
+	(*GetQuotaMetricsRequest)(nil),            // 60: milvus.proto.internal.GetQuotaMetricsRequest
+	(*GetQuotaMetricsResponse)(nil),           // 61: milvus.proto.internal.GetQuotaMetricsResponse
+	(*GetFeatureUsageRequest)(nil),            // 62: milvus.proto.internal.GetFeatureUsageRequest
+	(*FeatureEntry)(nil),                      // 63: milvus.proto.internal.FeatureEntry
+	(*GetFeatureUsageResponse)(nil),           // 64: milvus.proto.internal.GetFeatureUsageResponse
+	(*FeatureUsageNode)(nil),                  // 65: milvus.proto.internal.FeatureUsageNode
+	(*FeatureUsageReport)(nil),                // 66: milvus.proto.internal.FeatureUsageReport
+	(*FileResourceInfo)(nil),                  // 67: milvus.proto.internal.FileResourceInfo
+	(*SyncFileResourceRequest)(nil),           // 68: milvus.proto.internal.SyncFileResourceRequest
+	(*BackupEzkRequest)(nil),                  // 69: milvus.proto.internal.BackupEzkRequest
+	(*BackupEzkResponse)(nil),                 // 70: milvus.proto.internal.BackupEzkResponse
+	(*CollectionVisibilitySnapshot)(nil),      // 71: milvus.proto.internal.CollectionVisibilitySnapshot
+	(*RoleCollectionVisibility)(nil),          // 72: milvus.proto.internal.RoleCollectionVisibility
+	(*CollectionVisibilityRule)(nil),          // 73: milvus.proto.internal.CollectionVisibilityRule
+	(*SnapshotImportV2Reference)(nil),         // 74: milvus.proto.internal.SnapshotImportV2Reference
+	nil,                                       // 75: milvus.proto.internal.SearchResults.ChannelsMvccEntry
+	nil,                                       // 76: milvus.proto.internal.QueryReadUsage.ValidityBitsEntry
+	(*commonpb.Address)(nil),                  // 77: milvus.proto.common.Address
+	(*commonpb.MsgBase)(nil),                  // 78: milvus.proto.common.MsgBase
+	(*commonpb.Status)(nil),                   // 79: milvus.proto.common.Status
+	(*commonpb.KeyValuePair)(nil),             // 80: milvus.proto.common.KeyValuePair
+	(commonpb.DslType)(0),                     // 81: milvus.proto.common.DslType
+	(commonpb.ConsistencyLevel)(0),            // 82: milvus.proto.common.ConsistencyLevel
+	(*schemapb.SearchResultData)(nil),         // 83: milvus.proto.schema.SearchResultData
+	(*planpb.Aggregate)(nil),                  // 84: milvus.proto.plan.Aggregate
+	(*planpb.OrderByField)(nil),               // 85: milvus.proto.plan.OrderByField
+	(*schemapb.IDs)(nil),                      // 86: milvus.proto.schema.IDs
+	(*schemapb.FieldData)(nil),                // 87: milvus.proto.schema.FieldData
+	(*milvuspb.PrivilegeGroupInfo)(nil),       // 88: milvus.proto.milvus.PrivilegeGroupInfo
+	(*commonpb.IDRange)(nil),                  // 89: milvus.proto.common.IDRange
+	(*schemapb.CollectionSchema)(nil),         // 90: milvus.proto.schema.CollectionSchema
+	(commonpb.SegmentState)(0),                // 91: milvus.proto.common.SegmentState
+	(commonpb.SegmentLevel)(0),                // 92: milvus.proto.common.SegmentLevel
 }
 var file_internal_proto_depIdxs = []int32{
-	76, // 0: milvus.proto.internal.NodeInfo.address:type_name -> milvus.proto.common.Address
-	77, // 1: milvus.proto.internal.ClearReadTaskQueueRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 2: milvus.proto.internal.ClearReadTaskQueueComponentResult.status:type_name -> milvus.proto.common.Status
-	78, // 3: milvus.proto.internal.ClearReadTaskQueueResponse.status:type_name -> milvus.proto.common.Status
+	77, // 0: milvus.proto.internal.NodeInfo.address:type_name -> milvus.proto.common.Address
+	78, // 1: milvus.proto.internal.ClearReadTaskQueueRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 2: milvus.proto.internal.ClearReadTaskQueueComponentResult.status:type_name -> milvus.proto.common.Status
+	79, // 3: milvus.proto.internal.ClearReadTaskQueueResponse.status:type_name -> milvus.proto.common.Status
 	10, // 4: milvus.proto.internal.ClearReadTaskQueueResponse.results:type_name -> milvus.proto.internal.ClearReadTaskQueueComponentResult
-	79, // 5: milvus.proto.internal.InitParams.start_params:type_name -> milvus.proto.common.KeyValuePair
-	78, // 6: milvus.proto.internal.StringList.status:type_name -> milvus.proto.common.Status
-	77, // 7: milvus.proto.internal.GetStatisticsRequest.base:type_name -> milvus.proto.common.MsgBase
-	77, // 8: milvus.proto.internal.GetStatisticsResponse.base:type_name -> milvus.proto.common.MsgBase
-	78, // 9: milvus.proto.internal.GetStatisticsResponse.status:type_name -> milvus.proto.common.Status
-	79, // 10: milvus.proto.internal.GetStatisticsResponse.stats:type_name -> milvus.proto.common.KeyValuePair
-	77, // 11: milvus.proto.internal.CreateAliasRequest.base:type_name -> milvus.proto.common.MsgBase
-	77, // 12: milvus.proto.internal.DropAliasRequest.base:type_name -> milvus.proto.common.MsgBase
-	77, // 13: milvus.proto.internal.AlterAliasRequest.base:type_name -> milvus.proto.common.MsgBase
-	77, // 14: milvus.proto.internal.CreateIndexRequest.base:type_name -> milvus.proto.common.MsgBase
-	79, // 15: milvus.proto.internal.CreateIndexRequest.extra_params:type_name -> milvus.proto.common.KeyValuePair
-	80, // 16: milvus.proto.internal.SubSearchRequest.dsl_type:type_name -> milvus.proto.common.DslType
+	80, // 5: milvus.proto.internal.InitParams.start_params:type_name -> milvus.proto.common.KeyValuePair
+	79, // 6: milvus.proto.internal.StringList.status:type_name -> milvus.proto.common.Status
+	78, // 7: milvus.proto.internal.GetStatisticsRequest.base:type_name -> milvus.proto.common.MsgBase
+	78, // 8: milvus.proto.internal.GetStatisticsResponse.base:type_name -> milvus.proto.common.MsgBase
+	79, // 9: milvus.proto.internal.GetStatisticsResponse.status:type_name -> milvus.proto.common.Status
+	80, // 10: milvus.proto.internal.GetStatisticsResponse.stats:type_name -> milvus.proto.common.KeyValuePair
+	78, // 11: milvus.proto.internal.CreateAliasRequest.base:type_name -> milvus.proto.common.MsgBase
+	78, // 12: milvus.proto.internal.DropAliasRequest.base:type_name -> milvus.proto.common.MsgBase
+	78, // 13: milvus.proto.internal.AlterAliasRequest.base:type_name -> milvus.proto.common.MsgBase
+	78, // 14: milvus.proto.internal.CreateIndexRequest.base:type_name -> milvus.proto.common.MsgBase
+	80, // 15: milvus.proto.internal.CreateIndexRequest.extra_params:type_name -> milvus.proto.common.KeyValuePair
+	81, // 16: milvus.proto.internal.SubSearchRequest.dsl_type:type_name -> milvus.proto.common.DslType
 	0,  // 17: milvus.proto.internal.SubSearchRequest.search_type:type_name -> milvus.proto.internal.SearchType
-	77, // 18: milvus.proto.internal.SearchRequest.base:type_name -> milvus.proto.common.MsgBase
-	80, // 19: milvus.proto.internal.SearchRequest.dsl_type:type_name -> milvus.proto.common.DslType
+	78, // 18: milvus.proto.internal.SearchRequest.base:type_name -> milvus.proto.common.MsgBase
+	81, // 19: milvus.proto.internal.SearchRequest.dsl_type:type_name -> milvus.proto.common.DslType
 	20, // 20: milvus.proto.internal.SearchRequest.sub_reqs:type_name -> milvus.proto.internal.SubSearchRequest
-	81, // 21: milvus.proto.internal.SearchRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
+	82, // 21: milvus.proto.internal.SearchRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
 	0,  // 22: milvus.proto.internal.SearchRequest.search_type:type_name -> milvus.proto.internal.SearchType
-	82, // 23: milvus.proto.internal.SubSearchResults.result_data:type_name -> milvus.proto.schema.SearchResultData
+	83, // 23: milvus.proto.internal.SubSearchResults.result_data:type_name -> milvus.proto.schema.SearchResultData
 	24, // 24: milvus.proto.internal.SubSearchResults.hit_locations:type_name -> milvus.proto.internal.SearchHitLocations
-	77, // 25: milvus.proto.internal.SearchResults.base:type_name -> milvus.proto.common.MsgBase
-	78, // 26: milvus.proto.internal.SearchResults.status:type_name -> milvus.proto.common.Status
+	78, // 25: milvus.proto.internal.SearchResults.base:type_name -> milvus.proto.common.MsgBase
+	79, // 26: milvus.proto.internal.SearchResults.status:type_name -> milvus.proto.common.Status
 	25, // 27: milvus.proto.internal.SearchResults.costAggregation:type_name -> milvus.proto.internal.CostAggregation
-	74, // 28: milvus.proto.internal.SearchResults.channels_mvcc:type_name -> milvus.proto.internal.SearchResults.ChannelsMvccEntry
+	75, // 28: milvus.proto.internal.SearchResults.channels_mvcc:type_name -> milvus.proto.internal.SearchResults.ChannelsMvccEntry
 	22, // 29: milvus.proto.internal.SearchResults.sub_results:type_name -> milvus.proto.internal.SubSearchResults
-	82, // 30: milvus.proto.internal.SearchResults.result_data:type_name -> milvus.proto.schema.SearchResultData
+	83, // 30: milvus.proto.internal.SearchResults.result_data:type_name -> milvus.proto.schema.SearchResultData
 	26, // 31: milvus.proto.internal.SearchResults.search_read_usage:type_name -> milvus.proto.internal.QueryReadUsage
 	24, // 32: milvus.proto.internal.SearchResults.hit_locations:type_name -> milvus.proto.internal.SearchHitLocations
 	26, // 33: milvus.proto.internal.CostAggregation.query_read_usage:type_name -> milvus.proto.internal.QueryReadUsage
-	75, // 34: milvus.proto.internal.QueryReadUsage.validity_bits:type_name -> milvus.proto.internal.QueryReadUsage.ValidityBitsEntry
-	77, // 35: milvus.proto.internal.RetrieveRequest.base:type_name -> milvus.proto.common.MsgBase
-	81, // 36: milvus.proto.internal.RetrieveRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
-	83, // 37: milvus.proto.internal.RetrieveRequest.aggregates:type_name -> milvus.proto.plan.Aggregate
-	84, // 38: milvus.proto.internal.RetrieveRequest.order_by_fields:type_name -> milvus.proto.plan.OrderByField
-	77, // 39: milvus.proto.internal.RetrieveResults.base:type_name -> milvus.proto.common.MsgBase
-	78, // 40: milvus.proto.internal.RetrieveResults.status:type_name -> milvus.proto.common.Status
-	85, // 41: milvus.proto.internal.RetrieveResults.ids:type_name -> milvus.proto.schema.IDs
-	86, // 42: milvus.proto.internal.RetrieveResults.fields_data:type_name -> milvus.proto.schema.FieldData
+	76, // 34: milvus.proto.internal.QueryReadUsage.validity_bits:type_name -> milvus.proto.internal.QueryReadUsage.ValidityBitsEntry
+	78, // 35: milvus.proto.internal.RetrieveRequest.base:type_name -> milvus.proto.common.MsgBase
+	82, // 36: milvus.proto.internal.RetrieveRequest.consistency_level:type_name -> milvus.proto.common.ConsistencyLevel
+	84, // 37: milvus.proto.internal.RetrieveRequest.aggregates:type_name -> milvus.proto.plan.Aggregate
+	85, // 38: milvus.proto.internal.RetrieveRequest.order_by_fields:type_name -> milvus.proto.plan.OrderByField
+	78, // 39: milvus.proto.internal.RetrieveResults.base:type_name -> milvus.proto.common.MsgBase
+	79, // 40: milvus.proto.internal.RetrieveResults.status:type_name -> milvus.proto.common.Status
+	86, // 41: milvus.proto.internal.RetrieveResults.ids:type_name -> milvus.proto.schema.IDs
+	87, // 42: milvus.proto.internal.RetrieveResults.fields_data:type_name -> milvus.proto.schema.FieldData
 	25, // 43: milvus.proto.internal.RetrieveResults.costAggregation:type_name -> milvus.proto.internal.CostAggregation
 	28, // 44: milvus.proto.internal.RetrieveResults.element_indices:type_name -> milvus.proto.internal.ElementIndices
-	86, // 45: milvus.proto.internal.RetrieveResults.computed_results:type_name -> milvus.proto.schema.FieldData
+	87, // 45: milvus.proto.internal.RetrieveResults.computed_results:type_name -> milvus.proto.schema.FieldData
 	31, // 46: milvus.proto.internal.MaterializeResults.header:type_name -> milvus.proto.internal.MaterializeHeader
-	78, // 47: milvus.proto.internal.MaterializeHeader.status:type_name -> milvus.proto.common.Status
+	79, // 47: milvus.proto.internal.MaterializeHeader.status:type_name -> milvus.proto.common.Status
 	25, // 48: milvus.proto.internal.MaterializeHeader.cost_aggregation:type_name -> milvus.proto.internal.CostAggregation
-	77, // 49: milvus.proto.internal.LoadIndex.base:type_name -> milvus.proto.common.MsgBase
-	79, // 50: milvus.proto.internal.LoadIndex.index_params:type_name -> milvus.proto.common.KeyValuePair
-	79, // 51: milvus.proto.internal.IndexStats.index_params:type_name -> milvus.proto.common.KeyValuePair
+	78, // 49: milvus.proto.internal.LoadIndex.base:type_name -> milvus.proto.common.MsgBase
+	80, // 50: milvus.proto.internal.LoadIndex.index_params:type_name -> milvus.proto.common.KeyValuePair
+	80, // 51: milvus.proto.internal.IndexStats.index_params:type_name -> milvus.proto.common.KeyValuePair
 	33, // 52: milvus.proto.internal.FieldStats.index_stats:type_name -> milvus.proto.internal.IndexStats
-	77, // 53: milvus.proto.internal.ChannelTimeTickMsg.base:type_name -> milvus.proto.common.MsgBase
-	77, // 54: milvus.proto.internal.ListPolicyRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 55: milvus.proto.internal.ListPolicyResponse.status:type_name -> milvus.proto.common.Status
-	87, // 56: milvus.proto.internal.ListPolicyResponse.privilege_groups:type_name -> milvus.proto.milvus.PrivilegeGroupInfo
-	70, // 57: milvus.proto.internal.ListPolicyResponse.collection_visibility:type_name -> milvus.proto.internal.CollectionVisibilitySnapshot
-	77, // 58: milvus.proto.internal.ShowConfigurationsRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 59: milvus.proto.internal.ShowConfigurationsResponse.status:type_name -> milvus.proto.common.Status
-	79, // 60: milvus.proto.internal.ShowConfigurationsResponse.configuations:type_name -> milvus.proto.common.KeyValuePair
+	78, // 53: milvus.proto.internal.ChannelTimeTickMsg.base:type_name -> milvus.proto.common.MsgBase
+	78, // 54: milvus.proto.internal.ListPolicyRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 55: milvus.proto.internal.ListPolicyResponse.status:type_name -> milvus.proto.common.Status
+	88, // 56: milvus.proto.internal.ListPolicyResponse.privilege_groups:type_name -> milvus.proto.milvus.PrivilegeGroupInfo
+	71, // 57: milvus.proto.internal.ListPolicyResponse.collection_visibility:type_name -> milvus.proto.internal.CollectionVisibilitySnapshot
+	78, // 58: milvus.proto.internal.ShowConfigurationsRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 59: milvus.proto.internal.ShowConfigurationsResponse.status:type_name -> milvus.proto.common.Status
+	80, // 60: milvus.proto.internal.ShowConfigurationsResponse.configuations:type_name -> milvus.proto.common.KeyValuePair
 	2,  // 61: milvus.proto.internal.Rate.rt:type_name -> milvus.proto.internal.RateType
-	73, // 62: milvus.proto.internal.SnapshotImportSource.v2_reference:type_name -> milvus.proto.internal.SnapshotImportV2Reference
-	88, // 63: milvus.proto.internal.ImportFile.id_range:type_name -> milvus.proto.common.IDRange
+	74, // 62: milvus.proto.internal.SnapshotImportSource.v2_reference:type_name -> milvus.proto.internal.SnapshotImportV2Reference
+	89, // 63: milvus.proto.internal.ImportFile.id_range:type_name -> milvus.proto.common.IDRange
 	43, // 64: milvus.proto.internal.ImportFile.snapshot_source:type_name -> milvus.proto.internal.SnapshotImportSource
-	89, // 65: milvus.proto.internal.ImportRequestInternal.schema:type_name -> milvus.proto.schema.CollectionSchema
-	45, // 66: milvus.proto.internal.ImportRequestInternal.files:type_name -> milvus.proto.internal.ImportFile
-	79, // 67: milvus.proto.internal.ImportRequestInternal.options:type_name -> milvus.proto.common.KeyValuePair
-	4,  // 68: milvus.proto.internal.ImportRequestInternal.version:type_name -> milvus.proto.internal.ImportVersion
-	45, // 69: milvus.proto.internal.ImportRequest.files:type_name -> milvus.proto.internal.ImportFile
-	79, // 70: milvus.proto.internal.ImportRequest.options:type_name -> milvus.proto.common.KeyValuePair
-	78, // 71: milvus.proto.internal.ImportResponse.status:type_name -> milvus.proto.common.Status
-	78, // 72: milvus.proto.internal.GetImportProgressResponse.status:type_name -> milvus.proto.common.Status
-	3,  // 73: milvus.proto.internal.GetImportProgressResponse.state:type_name -> milvus.proto.internal.ImportJobState
-	50, // 74: milvus.proto.internal.GetImportProgressResponse.task_progresses:type_name -> milvus.proto.internal.ImportTaskProgress
-	78, // 75: milvus.proto.internal.ListImportsResponse.status:type_name -> milvus.proto.common.Status
-	3,  // 76: milvus.proto.internal.ListImportsResponse.states:type_name -> milvus.proto.internal.ImportJobState
-	90, // 77: milvus.proto.internal.SegmentInfo.state:type_name -> milvus.proto.common.SegmentState
-	91, // 78: milvus.proto.internal.SegmentInfo.level:type_name -> milvus.proto.common.SegmentLevel
-	56, // 79: milvus.proto.internal.SegmentInfo.insert_logs:type_name -> milvus.proto.internal.FieldBinlog
-	56, // 80: milvus.proto.internal.SegmentInfo.delta_logs:type_name -> milvus.proto.internal.FieldBinlog
-	56, // 81: milvus.proto.internal.SegmentInfo.stats_logs:type_name -> milvus.proto.internal.FieldBinlog
-	78, // 82: milvus.proto.internal.GetSegmentsInfoResponse.status:type_name -> milvus.proto.common.Status
-	57, // 83: milvus.proto.internal.GetSegmentsInfoResponse.segmentInfos:type_name -> milvus.proto.internal.SegmentInfo
-	77, // 84: milvus.proto.internal.GetQuotaMetricsRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 85: milvus.proto.internal.GetQuotaMetricsResponse.status:type_name -> milvus.proto.common.Status
-	77, // 86: milvus.proto.internal.GetFeatureUsageRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 87: milvus.proto.internal.GetFeatureUsageResponse.status:type_name -> milvus.proto.common.Status
-	62, // 88: milvus.proto.internal.GetFeatureUsageResponse.entries:type_name -> milvus.proto.internal.FeatureEntry
-	62, // 89: milvus.proto.internal.FeatureUsageNode.entries:type_name -> milvus.proto.internal.FeatureEntry
-	78, // 90: milvus.proto.internal.FeatureUsageReport.status:type_name -> milvus.proto.common.Status
-	64, // 91: milvus.proto.internal.FeatureUsageReport.nodes:type_name -> milvus.proto.internal.FeatureUsageNode
-	66, // 92: milvus.proto.internal.SyncFileResourceRequest.resources:type_name -> milvus.proto.internal.FileResourceInfo
-	77, // 93: milvus.proto.internal.BackupEzkRequest.base:type_name -> milvus.proto.common.MsgBase
-	78, // 94: milvus.proto.internal.BackupEzkResponse.status:type_name -> milvus.proto.common.Status
-	71, // 95: milvus.proto.internal.CollectionVisibilitySnapshot.roles:type_name -> milvus.proto.internal.RoleCollectionVisibility
-	72, // 96: milvus.proto.internal.RoleCollectionVisibility.rules:type_name -> milvus.proto.internal.CollectionVisibilityRule
-	97, // [97:97] is the sub-list for method output_type
-	97, // [97:97] is the sub-list for method input_type
-	97, // [97:97] is the sub-list for extension type_name
-	97, // [97:97] is the sub-list for extension extendee
-	0,  // [0:97] is the sub-list for field type_name
+	46, // 65: milvus.proto.internal.ImportFile.lance_source:type_name -> milvus.proto.internal.LanceImportSource
+	90, // 66: milvus.proto.internal.ImportRequestInternal.schema:type_name -> milvus.proto.schema.CollectionSchema
+	45, // 67: milvus.proto.internal.ImportRequestInternal.files:type_name -> milvus.proto.internal.ImportFile
+	80, // 68: milvus.proto.internal.ImportRequestInternal.options:type_name -> milvus.proto.common.KeyValuePair
+	4,  // 69: milvus.proto.internal.ImportRequestInternal.version:type_name -> milvus.proto.internal.ImportVersion
+	45, // 70: milvus.proto.internal.ImportRequest.files:type_name -> milvus.proto.internal.ImportFile
+	80, // 71: milvus.proto.internal.ImportRequest.options:type_name -> milvus.proto.common.KeyValuePair
+	79, // 72: milvus.proto.internal.ImportResponse.status:type_name -> milvus.proto.common.Status
+	79, // 73: milvus.proto.internal.GetImportProgressResponse.status:type_name -> milvus.proto.common.Status
+	3,  // 74: milvus.proto.internal.GetImportProgressResponse.state:type_name -> milvus.proto.internal.ImportJobState
+	51, // 75: milvus.proto.internal.GetImportProgressResponse.task_progresses:type_name -> milvus.proto.internal.ImportTaskProgress
+	79, // 76: milvus.proto.internal.ListImportsResponse.status:type_name -> milvus.proto.common.Status
+	3,  // 77: milvus.proto.internal.ListImportsResponse.states:type_name -> milvus.proto.internal.ImportJobState
+	91, // 78: milvus.proto.internal.SegmentInfo.state:type_name -> milvus.proto.common.SegmentState
+	92, // 79: milvus.proto.internal.SegmentInfo.level:type_name -> milvus.proto.common.SegmentLevel
+	57, // 80: milvus.proto.internal.SegmentInfo.insert_logs:type_name -> milvus.proto.internal.FieldBinlog
+	57, // 81: milvus.proto.internal.SegmentInfo.delta_logs:type_name -> milvus.proto.internal.FieldBinlog
+	57, // 82: milvus.proto.internal.SegmentInfo.stats_logs:type_name -> milvus.proto.internal.FieldBinlog
+	79, // 83: milvus.proto.internal.GetSegmentsInfoResponse.status:type_name -> milvus.proto.common.Status
+	58, // 84: milvus.proto.internal.GetSegmentsInfoResponse.segmentInfos:type_name -> milvus.proto.internal.SegmentInfo
+	78, // 85: milvus.proto.internal.GetQuotaMetricsRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 86: milvus.proto.internal.GetQuotaMetricsResponse.status:type_name -> milvus.proto.common.Status
+	78, // 87: milvus.proto.internal.GetFeatureUsageRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 88: milvus.proto.internal.GetFeatureUsageResponse.status:type_name -> milvus.proto.common.Status
+	63, // 89: milvus.proto.internal.GetFeatureUsageResponse.entries:type_name -> milvus.proto.internal.FeatureEntry
+	63, // 90: milvus.proto.internal.FeatureUsageNode.entries:type_name -> milvus.proto.internal.FeatureEntry
+	79, // 91: milvus.proto.internal.FeatureUsageReport.status:type_name -> milvus.proto.common.Status
+	65, // 92: milvus.proto.internal.FeatureUsageReport.nodes:type_name -> milvus.proto.internal.FeatureUsageNode
+	67, // 93: milvus.proto.internal.SyncFileResourceRequest.resources:type_name -> milvus.proto.internal.FileResourceInfo
+	78, // 94: milvus.proto.internal.BackupEzkRequest.base:type_name -> milvus.proto.common.MsgBase
+	79, // 95: milvus.proto.internal.BackupEzkResponse.status:type_name -> milvus.proto.common.Status
+	72, // 96: milvus.proto.internal.CollectionVisibilitySnapshot.roles:type_name -> milvus.proto.internal.RoleCollectionVisibility
+	73, // 97: milvus.proto.internal.RoleCollectionVisibility.rules:type_name -> milvus.proto.internal.CollectionVisibilityRule
+	98, // [98:98] is the sub-list for method output_type
+	98, // [98:98] is the sub-list for method input_type
+	98, // [98:98] is the sub-list for extension type_name
+	98, // [98:98] is the sub-list for extension extendee
+	0,  // [0:98] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_init() }
@@ -8090,7 +8199,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[41].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ImportRequestInternal); i {
+			switch v := v.(*LanceImportSource); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8102,7 +8211,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[42].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ImportRequest); i {
+			switch v := v.(*ImportRequestInternal); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8114,7 +8223,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[43].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ImportResponse); i {
+			switch v := v.(*ImportRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8126,7 +8235,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[44].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetImportProgressRequest); i {
+			switch v := v.(*ImportResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8138,7 +8247,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[45].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ImportTaskProgress); i {
+			switch v := v.(*GetImportProgressRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8150,7 +8259,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[46].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetImportProgressResponse); i {
+			switch v := v.(*ImportTaskProgress); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8162,7 +8271,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[47].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ListImportsRequestInternal); i {
+			switch v := v.(*GetImportProgressResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8174,7 +8283,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[48].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ListImportsRequest); i {
+			switch v := v.(*ListImportsRequestInternal); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8186,7 +8295,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[49].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*ListImportsResponse); i {
+			switch v := v.(*ListImportsRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8198,7 +8307,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[50].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetSegmentsInfoRequest); i {
+			switch v := v.(*ListImportsResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8210,7 +8319,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[51].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*FieldBinlog); i {
+			switch v := v.(*GetSegmentsInfoRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8222,7 +8331,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[52].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SegmentInfo); i {
+			switch v := v.(*FieldBinlog); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8234,7 +8343,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[53].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetSegmentsInfoResponse); i {
+			switch v := v.(*SegmentInfo); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8246,7 +8355,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[54].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetQuotaMetricsRequest); i {
+			switch v := v.(*GetSegmentsInfoResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8258,7 +8367,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[55].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetQuotaMetricsResponse); i {
+			switch v := v.(*GetQuotaMetricsRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8270,7 +8379,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[56].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetFeatureUsageRequest); i {
+			switch v := v.(*GetQuotaMetricsResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8282,7 +8391,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[57].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*FeatureEntry); i {
+			switch v := v.(*GetFeatureUsageRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8294,7 +8403,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[58].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*GetFeatureUsageResponse); i {
+			switch v := v.(*FeatureEntry); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8306,7 +8415,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[59].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*FeatureUsageNode); i {
+			switch v := v.(*GetFeatureUsageResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8318,7 +8427,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[60].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*FeatureUsageReport); i {
+			switch v := v.(*FeatureUsageNode); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8330,7 +8439,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[61].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*FileResourceInfo); i {
+			switch v := v.(*FeatureUsageReport); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8342,7 +8451,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[62].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*SyncFileResourceRequest); i {
+			switch v := v.(*FileResourceInfo); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8354,7 +8463,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[63].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*BackupEzkRequest); i {
+			switch v := v.(*SyncFileResourceRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8366,7 +8475,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[64].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*BackupEzkResponse); i {
+			switch v := v.(*BackupEzkRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8378,7 +8487,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[65].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*CollectionVisibilitySnapshot); i {
+			switch v := v.(*BackupEzkResponse); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8390,7 +8499,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[66].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*RoleCollectionVisibility); i {
+			switch v := v.(*CollectionVisibilitySnapshot); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8402,7 +8511,7 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[67].Exporter = func(v interface{}, i int) interface{} {
-			switch v := v.(*CollectionVisibilityRule); i {
+			switch v := v.(*RoleCollectionVisibility); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -8414,6 +8523,18 @@ func file_internal_proto_init() {
 			}
 		}
 		file_internal_proto_msgTypes[68].Exporter = func(v interface{}, i int) interface{} {
+			switch v := v.(*CollectionVisibilityRule); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_internal_proto_msgTypes[69].Exporter = func(v interface{}, i int) interface{} {
 			switch v := v.(*SnapshotImportV2Reference); i {
 			case 0:
 				return &v.state
@@ -8427,14 +8548,14 @@ func file_internal_proto_init() {
 		}
 	}
 	file_internal_proto_msgTypes[32].OneofWrappers = []interface{}{}
-	file_internal_proto_msgTypes[68].OneofWrappers = []interface{}{}
+	file_internal_proto_msgTypes[69].OneofWrappers = []interface{}{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_internal_proto_rawDesc,
 			NumEnums:      5,
-			NumMessages:   71,
+			NumMessages:   72,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

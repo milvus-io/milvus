@@ -1522,6 +1522,34 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
     }
 }
 
+void
+MirrorInternalFsAsExtfs(milvus_storage::api::Properties& properties) {
+    const std::string fs_prefix = PROPERTY_FS_PREFIX;
+    const std::string extfs_prefix =
+        std::string(PROPERTY_EXTFS_PREFIX) + kInternalFsExtfsAlias + ".";
+    std::vector<std::pair<std::string, std::string>> mirrored;
+    for (const auto& [key, value] : properties) {
+        if (key.compare(0, fs_prefix.size(), fs_prefix) != 0) {
+            continue;
+        }
+        std::optional<std::string> text;
+        if (const auto* str = std::get_if<std::string>(&value)) {
+            // Keep empty strings: an absent access key takes the library
+            // default (minioadmin), which conflicts with IAM and GCP tokens.
+            text = *str;
+        } else {
+            text = PropertyValueAsString(properties, key.c_str());
+        }
+        if (text.has_value()) {
+            mirrored.emplace_back(extfs_prefix + key.substr(fs_prefix.size()),
+                                  std::move(*text));
+        }
+    }
+    for (auto& [key, text] : mirrored) {
+        properties[key] = std::move(text);
+    }
+}
+
 std::string
 LoonFSRootPath(const std::string& storage_type, const std::string& root_path) {
     if (storage_type == "local") {

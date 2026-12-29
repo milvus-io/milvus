@@ -1637,3 +1637,47 @@ TEST_F(StorageUtilTest, NormalizePath) {
     EXPECT_EQ(NormalizePath(boost::filesystem::path("./.")), ".");
     EXPECT_EQ(NormalizePath(boost::filesystem::path("./..")), "..");
 }
+
+// Lance explore records fragments as absolute URIs (scheme://address/bucket/key)
+// and milvus-storage resolves an absolute URI only through extfs.<alias>.*. A
+// dataset in Milvus's own storage (Lance bulk import) must resolve with the
+// internal filesystem's config once that config is mirrored, and nothing else
+// may match it.
+TEST(StorageLoonProperties, MirrorInternalFsAsExtfs) {
+    CStorageConfig config{};
+    config.storage_type = "remote";
+    config.address = "localhost:9000";
+    config.bucket_name = "a-bucket";
+    config.access_key_id = "ak";
+    config.access_key_value = "sk";
+    config.region = "us-east-1";
+    config.cloud_provider = "aliyun";
+    auto properties = MakeInternalPropertiesFromStorageConfig(config);
+    const std::string internal_uri = "s3://localhost:9000/a-bucket/ds.lance";
+    EXPECT_FALSE(milvus_storage::FilesystemCache::resolve_config(properties,
+                                                                 internal_uri)
+                     .ok());
+
+    MirrorInternalFsAsExtfs(*properties);
+    const auto resolved = milvus_storage::FilesystemCache::resolve_config(
+        properties, internal_uri);
+    ASSERT_TRUE(resolved.ok()) << resolved.status().ToString();
+    // Storage without SSL gets an http:// address; the URI matches without it.
+    EXPECT_EQ(resolved->address, "http://localhost:9000");
+    EXPECT_EQ(resolved->bucket_name, "a-bucket");
+    EXPECT_EQ(resolved->access_key_id, "ak");
+    EXPECT_EQ(resolved->access_key_value, "sk");
+
+    // Another bucket or endpoint is not the internal storage.
+    EXPECT_FALSE(milvus_storage::FilesystemCache::resolve_config(
+                     properties, "s3://localhost:9000/other/ds.lance")
+                     .ok());
+    EXPECT_FALSE(milvus_storage::FilesystemCache::resolve_config(
+                     properties, "s3://other:9000/a-bucket/ds.lance")
+                     .ok());
+    // Relative paths keep resolving through fs.*.
+    const auto relative =
+        milvus_storage::FilesystemCache::resolve_config(properties, "a/b");
+    ASSERT_TRUE(relative.ok()) << relative.status().ToString();
+    EXPECT_EQ(relative->bucket_name, "a-bucket");
+}

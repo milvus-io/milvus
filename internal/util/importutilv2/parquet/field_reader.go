@@ -37,9 +37,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// columnReader is where a FieldReader gets the data of its column from: a
+// pqarrow.ColumnReader for a Parquet file, or an arrowColumn.
+type columnReader interface {
+	NextBatch(size int64) (*arrow.Chunked, error)
+	Field() *arrow.Field
+	Release()
+}
+
 type FieldReader struct {
 	columnIndex  int
-	columnReader *pqarrow.ColumnReader
+	columnReader columnReader
 
 	dim            int
 	field          *schemapb.FieldSchema
@@ -60,12 +68,20 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	if err != nil {
 		return nil, err
 	}
+	cr, err := newFieldReader(columnReader, columnIndex, field, timezone)
+	if err != nil {
+		columnReader.Release()
+		return nil, err
+	}
+	return cr, nil
+}
 
+func newFieldReader(column columnReader, columnIndex int, field *schemapb.FieldSchema, timezone string) (*FieldReader, error) {
 	var dim int64 = 1
 	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+		var err error
 		dim, err = typeutil.GetDim(field)
 		if err != nil {
-			columnReader.Release()
 			return nil, err
 		}
 	}
@@ -74,12 +90,12 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	// because we don't intend to check it every time the Next() is called
 	sparseIsString := true
 	if field.GetDataType() == schemapb.DataType_SparseFloatVector {
-		_, sparseIsString = IsValidSparseVectorSchema(columnReader.Field().Type)
+		_, sparseIsString = IsValidSparseVectorSchema(column.Field().Type)
 	}
 
 	cr := &FieldReader{
 		columnIndex:    columnIndex,
-		columnReader:   columnReader,
+		columnReader:   column,
 		dim:            int(dim),
 		field:          field,
 		sparseIsString: sparseIsString,
@@ -103,7 +119,7 @@ func wrapParquetErr(err error) error {
 	if merr.IsMilvusError(err) {
 		return err
 	}
-	return common.WrapDecodeErr(err, "read parquet column data")
+	return common.WrapDecodeErr(err, "read column data")
 }
 
 // appendNext lets column decoders fill the unused tail of the destination.
@@ -397,7 +413,7 @@ func ReadNullableBoolData(pcr *FieldReader, count int64) (any, []bool, error) {
 		} else {
 			validData = append(validData, bytesToValidData(dataNums, boolReader.NullBitmapBytes())...)
 			for i := 0; i < dataNums; i++ {
-				data = append(data, boolReader.Value(i))
+				data = append(data, boolReader.IsValid(i) && boolReader.Value(i))
 			}
 		}
 	}
@@ -467,6 +483,18 @@ func ReadIntegerOrFloatData[T constraints.Integer | constraints.Float](pcr *Fiel
 	return data, nil
 }
 
+// appendNullableNumbers appends the values of a column, with 0 for a null row. What the
+// column holds for a null row can be anything, such as the NaN of a pandas table.
+func appendNullableNumbers[T, V constraints.Integer | constraints.Float](data []T, column arrow.Array, values []V) []T {
+	for i, value := range values {
+		if column.IsNull(i) {
+			value = 0
+		}
+		data = append(data, T(value))
+	}
+	return data
+}
+
 func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](pcr *FieldReader, count int64) (any, []bool, error) {
 	chunked, err := pcr.columnReader.NextBatch(count)
 	if err != nil {
@@ -476,51 +504,28 @@ func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](p
 	data := columnValues[T](pcr, int(count))
 	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
-		dataNums := chunk.Data().Len()
-		switch chunk.DataType().ID() {
-		case arrow.INT8:
-			int8Reader := chunk.(*array.Int8)
-			validData = append(validData, bytesToValidData(dataNums, int8Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int8Reader.Value(i)))
-			}
-		case arrow.INT16:
-			int16Reader := chunk.(*array.Int16)
-			validData = append(validData, bytesToValidData(dataNums, int16Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int16Reader.Value(i)))
-			}
-		case arrow.INT32:
-			int32Reader := chunk.(*array.Int32)
-			validData = append(validData, bytesToValidData(dataNums, int32Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int32Reader.Value(i)))
-			}
-		case arrow.INT64:
-			int64Reader := chunk.(*array.Int64)
-			validData = append(validData, bytesToValidData(dataNums, int64Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int64Reader.Value(i)))
-			}
-		case arrow.FLOAT32:
-			float32Reader := chunk.(*array.Float32)
-			validData = append(validData, bytesToValidData(dataNums, float32Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(float32Reader.Value(i)))
-			}
-		case arrow.FLOAT64:
-			float64Reader := chunk.(*array.Float64)
-			validData = append(validData, bytesToValidData(dataNums, float64Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(float64Reader.Value(i)))
-			}
-		case arrow.NULL:
+		switch column := chunk.(type) {
+		case *array.Int8:
+			data = appendNullableNumbers(data, column, column.Int8Values())
+		case *array.Int16:
+			data = appendNullableNumbers(data, column, column.Int16Values())
+		case *array.Int32:
+			data = appendNullableNumbers(data, column, column.Int32Values())
+		case *array.Int64:
+			data = appendNullableNumbers(data, column, column.Int64Values())
+		case *array.Float32:
+			data = appendNullableNumbers(data, column, column.Float32Values())
+		case *array.Float64:
+			data = appendNullableNumbers(data, column, column.Float64Values())
+		case *array.Null:
 			// the chunk type may be *array.Null if the data in chunk is all null
-			validData = append(validData, make([]bool, dataNums)...)
-			data = append(data, make([]T, dataNums)...)
+			validData = append(validData, make([]bool, column.Len())...)
+			data = append(data, make([]T, column.Len())...)
+			continue
 		default:
 			return nil, nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
 		}
+		validData = append(validData, bytesToValidData(chunk.Len(), chunk.NullBitmapBytes())...)
 	}
 	if len(data) != len(validData) {
 		return nil, nil, merr.WrapErrParameterInvalid(len(data), len(validData), "length of data is not equal to length of valid_data")
@@ -950,6 +955,20 @@ func ReadGeometryData(pcr *FieldReader, count int64) (any, error) {
 	return wkbValues, nil
 }
 
+// appendBinaryVector appends the vector of one row, stored as a binary value.
+func appendBinaryVector(pcr *FieldReader, data, value []byte, row int) ([]byte, error) {
+	dataType := pcr.field.GetDataType()
+	width, err := expectedVectorListLength(pcr.dim, dataType)
+	if err != nil {
+		return nil, err
+	}
+	if len(value) != int(width) {
+		return nil, merr.WrapErrImportFailedMsg("vector row width mismatch: field %s, row %d, expected %d bytes but got %d bytes, data type: %s",
+			pcr.field.GetName(), row, width, len(value), dataType.String())
+	}
+	return append(data, value...), nil
+}
+
 func ReadBinaryData(pcr *FieldReader, count int64) (any, error) {
 	dataType := pcr.field.GetDataType()
 	chunked, err := pcr.columnReader.NextBatch(count)
@@ -960,16 +979,18 @@ func ReadBinaryData(pcr *FieldReader, count int64) (any, error) {
 	data := make([]byte, 0, count)
 	for _, chunk := range chunked.Chunks() {
 		rows := chunk.Data().Len()
+		if chunk.NullN() > 0 {
+			return nil, WrapNullRowErr(pcr.field)
+		}
 		switch chunk.DataType().ID() {
 		case arrow.BINARY:
 			binaryReader := chunk.(*array.Binary)
 			for i := 0; i < rows; i++ {
-				data = append(data, binaryReader.Value(i)...)
+				if data, err = appendBinaryVector(pcr, data, binaryReader.Value(i), i); err != nil {
+					return nil, err
+				}
 			}
 		case arrow.LIST, arrow.FIXED_SIZE_LIST:
-			if chunk.NullN() > 0 {
-				return nil, WrapNullRowErr(pcr.field)
-			}
 			listReader, err := newListLikeArray(chunk, pcr.field)
 			if err != nil {
 				return nil, err
@@ -1024,20 +1045,13 @@ func ReadNullableBinaryData(pcr *FieldReader, count int64) (any, []bool, error) 
 			}
 		case arrow.BINARY:
 			binaryReader := chunk.(*array.Binary)
-			expectedRowWidth, err := expectedVectorListLength(pcr.dim, dataType)
-			if err != nil {
-				return nil, nil, err
-			}
 			for i := 0; i < rows; i++ {
 				if binaryReader.IsNull(i) {
 					validData = append(validData, false)
 				} else {
-					value := binaryReader.Value(i)
-					if len(value) != int(expectedRowWidth) {
-						return nil, nil, merr.WrapErrImportFailedMsg("vector row width mismatch: field %s, row %d, expected %d bytes but got %d bytes, data type: %s",
-							pcr.field.GetName(), len(validData), expectedRowWidth, len(value), dataType.String())
+					if data, err = appendBinaryVector(pcr, data, binaryReader.Value(i), len(validData)); err != nil {
+						return nil, nil, err
 					}
-					data = append(data, value...)
 					validData = append(validData, true)
 				}
 			}
@@ -1209,9 +1223,10 @@ func parseSparseFloatVectorStructRow(st map[string]arrow.Array, row int) ([]byte
 
 	rowIndices := make([]uint32, rowLen)
 	rowValues := make([]float32, rowLen)
-	for i := start; i < end; i++ {
-		rowIndices[i-start] = getIndexFunc((int)(i))
-		rowValues[i-start] = getValueFunc((int)(i))
+	// The two lists can start at different positions, after a null row that has elements.
+	for i := range rowLen {
+		rowIndices[i] = getIndexFunc((int)(start) + i)
+		rowValues[i] = getValueFunc((int)(start2) + i)
 	}
 
 	// ensure the indices is sorted

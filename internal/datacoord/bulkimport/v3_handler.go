@@ -16,10 +16,12 @@
 package bulkimport
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -209,6 +211,12 @@ func (h indexBuildingHandler) Handle(jc *importV3JobContext) error {
 type pendingHandler struct{}
 
 func (h pendingHandler) Handle(jc *importV3JobContext) error {
+	if importutilv2.IsLanceUnsplit(jc.job.GetFiles(), jc.job.GetOptions()) {
+		jc.preparer.start(jc.ctx, jc.job, func(ctx context.Context, job ImportJob) {
+			splitLanceJob(ctx, jc.meta.ChunkManager, jc.alloc, jc.importMeta, job)
+		})
+		return nil
+	}
 	return createPreImportV3Tasks(jc)
 }
 
