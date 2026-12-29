@@ -407,7 +407,7 @@ func (s *sstStore) resolveAllLocal(ctx context.Context, basePath string, refs []
 	}
 
 	didDownload := make([]bool, len(toDownload))
-	err := s.downloads.run(ctx, len(toDownload), func(dlCtx context.Context, k int) error {
+	err := s.downloads.run(ctx, len(toDownload), downloadTimeout, func(dlCtx context.Context, k int) error {
 		item := toDownload[k]
 		itemCtx := dlCtx
 		var dlCancel context.CancelFunc

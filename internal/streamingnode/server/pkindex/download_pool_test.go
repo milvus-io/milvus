@@ -387,7 +387,7 @@ func TestDownloadPoolCloseDrainsAndRejectsNewWork(t *testing.T) {
 	release := make(chan struct{})
 	runDone := make(chan error, 1)
 	go func() {
-		runDone <- p.run(context.Background(), 2, func(ctx context.Context, i int) error {
+		runDone <- p.run(context.Background(), 2, 0, func(ctx context.Context, i int) error {
 			if i == 0 {
 				close(started)
 			}
@@ -417,8 +417,100 @@ func TestDownloadPoolCloseDrainsAndRejectsNewWork(t *testing.T) {
 	p.close()
 
 	// Subsequent run returns errDownloadPoolClosed (marked ErrUnavailable).
-	err := p.run(context.Background(), 1, func(ctx context.Context, i int) error { return nil })
+	err := p.run(context.Background(), 1, 0, func(ctx context.Context, i int) error { return nil })
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, errDownloadPoolClosed))
 	assert.True(t, errors.Is(err, pkroot.ErrUnavailable))
+}
+
+func TestSSTStoreDownloadTimeoutCoversPoolAcquireWait(t *testing.T) {
+	ctx := context.Background()
+	base := newFakeStore()
+
+	// Saturate a 1-slot downloadPool with a stalled download on v0 (no timeout),
+	// then invoke installIfNewer on v1 with a short downloadTimeout and verify
+	// acquire does not block indefinitely.
+	v0Started := make(chan struct{})
+	releaseV0 := make(chan struct{})
+	var v0Key string
+
+	hs := &hookStore{
+		FakeStore: base,
+		onDownload: func(dlCtx context.Context, key, path string) error {
+			if key == v0Key {
+				close(v0Started)
+				select {
+				case <-releaseV0:
+					return nil
+				case <-dlCtx.Done():
+					return dlCtx.Err()
+				}
+			}
+			return nil
+		},
+	}
+
+	mgr := newDownloadTestManager(t, hs, 1)
+	ch := mgr.New(PChannelConfig{
+		PChannel: types.PChannelInfo{Name: "test-dml_0", Term: testTerm},
+		OnFatal:  func(error) {},
+	})
+	t.Cleanup(ch.Close)
+	idx0 := openDownloadTestIndex(t, ch, "v0")
+	idx1 := openDownloadTestIndex(t, ch, "v1")
+
+	sst0 := buildAndUploadCompactedSST(t, base, idx0.sstStore.sstBasePath, 401, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	v0Key = pkroot.SSTKey(idx0.sstStore.sstBasePath, 401)
+	sst1a := buildAndUploadCompactedSST(t, base, idx1.sstStore.sstBasePath, 402, []struct {
+		pk  int64
+		seg int64
+	}{{2, 20}})
+	sst1b := buildAndUploadCompactedSST(t, base, idx1.sstStore.sstBasePath, 403, []struct {
+		pk  int64
+		seg int64
+	}{{3, 30}})
+
+	v0Done := make(chan error, 1)
+	go func() {
+		v0Done <- idx0.sstStore.installIfNewer(ctx, idx0.eng, ManifestView{
+			Version:            1,
+			SSTBasePath:        idx0.sstStore.sstBasePath,
+			CheckpointTimeTick: 10,
+			SSTs:               []sst.Info{sst0},
+		}, nil, installGuard{})
+	}()
+	<-v0Started
+
+	// Both n==1 and n>1 paths must time out promptly while waiting for a pool slot.
+	for _, ssts := range [][]sst.Info{{sst1a}, {sst1a, sst1b}} {
+		start := time.Now()
+		err := idx1.sstStore.installIfNewer(ctx, idx1.eng, ManifestView{
+			Version:            1,
+			SSTBasePath:        idx1.sstStore.sstBasePath,
+			CheckpointTimeTick: 10,
+			SSTs:               ssts,
+		}, nil, installGuard{
+			downloadTimeout: 30 * time.Millisecond,
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), 2*time.Second)
+	}
+	assert.Empty(t, listSSTFiles(t, idx1.sstStore.dir))
+
+	// Release v0 and confirm pool slot is healthy and reusable.
+	close(releaseV0)
+	require.NoError(t, <-v0Done)
+	require.NoError(t, idx1.sstStore.installIfNewer(ctx, idx1.eng, ManifestView{
+		Version:            1,
+		SSTBasePath:        idx1.sstStore.sstBasePath,
+		CheckpointTimeTick: 10,
+		SSTs:               []sst.Info{sst1a, sst1b},
+	}, nil, installGuard{
+		downloadTimeout: time.Second,
+	}))
+	assert.EqualValues(t, 20, partitionOf(t, idx1, 2))
+	assert.EqualValues(t, 30, partitionOf(t, idx1, 3))
 }

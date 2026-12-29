@@ -603,9 +603,16 @@ func TestSharedBlockCacheIsolatedFromGenerationMemtableReservations(t *testing.T
 	warmMetrics := shared.blockCache.Metrics()
 	require.Positive(t, warmMetrics.Size, "committed SST blocks must be cached in blockCache")
 
+	// Verify generationCacheBytes scales with large blockCache without a 256 MiB cap
+	// and keeps at least minGenerationCacheBytes on small nodes.
+	assert.Equal(t, minGenerationCacheBytes, (SharedConfig{CacheBytes: 64 << 20}).generationCacheBytes())
+	assert.Equal(t, int64(2<<30), (SharedConfig{CacheBytes: 2 << 30}).generationCacheBytes())
+
 	// Open 4 sibling vchannel engines with 4 MiB memtables (16 MiB > 8 MiB blockCache)
-	// and write enough data to grow their memtables well past the 8 MiB blockCache size.
+	// and write enough data to grow their memtables well past the 8 MiB blockCache size
+	// and flush active L0 SSTs into generation.cache.
 	const numSiblings = 4
+	siblings := make([]*Engine, 0, numSiblings)
 	for s := 0; s < numSiblings; s++ {
 		eng, oerr := Open(ctx, Config{
 			Dir:          t.TempDir(),
@@ -616,6 +623,7 @@ func TestSharedBlockCacheIsolatedFromGenerationMemtableReservations(t *testing.T
 		})
 		require.NoError(t, oerr)
 		t.Cleanup(func() { _ = eng.Close() })
+		siblings = append(siblings, eng)
 
 		// Write > 3 MiB per engine so Pebble doubles memtable past initial 256 KiB up to 4 MiB.
 		const batchSize = 2000
@@ -628,6 +636,12 @@ func TestSharedBlockCacheIsolatedFromGenerationMemtableReservations(t *testing.T
 			require.NoError(t, eng.Write(ctx, muts))
 		}
 	}
+
+	// Probe an active-L0 key on a sibling engine: generation.cache must still have
+	// headroom to cache active L0 blocks alongside all sibling memtable reservations.
+	requireSegment(t, siblings[0], pk(0), 0)
+	assert.Positive(t, shared.generation.cache.Metrics().Size,
+		"generation.cache must retain headroom for active L0 blocks alongside memtable reservations")
 
 	// Re-probe the committed SST: blockCache must have retained all blocks with zero new misses.
 	beforeReprobe := shared.blockCache.Metrics()

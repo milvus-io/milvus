@@ -20,6 +20,7 @@ import (
 	"context"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -94,19 +95,31 @@ func (p *downloadPool) acquire(ctx context.Context) error {
 	}
 }
 
+func (p *downloadPool) acquireWithTimeout(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		return p.acquire(ctx)
+	}
+	acqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return p.acquire(acqCtx)
+}
+
 func (p *downloadPool) release() {
 	<-p.sem
 }
 
 // run executes fn(runCtx, i) for i in [0, n), bounded by the node-level pool
-// capacity. The first error cancels runCtx for remaining sibling tasks. run
-// always waits for all launched tasks to finish before returning.
-func (p *downloadPool) run(ctx context.Context, n int, fn func(ctx context.Context, i int) error) error {
+// capacity. When acquireTimeout > 0, each slot acquisition is bounded by it so
+// callers with per-SST timeouts (such as periodic manifest refresh) do not wait
+// indefinitely behind stalled downloads on other pchannels. The first error
+// cancels runCtx for remaining sibling tasks. run always waits for all launched
+// tasks to finish before returning.
+func (p *downloadPool) run(ctx context.Context, n int, acquireTimeout time.Duration, fn func(ctx context.Context, i int) error) error {
 	if n <= 0 {
 		return nil
 	}
 	if n == 1 {
-		if err := p.acquire(ctx); err != nil {
+		if err := p.acquireWithTimeout(ctx, acquireTimeout); err != nil {
 			return err
 		}
 		defer p.release()
@@ -142,7 +155,7 @@ func (p *downloadPool) run(ctx context.Context, n int, fn func(ctx context.Conte
 	}
 
 	for i := 0; i < n; i++ {
-		if err := p.acquire(runCtx); err != nil {
+		if err := p.acquireWithTimeout(runCtx, acquireTimeout); err != nil {
 			recordErr(err)
 			break
 		}

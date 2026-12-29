@@ -93,10 +93,13 @@ const DefaultMaxOpenFiles = 4096
 // retains nothing, so every lookup would fault the index and the filter in.
 const DefaultCacheBytes = 8 << 20
 
-const (
-	minGenerationCacheBytes int64 = 64 << 20
-	maxGenerationCacheBytes int64 = 256 << 20
-)
+// minGenerationCacheBytes is the floor for generation.cache so even small-RAM
+// nodes have headroom for multiple active vchannels' Pebble memtable
+// reservations (each full 32 MiB memtable plus its recycled arena reserves
+// 64 MiB) without evicting active/frozen L0 filter and index blocks.
+// pebble.NewCache allocates lazily, so a higher budget uses no memory until
+// L0 blocks are actually cached.
+const minGenerationCacheBytes int64 = 512 << 20
 
 // SharedConfig sizes the node-level caches. A zero field takes its default.
 type SharedConfig struct {
@@ -139,16 +142,12 @@ func (cfg SharedConfig) tableCacheSize() (maxOpenFiles, shards int) {
 }
 
 // generationCacheBytes returns the lazy cache budget for active/frozen
-// generation Pebble DBs, clamped to [64 MiB, 256 MiB] at 25% of blockCache.
+// generation Pebble DBs: max(blockCache, minGenerationCacheBytes).
 func (cfg SharedConfig) generationCacheBytes() int64 {
-	size := cfg.cacheBytes() / 4
-	if size < minGenerationCacheBytes {
-		return minGenerationCacheBytes
+	if b := cfg.cacheBytes(); b > minGenerationCacheBytes {
+		return b
 	}
-	if size > maxGenerationCacheBytes {
-		return maxGenerationCacheBytes
-	}
-	return size
+	return minGenerationCacheBytes
 }
 
 // NewSharedResources creates the node-level caches.
