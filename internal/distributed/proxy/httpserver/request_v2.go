@@ -92,6 +92,11 @@ func (req *CollectionNameReq) GetPartitionNames() []string {
 	return req.PartitionNames
 }
 
+type LoadCollectionReq struct {
+	CollectionNameReq
+	Priority string `json:"priority"`
+}
+
 type CollectionReqWithProperties struct {
 	DbName         string                 `json:"dbName"`
 	CollectionName string                 `json:"collectionName" binding:"required"`
@@ -718,6 +723,11 @@ func (req *HybridSearchReq) GetCollectionName() string { return req.CollectionNa
 type ReturnErrMsg struct {
 	Code    int32  `json:"code"`
 	Message string `json:"message"`
+}
+
+type LoadPartitionsReq struct {
+	PartitionsReq
+	Priority string `json:"priority"`
 }
 
 type PartitionsReq struct {
