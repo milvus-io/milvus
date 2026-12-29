@@ -153,7 +153,7 @@ class InvertedIndex final
     ~InvertedIndex() override;
 
     /** @brief Number of input rows, including rows with no indexed keys. */
-    [[nodiscard]] int64_t
+    [[nodiscard]] uint64_t
     Count() const noexcept;
 
     /** @brief Operations available on this open index. */
@@ -228,7 +228,7 @@ class InvertedIndexWriter final : public IndexWriter {
     [[nodiscard]] Result<void>
     Finish(milvus::OpContext* context) & noexcept override;
     [[nodiscard]] size_t
-    MemoryUsage() const noexcept override;
+    FinishedBytes() const noexcept override;
     [[nodiscard]] Result<WrittenIndex>
     WriteTo(milvus::OutputStream& output,
             milvus::OpContext* context,

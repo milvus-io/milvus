@@ -74,8 +74,8 @@ struct FailingSearch final : inverted::Searcher<int64_t> {
 };
 
 struct FailureIndex final : inverted::BackendIndex<int64_t> {
-    int64_t rows = 0;
-    int64_t
+    uint64_t rows = 0;
+    uint64_t
     Count() const noexcept override {
         return rows;
     }
@@ -116,7 +116,7 @@ struct CountingIndex final : inverted::BackendIndex<Key> {
     int& calls;
     explicit CountingIndex(int& c) : calls(c) {
     }
-    int64_t
+    uint64_t
     Count() const noexcept override {
         return 0;
     }
@@ -138,7 +138,7 @@ struct CountingIndex final : inverted::BackendIndex<Key> {
 
 std::shared_ptr<InvertedIndex<int64_t>>
 WrapFailureIndex(std::shared_ptr<FailureIndex> backend) {
-    const auto rows = static_cast<uint64_t>(backend->rows);
+    const auto rows = backend->rows;
     return InvertedIndex<int64_t>::Impl::FromBackend(
         std::move(backend), rows, false, nullptr);
 }
@@ -199,7 +199,7 @@ TEST(InvertedSearcher, RejectsMoreHitsThanRows) {
 
 TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
     auto backend = std::make_shared<FailureIndex>();
-    backend->rows = int64_t{1} << 32;
+    backend->rows = uint64_t{1} << 32;
     auto index = WrapFailureIndex(backend);
     auto s = index->CreateSearcher(nullptr).value();
     // Empty braces still mean an empty bitmap descriptor.

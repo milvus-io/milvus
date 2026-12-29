@@ -20,7 +20,7 @@ TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     milvus::MemoryOutputStream output;
 
     EXPECT_EQ(state->live_builders, 1);
-    EXPECT_EQ(writer.MemoryUsage(), 0);
+    EXPECT_EQ(writer.FinishedBytes(), 0);
     EXPECT_FALSE(writer.WriteTo(output, nullptr));
     EXPECT_EQ(output.Tell(), 0);
     EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
@@ -30,7 +30,7 @@ TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     ASSERT_TRUE(writer.Finish(nullptr));
     EXPECT_EQ(state->live_builders, 0);
     EXPECT_EQ(state->live_payloads, 1);
-    EXPECT_EQ(writer.MemoryUsage(), 123);
+    EXPECT_EQ(writer.FinishedBytes(), 123);
     EXPECT_FALSE(writer.Finish(nullptr));
     EXPECT_EQ(state->calls, (std::vector<std::string>{"builder", "finish"}));
     ASSERT_TRUE(writer.IsUsable());
@@ -39,7 +39,7 @@ TEST(InvertedWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     ASSERT_TRUE(index);
     EXPECT_EQ(state->live_payloads, 0);
     EXPECT_FALSE(writer.IsUsable());
-    EXPECT_EQ(writer.MemoryUsage(), 0);
+    EXPECT_EQ(writer.FinishedBytes(), 0);
     EXPECT_FALSE(writer.WriteTo(output, nullptr));
     EXPECT_FALSE(writer.Finish(nullptr));
     EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
@@ -210,7 +210,7 @@ TEST(InvertedWriter, FailedTransferConsumesTheBuild) {
             return_null ? milvus::UnexpectedError : milvus::FollyCancel);
         const auto before = state->calls;
         EXPECT_FALSE(next->IsUsable());
-        EXPECT_EQ(next->MemoryUsage(), 0);
+        EXPECT_EQ(next->FinishedBytes(), 0);
         ExpectNativeCode(EmitComponents(*next, sink, nullptr),
                          milvus::UnexpectedError);
         ExpectNativeCode(std::move(*next).IntoIndex(nullptr),

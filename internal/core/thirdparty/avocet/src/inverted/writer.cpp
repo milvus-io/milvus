@@ -220,7 +220,7 @@ InvertedIndexWriter<Key>::Impl::CheckFinished() const {
 
 template <ScalarKey Key>
 size_t
-InvertedIndexWriter<Key>::MemoryUsage() const noexcept {
+InvertedIndexWriter<Key>::FinishedBytes() const noexcept {
     if (!impl_->built)
         return 0;
     return impl_->built->PayloadBytes() +

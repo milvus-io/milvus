@@ -148,8 +148,9 @@ requires an rvalue writer and returns `Result<std::shared_ptr<I>>`.
 | Consumed or invalid | Discard the writer | `false` |
 
 Calling an operation in the wrong state returns `Unexpected` and leaves
-the state unchanged. `MemoryUsage()` reports bytes held by the finished
-build, including stored validity. It returns zero in the other states.
+the state unchanged. `FinishedBytes()` reports the retained payload and
+optional row validity after `Finish`. It returns zero while building and
+after consumption. It does not measure peak build memory or file size.
 
 #### AddRows
 
@@ -395,7 +396,7 @@ Both open methods return the same family type on success.
 | [`EstimateResources`](#estimateresources) | Estimate a load from saved metadata. |
 | [`Open` and `OpenAsync`](#open) | Open an [IndexFile](#indexfile) or a [directory](#directories). |
 | `uint64_t TermCount() const noexcept` | Number of distinct dictionary terms. |
-| `int64_t Count() const noexcept` | Input rows, including rows with no indexed keys. |
+| `uint64_t Count() const noexcept` | Input rows, including rows with no indexed keys. |
 | `InvertedCapabilities Caps() const noexcept` | Supported predicate families and availability of positions. |
 | `bool Supports(const InvertedQuery<Key>& query) const noexcept` | Whether capabilities allow this predicate. A multi-term phrase also needs positions. |
 | `std::optional<ValidityView> Validity() const noexcept` | Borrowed [validity](#validityview). Absence means validity is unknown. |

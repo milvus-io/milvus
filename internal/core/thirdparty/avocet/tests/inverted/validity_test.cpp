@@ -45,7 +45,7 @@ TEST(InvertedValidity, WritesOnlyWhenRequestedAndAllowsRetry) {
         input.Finish(nullptr).value();
         ASSERT_TRUE(input.IsUsable());
         const IndexWriter& storage = input;
-        EXPECT_GE(storage.MemoryUsage(), 123);
+        EXPECT_GE(storage.FinishedBytes(), 123);
         if (validity) {
             auto failed = EmitComponents(
                 input,
@@ -81,7 +81,7 @@ TEST(InvertedValidity, WritesOnlyWhenRequestedAndAllowsRetry) {
         ASSERT_TRUE(storage.IsUsable());
         auto opened = std::move(input).IntoIndex(nullptr).value();
         EXPECT_FALSE(storage.IsUsable());
-        EXPECT_EQ(storage.MemoryUsage(), 0);
+        EXPECT_EQ(storage.FinishedBytes(), 0);
         EXPECT_EQ(opened->Count(), 2);
         EXPECT_EQ(opened->Validity().has_value(), validity);
         auto request = opened->CreateSearcher(nullptr).value();
@@ -104,8 +104,9 @@ TEST(InvertedValidity, CombinesSlicedAndDenseRows) {
             .value();
     tracking->AddRows(*slice, nullptr).value();
     tracking->AddRows(*rows, nullptr).value();
+    EXPECT_EQ(tracking->FinishedBytes(), 0);
     tracking->Finish(nullptr).value();
-    EXPECT_GT(tracking->MemoryUsage(), 123);
+    EXPECT_GT(tracking->FinishedBytes(), 123);
     auto tracked = std::move(*tracking).IntoIndex(nullptr).value();
     const auto validity = tracked->Validity();
     ASSERT_TRUE(validity);

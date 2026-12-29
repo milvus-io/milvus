@@ -103,7 +103,7 @@ class IndexWriter {
      * Returns zero before Finish and after consumption.
      */
     [[nodiscard]] virtual size_t
-    MemoryUsage() const noexcept = 0;
+    FinishedBytes() const noexcept = 0;
 
     /** @brief Stream the finished build without consuming it.
      * Pass the file key for encrypted output. The stream and key are borrowed.

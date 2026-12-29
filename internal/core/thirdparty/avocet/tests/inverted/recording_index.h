@@ -61,7 +61,7 @@ class RecordingIndex final : public inverted::BackendIndex<Key> {
         --state_.indexes;
     }
 
-    int64_t
+    uint64_t
     Count() const noexcept override {
         return state_.documents;
     }

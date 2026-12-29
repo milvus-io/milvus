@@ -166,7 +166,7 @@ template <ScalarKey Key>
 InvertedIndex<Key>::~InvertedIndex() = default;
 
 template <ScalarKey Key>
-int64_t
+uint64_t
 InvertedIndex<Key>::Count() const noexcept {
     return impl_->backend->Count();
 }

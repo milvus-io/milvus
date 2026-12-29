@@ -19,7 +19,7 @@ struct InvertedSearcher<Key>::Impl {
     std::shared_ptr<const InvertedIndex<Key>> index;
     std::unique_ptr<inverted::Searcher<Key>> backend;
     const milvus::OpContext* context;
-    const int64_t rows;
+    const uint64_t rows;
 
     [[nodiscard]] static std::unique_ptr<InvertedSearcher<Key>>
     FromBackend(std::shared_ptr<const InvertedIndex<Key>> index,
@@ -47,7 +47,7 @@ struct InvertedIndex<Key>::Impl {
                 std::unique_ptr<internal::RowValidity> validity) {
         if (!backend)
             internal::InvalidState("Avocet backend returned a null index");
-        if (!std::cmp_equal(expected_rows, backend->Count()))
+        if (expected_rows != backend->Count())
             internal::InvalidState(
                 "Avocet backend count disagrees with the declared row count");
         if (backend->Caps().positions != expected_positions)

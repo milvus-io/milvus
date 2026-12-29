@@ -61,6 +61,10 @@ static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::has_virtual_destructor_v<avocet::Index> &&
               !std::copy_constructible<avocet::Index>);
 static_assert(std::is_abstract_v<IndexWriter>);
+static_assert(requires(const Family& index, const IndexWriter& writer) {
+    { index.Count() } noexcept -> std::same_as<uint64_t>;
+    { writer.FinishedBytes() } noexcept -> std::same_as<size_t>;
+});
 static_assert(std::is_final_v<Family::Writer> &&
               !std::is_abstract_v<Family::Writer> &&
               !std::is_constructible_v<Family::Writer> &&

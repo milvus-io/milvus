@@ -55,7 +55,7 @@ class BackendIndex {
     BackendIndex&
     operator=(const BackendIndex&) = delete;
 
-    [[nodiscard]] virtual int64_t
+    [[nodiscard]] virtual uint64_t
     Count() const noexcept = 0;
 
     [[nodiscard]] virtual InvertedCapabilities
