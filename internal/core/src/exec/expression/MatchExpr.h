@@ -86,14 +86,25 @@ class PhyMatchFilterExpr : public Expr {
         segment_chunk_reader_.SetSnapshot(snapshot);
     }
 
+    void
+    MarkNullRejecting() override {
+        null_rejecting_ = true;
+    }
+
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
         return std::nullopt;
     }
 
     bool
-    CanExecuteAllAtOnce() const override {
-        return false;
+    CanExecuteAllAtOnce() const override;
+
+    void
+    SetExecuteAllAtOnce() override {
+        batch_size_ = active_count_;
+        for (auto& input : inputs_) {
+            input->SetExecuteAllAtOnce();
+        }
     }
 
  private:
@@ -103,6 +114,7 @@ class PhyMatchFilterExpr : public Expr {
     void
     ApplyStructRowValidity(ColumnVector* col_vec,
                            FieldId field_id,
+                           bool is_field_nullable,
                            const OffsetVector* input,
                            int64_t batch_rows);
 
@@ -117,6 +129,7 @@ class PhyMatchFilterExpr : public Expr {
     int64_t current_pos_{0};
     int64_t batch_size_;
     int64_t size_per_chunk_;
+    bool null_rejecting_{false};
 };
 
 }  // namespace exec
