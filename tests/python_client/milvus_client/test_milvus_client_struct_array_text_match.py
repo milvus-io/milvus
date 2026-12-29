@@ -305,11 +305,12 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
             max_capacity=MAX_CAPACITY,
             nullable=True,
         )
-        self.create_collection(
+        error, _ = self.create_collection(
             client,
             coll_name,
             schema=schema,
             check_task=CheckTasks.err_res,
             check_items={"err_code": 1100, "err_msg": "enable_analyzer"},
         )
+        assert error.code == 1100, error.message
         assert not client.has_collection(coll_name)
