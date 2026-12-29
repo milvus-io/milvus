@@ -73,7 +73,8 @@ func TestL0DeltalogReader(t *testing.T) {
 				t.Run(tc.format, func(t *testing.T) {
 					path := writeL0File(t, cfg, cm, tc.writer, pk)
 					reads, probes := 0, 0
-					options := []RwOption{WithVersion(StorageV3), WithStorageConfig(cfg),
+					options := []RwOption{
+						WithVersion(StorageV3), WithStorageConfig(cfg),
 						WithDeltalogReadAt(func(ctx context.Context, key string, offset, length int64) ([]byte, error) {
 							probes++
 							require.Equal(t, path, key)
