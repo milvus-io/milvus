@@ -78,17 +78,19 @@ func isInternalFieldTypeParam(key string) bool {
 	return key == common.StructSubFieldAddedKey || key == common.ArrayTextMatchKey || key == analyzerExtraInfoKey
 }
 
-// StripInternalStructSubFieldParams removes struct sub-field provenance markers
-// that DescribeCollection hides from users while retaining ArrayTextMatchKey
-// so backups preserve text-match admission state.
-func StripInternalStructSubFieldParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
-	return stripParamsByKey(params, func(key string) bool {
-		return key == common.StructSubFieldAddedKey
-	})
+// Backups must round-trip the text-match marker through DescribeCollection
+// and CreateCollection. The latter validates the marker separately.
+func isPrivateStructSubFieldParam(key string) bool {
+	return isInternalFieldTypeParam(key) && key != common.ArrayTextMatchKey
 }
 
-// StripStructSubFieldComparisonParams removes both provenance and text-match
-// admission markers for CreateCollection idempotency checks.
+// StripInternalStructSubFieldParams removes private parameters from DescribeCollection.
+func StripInternalStructSubFieldParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	return stripParamsByKey(params, isPrivateStructSubFieldParam)
+}
+
+// StripStructSubFieldComparisonParams removes all internal parameters for
+// CreateCollection idempotency checks.
 func StripStructSubFieldComparisonParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
 	return stripParamsByKey(params, isInternalFieldTypeParam)
 }
@@ -113,12 +115,10 @@ func stripParamsByKey(params []*commonpb.KeyValuePair, drop func(string) bool) [
 	return result
 }
 
-// RejectStructSubFieldOriginParams rejects user-supplied struct sub-field
-// provenance markers while permitting ArrayTextMatchKey as an ops parameter.
+// RejectStructSubFieldOriginParams rejects private parameters on struct
+// children supplied to CreateCollection.
 func RejectStructSubFieldOriginParams(field *schemapb.FieldSchema) error {
-	return rejectFieldTypeParamsByPredicate(field, func(key string) bool {
-		return key == common.StructSubFieldAddedKey
-	})
+	return rejectFieldTypeParamsByPredicate(field, isPrivateStructSubFieldParam)
 }
 
 // RejectInternalFieldTypeParams rejects all internal type param markers.

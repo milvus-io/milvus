@@ -101,9 +101,12 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 	// detached from both RootCoord's response and MetaCache's canonical schema.
 	for _, field := range source.GetStructArrayFields() {
 		cloned := proto.Clone(field).(*schemapb.StructArrayFieldSchema)
-		// Strip internal added-child provenance while keeping ArrayTextMatchKey so backups retain text-match admission.
+		// Apply the same policy to the child and its nested array types.
 		for _, sub := range cloned.GetFields() {
 			sub.TypeParams = schemautil.StripInternalStructSubFieldParams(sub.GetTypeParams())
+			for node := sub.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
+				node.TypeParams = schemautil.StripInternalStructSubFieldParams(node.GetTypeParams())
+			}
 		}
 		projected.StructArrayFields = append(projected.StructArrayFields, cloned)
 	}

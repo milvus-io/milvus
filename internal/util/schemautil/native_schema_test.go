@@ -110,6 +110,12 @@ func TestNativeAnalyzerBindingIsLocalToTheNativeSchema(t *testing.T) {
 	original := proto.CloneOf(schema)
 	require.Error(t, RejectInternalFieldTypeParams(field))
 	require.Error(t, RejectInternalFieldTypeParamKeys(field.Name, analyzerExtraInfoKey))
+	require.ErrorContains(t, RejectStructSubFieldOriginParams(field), analyzerExtraInfoKey)
+	require.Equal(t, field.TypeParams[1:2], StripInternalStructSubFieldParams(field.TypeParams))
+	nested := &schemapb.FieldSchema{Name: "s[tags]", TypeSchema: &schemapb.TypeSchema{
+		Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{TypeParams: field.TypeParams}},
+	}}
+	require.ErrorContains(t, RejectStructSubFieldOriginParams(nested), analyzerExtraInfoKey)
 	for _, extra := range []string{"", `{"resource_map":{"ja_core":42}}`} {
 		encoded, err := MarshalCollectionSchemaWithAnalyzers(schema, extra)
 		require.NoError(t, err)
