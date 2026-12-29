@@ -289,6 +289,9 @@ func TestGlobalScheduler_ColdStalledJobsDoNotStarveOrDeadlock(t *testing.T) {
 		}
 	}
 
+	// Already-registered tasks can coexist with inspector-driven preloads.
+	inspector := NewCopySegmentInspector(ctx, mt, copyMeta, scheduler).(*Inspector)
+	inspector.inspect()
 	select {
 	case <-firstReqStarted:
 	case <-time.After(3 * time.Second):
@@ -768,7 +771,7 @@ func TestCopySegmentSnapshotCache_ConcurrencyFailuresShutdownAndPermits(t *testi
 		require.False(t, IsPermanentSnapshotError(errCopySnapshotLoading))
 	})
 
-	t.Run("inspector rotates permit cursor so retrying jobs cannot starve healthy job", func(t *testing.T) {
+	t.Run("inspector serves queued jobs before retrying a failed job", func(t *testing.T) {
 		origPermits := copySnapshotLoadPermits
 		testPermits := syncutil.NewSemaphore(1)
 		copySnapshotLoadPermits = testPermits
@@ -855,11 +858,11 @@ func TestCopySegmentSnapshotCache_ConcurrencyFailuresShutdownAndPermits(t *testi
 		runGatedTick("fail-1", 1001)
 		require.Empty(t, schedStub.enqueued)
 
-		// Tick 2: rotated cursor starts at job 1002 (not 1001); 1002 acquires permit.
+		// Tick 2: job 1002 is next in the queue.
 		runGatedTick("fail-2", 1002)
 		require.Empty(t, schedStub.enqueued)
 
-		// Tick 3: rotated cursor starts at healthy job 1003; 1003 acquires permit and succeeds.
+		// Tick 3: the healthy job precedes any retry of the previous jobs.
 		runGatedTick("healthy", 1003)
 
 		// Tick 4: healthy job 1003 settles cache and enqueues its Pending task.
@@ -907,10 +910,15 @@ func TestCopySegmentSnapshotCache_ConcurrencyFailuresShutdownAndPermits(t *testi
 		require.NoError(t, err)
 		t.Cleanup(func() { recovered.(*Meta).CloseSnapshotCaches() })
 
-		// Worker failure resets InProgress -> Pending and immediately triggers prewarm.
+		// Worker failure resets InProgress -> Pending. Only the next
+		// inspection can start the read.
+		inspector := NewCopySegmentInspector(ctx, mt, recovered, &inspectorSchedulerStub{}).(*Inspector)
 		tsk := recovered.GetTask(ctx, 11001).(*Task)
 		tsk.resetLostAttempt("worker restarted", false)
 		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, tsk.GetState())
+		require.True(t, tsk.ShouldDeferDispatch())
+		require.Zero(t, loads.Load())
+		inspector.inspect()
 		waitCopySnapshotLoadDone(t, recovered.GetJob(ctx, 1100))
 		require.EqualValues(t, 1, loads.Load())
 
@@ -1191,6 +1199,187 @@ func TestResolveSnapshotIndexFiles_TimeoutStartsAfterManifestPermitAcquired(t *t
 	}
 }
 
+func TestShouldDeferDispatch_ObservesSnapshotAndCooldown(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	source := &restoreSnapshotSource{}
+	copies, err := NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
+	require.NoError(t, err)
+	t.Cleanup(copies.(*Meta).CloseSnapshotCaches)
+	for _, cold := range []bool{true, false} {
+		jobID := int64(18)
+		if cold {
+			jobID = 17
+		}
+		job := NewTestCopyJob(jobID, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+		job.SnapshotCache = &CopySegmentSnapshotCache{}
+		if !cold {
+			job.SnapshotCache = NewCopySegmentSnapshotCache(&snapshotstorage.SnapshotData{})
+		}
+		require.NoError(t, copies.AddJob(ctx, job))
+		tsk := newSchedulerPendingTask(t, ctx, copies, nil, source, jobID, jobID*10, 1, 2)
+		if cold {
+			t.Run("empty_cache", func(t *testing.T) {
+				require.True(t, tsk.ShouldDeferDispatch())
+				job.SnapshotCache.mu.Lock()
+				future := job.SnapshotCache.inFlight
+				job.SnapshotCache.mu.Unlock()
+				waitCopySnapshotLoadDone(t, job)
+				require.Nil(t, future, "a scheduler poll must not start a load")
+			})
+		} else {
+			t.Run("warm_but_cooling", func(t *testing.T) {
+				tsk.retryNotBefore = time.Now().Add(ambiguousDropCooldownDuration())
+				require.True(t, tsk.ShouldDeferDispatch())
+				tsk.retryNotBefore = time.Now().Add(-time.Second)
+				require.False(t, tsk.ShouldDeferDispatch())
+			})
+		}
+	}
+}
+
+func TestInspector_QueuedSnapshotLoadsSurviveSchedulerPolls(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	old := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("60")
+	defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(old)
+	oldSchedule := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
+	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldSchedule)
+	oldBackoff := Params.DataCoordCfg.TaskRetryBackoffInterval.SwapTempValue("0")
+	defer Params.DataCoordCfg.TaskRetryBackoffInterval.SwapTempValue(oldBackoff)
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	store := metacache.NewMetaStore(nil)
+	mt := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
+	require.NoError(t, mt.AddSegment(ctx, NewTestCopySegment(3002)))
+	source := &restoreSnapshotSource{}
+	copies, err := NewCopySegmentMeta(ctx, catalog, mt, nil, source, &EmbeddedAllocator{})
+	require.NoError(t, err)
+	defer mockey.Mock((*EmbeddedAllocator).AllocID).Return(int64(11), nil).Build().UnPatch()
+	cluster := &singleSlotRecoveryClusterStub{
+		slots:       map[int64]*session.WorkerSlots{1: {NodeID: 1, AvailableSlots: 512}},
+		dispatchedB: make(chan struct{}), taskBID: 1001, lost: merr.ErrImportSysFailed,
+	}
+	scheduler := task.NewGlobalTaskScheduler(ctx, cluster)
+	inspector := NewCopySegmentInspector(ctx, mt, copies, scheduler).(*Inspector)
+	checker := &Checker{Ctx: ctx, Meta: mt, CopyMeta: copies, SnapshotSource: source, alloc: &restoreAllocatorTarget{}}
+
+	const n = defaultCopySnapshotLoadConcurrency
+	blocked := make(chan struct{})
+	var attempts atomic.Int32
+	var reads atomic.Int32
+	patch := mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).To(
+		func(_ *restoreSnapshotSource, loadCtx context.Context, _ int64, name string, _ bool) (*snapshotstorage.SnapshotData, error) {
+			if name == "retry" {
+				attempts.Add(1)
+				select {
+				case <-blocked:
+					return nil, context.DeadlineExceeded
+				case <-loadCtx.Done():
+					return nil, loadCtx.Err()
+				}
+			}
+			reads.Add(1)
+			return &snapshotstorage.SnapshotData{
+				SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 1},
+				Segments:     []*datapb.SegmentDescription{{SegmentId: 2, PartitionId: 10, ChannelName: "ch1"}},
+			}, nil
+		}).Build()
+	defer patch.UnPatch()
+	defer func() {
+		inspector.Close()
+		require.Eventually(t, func() bool { return copySnapshotLoadPermits.Current() == 0 }, 3*time.Second, time.Millisecond)
+	}()
+	addJob := func(id int64, name string) *Job {
+		j := NewTestCopyJob(id, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+		j.SnapshotName = name
+		j.SnapshotCache = &CopySegmentSnapshotCache{}
+		if name == "healthy" {
+			j.IdMappings = []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 3002, PartitionId: 10}}
+		}
+		if name == "deletes" {
+			j.IdMappings = []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 2}}
+		}
+		require.NoError(t, copies.AddJob(ctx, j))
+		return j
+	}
+
+	// Reload consumes every permit. Lost attempts then re-enter Pending.
+	tasks := make([]*Task, n)
+	for i := range tasks {
+		id := int64(i + 1)
+		j := addJob(id, "retry")
+		tasks[i] = newSchedulerPendingTask(t, ctx, copies, mt, source, j.GetJobId(), id*10, 1, 2)
+		require.NoError(t, copies.UpdateTask(ctx, id*10, UpdateCopyTaskNodeID(1), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress)))
+	}
+	inspector.ReloadFromMeta()
+	require.Eventually(t, func() bool { return attempts.Load() == n }, 3*time.Second, time.Millisecond)
+	scheduler.Start()
+	defer scheduler.Stop()
+	require.Eventually(t, func() bool {
+		for _, tsk := range tasks {
+			if tsk.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskPending {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+
+	healthy := addJob(n+1, "healthy")
+	ready := newSchedulerPendingTask(t, ctx, copies, mt, source, n+1, cluster.taskBID, 2, 3002)
+	inspector.inspect()
+	// The checker may need a cold snapshot before any tasks exist or after
+	// all copies finished. Both requests must survive a full permit pool.
+	registration := addJob(n+2, "registration")
+	deletes := addJob(n+3, "deletes")
+	l0 := NewTestCopySegment(2)
+	l0.Level = datapb.SegmentLevel_L0
+	require.NoError(t, mt.AddSegment(ctx, l0))
+	for range 2 {
+		require.ErrorIs(t, checker.registerRestoreSegments(registration.Clone()), errCopySnapshotLoading)
+		_, err = checker.materializeRestoreDeletes(deletes)
+		require.ErrorIs(t, err, errCopySnapshotLoading)
+	}
+	closed := addJob(n+4, "closed")
+	require.ErrorIs(t, checker.registerRestoreSegments(closed), errCopySnapshotLoading)
+	require.NoError(t, copies.UpdateJobStateAndReleaseRef(ctx, closed.GetJobId(), UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed)))
+	require.Equal(t, 3, inspector.preloads.waiting.Len())
+	require.Zero(t, reads.Load())
+
+	// There is no periodic scan within the test deadline. The release
+	// notification alone must resume the three distinct queued demands.
+	done := make(chan struct{})
+	go func() { defer close(done); inspector.Start() }()
+	defer func() { inspector.Close(); <-done }()
+	require.Eventually(t, func() bool { return len(inspector.preloads.wake) == 0 }, 3*time.Second, time.Millisecond)
+	close(blocked)
+	for _, tsk := range tasks {
+		waitCopySnapshotLoadDone(t, copies.GetJob(ctx, tsk.GetJobId()))
+		for range 20 {
+			require.True(t, tsk.ShouldDeferDispatch())
+		}
+	}
+	require.Eventually(t, func() bool {
+		return healthy.SnapshotCache.readyForDispatch() && registration.SnapshotCache.readyForDispatch() && deletes.SnapshotCache.readyForDispatch()
+	}, 3*time.Second, time.Millisecond)
+	require.False(t, ready.ShouldDeferDispatch())
+	// Advance one normal inspection to hand the ready job to the scheduler.
+	inspector.inspect()
+	select {
+	case <-cluster.dispatchedB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the queued cold job never reached the worker")
+	}
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, ready.GetState())
+	require.NoError(t, checker.registerRestoreSegments(registration))
+	defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(11), int64(12), nil).Build().UnPatch()
+	_, err = checker.materializeRestoreDeletes(deletes)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable) // Snapshot loaded, no compaction scheduler in this fixture.
+	require.NotEmpty(t, copies.GetJob(ctx, deletes.GetJobId()).(*Job).GetRestoreCompactionPlans())
+	require.EqualValues(t, n, attempts.Load())
+	require.EqualValues(t, 3, reads.Load())
+}
+
 type singleSlotRecoveryClusterStub struct {
 	session.Cluster
 	mu          sync.Mutex
@@ -1198,8 +1387,8 @@ type singleSlotRecoveryClusterStub struct {
 	dispatched  []int64
 	dispatchedB chan struct{}
 	onceB       sync.Once
-	taskAID     int64
 	taskBID     int64
+	lost        error
 }
 
 func (c *singleSlotRecoveryClusterStub) QuerySlot() map[int64]*session.WorkerSlots {
@@ -1207,8 +1396,8 @@ func (c *singleSlotRecoveryClusterStub) QuerySlot() map[int64]*session.WorkerSlo
 }
 
 func (c *singleSlotRecoveryClusterStub) QueryCopySegment(_ int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-	if req.GetTaskID() == c.taskAID {
-		return nil, merr.ErrImportSysFailed
+	if req.GetTaskID() != c.taskBID {
+		return nil, c.lost
 	}
 	return &datapb.QueryCopySegmentResponse{
 		TaskID:      req.GetTaskID(),
@@ -1232,6 +1421,15 @@ func (c *singleSlotRecoveryClusterStub) CreateCopySegment(_ int64, req *datapb.C
 }
 
 func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(t *testing.T) {
+	t.Run("cold transient failure", func(t *testing.T) {
+		runRecoveredTaskWithZeroBackoff(t, false)
+	})
+	t.Run("warm cache during ambiguous drop cooldown", func(t *testing.T) {
+		runRecoveredTaskWithZeroBackoff(t, true)
+	})
+}
+
+func runRecoveredTaskWithZeroBackoff(t *testing.T, cooldown bool) {
 	paramtable.Init()
 	origScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
 	t.Cleanup(func() { Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(origScheduleInterval) })
@@ -1288,7 +1486,7 @@ func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(
 	// Persist recovered InProgress external CreatesCollection job A (smaller task ID 1001).
 	jobA := NewTestCopyJob(5001, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
 	jobA.CreatesCollection = true
-	jobA.External = true
+	jobA.External = !cooldown
 	jobA.SnapshotS3Location = "s3://ext-bucket/snapshots/1/metadata/slow.json"
 	jobA.IdMappings = []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 3001, PartitionId: 10}}
 	require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentJob(jobA.CopySegmentJob)))
@@ -1313,6 +1511,14 @@ func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(
 	require.NoError(t, copyMeta.AddJob(ctx, jobB))
 	taskB := newSchedulerPendingTask(t, ctx, copyMeta, mt, source, 5002, 2002, 2, 3002)
 	taskA := copyMeta.GetTask(ctx, 1001).(*Task)
+	lost := merr.ErrImportSysFailed
+	if cooldown {
+		lost = merr.ErrNodeNotFound
+		defer mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
+			Segments:     []*datapb.SegmentDescription{{SegmentId: 1, PartitionId: 10, ChannelName: "ch1"}},
+		}, nil).Build().UnPatch()
+	}
 
 	// Single worker with exact capacity for ONLY ONE CopySegment task.
 	taskSlot := taskB.GetTaskSlot()
@@ -1329,20 +1535,25 @@ func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(
 			},
 		},
 		dispatchedB: make(chan struct{}),
-		taskAID:     taskA.GetTaskId(),
 		taskBID:     taskB.GetTaskId(),
+		lost:        lost,
 	}
 
 	scheduler := task.NewGlobalTaskScheduler(ctx, cluster)
 	scheduler.Start()
 	t.Cleanup(scheduler.Stop)
 
-	// Enqueue recovered InProgress task A: worker reports ErrImportSysFailed,
-	// finishCheck resets A to Pending and re-enqueues A directly into pendingTasks.
-	scheduler.Enqueue(taskA)
+	// Reload starts the read. Query reports a missing attempt or worker and
+	// finishCheck requeues A directly, outside the regular inspection loop.
+	inspector := NewCopySegmentInspector(ctx, mt, copyMeta, scheduler).(*Inspector)
+	inspector.ReloadFromMeta()
+	recovered := copyMeta.GetJob(ctx, jobA.GetJobId()).(*Job)
+	waitCopySnapshotLoadDone(t, recovered)
 	require.Eventually(t, func() bool {
-		return taskA.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending && slowMetaReads.Load() >= 1
+		return taskA.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending
 	}, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, cooldown, recovered.SnapshotCache.readyForDispatch())
+	require.True(t, taskA.ShouldDeferDispatch())
 
 	// Now enqueue ready task B (larger ID): even with backoff=0 and single-task
 	// worker capacity, task A must defer before reserving worker capacity so B dispatches.
@@ -1350,13 +1561,16 @@ func TestGlobalScheduler_RecoveredColdTaskWithZeroBackoffDoesNotStarveReadyTask(
 	select {
 	case <-cluster.dispatchedB:
 	case <-time.After(3 * time.Second):
-		t.Fatal("ready task B was starved by smaller-ID cold task A with zero backoff")
+		t.Fatal("ready task B was starved by smaller-ID task A with zero backoff")
 	}
 
 	cluster.mu.Lock()
 	dispatched := append([]int64(nil), cluster.dispatched...)
 	cluster.mu.Unlock()
-	require.Equal(t, []int64{taskB.GetTaskId()}, dispatched, "cold task A must never reserve/dispatch while ready task B dispatches")
+	require.Equal(t, []int64{taskB.GetTaskId()}, dispatched)
+	if !cooldown {
+		require.EqualValues(t, 1, slowMetaReads.Load(), "scheduler polls must not retry transient reads")
+	}
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, taskA.GetState())
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, taskB.GetState())
 }

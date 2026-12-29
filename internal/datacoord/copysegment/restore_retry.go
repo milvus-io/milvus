@@ -83,9 +83,7 @@ func (t *Task) resetLostAttempt(reason string, ambiguous bool) {
 		}
 	}); err != nil {
 		mlog.Warn(t.Ctx, "retrying copy task rescheduling", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
-		return
 	}
-	t.prewarmJobSnapshot()
 }
 
 // dropAttempt always addresses the worker and generation of the same assignment.

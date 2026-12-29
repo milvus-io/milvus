@@ -17,10 +17,13 @@
 package copysegment
 
 import (
+	"container/list"
 	"context"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -78,9 +81,70 @@ type Inspector struct {
 	CopyMeta  CopySegmentMeta      // Copy job and task metadata
 	Scheduler task.GlobalScheduler // Task scheduler for dispatching to DataNodes
 
-	closeOnce        sync.Once     // Ensures Close is idempotent
-	closeChan        chan struct{} // Channel to signal inspector shutdown
-	lastPrewarmJobID int64         // Rotating cursor to prevent permit starvation across jobs
+	closeOnce sync.Once
+	closeChan chan struct{}
+	preloads  *snapshotLoadQueue
+}
+
+// Only the inspector drains the queue. A job owns one cache across metadata
+// clones, so a task retry and a checker poll cannot queue it twice.
+type snapshotLoadQueue struct {
+	mu      sync.Mutex
+	waiting list.List
+	wake    chan struct{}
+}
+
+type snapshotLoadRequest struct {
+	cache  *CopySegmentSnapshotCache
+	loader snapshotLoader
+}
+
+func (q *snapshotLoadQueue) notify() {
+	if q != nil {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Called with the cache lock held. Never hold the queue lock while taking
+// a cache lock, starting I/O or waiting for a permit.
+func (q *snapshotLoadQueue) request(c *CopySegmentSnapshotCache, loader snapshotLoader) {
+	if c.waiting == nil {
+		q.mu.Lock()
+		c.waiting = q.waiting.PushBack(snapshotLoadRequest{c, loader})
+		q.mu.Unlock()
+		q.notify()
+	}
+}
+
+func (q *snapshotLoadQueue) drain(ctx context.Context) {
+	// Cleanup-only inspectors can reload worker assignments without a snapshot loader.
+	if q == nil {
+		return
+	}
+	for ctx.Err() == nil {
+		q.mu.Lock()
+		head := q.waiting.Front()
+		if head == nil || !copySnapshotLoadPermits.TryAcquire() {
+			q.mu.Unlock()
+			return
+		}
+		req := q.waiting.Remove(head).(snapshotLoadRequest)
+		q.mu.Unlock()
+
+		c := req.cache
+		c.mu.Lock()
+		c.waiting = nil
+		if c.closed || c.inFlight != nil || c.data != nil || (c.lifecycleCtx != nil && c.lifecycleCtx.Err() != nil) {
+			c.mu.Unlock()
+			copySnapshotLoadPermits.Release()
+			continue
+		}
+		c.startLoadLocked(ctx, req.loader)
+		c.mu.Unlock()
+	}
 }
 
 // ===========================================================================================
@@ -104,12 +168,27 @@ func NewCopySegmentInspector(
 	copyMeta CopySegmentMeta,
 	scheduler task.GlobalScheduler,
 ) CopySegmentInspector {
+	// DataCoord constructs the inspector before starting the checker and
+	// scheduler. Attach recovered jobs here and future jobs in AddJob.
+	q := &snapshotLoadQueue{wake: make(chan struct{}, 1)}
+	if m, ok := copyMeta.(*Meta); ok {
+		m.mu.Lock()
+		if m.preloads == nil {
+			m.preloads = q
+			for _, job := range m.Jobs {
+				job.(*Job).SnapshotCache.bind(m.loaderCtx, q)
+			}
+		}
+		q = m.preloads
+		m.mu.Unlock()
+	}
 	return &Inspector{
 		Ctx:       ctx,
 		Meta:      mt,
 		CopyMeta:  copyMeta,
 		Scheduler: scheduler,
 		closeChan: make(chan struct{}),
+		preloads:  q,
 	}
 }
 
@@ -162,6 +241,8 @@ func (s *Inspector) Start() {
 			return
 		case <-ticker.C:
 			s.inspect()
+		case <-s.preloads.wake:
+			s.preloads.drain(s.Ctx)
 		}
 	}
 }
@@ -218,11 +299,10 @@ func (s *Inspector) ReloadFromMeta() {
 			}
 		}
 		if hasInProgress {
-			if _, started := s.prewarmSnapshotForPending(job); started {
-				s.lastPrewarmJobID = job.GetJobId()
-			}
+			s.prewarmSnapshotForPending(job)
 		}
 	}
+	s.preloads.drain(s.Ctx)
 	mlog.Info(s.Ctx, "copy segment inspector reloaded tasks from meta",
 		mlog.Int("jobCount", len(jobs)))
 }
@@ -248,47 +328,16 @@ func (s *Inspector) inspect() {
 		return jobs[i].GetJobId() < jobs[j].GetJobId()
 	})
 
-	tasksByJob := make([][]CopySegmentTask, len(jobs))
-	hasPendingByJob := make([]bool, len(jobs))
-	for i, job := range jobs {
-		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
-		tasksByJob[i] = tasks
-		for _, task := range tasks {
-			if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending {
-				hasPendingByJob[i] = true
-				break
-			}
-		}
-	}
-
-	// Rotate the prewarm starting point across ticks so retrying jobs cannot
-	// monopolize copySnapshotLoadPermits and starve higher-ID healthy jobs.
-	skipPending := make([]bool, len(jobs))
-	if len(jobs) > 0 {
-		start := sort.Search(len(jobs), func(i int) bool {
-			return jobs[i].GetJobId() > s.lastPrewarmJobID
-		})
-		if start >= len(jobs) {
-			start = 0
-		}
-		for offset := 0; offset < len(jobs); offset++ {
-			idx := (start + offset) % len(jobs)
-			if !hasPendingByJob[idx] {
-				continue
-			}
-			loading, started := s.prewarmSnapshotForPending(jobs[idx])
-			skipPending[idx] = loading
-			if started {
-				s.lastPrewarmJobID = jobs[idx].GetJobId()
-			}
-		}
-	}
-
-	for i := range jobs {
-		for _, task := range tasksByJob[i] {
+	for _, job := range jobs {
+		checked, loading := false, false
+		for _, task := range s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId()) {
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
-				if !skipPending[i] {
+				if !checked {
+					loading = s.prewarmSnapshotForPending(job)
+					checked = true
+				}
+				if !loading {
 					s.processPending(task)
 				}
 			case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
@@ -296,21 +345,19 @@ func (s *Inspector) inspect() {
 			}
 		}
 	}
+	s.preloads.drain(s.Ctx)
 }
 
-func (s *Inspector) prewarmSnapshotForPending(job CopySegmentJob) (loading bool, started bool) {
-	if job == nil ||
+func (s *Inspector) prewarmSnapshotForPending(job CopySegmentJob) bool {
+	m, ok := s.CopyMeta.(*Meta)
+	if !ok || m.SnapshotMeta == nil || job == nil ||
 		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed ||
 		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
-		return false, false
+		return false
 	}
-	m, ok := s.CopyMeta.(*Meta)
-	if !ok || m.SnapshotMeta == nil {
-		return false, false
-	}
-	concreteJob, ok := job.(*Job)
-	if !ok || concreteJob.SnapshotCache == nil {
-		return false, false
+	j, ok := job.(*Job)
+	if !ok || j.SnapshotCache == nil {
+		return false
 	}
 	var readIndexes snapshotstorage.ManifestIndexReader
 	var readMeta snapshotstorage.ManifestSnapshotMetaReader
@@ -318,19 +365,17 @@ func (s *Inspector) prewarmSnapshotForPending(job CopySegmentJob) (loading bool,
 		readIndexes = s.Meta.ReadManifestIndexesWithIO
 		readMeta = s.Meta.ReadManifestSnapshotMetaWithIO
 	}
-	loading, started, transientErr := concreteJob.SnapshotCache.prewarm(
-		s.Ctx,
-		newCopySnapshotLoader(job, m.SnapshotMeta, readIndexes, readMeta),
-	)
-	if transientErr != nil {
-		if job.GetExternal() {
-			transientErr = snapshotstorage.RedactExternalError(transientErr, job.GetExternalSpec())
-		}
-		mlog.Warn(s.Ctx, "retrying copy segment snapshot preload",
-			mlog.FieldJobID(job.GetJobId()),
-			mlog.Err(transientErr))
+	_, _, _, err := j.SnapshotCache.load(s.Ctx, true, true, newCopySnapshotLoader(job, m.SnapshotMeta, readIndexes, readMeta))
+	if err == nil || IsPermanentSnapshotError(err) {
+		return false
 	}
-	return loading, started
+	if !errors.Is(err, errCopySnapshotLoading) && !errors.Is(err, context.Canceled) {
+		if job.GetExternal() {
+			err = snapshotstorage.RedactExternalError(err, job.GetExternalSpec())
+		}
+		mlog.RatedWarn(s.Ctx, 1, "retrying copy segment snapshot preload", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+	}
+	return true
 }
 
 // ===========================================================================================

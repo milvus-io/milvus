@@ -267,6 +267,7 @@ type Meta struct {
 	ctx          context.Context
 	loaderCtx    context.Context
 	cancelLoads  context.CancelFunc
+	preloads     *snapshotLoadQueue
 	Jobs         map[int64]CopySegmentJob // Job ID -> Job mapping (in-memory cache)
 	Tasks        *copySegmentTasks        // Task collection (in-memory cache)
 	Catalog      metastore.GenericCatalog // Persistent storage backend (etcd)
@@ -360,7 +361,7 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 	jobs := make(map[int64]CopySegmentJob)
 	for _, job := range restoredJobs {
 		cache := &CopySegmentSnapshotCache{}
-		cache.BindContext(loaderCtx)
+		cache.bind(loaderCtx, nil)
 		jobs[job.GetJobId()] = &Job{
 			CopySegmentJob: job,
 			Tr:             timerecord.NewTimeRecorder("copy segment job"),
@@ -413,11 +414,11 @@ func (m *Meta) AddJob(ctx context.Context, job CopySegmentJob) error {
 	if err != nil {
 		return err
 	}
-	if m.loaderCtx != nil {
-		job.(*Job).SnapshotCache.BindContext(m.loaderCtx)
-	} else {
-		job.(*Job).SnapshotCache.BindContext(m.ctx)
+	loaderCtx := m.loaderCtx
+	if loaderCtx == nil {
+		loaderCtx = m.ctx
 	}
+	job.(*Job).SnapshotCache.bind(loaderCtx, m.preloads)
 	m.Jobs[job.GetJobId()] = job
 	return nil
 }
