@@ -806,6 +806,11 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 	progress.mu.Lock()
 	defer progress.mu.Unlock()
 
+	failIntegrity := func(err error) (*snapshotstorage.SnapshotData, error) {
+		s.clearRefScanIfMatch(snapshotID, progress)
+		return nil, err
+	}
+
 	manifestPaths := progress.data.ManifestPaths
 	formatVersion := int(progress.data.ManifestFormatVersion)
 	madeProgress := false
@@ -814,6 +819,9 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 		end := min(progress.nextIdx+batchSize, len(manifestPaths))
 		segments, err := s.reader.ReadSegmentManifests(ctx, manifestPaths[progress.nextIdx:end], formatVersion)
 		if err != nil {
+			if errors.Is(err, merr.ErrDataIntegrity) {
+				return failIntegrity(err)
+			}
 			if !madeProgress && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && batchSize > 1 {
 				progress.batchSize = max(batchSize/2, 1)
 			}
@@ -823,25 +831,23 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 		batchSeen := typeutil.NewUniqueSet()
 		for i, segment := range segments {
 			if segment == nil {
-				return nil, merr.WrapErrDataIntegrityMsg("snapshot manifest at index %d produced a nil segment", progress.nextIdx+i)
+				return failIntegrity(merr.WrapErrDataIntegrityMsg("snapshot manifest at index %d produced a nil segment", progress.nextIdx+i))
 			}
 			segID := segment.GetSegmentId()
 			if progress.inlineSeen.Contain(segID) {
-				s.clearRefScanIfMatch(snapshotID, progress)
-				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment %d appears in both manifest_list and segment_meta", segID)
+				return failIntegrity(merr.WrapErrDataIntegrityMsg("snapshot segment %d appears in both manifest_list and segment_meta", segID))
 			}
 			if progress.avroSeen.Contain(segID) || batchSeen.Contain(segID) {
-				s.clearRefScanIfMatch(snapshotID, progress)
-				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: duplicate manifest for segment %d", segID)
+				return failIntegrity(merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: duplicate manifest for segment %d", segID))
 			}
 			if manifestPath, ok := progress.manifestBindings[segID]; ok {
 				segment.ManifestPath = manifestPath
 			}
 			if err := snapshotio.CheckSegmentSnapshotPaths(segment, snapshotio.ValidateSnapshotPathReference, snapshotio.ValidateSnapshotPathReference); err != nil {
-				return nil, err
+				return failIntegrity(err)
 			}
 			if err := collectSegmentDeltalogOwners(segment, batchOwners); err != nil {
-				return nil, err
+				return failIntegrity(err)
 			}
 			batchSeen.Insert(segID)
 		}
@@ -853,13 +859,11 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 
 	for segID := range progress.manifestBindings {
 		if !progress.avroSeen.Contain(segID) {
-			s.clearRefScanIfMatch(snapshotID, progress)
-			return nil, merr.WrapErrDataIntegrityMsg("storage manifest mapping references unknown segment %d", segID)
+			return failIntegrity(merr.WrapErrDataIntegrityMsg("storage manifest mapping references unknown segment %d", segID))
 		}
 	}
 	if err := validateScannedSegmentIDs(progress.data.SegmentIDs, progress.avroSeen, progress.inlineSeen); err != nil {
-		s.clearRefScanIfMatch(snapshotID, progress)
-		return nil, err
+		return failIntegrity(err)
 	}
 
 	result := *progress.data
