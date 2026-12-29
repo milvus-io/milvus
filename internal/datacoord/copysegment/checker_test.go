@@ -39,6 +39,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -613,74 +614,16 @@ func (s *CopySegmentCheckerSuite) TestCheckFailedJob_MarkTasksFailed() {
 	s.Equal("job failed", updatedTask.GetReason())
 }
 
-func (s *CopySegmentCheckerSuite) TestTryTimeoutJob() {
-	// Create a job with timeout in the past
-	timeoutTs := tsoutil.ComposeTSByTime(time.Now().Add(-1 * time.Hour))
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			TimeoutTs:    timeoutTs,
-			IdMappings: []*datapb.CopySegmentIDMapping{
-				{SourceSegmentId: 1, TargetSegmentId: 2, PartitionId: 10},
-			},
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-
-	err := s.copyMeta.AddJob(context.TODO(), job)
-	s.NoError(err)
-
-	// Try timeout job
-	s.checker.tryTimeoutJob(job)
-
-	// Job should be marked as failed
-	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
-	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-	s.Equal("timeout", updatedJob.GetReason())
-}
-
-func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_FiresWithProductionTimeoutTs() {
-	// End-to-end unit check across the write site and the read site: the job
-	// creation path composes TimeoutTs via CopyJobTimeoutTs, and tryTimeoutJob
-	// must actually fire once that deadline has elapsed. Guards against the
-	// regression where the write site stored UnixNano while the reader decoded
-	// a hybrid TSO, so no job ever timed out.
-
-	job := &Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			// Same composition as the creation path in snapshot_manager, with
-			// an already-elapsed deadline.
-			TimeoutTs: CopyJobTimeoutTs(-time.Minute),
-			IdMappings: []*datapb.CopySegmentIDMapping{
-				{SourceSegmentId: 1, TargetSegmentId: 2, PartitionId: 10},
-			},
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
-
-	s.checker.tryTimeoutJob(job)
-
-	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
-	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-	s.Equal("timeout", updatedJob.GetReason())
-}
-
-func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_NotElapsedKeepsExecuting() {
-	// A freshly composed production deadline must NOT trigger the timeout.
-
+func (s *CopySegmentCheckerSuite) TestCheckJobs_ExpiredForwardRetryJobKeepsExecuting() {
+	// Durable CreatesCollection=true restores use forward retry without a deadline:
+	// an elapsed TimeoutTs must keep the job Executing across the Checker tick.
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
 			JobId:             s.jobID,
 			CollectionId:      s.collectionID,
 			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
 			CreatesCollection: true,
-			TimeoutTs:         CopyJobTimeoutTs(time.Hour),
+			TimeoutTs:         CopyJobTimeoutTs(-time.Minute),
 			IdMappings: []*datapb.CopySegmentIDMapping{
 				{SourceSegmentId: 1, TargetSegmentId: 2, PartitionId: 10},
 			},
@@ -688,11 +631,98 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_NotElapsedKeepsExecuting() {
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
 	s.NoError(s.copyMeta.AddJob(context.TODO(), job))
+	task := &Task{
+		CopyMeta: s.copyMeta,
+		Tr:       timerecord.NewTimeRecorder("task"),
+		Times:    taskcommon.NewTimes(),
+	}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       1001,
+		JobId:        s.jobID,
+		CollectionId: s.collectionID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   job.GetIdMappings(),
+	})
+	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
 
-	s.checker.tryTimeoutJob(job)
+	s.checker.checkJobs()
 
 	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())
+	s.Empty(updatedJob.GetReason())
+}
+
+func (s *CopySegmentCheckerSuite) TestCheckJobs_ExpiredLegacyJobWaitsForGroupAbortBeforeFailingOrUnpinning() {
+	ctx := context.Background()
+	unpinCalls := 0
+	src := &restoreSnapshotSource{}
+	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
+		func(_ *restoreSnapshotSource, _ context.Context, _ int64) (int64, string, int, error) {
+			unpinCalls++
+			return 0, "", 0, nil
+		}).Build()
+	defer mockUnpin.UnPatch()
+
+	s.copyMeta.(*Meta).SnapshotMeta = src
+	s.NoError(s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 2, CollectionID: s.collectionID, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+	})))
+	_, staged, err := s.meta.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID: 1001, SourceJobID: 1001,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: s.collectionID, NewSegmentIDs: []int64{2},
+	}, true)
+	s.NoError(err)
+	s.True(staged)
+
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:              s.jobID,
+			CollectionId:       s.collectionID,
+			SourceCollectionId: 10,
+			SnapshotName:       "snap_legacy_expired",
+			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection:  false,
+			TimeoutTs:          CopyJobTimeoutTs(-time.Hour),
+			PinId:              42,
+			IdMappings: []*datapb.CopySegmentIDMapping{
+				{SourceSegmentId: 1, TargetSegmentId: 2, PartitionId: 10},
+			},
+		},
+		Tr: timerecord.NewTimeRecorder("legacy expired"),
+	}
+	s.NoError(s.copyMeta.AddJob(ctx, job))
+	task := &Task{
+		CopyMeta: s.copyMeta,
+		Meta:     s.meta,
+		Tr:       timerecord.NewTimeRecorder("task"),
+		Times:    taskcommon.NewTimes(),
+	}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       1001,
+		JobId:        s.jobID,
+		CollectionId: s.collectionID,
+		NodeId:       meta.NullNodeID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   job.GetIdMappings(),
+	})
+	s.NoError(s.copyMeta.AddTask(ctx, task))
+
+	abortFail := mockey.Mock((*meta.Meta).AbortProducerChange).Return(merr.ErrServiceUnavailable).Build()
+	s.checker.checkJobs()
+	abortFail.UnPatch()
+
+	// Failed group abort must neither time out the legacy job nor release its pin.
+	updatedJob := s.copyMeta.GetJob(ctx, s.jobID)
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())
+	s.Equal(0, unpinCalls)
+
+	// Once group abort succeeds, checkJobs fails the legacy job and releases its pin.
+	s.checker.checkJobs()
+	updatedJob = s.copyMeta.GetJob(ctx, s.jobID)
+	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
+	s.Equal(legacyUpgradeCopyJobFailReason, updatedJob.GetReason())
+	s.Equal(1, unpinCalls)
 }
 
 func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
@@ -738,7 +768,7 @@ func (s *CopySegmentCheckerSuite) TestCheckGC_RemoveCompletedJob() {
 	s.Nil(removedTask)
 }
 
-func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsCopied() {
+func (s *CopySegmentCheckerSuite) TestCheckJobs_SkipsTimeoutWhenAllRestoreSegmentsCopied() {
 	unpinCalls := 0
 	src := &restoreSnapshotSource{}
 	mockUnpin := mockey.Mock((*restoreSnapshotSource).UnpinSnapshot).To(
@@ -749,6 +779,9 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsC
 	defer mockUnpin.UnPatch()
 
 	s.copyMeta.(*Meta).SnapshotMeta = src
+	s.checker.CollectionRestorer = &restoreCollectionTarget{}
+	defer mockey.Mock((*restoreCollectionTarget).IsCollectionDropped).Return(false, nil).Build().UnPatch()
+	defer mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(merr.ErrServiceUnavailable).Build().UnPatch()
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
 			JobId:              s.jobID,
@@ -783,7 +816,7 @@ func (s *CopySegmentCheckerSuite) TestTryTimeoutJob_SkipsWhenAllRestoreSegmentsC
 	})
 	s.NoError(s.copyMeta.AddTask(context.TODO(), task))
 
-	s.checker.tryTimeoutJob(job)
+	s.checker.checkJobs()
 
 	updatedJob := s.copyMeta.GetJob(context.TODO(), s.jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobExecuting, updatedJob.GetState())

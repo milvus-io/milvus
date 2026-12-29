@@ -183,31 +183,30 @@ func (c *Checker) Start() {
 			mlog.Info(c.Ctx, "copy segment checker exited")
 			return
 		case <-ticker.C:
-			// Fetch all jobs from metadata
-			jobs := c.CopyMeta.GetJobBy(c.Ctx)
-
-			// Process each job based on its state
-			for _, job := range jobs {
-				switch job.GetState() {
-				case datapb.CopySegmentJobState_CopySegmentJobPending:
-					c.checkPendingJob(job)
-				case datapb.CopySegmentJobState_CopySegmentJobExecuting:
-					c.checkCopyingJob(job)
-				}
-				// Check timeout for all states (skip legacy jobs already attempted
-				// above so a failing group abort does not wait twice in one tick).
-				if !isLegacyUpgradeCopyJob(job) {
-					c.tryTimeoutJob(job)
-				}
-				// Check GC for terminal states (Completed/Failed)
-				c.checkGC(job)
-			}
-
-			// Report statistics and metrics
-			c.LogJobStats(jobs)
-			c.LogTaskStats()
+			c.checkJobs()
 		}
 	}
+}
+
+func (c *Checker) checkJobs() {
+	// Fetch all jobs from metadata
+	jobs := c.CopyMeta.GetJobBy(c.Ctx)
+
+	// Process each job based on its state
+	for _, job := range jobs {
+		switch job.GetState() {
+		case datapb.CopySegmentJobState_CopySegmentJobPending:
+			c.checkPendingJob(job)
+		case datapb.CopySegmentJobState_CopySegmentJobExecuting:
+			c.checkCopyingJob(job)
+		}
+		// Check GC for terminal states (Completed/Failed)
+		c.checkGC(job)
+	}
+
+	// Report statistics and metrics
+	c.LogJobStats(jobs)
+	c.LogTaskStats()
 }
 
 // Close stops the checker gracefully.
@@ -968,46 +967,8 @@ func (c *Checker) retireRestoreSegments(job CopySegmentJob) bool {
 }
 
 // ============================================================================
-// Job Timeout and Garbage Collection
+// Job Garbage Collection
 // ============================================================================
-
-// tryTimeoutJob expires legacy restore jobs in Pending/Executing states.
-// New collection-creating Restore DDL uses forward retry without a deadline.
-func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
-	job = c.CopyMeta.GetJob(c.Ctx, job.GetJobId())
-	if job == nil {
-		return
-	}
-	// Only apply timeout to non-terminal jobs
-	switch job.GetState() {
-	case datapb.CopySegmentJobState_CopySegmentJobPending,
-		datapb.CopySegmentJobState_CopySegmentJobExecuting:
-		// Continue to check timeout
-	default:
-		// Skip timeout check for terminal states (Completed/Failed)
-		return
-	}
-
-	if job.(*Job).GetCreatesCollection() {
-		// A durable Restore DDL uses forward retry, including its copy phase.
-		// Elapsed time alone does not establish an unrecoverable failure.
-		return
-	}
-	timeoutTime := tsoutil.PhysicalTime(job.GetTimeoutTs())
-	if job.GetTimeoutTs() == 0 || time.Now().Before(timeoutTime) {
-		return
-	}
-
-	mlog.Warn(c.Ctx, "copy segment job timeout",
-		mlog.FieldJobID(job.GetJobId()),
-		mlog.Time("timeoutTime", timeoutTime))
-	if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
-		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-		UpdateCopyJobReason("timeout")); err != nil {
-		mlog.Error(c.Ctx, "failed to update timed-out job state to Failed",
-			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
-	}
-}
 
 // checkGC performs garbage collection for completed/failed jobs.
 //

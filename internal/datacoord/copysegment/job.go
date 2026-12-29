@@ -60,10 +60,9 @@ func WithoutCopyJobStates(states ...datapb.CopySegmentJobState) CopySegmentJobFi
 }
 
 // CopyJobTimeoutTs returns the job timeout deadline as a hybrid TSO timestamp
-// (physical milliseconds << 18), matching how tryTimeoutJob reads it back via
-// tsoutil.PhysicalTime and how CleanupTs is composed. Storing UnixNano here
-// instead would be interpreted as a TSO landing centuries in the future, so
-// the job timeout would never fire.
+// (physical milliseconds << 18), matching tsoutil.PhysicalTime and how
+// CleanupTs is composed. Storing UnixNano here instead would be interpreted as
+// a TSO landing centuries in the future.
 func CopyJobTimeoutTs(timeout time.Duration) uint64 {
 	return tsoutil.AddPhysicalDurationOnTs(tsoutil.ComposeTSByTime(time.Now()), timeout)
 }

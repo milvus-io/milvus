@@ -748,7 +748,19 @@ func (t *Task) resumeCopyPublication() bool {
 		return false
 	}
 	if g.State == model.SegmentChangeStateFailed || g.State == model.SegmentChangeStateAborted {
-		t.markTaskAndJobFailed(g.FailReason)
+		if t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+			t.markTaskAndJobFailed(g.FailReason)
+		}
+		if t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+			if !t.GetCleanupRequired() && len(t.GetCleanupPrefixes()) > 0 {
+				if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskCleanup(true)); err != nil {
+					mlog.Warn(t.Ctx, "failed to persist copy cleanup intent for terminal group",
+						mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
+					return true
+				}
+			}
+			t.cleanupAdmissionPending.Store(false)
+		}
 		return true
 	}
 	t.indexMeta.WakeManifestIndexBackfill()

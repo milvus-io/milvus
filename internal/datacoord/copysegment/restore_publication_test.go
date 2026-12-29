@@ -67,9 +67,9 @@ func TestRestorePublicationRetriesWithoutNewState(t *testing.T) {
 	recovered, err := NewCopySegmentMeta(ctx, meta.Catalog, meta, nil, nil, nil)
 	require.NoError(t, err)
 	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: meta, CollectionRestorer: &restoreCollectionTarget{}}
-	checker.tryTimeoutJob(job)
-	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, recovered.GetJob(ctx, 100).GetState())
 	patch := mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(merr.ErrServiceUnavailable).Build()
+	checker.checkJobs()
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, recovered.GetJob(ctx, 100).GetState())
 	checker.publishRestoredCollection(job, 10)
 	patch.UnPatch()
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, recovered.GetJob(ctx, 100).GetState())
@@ -81,7 +81,7 @@ func TestRestorePublicationRetriesWithoutNewState(t *testing.T) {
 	patch = mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(nil).Build()
 	checker.publishRestoredCollection(job, 10)
 	patch.UnPatch()
-	checker.tryTimeoutJob(job) // Snapshot from before completion.
+	checker.checkJobs()
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, recovered.GetJob(ctx, 100).GetState())
 }
 

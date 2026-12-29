@@ -149,8 +149,8 @@ func TestRestoreRetryCompletedMetadata(t *testing.T) {
 
 func TestRestoreRetryIgnoresElapsedTimeout(t *testing.T) {
 	task, copies, m, job := newForwardRetryTestJob(t)
-	checker := &Checker{Ctx: t.Context(), Meta: m, CopyMeta: copies}
-	checker.tryTimeoutJob(job)
+	checker := &Checker{Ctx: t.Context(), Meta: m, CopyMeta: copies, CollectionRestorer: noopCollectionRestorer{}}
+	checker.checkJobs()
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copies.GetJob(t.Context(), job.JobId).GetState())
 }

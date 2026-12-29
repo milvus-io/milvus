@@ -1114,3 +1114,83 @@ func TestCollectIncompleteCompactionOutputs(t *testing.T) {
 	})))
 	require.Equal(t, []int64{8206, 8205}, collectIncompleteCompactionOutputs(ctx, m, 100, []int64{8201}))
 }
+
+func TestReleaseCopyTask_TerminalGroupWithCleanupRequiredReleasesWorkerWhileTargetLives(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+
+	// Target segment stays live in meta (e.g. GC delayed or L0 preserved).
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 8301, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsImporting: true, NumOfRows: 10,
+	})))
+
+	// Persisted publication group already reached terminal Aborted state.
+	_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID: 83001, SourceJobID: 83001,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 100, NewSegmentIDs: []int64{8301},
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+	g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 83001, "")
+	require.NotNil(t, g)
+	aborted := g.Clone()
+	aborted.State = model.SegmentChangeStateAborted
+	aborted.FailReason = "copy job failed"
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, aborted))
+
+	mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 8301, PartitionId: 10}}
+	require.NoError(t, copyMeta.AddJob(ctx, &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             8300,
+			CollectionId:      100,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			IdMappings:        mappings,
+		},
+		Tr: timerecord.NewTimeRecorder("legacy-terminal-group"),
+	}))
+	seedTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t"), Times: taskcommon.NewTimes()}
+	seedTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:          83001,
+		JobId:           8300,
+		CollectionId:    100,
+		NodeId:          42,
+		State:           datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+		IdMappings:      mappings,
+		CleanupPrefixes: []string{"files/index_v1/100/10/8301/1/1/"},
+		CleanupRequired: true,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, seedTask))
+
+	// Case 1: Restart with terminal group + Failed + NodeId + CleanupPrefixes + CleanupRequired=true.
+	// Reload must NOT keep the task stuck in InProgress polling, and ReleaseCopyTask
+	// must drop the worker and clear NodeId even while target segment 8301 still exists.
+	reloadedMeta, err := NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+	reloaded := reloadedMeta.GetTask(ctx, 83001).(*Task)
+	require.Equal(t, taskcommon.Failed, reloaded.GetTaskState())
+	require.NotNil(t, m.GetSegment(ctx, 8301))
+
+	sched := &recordingCopyScheduler{}
+	cluster := &stubCopyCluster{}
+	ReleaseCopyTask(sched, cluster, reloaded)
+	require.Equal(t, int32(1), cluster.dropCalls.Load())
+	require.EqualValues(t, meta.NullNodeID, reloadedMeta.GetTask(ctx, 83001).GetNodeId())
+	require.Empty(t, sched.enqueuedTaskIDs)
+	require.NotNil(t, m.GetSegment(ctx, 8301), "worker release must not wait for target GC")
+
+	// Case 2: In-process QueryTaskOnWorker (resumeCopyPublication) when cleanupAdmissionPending
+	// is already true on a terminal Aborted group must clear pending and allow immediate release.
+	require.NoError(t, reloadedMeta.UpdateTask(ctx, 83001, UpdateCopyTaskNodeID(42)))
+	reloaded = reloadedMeta.GetTask(ctx, 83001).(*Task)
+	reloaded.cleanupAdmissionPending.Store(true)
+	require.Equal(t, taskcommon.InProgress, reloaded.GetTaskState())
+
+	reloaded.QueryTaskOnWorker(cluster)
+	require.Equal(t, taskcommon.Failed, reloaded.GetTaskState())
+
+	ReleaseCopyTask(sched, cluster, reloaded)
+	require.Equal(t, int32(2), cluster.dropCalls.Load())
+	require.EqualValues(t, meta.NullNodeID, reloadedMeta.GetTask(ctx, 83001).GetNodeId())
+	require.NotNil(t, m.GetSegment(ctx, 8301))
+}
