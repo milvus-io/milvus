@@ -101,6 +101,8 @@ func TestFunctionConfig(t *testing.T) {
 	assert.True(t, cfg.RerankModelProviders.GetDoc("Unknow") == "")
 
 	assert.Equal(t, 5, cfg.GetBatchFactor())
+	assert.Equal(t, 8.0, cfg.AnalyzerConcurrencyPerCPUCore.GetAsFloat())
+	assert.Equal(t, 8.0, cfg.AnalyzerWriteConcurrencyPerCPUCore.GetAsFloat())
 	assert.Equal(t, 8, cfg.GetAnalyzerRunnerConcurrency())
 
 	old := cfg.AnalyzerRunnerConcurrency.SwapTempValue("-1")

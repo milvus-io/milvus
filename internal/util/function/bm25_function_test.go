@@ -19,17 +19,22 @@
 package function
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
-	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -71,13 +76,15 @@ func (s *BM25FunctionRunnerSuite) TestBatchRun() {
 	s.NoError(err)
 
 	// test batch function run
-	output, err := runner.BatchRun([]string{"test string", "test string 2"})
+	texts := []string{"test string", "test string 2"}
+	output, err := runner.BatchRun(texts)
 	s.NoError(err)
 
 	s.Equal(1, len(output))
 	result, ok := output[0].(*schemapb.SparseFloatArray)
 	s.True(ok)
 	s.Equal(2, len(result.GetContents()))
+	checkBM25PoolIsolation(s.T(), runner, texts)
 
 	// return error because receive more than one field input
 	_, err = runner.BatchRun([]string{}, []string{})
@@ -231,18 +238,92 @@ func (s *BM25FunctionRunnerSuite) TestAnalyzerRunnerConcurrencyConfigDynamic() {
 }
 
 func (s *BM25FunctionRunnerSuite) TestResizeAnalyzerPool() {
-	cfg := &paramtable.Get().FunctionCfg.AnalyzerConcurrencyPerCPUCore
-	old := cfg.SwapTempValue("1")
-	defer func() {
-		cfg.SwapTempValue(old)
-		ResizeAnalyzerPool(&config.Event{HasUpdated: true})
-	}()
+	pt := paramtable.Get()
+	readKey := pt.FunctionCfg.AnalyzerConcurrencyPerCPUCore.Key
+	writeKey := pt.FunctionCfg.AnalyzerWriteConcurrencyPerCPUCore.Key
+	defer pt.Reset(readKey)
+	defer pt.Reset(writeKey)
 
-	pool := getOrCreateAnalyzerPool()
-	ResizeAnalyzerPool(&config.Event{HasUpdated: true})
-	s.Equal(hardware.GetCPUNum(), pool.Cap())
+	read, write := getAnalyzerPool(), getWriteAnalyzerPool()
+	cpu := hardware.GetCPUNum()
+	s.Require().NoError(pt.Save(readKey, "2"))
+	s.Require().NoError(pt.Save(writeKey, "3"))
+	s.Equal(2*cpu, read.Cap())
+	s.Equal(3*cpu, write.Cap())
 
-	cfg.SwapTempValue("2")
-	ResizeAnalyzerPool(&config.Event{HasUpdated: true})
-	s.Equal(hardware.GetCPUNum()*2, pool.Cap())
+	s.Require().NoError(pt.Save(readKey, "4294967296"))
+	s.Equal(cpu, read.Cap())
+	s.Equal(3*cpu, write.Cap())
+
+	s.Require().NoError(pt.Save(writeKey, "0"))
+	s.Equal(cpu, write.Cap())
+}
+
+func checkBM25PoolIsolation(t *testing.T, runner FunctionRunner, inputs ...any) {
+	t.Helper()
+	read, write := getAnalyzerPool(), getWriteAnalyzerPool()
+	require.NotSame(t, read, write)
+
+	hold := func(pool *conc.Pool[struct{}]) func() {
+		capacity := pool.Cap()
+		// Occupy existing workers too, since shrinking a pool does not evict idle workers.
+		require.NoError(t, pool.Resize(max(1, pool.Running())))
+		release := make(chan struct{})
+		for range pool.Cap() {
+			pool.Submit(func() (struct{}, error) {
+				<-release
+				return struct{}{}, nil
+			})
+		}
+		return sync.OnceFunc(func() {
+			close(release)
+			require.NoError(t, pool.Resize(capacity))
+		})
+	}
+	releaseWrites := hold(write)
+	defer releaseWrites()
+	releaseReads := hold(read)
+	defer releaseReads()
+
+	insert := conc.Go(func() ([]any, error) { return runner.BatchRun(inputs...) })
+	search := conc.Go(func() ([]any, error) { return RunBM25Search(runner, inputs...) })
+	require.Eventually(t, func() bool {
+		return read.Waiting() == 1 && write.Waiting() == 1
+	}, 5*time.Second, time.Millisecond)
+
+	releaseReads()
+	require.Eventually(t, search.Done, 5*time.Second, time.Millisecond)
+	require.NoError(t, search.Err())
+	require.False(t, insert.Done())
+
+	releaseWrites()
+	require.Eventually(t, insert.Done, 5*time.Second, time.Millisecond)
+	require.NoError(t, insert.Err())
+	require.Equal(t, insert.Value(), search.Value())
+}
+
+func TestRunAnalyzerTasksWaitsOnError(t *testing.T) {
+	cfg := &paramtable.Get().FunctionCfg.AnalyzerRunnerConcurrency
+	old := cfg.SwapTempValue("2")
+	defer cfg.SwapTempValue(old)
+
+	synctest.Test(t, func(t *testing.T) {
+		pool := conc.NewPool[struct{}](2)
+		defer pool.Release()
+		release := make(chan struct{})
+		batch := conc.Go(func() (struct{}, error) {
+			return struct{}{}, runAnalyzerTasks(pool, 2, func(start, _ int) error {
+				if start == 0 {
+					return merr.ErrFunctionFailed
+				}
+				<-release
+				return nil
+			})
+		})
+		synctest.Wait()
+		returnedEarly := batch.Done()
+		close(release)
+		require.False(t, returnedEarly)
+		require.ErrorIs(t, batch.Err(), merr.ErrFunctionFailed)
+	})
 }
