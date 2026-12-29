@@ -811,3 +811,123 @@ TEST(PlanProto, StrictGroupSettings) {
                      SegcoreError);
     }
 }
+
+TEST(PlanProtoTest, ContextTopKPlanValidation) {
+    using namespace milvus;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto g1_fid = schema->AddDebugField("tenant", DataType::INT64);
+    auto seq_fid = schema->AddDebugField("seq", DataType::INT64);
+    auto str_fid = schema->AddDebugField("tag", DataType::VARCHAR);
+    auto null_fid = schema->AddDebugField("opt_seq", DataType::INT64, true);
+    schema->set_primary_field_id(pk_fid);
+
+    auto make_valid = [&]() {
+        proto::plan::PlanNode node;
+        auto* spec = node.mutable_context_topk();
+        spec->add_group_field_ids(g1_fid.get());
+        spec->set_sequence_field_id(seq_fid.get());
+        spec->set_pk_field_id(pk_fid.get());
+        spec->set_before(2);
+        spec->set_after(3);
+        auto* anchor = spec->add_anchors();
+        anchor->add_group(1);
+        anchor->set_sequence(10);
+        anchor->set_pk(100);
+
+        node.add_output_field_ids(g1_fid.get());
+        node.add_output_field_ids(seq_fid.get());
+        node.add_output_field_ids(pk_fid.get());
+        return node;
+    };
+
+    // Valid plan without predicates.
+    {
+        auto node = make_valid();
+        auto plan = query::ProtoParser(schema).CreateRetrievePlan(node);
+        ASSERT_NE(plan, nullptr);
+        ASSERT_NE(plan->plan_node_->context_topk_, nullptr);
+        EXPECT_EQ(plan->plan_node_->context_topk_->before(), 2);
+        EXPECT_EQ(plan->plan_node_->context_topk_->after(), 3);
+    }
+
+    // Valid plan with predicates.
+    {
+        auto node = make_valid();
+        auto* pred = node.mutable_context_topk()
+                         ->mutable_predicates()
+                         ->mutable_unary_range_expr();
+        pred->mutable_column_info()->set_field_id(g1_fid.get());
+        pred->mutable_column_info()->set_data_type(proto::schema::Int64);
+        pred->set_op(proto::plan::Equal);
+        pred->mutable_value()->set_int64_val(1);
+
+        auto plan = query::ProtoParser(schema).CreateRetrievePlan(node);
+        ASSERT_NE(plan, nullptr);
+        ASSERT_NE(plan->plan_node_->context_topk_, nullptr);
+    }
+
+    // Invalid budget: empty anchors or before > 32.
+    {
+        auto node = make_valid();
+        node.mutable_context_topk()->clear_anchors();
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node),
+                     SegcoreError);
+
+        auto node2 = make_valid();
+        node2.mutable_context_topk()->set_before(33);
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node2),
+                     SegcoreError);
+    }
+
+    // Invalid identity: mismatched pk or empty group_field_ids.
+    {
+        auto node = make_valid();
+        node.mutable_context_topk()->set_pk_field_id(seq_fid.get());
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node),
+                     SegcoreError);
+
+        auto node2 = make_valid();
+        node2.mutable_context_topk()->clear_group_field_ids();
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node2),
+                     SegcoreError);
+    }
+
+    // Invalid anchor group tuple arity.
+    {
+        auto node = make_valid();
+        node.mutable_context_topk()->mutable_anchors(0)->add_group(2);
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node),
+                     SegcoreError);
+    }
+
+    // Invalid output_field_ids count or ordering.
+    {
+        auto node = make_valid();
+        node.clear_output_field_ids();
+        node.add_output_field_ids(g1_fid.get());
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node),
+                     SegcoreError);
+
+        auto node2 = make_valid();
+        node2.set_output_field_ids(0, seq_fid.get());
+        node2.set_output_field_ids(1, g1_fid.get());
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node2),
+                     SegcoreError);
+    }
+
+    // Non-Int64 or nullable key columns are rejected.
+    {
+        auto node = make_valid();
+        node.mutable_context_topk()->set_group_field_ids(0, str_fid.get());
+        node.set_output_field_ids(0, str_fid.get());
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node),
+                     SegcoreError);
+
+        auto node2 = make_valid();
+        node2.mutable_context_topk()->set_sequence_field_id(null_fid.get());
+        node2.set_output_field_ids(1, null_fid.get());
+        EXPECT_THROW(query::ProtoParser(schema).CreateRetrievePlan(node2),
+                     SegcoreError);
+    }
+}

@@ -484,11 +484,29 @@ message PlanOption {
    string resolved_timezone = 3;
 };
 
+// Internal, narrow Int64 candidate projection. The final key is the PK.
+// A distinct oneof arm prevents pre-feature readers from running a plain query.
+message ContextTopK {
+  message Anchor {
+    repeated int64 group = 1;
+    int64 sequence = 2;
+    int64 pk = 3;
+  }
+  Expr predicates = 1;
+  repeated int64 group_field_ids = 2;
+  int64 sequence_field_id = 3;
+  int64 pk_field_id = 4;
+  repeated Anchor anchors = 5;
+  uint32 before = 6;
+  uint32 after = 7;
+}
+
 message PlanNode {
   oneof node {
     VectorANNS vector_anns = 1;
     Expr predicates = 2; // deprecated, use query instead.
     QueryPlanNode query = 4;
+    ContextTopK context_topk = 11;
   }
   repeated int64 output_field_ids = 3;
   repeated string dynamic_fields = 5;
