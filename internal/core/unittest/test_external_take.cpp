@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "cachinglayer/TieredStorageConfig.h"
 #include "common/ChunkWriter.h"
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
@@ -82,6 +83,16 @@ namespace {
 constexpr int64_t kTestRows = 5;
 constexpr int64_t kVecDim = 4;
 constexpr int64_t kBinaryVecDim = 16;
+
+auto
+TrackTakeStorageUsage() {
+    auto& config = cachinglayer::TieredStorageConfig::GetInstance();
+    auto previous = config.storage_usage_tracking_enabled();
+    config.SetStorageUsageTrackingEnabled(true);
+    return folly::makeGuard([&config, previous] {
+        config.SetStorageUsageTrackingEnabled(previous);
+    });
+}
 
 class ScopedRejectRemoteVectorOutput {
  public:
@@ -1744,6 +1755,7 @@ TEST(ExternalTakeTest, TryTakeForSearch_MultiTypes) {
 
 TEST(ExternalTakeTest,
      OrderedSearchOutputKeepsBatchTakeForOneOrMultipleFields) {
+    auto tracking = TrackTakeStorageUsage();
     auto [schema,
           bool_id,
           int8_id,
@@ -1797,6 +1809,9 @@ TEST(ExternalTakeTest,
     EXPECT_EQ(output.fields_data(1).scalars().string_data().data(0), "row_1");
     EXPECT_EQ(output.fields_data(1).scalars().string_data().data(1), "row_3");
     EXPECT_EQ(reader_ptr->take_calls(), 1);
+    const auto initial_bytes = result.search_storage_cost_.scanned_total_bytes;
+    EXPECT_GT(initial_bytes, 2 * sizeof(int64_t));
+    EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, initial_bytes);
     EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_middle
                   .Value(),
               middle_submitted);
@@ -1826,6 +1841,12 @@ TEST(ExternalTakeTest,
     EXPECT_EQ(single_field_output.fields_data(0).scalars().long_data().data(1),
               30000);
     EXPECT_EQ(reader_ptr->take_calls(), 2);
+    bool grouped;
+    int64_t group_size, remote, total;
+    GetSearchResultMetadata(
+        c_results[0], &grouped, &group_size, &remote, &total);
+    EXPECT_EQ(total, initial_bytes + 2 * sizeof(int64_t));
+    EXPECT_EQ(remote, total);
     EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_middle
                   .Value(),
               middle_submitted);
@@ -1932,6 +1953,7 @@ TEST(ExternalTakeTest, OrderedSearchOutputOtherSegmentReadsDuringTake) {
 }
 
 TEST(ExternalTakeTest, TryTakeForSearch_FunctionOutputStoredColumn) {
+    auto tracking = TrackTakeStorageUsage();
     auto info = BuildFunctionOutputExternalInfo();
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, info.schema);
@@ -1947,6 +1969,9 @@ TEST(ExternalTakeTest, TryTakeForSearch_FunctionOutputStoredColumn) {
         plan.get(), offsets.data(), offsets.size(), results);
 
     ASSERT_TRUE(ok);
+    EXPECT_EQ(results.search_storage_cost_.scanned_remote_bytes, 0);
+    EXPECT_EQ(results.search_storage_cost_.scanned_total_bytes,
+              2 * sizeof(int64_t));
     ASSERT_EQ(results.output_fields_data_.size(), 1);
     auto& data = results.output_fields_data_.at(info.output_id);
     EXPECT_EQ(data->field_id(), info.output_id.get());
@@ -2282,6 +2307,58 @@ CheckMixedTake(ChunkedSegmentSealedImpl* segment,
     }
 }
 
+TEST(InternalTakeTest, MixedTakeCountsUniqueRowsAndColumnsOnce) {
+    auto tracking = TrackTakeStorageUsage();
+    auto info = BuildInternalSchemaForTake();
+    auto table = BuildInternalTakeArrowTable(info);
+    SegmentSealedUPtr holder;
+    auto* segment = CreateExternalSegment(holder, info.schema);
+    auto pk = table->GetColumnByName(std::to_string(info.int64_id.get()));
+    LoadColumnForTesting(segment, info.schema, info.int64_id, pk->chunk(0));
+    SetInternalTake(segment, false, true);
+
+    // The local PK test translator reports zero bytes. Take reads two
+    // distinct vectors, even with duplicate offsets and output positions.
+    const std::vector<int64_t> offsets{3, 1, 3};
+    const int64_t bytes = 2 * kVecDim * sizeof(float);
+    auto check = [&](bool enabled, bool remote) {
+        cachinglayer::TieredStorageConfig::GetInstance()
+            .SetStorageUsageTrackingEnabled(enabled);
+        auto reader = std::make_unique<MockTakeReader>(table);
+        auto* mock = reader.get();
+        segment->SetReaderForTesting(nullptr, std::move(reader), remote);
+        const int64_t expected_remote = 7 + (enabled && remote ? bytes : 0);
+        const int64_t expected_total = 11 + (enabled ? bytes : 0);
+        query::RetrievePlan retrieve(info.schema);
+        retrieve.field_ids_ = {info.vec_id, info.int64_id, info.vec_id};
+        auto result = std::make_unique<proto::segcore::RetrieveResults>();
+        result->set_scanned_remote_bytes(7);
+        result->set_scanned_total_bytes(11);
+        ASSERT_TRUE(segment->TryTakeForRetrieve(
+            &retrieve, result, offsets.data(), offsets.size(), false, true));
+        EXPECT_EQ(result->scanned_remote_bytes(), expected_remote);
+        EXPECT_EQ(result->scanned_total_bytes(), expected_total);
+        EXPECT_EQ(result->fields_data_size(), 3);
+
+        query::Plan search(info.schema);
+        search.target_entries_ = retrieve.field_ids_;
+        SearchResult searched;
+        searched.seg_offsets_ = offsets;
+        searched.distances_.resize(offsets.size());
+        searched.search_storage_cost_.scanned_remote_bytes = 7;
+        searched.search_storage_cost_.scanned_total_bytes = 11;
+        segment->TestFillTargetEntry(&search, searched);
+        EXPECT_EQ(searched.search_storage_cost_.scanned_remote_bytes,
+                  expected_remote);
+        EXPECT_EQ(searched.search_storage_cost_.scanned_total_bytes,
+                  expected_total);
+        EXPECT_EQ(mock->take_calls(), 2);
+    };
+    check(true, true);
+    check(true, false);
+    check(false, true);
+}
+
 TEST(InternalTakeTest, MixedOutputTakesVectorAndReadsLocalScalars) {
     auto info = BuildInternalSchemaForTake();
     auto table = BuildInternalTakeArrowTable(info);
@@ -2383,7 +2460,8 @@ TEST(InternalTakeTest, MixedOutputTakesScalarsAndReadsLocalVector) {
     EXPECT_EQ(mock->take_calls(), 2);
 }
 
-TEST(InternalTakeTest, MixedRetrieveFallsBackAfterPartialTake) {
+TEST(InternalTakeTest, MixedOutputFallsBackAfterPartialTake) {
+    auto tracking = TrackTakeStorageUsage();
     auto info = BuildInternalSchemaForTake();
     auto table = BuildInternalTakeArrowTable(info);
     SegmentSealedUPtr holder;
@@ -2400,7 +2478,7 @@ TEST(InternalTakeTest, MixedRetrieveFallsBackAfterPartialTake) {
     auto reader = std::make_unique<MockTakeReader>(
         table->SelectColumns({pk_index}).ValueOrDie());
     auto* mock = reader.get();
-    segment->SetReaderForTesting(std::move(reader));
+    segment->SetReaderForTesting(std::move(reader), nullptr, true);
     SetInternalTake(segment, true, false);
 
     query::RetrievePlan plan(info.schema);
@@ -2410,8 +2488,24 @@ TEST(InternalTakeTest, MixedRetrieveFallsBackAfterPartialTake) {
     static_cast<SegmentInternalInterface*>(segment)->FillTargetEntry(
         nullptr, &plan, result, offsets.data(), offsets.size(), false, true);
     ASSERT_EQ(mock->take_calls(), 1);
+    EXPECT_EQ(result->scanned_remote_bytes(), 0);
+    EXPECT_EQ(result->scanned_total_bytes(), 0);
     ASSERT_EQ(result->fields_data_size(), plan.field_ids_.size());
     ASSERT_EQ(result->ids().int_id().data_size(), offsets.size());
+    query::Plan search(info.schema);
+    search.target_entries_ = plan.field_ids_;
+    SearchResult searched;
+    searched.seg_offsets_ = offsets;
+    searched.distances_.resize(offsets.size());
+    segment->TestFillTargetEntry(&search, searched);
+    ASSERT_EQ(mock->take_calls(), 2);
+    EXPECT_EQ(searched.search_storage_cost_.scanned_remote_bytes, 0);
+    EXPECT_EQ(searched.search_storage_cost_.scanned_total_bytes, 0);
+    for (size_t i = 0; i < plan.field_ids_.size(); ++i) {
+        EXPECT_EQ(searched.output_fields_data_.at(plan.field_ids_[i])
+                      ->SerializeAsString(),
+                  result->fields_data(i).SerializeAsString());
+    }
     for (size_t i = 0; i < offsets.size(); ++i) {
         EXPECT_EQ(result->ids().int_id().data(i), offsets[i] * 10000);
         EXPECT_FLOAT_EQ(
@@ -2845,6 +2939,7 @@ TEST(ExternalTakeTest, TryTakeForRetrieve_TakeFailure) {
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, schema);
     segment->SetReaderForTesting(std::make_unique<ErrorMockTakeReader>());
+    segment->SetUseTakeForOutputForTesting(true);
 
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->field_ids_ = {int64_id};
@@ -3126,6 +3221,7 @@ TEST(ExternalTakeTest, TryTakeForSearch_TakeFailure) {
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, schema);
     segment->SetReaderForTesting(std::make_unique<ErrorMockTakeReader>());
+    segment->SetUseTakeForOutputForTesting(true);
 
     auto plan = std::make_unique<query::Plan>(schema);
     plan->target_entries_ = {int64_id};
@@ -3158,8 +3254,10 @@ TEST(ExternalTakeTest, TryTakeForSearch_ColumnNotFound) {
 
     SegmentSealedUPtr holder;
     auto* segment = CreateExternalSegment(holder, schema);
-    segment->SetReaderForTesting(
-        std::make_unique<MockTakeReader>(partial_table));
+    auto reader = std::make_unique<MockTakeReader>(partial_table);
+    auto* mock = reader.get();
+    segment->SetReaderForTesting(std::move(reader));
+    segment->SetUseTakeForOutputForTesting(true);
 
     auto plan = std::make_unique<query::Plan>(schema);
     plan->target_entries_ = {int64_id, varchar_id};  // varchar_col missing
@@ -3168,6 +3266,15 @@ TEST(ExternalTakeTest, TryTakeForSearch_ColumnNotFound) {
     int64_t offset = 0;
     bool ok = segment->TestTryTakeForSearch(plan.get(), &offset, 1, results);
     EXPECT_FALSE(ok);
+    EXPECT_EQ(mock->take_calls(), 1);
+    EXPECT_TRUE(results.output_fields_data_.empty());
+
+    results.output_fields_data_[bool_id] = std::make_unique<DataArray>();
+    auto* existing = results.output_fields_data_.at(bool_id).get();
+    EXPECT_FALSE(
+        segment->TestTryTakeForSearch(plan.get(), &offset, 1, results));
+    ASSERT_EQ(results.output_fields_data_.size(), 1);
+    EXPECT_EQ(results.output_fields_data_.at(bool_id).get(), existing);
 }
 
 // No external fields in target_entries → returns false

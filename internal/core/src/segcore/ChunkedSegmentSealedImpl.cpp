@@ -58,9 +58,11 @@
 #include "arrow/result.h"
 #include "arrow/table.h"
 #include "arrow/type.h"
+#include "arrow/util/byte_size.h"
 #include "bitset/bitset.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
+#include "cachinglayer/TieredStorageConfig.h"
 #include "cachinglayer/Translator.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
@@ -3279,10 +3281,14 @@ ChunkedSegmentSealedImpl::StageColumnGroupReaders(
     };
     auto reader = make_reader(load_properties);
     auto take_reader = take_properties ? make_reader(take_properties) : nullptr;
+    const bool remote =
+        storage::GetStorageProperty<std::string>(
+            load_properties, PROPERTY_FS_STORAGE_TYPE) != "local";
     committer.Commit(
         [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
             runtime.reader = std::move(reader);
             runtime.take_reader = std::move(take_reader);
+            runtime.internal_storage_remote = remote;
         });
     return load_properties;
 }
@@ -12411,6 +12417,34 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
 
 // ---- Shared helpers for TryTakeForRetrieve / TryTakeForSearch ----
 
+// Take bypasses the cell cache. Like the cache translators, estimate logical
+// scan bytes, here from the reader's deduplicated rows and physical columns.
+// Filesystem counters are shared across requests and cannot measure one take.
+struct TakeStorageUsage {
+    bool enabled = cachinglayer::TieredStorageConfig::GetInstance()
+                       .storage_usage_tracking_enabled();
+    StorageCost cost;
+
+    void
+    AddColumn(const PublishedSegmentState& state,
+              FieldId id,
+              const arrow::Array& column) {
+        if (!enabled) {
+            return;
+        }
+        // Arrow 17 cannot compute referenced ranges for some view layouts.
+        const auto referenced = arrow::util::ReferencedBufferSize(column);
+        const auto bytes = referenced.ok()
+                               ? *referenced
+                               : arrow::util::TotalBufferSize(column);
+        cost.scanned_total_bytes += bytes;
+        if (state.runtime->internal_storage_remote ||
+            state.fields->IsExternalDataField(id)) {
+            cost.scanned_remote_bytes += bytes;
+        }
+    }
+};
+
 struct TakeProjection {
     struct Field {
         size_t position;
@@ -13127,9 +13161,11 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
     // Keep converted fields private until every column succeeds. A fallback
     // can then use the ordinary path without clearing any caller-owned state.
     std::vector<std::unique_ptr<DataArray>> taken(plan->field_ids_.size());
+    TakeStorageUsage usage;
     std::unordered_map<std::string, std::shared_ptr<arrow::Array>>
         combined_columns;
     for (const auto& [position, name] : projection.fields) {
+        const auto field_id = plan->field_ids_[position];
         auto& combined = combined_columns[name];
         if (!combined) {
             auto col = table->GetColumnByName(name);
@@ -13153,9 +13189,9 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 }
                 combined = *result;
             }
+            usage.AddColumn(*snapshot, field_id, *combined);
         }
 
-        const auto field_id = plan->field_ids_[position];
         const auto& field_meta = schema[field_id];
         auto arr = combined;
         if (schema.is_external_collection()) {
@@ -13219,6 +13255,8 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             taken[i] = std::move(data);
         }
     }
+    combined_columns.clear();
+    table.reset();
     FillRetrieveFields(read_snapshot,
                        plan,
                        *results,
@@ -13228,6 +13266,10 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                        fill_ids,
                        op_ctx,
                        std::move(taken));
+    results->set_scanned_remote_bytes(results->scanned_remote_bytes() +
+                                      usage.cost.scanned_remote_bytes);
+    results->set_scanned_total_bytes(results->scanned_total_bytes() +
+                                     usage.cost.scanned_total_bytes);
 
     LOG_DEBUG(
         "[TakeAPI] segment {} used take() for {} rows ({} unique), "
@@ -13301,7 +13343,11 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     segcore::CheckCancellation(
         op_ctx, id_, "TryTakeForSearch(pre-arrow-convert)");
 
-    // Convert Arrow Table columns to DataArray and store in SearchResult
+    // Publish only after every conversion succeeds. A late fallback must
+    // release partial output and leave caller-owned fields untouched.
+    std::vector<std::pair<FieldId, std::unique_ptr<DataArray>>> taken;
+    taken.reserve(projection.fields.size());
+    TakeStorageUsage usage;
     // Cache raw parents only; each child needs its own normalization below.
     std::unordered_map<std::string, std::shared_ptr<arrow::Array>>
         combined_columns;
@@ -13352,6 +13398,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         } else {
             // Do not retain unique columns or parents whose last child is read.
             combined_columns.erase(column_name);
+            usage.AddColumn(*snapshot, field_id, *arr);
         }
 
         // Normalize external arrow types to Milvus internal format.
@@ -13378,7 +13425,6 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                     projection.fields.size(),
                     fmt::format("missing TEXT LOB path for field {}",
                                 field_id.get()));
-                results.output_fields_data_.clear();
                 return false;
             }
             text_lob = TextLobReadContext{
@@ -13406,12 +13452,18 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 fmt::format("unsupported data type {} for column '{}'",
                             static_cast<int>(field_meta.get_data_type()),
                             column_name));
-            results.output_fields_data_.clear();
             return false;
         }
         data_array->set_field_id(field_id.get());
-        results.output_fields_data_[field_id] = std::move(data_array);
+        taken.emplace_back(field_id, std::move(data_array));
     }
+    for (auto& [id, data] : taken) {
+        results.output_fields_data_[id] = std::move(data);
+    }
+    results.search_storage_cost_.scanned_remote_bytes +=
+        usage.cost.scanned_remote_bytes;
+    results.search_storage_cost_.scanned_total_bytes +=
+        usage.cost.scanned_total_bytes;
 
     LOG_DEBUG(
         "[TakeAPI] search: segment {} used take() for {} rows ({} unique), "

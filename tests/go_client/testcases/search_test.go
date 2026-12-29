@@ -358,17 +358,8 @@ func requireInternalTakeStorageV2(t *testing.T) {
 func enableInternalVectorTake(t *testing.T, takeScalars bool) {
 	t.Helper()
 
-	setConfig := func(configKey string, enabled bool) {
-		t.Helper()
-		prevConfig, err := hp.AlterServerConfig(configKey, strconv.FormatBool(enabled))
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			// An empty value preserves inheritance from the deprecated internal switch.
-			_, _ = hp.AlterServerConfig(configKey, prevConfig)
-		})
-	}
-	setConfig("queryNode.internalCollection.useTakeForOutputScalar", takeScalars)
-	setConfig("queryNode.internalCollection.useTakeForOutputVector", true)
+	require.NoError(t, hp.OverrideServerConfig(t, "queryNode.internalCollection.useTakeForOutputScalar", strconv.FormatBool(takeScalars)))
+	require.NoError(t, hp.OverrideServerConfig(t, "queryNode.internalCollection.useTakeForOutputVector", "true"))
 }
 
 func buildInternalTakeAllTypesSchema(collName string) (*entity.Schema, []string) {

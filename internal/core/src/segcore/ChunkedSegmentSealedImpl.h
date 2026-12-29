@@ -181,6 +181,9 @@ struct RuntimeResourceState {
     std::shared_ptr<milvus_storage::api::Reader> reader;
     // Only present when take() needs a different routing policy.
     std::shared_ptr<milvus_storage::api::Reader> take_reader;
+    // External source fields use their own remote filesystem alias.
+    bool internal_storage_remote{false};
+
     const std::shared_ptr<milvus_storage::api::Reader>&
     TakeReader() const {
         return take_reader ? take_reader : reader;
@@ -2804,11 +2807,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     SetReaderForTesting(
         std::unique_ptr<milvus_storage::api::Reader> r,
-        std::unique_ptr<milvus_storage::api::Reader> take_reader = nullptr) {
+        std::unique_ptr<milvus_storage::api::Reader> take_reader = nullptr,
+        bool internal_storage_remote = false) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         auto runtime = CloneMutableRuntimeResourceState();
         runtime->reader = std::move(r);
         runtime->take_reader = std::move(take_reader);
+        runtime->internal_storage_remote = internal_storage_remote;
         PublishRuntimeStateLocked(ToConstRuntimeState(std::move(runtime)));
     }
 
