@@ -807,9 +807,9 @@ func TestQueryPlanReadyWait(t *testing.T) {
 				defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{1}, nil).Build().UnPatch()
 				defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).Return(nil).Build().UnPatch()
 				req := &viewpb.GetQueryPlanRequest{
-					ShardId: &viewpb.ShardID{Vchannel: replicaVC, ReplicaId: 1},
-					Mvcc:    &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1, TransformingTimetick: 1}},
-					Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}},
+					Vchannel: replicaVC,
+					Mvcc:     &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1, TransformingTimetick: 1}},
+					Request:  &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}},
 				}
 				apply(1, viewpb.QueryViewState_QueryViewStatePreparing)
 				start := time.Now()
@@ -824,7 +824,7 @@ func TestQueryPlanReadyWait(t *testing.T) {
 				time.AfterFunc(time.Millisecond, func() { apply(1, viewpb.QueryViewState_QueryViewStateUp) })
 				resp, err := plan(t.Context(), req)
 				require.NoError(t, err)
-				require.NotNil(t, resp.Primary)
+				require.NotEmpty(t, resp.Groups)
 				require.Equal(t, time.Millisecond, time.Since(start))
 				apply(2, viewpb.QueryViewState_QueryViewStatePreparing)
 				start = time.Now()
