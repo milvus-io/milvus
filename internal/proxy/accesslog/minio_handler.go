@@ -199,7 +199,7 @@ func (c *minioHandler) start(queueLen int) error {
 	c.closeWg = sync.WaitGroup{}
 	c.closeCh = make(chan struct{})
 	c.taskCh = make(chan task, queueLen)
-	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.ctx, c.cancel = context.WithCancel(context.Background()) //nolint:gosec // Close() calls cancel.
 
 	c.closeWg.Add(1)
 	go c.scheduler()
