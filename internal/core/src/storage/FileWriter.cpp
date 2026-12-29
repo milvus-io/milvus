@@ -330,13 +330,8 @@ SequentialFileWriter::AppendBlock(const void* data, size_t size) {
     const auto bytes = file_.direct_ ? RoundUpToAlignment(size) : size;
     if (bytes > size)
         std::memset(static_cast<char*>(buffer_.get()) + size, 0, bytes - size);
-    try {
-        CheckAppendSize(bytes);
-        co_await file_.WriteAt(file_size_, data, bytes);
-    } catch (...) {
-        FailAppend();
-        throw;
-    }
+    CheckAppendSize(bytes);
+    co_await file_.WriteAt(file_size_, data, bytes);
     file_size_ += size;
     buffered_ = 0;
 }
@@ -361,21 +356,21 @@ SequentialFileWriter::Write(const void* data, size_t size) {
     if (TryBuffer(data, size))
         return;
     std::span input(static_cast<const char*>(data), size);
-    while (!input.empty()) {
-        if (io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_))
-            return folly::coro::blockingWait(WriteBlocks(input));
-        auto block = NextBlock(input);
-        if (block.empty())
-            return;
-        try {
+    try {
+        while (!input.empty()) {
+            if (io::WriteRateLimiter::GetInstance().IsLimited(file_.priority_))
+                return folly::coro::blockingWait(WriteBlocks(input));
+            auto block = NextBlock(input);
+            if (block.empty())
+                return;
             CheckAppendSize(block.size());
             file_.WriteAll(file_size_, block.data(), block.size());
-        } catch (...) {
-            FailAppend();
-            throw;
+            file_size_ += block.size();
+            buffered_ = 0;
         }
-        file_size_ += block.size();
-        buffered_ = 0;
+    } catch (...) {
+        FailAppend();
+        throw;
     }
 }
 
@@ -390,12 +385,15 @@ SequentialFileWriter::WriteAsync(const void* data, size_t size) {
 
 folly::coro::Task<void>
 SequentialFileWriter::WriteBlocks(std::span<const char> input) {
+    // Guard the whole append, including allocation of each coroutine frame.
+    auto fail = folly::makeGuard([&] { FailAppend(); });
     while (!input.empty()) {
         auto block = NextBlock(input);
         if (block.empty())
-            co_return;
+            break;
         co_await AppendBlock(block.data(), block.size());
     }
+    fail.dismiss();
 }
 
 std::span<const char>
@@ -435,9 +433,7 @@ SequentialFileWriter::SyncFileData() {
         }
     } while (ret == -1 && errno == EINTR);
     if (ret != 0) {
-        auto saved_errno = errno;
-        write_failed_ = true;
-        file_.Cleanup();
+        const auto saved_errno = errno;
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to sync file data: {}, error: {}",
                   file_.filename_,
@@ -463,17 +459,16 @@ SequentialFileWriter::FinishInline() {
                file_.filename_);
     if (file_.fd_ == -1)
         co_return file_size_;
-    auto release = folly::makeGuard([&] { buffer_.reset(); });
+    auto fail = folly::makeGuard([&] { FailAppend(); });
     if (buffered_ != 0) {
         co_await AppendBlock(buffer_.get(), buffered_);
-        if (file_.direct_ && (file_size_ & ALIGNMENT_MASK)) {
-            write_failed_ = true;
+        if (file_.direct_ && (file_size_ & ALIGNMENT_MASK))
             file_.Truncate(file_size_);
-            write_failed_ = false;
-        }
     }
     if (fdatasync_on_finish_ && !file_.direct_ && file_size_)
         SyncFileData();
+    fail.dismiss();
+    buffer_.reset();
     file_.Close();
     co_return file_size_;
 }
