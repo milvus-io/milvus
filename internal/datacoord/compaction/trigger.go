@@ -293,7 +293,13 @@ func (t *compactionTrigger) ensureTrackingInitialized() {
 					if updated != nil {
 						if updated.IsCreated() {
 							t.setCollectionTTL(updated.ID, collectionHasTTL(updated))
-							t.MarkCollectionDirty(updated.ID)
+							if policy.IsCollectionAutoCompactionExplicitlyDisabled(updated) {
+								t.dirtyMu.Lock()
+								delete(t.dirtyColls, updated.ID)
+								t.dirtyMu.Unlock()
+							} else {
+								t.MarkCollectionDirty(updated.ID)
+							}
 						} else {
 							t.removeCollectionTracking(updated.ID)
 						}
@@ -917,44 +923,41 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				// Check local MetaStore snapshot before calling handler.GetCollection so
 				// collections deleted or no longer Created between batches skip immediately
 				// without triggering GetCollection's retry backoff loop.
-				if !t.isCollectionStillCreated(collID, true) {
+				// O(1) outer pre-check against local MetaStore avoids candidate scanning,
+				// index filtering, and handler.GetCollection calls for deleted, dropping,
+				// disabled, or temporarily blocked collections. Every active candidate group
+				// still unconditionally refreshes via handler.GetCollection before planning.
+				metaColl := t.meta.GetCollection(collID)
+				if metaColl == nil || !metaColl.IsCreated() {
 					markProcessed(collID)
 					continue
 				}
-
-				coll, err := t.getCollection(ctx, collID)
-				if err != nil {
-					if ctx.Err() != nil {
-						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
-						t.commitFallbackProgress(&plan, processed)
-						return finishOnCtxErr(ctx.Err())
-					}
-					if !errors.Is(err, merr.ErrCollectionNotFound) {
+				if enabled, tempBlocked := policy.CheckCollectionAutoCompaction(metaColl); !enabled {
+					if tempBlocked && t.isCollectionStillCreated(collID, true) {
 						t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 					}
-					log.Warn(ctx, "get collection info failed, skip handling compaction", mlog.FieldCollectionID(collID), mlog.Err(err))
-					markProcessed(collID)
-					continue
-				}
-				// Re-check after GetCollection to close the TOCTOU window where the
-				// collection transitioned to Dropping or was removed between pre-check
-				// and GetCollection/preparation.
-				if coll == nil || !coll.IsCreated() || !t.isCollectionStillCreated(collID, true) {
-					markProcessed(collID)
-					continue
-				}
-				if !policy.IsCollectionAutoCompactionEnabled(coll) {
 					log.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collID))
 					markProcessed(collID)
 					continue
 				}
+				if t.meta.IsCollectionCompactionBlocked(collID) {
+					if t.isCollectionStillCreated(collID, true) {
+						t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
+					}
+					log.Info(ctx, "skip compaction candidates for collection due to unloaded protected snapshot RefIndex", mlog.FieldCollectionID(collID))
+					markProcessed(collID)
+					continue
+				}
 
-				groups, err := t.getCandidatesForCollection(signal, collID)
+				groups, blockedBySnapshot, err := t.getCandidatesForCollection(signal, collID)
 				if err != nil {
 					t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 					log.Warn(ctx, "handle signal failed, get candidates return error", mlog.FieldCollectionID(collID), mlog.Err(err))
 					markProcessed(collID)
 					continue
+				}
+				if blockedBySnapshot && t.isCollectionStillCreated(collID, true) {
+					t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 				}
 				for _, group := range groups {
 					if err := ctx.Err(); err != nil {
@@ -967,9 +970,12 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 						t.commitFallbackProgress(&plan, processed)
 						return nil
 					}
-					groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull, true)
-					if groupEnqueued {
+					outcome, err := t.planAndEnqueueGroup(ctx, signal, metaColl, group, inspectorFull, true)
+					if outcome.enqueued {
 						enqueued = true
+					}
+					if outcome.tempBlocked && t.isCollectionStillCreated(collID, true) {
+						t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 					}
 					if err != nil {
 						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
@@ -979,10 +985,13 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 						}
 						return err
 					}
-					if stoppedByFull {
+					if outcome.stoppedByFull {
 						t.restoreDirtyCollections(targetColls[idx:], dirtySet)
 						t.commitFallbackProgress(&plan, processed)
 						return nil
+					}
+					if outcome.stopCollection {
+						break
 					}
 				}
 				markProcessed(collID)
@@ -1050,8 +1059,8 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			continue
 		}
 
-		groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull, false)
-		if groupEnqueued {
+		outcome, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull, false)
+		if outcome.enqueued {
 			enqueued = true
 		}
 		if err != nil {
@@ -1060,11 +1069,53 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			}
 			return err
 		}
-		if stoppedByFull {
+		if outcome.stoppedByFull {
 			return nil
 		}
 	}
 	return nil
+}
+
+type groupPlanOutcome struct {
+	enqueued       bool
+	stoppedByFull  bool
+	tempBlocked    bool
+	stopCollection bool
+}
+
+// refreshGlobalAutoCollection re-reads the latest CollectionInfo from handler
+// and re-checks lifecycle and auto-compaction eligibility for the global
+// incremental trigger path.
+func (t *compactionTrigger) refreshGlobalAutoCollection(
+	ctx context.Context,
+	collID UniqueID,
+) (*meta.CollectionInfo, bool, bool, error) {
+	if !t.isCollectionStillCreated(collID, true) {
+		return nil, true, false, nil
+	}
+	latest, err := t.getCollection(ctx, collID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, true, false, ctx.Err()
+		}
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			return nil, true, false, nil
+		}
+		mlog.Warn(ctx, "get collection info failed, skip remaining groups", mlog.FieldCollectionID(collID), mlog.Err(err))
+		return nil, true, true, nil
+	}
+	if latest == nil || !latest.IsCreated() || !t.isCollectionStillCreated(collID, true) {
+		return nil, true, false, nil
+	}
+	if enabled, tempBlocked := policy.CheckCollectionAutoCompaction(latest); !enabled {
+		mlog.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collID))
+		return nil, true, tempBlocked, nil
+	}
+	if t.meta.IsCollectionCompactionBlocked(collID) {
+		mlog.Info(ctx, "skip compaction for collection due to unloaded protected snapshot RefIndex", mlog.FieldCollectionID(collID))
+		return nil, true, true, nil
+	}
+	return latest, false, false, nil
 }
 
 func (t *compactionTrigger) planAndEnqueueGroup(
@@ -1074,9 +1125,11 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	group meta.ChanPartSegments,
 	inspectorFull func() bool,
 	requireMetaStoreEntry bool,
-) (bool, bool, error) {
+) (groupPlanOutcome, error) {
+	var outcome groupPlanOutcome
 	if coll == nil || !coll.IsCreated() || !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
-		return false, false, nil
+		outcome.stopCollection = true
+		return outcome, nil
 	}
 	log := mlog.WithLazy(
 		mlog.Int64("group.partitionID", group.PartitionID),
@@ -1086,39 +1139,55 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	if Params.DataCoordCfg.IndexBasedCompaction.GetAsBool() {
 		group.Segments = index.FilterInIndexedSegments(ctx, t.handler, t.indexMeta, signal.IsForce, group.Segments...)
 		if err := ctx.Err(); err != nil {
-			return false, false, err
+			return outcome, err
 		}
 	}
 	if len(group.Segments) == 0 {
 		log.Debug(ctx, "the number of candidate segments is 0, skip to generate compaction plan")
-		return false, false, nil
+		return outcome, nil
 	}
-	if !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
-		return false, false, nil
+	if requireMetaStoreEntry {
+		// Unconditionally re-read collection metadata after optional index filtering
+		// and before TTL/plan computation so updates made during candidate selection,
+		// index filtering, or an earlier group take effect immediately for every group.
+		refreshed, stopColl, tempBlocked, err := t.refreshGlobalAutoCollection(ctx, coll.ID)
+		if err != nil {
+			return outcome, err
+		}
+		if stopColl {
+			outcome.stopCollection = true
+			outcome.tempBlocked = tempBlocked
+			return outcome, nil
+		}
+		coll = refreshed
+	} else if !t.isCollectionStillCreated(coll.ID, false) {
+		outcome.stopCollection = true
+		return outcome, nil
 	}
 
 	ct, err := getCompactTime(tsoutil.ComposeTSByTime(time.Now()), coll)
 	if err != nil {
 		log.Warn(ctx, "get compact time failed, skip to handle compaction", mlog.Err(err))
 		if signal.CollectionID != 0 {
-			return false, false, err
+			return outcome, err
 		}
-		return false, false, nil
+		return outcome, nil
 	}
 
 	expectedSize := policy.GetExpectedSegmentSize(t.indexMeta, coll.ID, coll.Schema)
 	maxRows := policy.GetSegmentMaxRows()
 	plans := t.generatePlans(group.Segments, signal, ct, expectedSize, maxRows)
-	enqueued := false
 	for _, bucket := range plans {
 		if err := ctx.Err(); err != nil {
-			return enqueued, false, err
+			return outcome, err
 		}
 		if inspectorFull() {
-			return enqueued, true, nil
+			outcome.stoppedByFull = true
+			return outcome, nil
 		}
 		if !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
-			return enqueued, false, nil
+			outcome.stopCollection = true
+			return outcome, nil
 		}
 		inputSegmentIDs := lo.Map(bucket.segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 
@@ -1129,10 +1198,10 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 		planID, preAllocatedSegmentIDs, err := allocCompactionPlanIDs(ctx, t.allocator, float64(totalSize), float64(expectedSize))
 		if err != nil {
 			log.Warn(ctx, "fail to allocate id", mlog.Err(err))
-			return enqueued, false, err
+			return outcome, err
 		}
 		if err := ctx.Err(); err != nil {
-			return enqueued, false, err
+			return outcome, err
 		}
 		start := time.Now()
 		pts, _ := tsoutil.ParseTS(ct.StartTime)
@@ -1161,11 +1230,14 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 				mlog.Int64s("inputSegments", inputSegmentIDs),
 				mlog.Err(err))
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return enqueued, false, ctxErr
+				return outcome, ctxErr
+			}
+			if errors.Is(err, merr.ErrCompactionBlocked) || errors.Is(err, merr.ErrCompactionPlanConflict) {
+				outcome.tempBlocked = true
 			}
 			continue
 		}
-		enqueued = true
+		outcome.enqueued = true
 
 		log.Info(ctx, "time cost of generating compaction",
 			mlog.Int64("planID", task.GetPlanID()),
@@ -1173,7 +1245,7 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 			mlog.Int64("target size", task.GetMaxSize()),
 			mlog.Int64s("inputSegments", inputSegmentIDs))
 	}
-	return enqueued, false, nil
+	return outcome, nil
 }
 
 // compactionBucket groups the segments selected for a single compaction
@@ -1446,31 +1518,30 @@ func (t *compactionTrigger) squeezeSmallSegmentsToBuckets(small []*meta.SegmentI
 	}
 }
 
-func (t *compactionTrigger) getCandidatesForCollection(signal *CompactionSignal, collectionID UniqueID) ([]meta.ChanPartSegments, error) {
+func (t *compactionTrigger) getCandidatesForCollection(signal *CompactionSignal, collectionID UniqueID) ([]meta.ChanPartSegments, bool, error) {
 	scoped := *signal
 	scoped.CollectionID = collectionID
-	return t.getCandidates(&scoped)
+	return t.getCandidatesWithSnapshotStatus(&scoped)
 }
 
 // getCandidates converts signal criterion into corresponding compaction candidate groups
 // since non-major compaction happens under channel+partition level
 // the selected segments are grouped into these categories.
 func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.ChanPartSegments, error) {
+	groups, _, err := t.getCandidatesWithSnapshotStatus(signal)
+	return groups, err
+}
+
+func (t *compactionTrigger) getCandidatesWithSnapshotStatus(signal *CompactionSignal) ([]meta.ChanPartSegments, bool, error) {
 	// Fail-closed: if any protected snapshot's RefIndex hasn't loaded yet,
 	// block compaction for the entire collection.
 	if signal.CollectionID > 0 && t.meta.IsCollectionCompactionBlocked(signal.CollectionID) {
 		mlog.Info(context.TODO(), "skip compaction candidates for collection due to unloaded protected snapshot RefIndex",
 			mlog.FieldCollectionID(signal.CollectionID))
-		return nil, nil
+		return nil, true, nil
 	}
 
-	// default filter, select segments which could be compacted
-	filters := []meta.SegmentFilter{
-		meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-			return policy.IsNormalManualCompactionCandidate(t.meta, segment)
-		}),
-	}
-
+	var filters []meta.SegmentFilter
 	// add segment filter if criterion provided
 	if signal.CollectionID > 0 {
 		filters = append(filters, meta.WithCollection(signal.CollectionID))
@@ -1492,13 +1563,27 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		}))
 	}
 
+	// default filter, select segments which could be compacted while recording
+	// whether any otherwise-eligible candidate was skipped due to snapshot protection.
+	blockedBySnapshot := false
+	filters = append(filters, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
+		if !policy.IsNormalManualCompactionSegment(segment) || segment.IsCompacting || !policy.IsMixCompactionSelectable(t.meta, segment) {
+			return false
+		}
+		if t.meta.IsSegmentCompactionProtected(segment.GetID()) {
+			blockedBySnapshot = true
+			return false
+		}
+		return true
+	}))
+
 	segments := t.meta.SelectSegments(context.TODO(), filters...)
 	// some criterion not met or conflicted
 	if len(signal.segmentIDs) > 0 && len(segments) != len(signal.segmentIDs) {
 		// SelectSegments also filters segments that are transiently mid-flush /
 		// compacting / just dropped, so a count mismatch is usually server-side
 		// state, not a bad id from the caller.
-		return nil, merr.WrapErrServiceInternalMsg("not all segment ids provided could be compacted")
+		return nil, blockedBySnapshot, merr.WrapErrServiceInternalMsg("not all segment ids provided could be compacted")
 	}
 
 	type category struct {
@@ -1521,7 +1606,7 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 			ChannelName:  c.channelName,
 			Segments:     segments,
 		}
-	}), nil
+	}), blockedBySnapshot, nil
 }
 
 func (t *compactionTrigger) ShouldCompactExpiry(fromTs uint64, compactTime *view.CompactTime, segment *meta.SegmentInfo) bool {

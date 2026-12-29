@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
@@ -46,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -169,9 +171,10 @@ func TestCompactionTriggerDirtyAndFullFallback(t *testing.T) {
 	assert.Equal(t, 0, tr.fallbackCursor)
 
 	// Advance cursor past batch 1 ([1, 2]) so coll 1 is no longer in the next fallback batch.
+	// Coll 1's only segment is still compacting, so it has no candidate group and skips handler.GetCollection.
 	resetVisited()
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.ElementsMatch(t, []int64{1, 2, 6}, getVisited())
+	assert.ElementsMatch(t, []int64{2, 6}, getVisited())
 	assert.Equal(t, 2, tr.fallbackCursor)
 
 	segs.SetIsCompacting(11, false)
@@ -276,28 +279,32 @@ func TestCompactionTriggerFallbackPicksUpQuiescentCollection(t *testing.T) {
 	t.Run("picks up quiescent collection after snapshot protection expires without segment mutation", func(t *testing.T) {
 		tr, insp, targetCollID := setup(t)
 
-		pendingSnapshot := true
-		defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
-			return pendingSnapshot && collectionID == targetCollID && slices.Contains(types, message.MessageTypeCreateSnapshot)
+		// Long-lived snapshot pinning protects segments of a quiescent (non-dirty) collection.
+		protected := true
+		defer mockey.Mock((*meta.Meta).IsSegmentCompactionProtected).To(func(_ *meta.Meta, segID UniqueID) bool {
+			return protected && segID >= 600 && segID < 612
 		}).Build().UnPatch()
 
-		// Tick 1: coll 6 is dirty while snapshot is pending -> deferred and dirty flag is consumed.
-		tr.MarkCollectionDirty(targetCollID)
-		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		// Cycle 1: fallback visits [1, 2], [3, 4], [5, 6] while coll 6 is protected -> 0 tasks, stays clean.
+		for i := 0; i < 3; i++ {
+			require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		}
 		insp.mu.Lock()
-		assert.Empty(t, insp.tasks, "pending snapshot must defer compaction on tick 1")
+		assert.Empty(t, insp.tasks, "snapshot-pinned segments must defer compaction during cycle 1")
 		insp.mu.Unlock()
+		assert.Equal(t, 0, tr.fallbackCursor)
 
-		// Snapshot protection clears without any segment mutation (coll 6 stays clean/quiescent).
-		pendingSnapshot = false
+		// Snapshot protection clears without any segment mutation (coll 6 remains clean/quiescent).
+		protected = false
 
-		// Tick 2 ([3, 4]) does not visit coll 6 yet.
+		// Cycle 2 Ticks 1 & 2 ([1, 2], [3, 4]) do not visit coll 6 yet.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		assert.Empty(t, insp.tasks)
 		insp.mu.Unlock()
 
-		// Tick 3 ([5, 6]) reaches coll 6 via always-on periodic fallback and enqueues compaction.
+		// Cycle 2 Tick 3 ([5, 6]) reaches coll 6 via always-on periodic fallback and enqueues compaction.
 		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
 		insp.mu.Lock()
 		tasks := append([]*datapb.CompactionTask(nil), insp.tasks...)
@@ -430,10 +437,10 @@ func TestCompactionTriggerSkipsAutoCompactionDisabledBeforeIndexFilter(t *testin
 	_, alloc := newIncrementingRootCoordAllocator(t)
 	tr := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, handler, index.NewTestVersionManager())
 
-	// If FilterInIndexedSegments ran before IsCollectionAutoCompactionEnabled, it would panic on nil indexMeta
-	// or call handler.GetCollection twice. Now it checks auto compaction first and returns cleanly with 1 call.
+	// Outer MetaStore pre-check skips disabled collections before candidate scan,
+	// FilterInIndexedSegments (would panic on nil indexMeta), and handler.GetCollection.
 	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
-	assert.Equal(t, 1, getCollCalls)
+	assert.Equal(t, 0, getCollCalls)
 }
 
 type dynamicFullInspector struct {
@@ -470,6 +477,16 @@ func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) 
 			ID:     collID,
 			Schema: &schemapb.CollectionSchema{Name: "coll"},
 		})
+		segs.SetSegment(collID*10+1, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            collID*10 + 1,
+			CollectionID:  collID,
+			PartitionID:   collID * 100,
+			InsertChannel: "ch-1",
+			State:         commonpb.SegmentState_Flushed,
+			Level:         datapb.SegmentLevel_L1,
+			IsSorted:      true,
+			NumOfRows:     100,
+		}))
 	}
 
 	var visited []int64
@@ -479,13 +496,10 @@ func TestCompactionTriggerFallbackCursorPreservedOnEarlyInterrupt(t *testing.T) 
 	})
 	_, alloc := newIncrementingRootCoordAllocator(t)
 
-	// Allow processing 2 collections, then report inspectorFull() == true on the 3rd.
-	fullChecks := 0
+	// Allow processing 2 collections, then report inspectorFull() == true before the 3rd.
 	insp := &dynamicFullInspector{
 		fullFn: func() bool {
-			fullChecks++
-			// Check 1 is top-level inspectorFull(); checks 2 & 3 allow coll 1 & 2; check 4 stops before coll 3.
-			return fullChecks >= 4
+			return len(visited) >= 2
 		},
 	}
 
@@ -544,6 +558,18 @@ func TestCompactionTriggerRestoresDirtyOnTransientErrors(t *testing.T) {
 		mt := &meta.Meta{MetaStore: store, Segments: segs}
 		store.PutCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Name: "c1"}})
 		store.PutCollection(&meta.CollectionInfo{ID: 2, Schema: &schemapb.CollectionSchema{Name: "c2"}})
+		for _, collID := range []int64{1, 2} {
+			segs.SetSegment(collID*10+1, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            collID*10 + 1,
+				CollectionID:  collID,
+				PartitionID:   collID * 100,
+				InsertChannel: "ch-1",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+			}))
+		}
 
 		failTransient := true
 		handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
@@ -679,6 +705,18 @@ func TestCompactionTriggerCrossBatchDeletedCollectionsSkipGetCollection(t *testi
 			State:  etcdpb.CollectionState_CollectionCreated,
 			Schema: &schemapb.CollectionSchema{Name: "c"},
 		})
+		if collID <= 2 {
+			segs.SetSegment(collID*10+1, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            collID*10 + 1,
+				CollectionID:  collID,
+				PartitionID:   collID * 10,
+				InsertChannel: "ch-" + strconv.FormatInt(collID, 10),
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+			}))
+		}
 	}
 	// Populate collection 6 with enough small sorted L1 segments to enqueue a mix compaction task.
 	for segID := int64(600); segID < 612; segID++ {
@@ -827,6 +865,16 @@ func TestCompactionTriggerCrossBatchDeletedCollectionsSkipGetCollection(t *testi
 		State:  etcdpb.CollectionState_CollectionCreated,
 		Schema: &schemapb.CollectionSchema{Name: "c"},
 	})
+	liveSegs.SetSegment(20001, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            20001,
+		CollectionID:  200,
+		PartitionID:   2000,
+		InsertChannel: "ch-200",
+		State:         commonpb.SegmentState_Flushed,
+		Level:         datapb.SegmentLevel_L1,
+		IsSorted:      true,
+		NumOfRows:     100,
+	}))
 	addCompactableSegments(liveSegs, 1, 10000)
 
 	var liveMu sync.Mutex
@@ -1231,5 +1279,980 @@ func TestCompactionTriggerIndexReadinessRelaxationWakesImmediately(t *testing.T)
 		insp.mu.Lock()
 		assert.NotEmpty(t, insp.tasks, "hot-updating DVForceAllIndexReady=false must reset fallback sweep and schedule compaction on next tick")
 		insp.mu.Unlock()
+	})
+}
+
+type hookInspector struct {
+	recordingInspector
+	onEnqueueFn func(task *datapb.CompactionTask) error
+}
+
+func (h *hookInspector) EnqueueCompactionWithContext(_ context.Context, task *datapb.CompactionTask) error {
+	return h.EnqueueCompaction(task)
+}
+
+func (h *hookInspector) EnqueueCompaction(task *datapb.CompactionTask) error {
+	if h.onEnqueueFn != nil {
+		if err := h.onEnqueueFn(task); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	h.tasks = append(h.tasks, task)
+	h.mu.Unlock()
+	return nil
+}
+
+func TestCompactionTriggerRereadsCollectionPerGroup(t *testing.T) {
+	t.Run("disabling auto compaction mid-loop skips second partition/channel group", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "multi_group"},
+		})
+
+		// Seed 2 distinct partition/channel groups, each with 12 compactable small segments.
+		for gIdx, partID := range []int64{100, 200} {
+			ch := "ch-" + strconv.Itoa(gIdx+1)
+			for i := int64(0); i < 12; i++ {
+				segID := partID*10 + i
+				segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID:            segID,
+					CollectionID:  collID,
+					PartitionID:   partID,
+					InsertChannel: ch,
+					State:         commonpb.SegmentState_Flushed,
+					Level:         datapb.SegmentLevel_L1,
+					IsSorted:      true,
+					NumOfRows:     100,
+					MaxRowNum:     100000,
+					Binlogs: []*datapb.FieldBinlog{
+						{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+					},
+				}))
+			}
+		}
+
+		var once sync.Once
+		insp := &hookInspector{
+			onEnqueueFn: func(_ *datapb.CompactionTask) error {
+				once.Do(func() {
+					// Disable auto compaction after the 1st group enqueues.
+					store.PutCollection(&meta.CollectionInfo{
+						ID:     collID,
+						State:  etcdpb.CollectionState_CollectionCreated,
+						Schema: &schemapb.CollectionSchema{Name: "multi_group"},
+						Properties: []*commonpb.KeyValuePair{
+							{Key: common.CollectionAutoCompactionKey, Value: "false"},
+						},
+					})
+				})
+				return nil
+			},
+		}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		tasks := insp.snapshot()
+		require.Len(t, tasks, 1, "second group must observe updated autoCompaction=false and skip enqueueing")
+	})
+
+	t.Run("extending TTL mid-loop prevents expiry compaction on second partition/channel group", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.CompactionExpiryTolerance.Key, "0")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionExpiryTolerance.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "ttl_multi_group"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+			},
+		})
+
+		// Seed 2 groups, each with a single large segment whose binlog TimestampFrom is 5 minutes old:
+		// expired under initial 60s TTL, NOT expired under extended 3600s TTL, and too large to merge.
+		fiveMinAgo := tsoutil.ComposeTSByTime(time.Now().Add(-5 * time.Minute))
+		largeBytes := int64(2 * 1024 * 1024 * 1024) // 2 GiB
+		for gIdx, partID := range []int64{100, 200} {
+			ch := "ch-" + strconv.Itoa(gIdx+1)
+			segID := partID*10 + 1
+			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segID,
+				CollectionID:  collID,
+				PartitionID:   partID,
+				InsertChannel: ch,
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     1000,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 1000, LogPath: "p", LogSize: largeBytes, MemorySize: largeBytes, TimestampFrom: fiveMinAgo, TimestampTo: fiveMinAgo}}},
+				},
+			}))
+		}
+
+		var once sync.Once
+		insp := &hookInspector{
+			onEnqueueFn: func(_ *datapb.CompactionTask) error {
+				once.Do(func() {
+					// Extend TTL from 60s to 3600s after the 1st group enqueues.
+					store.PutCollection(&meta.CollectionInfo{
+						ID:     collID,
+						State:  etcdpb.CollectionState_CollectionCreated,
+						Schema: &schemapb.CollectionSchema{Name: "ttl_multi_group"},
+						Properties: []*commonpb.KeyValuePair{
+							{Key: common.CollectionTTLConfigKey, Value: "3600"},
+						},
+					})
+				})
+				return nil
+			},
+		}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		tasks := insp.snapshot()
+		require.Len(t, tasks, 1, "second group must observe extended 3600s TTL and skip stale expiry compaction")
+		assert.Equal(t, (60 * time.Second).Nanoseconds(), tasks[0].GetCollectionTtl())
+	})
+
+	t.Run("disabling auto compaction during FilterInIndexedSegments skips gIdx==0 and later groups", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "filter_disable"},
+		})
+		for gIdx, partID := range []int64{100, 200} {
+			ch := "ch-" + strconv.Itoa(gIdx+1)
+			for i := int64(0); i < 12; i++ {
+				segID := partID*10 + i
+				segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID:            segID,
+					CollectionID:  collID,
+					PartitionID:   partID,
+					InsertChannel: ch,
+					State:         commonpb.SegmentState_Flushed,
+					Level:         datapb.SegmentLevel_L1,
+					IsSorted:      true,
+					NumOfRows:     100,
+					MaxRowNum:     100000,
+					Binlogs: []*datapb.FieldBinlog{
+						{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+					},
+				}))
+			}
+		}
+
+		enteredFilter := make(chan struct{})
+		releaseFilter := make(chan struct{})
+		var filterCalls int
+		defer mockey.Mock(index.FilterInIndexedSegments).To(func(_ context.Context, _ meta.Handler, _ *index.IndexMeta, _ bool, segments ...*meta.SegmentInfo) []*meta.SegmentInfo {
+			filterCalls++
+			if filterCalls == 1 {
+				close(enteredFilter)
+				<-releaseFilter
+			}
+			return segments
+		}).Build().UnPatch()
+
+		insp := &hookInspector{}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- tr.handleSignal(NewCompactionSignal())
+		}()
+
+		select {
+		case <-enteredFilter:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting to enter FilterInIndexedSegments")
+		}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "filter_disable"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionAutoCompactionKey, Value: "false"},
+			},
+		})
+		close(releaseFilter)
+
+		require.NoError(t, <-done)
+		assert.Equal(t, 1, filterCalls, "second group must not even enter index filter once gIdx==0 observes autoCompaction=false")
+		assert.Empty(t, insp.snapshot(), "neither gIdx==0 nor subsequent groups may enqueue after disabling auto compaction during FilterInIndexedSegments")
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[collID]
+		tr.dirtyMu.Unlock()
+		assert.False(t, stillDirty, "permanent autoCompaction=false must not restore dirty mark")
+	})
+
+	t.Run("updating TTL during FilterInIndexedSegments propagates fresh TTL to gIdx==0 and second group", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.CompactionExpiryTolerance.Key, "0")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionExpiryTolerance.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "filter_ttl"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+			},
+		})
+
+		// 10-minute-old large segments remain expired under both 180s and 300s TTLs,
+		// proving both groups enqueue AND carry the freshly updated TTLs rather than skipping blindly.
+		tenMinAgo := tsoutil.ComposeTSByTime(time.Now().Add(-10 * time.Minute))
+		largeBytes := int64(2 * 1024 * 1024 * 1024)
+		for gIdx, partID := range []int64{100, 200} {
+			ch := "ch-" + strconv.Itoa(gIdx+1)
+			segID := partID*10 + 1
+			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segID,
+				CollectionID:  collID,
+				PartitionID:   partID,
+				InsertChannel: ch,
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     1000,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 1000, LogPath: "p", LogSize: largeBytes, MemorySize: largeBytes, TimestampFrom: tenMinAgo, TimestampTo: tenMinAgo}}},
+				},
+			}))
+		}
+
+		entered := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+		release := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+		callIdx := 0
+		defer mockey.Mock(index.FilterInIndexedSegments).To(func(_ context.Context, _ meta.Handler, _ *index.IndexMeta, _ bool, segments ...*meta.SegmentInfo) []*meta.SegmentInfo {
+			idx := callIdx
+			callIdx++
+			if idx < len(entered) {
+				close(entered[idx])
+				<-release[idx]
+			}
+			return segments
+		}).Build().UnPatch()
+
+		insp := &hookInspector{}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- tr.handleSignal(NewCompactionSignal())
+		}()
+
+		// Update TTL to 180s during gIdx==0's FilterInIndexedSegments.
+		select {
+		case <-entered[0]:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for group 0 FilterInIndexedSegments")
+		}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "filter_ttl"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "180"},
+			},
+		})
+		close(release[0])
+
+		// Update TTL to 300s during gIdx==1's FilterInIndexedSegments.
+		select {
+		case <-entered[1]:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for group 1 FilterInIndexedSegments")
+		}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "filter_ttl"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "300"},
+			},
+		})
+		close(release[1])
+
+		require.NoError(t, <-done)
+		tasks := insp.snapshot()
+		require.Len(t, tasks, 2, "both groups must still enqueue with their freshly re-read TTLs")
+		assert.Equal(t, (180 * time.Second).Nanoseconds(), tasks[0].GetCollectionTtl())
+		assert.Equal(t, (300 * time.Second).Nanoseconds(), tasks[1].GetCollectionTtl())
+	})
+
+	t.Run("disabling auto compaction during SelectSegments with IndexBasedCompaction=false skips first group", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "select_disable"},
+		})
+		for i := int64(0); i < 12; i++ {
+			segs.SetSegment(1000+i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            1000 + i,
+				CollectionID:  collID,
+				PartitionID:   100,
+				InsertChannel: "ch-1",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+
+		enteredSelect := make(chan struct{})
+		releaseSelect := make(chan struct{})
+		var selectOnce sync.Once
+		defer mockey.Mock((*meta.Meta).SelectSegments).To(func(m *meta.Meta, _ context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
+			selectOnce.Do(func() {
+				close(enteredSelect)
+				<-releaseSelect
+			})
+			return m.Segments.GetSegmentsBySelector(filters...)
+		}).Build().UnPatch()
+
+		insp := &hookInspector{}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- tr.handleSignal(NewCompactionSignal())
+		}()
+
+		select {
+		case <-enteredSelect:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting to enter SelectSegments")
+		}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "select_disable"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionAutoCompactionKey, Value: "false"},
+			},
+		})
+		close(releaseSelect)
+
+		require.NoError(t, <-done)
+		assert.Empty(t, insp.snapshot(), "first group must not enqueue after disabling auto compaction during SelectSegments")
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[collID]
+		tr.dirtyMu.Unlock()
+		assert.False(t, stillDirty, "explicit autoCompaction=false must not restore dirty mark")
+	})
+
+	t.Run("updating TTL during SelectSegments with IndexBasedCompaction=false propagates fresh TTL to first group", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.CompactionExpiryTolerance.Key, "0")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionExpiryTolerance.Key)
+		}()
+
+		const collID UniqueID = 1
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "select_ttl"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+			},
+		})
+
+		tenMinAgo := tsoutil.ComposeTSByTime(time.Now().Add(-10 * time.Minute))
+		largeBytes := int64(2 * 1024 * 1024 * 1024)
+		segs.SetSegment(1001, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            1001,
+			CollectionID:  collID,
+			PartitionID:   100,
+			InsertChannel: "ch-1",
+			State:         commonpb.SegmentState_Flushed,
+			Level:         datapb.SegmentLevel_L1,
+			IsSorted:      true,
+			NumOfRows:     1000,
+			MaxRowNum:     100000,
+			Binlogs: []*datapb.FieldBinlog{
+				{Binlogs: []*datapb.Binlog{{EntriesNum: 1000, LogPath: "p", LogSize: largeBytes, MemorySize: largeBytes, TimestampFrom: tenMinAgo, TimestampTo: tenMinAgo}}},
+			},
+		}))
+
+		enteredSelect := make(chan struct{})
+		releaseSelect := make(chan struct{})
+		var selectOnce sync.Once
+		defer mockey.Mock((*meta.Meta).SelectSegments).To(func(m *meta.Meta, _ context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
+			selectOnce.Do(func() {
+				close(enteredSelect)
+				<-releaseSelect
+			})
+			return m.Segments.GetSegmentsBySelector(filters...)
+		}).Build().UnPatch()
+
+		insp := &hookInspector{}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- tr.handleSignal(NewCompactionSignal())
+		}()
+
+		select {
+		case <-enteredSelect:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting to enter SelectSegments")
+		}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "select_ttl"},
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "240"},
+			},
+		})
+		close(releaseSelect)
+
+		require.NoError(t, <-done)
+		tasks := insp.snapshot()
+		require.Len(t, tasks, 1, "first group must enqueue with freshly re-read TTL")
+		assert.Equal(t, (240 * time.Second).Nanoseconds(), tasks[0].GetCollectionTtl())
+	})
+}
+
+func TestCompactionTriggerOnCollectionAlteredPreservesDirtyOnGlobalAutoToggle(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "1800")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+	}()
+
+	const targetCollID UniqueID = 8
+	store := metacache.NewMetaStore(nil)
+	segs := meta.NewSegmentsInfo(store)
+	mt := &meta.Meta{MetaStore: store, Segments: segs}
+	for id := int64(1); id <= 8; id++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     id,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
+	}
+	for i := int64(0); i < 12; i++ {
+		segs.SetSegment(800+i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            800 + i,
+			CollectionID:  targetCollID,
+			PartitionID:   80,
+			InsertChannel: "ch-8",
+			State:         commonpb.SegmentState_Flushed,
+			Level:         datapb.SegmentLevel_L1,
+			IsSorted:      true,
+			NumOfRows:     100,
+			MaxRowNum:     100000,
+			Binlogs: []*datapb.FieldBinlog{
+				{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+			},
+		}))
+	}
+
+	insp := &hookInspector{}
+	handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+		return mt.GetCollection(id), nil
+	})
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+	tr.fallbackMinBatch = 2
+	// Target collection has no TTL, inherits global EnableAutoCompaction, and already has a dirty mark.
+	tr.MarkCollectionDirty(targetCollID)
+
+	// Hot-disable global auto compaction, trigger OnCollectionAltered with an ordinary property change,
+	// then hot-re-enable global auto compaction before the next tick (config signature stays unchanged).
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "false")
+	store.PutCollection(&meta.CollectionInfo{
+		ID:     targetCollID,
+		State:  etcdpb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{Name: "c"},
+		Properties: []*commonpb.KeyValuePair{
+			{Key: "mmap.enabled", Value: "true"},
+		},
+	})
+	tr.dirtyMu.Lock()
+	_, dirtyAfterGlobalOffAlter := tr.dirtyColls[targetCollID]
+	tr.dirtyMu.Unlock()
+	assert.True(t, dirtyAfterGlobalOffAlter, "OnCollectionAltered must not clear dirty mark for a collection inheriting a transiently disabled global auto compaction switch")
+
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	// Next tick scans only fallback batch [1, 2]; collection 8 must still schedule immediately via preserved dirty mark.
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Equal(t, 2, tr.fallbackCursor, "config signature returned to original state so fallback sweep must not have reset")
+	tasks := insp.snapshot()
+	require.NotEmpty(t, tasks, "collection 8 must be scheduled immediately without waiting for the 1800s fallback sweep")
+	assert.Equal(t, targetCollID, tasks[0].GetCollectionID())
+
+	// By contrast, explicitly disabling collection.autoCompaction.enabled on the collection itself clears dirty.
+	tr.MarkCollectionDirty(targetCollID)
+	store.PutCollection(&meta.CollectionInfo{
+		ID:     targetCollID,
+		State:  etcdpb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{Name: "c"},
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.CollectionAutoCompactionKey, Value: "false"},
+		},
+	})
+	tr.dirtyMu.Lock()
+	_, dirtyAfterExplicitDisable := tr.dirtyColls[targetCollID]
+	tr.dirtyMu.Unlock()
+	assert.False(t, dirtyAfterExplicitDisable, "explicit collection.autoCompaction.enabled=false must clear dirty mark on alter")
+}
+
+func TestCompactionTriggerRestoresDirtyOnTemporaryBlock(t *testing.T) {
+	setupScenario := func(t *testing.T, targetCollID UniqueID, props []*commonpb.KeyValuePair) (
+		*compactionTrigger,
+		*meta.Meta,
+		*hookInspector,
+	) {
+		t.Helper()
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "240") // 4 batches of 2 for 8 collections
+		t.Cleanup(func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+		})
+
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		for id := int64(1); id <= 8; id++ {
+			var p []*commonpb.KeyValuePair
+			if id == targetCollID {
+				p = props
+			}
+			store.PutCollection(&meta.CollectionInfo{
+				ID:         id,
+				State:      etcdpb.CollectionState_CollectionCreated,
+				Schema:     &schemapb.CollectionSchema{Name: "c"},
+				Properties: p,
+			})
+		}
+		for i := int64(0); i < 12; i++ {
+			segs.SetSegment(800+i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            800 + i,
+				CollectionID:  targetCollID,
+				PartitionID:   80,
+				InsertChannel: "ch-8",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		insp := &hookInspector{}
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+		tr.fallbackMinBatch = 2
+		tr.MarkCollectionDirty(targetCollID)
+		return tr, mt, insp
+	}
+
+	for _, tc := range []struct {
+		name    string
+		msgType message.MessageType
+	}{
+		{"pending_snapshot_TOCTOU_restores_dirty", message.MessageTypeCreateSnapshot},
+		{"pending_truncate_TOCTOU_restores_dirty", message.MessageTypeTruncateCollection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const targetCollID UniqueID = 8
+			tr, _, insp := setupScenario(t, targetCollID, nil)
+
+			// Return true ONCE and immediately clear pending inside the same call to prove
+			// single-pass evaluation has no double-read TOCTOU that could drop the dirty mark.
+			pending := true
+			callsForTarget := 0
+			defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
+				if collectionID == targetCollID && slices.Contains(types, tc.msgType) {
+					callsForTarget++
+					if pending {
+						pending = false
+						return true
+					}
+				}
+				return false
+			}).Build().UnPatch()
+
+			// Tick 1: blocked once by pending broadcast -> 0 tasks, dirty mark restored, fallback scans [1, 2].
+			require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+			assert.Empty(t, insp.snapshot())
+			assert.Equal(t, 1, callsForTarget, "pending broadcast must be checked once without double-read TOCTOU")
+			assert.Equal(t, 2, tr.fallbackCursor)
+			tr.dirtyMu.Lock()
+			_, stillDirty := tr.dirtyColls[targetCollID]
+			tr.dirtyMu.Unlock()
+			assert.True(t, stillDirty, "dirty mark must be restored on temporary pending broadcast")
+
+			// Tick 2: fallback scans [3, 4] (not coll 8), yet coll 8 runs immediately via restored dirty mark.
+			require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+			assert.Equal(t, 4, tr.fallbackCursor)
+			tasks := insp.snapshot()
+			require.NotEmpty(t, tasks, "collection must compact on next tick once broadcast finishes without waiting for fallback")
+			assert.Equal(t, targetCollID, tasks[0].GetCollectionID())
+		})
+	}
+
+	t.Run("IsCollectionCompactionBlocked restores dirty mark", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, nil)
+
+		blocked := true
+		defer mockey.Mock((*meta.Meta).IsCollectionCompactionBlocked).To(func(_ *meta.Meta, collectionID UniqueID) bool {
+			return blocked && collectionID == targetCollID
+		}).Build().UnPatch()
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored when collection compaction is temporarily blocked")
+
+		blocked = false
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+	})
+
+	t.Run("enqueue ErrCompactionBlocked restores dirty mark", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, nil)
+
+		blockEnqueue := true
+		insp.onEnqueueFn = func(_ *datapb.CompactionTask) error {
+			if blockEnqueue {
+				return merr.WrapErrCompactionBlocked("snapshot protection active")
+			}
+			return nil
+		}
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored when enqueueCompaction returns ErrCompactionBlocked")
+
+		blockEnqueue = false
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+	})
+
+	t.Run("permanent autoCompaction=false does not restore dirty mark", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, []*commonpb.KeyValuePair{
+			{Key: common.CollectionAutoCompactionKey, Value: "false"},
+		})
+
+		// Even if a snapshot broadcast happens to be pending, permanently disabled collection must not spin as dirty.
+		defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
+			return collectionID == targetCollID && slices.Contains(types, message.MessageTypeCreateSnapshot)
+		}).Build().UnPatch()
+
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.False(t, stillDirty, "permanently disabled collection must not restore dirty mark")
+	})
+
+	t.Run("outer false then inner IsCollectionCompactionBlocked restores dirty mark", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, nil)
+
+		calls := 0
+		defer mockey.Mock((*meta.Meta).IsCollectionCompactionBlocked).To(func(_ *meta.Meta, collectionID UniqueID) bool {
+			if collectionID == targetCollID {
+				calls++
+				// Call 1 (outer check) returns false; call 2 (inner getCandidates) returns true.
+				return calls == 2
+			}
+			return false
+		}).Build().UnPatch()
+
+		// Tick 1: inner getCandidates hits snapshot block -> 0 tasks, dirty mark restored, fallback scans [1, 2].
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		assert.Equal(t, 2, calls)
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored when inner getCandidates observes IsCollectionCompactionBlocked")
+
+		// Tick 2: fallback scans [3, 4] (not coll 8), yet coll 8 wakes immediately via restored dirty mark.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+	})
+
+	t.Run("inner IsSegmentCompactionProtected restores dirty mark", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, nil)
+
+		protected := true
+		defer mockey.Mock((*meta.Meta).IsSegmentCompactionProtected).To(func(_ *meta.Meta, segID UniqueID) bool {
+			return protected && segID >= 800 && segID < 812
+		}).Build().UnPatch()
+
+		// Tick 1: candidate segments are protected by snapshot -> 0 tasks, dirty mark restored.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored when eligible segments are skipped by IsSegmentCompactionProtected")
+
+		// Release protection; Tick 2 (fallback [3, 4]) immediately schedules coll 8 without waiting for fallback.
+		protected = false
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+	})
+
+	t.Run("legacy collection.on.truncating=1 is temporary block when enabled and permanent false when explicitly disabled", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		// 1) Outer MetaStore pre-check observes legacy on.truncating=1 -> temporary block restores dirty.
+		trMeta, mtMeta, inspMeta := setupScenario(t, targetCollID, []*commonpb.KeyValuePair{
+			{Key: common.CollectionOnTruncatingKey, Value: "1"},
+		})
+		enabled, tempBlocked := policy.CheckCollectionAutoCompaction(mtMeta.GetCollection(targetCollID))
+		assert.False(t, enabled)
+		assert.True(t, tempBlocked, "legacy on.truncating=1 with auto compaction enabled must be classified as temporary block")
+		require.NoError(t, trMeta.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, inspMeta.snapshot())
+		trMeta.dirtyMu.Lock()
+		_, metaStillDirty := trMeta.dirtyColls[targetCollID]
+		trMeta.dirtyMu.Unlock()
+		assert.True(t, metaStillDirty, "dirty mark must be restored when outer pre-check observes legacy collection.on.truncating=1")
+
+		// 2) Inner per-group refresh observes legacy on.truncating=1 -> restores dirty; clearing on handler
+		// without firing OnCollectionAltered wakes coll 8 immediately on Tick 2 via restored dirty mark.
+		tr, mt, insp := setupScenario(t, targetCollID, nil)
+		truncating := true
+		tr.handler = newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			if id == targetCollID && truncating {
+				return &meta.CollectionInfo{
+					ID:     targetCollID,
+					State:  etcdpb.CollectionState_CollectionCreated,
+					Schema: &schemapb.CollectionSchema{Name: "c"},
+					Properties: []*commonpb.KeyValuePair{
+						{Key: common.CollectionOnTruncatingKey, Value: "1"},
+					},
+				}, nil
+			}
+			return mt.GetCollection(id), nil
+		})
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored when per-group refresh observes legacy collection.on.truncating=1")
+
+		truncating = false
+		// Tick 2: fallback scans [3, 4] (not coll 8), yet coll 8 wakes immediately via restored dirty mark.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+
+		// 3) Explicit autoCompaction=false + on.truncating=1 -> permanent disablement takes precedence.
+		trDisabled, mtDisabled, inspDisabled := setupScenario(t, targetCollID, []*commonpb.KeyValuePair{
+			{Key: common.CollectionAutoCompactionKey, Value: "false"},
+			{Key: common.CollectionOnTruncatingKey, Value: "1"},
+		})
+		enabled, tempBlocked = policy.CheckCollectionAutoCompaction(mtDisabled.GetCollection(targetCollID))
+		assert.False(t, enabled)
+		assert.False(t, tempBlocked, "explicit autoCompaction=false must take precedence over collection.on.truncating=1")
+
+		require.NoError(t, trDisabled.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, inspDisabled.snapshot())
+		trDisabled.dirtyMu.Lock()
+		_, disabledStillDirty := trDisabled.dirtyColls[targetCollID]
+		trDisabled.dirtyMu.Unlock()
+		assert.False(t, disabledStillDirty, "explicit autoCompaction=false with on.truncating=1 must not restore dirty mark")
+	})
+
+	t.Run("enqueue ErrCompactionPlanConflict restores dirty when Created and does not leak dirty after concurrent Drop", func(t *testing.T) {
+		const targetCollID UniqueID = 8
+		tr, _, insp := setupScenario(t, targetCollID, nil)
+
+		conflict := true
+		insp.onEnqueueFn = func(_ *datapb.CompactionTask) error {
+			if conflict {
+				return merr.WrapErrCompactionPlanConflict("transient conflict")
+			}
+			return nil
+		}
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, insp.snapshot())
+		tr.dirtyMu.Lock()
+		_, stillDirty := tr.dirtyColls[targetCollID]
+		tr.dirtyMu.Unlock()
+		assert.True(t, stillDirty, "dirty mark must be restored on transient ErrCompactionPlanConflict while Created")
+
+		conflict = false
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, 4, tr.fallbackCursor)
+		require.NotEmpty(t, insp.snapshot())
+
+		// Concurrent Drop during enqueue conflict must NOT restore or leave stale dirty mark.
+		trDrop, mtDrop, inspDrop := setupScenario(t, targetCollID, nil)
+		inspDrop.onEnqueueFn = func(_ *datapb.CompactionTask) error {
+			mtDrop.MetaStore.PutCollection(&meta.CollectionInfo{
+				ID:     targetCollID,
+				State:  etcdpb.CollectionState_CollectionDropping,
+				Schema: &schemapb.CollectionSchema{Name: "c"},
+			})
+			return merr.WrapErrCompactionPlanConflict("collection dropping")
+		}
+		require.NoError(t, trDrop.handleSignal(NewCompactionSignal()))
+		assert.Empty(t, inspDrop.snapshot())
+		trDrop.dirtyMu.Lock()
+		_, leakedDirty := trDrop.dirtyColls[targetCollID]
+		trDrop.dirtyMu.Unlock()
+		assert.False(t, leakedDirty, "concurrent Drop during enqueue conflict must not restore dirty mark")
 	})
 }
