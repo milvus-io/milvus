@@ -33,14 +33,13 @@ struct Components {
     std::optional<internal::ComponentSource> validity = std::nullopt;
 };
 
+// Backend format selection uses only the logical index components.
 struct IndexInfo {
     uint64_t row_count;
     internal::ComponentFormat dictionary_format;
     internal::ComponentFormat posting_format;
     // Absence means no positions, including for empty indexes.
     std::optional<internal::ComponentFormat> position_format;
-    // Zero indicates a built-in directory. Envelopes have positive versions.
-    uint32_t envelope_version = 0;
 
     bool
     Valid() const noexcept {

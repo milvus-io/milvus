@@ -258,7 +258,6 @@ InvertedIndexWriter<Key>::Impl::MakeMetadata(bool encrypted) const {
         {"avocet.key", internal::KeyName<Key>()},
         {"avocet.rows", std::to_string(info.row_count)},
         {"avocet.validity", validity ? "true" : "false"},
-        {"avocet.envelope_version", std::to_string(info.envelope_version)},
         {"avocet.directory_bytes", std::to_string(stats.directory_bytes)},
         {"avocet.dictionary", info.dictionary_format.id},
         {"avocet.dictionary_version",

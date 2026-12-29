@@ -436,8 +436,10 @@ EstimateResources(const Properties& metadata,
 Estimates a load from [WrittenIndex::metadata](#writtenindex) without
 opening a stream, resolving a key or reserving resources. Use the same
 artifact and configuration for [Open](#open) or `OpenAsync`. The estimate
-includes stored validity and file-format overhead. The required `avocet.file` property identifies the format (`plain.v1` or
-`encrypted.v1`) so the estimate can account for decryption buffers. This
+includes stored validity and file-format overhead. The backend estimates
+the logical index components. Avocet separately uses the required
+`avocet.file` property (`plain.v1` or `encrypted.v1`) to account for the
+file format, including any decryption buffers. This
 framework revision only implements file overhead for `plain.v1`. For
 `encrypted.v1` the file overhead calculation returns `NotImplemented`;
 unknown file formats return `Unsupported`. Opening still checks the

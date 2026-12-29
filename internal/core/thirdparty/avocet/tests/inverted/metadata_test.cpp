@@ -51,6 +51,7 @@ TEST(InvertedMetadata, RequiresConsistentFormatsAndSizes) {
     const auto metadata = DescribeBuild(*writer).value();
     EXPECT_EQ(GetIndexFamily(metadata).value(), IndexFamily::Inverted);
     EXPECT_FALSE(metadata.contains("private_key"));
+    EXPECT_FALSE(metadata.contains("avocet.envelope_version"));
     const LoadConfig admission{.options = kOptions};
     const auto estimate = [&](const Properties& properties) {
         return InvertedIndex<int64_t>::EstimateResources(properties, admission);
@@ -61,6 +62,12 @@ TEST(InvertedMetadata, RequiresConsistentFormatsAndSizes) {
     EXPECT_EQ(usage.private_overhead.memory_bytes, 64);
     EXPECT_EQ(usage.shared_overhead.memory_bytes, 32);
     EXPECT_EQ(usage.shared_overhead.file_bytes, 4);
+
+    // Earlier builds wrote an extra property. Estimates ignore it.
+    auto legacy = metadata;
+    legacy["avocet.envelope_version"] = "1";
+    EXPECT_EQ(estimate(legacy).value().resident.memory_bytes,
+              usage.resident.memory_bytes);
 
     for (const auto& [name, value] : metadata) {
         auto incomplete = metadata;
