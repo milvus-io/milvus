@@ -46,10 +46,21 @@ import (
 type snapshotImportSource struct {
 	db, uri, ezk       string
 	collectionID, ezID int64
+	textFieldID        int64
 	expected           map[int64]ConsumerRow
 }
 
 func TestSnapshotImportV3(t *testing.T) {
+	runSnapshotImportV3(t, false)
+}
+
+// Cover the same source and target combinations with actual LOB references.
+// The VarChar baseline does not pass through the TEXT decoder.
+func TestCMEKTextSnapshotV3(t *testing.T) {
+	runSnapshotImportV3(t, true)
+}
+
+func runSnapshotImportV3(t *testing.T, text bool) {
 	s := &RawDataSuite{}
 	s.SetT(t)
 	fixture := PropagationFixture{Dir: t.TempDir()}
@@ -61,10 +72,13 @@ func TestSnapshotImportV3(t *testing.T) {
 			s.TearDownSuite()
 		}
 	})
+	if text {
+		s.WithMilvusConfig("dataNode.text.inlineThreshold", strconv.Itoa(textInlineThreshold))
+	}
 	s.SetupRawData(3)
 	ctx := s.Cluster.GetContext()
-	plain := s.exportImportSource(ctx, false)
-	cmek := s.exportImportSource(ctx, true)
+	plain := s.exportImportSource(ctx, false, text)
+	cmek := s.exportImportSource(ctx, true, text)
 
 	// Each subtest owns its target. Only same_db reuses the encrypted
 	// source DB created by SetupRawData, always with a fresh collection.
@@ -111,7 +125,7 @@ func TestSnapshotImportV3(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				useTarget(t, tc.name == "wrong_zone", false)
-				target := s.PrepareRawDataCollection(ctx, ConsumerCampaign("invalid_ezk"))
+				target := s.PrepareRawDataCollection(ctx, v3ConsumerCampaign("invalid_ezk", text))
 				var ezk string
 				switch tc.name {
 				case "malformed":
@@ -161,16 +175,16 @@ func (s *RawDataSuite) backupSnapshotEZK(ctx context.Context) string {
 	return backup.GetEzk()
 }
 
-func (s *RawDataSuite) exportImportSource(ctx context.Context, encrypted bool) snapshotImportSource {
+func (s *RawDataSuite) exportImportSource(ctx context.Context, encrypted, text bool) snapshotImportSource {
 	originalDB, originalEZ := s.DBName, s.EZID
 	defer func() { s.DBName, s.EZID = originalDB, originalEZ }()
 	if !encrypted {
 		s.DBName, s.EZID = s.PropagationDatabase(ctx, s.T(), false)
 	}
 	client := s.Cluster.MilvusClient
-	source := s.PrepareRawDataCollection(ctx, ConsumerCampaign("snapshot_source"))
+	source := s.PrepareRawDataCollection(ctx, v3ConsumerCampaign("snapshot_source", text))
 	collection := source.GetCollectionName()
-	fields, expected := ConsumerBatch(0, 128, 1)
+	fields, expected := v3ConsumerBatch(128, text)
 	s.InsertRawDataBatch(ctx, source, fields, len(expected))
 	s.FlushConsumerCollection(ctx, source)
 	deleted, err := client.Delete(ctx, &milvuspb.DeleteRequest{
@@ -210,6 +224,11 @@ func (s *RawDataSuite) exportImportSource(ctx context.Context, encrypted bool) s
 	s.T().Cleanup(drop)
 
 	result := snapshotImportSource{db: s.DBName, ezID: s.EZID, collectionID: source.GetCollectionID(), expected: expected}
+	if text {
+		ids := RequestedFieldIDs(source.GetSchema(), []string{"payload"})
+		s.Require().Len(ids, 1)
+		result.textFieldID = ids[0]
+	}
 	if encrypted {
 		result.ezk = s.backupSnapshotEZK(ctx)
 	}
@@ -275,6 +294,7 @@ func (s *RawDataSuite) checkSnapshotBundle(ctx context.Context, source snapshotI
 		objectKey(manifest)
 	}
 	var data, deletes []*datapb.SegmentDescription
+	var lobRows int64
 	for _, segment := range snap.Segments {
 		isL0 := segment.GetSegmentLevel() == datapb.SegmentLevel_L0
 		if !isL0 {
@@ -293,6 +313,13 @@ func (s *RawDataSuite) checkSnapshotBundle(ctx context.Context, source snapshotI
 			s.Require().NoError(err)
 			if !isL0 {
 				s.Require().NotEmpty(files.ColumnFiles)
+				if source.textFieldID != 0 {
+					for _, lob := range files.LobFiles {
+						objectKey(lob.Path)
+					}
+					inventory := s.inspectV3Files(ctx, raw, locator.BasePath, "parquet", source.collectionID, source.textFieldID)
+					lobRows += inventory.LOBRows()
+				}
 			}
 			for _, file := range files.ColumnFiles {
 				objectKey(file)
@@ -317,6 +344,10 @@ func (s *RawDataSuite) checkSnapshotBundle(ctx context.Context, source snapshotI
 		if isL0 && len(deltaPaths) != 0 {
 			deletes = append(deletes, segment)
 		}
+	}
+	if source.textFieldID != 0 {
+		// A self-contained export retains LOBs for the two rows masked by L0 deletes.
+		s.Require().Equal(int64(64), lobRows)
 	}
 	s.Require().NotEmpty(data)
 	for _, segment := range data {
@@ -347,7 +378,7 @@ func snapshotImportRequest(db, collection, uri, ezk string) *internalpb.ImportRe
 }
 
 func (s *RawDataSuite) importSnapshotAndVerify(ctx context.Context, fixture PropagationFixture, source snapshotImportSource) {
-	target := s.PrepareRawDataCollection(ctx, ConsumerCampaign("snapshot_target"))
+	target := s.PrepareRawDataCollection(ctx, v3ConsumerCampaign("snapshot_target", source.textFieldID != 0))
 	collection, id := target.GetCollectionName(), target.GetCollectionID()
 	s.Require().NotEqual(source.collectionID, id)
 	nodeID := s.ColdDataNode(fixture)
@@ -404,23 +435,30 @@ func (s *RawDataSuite) importSnapshotAndVerify(ctx context.Context, fixture Prop
 		rows += segment.GetNumOfRows()
 	}
 	s.Require().Equal(int64(len(source.expected)), rows)
-	s.inspectPropagationV3(ctx, segments, id, s.EZID)
+	var textFieldID int64
+	if source.textFieldID != 0 {
+		ids := RequestedFieldIDs(target.GetSchema(), []string{"payload"})
+		s.Require().Len(ids, 1)
+		textFieldID = ids[0]
+	}
+	s.inspectPropagationV3(ctx, segments, id, textFieldID)
 	s.verifySnapshotReload(ctx, collection, source.expected)
 }
 
-func (s *RawDataSuite) inspectPropagationV3(ctx context.Context, segments []*datapb.SegmentInfo, collectionID, ezID int64) {
+func (s *RawDataSuite) inspectPropagationV3(ctx context.Context, segments []*datapb.SegmentInfo, collectionID, textFieldID int64) {
 	references, err := inspector.LocateManifestsV3(segments, collectionID)
 	s.Require().NoError(err)
 	s.Require().NotEmpty(references)
+	var lobRows int64
 	for _, ref := range references {
 		raw, err := s.Cluster.ChunkManager.Read(ctx, ref.Locator.ObjectPath())
 		s.Require().NoError(err)
-		objects, err := inspector.ParseParquetObjectsV3(raw, ref.Locator.BasePath)
-		s.Require().NoError(err, "segment %d", ref.SegmentID)
-		s.Require().NotEmpty(objects, "segment %d", ref.SegmentID)
-		for _, object := range objects {
-			s.InspectPropagationParquet(ctx, object.Path, collectionID, ezID)
-		}
+		files := s.inspectV3Files(ctx, raw, ref.Locator.BasePath, "parquet", collectionID, textFieldID)
+		lobRows += files.LOBRows()
+	}
+	if textFieldID != 0 {
+		// Import rewrites the surviving rows. Both deleted IDs (3 and 117) were external.
+		s.Require().Equal(int64(62), lobRows)
 	}
 }
 
