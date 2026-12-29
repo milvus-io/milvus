@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	streaminginterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -93,8 +92,8 @@ func TestQueryPlanNodeMismatchCancellation(t *testing.T) {
 func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	paramtable.Init()
 	fixture := newNodeMismatchFixture(t, true)
-	plans := &recordingQueryPlanClient{QueryViewClient: fixture.client.QueryViewClient()}
-	service := queryclient.NewCompositeViewQueryServiceClient(fixture.client.QueryViewClient(), nil)
+	plans := &recordingQueryPlanClient{SNClient: queryclient.NewSNClient(fixture.client.QueryViewClient(), nil)}
+	service := queryclient.NewCompositeViewQueryServiceClient(plans.SNClient, noQueryNodes{})
 	query := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, plans, service,
 		&retryShardResolver{vchannel: fixture.vchannel})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -133,7 +132,7 @@ func TestQueryPlanOrdinaryErrorsBypassAssignmentRecovery(t *testing.T) {
 					return nil, rpcErr
 				},
 			}, nil, nil)
-			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), qviews.ShardID{VChannel: "p0"}, &viewpb.GetQueryPlanRequest{})
+			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), queryTestRoutes()[0], &viewpb.GetQueryPlanRequest{})
 			require.Equal(t, status.Code(rpcErr), status.Code(err))
 			require.Equal(t, 1, calls)
 		})
@@ -230,10 +229,10 @@ func (f *nodeMismatchFixture) waitForReport(t *testing.T, ctx context.Context) {
 func (f *nodeMismatchFixture) read(ctx context.Context, method string) error {
 	shard := qviews.ShardID{VChannel: f.vchannel, ReplicaID: qviews.UnknownReplicaID}
 	if method == "GetMVCCTimestamp" {
-		_, err := f.client.QueryViewClient().GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
+		_, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetMVCCTimestamp(ctx, shard, &viewpb.GetMVCCTimestampRequest{Vchannel: f.vchannel})
 		return err
 	}
-	_, err := f.client.QueryViewClient().GetQueryPlan(ctx, shard, &viewpb.GetQueryPlanRequest{ShardId: shard.IntoProto()})
+	_, _, err := queryclient.NewSNClient(f.client.QueryViewClient(), nil).GetQueryPlan(ctx, shard.VChannel, &viewpb.GetQueryPlanRequest{Vchannel: shard.VChannel}, queryclient.PlanOptions{})
 	return err
 }
 
@@ -253,14 +252,7 @@ func (s *nodeMismatchQueryServer) GetQueryPlan(ctx context.Context, req *viewpb.
 	} else {
 		assert.EqualValues(s.t, 2, pchannel.Term)
 	}
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
-		ShardId: &viewpb.ShardID{Vchannel: s.fixture.vchannel, ReplicaId: 22},
-		Version: &viewpb.QueryViewVersion{QueryVersion: pchannel.Term},
-		Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
-		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{
-			StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p0"},
-		}}},
-	}}}, nil
+	return &viewpb.GetQueryPlanResponse{Mvcc: &viewpb.QueryPlanMVCC{}, Groups: []*viewpb.QueryPlanGroup{{DataVersion: &viewpb.DataVersion{}, Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}, Routes: []*viewpb.ReplicaRoute{{ReplicaId: 22, QueryVersion: pchannel.Term, WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p0"}}}}}}}}}, nil
 }
 
 func (s *nodeMismatchQueryServer) GetMVCCTimestamp(ctx context.Context, _ *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -283,28 +275,14 @@ func (s *nodeMismatchQueryServer) SearchOnView(ctx context.Context, req *viewpb.
 }
 
 type recordingQueryPlanClient struct {
-	QueryViewClient
+	*queryclient.SNClient
 	codes []codes.Code
 }
 
-func (c *recordingQueryPlanClient) SubscribeReplicas(_ string, handler wal.ReplicaWatchHandler) (wal.ReplicaWatchSubscription, error) {
-	subscription := staticReplicaSubscription{}
-	handler(subscription.Snapshot())
-	return subscription, nil
-}
-
-type staticReplicaSubscription struct{}
-
-func (staticReplicaSubscription) Snapshot() qviews.ReplicaSnapshot {
-	return qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 22}}}
-}
-
-func (staticReplicaSubscription) Close() error { return nil }
-
-func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	resp, err := c.QueryViewClient.GetQueryPlan(ctx, shard, req)
+func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard string, req *viewpb.GetQueryPlanRequest, opts queryclient.PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	resp, source, err := c.SNClient.GetQueryPlan(ctx, shard, req, opts)
 	c.codes = append(c.codes, status.Code(err))
-	return resp, err
+	return resp, source, err
 }
 
 type retryShardResolver struct{ vchannel string }
@@ -312,3 +290,9 @@ type retryShardResolver struct{ vchannel string }
 func (r *retryShardResolver) ResolveVChannels(context.Context, int64) ([]string, error) {
 	return []string{r.vchannel}, nil
 }
+
+type noQueryNodes struct {
+	queryclient.QueryNodeViewQueryServiceClient
+}
+
+func (noQueryNodes) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }

@@ -15,28 +15,29 @@ import (
 )
 
 func statisticsResponse(version int64, rows int64, nodes ...int64) *viewpb.GetQueryPlanResponse {
-	plan := &viewpb.QueryPlan{
-		ShardId: &viewpb.ShardID{ReplicaId: 3, Vchannel: "p_1v0"},
-		Version: &viewpb.QueryViewVersion{QueryVersion: version, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
-		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 99, TransformingTimetick: 99},
-		Request: &viewpb.QueryPlan_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{PartitionIds: []int64{10}}},
+	plan := &fixturePlan{
+		ShardId:        &viewpb.ShardID{ReplicaId: 3, Vchannel: "p_1v0"},
+		Version:        &viewpb.QueryViewVersion{QueryVersion: version, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
+		Mvcc:           &viewpb.QueryPlanMVCC{GrowingTimetick: 99, TransformingTimetick: 99},
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{PartitionIds: []int64{10}}}},
 	}
 	for _, id := range nodes {
 		plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: id}}})
 	}
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, GrowingInlineResponse: &viewpb.GrowingInlineResponse{
+	plan.GrowingInlineResponse = &viewpb.GrowingInlineResponse{
 		Response: &viewpb.GrowingInlineResponse_StatisticsResponse{StatisticsResponse: &viewpb.StatisticsOnViewResponse{RowCount: rows}},
-	}}}
+	}
+	return testResponse(plan)
 }
 
 func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("a retired View cannot contribute to its successor's count", t, func() {
 		plans := 0
 		lateFinished := false
 		started := make(chan struct{})
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-			require.EqualValues(t, 1, shard.ReplicaID)
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, shard string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			require.Equal(t, "p_1v0", shard)
+			require.True(t, req.PrimaryOnly)
 			require.IsType(t, &viewpb.GetQueryPlanRequest_BarrierMvcc{}, req.GetMvcc())
 			require.EqualValues(t, 99, req.GetBarrierMvcc())
 			plans++
@@ -46,7 +47,7 @@ func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
 			require.True(t, lateFinished, "old workers must finish before another SN sample")
 			return statisticsResponse(2, 7, 11, 12), nil
 		}).Build()
-		mockey.Mock((*compositeViewQueryServiceClient).StatisticsOnView).To(func(_ *compositeViewQueryServiceClient, ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+		mockey.Mock((*fakeViewQueryServiceClient).StatisticsOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 			require.EqualValues(t, 3, req.GetShardId().GetReplicaId())
 			require.Equal(t, []int64{10}, req.GetPartitionIds())
 			require.EqualValues(t, 99, req.GetMvcc().GetTransformingTimetick())
@@ -63,7 +64,7 @@ func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
 			}
 			return &viewpb.StatisticsOnViewResponse{RowCount: (id - 9) * 10}, nil
 		}).Build()
-		client := newShardViewQueryClient(2, &fakeQueryPlanClient{}, &compositeViewQueryServiceClient{})
+		client := newShardViewQueryClient(2, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
 		rows, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
 		require.NoError(t, err)
 		require.EqualValues(t, 57, rows)
@@ -72,7 +73,6 @@ func TestStatisticsRetriesEntireShardAndJoinsLateResults(t *testing.T) {
 }
 
 func TestStatisticsEmptyAndGrowingOnlyShards(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, count := range []int64{0, 42} {
 		response := statisticsResponse(1, count)
 		// Even zero rows must remain distinguishable from an omitted inline result.
@@ -80,7 +80,7 @@ func TestStatisticsEmptyAndGrowingOnlyShards(t *testing.T) {
 		require.NoError(t, err)
 		decoded := &viewpb.GetQueryPlanResponse{}
 		require.NoError(t, proto.Unmarshal(wire, decoded))
-		client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: decoded.Primary.Plan, growingInlineResponse: decoded.Primary.GrowingInlineResponse}, nil)
+		client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: fixtureFromResponse(decoded, "p_1v0"), growingInlineResponse: decoded.Groups[0].GrowingInlineResponse}, &fakeViewQueryServiceClient{})
 		rows, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
 		require.NoError(t, err)
 		require.Equal(t, count, rows)
@@ -88,16 +88,14 @@ func TestStatisticsEmptyAndGrowingOnlyShards(t *testing.T) {
 }
 
 func TestStatisticsRejectsMissingSNResult(t *testing.T) {
-	setupTestReplicaRouting(t)
 	response := statisticsResponse(1, 0)
-	response.Primary.GrowingInlineResponse = nil
-	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: response.Primary.Plan, growingInlineResponse: response.Primary.GrowingInlineResponse}, nil)
+	response.Groups[0].GrowingInlineResponse = nil
+	client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: fixtureFromResponse(response, "p_1v0"), growingInlineResponse: response.Groups[0].GrowingInlineResponse}, &fakeViewQueryServiceClient{})
 	_, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
 	require.ErrorContains(t, err, "misses growing result")
 }
 
 func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("collection statistics combine one result per shard and return no partial count", t, func() {
 		var shardErr error
 		mockey.Mock((*shardViewQueryClient).statistics).To(func(_ *shardViewQueryClient, _ context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {
@@ -109,7 +107,7 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 			return 5, nil
 		}).Build()
 		resolver := &legacyResolver{vchannels: []string{"a", "b"}}
-		client := &legacyClient{shardClient: &shardViewQueryClient{}, shardResolver: resolver}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, nil), shardResolver: resolver}
 		req := &viewpb.StatisticsRequest{}
 		rows, err := client.Statistics(t.Context(), 1, req, 99)
 		require.NoError(t, err)
@@ -122,4 +120,27 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 		_, err = client.Statistics(t.Context(), 1, req, 99)
 		require.True(t, errors.Is(err, context.Canceled))
 	})
+}
+
+func TestStatisticsLocalSwitchResetsInlineAndWorkers(t *testing.T) {
+	resp := statisticsResponse(1, 5, 11)
+	older := statisticsResponse(2, 7, 12).Groups[0]
+	older.DataVersion.StreamingVersion = 0
+	older.Routes[0].ReplicaId = 4
+	resp.Groups = append(resp.Groups, older)
+	planner := mockey.Mock((*fakeQueryPlanClient).getPlan).Return(resp, nil).Build()
+	defer planner.UnPatch()
+	defer mockey.Mock((*fakeViewQueryServiceClient).StatisticsOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, _ *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+		if node.(qviews.QueryNode).ID == 11 {
+			return nil, viewerror.NewViewInvalidated("retired")
+		}
+		return &viewpb.StatisticsOnViewResponse{RowCount: 20}, nil
+	}).Build().UnPatch()
+	client := newShardViewQueryClient(2, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
+	client.selector = firstReplicaSelector{}
+	defer client.Close()
+	rows, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
+	require.NoError(t, err)
+	require.EqualValues(t, 27, rows)
+	require.Equal(t, 1, planner.Times())
 }

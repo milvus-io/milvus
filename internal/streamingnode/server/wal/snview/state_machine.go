@@ -267,7 +267,7 @@ func (sm *snQueryViewStateMachine) handleCoordUp() {
 func (sm *snQueryViewStateMachine) handleCoordDown() {
 	switch sm.state {
 	case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady:
-		// This view has never served a query or persisted Up.
+		// No persisted Up to delete. Dropping drains any Ready scope references.
 		sm.state = qviews.QueryViewStateDown
 	case qviews.QueryViewStateUp, qviews.QueryViewStateUpRecovering, qviews.QueryViewStateUnrecoverable:
 		// Unrecoverable may still have a persisted Up from crash recovery.

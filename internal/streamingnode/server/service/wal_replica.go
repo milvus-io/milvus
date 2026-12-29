@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"io"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
@@ -89,19 +91,27 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 		return err
 	}
 	provider, ok := wal.Unwrap(local).(interface{ ReplicaPublisher() *replica.Publisher })
-	if !ok || provider.ReplicaPublisher() == nil {
+	if !ok {
 		return status.NewChannelNotExist(open.Pchannel)
 	}
-	sub, snapshot, err := provider.ReplicaPublisher().Subscribe(open.SubscriberReplicaId)
+	pub := provider.ReplicaPublisher()
+	if pub == nil {
+		return status.NewChannelNotExist(open.Pchannel)
+	}
+	sub, snapshot, err := pub.Subscribe(open.SubscriberReplicaId)
 	if err != nil {
 		return err
 	}
 	defer sub.Close()
+	if r := resource.Resource(); r != nil && r.TimeTickInspector() != nil {
+		r.TimeTickInspector().TriggerRecoveryBarrier(route)
+	}
+	snapshot.SupportsPersistedTimeTickProbe = true
 	if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: snapshot}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(stream.Context())
-	defer cancel(nil)
+	probes := make(chan *streamingpb.WALReplicaPersistedTimeTick)
 	go func() {
 		for {
 			request, err := stream.Recv()
@@ -113,6 +123,16 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 				sub.ReportFloor(floor.BufferFloor)
 				continue
 			}
+			if probe := request.GetPersistedTimeTickProbe(); probe != nil {
+				if reply := sub.Probe(probe); reply != nil {
+					select {
+					case probes <- reply:
+					case <-ctx.Done():
+						return
+					}
+				}
+				continue
+			}
 			report := request.GetViewReport()
 			key := report.GetView()
 			if key.GetShard() == nil || key.GetVersion().GetDataVersion() == nil {
@@ -122,18 +142,41 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			sub.Report(report)
 		}
 	}()
-	for {
-		changes, err := sub.Next(ctx)
-		if err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				err = cause
+	// The receive side belongs to gRPC and unblocks when the RPC returns.
+	// Join our subscription worker on every exit, including failed sends.
+	var worker sync.WaitGroup
+	defer worker.Wait()
+	defer cancel(nil)
+	updates := make(chan *streamingpb.WALReplicaState)
+	worker.Go(func() {
+		for {
+			change, err := sub.Next(ctx)
+			if err != nil {
+				cancel(err)
+				return
 			}
-			if errors.Is(err, io.EOF) {
+			select {
+			case updates <- change:
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	// Only the RPC goroutine sends, including replies to reader probes.
+	for {
+		response := &streamingpb.WatchWALReplicaStateResponse{}
+		select {
+		case <-ctx.Done():
+			if errors.Is(context.Cause(ctx), io.EOF) {
 				return nil
 			}
-			return err
+			return context.Cause(ctx)
+		case changes := <-updates:
+			response.Response = &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}
+		case reply := <-probes:
+			response.Response = &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: reply}
 		}
-		if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
+		if err := stream.Send(response); err != nil {
 			return err
 		}
 	}

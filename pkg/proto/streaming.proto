@@ -401,9 +401,6 @@ service StreamingNodeHandlerService {
     // releases all subscriptions. Reconnection and resubscription are client-owned.
     rpc SubscribeTransform(stream TransformRequest) returns (stream TransformResponse) {};
 
-    // Latest replica snapshots, multiplexed on one validated PChannel owner.
-    rpc SubscribeReplicas(stream ReplicaWatchRequest) returns (stream ReplicaWatchResponse) {};
-
     // RunAnalyzer analyzes text using inline parameters on any ready StreamingNode
     // or a collection field's current analyzer on its PChannel owner. Neither mode
     // requires loaded segments. Streaming failures use gRPC errors; analyzer and
@@ -1263,70 +1260,6 @@ message StreamingNodeValidateAnalyzerResponse {
     common.Status status = 2;
 }
 
-// Sent in creation metadata, before any subscription request.
-message CreateReplicaWatchStreamRequest {
-    PChannelInfo pchannel = 1;
-    // Identifies the physical WAL instance serving this QueryView subscription.
-    // A reader route uses pchannel.name and this ID without a writer term.
-    int64 wal_replica_id = 2;
-}
-
-message ReplicaWatchRequest {
-    oneof request {
-        CreateReplicaWatchSubscriptionRequest create = 1;
-        CloseReplicaWatchSubscriptionRequest close_subscription = 2;
-        CloseReplicaWatchStreamRequest close_stream = 3;
-    }
-}
-
-message CreateReplicaWatchSubscriptionRequest {
-    int64 subscription_id = 1;
-    string vchannel = 2;
-}
-
-message CloseReplicaWatchSubscriptionRequest {
-    int64 subscription_id = 1;
-}
-
-message CloseReplicaWatchStreamRequest {}
-
-message ReplicaWatchResponse {
-    oneof response {
-        CreateReplicaWatchSubscriptionResponse create = 1;
-        ReplicaWatchSnapshot snapshot = 2;
-        ReplicaWatchSubscriptionError subscription_error = 3;
-        CloseReplicaWatchSubscriptionResponse close_subscription = 4;
-        CloseReplicaWatchStreamResponse close_stream = 5;
-        // Acknowledges owner validation before subscription requests are read.
-        CreateReplicaWatchStreamResponse create_stream = 6;
-    }
-}
-
-message CreateReplicaWatchStreamResponse {}
-
-message CreateReplicaWatchSubscriptionResponse {
-    int64 subscription_id = 1;
-    string vchannel = 2;
-}
-
-message ReplicaWatchSnapshot {
-    int64 subscription_id = 1;
-    view.VChannelReplicas snapshot = 2;
-}
-
-message ReplicaWatchSubscriptionError {
-    int64 subscription_id = 1;
-    string vchannel = 2;
-    StreamingError error = 3;
-}
-
-message CloseReplicaWatchSubscriptionResponse {
-    int64 subscription_id = 1;
-    string vchannel = 2;
-}
-
-message CloseReplicaWatchStreamResponse {}
-
 // Texts are in placeholder order: search texts, query texts, then corpus texts.
 // Analyzer selection belongs to source, including per-text analyzer names.
 message HighlightOptions {
@@ -1444,6 +1377,7 @@ message WatchWALReplicaStateRequest {
         WALQueryViewReport view_report = 2;
         // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
         uint64 buffer_floor = 3;
+        WALReplicaPersistedTimeTickProbe persisted_time_tick_probe = 4;
     }
 }
 
@@ -1454,7 +1388,26 @@ message WatchWALReplicaStateResponse {
         WALReplicaState snapshot = 1;
         // Only changed signals. Omission leaves the corresponding state unchanged.
         WALReplicaState changes = 2;
+        // Sent only in response to a probe on this watch.
+        WALReplicaPersistedTimeTick persisted_time_tick = 3;
     }
+}
+
+message WALReplicaShardAccess {
+    int64 replica_id = 1;
+    string vchannel = 2;
+    uint64 request_count = 3;
+}
+
+message WALReplicaPersistedTimeTickProbe {
+    uint64 seq = 1;
+    repeated WALReplicaShardAccess shard_access = 2;
+}
+
+message WALReplicaPersistedTimeTick {
+    uint64 time_tick = 1;
+    uint64 probe_seq = 2;
+    bool has_unconfirmed_writes = 3;
 }
 
 // Notification payload. RO bootstraps independently from the catalog and WAL.
@@ -1464,6 +1417,8 @@ message WALReplicaState {
     WALCheckpoint checkpoint = 1;
     // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
+    // Snapshot only. Older writers reject unknown requests and close the watch.
+    bool supports_persisted_time_tick_probe = 3;
 }
 
 // Reports the current local state of this view. The active watch identifies

@@ -8,7 +8,9 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -45,7 +47,7 @@ func pushLeaseDown(h *SNQueryViewHandler, reports *reportCollector) {
 func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {
 	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-	lease, err := h.acquireUpView(context.Background(), shard.shardID, version, false)
+	lease, err := h.acquireView(t.Context(), t.Context(), shard.shardID, version, true)
 	require.NoError(t, err)
 	defer lease.Release()
 	require.Nil(t, lease.View)
@@ -282,9 +284,9 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
 	_, err := h.AcquireUpView(ctx, shard.shardID, version)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireUpView(ctx, version, false)
+	_, err = shard.acquireView(ctx, ctx, version, true)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireLatestUpView(ctx)
+	_, err = h.AcquireLatestUpView(ctx, shard.shardID)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = h.AcquireUpView(context.Background(), qviews.ShardID{}, version)
 	require.Error(t, err)
@@ -310,6 +312,12 @@ func TestPreemptServingLeaseWithdrawsAdmissionAndDrainsCalls(t *testing.T) {
 	require.True(t, entry.leaseExpireAt.IsZero())
 	require.Nil(t, entry.downTimer)
 	require.Equal(t, qviews.QueryViewStateUp, entry.sm.State(), "active reference still protects Down completion")
+	snapshot, err := candidate.Scan(t.Context(), h, candidate.RouteRequest{VChannel: shard.shardID.VChannel}, false)
+	require.NoError(t, err)
+	require.Empty(t, snapshot.Replicas)
+	require.Equal(t, lease.Version.DataVersion, snapshot.Generation.DataVersion, "disabled Up still fences older replicas")
+	_, err = h.OpenScope(t.Context(), viewquery.ReadScope{ShardID: shard.shardID, Version: lease.Version})
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 	_, err = h.AcquireUpView(t.Context(), shard.shardID, lease.Version)
 	require.Error(t, err)
 	_, err = h.AcquireLatestUpView(t.Context(), shard.shardID)
@@ -337,4 +345,50 @@ func TestControlledDownClearsFreshLeaseWithoutActiveCalls(t *testing.T) {
 	require.True(t, entry.leaseDisabled)
 	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
 	require.Nil(t, entry.downTimer)
+}
+
+func TestPinViewRechecksPendingDownAndShutdown(t *testing.T) {
+	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
+	ctx, id := t.Context(), shard.shardID
+	candidate, err := h.InspectCandidate(ctx, id, candidate.RouteRequest{})
+	require.NoError(t, err)
+	require.NotNil(t, candidate.Target)
+	version := *candidate.Target
+	_, err = h.PinView(ctx, id, qviews.QueryViewVersion{}, true)
+	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+
+	lease, err := h.PinView(ctx, id, version, true)
+	require.NoError(t, err)
+	lease.Release()
+	pushLeaseDown(h, reports)
+	shard.mu.Lock()
+	entry.leaseExpireAt = time.Now().Add(-time.Second)
+	shard.mu.Unlock()
+	_, err = h.PinView(ctx, id, version, true)
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
+	require.Zero(t, entry.queryRefs)
+	select {
+	case <-candidate.Changed:
+	default:
+		t.Fatal("snapshot must observe the completed Down")
+	}
+
+	shard.stopQueryAcquisition()
+	_, err = h.PinView(ctx, id, version, false)
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+	_, err = h.AcquireLatestUpView(ctx, id)
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+}
+
+func TestInlineStatisticsDoesNotExtendLease(t *testing.T) {
+	h, shard, entry, _, _ := leasedUpView(t, time.Minute)
+	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
+	before := entry.leaseExpireAt
+	ctx := context.WithValue(t.Context(), inlineStatisticsKey{}, true)
+	lease, err := h.acquireView(ctx, ctx, shard.shardID, version, true)
+	require.NoError(t, err)
+	lease.Release()
+	require.Equal(t, before, entry.leaseExpireAt)
+	require.Zero(t, entry.queryRefs)
 }

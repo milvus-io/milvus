@@ -32,7 +32,7 @@ func (h *QNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 		}
 	}()
 	if v := scope.SchemaVersion; v != nil && *v != lease.Meta.GetSchemaVersion() {
-		return nil, viewerror.NewViewInvalidated("request schema %d does not match QueryView schema %d", *v, lease.Meta.GetSchemaVersion())
+		return nil, viewerror.NewSchemaMismatch("request schema %d does not match QueryView schema %d", *v, lease.Meta.GetSchemaVersion())
 	}
 	key := qviews.QueryViewKey{ShardID: scope.ShardID, QueryViewVersion: scope.Version}
 	ts := scope.MVCC.GetTransformingTimetick()

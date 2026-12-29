@@ -206,3 +206,29 @@ func TestRetainedMVCCClusterBroadcast(t *testing.T) {
 		})
 	}
 }
+
+func TestProbePersistedTimeTick(t *testing.T) {
+	cm := NewMVCCManager(10)
+	check := func(tick uint64, pending bool) {
+		t.Helper()
+		actual, unconfirmed := cm.ProbePersistedTimeTick()
+		require.Equal(t, tick, actual)
+		require.Equal(t, pending, unconfirmed)
+	}
+	cm.UpdateMVCC(createQueryTestMessage(t, 80, "a", message.MessageTypeInsert, true, true))
+	cm.UpdateMVCC(createQueryTestMessage(t, 90, "b", message.MessageTypeDelete, false, false))
+	check(10, false)
+	write := createQueryTestMessage(t, 30, "a", message.MessageTypeInsert, false, true)
+	cm.UpdateMVCC(write)
+	cm.UpdateMVCC(createQueryTestMessage(t, 20, "b", message.MessageTypeDelete, false, true))
+	publishQueryTestPrefix(t, cm.QueryMVCC(), 30, write)
+	check(10, true)
+	cm.UpdateMVCC(createQueryTestMessage(t, 30, "", message.MessageTypeTimeTick, false, true))
+	check(30, false)
+	cm.UpdateMVCC(createQueryTestMessage(t, 40, "", message.MessageTypeFlushAll, false, true))
+	check(30, true)
+	cm.UpdateMVCC(createQueryTestMessage(t, 40, "", message.MessageTypeTimeTick, false, true))
+	check(40, false)
+	cm.UpdateMVCC(createQueryTestMessage(t, 81, "a", message.MessageTypeCommitTxn, true, true))
+	check(40, true)
+}

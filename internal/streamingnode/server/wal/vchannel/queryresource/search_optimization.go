@@ -1,6 +1,8 @@
 package queryresource
 
 import (
+	"slices"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -29,6 +31,9 @@ func (s *readSchema) cachedFieldIndexTypes() map[int64]*viewpb.FieldIndexTypes {
 			entry.IndexTypes = append(entry.IndexTypes, idxType)
 		}
 		if len(built) > 0 {
+			for _, entry := range built {
+				slices.Sort(entry.IndexTypes)
+			}
 			s.fieldIndexTypes = built
 		}
 	})

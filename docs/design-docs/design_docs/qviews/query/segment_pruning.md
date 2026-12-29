@@ -162,7 +162,7 @@ usage. Partition filtering and unknown bits do not map to that usage counter.
 
 Empty summaries are omitted. For the current flags, the uint32 varint and tag
 occupy 2 bytes. Including the two nested summary envelopes, the summary adds
-6 bytes to a PlannedQuery, or at most 10 bytes for a full 32-bit word. An
+6 bytes to a QueryPlanGroup, or at most 10 bytes for a full 32-bit word. An
 absent summary adds zero bytes. Enum declarations occupy no per-message wire
 bytes. Extend the bitmap with another uint32 field and its own offsets when
 needed, without renumbering existing offsets or preallocating unused words.

@@ -16,12 +16,80 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+var errAllCandidatesExcluded = errors.New("query routing candidates exhausted")
+
+// IsAllCandidatesExcluded recognizes both raw stream failures and the local
+// marker retained after collection-level error conversion.
+func IsAllCandidatesExcluded(err error) bool {
+	return err != nil && (errors.Is(err, errAllCandidatesExcluded) || viewerror.AsViewError(err).IsAllCandidatesExcluded())
+}
+
+// Only the winning worker failure authorizes a charged whole-request retry.
+// Other shards may have completed successfully or been canceled by fanout.
+func (r *QueryRetryContext) markWholeChargeLocked(worker *workNodeFailure) {
+	if class := classifyQueryError(worker); class == queryNodeFailure || class == queryTransient {
+		r.markChargeLocked(logicalShard{worker.collectionID, worker.shardID.VChannel}, worker)
+	}
+}
+
+// publicError records the authoritative stage outcome. A recovered RPC must
+// not make a later local resolver or reducer failure eligible for whole retry.
+func (r *QueryRetryContext) publicError(err error) error {
+	var worker *workNodeFailure
+	attributed := errors.As(err, &worker)
+	r.mu.Lock()
+	r.workerAttributedFailure = attributed
+	if attributed {
+		r.markWholeChargeLocked(worker)
+	}
+	r.mu.Unlock()
+	return ToMilvusError(err)
+}
+
+// Preserve attribution on the terminal receive error across public conversion.
+// A previous worker failure may already have recovered on this same request.
+type streamWorkerError struct{ error }
+
+func (e *streamWorkerError) Unwrap() error { return e.error }
+
+// IsStreamWorkerError reports whether this receive failure came from a worker.
+func IsStreamWorkerError(err error) bool {
+	var worker *streamWorkerError
+	return errors.As(err, &worker)
+}
+
+func (r *QueryRetryContext) publicStreamError(err error) error {
+	var worker *workNodeFailure
+	if errors.As(err, &worker) && classifyQueryError(err) != queryCanceled {
+		r.mu.Lock()
+		r.workerAttributedFailure = true
+		r.markWholeChargeLocked(worker)
+		r.mu.Unlock()
+		return &streamWorkerError{ToMilvusError(err)}
+	}
+	return ToMilvusError(err)
+}
+
 // ToMilvusError converts terminal errors after retry decisions, including stream
 // receive errors that arrive after the client returns. Restore structured business
 // errors before protocol codes; an UNKNOWN ViewError can carry a precise code.
 func ToMilvusError(err error) (result error) {
 	if err == nil {
 		return nil
+	}
+	// Strip internal attribution even on local providers that return a merr
+	// directly. The original RPC details remain available for rendering.
+	var worker *workNodeFailure
+	if errors.As(err, &worker) {
+		err = worker.err
+	}
+	var session *viewerror.NodeSessionUnavailable
+	if errors.As(err, &session) {
+		err = session.Cause
+	}
+	var local *viewerror.LocalClientError
+	if errors.As(err, &local) {
+		err = local.Cause
 	}
 	if st, ok := status.FromError(err); ok {
 		details := st.Details()
@@ -103,8 +171,12 @@ func contextMilvusError(cause error) error {
 
 func viewMilvusError(code viewpb.ViewCode, cause string) error {
 	switch code {
+	case viewpb.ViewCode_VIEW_CODE_STALE_QUERY_SCHEMA:
+		return merr.Wrap(merr.ErrQueryViewSchemaMismatch, cause)
 	case viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED:
 		return merr.Wrap(merr.ErrQueryViewNotReady, cause)
+	case viewpb.ViewCode_VIEW_CODE_ALL_CANDIDATES_EXCLUDED:
+		return merr.Mark(merr.Wrap(merr.ErrServiceUnavailable, cause), errAllCandidatesExcluded)
 	case viewpb.ViewCode_VIEW_CODE_ON_SHUTDOWN, viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY:
 		return merr.Wrap(merr.ErrServiceUnavailable, cause)
 	default:

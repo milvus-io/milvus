@@ -84,7 +84,7 @@ func TestPinnedSealedSegmentsReleaseOnFailure(t *testing.T) {
 		}
 		scope := viewquery.ReadScope{SchemaVersion: &version}
 		_, err := pin(scope)
-		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+		require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
 		require.Equal(t, 1, released)
 		require.False(t, manager.waitCalled)
 

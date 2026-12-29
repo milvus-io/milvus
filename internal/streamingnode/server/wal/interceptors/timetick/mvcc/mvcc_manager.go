@@ -52,6 +52,16 @@ func (cm *MVCCManager) GetConfirmedTimeTick() uint64 {
 	return cm.pchannelMVCCTimestamp
 }
 
+// ProbePersistedTimeTick compares completed writes with the durable prefix.
+// Query publication can clear pending entries before durable confirmation.
+// Sample confirmation first so a concurrent write can only make us conservative.
+func (cm *MVCCManager) ProbePersistedTimeTick() (uint64, bool) {
+	tt := cm.GetConfirmedTimeTick()
+	cm.query.mu.RLock()
+	defer cm.query.mu.RUnlock()
+	return tt, cm.query.latestWrite > tt
+}
+
 // UpdateMVCC updates the mvcc state by incoming message.
 func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	cm.query.ObserveAppend(msg)

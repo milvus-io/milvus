@@ -1,12 +1,33 @@
 package replica
 
 import (
+	"context"
+	"io"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
+
+func TestReplicaWaitThrough(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBuffer(100)
+		done := make(chan error, 1)
+		go func() { done <- b.WaitThrough(t.Context(), 150) }()
+		b.Observe(nil, 149)
+		synctest.Wait()
+		require.Empty(t, done)
+		b.Observe(observed(150), 150)
+		require.NoError(t, <-done)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, b.WaitThrough(ctx, 151), context.Canceled)
+		b.Close()
+		require.ErrorIs(t, b.WaitThrough(t.Context(), 150), io.EOF)
+	})
+}
 
 func observed(ticks ...uint64) []message.ImmutableMessage {
 	msgs := make([]message.ImmutableMessage, 0, len(ticks))

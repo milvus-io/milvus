@@ -1,0 +1,207 @@
+package queryclient
+
+import (
+	"context"
+	"sync"
+
+	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+func (req *ShardSearchRequest) params() *shardExecParams {
+	return &shardExecParams{
+		collectionID:     req.Req.CollectionID,
+		consistencyLevel: req.Req.ConsistencyLevel,
+		mvcc:             req.MVCC,
+		wholeRetry:       req.wholeRetry,
+		barrierMVCC:      req.BarrierMVCC,
+		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
+			return &viewpb.GetQueryPlanRequest{
+				CollectionId: req.Req.CollectionID, Vchannel: vchannel, PartitionIds: req.Req.PartitionIDs,
+				Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: req.Req},
+			}
+		},
+	}
+}
+
+func (req *ShardQueryRequest) params() *shardExecParams {
+	return &shardExecParams{
+		collectionID:     req.Req.CollectionID,
+		consistencyLevel: req.Req.ConsistencyLevel,
+		mvcc:             req.MVCC,
+		wholeRetry:       req.wholeRetry,
+		barrierMVCC:      req.BarrierMVCC,
+		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
+			return &viewpb.GetQueryPlanRequest{
+				CollectionId: req.Req.CollectionID, Vchannel: vchannel, PartitionIds: req.Req.PartitionIDs,
+				Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: req.Req},
+			}
+		},
+	}
+}
+
+type batchReducer[T any] interface {
+	Add(qviews.ShardID, *T) error
+	ResetShard(qviews.ShardID)
+}
+
+// A branch owns its responses until the foreground caller picks a winner.
+// A background mirror drops both buffered and late responses.
+type batchResponses[T any] struct {
+	mu        sync.Mutex
+	values    []*T
+	discarded bool
+}
+
+func (b *batchResponses[T]) add(resp *T) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.discarded {
+		b.values = append(b.values, resp)
+	}
+}
+
+func (b *batchResponses[T]) discard() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.discarded = true
+	b.values = nil
+}
+
+type attemptResult[T any] struct {
+	plan  *ShardPlan
+	value T
+	err   error
+}
+
+// raceMirror owns first-success publication and warmup lifetime. The target
+// runs without foreground routing state from the outset. Only observations
+// available at foreground completion can affect this request.
+func runMirror[T any](ctx context.Context, s *shardViewQueryClient, primary *plannedShard,
+	run func(context.Context, *plannedShard, *batchResponses[T]) error,
+) attemptResult[*batchResponses[T]] {
+	// Either loser may finish an RPC after the winner returns. Buffer both
+	// branches and publish only the evidence available at that boundary.
+	failures := &workerFailures{deferred: true}
+	var branches [2]error
+	result := raceMirror(ctx, s.ctx, primary, func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) error {
+		index := 0
+		if a != primary {
+			index = 1
+			a.routing = nil
+			ctx = WithQueryRetryContext(ctx, nil)
+		}
+		err := run(context.WithValue(ctx, workerFailuresKey{}, failures), a, responses)
+		branches[index] = err
+		return err
+	})
+	for _, failure := range failures.take() {
+		failure.observe(ctx, s.breaker)
+	}
+	if result.err != nil && ctx.Err() == nil {
+		// Both branches have joined. A mixed failure must not unlock the
+		// one permitted overload switch.
+		result.err = selectFailure(ctx, branches[:])
+		if classifyQueryError(result.err) == queryQNOverload &&
+			(classifyQueryError(branches[0]) != queryQNOverload || classifyQueryError(branches[1]) != queryQNOverload) {
+			primary.hasDifferentReplica = false
+		}
+	}
+	return result
+}
+
+func batch[T any](s *shardViewQueryClient, params *shardExecParams,
+	prepare func(context.Context, *plannedShard, *searchOptimization) error,
+	dispatch func(context.Context, qviews.WorkNode, *executionPlan, qviews.ShardID, *searchOptimization) (*T, error),
+	reducer batchReducer[T],
+) func(context.Context, *plannedShard) (*ShardPlan, error) {
+	// Keep the reducer and the caller's request out of background callbacks.
+	run := func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) (err error) {
+		timer := clientFanout.Begin()
+		defer timer.EndError(&err)
+		ctx = a.executionContext(ctx)
+		var stage searchOptimization
+		if prepare != nil {
+			if err = prepare(ctx, a, &stage); err != nil {
+				return err
+			}
+		}
+		return s.fanOutToWorkNodes(ctx, a.plan.WorkNodes, a.response, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID) error {
+			resp, err := dispatch(ctx, node, plan, id, &stage)
+			if err == nil && resp != nil {
+				responses.add(resp)
+			}
+			return err
+		})
+	}
+	return func(ctx context.Context, primary *plannedShard) (*ShardPlan, error) {
+		var result attemptResult[*batchResponses[T]]
+		if primary.mirror != nil {
+			result = runMirror(ctx, s, primary, run)
+		} else if params.selection.HedgeEnabled && primary.hasDifferentReplica &&
+			params.retryState.overload == nil && params.retryState.retry.CanClaimExecHedge(params.retryState.key) {
+			result = runHedge(ctx, s, params.retryState, params.selection, primary, run)
+		} else {
+			result.plan = primary.plan
+			result.value = &batchResponses[T]{values: make([]*T, 0, len(primary.plan.WorkNodes))}
+			result.err = run(ctx, primary, result.value)
+		}
+		if result.err != nil {
+			return result.plan, result.err
+		}
+		for _, resp := range result.value.values {
+			if err := reducer.Add(result.plan.ShardID, resp); err != nil {
+				reducer.ResetShard(result.plan.ShardID)
+				return result.plan, err
+			}
+		}
+		return result.plan, nil
+	}
+}
+
+func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
+	params := req.params()
+	params.allowMirror = true
+	channelCount, collectUsage := req.TotalChannelNum, req.Req.GetCollectSearchReadUsage()
+	params.execute = batch(s, params, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
+		return s.prepareSearchOptimization(ctx, a.response, a.plan.ShardID, channelCount, stage, nil)
+	}, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, stage *searchOptimization) (*viewpb.SearchOnViewResponse, error) {
+		resp, err := s.queryServiceClient.SearchOnView(ctx, targetNode(node, plan.source), &viewpb.SearchOnViewRequest{
+			ExecutionOptions:    stage.options,
+			SubExecutionOptions: stage.subOptions,
+			LegacyReq:           legacySearchRequestForNode(plan, node),
+			SegmentSelection:    qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
+			SubSelections:       qviews.WorkNodeSelection(plan.WorkNodes, node).GetSubSelections(),
+			ShardId:             id.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := stage.merge(node, resp, collectUsage); err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}, req.Reducer)
+	return s.executeShard(ctx, req.VChannel, params)
+}
+
+func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
+	params := req.params()
+	params.allowMirror = true
+	collectUsage := req.Req.GetCollectQueryReadUsage()
+	params.execute = batch(s, params, nil, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
+		resp, err := s.queryServiceClient.QueryOnView(ctx, targetNode(node, plan.source), &viewpb.QueryOnViewRequest{
+			LegacyReq:        legacyRetrieveRequestForNode(plan, node),
+			SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
+			ShardId:          id.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !collectUsage && isEmptySuccessfulQueryResponse(resp) {
+			return nil, nil
+		}
+		return resp, nil
+	}, req.Reducer)
+	return s.executeShard(ctx, req.VChannel, params)
+}

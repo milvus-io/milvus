@@ -5,12 +5,14 @@ package snview
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -179,4 +181,88 @@ func TestSkipGrowingScopeNeedsNoView(t *testing.T) {
 	require.NoError(t, err)
 	defer reads.Release()
 	require.Empty(t, reads.Segments)
+}
+
+func TestReadyScopeRetirement(t *testing.T) {
+	mockResolvePartitions(t)
+	for _, transition := range []string{"abort", "promote", "unrecoverable"} {
+		t.Run(transition, func(t *testing.T) {
+			ctx := t.Context()
+			mgr := newMockResourceManager()
+			handle := &mockGrowingSegmentHandle{id: 100, partitionID: 10}
+			mgr.runtime = &mockQueryRuntime{handles: []GrowingSegmentHandle{handle}}
+			h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), mgr, nil)
+			h.leaseDuration = time.Hour
+			view := newPreparingSNView(1)
+			key := view.QueryViewKey()
+			h.ApplyViews([]handler.ApplyView{{View: view}})
+			resource, ok := mgr.getAcquired(key)
+			require.True(t, ok)
+			entry := h.shards[key.ShardID].views[key.QueryViewVersion]
+			schema := int32(0)
+			scope := viewquery.ReadScope{ShardID: key.ShardID, Version: key.QueryViewVersion, SchemaVersion: &schema}
+			reject := func() {
+				t.Helper()
+				_, err := h.OpenScope(ctx, scope)
+				require.True(t, viewerror.AsViewError(err).IsViewInvalidated(), "%v", err)
+			}
+			reject() // Preparing
+			if transition == "unrecoverable" {
+				resource.OnUnrecoverable()
+				reject()
+				return
+			}
+			resource.OnReady()
+			require.Equal(t, qviews.QueryViewStateReady, entry.sm.State())
+			require.NotNil(t, entry.sm.Meta())
+			require.Nil(t, entry.servingView)
+			_, err := h.PinView(ctx, key.ShardID, scope.Version, true)
+			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+			_, err = h.AcquireUpView(ctx, key.ShardID, scope.Version)
+			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+			_, err = h.AcquireLatestUpView(ctx, key.ShardID)
+			require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+			schema = 1
+			_, err = h.OpenScope(ctx, scope)
+			require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
+			require.Zero(t, entry.queryRefs)
+			schema = 0
+			opened, err := h.OpenScope(ctx, scope)
+			require.NoError(t, err)
+			require.Equal(t, 1, entry.queryRefs)
+			require.True(t, entry.leaseExpireAt.IsZero())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if transition == "promote" {
+					h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp)}})
+				}
+				h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown)}})
+			}()
+			<-done
+			if transition == "abort" {
+				require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
+				reject()
+			} else {
+				require.True(t, entry.pendingDown)
+				require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
+			}
+			h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDropped)}})
+			require.True(t, entry.releasePending)
+			require.Zero(t, mgr.releasedCount())
+			require.True(t, entry.leaseExpireAt.IsZero())
+			reject() // Dropping
+			pinned, err := opened.Pin(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, pinned.Segments, 1)
+			opened.Release()
+			require.Zero(t, entry.queryRefs)
+			require.Equal(t, 1, mgr.releasedCount())
+			mgr.invokeReleaseCallback(key)
+			require.Empty(t, h.shards)
+			require.Zero(t, handle.releaseCount)
+			pinned.Release()
+			require.Equal(t, 1, handle.releaseCount)
+		})
+	}
 }

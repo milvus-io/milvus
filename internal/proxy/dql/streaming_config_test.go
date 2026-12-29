@@ -159,6 +159,7 @@ func TestQueryTaskStreamingConfigRefresh(t *testing.T) {
 }
 
 func TestStreamingConfigStableAcrossRetries(t *testing.T) {
+	mockWorkerFailure(t)
 	mixCoord := mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
 	defer mixCoord.UnPatch()
 	lookup := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(
@@ -203,7 +204,14 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 					require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(!tc.enabled)))
 					require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.refreshedBytes))
 					if attempt == 1 {
-						return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "retry")
+						if !wantStream {
+							return nil, merr.ErrQueryViewNotReady
+						}
+						failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: merr.ErrQueryViewNotReady}}}
+						if operation == "Hybrid" {
+							return &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{failed}}, nil
+						}
+						return &queryclient.LegacySearchResult{Stream: failed}, nil
 					}
 					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{1}, []float32{.9}, "channel")}}}
 					if operation == "Hybrid" {
@@ -217,7 +225,10 @@ func TestStreamingConfigStableAcrossRetries(t *testing.T) {
 					require.NoError(t, params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(!tc.enabled)))
 					require.NoError(t, params.Save(cfg.ReduceStreamChunkBytes.Key, tc.refreshedBytes))
 					if attempt == 1 {
-						return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "retry")
+						if !wantStream {
+							return nil, merr.ErrQueryViewNotReady
+						}
+						return &queryclient.LegacyQueryResult{Stream: &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{err: merr.ErrQueryViewNotReady}}}}, nil
 					}
 					return &queryclient.LegacyQueryResult{Stream: &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{1}, 10)}}}}, nil
 				}

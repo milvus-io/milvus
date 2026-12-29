@@ -99,7 +99,7 @@ func TestSegmentSelectionWirePreservesHybridSlots(t *testing.T) {
 func TestWorkNodeSelectionMatchesNodeIdentity(t *testing.T) {
 	qn := &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 1}}}
 	sn := &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}}
-	plan := &viewpb.QueryPlan{WorkNodes: []*viewpb.QueryPlanWorkNode{qn, sn}}
+	plan := []*viewpb.QueryPlanWorkNode{qn, sn}
 	require.Same(t, qn, WorkNodeSelection(plan, QueryNode{ID: 1}))
 	require.Same(t, sn, WorkNodeSelection(plan, StreamingNode{PChannel: "p"}))
 	require.Nil(t, WorkNodeSelection(plan, QueryNode{ID: 2}))

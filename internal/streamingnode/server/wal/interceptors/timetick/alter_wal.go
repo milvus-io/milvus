@@ -25,17 +25,6 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 		}
 		return true
 	})
-	// Query targets precede physical visibility, as in the ordinary Sync path.
-	op.MVCCManager().QueryMVCC().Publish(func(yield func(message.ImmutableMessage, bool) bool) {
-		op.ackDetails.Range(func(d *ack.AckDetail) bool {
-			if d.IsSync || d.Err != nil {
-				return true
-			}
-			insertOnly := d.Message.MessageType() == message.MessageTypeCommitTxn && d.TxnSession != nil && d.TxnSession.IsInsertOnly()
-			return yield(d.Message, insertOnly)
-		})
-		yield(msg.IntoImmutableMessage(boundary.LastConfirmedMessageID()), false)
-	}, msg.TimeTick(), nil)
 	_, immutable, err := impl.appendMsg(ctx, msg, appendOp)
 	if err != nil {
 		boundary.Ack(ack.OptError(err))
@@ -45,6 +34,17 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 	if err != nil {
 		panic(err)
 	} // the wrapper wrote this property under this lock
+	query := op.MVCCManager().QueryMVCC()
+	query.Publish(func(yield func(message.ImmutableMessage, bool) bool) {
+		op.ackDetails.Range(func(d *ack.AckDetail) bool {
+			if d.IsSync || d.Err != nil {
+				return true
+			}
+			insertOnly := d.Message.MessageType() == message.MessageTypeCommitTxn && d.TxnSession != nil && d.TxnSession.IsInsertOnly()
+			return yield(d.Message, insertOnly)
+		})
+		yield(immutable, false)
+	}, msg.TimeTick(), nil)
 	impl.txnManager.FailTxnAtVChannel("", msg.TimeTick())
 	op.interceptorBuildParam.WriteAheadBuffer.Append(batch, immutable)
 	op.ackDetails.Clear()

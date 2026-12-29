@@ -8,7 +8,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
 type compositeViewQueryServiceClient struct {
@@ -17,14 +16,15 @@ type compositeViewQueryServiceClient struct {
 }
 
 type StreamingNodeViewQueryServiceClient interface {
-	SearchHitClient[types.PChannelInfo]
-	SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
-	SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error)
-	QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
-	QueryOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error)
+	SearchHitClient[*WALTarget]
+	SearchOnView(ctx context.Context, pchannel *WALTarget, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
+	SearchOnViewStream(ctx context.Context, pchannel *WALTarget, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error)
+	QueryOnView(ctx context.Context, pchannel *WALTarget, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
+	QueryOnViewStream(ctx context.Context, pchannel *WALTarget, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error)
 }
 
 type QueryNodeViewQueryServiceClient interface {
+	UnavailableNodes() ([]int64, <-chan struct{})
 	SearchHitClient[int64]
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
@@ -41,10 +41,14 @@ func NewCompositeViewQueryServiceClient(streamingNode StreamingNodeViewQueryServ
 	}
 }
 
+func (c *compositeViewQueryServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return c.queryNode.UnavailableNodes()
+}
+
 func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	switch typed := node.(type) {
-	case qviews.StreamingNode:
-		return c.streamingNode.SearchOnView(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
+	case *WALTarget:
+		return c.streamingNode.SearchOnView(ctx, typed, req)
 	case qviews.QueryNode:
 		return c.queryNode.SearchOnView(ctx, typed.ID, req)
 	default:
@@ -54,8 +58,8 @@ func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node
 
 func (c *compositeViewQueryServiceClient) SearchOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 	switch typed := node.(type) {
-	case qviews.StreamingNode:
-		return c.streamingNode.SearchOnViewStream(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
+	case *WALTarget:
+		return c.streamingNode.SearchOnViewStream(ctx, typed, req)
 	case qviews.QueryNode:
 		return c.queryNode.SearchOnViewStream(ctx, typed.ID, req)
 	default:
@@ -65,8 +69,8 @@ func (c *compositeViewQueryServiceClient) SearchOnViewStream(ctx context.Context
 
 func (c *compositeViewQueryServiceClient) QueryOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	switch typed := node.(type) {
-	case qviews.StreamingNode:
-		return c.streamingNode.QueryOnView(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
+	case *WALTarget:
+		return c.streamingNode.QueryOnView(ctx, typed, req)
 	case qviews.QueryNode:
 		return c.queryNode.QueryOnView(ctx, typed.ID, req)
 	default:
@@ -76,8 +80,8 @@ func (c *compositeViewQueryServiceClient) QueryOnView(ctx context.Context, node 
 
 func (c *compositeViewQueryServiceClient) QueryOnViewStream(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 	switch typed := node.(type) {
-	case qviews.StreamingNode:
-		return c.streamingNode.QueryOnViewStream(ctx, types.PChannelInfo{Name: typed.PChannel}, req)
+	case *WALTarget:
+		return c.streamingNode.QueryOnViewStream(ctx, typed, req)
 	case qviews.QueryNode:
 		return c.queryNode.QueryOnViewStream(ctx, typed.ID, req)
 	default:

@@ -21,7 +21,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -34,7 +33,6 @@ import (
 )
 
 func TestLegacyClientPlainSearchUsesBatchWhenStreamingDisabled(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
@@ -42,7 +40,7 @@ func TestLegacyClientPlainSearchUsesBatchWhenStreamingDisabled(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardA.VChannel: legacySearchPlan(shardA, queryNode),
 			shardB.VChannel: legacySearchPlan(shardB, queryNode),
 		}},
@@ -121,11 +119,11 @@ func TestLegacyStreamSetupCancelsBlockedVChannel(t *testing.T) {
 	for _, mode := range []string{"query", "search", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			search := mode != "query"
-			setupTestReplicaRouting(t)
+
 			shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 			shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
 			node := qviews.NewQueryNode(11)
-			plans := map[string]*viewpb.QueryPlan{}
+			plans := map[string]*fixturePlan{}
 			for _, shard := range []qviews.ShardID{shardA, shardB} {
 				if search {
 					plans[shard.VChannel] = legacySearchPlan(shard, node)
@@ -162,7 +160,7 @@ func TestLegacyStreamSetupCancelsBlockedVChannel(t *testing.T) {
 					if mode == "hybrid" {
 						request = hybridStreamRequest()
 						for _, plan := range plans {
-							plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+							plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
 						}
 					}
 					_, err := client.Legacy().Search(ctx, &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 32})
@@ -183,7 +181,6 @@ func TestLegacyStreamSetupCancelsBlockedVChannel(t *testing.T) {
 }
 
 func TestLegacyClientSearchReducesIteratorVChannelStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
@@ -191,7 +188,7 @@ func TestLegacyClientSearchReducesIteratorVChannelStreams(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardA.VChannel: legacySearchPlan(shardA, queryNode),
 			shardB.VChannel: legacySearchPlan(shardB, queryNode),
 		}},
@@ -235,12 +232,11 @@ func TestLegacyClientSearchReducesIteratorVChannelStreams(t *testing.T) {
 }
 
 func TestLegacyClientPlainANNUsesStreamingWhenEnabled(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacySearchPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{
@@ -270,7 +266,6 @@ func TestLegacyClientPlainANNUsesStreamingWhenEnabled(t *testing.T) {
 }
 
 func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, enabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "Batch", true: "Streaming"}[enabled], func(t *testing.T) {
 			shard := qviews.ShardID{ReplicaID: 1, VChannel: "grouped-search-vchannel"}
@@ -302,7 +297,7 @@ func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
 			}
 			client := NewLegacyViewQueryClient(
 				ViewQueryClientConfig{MaxRetries: 1},
-				&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{shard.VChannel: legacySearchPlan(shard, node)}},
+				&legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: legacySearchPlan(shard, node)}},
 				service, &legacyResolver{vchannels: []string{shard.VChannel}},
 			)
 			result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{
@@ -339,13 +334,12 @@ func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
 }
 
 func TestLegacyClientIteratorSearchUsesBatchWhenStreamingDisabled(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 	batchResult := newTestSearchChunk(1, []int64{10}, []float32{0.9})
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacySearchPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -374,13 +368,12 @@ func TestLegacyClientIteratorSearchUsesBatchWhenStreamingDisabled(t *testing.T) 
 }
 
 func TestLegacyClientSearchUsesBatchForUnsupportedIterator(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 	batchResult := newTestSearchChunk(1, []int64{10}, []float32{0.9})
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacySearchPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -409,7 +402,6 @@ func TestLegacyClientSearchUsesBatchForUnsupportedIterator(t *testing.T) {
 }
 
 func TestLegacyClientSearchReturnsUnconsumedStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 	childStream := &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: errors.New("first receive failed")}}}
@@ -417,7 +409,7 @@ func TestLegacyClientSearchReturnsUnconsumedStream(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 2},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacySearchPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -450,14 +442,13 @@ func TestLegacyClientSearchReturnsUnconsumedStream(t *testing.T) {
 }
 
 func TestLegacyClientQueryReturnsRawResults(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacyQueryPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -492,7 +483,6 @@ func TestLegacyClientQueryReturnsRawResults(t *testing.T) {
 }
 
 func TestLegacyClientQueryReducesIteratorVChannelStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
@@ -500,7 +490,7 @@ func TestLegacyClientQueryReducesIteratorVChannelStreams(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardA.VChannel: legacyQueryPlan(shardA, queryNode),
 			shardB.VChannel: legacyQueryPlan(shardB, queryNode),
 		}},
@@ -536,7 +526,6 @@ func TestLegacyClientQueryReducesIteratorVChannelStreams(t *testing.T) {
 }
 
 func TestLegacyClientQueryReducesUnlimitedOrdinaryVChannelStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
@@ -557,10 +546,11 @@ func TestLegacyClientQueryReducesUnlimitedOrdinaryVChannelStreams(t *testing.T) 
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 			plan := legacyQueryPlan(shard, queryNode)
-			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+			plan.Request = &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
+			return testResponse(plan), nil
 		}},
 		&legacyServiceClient{queryResults: map[string]*internalpb.RetrieveResults{
 			shardA.VChannel: newTestQueryChunk([]int64{1, 3}),
@@ -598,7 +588,6 @@ func TestLegacyClientQueryReducesUnlimitedOrdinaryVChannelStreams(t *testing.T) 
 }
 
 func TestLegacyClientElementFilterQueryStreamingParity(t *testing.T) {
-	setupTestReplicaRouting(t)
 	schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
@@ -623,7 +612,7 @@ func TestLegacyClientElementFilterQueryStreamingParity(t *testing.T) {
 			right.ElementIndices = []*internalpb.ElementIndices{{Indices: []int32{1, 3}}, {Indices: []int32{0}}}
 			client := NewLegacyViewQueryClient(
 				ViewQueryClientConfig{MaxRetries: 1},
-				&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+				&legacyPlanClient{plans: map[string]*fixturePlan{
 					shardA.VChannel: legacyQueryPlan(shardA, qviews.NewQueryNode(11)),
 					shardB.VChannel: legacyQueryPlan(shardB, qviews.NewQueryNode(12)),
 				}},
@@ -661,7 +650,6 @@ func TestLegacyClientElementFilterQueryStreamingParity(t *testing.T) {
 }
 
 func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
 	queryNode := qviews.NewQueryNode(11)
@@ -689,7 +677,7 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardA.VChannel: legacyQueryPlan(shardA, queryNode),
 			shardB.VChannel: legacyQueryPlan(shardB, queryNode),
 		}},
@@ -733,7 +721,6 @@ func TestLegacyClientQueryReducesGroupedVChannelStreams(t *testing.T) {
 }
 
 func TestLegacyClientQueryGlobalAggregateStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, empty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("empty=%v", empty), func(t *testing.T) {
 			shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -747,7 +734,7 @@ func TestLegacyClientQueryGlobalAggregateStreams(t *testing.T) {
 			payload.FieldsData[0].GetScalars().GetLongData().Data = []int64{7}
 			service := &legacyServiceClient{queryResults: map[string]*internalpb.RetrieveResults{shard.VChannel: payload}}
 			client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1},
-				&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{shard.VChannel: plan}}, service,
+				&legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: plan}}, service,
 				&legacyResolver{vchannels: []string{shard.VChannel}})
 			req := &internalpb.RetrieveRequest{
 				CollectionID: 100, Limit: typeutil.Unlimited,
@@ -776,7 +763,6 @@ func TestLegacyClientQueryGlobalAggregateStreams(t *testing.T) {
 }
 
 func TestLegacyClientQueryOrderByStreams(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
 	service := &legacyServiceClient{queryResults: map[string]*internalpb.RetrieveResults{
@@ -785,10 +771,11 @@ func TestLegacyClientQueryOrderByStreams(t *testing.T) {
 	}}
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		&legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			shard := qviews.ShardID{VChannel: vc, ReplicaID: 1}
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
-			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+			plan.Request = &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(input.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
+			return testResponse(plan), nil
 		}},
 		service,
 		&legacyResolver{vchannels: []string{shardA.VChannel, shardB.VChannel}},
@@ -818,14 +805,13 @@ func TestLegacyClientQueryOrderByStreams(t *testing.T) {
 }
 
 func TestLegacyClientQueryPreservesEmptyDownstreamSnapshot(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacyQueryPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -854,7 +840,6 @@ func TestLegacyClientQueryPreservesEmptyDownstreamSnapshot(t *testing.T) {
 }
 
 func TestLegacyClientQueryDoesNotDispatchWhenPlanHasNoWorkNodes(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	service := &legacyServiceClient{
@@ -865,7 +850,7 @@ func TestLegacyClientQueryDoesNotDispatchWhenPlanHasNoWorkNodes(t *testing.T) {
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacyQueryPlanWithoutWorkNodes(shardID),
 		}},
 		service,
@@ -891,14 +876,13 @@ func TestLegacyClientQueryDoesNotDispatchWhenPlanHasNoWorkNodes(t *testing.T) {
 }
 
 func TestLegacyClientSearchReturnsStatusError(t *testing.T) {
-	setupTestReplicaRouting(t)
 	collectionID := int64(100)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	queryNode := qviews.NewQueryNode(11)
 
 	client := NewLegacyViewQueryClient(
 		ViewQueryClientConfig{MaxRetries: 1},
-		&legacyPlanClient{plans: map[string]*viewpb.QueryPlan{
+		&legacyPlanClient{plans: map[string]*fixturePlan{
 			shardID.VChannel: legacySearchPlan(shardID, queryNode),
 		}},
 		&legacyServiceClient{
@@ -932,16 +916,21 @@ func (r *legacyResolver) ResolveVChannels(context.Context, int64) ([]string, err
 }
 
 type legacyPlanClient struct {
+	planWithOptions func(context.Context, string, *viewpb.GetQueryPlanRequest, PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error)
 	QueryPlanClient
-	plans        map[string]*viewpb.QueryPlan
-	getQueryPlan func(context.Context, qviews.ShardID, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
+	plans        map[string]*fixturePlan
+	getQueryPlan func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 }
 
-func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	if c.getQueryPlan != nil {
-		return c.getQueryPlan(ctx, shardID, request)
+func (c *legacyPlanClient) GetQueryPlan(ctx context.Context, vc string, request *viewpb.GetQueryPlanRequest, opts PlanOptions) (*viewpb.GetQueryPlanResponse, *types.PChannelInfoAssigned, error) {
+	if c.planWithOptions != nil {
+		return c.planWithOptions(ctx, vc, request, opts)
 	}
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: c.plans[shardID.VChannel]}}, nil
+	if c.getQueryPlan != nil {
+		resp, err := c.getQueryPlan(ctx, vc, request)
+		return resp, nil, err
+	}
+	return testResponse(c.plans[vc]), nil, nil
 }
 
 func (c *legacyPlanClient) GetMVCCTimestamp(context.Context, qviews.ShardID, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -960,6 +949,7 @@ type legacyServiceClient struct {
 	queryCallCount     int
 }
 
+func (*legacyServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) { return nil, nil }
 func (c *legacyServiceClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	if c.searchOnView != nil {
 		return c.searchOnView(ctx, node, req)
@@ -1001,60 +991,59 @@ func (c *legacyServiceClient) QueryOnViewStream(ctx context.Context, node qviews
 	}, nil
 }
 
-func legacySearchPlan(shardID qviews.ShardID, node qviews.QueryNode) *viewpb.QueryPlan {
-	return &viewpb.QueryPlan{
+func legacySearchPlan(shardID qviews.ShardID, node qviews.QueryNode) *fixturePlan {
+	return &fixturePlan{
 		ShardId: shardID.IntoProto(),
-		Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 1},
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90},
-		Request: &viewpb.QueryPlan_LegacySearchRequest{
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacySearchRequest{
 			LegacySearchRequest: &internalpb.SearchRequest{},
-		},
+		}},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: node.ID}}},
 		},
 	}
 }
 
-func legacyQueryPlan(shardID qviews.ShardID, node qviews.QueryNode) *viewpb.QueryPlan {
-	return &viewpb.QueryPlan{
+func legacyQueryPlan(shardID qviews.ShardID, node qviews.QueryNode) *fixturePlan {
+	return &fixturePlan{
 		ShardId: shardID.IntoProto(),
-		Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 1},
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90},
-		Request: &viewpb.QueryPlan_LegacyRetrieveRequest{
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{
 			LegacyRetrieveRequest: &internalpb.RetrieveRequest{},
-		},
+		}},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: node.ID}}},
 		},
 	}
 }
 
-func legacyQueryPlanWithoutWorkNodes(shardID qviews.ShardID) *viewpb.QueryPlan {
-	return &viewpb.QueryPlan{
+func legacyQueryPlanWithoutWorkNodes(shardID qviews.ShardID) *fixturePlan {
+	return &fixturePlan{
 		ShardId: shardID.IntoProto(),
-		Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 1},
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90},
-		Request: &viewpb.QueryPlan_LegacyRetrieveRequest{
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{
 			LegacyRetrieveRequest: &internalpb.RetrieveRequest{},
-		},
+		}},
 	}
 }
 
 func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("requery preserves the exact parent plan, including failures", t, func() {
 		node := qviews.NewQueryNode(9)
-		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{node}}
+		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{node}}
 		plan.walReplica = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", WALReplicaID: 7}}
 		selection := &viewpb.SegmentSelection{SegmentIds: []int64{777}, Mode: viewpb.SegmentSelection_Include}
 		plan.Selections = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 9}}, SegmentSelection: selection}}
 		service := &fakeViewQueryServiceClient{}
-		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, service)}
 		var failure error
 		calls := 0
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, selected qviews.WorkNode, request *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			calls++
-			require.Equal(t, plan.walReplica, contextutil.QueryWALReplica(ctx))
+			require.Nil(t, sourceWAL(selected))
 			require.Equal(t, node, selected)
 			require.True(t, proto.Equal(selection, request.GetSegmentSelection()))
 			require.True(t, proto.Equal(plan.Version, request.GetVersion()))
@@ -1094,14 +1083,14 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 		require.NoError(t, err)
 		original := &internalpb.RetrieveRequest{SchemaVersion: 7, PartitionIDs: []int64{10}, CollectionTtlTimestamps: 120, EntityTtlPhysicalTime: 240, SerializedExprPlan: encoded}
 		node := qviews.NewQueryNode(4)
-		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1}, Version: &viewpb.QueryViewVersion{QueryVersion: 3}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50}, WorkNodes: []qviews.WorkNode{node}, plannedRetrieve: original}
+		plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 3}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50}, WorkNodes: []qviews.WorkNode{node}, plannedRetrieve: original}
 		scans := []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101, Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}}}}
 		var seen *viewpb.QueryOnViewRequest
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			seen = req
 			return nil, viewerror.NewViewInvalidated("retired")
 		}).Build()
-		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: &fakeViewQueryServiceClient{}}}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, &fakeViewQueryServiceClient{})}
 		result, err := client.Query(t.Context(), &LegacyQueryRequest{Plans: []ShardPlan{plan}, Req: &internalpb.RetrieveRequest{Aggregates: scans}, PercentileCandidates: true})
 		require.Nil(t, result)
 		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
@@ -1124,7 +1113,7 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testing.T) {
 	plan := ShardPlan{
 		ShardID: qviews.ShardID{VChannel: "test", ReplicaID: 1},
-		Version: &viewpb.QueryViewVersion{QueryVersion: 3},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 3},
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 60, TransformingTimetick: 50},
 	}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64}}}
@@ -1135,7 +1124,7 @@ func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testin
 		Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}},
 	}}
 	service := &legacyServiceClient{}
-	client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+	client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, service)}
 
 	result, err := client.Query(t.Context(), &LegacyQueryRequest{
 		Req:                  &internalpb.RetrieveRequest{Aggregates: scans},
@@ -1181,7 +1170,6 @@ func TestPercentileShardMergeAboveWorkerOutputLimit(t *testing.T) {
 }
 
 func TestLegacySearchHitSource(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	node := qviews.NewQueryNode(11)
 	worker := &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -1191,7 +1179,7 @@ func TestLegacySearchHitSource(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*viewpb.QueryPlan{shard.VChannel: legacySearchPlan(shard, node)}}, worker, &legacyResolver{vchannels: []string{shard.VChannel}})
+	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: legacySearchPlan(shard, node)}}, worker, &legacyResolver{vchannels: []string{shard.VChannel}})
 	defer client.Close()
 	for _, enable := range []bool{true, false, true} {
 		result, err := client.Legacy().Search(t.Context(), &LegacySearchRequest{ReturnHitLocations: enable, Req: &internalpb.SearchRequest{CollectionID: 100, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded, Nq: 1, Topk: 1, MetricType: "IP"}})

@@ -44,3 +44,20 @@ func (writers WALWriters) Observe(s *sessionutil.SessionRaw) {
 		}
 	}
 }
+
+// ReadOnlyChannels projects only explicit readers. An invalid writer term
+// never turns a stale advertisement into a reader.
+func ReadOnlyChannels(s *sessionutil.SessionRaw) map[string]types.PChannelInfo {
+	var readers map[string]types.PChannelInfo
+	for _, ad := range s.WALReplicas {
+		name := ad.GetPchannel()
+		if name == "" || ad.GetWalReplicaId() <= 0 || ad.WriterTerm != nil {
+			continue
+		}
+		if readers == nil {
+			readers = make(map[string]types.PChannelInfo)
+		}
+		readers[name] = types.PChannelInfo{Name: name, WALReplicaID: ad.WalReplicaId, AccessMode: types.AccessModeRO}
+	}
+	return readers
+}

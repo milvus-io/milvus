@@ -53,7 +53,7 @@ func TestQNHandler_RetainedQueryKeepsSchemaAndMVCC(t *testing.T) {
 			wrong := tc.version + 1
 			scope.SchemaVersion = &wrong
 			_, err = h.OpenScope(t.Context(), scope)
-			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+			require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
 			require.False(t, mgr.waitCalled, "schema mismatch must fail before acquiring resources")
 		})
 	}
