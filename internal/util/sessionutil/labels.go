@@ -56,11 +56,6 @@ const (
 	LabelResourceGroup = "RESOURCE_GROUP"
 )
 
-// NewServerLabel creates a new server label with the given role and label.
-func NewServerLabel(role string, label string) string {
-	return labels.NewServerLabel(role, label)
-}
-
 func getServerLabelsFromEnv(role string) map[string]string {
 	labelsSpecifiedByRole := make(map[string]string)
 	labels := make(map[string]string)
