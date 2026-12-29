@@ -155,21 +155,27 @@ func TestL0DeltalogLegacyValidation(t *testing.T) {
 		data[offset] = value
 		return data
 	}
+	multi := makeParquetDeltalogBlob(t, 1, 2).Value
+	wrongColumn := bytes.ReplaceAll(multi, []byte("pk"), []byte("ts"))
+	require.NotEqual(t, multi, wrongColumn)
 	invalidExtras := bytes.Clone(good)
 	common.Endian.PutUint32(invalidExtras[eventStart-int(br.ExtraLength)-4:], math.MaxUint32)
 	for name, data := range map[string][]byte{
-		"short":                 good[:3],
-		"unknown":               []byte("bad!"),
-		"no descriptor":         good[:4],
-		"wrong descriptor":      change(4+typeOffset, byte(InsertEventType)),
-		"invalid extras":        invalidExtras,
-		"no event":              good[:eventStart],
-		"non delete":            change(eventStart+typeOffset, byte(InsertEventType)),
-		"truncated":             good[:len(good)-4],
-		"trailing bytes":        append(bytes.Clone(good), 0),
-		"non numeric timestamp": singleFieldL0Blob(t, `{"pkType":5,"ts":"100","pk":42}`),
-		"invalid JSON":          singleFieldL0Blob(t, `{"pkType":5,"ts":100,"pk":42`),
-		"wrong key":             singleFieldL0Blob(t, `{"pkType":21,"ts":100,"pk":"42"}`),
+		"short":                     good[:3],
+		"unknown":                   []byte("bad!"),
+		"no descriptor":             good[:4],
+		"wrong descriptor":          change(4+typeOffset, byte(InsertEventType)),
+		"invalid extras":            invalidExtras,
+		"no event":                  good[:eventStart],
+		"non delete":                change(eventStart+typeOffset, byte(InsertEventType)),
+		"truncated":                 good[:len(good)-4],
+		"trailing bytes":            append(bytes.Clone(good), 0),
+		"wrong multi-field columns": wrongColumn,
+		"bad comma key":             singleFieldL0Blob(t, "no,100"),
+		"bad comma timestamp":       singleFieldL0Blob(t, "42,x"),
+		"non numeric timestamp":     singleFieldL0Blob(t, `{"pkType":5,"ts":"100","pk":42}`),
+		"invalid JSON":              singleFieldL0Blob(t, `{"pkType":5,"ts":100,"pk":42`),
+		"wrong key":                 singleFieldL0Blob(t, `{"pkType":21,"ts":100,"pk":"42"}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			reads := 0
@@ -231,4 +237,74 @@ func TestL0DeltalogProbeFailure(t *testing.T) {
 		require.Nil(t, reader)
 		require.Equal(t, before+1, testutil.ToFloat64(counter))
 	}
+}
+
+func TestL0DeltalogCountAndOwnership(t *testing.T) {
+	ctx := t.Context()
+	value := singleFieldL0Blob(t, "42,100")
+	open := func(count int64) (RecordReader, error) {
+		return NewL0DeltalogReader(ctx, schemapb.DataType_Int64, "source", WithDeltalogEntries(count),
+			WithDownloader(func(context.Context, []string) ([][]byte, error) {
+				return [][]byte{value}, nil
+			}))
+	}
+	_, err := open(2)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	r, err := open(1)
+	require.NoError(t, err)
+	rec, err := r.Next()
+	require.NoError(t, err)
+	rec.Retain()
+	defer rec.Release()
+	require.NoError(t, r.Close())
+	require.NoError(t, r.Close())
+	require.EqualValues(t, 42, rec.Column(0).(*array.Int64).Value(0))
+
+	value = makeParquetDeltalogBlob(t, 0, 0).Value
+	r, err = open(0)
+	require.NoError(t, err)
+	_, err = r.Next()
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, r.Close())
+}
+
+func TestL0DeltalogNoDecoderRetry(t *testing.T) {
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
+	ctx := t.Context()
+	path := writeL0File(t, cfg, cm, l0Packed, NewInt64PrimaryKey(42))
+	downloader := WithDownloader(func(context.Context, []string) ([][]byte, error) {
+		t.Fatal("packed error reached the Legacy downloader")
+		return nil, nil
+	})
+	opts := []RwOption{WithDeltalogReadAt(cm.ReadAt), WithStorageConfig(cfg), downloader}
+	reader, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, append(opts, WithDeltalogEntries(3))...)
+	require.NoError(t, err)
+	_, err = reader.Next()
+	require.NoError(t, err)
+	_, err = reader.Next()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.NoError(t, reader.Close())
+
+	r, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, opts...)
+	require.NoError(t, err)
+	stop := merr.WrapErrServiceUnavailableMsg("visitor failed")
+	calls := 0
+	err = VisitDeltalog(ctx, r, schemapb.DataType_Int64, func(*DeleteBatch) error {
+		calls++
+		return stop
+	})
+	require.ErrorIs(t, err, stop)
+	require.Equal(t, 1, calls)
+	require.NoError(t, r.Close())
+
+	payload, err := cm.Read(ctx, path)
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(ctx, path, payload[:len(payload)-4]))
+	r, err = NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, opts...)
+	require.NoError(t, err)
+	_, err = r.Next()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
+	require.NoError(t, r.Close())
 }

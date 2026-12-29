@@ -206,13 +206,13 @@ func (dl *DeleteLog) parse(val string, key *Int64PrimaryKey) error {
 	}
 	pk, err := strconv.ParseInt(splits[0], 10, 64)
 	if err != nil {
-		return err
+		return merr.WrapErrDataIntegrity(err, "invalid legacy delete key")
 	}
 	dl.setInt64Key(key, pk)
 	dl.PkType = int64(schemapb.DataType_Int64)
 	dl.Ts, err = strconv.ParseUint(splits[1], 10, 64)
 	if err != nil {
-		return err
+		return merr.WrapErrDataIntegrity(err, "invalid legacy delete timestamp")
 	}
 	return nil
 }

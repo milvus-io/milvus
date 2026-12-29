@@ -57,8 +57,8 @@ func readDeltalogsV1(
 	option ...storage.RwOption,
 ) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
 	data := &storage.DeleteData{}
-	open := func(path string) (storage.RecordReader, error) {
-		return storage.NewDeltalogReader(ctx, pkType, []string{path}, option...)
+	open := func(file *datapb.Binlog) (storage.RecordReader, error) {
+		return storage.NewDeltalogReader(ctx, pkType, []string{file.GetLogPath()}, option...)
 	}
 	if err := visitDeleteFiles(ctx, pkType, deltalogs, collectDeletes(data), open); err != nil {
 		return nil, nil, err
@@ -74,14 +74,14 @@ func collectDeletes(data *storage.DeleteData) func(*storage.DeleteBatch) error {
 }
 
 func visitDeleteFiles(ctx context.Context, pkType schemapb.DataType, deltalogs []*datapb.FieldBinlog,
-	visit func(*storage.DeleteBatch) error, open func(string) (storage.RecordReader, error),
+	visit func(*storage.DeleteBatch) error, open func(*datapb.Binlog) (storage.RecordReader, error),
 ) error {
 	for _, field := range deltalogs {
 		for _, binlog := range field.GetBinlogs() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			reader, err := open(binlog.GetLogPath())
+			reader, err := open(binlog)
 			if err != nil {
 				return err
 			}
@@ -194,8 +194,9 @@ func VisitDeleteBatches(
 			return err
 		}
 	}
-	return visitDeleteFiles(ctx, pkType, explicit, visit, func(path string) (storage.RecordReader, error) {
-		return storage.NewL0DeltalogReader(ctx, pkType, path, option...)
+	return visitDeleteFiles(ctx, pkType, explicit, visit, func(file *datapb.Binlog) (storage.RecordReader, error) {
+		return storage.NewL0DeltalogReader(ctx, pkType, file.GetLogPath(),
+			append(option, storage.WithDeltalogEntries(file.GetEntriesNum()))...)
 	})
 }
 

@@ -64,6 +64,7 @@ type rwOptions struct {
 	chunkReadConcurrency int
 	downloader           downloaderFn
 	deltalogReadAt       func(context.Context, string, int64, int64) ([]byte, error)
+	deltalogEntries      int64
 	uploader             uploaderFn
 	multiPartUploadSize  int64
 	columnGroups         []storagecommon.ColumnGroup
@@ -864,7 +865,9 @@ func NewDeltalogReader(
 	return newDeltalogReader(ctx, pkType, paths, rwOptions)
 }
 
-func newDeltalogReader(ctx context.Context, pkType schemapb.DataType, paths []string, rwOptions *rwOptions) (RecordReader, error) {
+func newDeltalogReader(ctx context.Context, pkType schemapb.DataType, paths []string, rwOptions *rwOptions,
+	packedOpts ...packed.ReaderOption,
+) (RecordReader, error) {
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
@@ -903,7 +906,7 @@ func newDeltalogReader(ctx context.Context, pkType schemapb.DataType, paths []st
 				path := paths[pathPos]
 				pathPos++
 				return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig,
-					rwOptions.pluginContext, rwOptions.externalReader)
+					rwOptions.pluginContext, rwOptions.externalReader, packedOpts...)
 			},
 		}, nil
 	default:

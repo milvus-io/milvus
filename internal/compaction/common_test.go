@@ -531,6 +531,12 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 			Binlogs: []*datapb.Binlog{{LogPath: blob.Key, EntriesNum: 2}},
 		}},
 	}
+	probes := 0
+	probe := storage.WithDeltalogReadAt(func(_ context.Context, path string, off, length int64) ([]byte, error) {
+		probes++
+		s.Require().Equal(blob.Key, path, "manifest files have a known encoding")
+		return blob.Value[off : off+length], nil
+	})
 	download := storage.WithDownloader(func(_ context.Context, paths []string) ([][]byte, error) {
 		s.Require().Equal([]string{blob.Key}, paths)
 		return [][]byte{blob.Value}, nil
@@ -561,8 +567,9 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 	segments := []*datapb.CompactionSegmentBinlogs{first, legacy, empty, second}
 
 	s.Run("preserves every PK and timestamp across formats", func() {
-		data, err := collect(ctx, segments, config, download)
+		data, err := collect(ctx, segments, config, download, probe)
 		s.Require().NoError(err)
+		s.Require().Equal(1, probes)
 		s.Require().EqualValues(6, data.RowCount)
 		s.Require().Len(data.Pks, 6)
 		s.Require().Len(data.Tss, 6)

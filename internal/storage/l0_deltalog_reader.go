@@ -24,6 +24,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -43,6 +44,12 @@ func WithDeltalogReadAt(readAt func(context.Context, string, int64, int64) ([]by
 	return func(o *rwOptions) { o.deltalogReadAt = readAt }
 }
 
+// WithDeltalogEntries checks a known row count from an explicit binlog.
+// Older metadata and path-only consumers can omit it.
+func WithDeltalogEntries(entries int64) RwOption {
+	return func(o *rwOptions) { o.deltalogEntries = entries }
+}
+
 // NewL0DeltalogReader opens one explicit file. The write settings, segment
 // version and adjacent files say nothing about its encoding. Native manifest
 // entries already have a packed contract and bypass this function.
@@ -59,18 +66,16 @@ func NewL0DeltalogReader(ctx context.Context, pkType schemapb.DataType, path str
 	}
 	metrics.L0DeltalogProbeLatency.WithLabelValues(status).Observe(time.Since(start).Seconds())
 
-	r := &l0DeltalogReader{ctx: ctx, pkType: pkType, format: format}
-	if err == nil {
-		if format == l0Packed {
-			o.version = StorageV2
-			r.reader, err = newDeltalogReader(ctx, pkType, []string{path}, o)
-		} else {
-			if blob == nil {
-				blob, err = downloadL0Deltalog(ctx, path, o)
-			}
-			if err == nil {
-				r.reader, r.format, err = openLegacyL0Deltalog(blob)
-			}
+	r := &l0DeltalogReader{ctx: ctx, pkType: pkType, format: format, expected: o.deltalogEntries}
+	if err == nil && format == l0Packed {
+		o.version = StorageV2
+		r.reader, err = newDeltalogReader(ctx, pkType, []string{path}, o, packed.WithDeltalogValidation())
+	} else if err == nil {
+		if blob == nil {
+			blob, err = downloadL0Deltalog(ctx, path, o)
+		}
+		if err == nil {
+			err = r.openLegacy(blob)
 		}
 	}
 	if err != nil {
@@ -139,40 +144,67 @@ func probeL0Deltalog(ctx context.Context, path string, o *rwOptions) (string, []
 // Both historical writers emit one descriptor and one DELETE event per
 // object. Do not ignore trailing bytes or let an invalid descriptor select
 // the single-field decoder.
-func openLegacyL0Deltalog(blob []byte) (RecordReader, string, error) {
+func (r *l0DeltalogReader) openLegacy(blob []byte) (err error) {
+	// Arrow decodes the in-memory payload here and on Next. Keep malformed
+	// file handling separate from downloader and visitor failures.
+	defer func() {
+		if v := recover(); v != nil {
+			err = merr.WrapErrDataIntegrityMsg("invalid legacy deltalog payload: %v", v)
+		}
+	}()
 	br, err := NewBinlogReader(blob)
 	if err != nil {
-		return nil, l0Legacy, err
+		return err
 	}
-	format := l0Single
+	defer func() {
+		if r.reader == nil {
+			br.Close()
+		}
+	}()
 	if layout, ok := br.Extras[version]; ok {
 		if layout != MultiField {
-			return nil, l0Legacy, merr.WrapErrDataIntegrityMsg("invalid L0 deltalog layout")
+			return merr.WrapErrDataIntegrityMsg("invalid L0 deltalog layout")
 		}
-		format = l0Multi
+		r.format = l0Multi
+	} else {
+		r.format = l0Single
 	}
 	if br.TypeCode != DescriptorEventType || br.EventLength != br.GetMemoryUsageInBytes() ||
-		(format == l0Single && br.PayloadDataType != schemapb.DataType_String) ||
-		(format == l0Multi && br.PayloadDataType != schemapb.DataType_Int64) {
-		return nil, format, merr.WrapErrDataIntegrityMsg("invalid L0 deltalog descriptor")
+		(r.format == l0Single && br.PayloadDataType != schemapb.DataType_String) ||
+		(r.format == l0Multi && br.PayloadDataType != schemapb.DataType_Int64) {
+		return merr.WrapErrDataIntegrityMsg("invalid L0 deltalog descriptor")
 	}
 	event, err := br.NextEventReader()
 	if err != nil {
-		return nil, format, err
+		return err
 	}
 	if event == nil || event.TypeCode != DeleteEventType || br.buffer.Len() != 0 {
-		br.Close()
-		return nil, format, merr.WrapErrDataIntegrityMsg("expected one DELETE event in L0 deltalog")
+		return merr.WrapErrDataIntegrityMsg("expected one DELETE event in L0 deltalog")
 	}
+	rows, err := event.GetPayloadLengthFromReader()
+	if err != nil {
+		return err
+	}
+	if rows < 0 || (r.expected > 0 && r.expected != int64(rows)) {
+		return merr.WrapErrDataIntegrityMsg("invalid L0 row count: catalog %d, payload %d", r.expected, rows)
+	}
+	r.expected = int64(rows)
 	rr, err := event.GetArrowRecordReader()
 	if err != nil {
-		br.Close()
-		return nil, format, merr.WrapErrDataIntegrity(err, "read L0 deltalog payload")
+		return merr.WrapErrDataIntegrity(err, "read L0 deltalog payload")
 	}
-	return &simpleArrowRecordReader{rr: rr, closer: func() {
+	if r.format == l0Multi {
+		fields := rr.Schema().Fields()
+		if len(fields) != 2 || fields[0].Name != "pk" || fields[1].Name != "ts" {
+			rr.Release()
+			return merr.WrapErrDataIntegrityMsg("expected MultiField columns pk, ts")
+		}
+	}
+	r.reader = &simpleArrowRecordReader{rr: rr, closer: func() {
 		rr.Release()
 		br.Close()
-	}}, format, nil
+	}}
+	return nil
 }
 
 type l0DeltalogReader struct {
@@ -180,6 +212,8 @@ type l0DeltalogReader struct {
 	reader   RecordReader
 	format   string
 	pkType   schemapb.DataType
+	expected int64
+	rows     int64
 	terminal error
 }
 
@@ -187,24 +221,43 @@ func (r *l0DeltalogReader) Next() (Record, error) {
 	if r.terminal != nil {
 		return nil, r.terminal
 	}
+	if r.reader == nil {
+		return nil, io.EOF
+	}
 	if err := r.ctx.Err(); err != nil {
 		r.terminal = err
 		return nil, err
 	}
-	rec, err := r.reader.Next()
+	rec, err := r.next()
 	if err == nil || err == io.EOF {
 		if canceled := r.ctx.Err(); canceled != nil {
 			err = canceled
 		}
 	}
-	if err == nil {
-		err = r.validate(rec)
+	if err == io.EOF && (r.expected > 0 || r.format != l0Packed) && r.rows != r.expected {
+		err = merr.WrapErrDataIntegrityMsg("L0 row count mismatch: expected %d, read %d", r.expected, r.rows)
 	}
 	if err != nil {
 		r.terminal = err
 		return nil, err
 	}
+	r.rows += int64(rec.Len())
 	return rec, nil
+}
+
+func (r *l0DeltalogReader) next() (rec Record, err error) {
+	if r.format != l0Packed {
+		defer func() {
+			if v := recover(); v != nil {
+				rec, err = nil, merr.WrapErrDataIntegrityMsg("decode legacy deltalog batch: %v", v)
+			}
+		}()
+	}
+	rec, err = r.reader.Next()
+	if err == nil {
+		err = r.validate(rec)
+	}
+	return rec, err
 }
 
 func (r *l0DeltalogReader) validate(rec Record) error {

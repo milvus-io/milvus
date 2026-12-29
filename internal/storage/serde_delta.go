@@ -904,6 +904,7 @@ func (r *deleteLogToRecordReader) SetNeededFields(_ typeutil.Set[int64]) {}
 func (r *deleteLogToRecordReader) Close() error {
 	if r.current != nil {
 		r.current.Release()
+		r.current = nil
 	}
 	return r.reader.Close()
 }
