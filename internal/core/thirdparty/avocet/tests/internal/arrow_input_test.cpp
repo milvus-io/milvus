@@ -3,11 +3,50 @@
 
 #include <arrow/api.h>
 #include <gtest/gtest.h>
+#include <string>
+#include <vector>
+
 #include "arrow_input.h"
+#include "capture.h"
 #include "common/EasyAssert.h"
+#include "common/OpContext.h"
 
 namespace avocet::internal {
 namespace {
+
+TEST(ArrowInput, QueryValidationPollsBothTokensBeforeMalformedTail) {
+    const std::string block(1 << 19, 'a');
+    const std::string large = block + block + "\xff";
+    // Enter the validator directly to exercise its interior checkpoints
+    // independently of SearchAsync's pre-dispatch cancellation checks.
+    for (bool via_context : {false, true}) {
+        folly::CancellationSource stop;
+        milvus::OpContext context;
+        if (via_context)
+            context.cancellation_token = stop.getToken();
+        const auto token =
+            via_context ? folly::CancellationToken{} : stop.getToken();
+        const auto validate = [&](const std::vector<std::string_view>& terms) {
+            return Capture([&] {
+                return IsValidUtf8(
+                    terms, via_context ? &context : nullptr, token);
+            });
+        };
+        std::vector<std::string_view> many(4096, "");
+        many.push_back("\xff");
+        std::vector<std::string_view> medium{block, block, "\xff"};
+        std::vector<std::string_view> single{large};
+        for (const auto* terms : {&many, &medium, &single})
+            EXPECT_FALSE(validate(*terms).value());
+        stop.requestCancellation();
+        for (const auto* terms : {&many, &medium, &single}) {
+            auto result = validate(*terms);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error().Code(), ErrorCode::Cancelled);
+            EXPECT_EQ(result.error().NativeCode(), milvus::FollyCancel);
+        }
+    }
+}
 
 TEST(ArrowInput, ValidatesOnlyTheSelectedLargeListValues) {
     arrow::StringBuilder values;

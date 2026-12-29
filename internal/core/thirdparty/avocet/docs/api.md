@@ -530,7 +530,9 @@ key arrays, string data, offsets and any output words. The owning `unique_ptr`
 can move. Await completion before destroying or reusing the searcher or
 releasing the buffers.
 The task checks host and inherited Folly cancellation before dispatch
-and after successful execution.
+and after successful execution. UTF-8 query validation also checks both
+during long term lists and within large strings, even when the caller
+provides only a coroutine token.
 
 ### InvertedQuery
 

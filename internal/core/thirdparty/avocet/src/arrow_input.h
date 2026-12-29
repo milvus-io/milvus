@@ -4,7 +4,9 @@
 #pragma once
 
 #include <arrow/type_traits.h>
+#include <folly/CancellationToken.h>
 #include <memory>
+#include <span>
 #include <string_view>
 
 #include "avocet/key.h"
@@ -41,7 +43,9 @@ MatchesArrowType(arrow::Type::type actual, arrow::Type::type expected);
 
 // Validate UTF-8 in bounded chunks while checking cancellation.
 [[nodiscard]] bool
-IsValidUtf8(std::string_view text, const milvus::OpContext* context);
+IsValidUtf8(std::span<const std::string_view> terms,
+            const milvus::OpContext* context,
+            const folly::CancellationToken& token);
 
 void
 ValidateArrowValues(const arrow::Array& values,

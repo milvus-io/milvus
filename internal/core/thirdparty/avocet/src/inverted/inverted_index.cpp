@@ -20,7 +20,6 @@
 #include "properties_convert.h"
 #include "row_validity.h"
 #include "scalar_key.h"
-#include "search.h"
 
 namespace avocet {
 
@@ -296,7 +295,7 @@ OpenIndexAsync(inverted::StorageSource input,
                milvus::OpContext* context) {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
-        internal::CheckSearchCancellation(context, token);
+        internal::CheckCancelled(context, token);
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
         CheckSource(input);
@@ -304,7 +303,7 @@ OpenIndexAsync(inverted::StorageSource input,
             co_await inverted::ReadComponentsAsync(std::move(input), context);
         if (!resolved)
             co_return folly::makeUnexpected(std::move(resolved).error());
-        internal::CheckSearchCancellation(context, token);
+        internal::CheckCancelled(context, token);
         auto& source = *resolved;
         const auto info = co_await inverted::ReadInfoAsync(source, context);
         CheckFormats(*backend, info);
@@ -316,7 +315,7 @@ OpenIndexAsync(inverted::StorageSource input,
                 *validity_source, info.row_count, context);
         auto opened = co_await backend->OpenAsync(
             std::move(source), std::move(config), context);
-        internal::CheckSearchCancellation(context, token);
+        internal::CheckCancelled(context, token);
         co_return InvertedIndex<Key>::Impl::FromBackend(
             std::move(opened),
             info.row_count,

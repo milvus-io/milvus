@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <utility>
 
-#include "avocet/cancellation.h"
 #include "avocet/collector.h"
+#include "common/EasyAssert.h"
 
 namespace avocet::internal {
 
@@ -44,14 +44,6 @@ CheckedHitCount(uint64_t count, int64_t rows) {
             milvus::UnexpectedError,
             "Avocet backend returned more hits than rows");
     return count;
-}
-
-inline void
-CheckSearchCancellation(const milvus::OpContext* context,
-                        const folly::CancellationToken& token) {
-    CheckCancelled(context);
-    if (token.isCancellationRequested())
-        ThrowCancelled();
 }
 
 }  // namespace avocet::internal

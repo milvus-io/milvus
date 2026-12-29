@@ -81,18 +81,20 @@ ValidateOffsets(const Array& values, milvus::OpContext* context) {
     }
 }
 
+constexpr size_t kUtf8ChunkBytes = 1 << 20;
+
 // One LargeString can span gigabytes. Split only at UTF-8 code point
 // boundaries and leave malformed sequences for Arrow to reject.
 bool
-ValidUtf8Chunked(std::string_view text, const milvus::OpContext* context) {
-    constexpr size_t chunk = 1 << 20;
+ValidUtf8Chunked(std::string_view text, const auto& check_cancelled) {
+    constexpr size_t chunk = kUtf8ChunkBytes;
     while (text.size() > chunk) {
         size_t end = chunk;
         while (end > chunk - 3 && (text[end] & 0xc0) == 0x80) --end;
         if (!arrow::util::ValidateUTF8(text.substr(0, end)))
             return false;
         text.remove_prefix(end);
-        CheckCancelled(context);
+        check_cancelled();
     }
     return arrow::util::ValidateUTF8(text);
 }
@@ -102,9 +104,11 @@ void
 ValidateStrings(const Strings& values, milvus::OpContext* context) {
     ValidateOffsets(values, context);
     arrow::util::InitializeUTF8();
+    const auto check_cancelled = [context] { CheckCancelled(context); };
     for (int64_t i = 0; i < values.length(); ++i) {
-        CheckCancelled(context);
-        if (values.IsValid(i) && !ValidUtf8Chunked(values.GetView(i), context))
+        check_cancelled();
+        if (values.IsValid(i) &&
+            !ValidUtf8Chunked(values.GetView(i), check_cancelled))
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
                 "Invalid Avocet Arrow input: invalid UTF-8");
@@ -152,9 +156,25 @@ MatchesArrowType(arrow::Type::type actual, arrow::Type::type expected) {
 }
 
 bool
-IsValidUtf8(std::string_view text, const milvus::OpContext* context) {
+IsValidUtf8(std::span<const std::string_view> terms,
+            const milvus::OpContext* context,
+            const folly::CancellationToken& token) {
     arrow::util::InitializeUTF8();
-    return ValidUtf8Chunked(text, context);
+    const auto check_cancelled = [&] { CheckCancelled(context, token); };
+    // Check between batches of small terms as well as inside large terms.
+    // The caller checks cancellation on entry and before dispatch.
+    size_t remaining = kUtf8ChunkBytes;
+    for (size_t i = 0; i < terms.size(); ++i) {
+        const auto term = terms[i];
+        if (i && (i % 4096 == 0 || term.size() > remaining)) {
+            check_cancelled();
+            remaining = kUtf8ChunkBytes;
+        }
+        if (!ValidUtf8Chunked(term, check_cancelled))
+            return false;
+        remaining -= std::min(remaining, term.size());
+    }
+    return true;
 }
 
 void

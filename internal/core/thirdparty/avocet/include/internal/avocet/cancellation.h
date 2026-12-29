@@ -6,6 +6,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include <folly/CPortability.h>
+#include <folly/CancellationToken.h>
 
 namespace avocet::internal {
 
@@ -22,6 +23,14 @@ CheckCancelled(const milvus::OpContext* context) {
     if (context && context->cancellation_token.isCancellationRequested()) {
         ThrowCancelled();
     }
+}
+
+inline void
+CheckCancelled(const milvus::OpContext* context,
+               const folly::CancellationToken& token) {
+    CheckCancelled(context);
+    if (token.isCancellationRequested())
+        ThrowCancelled();
 }
 
 }  // namespace avocet::internal

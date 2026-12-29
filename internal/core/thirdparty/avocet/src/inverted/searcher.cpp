@@ -7,6 +7,7 @@
 #include <variant>
 
 #include "arrow_input.h"
+#include "avocet/cancellation.h"
 #include "capture.h"
 #include "common/EasyAssert.h"
 #include "inverted/index_impl.h"
@@ -31,64 +32,56 @@ CheckPatternKind(PatternKind kind) {
     }
 }
 
-void
-CheckUtf8QueryString(std::string_view text, const milvus::OpContext* context) {
-    if (!internal::IsValidUtf8(text, context))
-        throw milvus::SegcoreError(milvus::InvalidParameter,
-                                   "Invalid UTF-8 in Avocet query");
-}
-
-void
-CheckUtf8QueryTerms(std::span<const std::string_view> terms,
-                    const milvus::OpContext* context) {
-    for (size_t i = 0; i < terms.size(); ++i) {
-        if ((i & 4095) == 0)
-            internal::CheckCancelled(context);
-        CheckUtf8QueryString(terms[i], context);
-    }
-}
-
 template <ScalarKey Key>
 void
 ValidateQuery(const InvertedIndex<Key>& index,
               const InvertedQuery<Key>& query,
-              const milvus::OpContext* context) {
+              const milvus::OpContext* context,
+              const folly::CancellationToken& token = {}) {
+    const auto check_terms = [&](std::span<const std::string_view> terms) {
+        if (!internal::IsValidUtf8(terms, context, token))
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Invalid UTF-8 in Avocet query");
+    };
+    const auto check_string = [&](std::string_view text) {
+        check_terms({&text, 1});
+    };
     std::visit(
         [&]<typename Q>(const Q& q) {
             if constexpr (std::same_as<Q, In<Key>>) {
                 if constexpr (std::same_as<Key, Utf8>)
-                    CheckUtf8QueryTerms(q.values, context);
+                    check_terms(q.values);
             } else if constexpr (std::same_as<Q, Range<Key>>) {
                 if constexpr (std::same_as<Key, Utf8>) {
                     if (q.lower)
-                        CheckUtf8QueryString(q.lower->value, context);
+                        check_string(q.lower->value);
                     if (q.upper)
-                        CheckUtf8QueryString(q.upper->value, context);
+                        check_string(q.upper->value);
                 }
             } else if constexpr (std::same_as<Q, NumericRange>) {
                 return;
             } else if constexpr (std::same_as<Q, Pattern>) {
                 CheckPatternKind(q.kind);
                 if constexpr (std::same_as<Key, Utf8>)
-                    CheckUtf8QueryString(q.value, context);
+                    check_string(q.value);
             } else if constexpr (std::same_as<Q, PrefixedUtf8Pattern>) {
                 CheckPatternKind(q.pattern.kind);
-                CheckUtf8QueryString(q.pattern.value, context);
+                check_string(q.pattern.value);
             } else if constexpr (std::same_as<Q, Fuzzy>) {
                 if (q.max_edit_distance > 2)
                     throw milvus::SegcoreError(
                         milvus::InvalidParameter,
                         "Avocet fuzzy edit distance must be at most 2");
-                CheckUtf8QueryTerms(q.terms, context);
+                check_terms(q.terms);
             } else if constexpr (std::same_as<Q, Match>) {
-                CheckUtf8QueryTerms(q.terms, context);
+                check_terms(q.terms);
             } else {
                 static_assert(std::same_as<Q, Phrase>);
                 if (q.terms.size() != q.offsets.size())
                     throw milvus::SegcoreError(
                         milvus::InvalidParameter,
                         "Avocet phrase terms and offsets must have equal length");
-                CheckUtf8QueryTerms(q.terms, context);
+                check_terms(q.terms);
             }
         },
         query);
@@ -141,12 +134,12 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
                                    BitmapCollector collector) & {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
-        internal::CheckSearchCancellation(impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
         internal::CheckBitmapOutput(collector, impl_->rows);
-        ValidateQuery(*impl_->index, query, impl_->context);
-        internal::CheckSearchCancellation(impl_->context, token);
+        ValidateQuery(*impl_->index, query, impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
         co_await impl_->backend->DoSearchAsync(query, collector);
-        internal::CheckSearchCancellation(impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
         co_return folly::unit;
     } catch (...) {
         co_return internal::CurrentFailure();
@@ -159,11 +152,11 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
                                    std::same_as<CountCollector> auto) & {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
-        internal::CheckSearchCancellation(impl_->context, token);
-        ValidateQuery(*impl_->index, query, impl_->context);
-        internal::CheckSearchCancellation(impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
+        ValidateQuery(*impl_->index, query, impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
         const auto count = co_await impl_->backend->DoCountAsync(query);
-        internal::CheckSearchCancellation(impl_->context, token);
+        internal::CheckCancelled(impl_->context, token);
         co_return internal::CheckedHitCount(count, impl_->rows);
     } catch (...) {
         co_return internal::CurrentFailure();
