@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <cstdlib>
+#include "storage/LoadCPUQoS.h"
 #include <atomic>
 #include <thread>
 #include "storage/LocalChunkManager.h"
@@ -414,6 +416,76 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
     std::atomic<size_t> size_calls{0};
     std::function<void(const std::string&)> after_read;
 };
+
+TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!policy) {
+        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    }
+    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    auto membership = [] {
+        std::ifstream groups("/proc/thread-self/cgroup");
+        std::string line;
+        while (std::getline(groups, line)) {
+            if (line.starts_with("0::/"))
+                return line;
+        }
+        return std::string{};
+    };
+    const auto parent = membership();
+    ASSERT_FALSE(parent.empty());
+    auto adapted = AdaptIndexType({
+        .index_type = "FLAT",
+        .field_type = DataType::VECTOR_FLOAT,
+        .element_type = DataType::NONE,
+        .index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+        .params = {{METRIC_TYPE, "L2"}, {DIM_KEY, 4}},
+    });
+    adapted.params[INDEX_NUM_ROWS_KEY] = 1;
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const std::vector<float> values{1, 2, 3, 4};
+    VectorBuildInput<float> input{.physical_values = values,
+                                  .logical_rows = 1,
+                                  .physical_rows = 1,
+                                  .dim = 4};
+    Persist(*std::move(*builder).Build(std::move(input)));
+    context_.use_async_load = false;
+    context_.fs = local_fs_;
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    auto cache = TestIndexCacheConfig();
+    cache.meta.cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    auto index =
+        LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load({IndexFiles{context_,
+                              paths_,
+                              LegacyIndexStorageConfig{
+                                  storage::V1SourceLayout::MemoryEntries}},
+                   Options(adapted.params, false),
+                   cache});
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    manager->whole_reads = 0;
+    manager->after_read = [parent, membership](const auto&) {
+        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+            "SEGC_QREAD_"));
+        EXPECT_EQ(membership(), parent);
+    };
+    auto reader = index->CreateReader(&query);
+    auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
+    ASSERT_NE(vectors, nullptr);
+    int64_t id = 0;
+    const auto actual = vectors->GetVector(GenIdsDataset(1, &id));
+    ASSERT_EQ(actual.size(), 4 * sizeof(float));
+    EXPECT_EQ(std::memcmp(actual.data(), values.data(), actual.size()), 0);
+    EXPECT_GT(manager->whole_reads.load(), 0);
+}
 
 TEST_F(LegacyIndexLoadTest, SyncTransportAwaitYieldsAndDrainsCancellation) {
     FILE_SLICE_SIZE.store(1024 * 1024);

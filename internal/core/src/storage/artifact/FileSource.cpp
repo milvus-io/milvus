@@ -44,6 +44,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
 
 namespace milvus::storage {
@@ -79,18 +80,6 @@ SplitNumericSuffix(const std::string& name) {
         number = number * 10 + digit;
     }
     return std::make_pair(name.substr(0, pos), number);
-}
-
-milvus::proto::common::LoadPriority
-LoadPriority(const LoadOptions& options) {
-    return milvus::ResolveLoadPriority(options.op_ctx);
-}
-
-ThreadPoolPriority
-PoolPriority(const LoadOptions& options) {
-    return LoadPriority(options) == milvus::proto::common::LoadPriority::HIGH
-               ? ThreadPoolPriority::HIGH
-               : ThreadPoolPriority::LOW;
 }
 
 folly::CancellationToken
@@ -426,7 +415,9 @@ class V1RemoteSource::Impl {
          bool defer_directory = false)
         : context(context),
           remote_paths(std::move(paths)),
-          load_priority(LoadPriority(options)),
+          scheduling_priority(
+              cachinglayer::LoadAdmissionController::ResolvePriority(
+                  options.op_ctx, LoadSchedulingPriority::High)),
           cancellation_token(CancellationToken(options)),
           storage_namespace(storage_namespace),
           layout(layout),
@@ -480,8 +471,10 @@ class V1RemoteSource::Impl {
                 encoded = std::move(*downloaded_meta);
             } else {
                 CheckCancelled("V1/V2 slice-meta download");
-                auto codecs = memory_manager->LoadIndexToMemory(
-                    {meta->second}, load_priority, cancellation_token);
+                auto codecs = folly::coro::blockingWait(
+                    memory_manager->LoadIndexToMemoryAsync({meta->second},
+                                                           scheduling_priority,
+                                                           cancellation_token));
                 CheckCancelled("V1/V2 slice-meta download");
                 auto codec = codecs.find(INDEX_FILE_SLICE_META);
                 if (codec == codecs.end() || codec->second == nullptr) {
@@ -651,7 +644,7 @@ class V1RemoteSource::Impl {
                 co_await InspectLegacyIndexFilesAsync(missing,
                                                       context.chunkManagerPtr,
                                                       context.fs,
-                                                      load_priority,
+                                                      IOPriority(),
                                                       cancellation_token);
             file_infos.insert(infos->begin(), infos->end());
         }
@@ -694,7 +687,7 @@ class V1RemoteSource::Impl {
                                              context.chunkManagerPtr,
                                              context.fs,
                                              target,
-                                             load_priority,
+                                             IOPriority(),
                                              cancellation_token);
         co_return bytes;
     }
@@ -710,7 +703,7 @@ class V1RemoteSource::Impl {
                 } else {
                     auto codecs =
                         co_await memory_manager->LoadIndexToMemoryAsync(
-                            paths, load_priority, cancellation_token);
+                            paths, scheduling_priority, cancellation_token);
                     const auto found = codecs.find(INDEX_FILE_SLICE_META);
                     if (found == codecs.end() || !found->second) {
                         ThrowInfo(FileReadFailed,
@@ -757,13 +750,13 @@ class V1RemoteSource::Impl {
                                                context.chunkManagerPtr,
                                                context.fs,
                                                target,
-                                               load_priority,
+                                               IOPriority(),
                                                cancellation_token);
             file->Commit();
         } catch (...) {
             failure = std::current_exception();
         }
-        co_await RunLocalFileIOAsync([&] { file->Cleanup(); }, load_priority);
+        co_await RunLocalFileIOAsync([&] { file->Cleanup(); }, IOPriority());
         if (failure) {
             std::rethrow_exception(failure);
         }
@@ -801,7 +794,7 @@ class V1RemoteSource::Impl {
                         staged.emplace_back(path);
                     }
                 },
-                load_priority);
+                IOPriority());
             for (size_t i = 0; i < paths.size(); ++i) {
                 std::vector<LegacyIndexFile> files;
                 for (const auto& name : entries[i]) {
@@ -820,11 +813,11 @@ class V1RemoteSource::Impl {
                     ThrowIfCancelled(token, "V1/V2 artifact publication");
                     CommitAll(staged);
                 },
-                load_priority);
+                IOPriority());
         } catch (...) {
             failure = std::current_exception();
         }
-        co_await RunLocalFileIOAsync([&] { staged.clear(); }, load_priority);
+        co_await RunLocalFileIOAsync([&] { staged.clear(); }, IOPriority());
         if (failure) {
             std::rethrow_exception(failure);
         }
@@ -852,7 +845,7 @@ class V1RemoteSource::Impl {
                                                  paths.begin() + begin + count);
             ThrowIfCancelled(token, "V1/V2 artifact download");
             auto codecs = co_await memory_manager->LoadIndexToMemoryAsync(
-                batch, load_priority, token);
+                batch, scheduling_priority, token);
             ThrowIfCancelled(token, "V1/V2 artifact download");
             for (const auto& path : batch) {
                 const auto found = codecs.find(SourceBaseName(path));
@@ -902,12 +895,12 @@ class V1RemoteSource::Impl {
                 auto info = co_await folly::coro::co_withCancellation(
                     folly::CancellationToken{},
                     folly::coro::co_withExecutor(
-                        &ThreadPools::GetExecutor(
-                            milvus::PriorityForLoad(load_priority)),
+                        BindLoadWorker(PriorityForLoad(scheduling_priority),
+                                       scheduling_priority),
                         InspectLegacyIndexFileSyncAsync(context.chunkManagerPtr,
                                                         context.fs,
                                                         path,
-                                                        load_priority,
+                                                        IOPriority(),
                                                         token)));
                 ThrowIfCancelled(token, "V1/V2 inspect");
                 found = file_infos.emplace(path, info).first;
@@ -992,7 +985,13 @@ class V1RemoteSource::Impl {
     FileManagerContext context;
     std::vector<std::string> remote_paths;
     std::vector<std::string> normalized_paths;
-    milvus::proto::common::LoadPriority load_priority;
+    LoadSchedulingPriority scheduling_priority;
+    proto::common::LoadPriority
+    IOPriority() const {
+        return scheduling_priority == LoadSchedulingPriority::Low
+                   ? proto::common::LoadPriority::LOW
+                   : proto::common::LoadPriority::HIGH;
+    }
     folly::CancellationToken cancellation_token;
     ArtifactStorageNamespace storage_namespace;
     V1SourceLayout layout;
@@ -1005,7 +1004,13 @@ class V1RemoteSource::Impl {
 void
 V1RemoteSource::SetLoadContext(proto::common::LoadPriority priority,
                                folly::CancellationToken token) {
-    impl_->load_priority = priority;
+    SetLoadContext(ToLoadSchedulingPriority(priority), std::move(token));
+}
+
+void
+V1RemoteSource::SetLoadContext(LoadSchedulingPriority priority,
+                               folly::CancellationToken token) {
+    impl_->scheduling_priority = priority;
     impl_->cancellation_token = std::move(token);
 }
 
@@ -1091,9 +1096,8 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        FileWriter output(
-            staged.Staging(),
-            io::GetPriorityFromLoadPriority(impl_->load_priority));
+        FileWriter output(staged.Staging(),
+                          io::GetPriorityFromLoadPriority(impl_->IOPriority()));
         co_await impl_->Append(name, output);
         output.Finish();
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
@@ -1117,9 +1121,8 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        FileWriter output(
-            staged.Staging(),
-            io::GetPriorityFromLoadPriority(impl_->load_priority));
+        FileWriter output(staged.Staging(),
+                          io::GetPriorityFromLoadPriority(impl_->IOPriority()));
         for (const auto& name : names) {
             co_await impl_->Append(name, output);
         }
@@ -1163,7 +1166,7 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
             staged.emplace_back(path);
             FileWriter output(
                 staged.back().Staging(),
-                io::GetPriorityFromLoadPriority(impl_->load_priority));
+                io::GetPriorityFromLoadPriority(impl_->IOPriority()));
             co_await impl_->Append(name, output);
             output.Finish();
         }

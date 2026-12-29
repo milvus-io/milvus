@@ -39,8 +39,10 @@ SetSourceContext(OpenedIndexSource& source,
         AssertInfo(legacy->source != nullptr, "Null legacy source");
         if (auto* remote =
                 dynamic_cast<storage::V1RemoteSource*>(legacy->source.get())) {
-            remote->SetLoadContext(ResolveLoadPriority(context),
-                                   std::move(token));
+            remote->SetLoadContext(
+                cachinglayer::LoadAdmissionController::ResolvePriority(
+                    context, LoadSchedulingPriority::High),
+                std::move(token));
         }
     } else {
         auto& packed = std::get<PackedIndexSource>(source);

@@ -569,12 +569,15 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
     if (meta.plaintext_size <= kEntryDownloadRangeSize) {
         auto read =
             folly::via(BindLoadWorker(priority_, admission_priority_), [&] {
+                ThrowIfCancelled(cancellation_token,
+                                 "IndexEntryReader::ReadPlainEntry");
                 return input_->ReadAt(
                     result.data.data(), pm.remote_offset, meta.plaintext_size);
             }).semi();
         const auto n = co_await folly::coro::co_withCancellation(
             folly::CancellationToken{}, std::move(read));
-        CheckCancelled("IndexEntryReader::ReadPlainEntry");
+        ThrowIfCancelled(cancellation_token,
+                         "IndexEntryReader::ReadPlainEntry");
         if (!(n == meta.plaintext_size)) {
             ThrowInfo(ErrorCode::FileReadFailed, "Failed to read entry data");
         }

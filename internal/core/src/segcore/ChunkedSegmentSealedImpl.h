@@ -1084,7 +1084,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     milvus::OpContext*
     PrepareSortedPkColumn(const std::shared_ptr<ChunkStorage>& pk_column,
                           milvus::OpContext* op_ctx,
-                          milvus::OpContext& fallback) const;
+                          std::optional<milvus::OpContext>& fallback) const;
 
     template <typename PK>
     void

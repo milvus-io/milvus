@@ -46,6 +46,7 @@
 #include "storage/FileManager.h"
 #include "storage/LegacyIndexFileIO.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 
@@ -147,6 +148,18 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
     const std::vector<std::string>& files,
     milvus::proto::common::LoadPriority priority,
     folly::CancellationToken token) {
+    return LoadIndexToMemoryAsync(
+        files, ToLoadSchedulingPriority(priority), std::move(token));
+}
+
+folly::coro::Task<std::map<std::string, std::unique_ptr<DataCodec>>>
+MemFileManagerImpl::LoadIndexToMemoryAsync(
+    const std::vector<std::string>& files,
+    LoadSchedulingPriority scheduling_priority,
+    folly::CancellationToken token) {
+    const auto priority = scheduling_priority == LoadSchedulingPriority::Low
+                              ? proto::common::LoadPriority::LOW
+                              : proto::common::LoadPriority::HIGH;
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     token = folly::cancellation_token_merge(token, caller_token);
@@ -155,7 +168,8 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         std::max<size_t>(1,
                          DEFAULT_FIELD_MAX_MEMORY_LIMIT /
                              std::max<int64_t>(1, FILE_SLICE_SIZE.load()));
-    auto& pool = ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
+    auto worker = BindLoadWorker(PriorityForLoad(scheduling_priority),
+                                 scheduling_priority);
     for (size_t begin = 0; begin < files.size();) {
         const auto count = std::min(parallel_degree, files.size() - begin);
         std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>> futures;
@@ -165,7 +179,7 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
             for (size_t i = 0; i < count; ++i) {
                 futures.push_back(
                     folly::coro::co_withExecutor(
-                        &pool,
+                        worker.copy(),
                         ReadLegacyIndexFileAsync(
                             *rcm_, files[begin + i], priority, token))
                         .start());

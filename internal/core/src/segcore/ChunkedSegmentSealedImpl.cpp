@@ -5122,13 +5122,15 @@ milvus::OpContext*
 ChunkedSegmentSealedImpl::PrepareSortedPkColumn(
     const std::shared_ptr<ChunkStorage>& pk_column,
     milvus::OpContext* op_ctx,
-    milvus::OpContext& fallback) const {
+    std::optional<milvus::OpContext>& fallback) const {
     // Lazy metadata and data pins must use the same search context.
     if (!op_ctx) {
-        fallback.runtime_load_priority = LoadSchedulingPriority::High;
-        op_ctx = &fallback;
+        op_ctx = &fallback.emplace();
+        op_ctx->runtime_load_priority = LoadSchedulingPriority::High;
     }
-    CheckCancellation(op_ctx, id_, "sorted primary key lookup");
+    if (op_ctx->cancellation_token.isCancellationRequested()) {
+        CheckCancellation(op_ctx, id_, "sorted primary key lookup");
+    }
     pk_column->Prepare(op_ctx);
     return op_ctx;
 }
@@ -5222,7 +5224,7 @@ ChunkedSegmentSealedImpl::search_pks(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
-    milvus::OpContext fallback;
+    std::optional<milvus::OpContext> fallback;
     op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
@@ -5695,7 +5697,7 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
-    milvus::OpContext fallback;
+    std::optional<milvus::OpContext> fallback;
     op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
@@ -5815,7 +5817,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
-    milvus::OpContext fallback;
+    std::optional<milvus::OpContext> fallback;
     op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
