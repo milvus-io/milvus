@@ -327,6 +327,10 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 // GetCompactionState called by DataCoord return status of all compaction plans
 // Deprecated after v2.6.0
 func (node *DataNode) GetCompactionState(ctx context.Context, req *datapb.CompactionStateRequest) (*datapb.CompactionStateResponse, error) {
+	return node.getCompactionState(ctx, req.GetPlanID(), false)
+}
+
+func (node *DataNode) getCompactionState(ctx context.Context, planID int64, omitManifestBinlogs bool) (*datapb.CompactionStateResponse, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		mlog.Warn(ctx, "DataNode.GetCompactionState failed", mlog.Int64("nodeId", node.GetNodeID()), mlog.Err(err))
 		return &datapb.CompactionStateResponse{
@@ -334,7 +338,7 @@ func (node *DataNode) GetCompactionState(ctx context.Context, req *datapb.Compac
 		}, nil
 	}
 
-	results := node.compactionExecutor.GetResults(req.GetPlanID())
+	results := compactor.ResultsForPoll(node.compactionExecutor, planID, omitManifestBinlogs)
 	return &datapb.CompactionStateResponse{
 		Status:  merr.Success(),
 		Results: results,
@@ -545,6 +549,10 @@ func (node *DataNode) QueryPreImportV3(ctx context.Context, req *datapb.QueryPre
 }
 
 func (node *DataNode) QueryImport(ctx context.Context, req *datapb.QueryImportRequest) (*datapb.QueryImportResponse, error) {
+	return node.queryImport(ctx, req, false)
+}
+
+func (node *DataNode) queryImport(ctx context.Context, req *datapb.QueryImportRequest, omitManifestBinlogs bool) (*datapb.QueryImportResponse, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &datapb.QueryImportResponse{Status: merr.Status(err)}, nil
 	}
@@ -567,6 +575,13 @@ func (node *DataNode) QueryImport(ctx context.Context, req *datapb.QueryImportRe
 	segmentsInfo := task.(interface {
 		GetSegmentsInfo() []*datapb.ImportSegmentInfo
 	}).GetSegmentsInfo()
+	if legacy, ok := task.(*importv2.ImportTask); ok && !omitManifestBinlogs && task.GetState() == datapb.ImportTaskStateV2_Completed {
+		var err error
+		segmentsInfo, err = legacy.LegacySegmentsInfo()
+		if err != nil {
+			return &datapb.QueryImportResponse{Status: merr.Status(err)}, nil
+		}
+	}
 	logFields := []mlog.Field{
 		mlog.Int64("taskID", task.GetTaskID()),
 		mlog.Int64("jobID", task.GetJobID()),
@@ -1100,7 +1115,7 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		resProperties.AppendReason(resp.GetReason())
 		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.Import:
-		resp, err := node.QueryImport(ctx, &datapb.QueryImportRequest{ClusterID: clusterID, TaskID: taskID})
+		resp, err := node.queryImport(ctx, &datapb.QueryImportRequest{ClusterID: clusterID, TaskID: taskID}, reqProperties[taskcommon.OmitManifestBinlogsKey] == "true")
 		if err != nil {
 			return nil, err
 		}
@@ -1113,7 +1128,7 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 	case taskcommon.ImportV3:
 		return node.queryImportV3WorkerTask(ctx, taskID, reqProperties.GetTaskVersion(), taskcommon.ImportV3)
 	case taskcommon.Compaction:
-		resp, err := node.GetCompactionState(ctx, &datapb.CompactionStateRequest{PlanID: taskID})
+		resp, err := node.getCompactionState(ctx, taskID, reqProperties[taskcommon.OmitManifestBinlogsKey] == "true")
 		if err != nil {
 			return nil, err
 		}

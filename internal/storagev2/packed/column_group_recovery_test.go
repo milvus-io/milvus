@@ -78,6 +78,28 @@ func TestRestoreColumnGroupsFromManifest(t *testing.T) {
 	reloaded := &datapb.SegmentInfo{}
 	require.NoError(t, proto.Unmarshal(encoded, reloaded))
 	require.Empty(t, reloaded.GetBinlogs())
+	paths, err := ManifestInsertPaths(t.Context(), manifest, reloaded.GetStats(), config)
+	require.NoError(t, err)
+	require.Len(t, paths, 2)
+	for i, groupID := range []int64{7, 101} {
+		require.Equal(t, groupID, paths[i].GetFieldID())
+		require.Len(t, paths[i].GetBinlogs(), 1)
+		require.FileExists(t, paths[i].GetBinlogs()[0].GetLogPath())
+	}
+
+	// An unmeasured backfill added group 101. A read-only lookup still
+	// lists every physical field, while a writer cannot guess the split.
+	legacy := proto.CloneOf(reloaded.GetStats())
+	legacy.LoadResource.ColumnGroups = legacy.LoadResource.ColumnGroups[1:]
+	listing, err := ManifestInsertPaths(t.Context(), manifest, legacy, config)
+	require.NoError(t, err)
+	require.Len(t, listing, 3)
+	for i, id := range []int64{100, 102, 101} {
+		require.Equal(t, id, listing[i].GetFieldID())
+		require.Equal(t, paths[i/2].Binlogs[0].GetLogPath(), listing[i].Binlogs[0].GetLogPath())
+	}
+	_, err = RestoreColumnGroupsFromManifest(t.Context(), manifest, legacy, config)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 
 	params := paramtable.Get()
 	oldFormat := params.DataNodeCfg.StorageFormat.GetValue()

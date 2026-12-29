@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/blang/semver/v4"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -68,12 +70,14 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
@@ -178,10 +182,11 @@ type Server struct {
 	pkIndexCompensateCh chan UniqueID
 	factory             dependency.Factory
 
-	session          sessionutil.SessionInterface
-	icSession        sessionutil.SessionInterface
-	dnSessionWatcher sessionutil.SessionWatcher
-	qnSessionWatcher sessionutil.SessionWatcher
+	session               sessionutil.SessionInterface
+	icSession             sessionutil.SessionInterface
+	dnSessionWatcher      sessionutil.SessionWatcher
+	qnSessionWatcher      sessionutil.SessionWatcher
+	legacyCompactionNodes typeutil.ConcurrentSet[int64]
 
 	enableActiveStandBy bool
 	activateFunc        func() error
@@ -582,9 +587,49 @@ func (s *Server) initCluster() error {
 		s.nodeManager = session.NewNodeManager(s.dataNodeCreator)
 	}
 	if s.cluster2 == nil {
-		s.cluster2 = session.NewCluster(s.nodeManager, session.WithCollectionLabels(s.collectionLabelsForTask))
+		s.cluster2 = session.NewCluster(s.nodeManager, session.WithCollectionLabels(s.collectionLabelsForTask),
+			session.WithCompactionPlanAdapter(s.compactionPlanForNode))
 	}
 	return nil
+}
+
+// Only the 3.0.0 release rejects manifest-only inputs. In particular, the
+// development version 3.0.0-beta already reads them without this precheck.
+func (s *Server) updateCompactionNode(ss *sessionutil.Session) {
+	if ss.Version.EQ(semver.Version{Major: 3}) {
+		s.legacyCompactionNodes.Insert(ss.ServerID)
+	} else {
+		s.legacyCompactionNodes.Remove(ss.ServerID)
+	}
+}
+
+// The 3.0.0 mix and clustering workers check for insert logs before opening
+// the manifest. One summary satisfies that check and sizes the mix writer.
+// A retry can go to a different worker, so keep the original plan intact.
+func (s *Server) compactionPlanForNode(nodeID int64, plan *datapb.CompactionPlan) *datapb.CompactionPlan {
+	if !s.legacyCompactionNodes.Contain(nodeID) || s.metaStore == nil ||
+		(plan.GetType() != datapb.CompactionType_MixCompaction && plan.GetType() != datapb.CompactionType_ClusteringCompaction) {
+		return plan
+	}
+	out := plan
+	for i, input := range plan.GetSegmentBinlogs() {
+		if len(input.GetFieldBinlogs()) != 0 || input.GetStorageVersion() != storage.StorageV3 ||
+			!storagev2.HasCommittedManifestPath(input.GetManifest()) {
+			continue
+		}
+		seg, ok := s.metaStore.GetSegment(input.GetSegmentID())
+		if !ok {
+			continue
+		}
+		if out == plan {
+			out = shallowcopy.Message(plan)
+			out.SegmentBinlogs = slices.Clone(plan.GetSegmentBinlogs())
+		}
+		hint := &datapb.Binlog{EntriesNum: seg.GetNumOfRows(), MemorySize: seg.GetStats().GetInsertBinlogSize()}
+		out.SegmentBinlogs[i] = shallowcopy.Message(input)
+		out.SegmentBinlogs[i].FieldBinlogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{hint}}}
+	}
+	return out
 }
 
 // collectionLabelsForTask names a task's collection from the local collection
@@ -685,6 +730,11 @@ func (s *Server) initServiceDiscovery() error {
 	mlog.Info(s.ctx, "DataCoord success to get DataNode sessions", mlog.Any("sessions", sessions))
 
 	if Params.DataCoordCfg.BindIndexNodeMode.GetAsBool() {
+		for _, ss := range sessions {
+			if ss.ServerID == Params.DataCoordCfg.IndexNodeID.GetAsInt64() {
+				s.updateCompactionNode(ss)
+			}
+		}
 		mlog.Info(s.ctx, "initServiceDiscovery adding datanode with bind mode",
 			mlog.FieldNodeID(Params.DataCoordCfg.IndexNodeID.GetAsInt64()),
 			mlog.String("address", Params.DataCoordCfg.IndexNodeAddress.GetValue()))
@@ -730,7 +780,10 @@ func (s *Server) rewatchDataNodes(sessions map[string]*sessionutil.Session) erro
 		s.indexEngineVersionManager = index.NewIndexEngineVersionManager()
 	}
 	datanodes := make([]*session.NodeInfo, 0, len(sessions))
+	stale := typeutil.NewUniqueSet(s.legacyCompactionNodes.Collect()...)
 	for _, ss := range sessions {
+		s.updateCompactionNode(ss)
+		stale.Remove(ss.ServerID)
 		info := &session.NodeInfo{
 			NodeID:  ss.ServerID,
 			Address: ss.Address,
@@ -743,6 +796,7 @@ func (s *Server) rewatchDataNodes(sessions map[string]*sessionutil.Session) erro
 		mlog.Warn(s.ctx, "DataCoord failed to add datanode", mlog.Err(err))
 		return err
 	}
+	s.legacyCompactionNodes.Remove(stale.Collect()...)
 	return nil
 }
 
@@ -1344,8 +1398,10 @@ func (s *Server) handleSessionEvent(ctx context.Context, role string, event *ses
 					mlog.String("event type", event.EventType.String()))
 				return nil
 			}
+			s.updateCompactionNode(event.Session)
 			err := s.nodeManager.AddNode(event.Session.ServerID, event.Session.Address)
 			if err != nil {
+				s.legacyCompactionNodes.Remove(event.Session.ServerID)
 				return err
 			}
 
@@ -1366,7 +1422,9 @@ func (s *Server) handleSessionEvent(ctx context.Context, role string, event *ses
 				return nil
 			}
 			s.nodeManager.RemoveNode(event.Session.ServerID)
+			s.legacyCompactionNodes.Remove(event.Session.ServerID)
 		case sessionutil.SessionUpdateEvent:
+			s.updateCompactionNode(event.Session)
 			mlog.Info(ctx, "received datanode SessionUpdateEvent",
 				mlog.String("address", info.Address),
 				mlog.Int64("serverID", info.Version))

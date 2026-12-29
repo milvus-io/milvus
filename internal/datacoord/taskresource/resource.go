@@ -553,16 +553,23 @@ func StatsInputSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchem
 		input = meta.SaturatingAdd(input, min(group.input, groupSize))
 		readBasis = meta.SaturatingAdd(readBasis, min(group.read, groupSize))
 	}
-	for _, group := range segment.GetBinlogs() {
-		var groupSize int64
-		for _, binlog := range group.GetBinlogs() {
-			groupSize = meta.SaturatingAdd(groupSize, binlog.GetMemorySize())
+	if meta.SupportsFieldProjection(segment) {
+		// Sum equivalent groups across flushes before applying any cap.
+		// Partial overlaps retain the per-field estimates below.
+		meta.ForEachProjectedColumnGroup(segment, func(fields []int64, size int64) {
+			chargeGroup(fields[0], fields[1:], size)
+		})
+	} else {
+		for _, group := range segment.GetBinlogs() {
+			var groupSize int64
+			for _, binlog := range group.GetBinlogs() {
+				groupSize = meta.SaturatingAdd(groupSize, binlog.GetMemorySize())
+			}
+			chargeGroup(group.GetFieldID(), group.GetChildFields(), groupSize)
 		}
-		chargeGroup(group.GetFieldID(), group.GetChildFields(), groupSize)
-	}
-	// Manifest segments retain group statistics across coordinator restarts.
-	for _, group := range segment.EnsureStats().GetLoadResource().GetColumnGroups() {
-		chargeGroup(group.GetGroupId(), group.GetFieldIds(), group.GetMemorySize())
+		for _, group := range segment.GetStats().GetLoadResource().GetColumnGroups() {
+			chargeGroup(group.GetGroupId(), group.GetFieldIds(), group.GetMemorySize())
+		}
 	}
 	for _, size := range remaining {
 		input = meta.SaturatingAdd(input, size.input)

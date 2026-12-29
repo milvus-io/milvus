@@ -300,12 +300,17 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 		totalRows := int64(0)
 		job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
 		for _, info := range resp.GetImportSegmentsInfo() {
-			// try to parse path and fill logID
-			err = binlog.CompressBinLogs(info.GetBinlogs(), info.GetDeltalogs(), info.GetStatslogs(), info.GetBm25Logs())
-			if err != nil {
-				mlog.Warn(context.TODO(), "fail to CompressBinLogs for import binlogs",
-					WrapTaskLog(t, mlog.FieldSegmentID(info.GetSegmentID()), mlog.Err(err))...)
-				return
+			ops := []meta.UpdateOperator{acceptImportSegmentOperator(info.GetSegmentID())}
+			// Avoid reconstructing Statistics and writing a file increment
+			// for an import fully described by its committed snapshot.
+			if !storage.CanUseManifestImport(info) || importutilv2.IsL0Import(job.GetOptions()) {
+				err = binlog.CompressBinLogs(info.GetBinlogs(), info.GetDeltalogs(), info.GetStatslogs(), info.GetBm25Logs())
+				if err != nil {
+					mlog.Warn(context.TODO(), "fail to CompressBinLogs for import binlogs",
+						WrapTaskLog(t, mlog.FieldSegmentID(info.GetSegmentID()), mlog.Err(err))...)
+					return
+				}
+				ops = append(ops, meta.UpdateBinlogsOperator(info.GetSegmentID(), info.GetBinlogs(), info.GetStatslogs(), info.GetDeltalogs(), info.GetBm25Logs()))
 			}
 
 			// Extract actual timestamps for segment positions. Prefer the
@@ -327,16 +332,12 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				maxTs = importStats.GetTimestampTo()
 			}
 
-			opAccept := acceptImportSegmentOperator(info.GetSegmentID())
-			opBinlog := meta.UpdateBinlogsOperator(info.GetSegmentID(), info.GetBinlogs(), info.GetStatslogs(), info.GetDeltalogs(), info.GetBm25Logs())
-			opManifest := meta.UpdateManifest(info.GetSegmentID(), info.GetManifestPath())
-			opState := meta.UpdateStatusOperator(info.GetSegmentID(), commonpb.SegmentState_Flushed)
-			opPosition := meta.UpdateImportSegmentPosition(info.GetSegmentID(), minTs, maxTs)
-			// Persist the producer-built Statistics wholesale (chained after
-			// UpdateBinlogsOperator so it wins over the array-derived value);
-			// when nil it array-derives from the arrays just set above.
-			opStats := meta.UpdateSegmentStats(info.GetSegmentID(), info.GetStats())
-			err = t.meta.UpdateSegmentsInfo(context.TODO(), opAccept, opBinlog, opManifest, opState, opPosition, opStats)
+			ops = append(ops,
+				meta.UpdateManifest(info.GetSegmentID(), info.GetManifestPath()),
+				meta.UpdateStatusOperator(info.GetSegmentID(), commonpb.SegmentState_Flushed),
+				meta.UpdateImportSegmentPosition(info.GetSegmentID(), minTs, maxTs),
+				meta.UpdateSegmentStats(info.GetSegmentID(), info.GetStats()))
+			err = t.meta.UpdateSegmentsInfo(context.TODO(), ops...)
 			if err != nil {
 				updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(), UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error()))
 				if updateErr != nil {

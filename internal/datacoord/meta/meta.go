@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -1574,22 +1575,10 @@ func UpdateSegmentColumnGroupsOperator(segmentID int64, groups map[int64]*datapb
 	}
 }
 
-// UpdateBumpSchemaVersionMaterializationOperator applies the catalog half of an
-// in-place schema-bump materialization to a segment clone. It is the operator
-// counterpart of the pre-CommitSegmentManifest completeBumpSchemaVersionCompactionMutation
-// in-place branch, minus the manifest CAS and pointer write, which
-// CommitSegmentManifest now owns. It:
-//   - upserts the freshly written column groups onto SegmentInfo.Binlogs
-//     (mergeSegmentColumnGroups, idempotent by FieldID) so the materialized
-//     field becomes indexable — this is load-bearing, see buildNewInsertLogsV3;
-//   - advances the schema version (never regresses it);
-//   - folds the reported footprint INCREMENT into Stats.
-//
-// It must NOT set ManifestPath: CommitSegmentManifest sets it from the revision
-// it commits. Replay idempotency is enforced by the caller
-// (commitBumpV3Materialization short-circuits once the persisted schema version
-// has reached the target), and the column-group merge is itself idempotent by
-// FieldID, so this operator is a straight apply.
+// UpdateBumpSchemaVersionMaterializationOperator adds column statistics
+// under the manifest lock. The caller fences replay by schema version and
+// publishes the new revision with this update. Older workers also return
+// InsertLogs, which can supply a missing group projection.
 func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *schemapb.CollectionSchema, result *datapb.CompactionSegment) UpdateOperator {
 	newSchemaVersion := schema.GetVersion()
 	return func(modPack *UpdateSegmentPack) bool {
@@ -1601,7 +1590,7 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		before := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
 
 		if newGroups := result.GetInsertLogs(); len(newGroups) > 0 {
-			merged, droppedFieldIDs := mergeSegmentColumnGroups(segment.Binlogs,
+			merged, droppedFieldIDs := mergeSegmentColumnGroups(materializationGroups(segment),
 				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 			segment.Binlogs = merged
 			if len(droppedFieldIDs) > 0 {
@@ -1612,6 +1601,21 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 				modPack.err = merr.WrapErrServiceInternalMsg("schema bump materialization dropped column groups %v for segment %d", droppedFieldIDs, segmentID)
 				return false
 			}
+		} else if len(result.GetManifestDelta().GetColumnGroups()) > 0 {
+			// Reject an additive result that claims fields already present on
+			// the segment, even after recovery has discarded all file arrays.
+			existing := typeutil.NewSet[int64]()
+			for _, group := range segment.GetStats().GetLoadResource().GetColumnGroups() {
+				existing.Insert(group.GetFieldIds()...)
+			}
+			for _, group := range result.GetStats().GetLoadResource().GetColumnGroups() {
+				for _, field := range group.GetFieldIds() {
+					if existing.Contain(field) {
+						return modPack.Fail(merr.WrapErrDataIntegrityMsg("schema materialization repeats field %d for segment %d", field, segmentID))
+					}
+					existing.Insert(field)
+				}
+			}
 		}
 
 		if newSchemaVersion > segment.GetSchemaVersion() {
@@ -1621,9 +1625,8 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result, schema)
 		bindFieldLogicalSizes(segment.SegmentInfo)
 
-		// Bump DataVersion so querynodes with the segment loaded Reopen and pick
-		// up the new column group. Materialization always changes Binlogs, so this
-		// fires; guard on equality anyway to stay a no-op on an empty apply.
+		// Reopen loaded segments after the layout changes. An empty apply
+		// does not advance DataVersion.
 		if !proto.Equal(before, segment.SegmentInfo) {
 			segment.DataVersion++
 		}
@@ -1851,6 +1854,7 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)
 		// This external V3 pointer advance contains no changed-column list.
 		ClearFieldLogicalSizes(segment.SegmentInfo)
+		markSegmentFormatsUnknown(segment)
 		return true
 	}
 }
@@ -2604,14 +2608,24 @@ func GetMaxPosition(positions []*msgpb.MsgPosition) *msgpb.MsgPosition {
 	return maxPos
 }
 
-// recalculateSegmentPosition recalculates StartPosition and DmlPosition from
-// actual binlog timestamps on the compaction result segment. This makes compaction
-// self-healing: wrong positions from import or prior compaction are corrected.
-// Also fixes the DmlPosition bug where getMinPosition was used instead of max.
-// Falls back to the provided fallback positions if binlog timestamps are unavailable
-// (e.g., legacy segments without TimestampFrom/TimestampTo populated).
-func RecalculateSegmentPosition(binlogs []*datapb.FieldBinlog, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (startPos, dmlPos *msgpb.MsgPosition) {
-	stats := storage.BuildStatsFromFieldBinlogs(binlogs, nil, nil, nil)
+// A committed V3 output's statistics cover all emitted rows after import
+// timestamp normalization. An attached file list may describe just one
+// batch. Only derive the range from logs when the summary is unavailable.
+func compactionOutputPositions(output *datapb.CompactionSegment, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
+	stats := output.GetStats()
+	if output.GetStorageVersion() == storage.StorageV3 && stats.GetTimestampFrom() > 0 &&
+		stats.GetTimestampTo() >= stats.GetTimestampFrom() && storagev2.HasCommittedManifestPath(output.GetManifest()) {
+		return positionsFromStats(stats, channel, fallbackStart, fallbackDml)
+	}
+	return RecalculateSegmentPosition(output.GetInsertLogs(), channel, fallbackStart, fallbackDml)
+}
+
+// RecalculateSegmentPosition uses output logs to correct stale input positions.
+func RecalculateSegmentPosition(binlogs []*datapb.FieldBinlog, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
+	return positionsFromStats(storage.BuildStatsFromFieldBinlogs(binlogs, nil, nil, nil), channel, fallbackStart, fallbackDml)
+}
+
+func positionsFromStats(stats *datapb.Statistics, channel string, fallbackStart, fallbackDml *msgpb.MsgPosition) (*msgpb.MsgPosition, *msgpb.MsgPosition) {
 	minTs, maxTs := stats.GetTimestampFrom(), stats.GetTimestampTo()
 	if minTs > 0 && maxTs > 0 {
 		return &msgpb.MsgPosition{ChannelName: channel, Timestamp: minTs},
@@ -2734,7 +2748,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
 		}
-		startPos, dmlPos := RecalculateSegmentPosition(seg.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
+		startPos, dmlPos := compactionOutputPositions(seg, t.GetChannel(), fallbackStart, fallbackDml)
 		segmentInfo := &datapb.SegmentInfo{
 			ID:                          seg.GetSegmentID(),
 			CollectionID:                compactFromSegInfos[0].CollectionID,
@@ -2843,7 +2857,7 @@ func (m *Meta) completeMixCompactionMutation(
 
 	compactToSegments := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
-		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
+		startPos, dmlPos := compactionOutputPositions(compactToSegment, t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
 			CollectionID:                compactFromSegInfos[0].CollectionID,
@@ -3374,10 +3388,10 @@ func (m *Meta) CompleteSortCompactionMutation(
 
 	// Compaction normalizes import segments: row timestamps in the output
 	// binlogs are already rewritten to commit_ts by the compactor, so
-	// recalculateSegmentPosition picks up commit_ts from output binlogs.
+	// compactionOutputPositions picks up commit_ts from the output.
 	// The fallback is also normalized to commit_ts for safety.
 	commitTs := oldSegment.GetCommitTimestamp()
-	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(),
+	startPos, dmlPos := compactionOutputPositions(resultSegment, oldSegment.GetInsertChannel(),
 		normalizePositionTimestamp(oldSegment.GetStartPosition(), commitTs),
 		normalizePositionTimestamp(oldSegment.GetDmlPosition(), commitTs))
 
@@ -3558,26 +3572,11 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	// Clone the segment for update
 	cloned := oldSegment.Clone()
 
-	// SegmentInfo.Binlogs is where a field's data becomes visible: this array's
-	// ChildFields carry the real field IDs of a StorageV2/V3 column group, and a
-	// function-output field with no data here has nothing to index.
-	// Materialization exists precisely to make such a field indexable, and
-	// compaction_task_bump_schema_version enqueues the segment for index
-	// building right after this mutation — so the column groups this run wrote
-	// must land here, or the index on the materialized field is never built.
-	//
-	// This is an upsert, not an assignment: the compactor ships only the groups
-	// it just wrote, so overwriting would drop the segment's other groups. Same
-	// semantics as the backfill path's UpdateSegmentColumnGroupsOperator, shared
-	// through mergeSegmentColumnGroups. The merge is idempotent (groups are
-	// upserted by FieldID and the result is FieldID-sorted), so unlike the
-	// additive Stats increment below it needs no manifest gate: re-applying a
-	// replayed result cannot double-count. Index eligibility is gated by the
-	// schema-version update below, while Binlogs retains the materialized column
-	// group metadata on the live SegmentInfo.
+	// Rebuilding just the delta on replay would incorrectly advance
+	// DataVersion after cache pruning or a DataCoord restart.
 	var droppedBinlogFieldIDs []int64
-	if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
-		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(cloned.GetBinlogs(),
+	if newGroups := resultSegment.GetInsertLogs(); !replay && len(newGroups) > 0 {
+		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(materializationGroups(cloned),
 			lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 	}
 
@@ -3661,7 +3660,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	dropped.Compacted = true
 	UpdateSegState(dropped, commonpb.SegmentState_Dropped)
 
-	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())
+	startPos, dmlPos := compactionOutputPositions(resultSegment, oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())
 	segmentInfo := &datapb.SegmentInfo{
 		ID:                          resultSegment.GetSegmentID(),
 		CollectionID:                oldSegment.GetCollectionID(),

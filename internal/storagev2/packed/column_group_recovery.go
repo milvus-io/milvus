@@ -33,12 +33,48 @@ import (
 // File-name prefixes are writer-local ordinals, not logical column-group IDs.
 // Columns are left unset: the caller maps field IDs using its selected schema.
 func RestoreColumnGroupsFromManifest(ctx context.Context, manifestPath string, stats *datapb.Statistics, config *indexpb.StorageConfig) ([]storagecommon.ColumnGroup, error) {
-	if err := ctx.Err(); err != nil {
+	layout, _, err := readManifestLayout(ctx, manifestPath, config)
+	if err != nil {
 		return nil, err
+	}
+	return storagecommon.RestoreColumnGroupLayout(layout, stats.GetLoadResource().GetColumnGroups())
+}
+
+// ManifestInsertPaths materializes file names only for callers of the legacy
+// path-list API. Recover logical group IDs and file paths from one pinned read.
+func ManifestInsertPaths(ctx context.Context, manifestPath string, stats *datapb.Statistics, config *indexpb.StorageConfig) ([]*datapb.FieldBinlog, error) {
+	layout, groups, err := readManifestLayout(ctx, manifestPath, config)
+	if err != nil {
+		return nil, err
+	}
+	// Older backfills could add or replace columns without updating the
+	// logical layout. A path lookup can use the actual field IDs in that
+	// case. A writer must still require an exact match before appending.
+	logical, layoutErr := storagecommon.RestoreColumnGroupLayout(layout, stats.GetLoadResource().GetColumnGroups())
+	result := make([]*datapb.FieldBinlog, 0, len(groups))
+	for i, group := range groups {
+		ids := layout[i].Fields
+		if layoutErr == nil {
+			ids = []int64{logical[i].GroupID}
+		}
+		for _, id := range ids {
+			field := &datapb.FieldBinlog{FieldID: id}
+			for _, fragment := range group.Fragments {
+				field.Binlogs = append(field.Binlogs, &datapb.Binlog{LogPath: fragment.FilePath})
+			}
+			result = append(result, field)
+		}
+	}
+	return result, nil
+}
+
+func readManifestLayout(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) ([]storagecommon.ColumnGroup, []manifestColumnGroup, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	base, version, err := UnmarshalManifestPath(manifestPath)
 	if err != nil || base == "" || version <= ManifestEarliest {
-		return nil, merr.WrapErrDataIntegrityMsg("invalid committed manifest path %q", manifestPath)
+		return nil, nil, merr.WrapErrDataIntegrityMsg("invalid committed manifest path %q", manifestPath)
 	}
 	if config == nil {
 		config = CreateStorageConfig()
@@ -48,12 +84,12 @@ func RestoreColumnGroupsFromManifest(ctx context.Context, manifestPath string, s
 		// The FFI markers have no wire code of their own. Keep their identity
 		// for retry classification while giving them the storage wire code.
 		if errors.Is(err, ErrLoonTransient) || errors.Is(err, ErrLoonPermanent) {
-			return nil, merr.WrapErrStorage(err, "read column-group layout")
+			return nil, nil, merr.WrapErrStorage(err, "read column-group layout")
 		}
-		return nil, merr.Wrap(err, "read column-group layout")
+		return nil, nil, merr.Wrap(err, "read column-group layout")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	layout := make([]storagecommon.ColumnGroup, 0, len(groups))
 	for _, group := range groups {
@@ -61,11 +97,11 @@ func RestoreColumnGroupsFromManifest(ctx context.Context, manifestPath string, s
 		for i, column := range group.Columns {
 			field, err := strconv.ParseInt(column, 10, 64)
 			if err != nil || field < 0 {
-				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest field ID %q", column)
+				return nil, nil, merr.WrapErrDataIntegrityMsg("invalid manifest field ID %q", column)
 			}
 			fields[i] = field
 		}
 		layout = append(layout, storagecommon.ColumnGroup{Fields: fields, Format: group.Format})
 	}
-	return storagecommon.RestoreColumnGroupLayout(layout, stats.GetLoadResource().GetColumnGroups())
+	return layout, groups, nil
 }

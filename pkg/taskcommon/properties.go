@@ -43,6 +43,10 @@ const (
 	DatabaseIDKey     = "database_id"
 	DatabaseNameKey   = "database_name"
 
+	// A coordinator can change while a compaction or import is in flight.
+	// Negotiate manifest-only results with each poller.
+	OmitManifestBinlogsKey = "omit_manifest_binlogs"
+
 	// result
 	StateKey      = "task_state"
 	ReasonKey     = "task_reason"

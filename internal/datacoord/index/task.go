@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -477,6 +479,11 @@ func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.F
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
 	if !exists {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
+			// Older manifests can have group membership without null counts.
+			// A missing count alone cannot establish that all rows are null.
+			if manifestContainsField(segment.SegmentInfo, field.GetFieldID()) {
+				return rows, false
+			}
 			return 0, false
 		}
 		return rows, true
@@ -564,10 +571,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 						mlog.Int32("collectionSchemaVersion", collectionInfo.Schema.GetVersion()))
 				}
 				if estimate.manifestBacked {
-					// Recovered StorageV3 segment: the element count can't be derived
-					// from the empty in-memory binlog arrays. Skip the element-count
-					// threshold so DataCoord doesn't fake-finish/block a build that the
-					// manifest-aware worker can complete.
+					// Skip only the unknown element threshold for a legacy manifest.
 					skipVectorArrayThreshold = true
 					log.Info(ctx, "vector array element count unknown for manifest-backed segment, skipping element-count threshold",
 						mlog.FieldFieldID(f.GetFieldID()),
@@ -702,30 +706,32 @@ func isEmbeddingListMetric(indexParams []*commonpb.KeyValuePair) bool {
 	}
 }
 
-// exactVectorArrayValidElementCount returns the valid element count of an
-// element-nullable VectorArray field recorded in the segment Statistics. The
-// byte-size estimate counts the offset/validity overhead of null elements as
-// vectors, so the recorded count replaces it whenever it exists. Segments
-// written before the count was recorded have no entry and keep the estimate.
+// A V3 manifest segment uses recorded element counts regardless of nullability.
+// On older layouts only nullable elements need an override to the byte estimate,
+// which includes offset and validity overhead for null elements.
 func exactVectorArrayValidElementCount(segment *meta.SegmentInfo, field *schemapb.FieldSchema) (int64, bool) {
-	if segment == nil || !typeutil.IsVectorArrayType(field.GetDataType()) || !field.GetElementNullable() {
+	if segment == nil || !typeutil.IsVectorArrayType(field.GetDataType()) ||
+		(!field.GetElementNullable() && segment.GetManifestPath() == "") {
 		return 0, false
 	}
 	count, ok := segment.EnsureStats().GetValidElementCounts()[field.GetFieldID()]
-	return count, ok
+	return count, ok && count >= 0
 }
 
 type vectorArrayElementCountEstimate struct {
 	vectorCount        int64
 	emptyOnStaleSchema bool
-	// manifestBacked is set for a recovered StorageV3 segment whose in-memory
-	// binlog arrays are empty: the element count can't be derived here, but the
-	// manifest-aware worker build can, so the pre-check must not fail or
-	// fake-finish — it lets the build proceed.
+	// No reliable element count is available locally. The worker can still
+	// read the field from the manifest.
 	manifestBacked bool
 }
 
 func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) (vectorArrayElementCountEstimate, error) {
+	// A surviving array can describe just one flush. Without an exact count
+	// a manifest-aware worker must decide the threshold from the full field.
+	if canBuildIndexFromManifest(segment, schema, field.GetFieldID(), nil) {
+		return vectorArrayElementCountEstimate{manifestBacked: true}, nil
+	}
 	count, err := estimateVectorArrayElementCount(segment, field)
 	if err == nil {
 		return vectorArrayElementCountEstimate{vectorCount: count}, nil
@@ -736,10 +742,8 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 		return vectorArrayElementCountEstimate{emptyOnStaleSchema: true}, nil
 	}
 	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
-		// A recovered StorageV3 segment reloads with empty in-memory binlog arrays
-		// (per-field KVs are not persisted), so the element count is unknowable
-		// here — but the manifest is authoritative and the worker build reads it.
-		// Don't fail the pre-check; let the manifest-aware build proceed.
+		// Group sizes can include other columns or compressed bytes. They do
+		// not establish a VectorArray element count for a legacy manifest.
 		return vectorArrayElementCountEstimate{manifestBacked: true}, nil
 	}
 	return vectorArrayElementCountEstimate{}, err
@@ -788,13 +792,57 @@ func estimateVectorArrayElementCount(segment *datapb.SegmentInfo, field *schemap
 	return totalPayloadBytes / elementSize, nil
 }
 
+// A schema change may be unrelated to this field. Without the file list,
+// use the statistics retained across coordinator restarts to detect it.
+func manifestContainsField(segment *datapb.SegmentInfo, fieldID int64) bool {
+	if segment.GetManifestPath() == "" {
+		return false
+	}
+	stats := segment.GetStats()
+	if _, ok := stats.GetNullCounts()[fieldID]; ok {
+		return true
+	}
+	if _, ok := stats.GetValidElementCounts()[fieldID]; ok {
+		return true
+	}
+	return hasIndexColumnGroup(stats, fieldID)
+}
+
+func hasIndexColumnGroup(stats *datapb.Statistics, fieldID int64) bool {
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		fields := group.GetFieldIds()
+		if (len(fields) == 0 && group.GetGroupId() == fieldID) || slices.Contains(fields, fieldID) {
+			return true
+		}
+	}
+	return false
+}
+
+// A legacy writer may have added a column without updating the statistics.
+// Keep the file list if any requested field lacks a group in this revision.
+func canBuildIndexFromManifest(segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, fieldID int64, optional []*indexpb.OptionalFieldInfo) bool {
+	stats := segment.GetStats()
+	if segment.GetStorageVersion() != storage.StorageV3 || segment.GetIsImporting() ||
+		segment.GetLastExternalRefreshJobId() != 0 || typeutil.IsExternalCollection(schema) ||
+		stats.GetInsertBinlogCount() <= 0 || !hasIndexColumnGroup(stats, fieldID) ||
+		!storagev2.HasCommittedManifestPath(segment.GetManifestPath()) {
+		return false
+	}
+	for _, opt := range optional {
+		if !hasIndexColumnGroup(stats, opt.GetFieldID()) {
+			return false
+		}
+	}
+	return true
+}
+
 func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
 	if !errors.Is(err, errVectorArrayFieldBinlogNotFound) || segment == nil || schema == nil || field == nil || segment.GetSchemaVersion() >= schema.GetVersion() {
 		return false
 	}
 	// External Struct bindings can be refreshed in place, and V3 recovery
 	// clears fake binlogs. Only the manifest can establish field presence.
-	if typeutil.IsExternalCollection(schema) {
+	if typeutil.IsExternalCollection(schema) || manifestContainsField(segment, field.GetFieldID()) {
 		return false
 	}
 	for _, structField := range schema.GetStructArrayFields() {
@@ -858,9 +906,6 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 
 	typeParams := it.indexMeta.GetTypeParams(segIndex.CollectionID, segIndex.IndexID)
 	fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID)
-
-	binlogIDs := meta.GetBinLogIDs(segment, fieldID)
-	totalRows := meta.GetTotalBinlogRows(segment, fieldID)
 
 	// Update index parameters as needed: resolve legacy DiskANN defaults before
 	// generic Knowhere YAML defaults so common.DiskIndex.* retains precedence over knowhere.DISKANN.build.*.
@@ -930,7 +975,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	}
 
 	// Prepare optional fields for vector index
-	optionalFields, partitionKeyIsolation := it.prepareOptionalFields(ctx, collectionInfo, segment, schema, indexType, field)
+	optionalFields, partitionKeyIsolation := it.prepareOptionalFields(ctx, collectionInfo, indexType, field)
 	indexNonEncoding := "false"
 	if it.indexEngineVersionManager.GetIndexNonEncoding() {
 		indexNonEncoding = "true"
@@ -952,6 +997,31 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
+	var binlogIDs []int64
+	var insertLogs []*datapb.FieldBinlog
+	var lackBinlogRows int64
+	// Native V3 builds derive missing prefix rows from NumRows and decoded
+	// rows. EntriesNum and file IDs are needed only on the legacy path.
+	if !canBuildIndexFromManifest(segment.SegmentInfo, schema, fieldID, optionalFields) {
+		binlogIDs = meta.GetBinLogIDs(segment, fieldID)
+		lackBinlogRows = segIndex.NumRows - meta.GetTotalBinlogRows(segment, fieldID)
+		insertLogs = segment.GetBinlogs()
+		for _, opt := range optionalFields {
+			opt.DataIds = meta.GetBinLogIDs(segment, opt.GetFieldID())
+		}
+	}
+	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector && isDiskANNIndex(indexType) &&
+		segment.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(segment.GetManifestPath()) {
+		// Older workers size DISKANN exclusively from InsertLogs. This hint
+		// belongs only to the job request. The manifest supplies all files.
+		size := readBasis
+		if size <= 0 {
+			size = fieldSize
+		}
+		if size > 0 {
+			insertLogs = []*datapb.FieldBinlog{{FieldID: fieldID, Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
+		}
+	}
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -978,8 +1048,8 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		PartitionKeyIsolation:     partitionKeyIsolation,
 		StorageVersion:            segment.GetStorageVersion(),
 		TaskSlot:                  it.taskSlot,
-		LackBinlogRows:            segIndex.NumRows - totalRows,
-		InsertLogs:                segment.GetBinlogs(),
+		LackBinlogRows:            lackBinlogRows,
+		InsertLogs:                insertLogs,
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
@@ -1007,21 +1077,20 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 
 // Helper method to prepare optional fields
 func (it *indexBuildTask) prepareOptionalFields(ctx context.Context, collectionInfo *meta.CollectionInfo,
-	segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, indexType string, field *schemapb.FieldSchema,
+	indexType string, field *schemapb.FieldSchema,
 ) ([]*indexpb.OptionalFieldInfo, bool) {
 	optionalFields := make([]*indexpb.OptionalFieldInfo, 0)
 	partitionKeyIsolation := false
 
 	isVectorTypeSupported := typeutil.IsDenseFloatVectorType(field.DataType) || typeutil.IsBinaryVectorType(field.DataType)
 	if Params.CommonCfg.EnableMaterializedView.GetAsBool() && isVectorTypeSupported && isMvSupported(indexType) {
-		partitionKeyField, _ := typeutil.GetPartitionKeyFieldSchema(schema)
+		partitionKeyField, _ := typeutil.GetPartitionKeyFieldSchema(collectionInfo.Schema)
 		if partitionKeyField != nil && typeutil.IsFieldDataTypeSupportMaterializedView(partitionKeyField) {
 			optionalFields = append(optionalFields, &indexpb.OptionalFieldInfo{
 				FieldID:     partitionKeyField.FieldID,
 				FieldName:   partitionKeyField.Name,
 				FieldType:   int32(partitionKeyField.DataType),
 				ElementType: int32(partitionKeyField.GetElementType()),
-				DataIds:     meta.GetBinLogIDs(segment, partitionKeyField.FieldID),
 			})
 
 			iso, isoErr := common.IsPartitionKeyIsolationKvEnabled(collectionInfo.Properties...)

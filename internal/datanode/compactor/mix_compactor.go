@@ -127,7 +127,11 @@ func (t *mixCompactionTask) preCompact() error {
 	t.bm25FieldIDs = GetBM25FieldIDs(t.plan.GetSchema())
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	currSize := int64(0)
+	var missingManifestRows bool
 	for _, segmentBinlog := range t.plan.GetSegmentBinlogs() {
+		if segmentBinlog.GetManifest() != "" && len(segmentBinlog.GetFieldBinlogs()) == 0 {
+			missingManifestRows = true
+		}
 		for i, fieldBinlog := range segmentBinlog.GetFieldBinlogs() {
 			for _, binlog := range fieldBinlog.GetBinlogs() {
 				if i == 0 {
@@ -137,8 +141,10 @@ func (t *mixCompactionTask) preCompact() error {
 			}
 		}
 	}
-	if t.maxRows == 0 {
-		t.maxRows = t.plan.GetTotalRows()
+	if missingManifestRows || t.maxRows == 0 {
+		// In a mixed V2/V3 merge the surviving file lists account for
+		// only part of the rows used to size the writer and Bloom filter.
+		t.maxRows = max(t.maxRows, t.plan.GetTotalRows())
 	}
 
 	t.estimatedOutputSegmentCount = int64(math.Ceil(float64(currSize) / float64(t.targetSize)))

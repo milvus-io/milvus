@@ -444,21 +444,8 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		segments = append(segments, segInfo)
-		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
-		})
+		input := compactionInput(segID, segInfo, taskSchema)
+		plan.SegmentBinlogs = append(plan.SegmentBinlogs, input)
 	}
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
 		return nil, err

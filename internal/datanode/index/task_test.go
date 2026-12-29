@@ -40,11 +40,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -452,6 +454,51 @@ func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
 		suite.Equal(size, captured.GetFieldSize())
 		suite.Equal(req.GetReadBasisBytes()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 		suite.Equal(req.GetNumRows(), captured.GetNumRows())
+	}
+}
+
+func (suite *IndexBuildTaskSuite) TestManifestArrayOfVectorDiskANNBudget() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := suite.newIndexBuildParams()
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+	var captured *indexcgopb.BuildIndexInfo
+	defer mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build().UnPatch()
+
+	const gib = int64(1 << 30)
+	for _, tc := range []struct {
+		readBasis, fieldSize, logSize int64
+		wantBudget                    string
+	}{
+		{gib, 2 * gib, 0, "0.250000"},
+		{0, 2 * gib, 0, "0.500000"},
+		{gib, 2 * gib, 3 * gib, "0.250000"},
+		{0, 0, 3 * gib, "0.750000"},
+	} {
+		req := &workerpb.CreateJobRequest{
+			BuildID: 1, NumRows: 1024, FieldSize: tc.fieldSize, ReadBasisBytes: tc.readBasis,
+			StorageVersion: storage.StorageV3, Manifest: `{"ver":3,"base_path":"files/insert_log/1/2/3"}`,
+			Field:         &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector},
+			StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
+		}
+		if tc.logSize != 0 {
+			req.InsertLogs = []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{MemorySize: tc.logSize}}}}
+		}
+		task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+		task.newIndexParams = map[string]string{
+			common.IndexTypeKey: "DISKANN", indexparams.NumBuildThreadRatioKey: "1", indexparams.PQCodeBudgetRatioKey: "0.25",
+		}
+		task.newTypeParams = map[string]string{common.DimKey: "128"}
+		task.tr = timerecord.NewTimeRecorder("manifest-array-diskann")
+		suite.Require().NoError(task.createBuilder(ctx))
+		suite.Require().NotNil(captured)
+		suite.Equal(tc.wantBudget, task.newIndexParams[indexparams.PQCodeBudgetKey])
+		suite.Equal(req.GetManifest(), captured.GetManifest())
+		suite.Nil(captured.GetSegmentInsertFiles())
 	}
 }
 

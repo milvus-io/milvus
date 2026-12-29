@@ -58,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
@@ -71,8 +72,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -2722,6 +2725,68 @@ func TestServer_rewatchQueryNodes(t *testing.T) {
 	// Verify values remain the same
 	assert.Equal(t, int32(15), server.indexEngineVersionManager.GetCurrentIndexEngineVersion())
 	assert.Equal(t, int32(10), server.indexEngineVersionManager.GetMinimalIndexEngineVersion())
+}
+
+func TestManifestCompactionPlanForLegacyDataNode(t *testing.T) {
+	ctx := context.Background()
+	manager := session.NewMockNodeManager(t)
+	manager.EXPECT().Startup(ctx, mock.Anything).Return(nil).Twice()
+	s := &Server{ctx: ctx, nodeManager: manager, metaStore: metacache.NewMetaStore(nil), metricsCacheManager: metricsinfo.NewMetricsCacheManager()}
+	require.NoError(t, s.initCluster())
+	dn := func(id int64, version string) *sessionutil.Session {
+		return &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: id}, Version: semver.MustParse(version)}
+	}
+	require.NoError(t, s.rewatchDataNodes(map[string]*sessionutil.Session{
+		"old": dn(1, "3.0.0"), "new": dn(2, "3.0.1"), "dev": dn(3, "3.0.0-beta"),
+	}))
+	manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+	s.metaStore.PutSegment(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, StorageVersion: storage.StorageV3, ManifestPath: manifest, NumOfRows: 123,
+		Stats: &datapb.Statistics{InsertBinlogSize: 456},
+	})
+	plan := &datapb.CompactionPlan{
+		PlanID: 11, Type: datapb.CompactionType_MixCompaction,
+		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
+			{SegmentID: 3, StorageVersion: storage.StorageV3, Manifest: manifest},
+			{SegmentID: 4, StorageVersion: storage.StorageV2, FieldBinlogs: []*datapb.FieldBinlog{{FieldID: 100}}},
+			{SegmentID: 5, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath("initial", 0)},
+		},
+	}
+	original := proto.CloneOf(plan)
+	expected := proto.CloneOf(plan)
+	expected.SegmentBinlogs[0].FieldBinlogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 123, MemorySize: 456}}}}
+	// A retry on a newer worker must serialize the unmodified plan.
+	client := mocks.NewMockDataNodeClient(t)
+	for i, want := range []*datapb.CompactionPlan{expected, original, original} {
+		id := int64(i + 1)
+		manager.EXPECT().GetClient(id).Return(client, nil).Once()
+		client.EXPECT().CreateTask(mock.Anything, mock.MatchedBy(func(req *workerpb.CreateTaskRequest) bool {
+			wire := &datapb.CompactionPlan{}
+			return proto.Unmarshal(req.GetPayload(), wire) == nil && proto.Equal(want, wire)
+		})).Return(merr.Success(), nil).Once()
+		require.NoError(t, s.cluster2.CreateCompaction(id, plan, 1, taskcommon.Resource{}))
+		require.True(t, proto.Equal(original, plan))
+	}
+	plan.Type = datapb.CompactionType_Level0DeleteCompaction
+	require.Same(t, plan, s.compactionPlanForNode(1, plan))
+	plan.Type = datapb.CompactionType_ClusteringCompaction
+	require.NotSame(t, plan, s.compactionPlanForNode(1, plan))
+
+	event := func(kind sessionutil.SessionEventType, ss *sessionutil.Session) {
+		require.NoError(t, s.handleSessionEvent(ctx, typeutil.DataNodeRole, &sessionutil.SessionEvent{EventType: kind, Session: ss}))
+	}
+	event(sessionutil.SessionUpdateEvent, dn(1, "3.0.1"))
+	require.Same(t, plan, s.compactionPlanForNode(1, plan))
+	manager.EXPECT().AddNode(int64(4), "").Return(nil)
+	event(sessionutil.SessionAddEvent, dn(4, "3.0.0"))
+	require.NotSame(t, plan, s.compactionPlanForNode(4, plan))
+	manager.EXPECT().RemoveNode(int64(4)).Return()
+	event(sessionutil.SessionDelEvent, dn(4, "3.0.0"))
+	require.Same(t, plan, s.compactionPlanForNode(4, plan))
+	event(sessionutil.SessionUpdateEvent, dn(2, "3.0.0"))
+	require.NotSame(t, plan, s.compactionPlanForNode(2, plan))
+	require.NoError(t, s.rewatchDataNodes(nil))
+	require.Same(t, plan, s.compactionPlanForNode(2, plan))
 }
 
 func TestServer_rewatchDataNodes_Success(t *testing.T) {

@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -679,7 +680,6 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		Schema:          collInfo.Schema,
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
-		InsertLogs:      segment.GetBinlogs(),
 		ReadBasisBytes:  readBasis,
 		StartLogID:      start,
 		EndLogID:        end,
@@ -696,6 +696,9 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		JsonStatsWriteBatchSize:          Params.DataCoordCfg.JSONStatsWriteBatchSize.GetAsInt64(),
 		ManifestPath:                     segment.GetManifestPath(),
 		EnableManifestDelta:              true,
+	}
+	if segment.GetStorageVersion() != storage.StorageV3 || !storagev2.HasCommittedManifestPath(segment.GetManifestPath()) {
+		req.InsertLogs = segment.GetBinlogs()
 	}
 	if err := meta.WrapPluginContext(segment.GetCollectionID(), collInfo.Schema.GetProperties(), req); err != nil {
 		return nil, err
@@ -766,7 +769,10 @@ func (st *StatsTask) SetJobInfo(ctx context.Context, result *workerpb.StatsResul
 			var catalogMutation meta.SegmentCatalogMutation
 			if st.GetSubJobType() == indexpb.StatsSubJob_Sort {
 				// A legacy sort rewrites insert files and filters deletes and TTL.
-				catalogMutation.Operators = []meta.UpdateOperator{meta.InvalidateReplacedManifestFieldSizes(segID, manifest)}
+				catalogMutation.Operators = []meta.UpdateOperator{
+					meta.InvalidateReplacedManifestFieldSizes(segID, manifest),
+					meta.MarkReplacedManifestFormatsUnknown(segID, manifest),
+				}
 			}
 			updateErr = classifyStatsManifestCommitError(st.Meta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
 				SegmentID:        segID,

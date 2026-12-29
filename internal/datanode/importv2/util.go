@@ -113,28 +113,24 @@ func newWriteRetryOptions() []retry.Option {
 
 func NewImportSegmentInfo(syncTask syncmgr.Task, metaCaches map[string]metacache.MetaCache) (*datapb.ImportSegmentInfo, error) {
 	segmentID := syncTask.SegmentID()
-	insertBinlogs, statsBinlog, deltaLog, bm25Log := syncTask.(*syncmgr.SyncTask).Binlogs()
 	metaCache := metaCaches[syncTask.ChannelName()]
 	segment, ok := metaCache.GetSegmentByID(segmentID)
 	if !ok {
 		return nil, merr.WrapErrSegmentNotFound(segmentID, "import failed")
 	}
-	var deltaLogs []*datapb.FieldBinlog
-	if len(deltaLog.GetBinlogs()) > 0 {
-		deltaLogs = []*datapb.FieldBinlog{deltaLog}
+	info := &datapb.ImportSegmentInfo{
+		SegmentID: segmentID, ImportedRows: segment.FlushedRows(),
+		ManifestPath: segment.ManifestPath(), Stats: segment.Statistics().Publish(),
 	}
-	return &datapb.ImportSegmentInfo{
-		SegmentID:    segmentID,
-		ImportedRows: segment.FlushedRows(),
-		Binlogs:      lo.Values(insertBinlogs),
-		Statslogs:    lo.Values(statsBinlog),
-		Bm25Logs:     lo.Values(bm25Log),
-		Deltalogs:    deltaLogs,
-		ManifestPath: segment.ManifestPath(),
-		// Report the writer-built cumulative Statistics so DataCoord persists
-		// it directly.
-		Stats: segment.Statistics().Publish(),
-	}, nil
+	if segment.GetStorageVersion() == storage.StorageV3 && storage.CanUseManifestImport(info) {
+		return info, nil
+	}
+	insertBinlogs, statsBinlog, deltaLog, bm25Log := syncTask.(*syncmgr.SyncTask).Binlogs()
+	if len(deltaLog.GetBinlogs()) > 0 {
+		info.Deltalogs = []*datapb.FieldBinlog{deltaLog}
+	}
+	info.Binlogs, info.Statslogs, info.Bm25Logs = lo.Values(insertBinlogs), lo.Values(statsBinlog), lo.Values(bm25Log)
+	return info, nil
 }
 
 // SegmentPicker chooses the target segment for every piece of data an import

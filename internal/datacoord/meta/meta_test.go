@@ -3450,3 +3450,92 @@ func TestUpdateStatusOperator_DroppedIsTerminal(t *testing.T) {
 		})
 	}
 }
+
+// V3.0.0 can leave per-field keys next to a manifest. Recovery must first
+// reconstruct missing statistics, then detach the redundant file lists.
+func TestManifestLogsMixedVersionRecovery(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
+	versions := []int64{storage.StorageV1, storage.StorageV2, storage.StorageV3, storage.StorageV3}
+	manifest := func(id int64) string {
+		return packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/100/10/%d", id), 7)
+	}
+	for i, version := range versions {
+		id := int64(i + 1)
+		seg := &datapb.SegmentInfo{
+			ID: id, CollectionID: 100, PartitionID: 10, InsertChannel: "ch",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			StorageVersion: version, NumOfRows: id * 10,
+		}
+		if id == 4 {
+			seg.ManifestPath = manifest(id)
+			seg.Stats = &datapb.Statistics{
+				InsertBinlogCount: 1, InsertBinlogSize: 1000 * id, StatsBinlogSize: 8 * id,
+				DeltaBinlogCount: 1, DeltaBinlogSize: 20 * id, DeleteNumRows: id,
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 1, FieldIds: []int64{1}, MemorySize: 1000 * id},
+				}},
+			}
+		} else {
+			logs := func(kind, entries, size int64) []*datapb.FieldBinlog {
+				return []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{
+					LogID: id*10 + kind, EntriesNum: entries, MemorySize: size * id,
+				}}}}
+			}
+			seg.Binlogs = logs(1, seg.NumOfRows, 1000)
+			seg.Deltalogs = logs(2, id, 20)
+			seg.Statslogs = logs(3, 0, 3)
+			seg.Bm25Statslogs = logs(4, 0, 5)
+		}
+		require.NoError(t, catalog.Update(ctx, metastore.AddSegment(seg)...))
+		if id == 3 {
+			// Change only the primary record, preserving all four old KV families.
+			seg.ManifestPath = manifest(id)
+			require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(seg)))
+		}
+	}
+
+	for restart := range 2 {
+		store := metacache.NewMetaStore(catalog)
+		store.PutCollection(&CollectionInfo{ID: 100, Schema: NewTestSchema()})
+		mt, err := NewMeta(ctx, catalog, nil, store, broker.NewMockBroker(t), NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(mt.CloseManifestCommitExecutor)
+		for i, version := range versions {
+			id := int64(i + 1)
+			got := mt.GetSegment(ctx, id)
+			require.NotNil(t, got)
+			require.Equal(t, version, got.GetStorageVersion())
+			require.EqualValues(t, restart, got.GetDataVersion())
+			require.Equal(t, id*10, got.GetNumOfRows())
+			if version == storage.StorageV3 {
+				require.Equal(t, manifest(id), got.GetManifestPath())
+			} else {
+				require.Empty(t, got.GetManifestPath())
+			}
+			for kind, logs := range [][]*datapb.FieldBinlog{got.GetBinlogs(), got.GetDeltalogs(), got.GetStatslogs(), got.GetBm25Statslogs()} {
+				if version == storage.StorageV3 {
+					require.Empty(t, logs)
+					continue
+				}
+				require.Len(t, logs, 1)
+				require.Len(t, logs[0].GetBinlogs(), 1)
+				require.Equal(t, id*10+int64(kind+1), logs[0].GetBinlogs()[0].GetLogID())
+			}
+			st := got.GetStats()
+			require.EqualValues(t, 1, st.GetInsertBinlogCount())
+			require.Equal(t, 1000*id, st.GetInsertBinlogSize())
+			require.Equal(t, 8*id, st.GetStatsBinlogSize())
+			require.EqualValues(t, 1, st.GetDeltaBinlogCount())
+			require.Equal(t, 20*id, st.GetDeltaBinlogSize())
+			require.Equal(t, id, st.GetDeleteNumRows())
+			require.Len(t, st.GetLoadResource().GetColumnGroups(), 1)
+			require.Equal(t, 1000*id, st.GetLoadResource().GetColumnGroups()[0].GetMemorySize())
+			if restart == 0 {
+				updated := proto.CloneOf(got.SegmentInfo)
+				updated.DataVersion++
+				require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(updated)))
+			}
+		}
+	}
+}

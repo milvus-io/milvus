@@ -20,6 +20,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -148,7 +149,16 @@ func UpdateSegmentInfo(info *datapb.ImportSegmentInfo) UpdateAction {
 		}
 		if segmentsInfo != nil {
 			segment := info.GetSegmentID()
-			if _, ok := segmentsInfo[segment]; ok {
+			if prev, ok := segmentsInfo[segment]; ok {
+				// Cumulative manifest reports replace earlier batches. A late
+				// partial report must not reintroduce an obsolete file list.
+				if storage.CanUseManifestImport(info) && info.GetImportedRows() >= prev.GetImportedRows() {
+					segmentsInfo[segment] = info
+					return
+				}
+				if storage.CanUseManifestImport(prev) && info.GetImportedRows() <= prev.GetImportedRows() {
+					return
+				}
 				// Concurrent files can publish cumulative snapshots out of order.
 				if info.GetImportedRows() >= segmentsInfo[segment].GetImportedRows() {
 					segmentsInfo[segment].ImportedRows = info.GetImportedRows()

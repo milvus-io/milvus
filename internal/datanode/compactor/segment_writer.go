@@ -183,6 +183,7 @@ func finalizeCompactionWriter(
 	channel string,
 	segmentSize int64,
 	storageVersion int64,
+	alloc allocator.Interface,
 ) (*datapb.CompactionSegment, error) {
 	if err := writer.Close(); err != nil {
 		return nil, err
@@ -193,6 +194,9 @@ func finalizeCompactionWriter(
 	writtenUncompressed := writer.GetWrittenUncompressed()
 
 	sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
+	if err := assignManifestLogIDs(storageVersion, sortedInsertLogs, alloc); err != nil {
+		return nil, err
+	}
 	statslogsForStats := []*datapb.FieldBinlog{statsLog}
 	bm25LogsForStats := lo.Values(bm25Logs)
 	result := &datapb.CompactionSegment{
@@ -236,8 +240,9 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	storageConfig := w.params.StorageConfig
 	writer, id := w.writer, w.currentSegmentID
 	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
+	logIDAlloc := w.allocator.logIDAlloc
 	finish := func() (*datapb.CompactionSegment, error) {
-		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
+		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version, logIDAlloc)
 		if err != nil {
 			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 			return nil, err

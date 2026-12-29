@@ -77,6 +77,16 @@ func UnmarshalManifestPath(descriptor string) (string, int64, error) {
 	return value.BasePath, value.ManifestVersion, nil
 }
 
+// HasCommittedManifestPath checks the descriptor, without opening object
+// storage. Version zero describes a writer's initial, empty manifest.
+func HasCommittedManifestPath(descriptor string) bool {
+	if descriptor == "" {
+		return false
+	}
+	base, version, err := UnmarshalManifestPath(descriptor)
+	return err == nil && version > ManifestEarliest && strings.TrimSpace(base) != ""
+}
+
 // ManifestObjectPath preserves the literal base key, including repeated separators.
 func ManifestObjectPath(base string, version int64) string {
 	return fmt.Sprintf("%s/%s/%s%d%s", base, ManifestDir, ManifestFileNamePrefix, version, ManifestFileNameSuffix)

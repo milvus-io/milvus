@@ -252,7 +252,10 @@ func TestFieldLogicalSizesCompactionAdoption(t *testing.T) {
 			task := &datapb.CompactionTask{PlanID: 11, Type: typ, InputSegments: []int64{1}, CollectionID: in.GetCollectionID(), Channel: in.GetInsertChannel(), Schema: &schemapb.CollectionSchema{Version: 2}, PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 10, End: 11}}
 			out := &datapb.CompactionSegment{
 				SegmentID: 10, NumOfRows: 2, StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath("output", 1), IsSorted: true,
-				Stats: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 18}}}},
+				Stats: &datapb.Statistics{
+					TimestampFrom: 100, TimestampTo: 200,
+					FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 18}}},
+				},
 			}
 			apply := func() error {
 				_, err := mt.CompleteCompactionMutation(ctx, task, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{out}})
@@ -266,7 +269,40 @@ func TestFieldLogicalSizesCompactionAdoption(t *testing.T) {
 			out.Stats.FieldLogicalSizes.Fields[100].PayloadBytes++
 			require.ErrorIs(t, apply(), merr.ErrDataIntegrity)
 			got := mt.GetSegment(ctx, 10)
+			require.EqualValues(t, 100, got.GetStartPosition().GetTimestamp())
+			require.EqualValues(t, 200, got.GetDmlPosition().GetTimestamp())
+			require.Equal(t, task.GetChannel(), got.GetDmlPosition().GetChannelName())
 			require.EqualValues(t, 18, SegmentFieldLogicalSizes(got.SegmentInfo).GetFields()[100].GetPayloadBytes())
 		})
 	}
+}
+
+func TestCompactionOutputPositionsFallback(t *testing.T) {
+	start, end := &msgpb.MsgPosition{Timestamp: 5}, &msgpb.MsgPosition{Timestamp: 100}
+	output := &datapb.CompactionSegment{
+		StorageVersion: storage.StorageV3, Manifest: packed.MarshalManifestPath("segment", 0),
+		Stats: &datapb.Statistics{TimestampFrom: 7, TimestampTo: 88},
+	}
+	gotStart, gotEnd := compactionOutputPositions(output, "ch", start, end)
+	require.Same(t, start, gotStart)
+	require.Same(t, end, gotEnd)
+	output.Manifest = packed.MarshalManifestPath("segment", 1)
+	output.Stats.TimestampFrom = 0
+	gotStart, gotEnd = compactionOutputPositions(output, "ch", start, end)
+	require.Same(t, start, gotStart)
+	require.Same(t, end, gotEnd)
+	output.InsertLogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampFrom: 9, TimestampTo: 80}}}}
+	gotStart, gotEnd = compactionOutputPositions(output, "ch", start, end)
+	require.EqualValues(t, 9, gotStart.GetTimestamp())
+	require.EqualValues(t, 80, gotEnd.GetTimestamp())
+
+	// The attached binlogs may only describe a subset of the output.
+	output.Stats.TimestampFrom = 7
+	gotStart, gotEnd = compactionOutputPositions(output, "ch", start, end)
+	require.EqualValues(t, 7, gotStart.GetTimestamp())
+	require.EqualValues(t, 88, gotEnd.GetTimestamp())
+	output.Stats.TimestampFrom = 99
+	gotStart, gotEnd = compactionOutputPositions(output, "ch", start, end)
+	require.EqualValues(t, 9, gotStart.GetTimestamp())
+	require.EqualValues(t, 80, gotEnd.GetTimestamp())
 }

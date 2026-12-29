@@ -167,10 +167,18 @@ func WithCollectionLabels(lookup CollectionLabelLookup) ClusterOption {
 	}
 }
 
+// WithCompactionPlanAdapter adapts a plan for the selected worker at dispatch.
+func WithCompactionPlanAdapter(adapt func(int64, *datapb.CompactionPlan) *datapb.CompactionPlan) ClusterOption {
+	return func(c *cluster) {
+		c.adaptCompactionPlan = adapt
+	}
+}
+
 // cluster implements the Cluster interface
 type cluster struct {
 	nm                     NodeManager
 	lookupCollectionLabels CollectionLabelLookup
+	adaptCompactionPlan    func(int64, *datapb.CompactionPlan) *datapb.CompactionPlan
 }
 
 // NewCluster creates a new instance of cluster
@@ -301,6 +309,9 @@ func (c *cluster) QuerySlot() map[int64]*WorkerSlots {
 }
 
 func (c *cluster) CreateCompaction(nodeID int64, in *datapb.CompactionPlan, collectionID int64, resource taskcommon.Resource) error {
+	if c.adaptCompactionPlan != nil {
+		in = c.adaptCompactionPlan(nodeID, in)
+	}
 	properties := taskcommon.NewProperties(nil)
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(in.GetPlanID())
@@ -316,6 +327,7 @@ func (c *cluster) QueryCompaction(nodeID int64, in *datapb.CompactionStateReques
 	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	reqProperties.AppendTaskID(in.GetPlanID())
 	reqProperties.AppendType(taskcommon.Compaction)
+	reqProperties[taskcommon.OmitManifestBinlogsKey] = "true"
 	resp, err := c.queryTask(nodeID, reqProperties)
 	if err != nil {
 		return nil, err
@@ -506,6 +518,7 @@ func (c *cluster) QueryImport(nodeID int64, in *datapb.QueryImportRequest) (*dat
 	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	reqProperties.AppendTaskID(in.GetTaskID())
 	reqProperties.AppendType(taskcommon.Import)
+	reqProperties[taskcommon.OmitManifestBinlogsKey] = "true"
 	resp, err := c.queryTask(nodeID, reqProperties)
 	if err != nil {
 		return nil, err

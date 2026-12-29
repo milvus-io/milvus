@@ -297,7 +297,9 @@ func TestCluster_Compaction(t *testing.T) {
 		properties := taskcommon.NewProperties(nil)
 		properties.AppendTaskState(taskcommon.Finished)
 		payload, _ := proto.Marshal(expectedResult)
-		mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.MatchedBy(func(req *workerpb.QueryTaskRequest) bool {
+			return req.GetProperties()[taskcommon.OmitManifestBinlogsKey] == "true"
+		})).Return(&workerpb.QueryTaskResponse{
 			Status:     merr.Success(),
 			Payload:    payload,
 			Properties: properties,
@@ -437,7 +439,9 @@ func TestCluster_Import(t *testing.T) {
 		properties.AppendTaskState(taskcommon.Finished)
 		expectedResult := &datapb.QueryImportResponse{}
 		payload, _ := proto.Marshal(expectedResult)
-		mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.MatchedBy(func(req *workerpb.QueryTaskRequest) bool {
+			return req.GetProperties()[taskcommon.OmitManifestBinlogsKey] == "true"
+		})).Return(&workerpb.QueryTaskResponse{
 			Status:     merr.Success(),
 			Payload:    payload,
 			Properties: properties,

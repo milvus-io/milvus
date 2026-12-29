@@ -352,6 +352,9 @@ func (s *SortCompactionTaskSuite) TestDeferredBloomFilter() {
 			s.Require().Len(result.GetSegments(), 1)
 			output := result.GetSegments()[0]
 			s.Equal(tc.rows-5, output.GetNumOfRows())
+			if tc.version == storage.StorageV3 {
+				checkManifestPolls(s.T(), result, s.task.plan)
+			}
 			if tc.rows == 5 {
 				s.Empty(output.GetField2StatslogPaths())
 			} else {

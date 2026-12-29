@@ -22,9 +22,12 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -48,6 +51,7 @@ func (s *metaStore) normalizeSegment(seg *datapb.SegmentInfo) {
 	if len(seg.GetStats().GetNullCounts()) > 0 {
 		prunable = s.prunableFieldsOf(seg.GetCollectionID(), coll)
 	}
+	pruneManifestLogs(seg, coll)
 	normalizeWith(seg, vchannelsOf(coll), prunable, true)
 }
 
@@ -292,4 +296,55 @@ func keptNullCounts(nullCounts map[int64]int64, prunable map[int64]struct{}) (ma
 		}
 	}
 	return out, true
+}
+
+// pruneManifestLogs runs at publication or recovery. Import replay and
+// external sampling still need their inputs. Only detach the top-level
+// slices: the writer may still own their contents.
+func pruneManifestLogs(seg *datapb.SegmentInfo, coll *CollectionInfo) {
+	if seg.GetStorageVersion() != storagecommon.StorageV3 || seg.GetIsImporting() ||
+		seg.GetLastExternalRefreshJobId() != 0 || seg.GetStats() == nil ||
+		coll == nil || coll.Schema == nil || coll.IsExternal() {
+		return
+	}
+	if len(seg.Binlogs)+len(seg.Deltalogs)+len(seg.Statslogs)+len(seg.Bm25Statslogs) == 0 ||
+		!storagev2.HasCommittedManifestPath(seg.GetManifestPath()) {
+		return
+	}
+	// Older StreamingNodes recover the prefix of a full report from DataCoord.
+	// Retain that prefix until the segment stops accepting new checkpoints.
+	if seg.GetState() == commonpb.SegmentState_Growing || seg.GetState() == commonpb.SegmentState_Sealed {
+		return
+	}
+	// Older writers can publish only a partial summary. Keep their inputs
+	// until a checkpoint with the corresponding cumulative counters arrives.
+	st := seg.GetStats()
+	if len(seg.Binlogs) != 0 && (st.GetInsertBinlogCount() == 0 || len(st.GetLoadResource().GetColumnGroups()) == 0) ||
+		len(seg.Deltalogs) != 0 && st.GetDeltaBinlogCount() == 0 {
+		return
+	}
+	// A writer predating Statistics can preserve it as an unknown proto field
+	// while materializing a new column. Its KV is the only size record then.
+	if len(seg.Binlogs) > 0 {
+		covered := typeutil.NewSet[int64]()
+		for _, group := range st.GetLoadResource().GetColumnGroups() {
+			if len(group.GetFieldIds()) == 0 {
+				covered.Insert(group.GetGroupId())
+			} else {
+				covered.Insert(group.GetFieldIds()...)
+			}
+		}
+		for _, group := range seg.Binlogs {
+			fields := group.GetChildFields()
+			if len(fields) == 0 {
+				fields = []int64{group.GetFieldID()}
+			}
+			for _, id := range fields {
+				if !covered.Contain(id) {
+					return
+				}
+			}
+		}
+	}
+	seg.Binlogs, seg.Deltalogs, seg.Statslogs, seg.Bm25Statslogs = nil, nil, nil, nil
 }

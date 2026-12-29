@@ -59,6 +59,7 @@ type taskState struct {
 	compactor Compactor
 	state     datapb.CompactionTaskState
 	result    *datapb.CompactionPlanResult
+	legacy    []legacyManifestOutput
 	resource  taskcommon.Resource // booked at enqueue, released at completion
 }
 
@@ -172,6 +173,12 @@ func (e *executor) Resource() taskcommon.Resource {
 
 // completeTask updates task state to completed and adjusts slot usage
 func (e *executor) completeTask(planID int64, result *datapb.CompactionPlanResult) {
+	// Prepare the immutable response before taking the executor-wide lock.
+	if result != nil && result.GetState() == datapb.CompactionTaskState_unknown {
+		result.State = datapb.CompactionTaskState_completed
+	}
+	legacy := compactManifestOutputs(result)
+
 	e.mu.Lock()
 
 	if task, exists := e.tasks[planID]; exists {
@@ -180,11 +187,9 @@ func (e *executor) completeTask(planID int64, result *datapb.CompactionPlanResul
 		// so the failure survives to the DataCoord query instead of collapsing
 		// to a synthetic bare failure.
 		if result != nil {
-			if result.GetState() == datapb.CompactionTaskState_unknown {
-				result.State = datapb.CompactionTaskState_completed
-			}
 			task.state = result.GetState()
 			task.result = result
+			task.legacy = legacy
 		} else {
 			task.state = datapb.CompactionTaskState_failed
 		}
@@ -356,20 +361,33 @@ func (e *executor) executeTask(task Compactor) {
 }
 
 func (e *executor) GetResults(planID int64) []*datapb.CompactionPlanResult {
-	if planID != 0 {
-		result := e.getCompactionResult(planID)
-		return []*datapb.CompactionPlanResult{result}
-	}
-	return e.getAllCompactionResults()
+	return e.getResults(planID, false)
 }
 
-func (e *executor) getCompactionResult(planID int64) *datapb.CompactionPlanResult {
+// ResultsForPoll keeps direct callers and older executors on the original
+// contract. An upgraded poller can read the cached manifest result as-is.
+func ResultsForPoll(e Executor, planID int64, omitManifestBinlogs bool) []*datapb.CompactionPlanResult {
+	if worker, ok := e.(*executor); ok && omitManifestBinlogs {
+		return worker.getResults(planID, true)
+	}
+	return e.GetResults(planID)
+}
+
+func (e *executor) getResults(planID int64, omitManifestBinlogs bool) []*datapb.CompactionPlanResult {
+	if planID != 0 {
+		result := e.getCompactionResult(planID, omitManifestBinlogs)
+		return []*datapb.CompactionPlanResult{result}
+	}
+	return e.getAllCompactionResults(omitManifestBinlogs)
+}
+
+func (e *executor) getCompactionResult(planID int64, omitManifestBinlogs bool) *datapb.CompactionPlanResult {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	if task, exists := e.tasks[planID]; exists {
 		if task.result != nil {
-			return task.result
+			return task.resultForPoll(omitManifestBinlogs)
 		}
 		return &datapb.CompactionPlanResult{
 			State:  task.state,
@@ -384,7 +402,7 @@ func (e *executor) getCompactionResult(planID int64) *datapb.CompactionPlanResul
 	}
 }
 
-func (e *executor) getAllCompactionResults() []*datapb.CompactionPlanResult {
+func (e *executor) getAllCompactionResults(omitManifestBinlogs bool) []*datapb.CompactionPlanResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -406,7 +424,7 @@ func (e *executor) getAllCompactionResults() []*datapb.CompactionPlanResult {
 			})
 		} else if task.result != nil {
 			completed = append(completed, planID)
-			results = append(results, task.result)
+			results = append(results, task.resultForPoll(omitManifestBinlogs))
 
 			if task.result.GetType() == datapb.CompactionType_Level0DeleteCompaction {
 				completedLevelZero = append(completedLevelZero, planID)

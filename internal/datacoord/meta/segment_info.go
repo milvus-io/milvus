@@ -646,33 +646,32 @@ func (s *SegmentInfo) GetSegmentSize() int64 {
 // It is 0 when meta holds nothing for the field, so the caller can decide what
 // to fall back to.
 func (s *SegmentInfo) RecordedFieldSize(fieldID int64) int64 {
-	var size int64
-	for _, binlogs := range s.GetBinlogs() {
-		if binlogs.GetFieldID() == fieldID {
-			for _, l := range binlogs.GetBinlogs() {
-				size += l.GetMemorySize()
-			}
-		} else {
-			for _, childFieldID := range binlogs.GetChildFields() {
-				if childFieldID == fieldID {
-					for _, l := range binlogs.GetBinlogs() {
-						size += l.GetMemorySize()
-					}
-				}
-			}
-		}
-	}
-	// StorageV3 manifest segments persist no FieldBinlog arrays (the manifest
-	// is the source of truth), so the loop above sums nothing for them. Their
-	// per-column-group sizes ship inside Stats.LoadResource instead; mirror the
-	// array matching rules (GroupId or member FieldIds) so both storage
-	// versions size the same field the same.
-	if size <= 0 {
-		for _, group := range s.EnsureStats().GetLoadResource().GetColumnGroups() {
+	// A V3 array may contain only the latest batch.
+	fromGroups := func() int64 {
+		var size int64
+		for _, group := range s.GetStats().GetLoadResource().GetColumnGroups() {
 			if group.GetGroupId() == fieldID || slices.Contains(group.GetFieldIds(), fieldID) {
 				size += group.GetMemorySize()
 			}
 		}
+		return size
+	}
+	v3 := s.GetStorageVersion() == storage.StorageV3 && s.GetManifestPath() != ""
+	if v3 {
+		if size := fromGroups(); size > 0 {
+			return size
+		}
+	}
+	var size int64
+	for _, group := range s.GetBinlogs() {
+		if group.GetFieldID() == fieldID || slices.Contains(group.GetChildFields(), fieldID) {
+			for _, log := range group.GetBinlogs() {
+				size += log.GetMemorySize()
+			}
+		}
+	}
+	if size <= 0 && !v3 {
+		return fromGroups()
 	}
 	return size
 }

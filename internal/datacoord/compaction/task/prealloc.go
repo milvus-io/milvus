@@ -20,7 +20,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -31,12 +33,13 @@ import (
 func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.SegmentInfo, schema *schemapb.CollectionSchema) (*datapb.IDRange, error) {
 	binlogNum := int64(0)
 	for _, s := range segmentInfos {
-		// Insert / delta counts come from Statistics. Stats and BM25
-		// stats arrays are still iterated because Statistics doesn't
-		// carry a per-segment stat-file count today (V3 leaves these
-		// arrays empty regardless; V2 sees the cumulative arrays here).
 		stats := s.EnsureStats()
 		binlogNum += stats.GetInsertBinlogCount() + stats.GetDeltaBinlogCount()
+		// The schema below supplies the minimum for the output stats.
+		// Input stats files on committed V3 live in the manifest.
+		if s.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(s.GetManifestPath()) {
+			continue
+		}
 		for _, l := range s.GetStatslogs() {
 			binlogNum += int64(len(l.GetBinlogs()))
 		}

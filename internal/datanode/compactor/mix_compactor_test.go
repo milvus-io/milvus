@@ -1714,3 +1714,19 @@ func expectPkStatsCollector(t *testing.T, rows int64, enabled bool) {
 		patch.UnPatch()
 	})
 }
+
+func TestMixCompactionMixedManifestRows(t *testing.T) {
+	task := &mixCompactionTask{
+		ctx: context.Background(),
+		plan: &datapb.CompactionPlan{
+			MaxSize: 4096, TotalRows: 1000, MaxSegmentRows: 500, Schema: &schemapb.CollectionSchema{},
+			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
+				{StorageVersion: storage.StorageV2, FieldBinlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 50}}}}},
+				{StorageVersion: storage.StorageV3, Manifest: "manifest"},
+			},
+		},
+	}
+	assert.NoError(t, task.preCompact())
+	assert.EqualValues(t, 1000, task.maxRows)
+	assert.EqualValues(t, 2, task.estimatedOutputSegmentCount)
+}

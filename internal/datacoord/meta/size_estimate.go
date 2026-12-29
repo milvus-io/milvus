@@ -108,36 +108,73 @@ type columnGroup struct {
 	size   int64
 }
 
-// segmentColumnGroups returns the column groups of a segment, keyed by every
-// field they hold.
+// CanEstimateFieldsReadSize reports whether the reader projects columns
+// and the coordinator has group metadata to apply that projection to.
+func CanEstimateFieldsReadSize(segment *SegmentInfo) bool {
+	return SupportsFieldProjection(segment) &&
+		(len(segment.GetStats().GetLoadResource().GetColumnGroups()) > 0 || len(segment.GetBinlogs()) > 0)
+}
+
+// segmentColumnGroups indexes group membership without opening the manifest.
+// Persistent statistics describe all flushes. A legacy in-memory file list
+// may be incomplete, so only use it when the statistics have no groups.
 func segmentColumnGroups(segment *SegmentInfo) map[int64]*columnGroup {
 	groups := make(map[int64]*columnGroup)
-	for _, fieldBinlog := range segment.GetBinlogs() {
-		fields := fieldBinlog.GetChildFields()
+	add := func(id int64, fields []int64, size int64) bool {
 		if len(fields) == 0 {
-			fields = []int64{fieldBinlog.GetFieldID()}
+			fields = []int64{id}
 		}
-		var size int64
-		for _, binlog := range fieldBinlog.GetBinlogs() {
-			size += binlog.GetMemorySize()
+		// Historical flushers could assign a different group ID after restart.
+		// Only identical field sets describe disjoint batches of one group.
+		previous := groups[fields[0]]
+		if size < 0 || (previous != nil && len(previous.fields) != len(fields)) {
+			return false
 		}
 		group := &columnGroup{fields: fields, size: size}
 		for _, fieldID := range fields {
+			// Replacing each pointer as we go also detects duplicate members.
+			if groups[fieldID] != previous {
+				return false
+			}
 			groups[fieldID] = group
+		}
+		if previous != nil {
+			group.size = SaturatingAdd(previous.size, size)
+		}
+		return true
+	}
+	if recorded := segment.GetStats().GetLoadResource().GetColumnGroups(); len(recorded) > 0 {
+		for _, group := range recorded {
+			if group == nil || !add(group.GetGroupId(), group.GetFieldIds(), group.GetMemorySize()) {
+				return nil
+			}
+		}
+		return groups
+	}
+	for _, fieldBinlog := range segment.GetBinlogs() {
+		var size int64
+		for _, binlog := range fieldBinlog.GetBinlogs() {
+			size = SaturatingAdd(size, binlog.GetMemorySize())
+		}
+		if !add(fieldBinlog.GetFieldID(), fieldBinlog.GetChildFields(), size) {
+			return nil
 		}
 	}
 	return groups
 }
 
-// estimateFieldsReadSize estimates how much data a task reads for fieldIDs of a
+// ForEachProjectedColumnGroup visits each unique group once. Ambiguous
+// layouts produce no visits so callers retain their uncapped field estimates.
+func ForEachProjectedColumnGroup(segment *SegmentInfo, visit func(fields []int64, size int64)) {
+	for id, group := range segmentColumnGroups(segment) {
+		if id == group.fields[0] {
+			visit(group.fields, group.size)
+		}
+	}
+}
+
+// EstimateFieldsReadSize estimates how much data a task reads for fieldIDs of a
 // segment.
-//
-// It works off segment.GetBinlogs(), which for manifest-backed StorageV3
-// segments only exists in memory: the catalog does not persist their
-// FieldBinlog arrays (see isV3Segment), so after a DataCoord restart such
-// segments carry no binlogs and every field errors out here, letting the
-// callers keep their conservative whole-segment fallback until the segment is
-// rewritten.
 //
 // Both the index build and the json/text stats tasks request a single column at
 // a time. Per-field attribution is safe only for a StorageV3 segment with a
@@ -181,6 +218,9 @@ func EstimateFieldsReadSize(schema *schemapb.CollectionSchema, segment *SegmentI
 	}
 
 	groups := segmentColumnGroups(segment)
+	if groups == nil {
+		return 0, merr.WrapErrDataIntegrityMsg("ambiguous column group statistics for segment %d", segment.GetID())
+	}
 	// requested fields grouped by the column group holding them
 	requested := make(map[*columnGroup][]int64)
 	for _, fieldID := range fieldIDs {
@@ -197,7 +237,7 @@ func EstimateFieldsReadSize(schema *schemapb.CollectionSchema, segment *SegmentI
 		if err != nil {
 			return 0, err
 		}
-		total += size
+		total = SaturatingAdd(total, size)
 	}
 	return total, nil
 }

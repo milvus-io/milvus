@@ -530,6 +530,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBumpSchemaVersionCompactionSu
 				"V3 schema bump insert binlog (fieldID=%d) must have non-zero LogID", materializedOutputFieldID)
 		}
 	}
+	checkManifestPolls(s.T(), result, s.task.plan)
 }
 
 // materializeAdditiveManifest plays DataCoord's half of the split additive
@@ -1089,6 +1090,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestApplyLOBCompactionNilContextN
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDropsExpirQuantilesWhenTTLFieldRemoved() {
 	s.prepareBumpSchemaVersionCompactionWithDroppedField()
 	s.task.plan.GetSegmentBinlogs()[0].IsSorted = true
+	s.task.plan.GetSegmentBinlogs()[0].FieldBinlogs = nil
 	s.task.plan.GetSegmentBinlogs()[0].ExpirQuantiles = []int64{100, 200, 300}
 
 	result, err := s.task.Compact()
@@ -1117,9 +1119,29 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteDropsExpirQuantile
 		s.NotContains(fieldBinlog.GetChildFields(), int64(103))
 		for _, binlog := range fieldBinlog.GetBinlogs() {
 			s.Empty(binlog.GetLogPath())
-			s.NotZero(binlog.GetLogID())
+			s.Positive(binlog.GetLogID(), "legacy pollers persist the log ID")
+			s.EqualValues(3, binlog.GetEntriesNum())
 		}
 	}
+	projected := checkManifestPolls(s.T(), result, s.task.plan).GetSegments()[0]
+	s.Empty(projected.GetInsertLogs())
+	groups, err := packed.ReadManifestColumnGroups(projected.GetManifest(), s.task.compactionParams.StorageConfig)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(groups)
+	var fields []string
+	for _, group := range groups {
+		fields = append(fields, group.Columns...)
+		s.Require().NotEmpty(group.Files)
+		var rows int64
+		for _, file := range group.Files {
+			s.NotEmpty(file.Path)
+			s.Equal(rows, file.StartIndex)
+			rows = file.EndIndex
+		}
+		s.Equal(projected.GetNumOfRows(), rows)
+	}
+	s.Contains(fields, "100")
+	s.NotContains(fields, "103")
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestFullRewriteRejectsInputRowCountMismatch() {
@@ -1969,13 +1991,8 @@ func TestBumpSchemaVersionCompactionTaskBasic(t *testing.T) {
 	assert.Equal(t, int64(1), task.GetSlotUsage())
 }
 
-// TestBuildNewInsertLogsV3ReturnsOnlyNewGroups pins that the result carries
-// only what this run wrote. The plan's FieldBinlogs are irrelevant — for a
-// StorageV3 segment recovered after a DataCoord restart they are empty. The
-// returned groups are what the receiver merges onto SegmentInfo.Binlogs, and
-// that merge is what makes a materialized function-output field eligible for
-// index creation (see completeBumpSchemaVersionCompactionMutation in
-// internal/datacoord/meta.go); it must not be dropped.
+// Legacy coordinators merge these groups into SegmentInfo.Binlogs when a
+// function output becomes indexable. Never echo the plan's existing groups.
 func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildNewInsertLogsV3ReturnsOnlyNewGroups() {
 	s.setupTest()
 

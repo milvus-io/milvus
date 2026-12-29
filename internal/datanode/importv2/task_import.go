@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -36,11 +37,14 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -59,6 +63,11 @@ type ImportTask struct {
 	cm         storage.ChunkManager
 	metaCaches map[string]metacache.MetaCache
 	picker     *SegmentPicker
+
+	// Used only after completion, if a legacy coordinator polls this task.
+	legacyOnce     sync.Once
+	legacySegments []*datapb.ImportSegmentInfo
+	legacyErr      error
 }
 
 func NewImportTask(req *datapb.ImportRequest,
@@ -139,6 +148,70 @@ func (t *ImportTask) Cancel() {
 
 func (t *ImportTask) GetSegmentsInfo() []*datapb.ImportSegmentInfo {
 	return lo.Values(t.segmentsInfo)
+}
+
+// LegacySegmentsInfo supplies one pathless summary per group to coordinators
+// that still write per-field KVs. Reserve IDs once, even across repeated polls.
+// The normal response continues to reference the original manifest and totals.
+func (t *ImportTask) LegacySegmentsInfo() ([]*datapb.ImportSegmentInfo, error) {
+	if t.req.GetStorageVersion() != storage.StorageV3 {
+		return t.GetSegmentsInfo(), nil
+	}
+	t.legacyOnce.Do(func() {
+		for _, info := range t.segmentsInfo {
+			legacy, err := t.legacyImportInfo(info)
+			if err != nil {
+				t.legacyErr = err
+				return
+			}
+			t.legacySegments = append(t.legacySegments, legacy)
+		}
+	})
+	if t.legacyErr != nil {
+		return nil, t.legacyErr
+	}
+	return t.legacySegments, nil
+}
+
+func (t *ImportTask) legacyImportInfo(info *datapb.ImportSegmentInfo) (*datapb.ImportSegmentInfo, error) {
+	if !storagev2.HasCommittedManifestPath(info.GetManifestPath()) {
+		return info, nil
+	}
+	legacy := shallowcopy.Message(info)
+	if storage.CanUseManifestImport(info) {
+		stats := info.GetStats()
+		groups := stats.GetLoadResource().GetColumnGroups()
+		legacy.Binlogs = make([]*datapb.FieldBinlog, 0, len(groups))
+		for _, group := range groups {
+			log := &datapb.Binlog{
+				EntriesNum:    info.GetImportedRows(),
+				TimestampFrom: stats.GetTimestampFrom(), TimestampTo: stats.GetTimestampTo(), MemorySize: group.GetMemorySize(),
+			}
+			legacy.Binlogs = append(legacy.Binlogs, &datapb.FieldBinlog{
+				FieldID:     group.GetGroupId(),
+				ChildFields: group.GetFieldIds(), Binlogs: []*datapb.Binlog{log},
+			})
+		}
+	} else {
+		// Preserve incomplete reports without editing another poller's view.
+		legacy = typeutil.Clone(info)
+	}
+	for _, group := range legacy.GetBinlogs() {
+		for _, log := range group.GetBinlogs() {
+			if log == nil || log.GetLogID() != 0 || log.GetLogPath() != "" {
+				continue
+			}
+			id, err := t.allocator.AllocOne()
+			if err != nil {
+				return nil, err
+			}
+			if id <= 0 {
+				return nil, merr.WrapErrServiceInternalMsg("invalid manifest import log ID %d", id)
+			}
+			log.LogID = id
+		}
+	}
+	return legacy, nil
 }
 
 func (t *ImportTask) Clone() Task {

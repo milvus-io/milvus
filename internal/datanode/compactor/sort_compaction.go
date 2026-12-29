@@ -391,6 +391,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	}
 
 	insertLogs := storage.SortFieldBinlogs(binlogs)
+	if err := assignManifestLogIDs(t.storageVersion, insertLogs, alloc); err != nil {
+		return nil, err
+	}
 	if err := binlog.CompressFieldBinlogs(insertLogs); err != nil {
 		return nil, err
 	}

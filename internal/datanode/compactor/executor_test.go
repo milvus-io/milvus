@@ -27,7 +27,10 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -681,4 +684,89 @@ func TestCompactionAttemptLatency(t *testing.T) {
 	require.EqualValues(t, 1, compactionHistogramCount(t, q.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
 	require.Zero(t, compactionHistogramCount(t, run.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
 	require.Zero(t, e.Slots())
+}
+
+// Exercise an upgrade, rollback, retry, and another upgrade on one real output.
+func checkManifestPolls(t *testing.T, result *datapb.CompactionPlanResult, plan *datapb.CompactionPlan) *datapb.CompactionPlanResult {
+	t.Helper()
+	original := proto.CloneOf(result)
+	seen := make(map[int64]bool)
+	for _, seg := range original.GetSegments() {
+		require.NotEmpty(t, seg.GetInsertLogs())
+		for _, group := range seg.GetInsertLogs() {
+			require.Len(t, group.GetBinlogs(), 1)
+			log := group.GetBinlogs()[0]
+			require.Empty(t, log.GetLogPath())
+			require.Positive(t, log.GetLogID())
+			require.GreaterOrEqual(t, log.GetLogID(), plan.GetPreAllocatedLogIDs().GetBegin())
+			require.Less(t, log.GetLogID(), plan.GetPreAllocatedLogIDs().GetEnd())
+			require.False(t, seen[log.GetLogID()])
+			seen[log.GetLogID()] = true
+		}
+	}
+	e := NewExecutor()
+	c := NewMockCompactor(t)
+	c.EXPECT().GetSlotUsage().Return(1)
+	c.EXPECT().Complete().Return()
+	id := result.GetPlanID()
+	e.tasks[id] = &taskState{compactor: c}
+	e.completeTask(id, result)
+	require.Len(t, e.tasks[id].legacy, len(result.GetSegments()))
+	compact := ResultsForPoll(e, id, true)[0]
+	for _, seg := range compact.GetSegments() {
+		require.Empty(t, seg.GetInsertLogs())
+		require.Empty(t, seg.GetField2StatslogPaths())
+		require.Empty(t, seg.GetDeltalogs())
+		require.Empty(t, seg.GetBm25Logs())
+	}
+	for _, queryID := range []int64{id, 0} {
+		legacy := e.GetResults(queryID)[0]
+		require.True(t, proto.Equal(original, legacy), "legacy poll lost writer measurements")
+		require.Same(t, compact, ResultsForPoll(e, id, true)[0])
+	}
+	return compact
+}
+
+func TestManifestLogIDs(t *testing.T) {
+	groups := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "placeholder/19"}}}, {Binlogs: []*datapb.Binlog{{}}}}
+	alloc := allocator.NewLocalAllocator(51, 53)
+	require.NoError(t, assignManifestLogIDs(storage.StorageV2, groups, alloc))
+	require.Zero(t, groups[0].Binlogs[0].LogID)
+	require.Equal(t, "placeholder/19", groups[0].Binlogs[0].LogPath)
+	require.NoError(t, assignManifestLogIDs(storage.StorageV3, groups, alloc))
+	require.Empty(t, groups[0].Binlogs[0].LogPath)
+	require.EqualValues(t, 51, groups[0].Binlogs[0].LogID)
+	require.EqualValues(t, 52, groups[1].Binlogs[0].LogID)
+	require.Error(t, assignManifestLogIDs(storage.StorageV3, groups, alloc))
+	require.Error(t, assignManifestLogIDs(storage.StorageV3, groups, allocator.NewLocalAllocator(0, 10)))
+}
+
+func TestManifestResultFallback(t *testing.T) {
+	groups := []*datapb.FieldBinlog{{FieldID: 100, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{EntriesNum: 1, LogID: 15, TimestampFrom: 11, TimestampTo: 21}}}}
+	seg := &datapb.CompactionSegment{
+		SegmentID: 100, NumOfRows: 1, StorageVersion: storage.StorageV3,
+		Manifest: `{"base_path":"segments/100","ver":4}`, InsertLogs: groups, Stats: storage.BuildStatsFromFieldBinlogs(groups, nil, nil, nil),
+	}
+	result := &datapb.CompactionPlanResult{Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_completed, Segments: []*datapb.CompactionSegment{seg}}
+	for _, change := range []func(*datapb.CompactionPlanResult){
+		func(r *datapb.CompactionPlanResult) { r.Type = datapb.CompactionType_Level0DeleteCompaction },
+		func(r *datapb.CompactionPlanResult) { r.Type = datapb.CompactionType_HashSplitCompaction },
+		func(r *datapb.CompactionPlanResult) { r.State = datapb.CompactionTaskState_failed },
+		func(r *datapb.CompactionPlanResult) { r.Segments[0].Manifest = `{"base_path":"segments/100","ver":0}` },
+		func(r *datapb.CompactionPlanResult) { r.Segments[0].Stats = nil },
+		func(r *datapb.CompactionPlanResult) { r.Segments[0].Stats.LoadResource = nil },
+		func(r *datapb.CompactionPlanResult) { r.Segments[0].BaseManifest = seg.Manifest },
+		func(r *datapb.CompactionPlanResult) { r.Segments[0].Deltalogs = groups },
+	} {
+		r := proto.CloneOf(result)
+		change(r)
+		require.Empty(t, compactManifestOutputs(r))
+		require.NotEmpty(t, r.Segments[0].InsertLogs)
+	}
+	v2 := proto.CloneOf(seg)
+	v2.StorageVersion, v2.Manifest = storage.StorageV2, ""
+	result.Segments = append(result.Segments, v2)
+	require.Len(t, compactManifestOutputs(result), 1)
+	require.Empty(t, seg.InsertLogs)
+	require.NotEmpty(t, v2.InsertLogs)
 }

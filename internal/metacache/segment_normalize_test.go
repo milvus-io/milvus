@@ -26,9 +26,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 )
 
@@ -399,4 +401,73 @@ func TestNormalizeStats_Formats(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPruneManifestLogs(t *testing.T) {
+	logs := []*datapb.FieldBinlog{{FieldID: 9, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{LogID: 41, EntriesNum: 17}}}}
+	seg := &datapb.SegmentInfo{
+		ID: 5, CollectionID: 100, NumOfRows: 17, StorageVersion: 3, State: commonpb.SegmentState_Flushed,
+		ManifestPath: storagev2.MarshalManifestPath("data/insert_log/100/1/5", 1),
+		Binlogs:      logs, Deltalogs: logs, Statslogs: logs, Bm25Statslogs: logs,
+		Stats: &datapb.Statistics{
+			InsertBinlogCount: 1, DeltaBinlogCount: 1, DeleteNumRows: 2,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 9, FieldIds: []int64{100}}}},
+		},
+	}
+	coll := &CollectionInfo{ID: 100, Schema: fullNullCountsSchema()}
+	store := NewMetaStore(nil)
+	collectionsOf(store).Put(coll)
+	for _, state := range []commonpb.SegmentState{commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped} {
+		t.Run(state.String(), func(t *testing.T) {
+			input := proto.CloneOf(seg)
+			input.State = state
+			input.Deltalogs = logs
+			store.PutSegment(input)
+			got, ok := store.GetSegment(5)
+			require.True(t, ok)
+			want := proto.CloneOf(seg)
+			want.State = state
+			want.Binlogs, want.Deltalogs, want.Statslogs, want.Bm25Statslogs = nil, nil, nil, nil
+			require.True(t, proto.Equal(want, got), "stored %v", got)
+			require.Equal(t, int64(41), logs[0].Binlogs[0].LogID)
+		})
+	}
+	for name, change := range map[string]func(*datapb.SegmentInfo){
+		"v2":                 func(s *datapb.SegmentInfo) { s.StorageVersion = 2 },
+		"old growing writer": func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Growing },
+		"old sealed writer":  func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Sealed },
+		"materialized after downgrade": func(s *datapb.SegmentInfo) {
+			// v3.0.0 preserves unknown Stats but writes the new group's own KV.
+			s.Binlogs = append(s.Binlogs, &datapb.FieldBinlog{
+				FieldID: 101, ChildFields: []int64{101},
+				Binlogs: []*datapb.Binlog{{LogID: 42, EntriesNum: 17, MemorySize: 2000000}},
+			})
+		},
+		"group ID is not a member": func(s *datapb.SegmentInfo) {
+			s.Binlogs[0].ChildFields = nil
+		},
+		"partially covered": func(s *datapb.SegmentInfo) {
+			s.Binlogs[0].ChildFields = []int64{100, 101}
+		},
+		"import":          func(s *datapb.SegmentInfo) { s.IsImporting = true },
+		"external":        func(s *datapb.SegmentInfo) { s.LastExternalRefreshJobId = 10 },
+		"no stats":        func(s *datapb.SegmentInfo) { s.Stats = nil },
+		"old stats":       func(s *datapb.SegmentInfo) { s.Stats.LoadResource = nil },
+		"missing deletes": func(s *datapb.SegmentInfo) { s.Stats.DeltaBinlogCount = 0 },
+		"empty":           func(s *datapb.SegmentInfo) { s.ManifestPath = "" },
+		"invalid":         func(s *datapb.SegmentInfo) { s.ManifestPath = "bad" },
+		"uncommitted":     func(s *datapb.SegmentInfo) { s.ManifestPath = storagev2.MarshalManifestPath("data", 0) },
+		"blank":           func(s *datapb.SegmentInfo) { s.ManifestPath = storagev2.MarshalManifestPath(" ", 3) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			legacy := proto.CloneOf(seg)
+			change(legacy)
+			want := proto.CloneOf(legacy)
+			pruneManifestLogs(legacy, coll)
+			require.True(t, proto.Equal(want, legacy))
+		})
+	}
+	pruneManifestLogs(seg, nil)
+	pruneManifestLogs(seg, &CollectionInfo{ID: 100})
+	require.NotEmpty(t, seg.Deltalogs)
 }

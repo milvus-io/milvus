@@ -2989,3 +2989,59 @@ func (s *DataNodeServicesSuite) TestCopySegmentAttemptInvalidRPC() {
 	s.NoError(merr.CheckRPCCall(status, err))
 	s.Nil(manager.Get(803))
 }
+
+func TestQueryCompactionManifestRollback(t *testing.T) {
+	const id int64 = 917
+	group := &datapb.FieldBinlog{
+		FieldID: 9, ChildFields: []int64{100}, Format: "parquet",
+		Binlogs: []*datapb.Binlog{{EntriesNum: 3, LogID: 723, TimestampFrom: 4, TimestampTo: 7, FieldNullCounts: map[int64]int64{100: 1}}},
+	}
+	logs := []*datapb.FieldBinlog{group}
+	output := &datapb.CompactionSegment{
+		SegmentID: 8, StorageVersion: storage.StorageV3, NumOfRows: 3, Manifest: `{"base_path":"seg","ver":2}`,
+		InsertLogs: logs, Stats: storage.BuildStatsFromFieldBinlogs(logs, nil, nil, nil),
+	}
+	result := &datapb.CompactionPlanResult{
+		PlanID: id, State: datapb.CompactionTaskState_completed, Type: datapb.CompactionType_MixCompaction,
+		Segments: []*datapb.CompactionSegment{output},
+	}
+	legacy := proto.CloneOf(result)
+	task := compactor.NewMockCompactor(t)
+	task.EXPECT().GetCompactionType().Return(datapb.CompactionType_MixCompaction)
+	task.EXPECT().GetPlanID().Return(id)
+	task.EXPECT().GetCollection().Return(int64(1))
+	task.EXPECT().GetChannelName().Return("ch")
+	task.EXPECT().GetSlotUsage().Return(1)
+	task.EXPECT().Compact().Return(result, nil)
+	task.EXPECT().Complete().Return()
+	executor := compactor.NewExecutor()
+	node := &DataNode{lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy), compactionExecutor: executor}
+	go executor.Start(t.Context())
+	ok, err := executor.Enqueue(task, taskcommon.Resource{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return executor.GetResults(id)[0].GetState() == datapb.CompactionTaskState_completed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	for _, upgraded := range []bool{true, false, true, false} {
+		props := taskcommon.NewProperties(nil)
+		props.AppendType(taskcommon.Compaction)
+		props.AppendTaskID(id)
+		props.AppendClusterID("test")
+		want := proto.CloneOf(legacy)
+		if upgraded {
+			props[taskcommon.OmitManifestBinlogsKey] = "true"
+			want.Segments[0].InsertLogs = nil
+		}
+		resp, err := node.QueryTask(t.Context(), &workerpb.QueryTaskRequest{Properties: props})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		wire := &datapb.CompactionStateResponse{}
+		require.NoError(t, proto.Unmarshal(resp.GetPayload(), wire))
+		require.Len(t, wire.GetResults(), 1)
+		require.True(t, proto.Equal(want, wire.GetResults()[0]))
+	}
+	direct, err := node.GetCompactionState(t.Context(), &datapb.CompactionStateRequest{PlanID: id})
+	require.NoError(t, merr.CheckRPCCall(direct, err))
+	require.True(t, proto.Equal(legacy, direct.GetResults()[0]))
+}

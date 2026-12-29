@@ -21,8 +21,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 )
 
 func TestImportManager(t *testing.T) {
@@ -282,4 +287,68 @@ func TestTaskManagerFailureCancelsReadersAndKeepsOriginalReason(t *testing.T) {
 	// Late completion cannot revive the canceled task either.
 	manager.Update(1, UpdateState(datapb.ImportTaskStateV2_Completed))
 	assert.Equal(t, datapb.ImportTaskStateV2_Failed, manager.Get(1).GetState())
+}
+
+func TestManifestImportLegacyPoll(t *testing.T) {
+	info := &datapb.ImportSegmentInfo{SegmentID: 7, ImportedRows: 20, ManifestPath: storagev2.MarshalManifestPath("files/insert_log/1/2/7", 3), Stats: &datapb.Statistics{
+		InsertBinlogCount: 4, TimestampFrom: 100, TimestampTo: 200, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+			{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 480},
+			{GroupId: 101, FieldIds: []int64{101}, MemorySize: 2048},
+		}},
+	}}
+	orig := proto.CloneOf(info)
+	task := &ImportTask{
+		req:          &datapb.ImportRequest{StorageVersion: storage.StorageV3},
+		segmentsInfo: map[int64]*datapb.ImportSegmentInfo{7: info}, allocator: allocator.NewLocalAllocator(71, 73),
+	}
+	require.True(t, storage.CanUseManifestImport(info))
+	for range 2 {
+		legacy, err := task.LegacySegmentsInfo()
+		require.NoError(t, err)
+		require.Len(t, legacy, 1)
+		require.Len(t, legacy[0].Binlogs, 2)
+		for i, fb := range legacy[0].Binlogs {
+			require.Len(t, fb.Binlogs, 1)
+			l := fb.Binlogs[0]
+			require.EqualValues(t, 71+i, l.GetLogID())
+			require.Empty(t, l.GetLogPath())
+			require.EqualValues(t, 20, l.EntriesNum)
+			require.EqualValues(t, 100, l.TimestampFrom)
+			require.EqualValues(t, 200, l.TimestampTo)
+			require.Equal(t, info.Stats.LoadResource.ColumnGroups[i].MemorySize, l.MemorySize)
+		}
+		require.True(t, proto.Equal(orig, task.GetSegmentsInfo()[0]))
+	}
+	partial := &datapb.ImportSegmentInfo{SegmentID: 7, ImportedRows: 10, Binlogs: []*datapb.FieldBinlog{{FieldID: 100}}}
+	task.segmentsInfo[7] = partial
+	UpdateSegmentInfo(info)(task)
+	UpdateSegmentInfo(partial)(task)
+	require.True(t, proto.Equal(orig, task.GetSegmentsInfo()[0]))
+	for _, change := range []func(*datapb.ImportSegmentInfo){
+		func(s *datapb.ImportSegmentInfo) { s.ManifestPath = "" },
+		func(s *datapb.ImportSegmentInfo) { s.Stats = nil },
+		func(s *datapb.ImportSegmentInfo) { s.Stats.DeltaBinlogCount = 1 },
+		func(s *datapb.ImportSegmentInfo) { s.Stats.LoadResource = nil },
+		func(s *datapb.ImportSegmentInfo) { s.Stats.TimestampFrom = 0 },
+	} {
+		legacy := proto.CloneOf(info)
+		change(legacy)
+		require.False(t, storage.CanUseManifestImport(legacy))
+	}
+}
+
+func TestManifestPartialImportLegacyPoll(t *testing.T) {
+	info := &datapb.ImportSegmentInfo{
+		SegmentID: 7, ManifestPath: storagev2.MarshalManifestPath("segments/7", 1),
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 3}, {EntriesNum: 5, LogID: 17}}}},
+	}
+	task := &ImportTask{
+		req:          &datapb.ImportRequest{StorageVersion: storage.StorageV3},
+		segmentsInfo: map[int64]*datapb.ImportSegmentInfo{7: info}, allocator: allocator.NewLocalAllocator(71, 72),
+	}
+	legacy, err := task.LegacySegmentsInfo()
+	require.NoError(t, err)
+	require.EqualValues(t, 71, legacy[0].Binlogs[0].Binlogs[0].LogID)
+	require.EqualValues(t, 17, legacy[0].Binlogs[0].Binlogs[1].LogID)
+	require.Zero(t, info.Binlogs[0].Binlogs[0].LogID)
 }

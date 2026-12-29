@@ -1070,6 +1070,25 @@ func (s *statsInspectorSuite) TestEstimateStatsTaskSize() {
 		s.Less(expected, segment.GetSegmentSize()*2)
 	})
 
+	s.Run("V3 projects persistent groups and falls back for legacy statistics", func() {
+		segment := newSegment(collectionID)
+		segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), nil, nil, nil)
+		segment.Binlogs = nil
+		collection := s.mt.GetCollection(collectionID)
+		s.Equal(residualBytes*2, s.inspector.estimateStatsTaskSize(collection, segment, indexpb.StatsSubJob_JsonKeyIndexJob))
+		s.Equal(residualBytes, s.inspector.estimateStatsTaskSize(collection, segment, indexpb.StatsSubJob_TextIndexJob))
+		segment.Stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{
+			{GroupId: 3, FieldIds: []int64{pkFieldID, jsonFieldID, textFieldID}, MemorySize: wholeRowSize / 2},
+			{GroupId: 5, FieldIds: []int64{textFieldID, pkFieldID, jsonFieldID}, MemorySize: wholeRowSize / 2},
+		}
+		s.Equal(residualBytes*2, s.inspector.estimateStatsTaskSize(collection, segment, indexpb.StatsSubJob_JsonKeyIndexJob))
+		// Partially overlapping groups cannot share a per-row deduction.
+		segment.Stats.LoadResource.ColumnGroups[1].FieldIds = []int64{textFieldID, jsonFieldID}
+		s.Equal(wholeRowSize*2, s.inspector.estimateStatsTaskSize(collection, segment, indexpb.StatsSubJob_JsonKeyIndexJob))
+		segment.Stats.LoadResource = nil
+		s.Equal(wholeRowSize, s.inspector.estimateStatsTaskSize(collection, segment, indexpb.StatsSubJob_TextIndexJob))
+	})
+
 	s.Run("text job is not doubled", func() {
 		segment := newSegment(collectionID)
 		expected := residualBytes

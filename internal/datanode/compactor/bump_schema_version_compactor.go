@@ -862,6 +862,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}
 	sortedInsertLogs := storage.SortFieldBinlogs(insertLogs)
+	if err := assignManifestLogIDs(segment.GetStorageVersion(), sortedInsertLogs, alloc); err != nil {
+		return nil, err
+	}
 	if err := binlog.CompressFieldBinlogs(sortedInsertLogs); err != nil {
 		return nil, err
 	}
@@ -1175,25 +1178,13 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 	return nil
 }
 
-// buildNewInsertLogsV3 returns FieldBinlogs for the column groups this run
-// wrote, and nothing else. It deliberately does not merge the input segment's
-// FieldBinlogs: those come from the compaction plan, which copies them off
-// SegmentInfo, and for a StorageV3 segment recovered after a DataCoord restart
-// they are empty (#50410 stopped persisting per-field binlog KVs for V3).
-// The receiver (completeBumpSchemaVersionCompactionMutation in
-// internal/datacoord/meta.go) merges this array onto SegmentInfo.Binlogs,
-// which is where the materialized field's data becomes visible to the rest of
-// DataCoord — including index building — without replacing untouched groups.
-// Index eligibility is gated separately by the segment schema version.
-// This result is therefore load-bearing: dropping it silently makes the
-// materialized field permanently un-indexable.
+// buildNewInsertLogsV3 describes only the groups materialized by this run.
+// Older coordinators use these IDs and measurements to merge the added
+// fields without replacing untouched groups. Keep this compatibility data
+// available even when the current poller reads ManifestDelta and Statistics.
 func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bumpSchemaVersionWriterResult, fieldMemorySizes map[int64]int, totalRows int64) ([]*datapb.FieldBinlog, error) {
-	logIDStart, _, err := t.logIDAlloc.Alloc(uint32(len(writerResult.columnGroups)))
-	if err != nil {
-		return nil, err
-	}
 	newInsertLogs := make(map[int64]*datapb.FieldBinlog, len(writerResult.columnGroups))
-	for i, columnGroup := range writerResult.columnGroups {
+	for _, columnGroup := range writerResult.columnGroups {
 		fieldID := columnGroup.GroupID
 		newInsertLogs[fieldID] = &datapb.FieldBinlog{
 			FieldID:     fieldID,
@@ -1203,13 +1194,16 @@ func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bum
 				{
 					MemorySize: int64(fieldMemorySizes[fieldID]),
 					EntriesNum: totalRows,
-					LogID:      logIDStart + int64(i),
 				},
 			},
 		}
 	}
 
-	return storage.SortFieldBinlogs(newInsertLogs), nil
+	groups := storage.SortFieldBinlogs(newInsertLogs)
+	if err := assignManifestLogIDs(storage.StorageV3, groups, t.logIDAlloc); err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx context.Context, diff *schemaBumpPhysicalDiff) (*datapb.CompactionPlanResult, error) {

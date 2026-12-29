@@ -83,7 +83,7 @@ func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionNormal() {
 	s.Require().NoError(err)
 	s.Require().True(accepted)
 	executor.executeTask(<-executor.taskCh)
-	compactionResult := executor.getCompactionResult(s.task.GetPlanID())
+	compactionResult := ResultsForPoll(executor, s.task.GetPlanID(), true)[0]
 	s.Require().Equal(datapb.CompactionTaskState_completed, compactionResult.GetState())
 	s.Equal(before+1, compactionHistogramCount(s.T(), latency))
 

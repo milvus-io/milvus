@@ -147,21 +147,8 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		if _, basis := taskresource.BumpSchemaVersion(segInfo, taskProto.GetSchema(), taskProto.GetMaxSize()); basis > 0 {
 			plan.ReadBasisBytes = basis
 		}
-		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
-		})
+		input := compactionInput(segID, segInfo, taskProto.GetSchema())
+		plan.SegmentBinlogs = append(plan.SegmentBinlogs, input)
 		segments = append(segments, segInfo)
 	}
 
@@ -562,9 +549,8 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 		return nil, merr.WrapErrServiceInternalMsg("schema bump materialization requires DataCoord meta implementation")
 	}
 
-	// The column groups are merged onto SegmentInfo.Binlogs idempotently by
-	// FieldID, so the full result set is safe to pass even on the (schema-version
-	// gated) forward path.
+	// ManifestDelta supplies the new files. Keep the full worker result for
+	// the statistics update, including InsertLogs from legacy workers.
 	// No ExpectedManifest: a structured mutation is generated from the pointer
 	// current under the per-segment commit lock, and CommitSegmentManifest aborts
 	// publication itself if the pointer moves during manifest I/O. Pinning the
