@@ -18,9 +18,11 @@ package accesslog
 
 import (
 	"context"
+	"mime"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -33,8 +35,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// closeUploadTimeout bounds how long Close spends uploading the files that are
-// still queued, so an unreachable MinIO cannot hang the shutdown on them.
+// closeUploadTimeout bounds how long Close waits for the uploads and the
+// retention, so an unreachable MinIO cannot hang the shutdown.
 var closeUploadTimeout = 30 * time.Second
 
 type config struct {
@@ -56,6 +58,8 @@ type (
 	task          struct {
 		objectName string
 		filePath   string
+		// open since the file was queued, so it can be removed before the upload
+		file *os.File
 	}
 )
 
@@ -65,6 +69,10 @@ type minioHandler struct {
 
 	retentionPolicy RetentionFunc
 	client          *minio.Client
+
+	// ctx covers the uploads and the retention, Close cancels it on timeout
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	taskCh    chan task
 	closeCh   chan struct{}
@@ -147,21 +155,17 @@ func (c *minioHandler) scheduler() {
 	for {
 		select {
 		case task := <-c.taskCh:
-			// select picks at random when both channels are ready, so Close may
-			// have been called already. The drain's deadline then applies.
-			select {
-			case <-c.closeCh:
-				c.drain(task)
-				mlog.Warn(context.TODO(), "close minio logger handler")
-				return
-			default:
-			}
-
 			mlog.Info(context.TODO(), "Update access log file to minIO",
 				mlog.String("object name", task.objectName),
 				mlog.String("file path", task.filePath))
-			c.update(context.Background(), task.objectName, task.filePath, minio.PutObjectOptions{})
-			c.Retention()
+			c.upload(task)
+
+			// the queued files go before the retention once Close is called
+			select {
+			case <-c.closeCh:
+			default:
+				c.Retention()
+			}
 		case <-c.closeCh:
 			c.drain()
 			mlog.Warn(context.TODO(), "close minio logger handler")
@@ -170,30 +174,22 @@ func (c *minioHandler) scheduler() {
 	}
 }
 
-// drain uploads the pending tasks and the files which were queued before the
-// handler was closed.
-func (c *minioHandler) drain(pending ...task) {
-	ctx, cancel := context.WithTimeout(context.Background(), closeUploadTimeout)
-	defer cancel()
-	for _, t := range pending {
-		c.uploadOnClose(ctx, t)
-	}
+// drain uploads the files which were queued before the handler was closed.
+func (c *minioHandler) drain() {
 	for {
 		select {
 		case t := <-c.taskCh:
-			c.uploadOnClose(ctx, t)
+			c.upload(t)
 		default:
 			return
 		}
 	}
 }
 
-func (c *minioHandler) uploadOnClose(ctx context.Context, t task) {
-	// A canceled multipart upload in minio-go v7.0.73 leaves goroutines blocked
-	// and sends no abort, so use a single PUT, which has neither problem.
-	err := c.update(ctx, t.objectName, t.filePath, minio.PutObjectOptions{DisableMultipart: true})
-	if err != nil {
-		mlog.Warn(ctx, "failed to upload access log file on close",
+func (c *minioHandler) upload(t task) {
+	defer t.file.Close()
+	if err := c.update(c.ctx, t.file, t.filePath); err != nil {
+		mlog.Warn(c.ctx, "failed to upload access log file",
 			mlog.String("object name", t.objectName),
 			mlog.Err(err))
 	}
@@ -203,6 +199,7 @@ func (c *minioHandler) start(queueLen int) error {
 	c.closeWg = sync.WaitGroup{}
 	c.closeCh = make(chan struct{})
 	c.taskCh = make(chan task, queueLen)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 
 	c.closeWg.Add(1)
 	go c.scheduler()
@@ -210,9 +207,17 @@ func (c *minioHandler) start(queueLen int) error {
 }
 
 func (c *minioHandler) Update(objectName string, filePath string) {
+	file, err := os.Open(objectName)
+	if err != nil {
+		mlog.Warn(context.TODO(), "failed to open access log file for upload",
+			mlog.String("object name", objectName),
+			mlog.Err(err))
+		return
+	}
 	c.taskCh <- task{
 		objectName: objectName,
 		filePath:   filePath,
+		file:       file,
 	}
 	taskNum := len(c.taskCh)
 	if taskNum >= cap(c.taskCh)/2 {
@@ -221,9 +226,18 @@ func (c *minioHandler) Update(objectName string, filePath string) {
 }
 
 // update log file to minio
-func (c *minioHandler) update(ctx context.Context, objectName string, filePath string, opts minio.PutObjectOptions) error {
-	path := join(c.rootPath, filePath)
-	_, err := c.client.FPutObject(ctx, c.bucketName, path, objectName, opts)
+func (c *minioHandler) update(ctx context.Context, file *os.File, filePath string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	_, err = c.client.PutObject(ctx, c.bucketName, join(c.rootPath, filePath), file, info.Size(), minio.PutObjectOptions{
+		ContentType: mime.TypeByExtension(filepath.Ext(filePath)),
+		// A canceled multipart upload in minio-go v7.0.73 leaves goroutines
+		// blocked and sends no abort, a single PUT has neither problem. S3 limits
+		// it to 5 GiB.
+		DisableMultipart: info.Size() <= 5<<30,
+	})
 	return err
 }
 
@@ -232,7 +246,19 @@ func (c *minioHandler) Retention() error {
 		return nil
 	}
 
-	objects := c.client.ListObjects(context.Background(), c.bucketName, minio.ListObjectsOptions{Prefix: c.rootPath, Recursive: false})
+	// Retention is only cleanup, so Close stops it at once, which leaves the time
+	// to the queued uploads.
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.closeCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	objects := c.client.ListObjects(ctx, c.bucketName, minio.ListObjectsOptions{Prefix: c.rootPath, Recursive: false})
 	removeObjects := make(chan minio.ObjectInfo)
 	go func() {
 		defer close(removeObjects)
@@ -243,13 +269,15 @@ func (c *minioHandler) Retention() error {
 		}
 	}()
 
-	for rErr := range c.client.RemoveObjects(context.Background(), c.bucketName, removeObjects, minio.RemoveObjectsOptions{GovernanceBypass: false}) {
-		if rErr.Err != nil {
+	// Read every result, the senders block forever otherwise.
+	var err error
+	for rErr := range c.client.RemoveObjects(ctx, c.bucketName, removeObjects, minio.RemoveObjectsOptions{GovernanceBypass: false}) {
+		if rErr.Err != nil && err == nil {
 			mlog.Warn(context.TODO(), "failed to remove retention objects", mlog.Err(rErr.Err))
-			return rErr.Err
+			err = rErr.Err
 		}
 	}
-	return nil
+	return err
 }
 
 func (c *minioHandler) removeWithPrefix(prefix string) error {
@@ -290,7 +318,10 @@ func (c *minioHandler) Clean() error {
 func (c *minioHandler) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closeCh)
+		timer := time.AfterFunc(closeUploadTimeout, c.cancel)
+		defer timer.Stop()
 		c.closeWg.Wait()
+		c.cancel()
 	})
 	return nil
 }
