@@ -19,6 +19,7 @@ package storage
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -101,7 +102,10 @@ func resolveSnapshotIndexFiles(ctx context.Context, snapshot *SnapshotData, conf
 	var statsMu sync.Mutex
 	var resolvedStats map[int64]packed.ManifestSnapshotMeta
 	if read != nil || readMeta != nil {
-		io := packed.NewManifestIOContext(limit)
+		// Pass the duration down to the executor. Only it knows when both
+		// the caller's read slot and the process-wide FFI slot are held.
+		timeout, _ := ctx.Value(snapshotReadTimeoutKey{}).(time.Duration)
+		io := packed.NewManifestReadIOContext(limit, timeout)
 		defer io.Close()
 		boundRead = func(readCtx context.Context, manifestPath string) ([]packed.ManifestIndexInfo, error) {
 			if readMeta != nil {

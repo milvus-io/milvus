@@ -29,6 +29,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -259,6 +260,91 @@ type manifestDeadlineOnlyContext struct {
 
 func (ctx manifestDeadlineOnlyContext) Deadline() (time.Time, bool) {
 	return ctx.deadline, true
+}
+
+func TestManifestReadIOContext_AdmissionAndDrain(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := MarshalManifestPath(path.Join(cfg.RootPath, "timed"), ManifestEarliest)
+	previous := manifestFFI
+	manifestFFI = &manifestFFILimit{slots: semaphore.NewWeighted(1)}
+	defer func() { manifestFFI = previous }()
+
+	t.Run("single permit and read-only executor", func(t *testing.T) {
+		io := NewManifestReadIOContext(1, time.Second)
+		defer io.Close()
+		_, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, base, cfg, &ManifestUpdates{
+			Indexes: []ManifestIndexInfo{{IndexID: 1}},
+		})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		err = SubmitManifestIndexInfos(t.Context(), io, base, cfg, func([]ManifestIndexInfo, error) {
+			t.Error("rejected submission must not complete")
+		})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		_, err = GetManifestIndexInfosAsync(t.Context(), io, base, cfg)
+		require.NoError(t, err)
+		require.True(t, manifestFFI.slots.TryAcquire(1))
+		releaseManifestFFI()
+	})
+
+	t.Run("close wakes queued admission", func(t *testing.T) {
+		io := NewManifestReadIOContext(1, time.Second)
+		defer io.Close()
+		require.NoError(t, acquireManifestFFI(t.Context()))
+		defer releaseManifestFFI()
+		done := make(chan error, 1)
+		go func() {
+			_, err := GetManifestSnapshotMetaAsync(t.Context(), io, base, cfg)
+			done <- err
+		}()
+		require.Eventually(t, func() bool { return len(io.slots) == 1 }, time.Second, time.Millisecond)
+		go io.Close()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close waited for a process permit held by another caller")
+		}
+		require.Empty(t, io.slots)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		parent time.Duration
+	}{
+		{"object timeout", 100 * time.Millisecond, time.Minute},
+		{"earlier parent", time.Minute, 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			io := NewManifestReadIOContext(1, tc.budget)
+			defer io.Close()
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			entered, err := testQueueManifestBlock(io, release)
+			require.NoError(t, err)
+			<-entered
+			ctx, cancel := context.WithTimeout(t.Context(), tc.parent)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := GetManifestSnapshotMetaAsync(ctx, io, base, cfg)
+				done <- err
+			}()
+			require.Eventually(t, func() bool { return len(io.tasks) == 1 }, time.Second, time.Millisecond)
+			// Accepted native work must drain even after the deadline.
+			<-time.After(2 * min(tc.budget, tc.parent))
+			require.Empty(t, done)
+			require.False(t, manifestFFI.slots.TryAcquire(1))
+			unblock()
+			require.ErrorIs(t, <-done, context.DeadlineExceeded)
+			require.Empty(t, io.slots)
+			require.True(t, manifestFFI.slots.TryAcquire(1))
+			releaseManifestFFI()
+			_, err = GetManifestSnapshotMetaAsync(t.Context(), io, base, cfg)
+			require.NoError(t, err, "the same executor must admit another read after draining")
+		})
+	}
 }
 
 func TestAsyncManifestNativeQueueDeadline(t *testing.T) {

@@ -1059,142 +1059,100 @@ func TestSyncCopySegmentTask_TargetCompletenessValidation(t *testing.T) {
 
 func TestResolveSnapshotIndexFiles_TimeoutStartsAfterManifestPermitAcquired(t *testing.T) {
 	paramtable.Init()
-	origMaxConn := Params.MinioCfg.MaxConnections.SwapTempValue("1")
-	t.Cleanup(func() { Params.MinioCfg.MaxConnections.SwapTempValue(origMaxConn) })
 	origConc := Params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.SwapTempValue("4")
 	t.Cleanup(func() { Params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.SwapTempValue(origConc) })
 
-	for _, withStats := range []bool{false, true} {
-		name := "index_only"
-		if withStats {
-			name = "index_and_stats"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		connections string
+		withStats   bool
+		cancel      bool
+	}{
+		{"index_only", "4", false, false},
+		{"index_and_stats", "4", true, false},
+		{"serial_datacoord", "1", false, false},
+		{"cancel_queued", "1", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := Params.MinioCfg.MaxConnections.SwapTempValue(tc.connections)
+			t.Cleanup(func() { Params.MinioCfg.MaxConnections.SwapTempValue(orig) })
 			mt := &meta.Meta{}
-			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: "files"}
-
-			var segments []*datapb.SegmentDescription
-			var buildIDs []int64
-			var storageManifests []*datapb.StorageV2SegmentManifest
-			expectedByPath := make(map[string]packed.ManifestIndexInfo)
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			snap := &snapshotstorage.SnapshotData{
+				SnapshotInfo:           &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
+				IndexFilesFromManifest: true,
+				Indexes:                []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100}},
+			}
 			for i := int64(1); i <= 4; i++ {
 				buildID := 100 + i
-				buildIDs = append(buildIDs, buildID)
-				manifestPath := fmt.Sprintf(`{"base_path":"insert_log/1/2/%d","ver":1}`, i)
-				segments = append(segments, &datapb.SegmentDescription{
-					SegmentId:        i,
-					PartitionId:      2,
-					ManifestPath:     manifestPath,
-					StorageVersion:   storage.StorageV3,
-					ManifestHasIndex: proto.Bool(true),
+				base := path.Join(cfg.RootPath, fmt.Sprintf("insert_log/1/2/%d", i))
+				version := indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
+				initial := packed.MarshalManifestPath(base, packed.ManifestEarliest)
+				prefix := metautil.NewIndexPathBuilder(cfg.RootPath, version, 1, 2, i, buildID, 1).WithManifestPath(initial).BuildPrefix()
+				relative, err := packed.ManifestIndexRelativePath(base, prefix)
+				require.NoError(t, err)
+				committed, err := packed.CommitManifestUpdates(initial, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{{
+					ColumnName: "vec", IndexName: "idx", IndexType: "HNSW", Path: relative,
+					IndexID: 10, FieldID: 100, BuildID: buildID, IndexVersion: 1,
+					IndexStorePathVersion: version, IndexFileKeys: []string{"index_0"},
+				}}})
+				require.NoError(t, err)
+				snap.BuildIDs = append(snap.BuildIDs, buildID)
+				snap.Segments = append(snap.Segments, &datapb.SegmentDescription{
+					SegmentId: i, PartitionId: 2, ManifestPath: committed,
+					StorageVersion: storage.StorageV3, ManifestHasIndex: proto.Bool(true),
 				})
-				if withStats {
-					storageManifests = append(storageManifests, &datapb.StorageV2SegmentManifest{
-						SegmentId: i,
-						SegmentMeta: &datapb.SnapshotSegmentMeta{
-							TextIndexBuildIds: map[int64]int64{100: buildID},
-						},
+				if tc.withStats {
+					snap.StorageManifests = append(snap.StorageManifests, &datapb.StorageV2SegmentManifest{
+						SegmentId:   i,
+						SegmentMeta: &datapb.SnapshotSegmentMeta{TextIndexBuildIds: map[int64]int64{100: buildID}},
 					})
 				}
-				committed := packed.CommittedManifestPath(fmt.Sprintf("insert_log/1/2/%d", i), 1, 0, cfg.GetStorageType())
-				prefix := metautil.NewIndexPathBuilder(
-					cfg.GetRootPath(), indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-					1, 2, i, buildID, 1,
-				).WithManifestPath(committed).BuildPrefix()
-				expectedByPath[committed] = packed.ManifestIndexInfo{
-					BuildID:               buildID,
-					IndexID:               10,
-					FieldID:               100,
-					IndexName:             "idx",
-					IndexType:             "HNSW",
-					IndexVersion:          1,
-					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-					Path:                  prefix,
-					IndexFileKeys:         []string{"index_0"},
-				}
-			}
-			newSnap := func() *snapshotstorage.SnapshotData {
-				clonedSegs := make([]*datapb.SegmentDescription, len(segments))
-				for i, s := range segments {
-					clonedSegs[i] = proto.Clone(s).(*datapb.SegmentDescription)
-				}
-				return &snapshotstorage.SnapshotData{
-					SnapshotInfo:           &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
-					IndexFilesFromManifest: true,
-					BuildIDs:               buildIDs,
-					Indexes:                []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100}},
-					Segments:               clonedSegs,
-					StorageManifests:       storageManifests,
-				}
 			}
 
-			var calls atomic.Int32
-			var missingDeadline atomic.Bool
-			var stallRead atomic.Bool
-			handleRead := func(ctx context.Context, manifestPath string) ([]packed.ManifestIndexInfo, error) {
-				calls.Add(1)
-				if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-					missingDeadline.Store(true)
-				}
-				if stallRead.Load() {
-					<-ctx.Done()
-					return nil, ctx.Err()
-				}
-				// 4 serial reads * 60ms = 240ms > 150ms per-object timeout.
-				// All 4 must succeed because the 150ms timer starts after acquiring
-				// the single shared manifestReadSlots permit.
+			// Hold every process slot past the object budget, even for cache hits.
+			// The first serial reader also holds the only DataCoord permit.
+			attempts, release := packed.BlockManifestFFIForTest(t)
+			const budget = 200 * time.Millisecond
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- snapshotstorage.ResolveSnapshotIndexFilesWithStats(
+					snapshotstorage.WithSnapshotReadTimeout(parent, budget), snap, cfg,
+					mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO)
+			}()
+			require.Eventually(t, func() bool { return attempts() == meta.SegmentIndexManifestReadConcurrency() }, 3*time.Second, time.Millisecond)
+			if tc.cancel {
+				cancel()
 				select {
-				case <-time.After(60 * time.Millisecond):
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				case err := <-done:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(2 * time.Second):
+					release()
+					<-done
+					t.Fatal("parent cancellation did not wake queued reads")
 				}
-				return []packed.ManifestIndexInfo{expectedByPath[manifestPath]}, nil
+				return
 			}
-
-			var idxCalls atomic.Int32
-			var metaCalls atomic.Int32
-			mockIdx := mockey.Mock(packed.GetManifestIndexInfosAsync).To(
-				func(ctx context.Context, _ *packed.ManifestIOContext, manifestPath string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-					idxCalls.Add(1)
-					return handleRead(ctx, manifestPath)
-				}).Build()
-			t.Cleanup(func() { mockIdx.UnPatch() })
-			mockMeta := mockey.Mock(packed.GetManifestSnapshotMetaAsync).To(
-				func(ctx context.Context, _ *packed.ManifestIOContext, manifestPath string, _ *indexpb.StorageConfig) (packed.ManifestSnapshotMeta, error) {
-					metaCalls.Add(1)
-					entries, err := handleRead(ctx, manifestPath)
-					return packed.ManifestSnapshotMeta{Indexes: entries}, err
-				}).Build()
-			t.Cleanup(func() { mockMeta.UnPatch() })
-
-			ctx := snapshotstorage.WithSnapshotReadTimeout(context.Background(), 150*time.Millisecond)
-			err := snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO)
-			require.NoError(t, err)
-			require.EqualValues(t, 4, calls.Load())
-			if withStats {
-				require.EqualValues(t, 4, metaCalls.Load())
-				require.Zero(t, idxCalls.Load())
+			<-time.After(2 * budget)
+			release()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("manifest reads did not drain")
+			}
+			require.Equal(t, 4, attempts())
+			for i, segment := range snap.Segments {
+				require.Len(t, segment.IndexFiles, 1)
+				require.Equal(t, snap.BuildIDs[i], segment.IndexFiles[0].BuildID)
+			}
+			if tc.withStats {
+				require.Len(t, snap.ResolvedManifestStats, 4)
 			} else {
-				require.EqualValues(t, 4, idxCalls.Load())
-				require.Zero(t, metaCalls.Load())
+				require.Empty(t, snap.ResolvedManifestStats)
 			}
-			require.False(t, missingDeadline.Load())
-
-			// A stalled actual read after acquiring the permit must still time out promptly.
-			stallRead.Store(true)
-			start := time.Now()
-			err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Less(t, time.Since(start), 2*time.Second)
-
-			// Parent cancellation while queued behind the shared permit cancels immediately.
-			parentCtx, cancelParent := context.WithCancel(context.Background())
-			cancelParent()
-			err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(
-				snapshotstorage.WithSnapshotReadTimeout(parentCtx, 30*time.Second),
-				newSnap(), cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO,
-			)
-			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
 }

@@ -70,11 +70,10 @@ import (
 // Async manifest executor worker (wrapped):
 //   - runWorker               (C.milvusRunManifestTask)           manifest_async.go
 //
-//   The caller's submitOpen/submitCommit only enqueue to the native async
-//   engine; the actual blocking manifest I/O runs on these workers, so bounding
-//   worker execution bounds the async path's threads process-wide. The worker
-//   never re-enters acquire for native continuations (rejected enqueues run
-//   inline on the same worker), so this cannot deadlock with the budget.
+//   Workers normally acquire the budget before running a native task. On a
+//   timed read executor getManifestAsync acquires it before submitting the
+//   open and holds it through completion, so queue time does not consume the
+//   read deadline. The worker never acquires the same permit twice.
 //
 // Quick staging / parse cgo (not wrapped): these build in-memory column-group /
 // properties / stat descriptors or copy loaded manifest bytes and do not block

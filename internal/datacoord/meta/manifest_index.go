@@ -23,7 +23,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -159,14 +158,12 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	readCtx, cancel := snapshotstorage.ApplySnapshotReadTimeout(ctx)
-	defer cancel()
 	// Per-request readers allocate their native context only after admission.
 	if io == nil {
 		io = packed.NewManifestIOContext(1)
 		defer io.Close()
 	}
-	return packed.GetManifestIndexInfosAsync(readCtx, io, manifestPath, config)
+	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
 
 // ReadManifestSnapshotMetaWithIO shares the read budget with ReadManifestIndexesWithIO
@@ -180,13 +177,11 @@ func (m *Meta) ReadManifestSnapshotMetaWithIO(ctx context.Context, io *packed.Ma
 	if err := ctx.Err(); err != nil {
 		return packed.ManifestSnapshotMeta{}, err
 	}
-	readCtx, cancel := snapshotstorage.ApplySnapshotReadTimeout(ctx)
-	defer cancel()
 	if io == nil {
 		io = packed.NewManifestIOContext(1)
 		defer io.Close()
 	}
-	return packed.GetManifestSnapshotMetaAsync(readCtx, io, manifestPath, config)
+	return packed.GetManifestSnapshotMetaAsync(ctx, io, manifestPath, config)
 }
 
 // SubmitManifestIndexRead shares the read budget with runtime reads. Completion

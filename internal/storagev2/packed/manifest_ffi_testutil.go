@@ -29,6 +29,7 @@ import "C"
 
 import (
 	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -42,17 +43,26 @@ import (
 // the number of subsequent admission attempts. Run only in a nonparallel test.
 func HoldManifestFFIForTest(t *testing.T) func() int {
 	t.Helper()
+	attempts, _ := BlockManifestFFIForTest(t)
+	return attempts
+}
+
+// BlockManifestFFIForTest also allows the test to release the budget while
+// readers are queued. The real semaphore and native executor remain in use.
+func BlockManifestFFIForTest(t *testing.T) (attempts func() int, release func()) {
+	t.Helper()
 	require.NoError(t, acquireManifestFFI(t.Context()))
 	held := int64(1)
 	for manifestFFI.slots.TryAcquire(1) {
 		held++
 	}
 	admission := mockey.Mock(acquireManifestFFI).Build()
+	release = sync.OnceFunc(func() { manifestFFI.slots.Release(held) })
 	t.Cleanup(func() {
-		manifestFFI.slots.Release(held)
+		release()
 		admission.UnPatch()
 	})
-	return admission.Times
+	return admission.Times, release
 }
 
 func testManifestFieldIDsFromColumns(columnNames []*string, numColumns int) (map[int64]struct{}, error) {
