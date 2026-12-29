@@ -77,7 +77,7 @@ CheckKernelSupport() noexcept {
     }
 
     // Older kernels can create a ring without supporting non-vectored writes.
-    constexpr unsigned count = IORING_OP_WRITE + 1;
+    constexpr unsigned count = IORING_OP_LAST;
     alignas(io_uring_probe) unsigned char
         buffer[sizeof(io_uring_probe) + count * sizeof(io_uring_probe_op)]{};
     auto* probe = reinterpret_cast<io_uring_probe*>(buffer);
