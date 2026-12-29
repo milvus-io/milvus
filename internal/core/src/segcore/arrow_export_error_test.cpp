@@ -33,9 +33,9 @@
 #include <utility>
 #include <vector>
 
-#include "storage/LoadPriority.h"
 #include "common/EasyAssert.h"
 #include "common/ColumnarArrayChunkBuilder.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/Schema.h"
 #include "pb/cgo_msg.pb.h"
 #include "pb/plan.pb.h"
@@ -100,7 +100,7 @@ class FaultingSegment final : public SegmentGrowingImpl {
         EXPECT_NE(ctx, nullptr);
         if (ctx != nullptr) {
             EXPECT_EQ(ctx->runtime_load_priority,
-                      milvus::kUrgentRuntimeLoadPriority);
+                      milvus::LoadSchedulingPriority::Urgent);
         }
         fault();
         auto data = std::make_unique<DataArray>();
