@@ -689,7 +689,6 @@ struct ColumnGroupMaterializationParams {
     bool use_mmap;
     bool enable_async_load;
     bool mmap_populate;
-    MmapChunkWritebackMode writeback_mode;
     std::string mmap_dir_path;
     milvus::proto::common::LoadPriority load_priority;
     std::string cache_key_suffix;
@@ -757,7 +756,6 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.fallback_bytes_per_row,
             context.insert_channel,
             std::move(column_size_estimate),
-            context.writeback_mode,
             context.enable_async_load,
             context.struct_projections);
     translator_timer.End();
@@ -1147,7 +1145,8 @@ ChunkedSegmentSealedImpl::HasPkIndex(
 index::IIndexReaderBasePtr
 ChunkedSegmentSealedImpl::CreatePkIndexReader(
     milvus::OpContext* op_ctx,
-    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    const std::shared_ptr<const RuntimeResourceState>& runtime,
+    int64_t* selected_id) const {
     if (runtime == nullptr) {
         return nullptr;
     }
@@ -1155,6 +1154,10 @@ ChunkedSegmentSealedImpl::CreatePkIndexReader(
          runtime->indexes.Entries(primary_key_field_id_)) {
         if (!is_pk_lookup_registration(registration)) {
             continue;
+        }
+        if (selected_id != nullptr) {
+            const auto* id = registration.key.identity.prebuilt_id();
+            *selected_id = id == nullptr ? 0 : *id;
         }
         return runtime->indexes.CreateIndexReader(op_ctx, registration.key);
     }
@@ -3166,9 +3169,6 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .use_mmap = use_mmap,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
-        .writeback_mode =
-            (policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                   : MmapChunkWritebackMode::Disabled),
         .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
         .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
@@ -3747,9 +3747,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0,
                    "[StorageV2] The row count of field data is 0");
 
@@ -3824,7 +3821,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 milvus_field_ids.size(),
                 load_info.load_priority,
                 warmup_policy,
-                writeback_mode,
                 packing.force_one_row_group_per_cell,
                 std::move(packing.skip_metrics_by_field));
         auto chunked_column_group =
@@ -3864,9 +3860,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0, "The row count of field data is 0");
 
         auto field_id = FieldId(id);
@@ -3983,8 +3976,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                         policy.enable_mmap,
                         policy.mmap_populate,
                         load_info.load_priority,
-                        policy.warmup_policy,
-                        writeback_mode);
+                        policy.warmup_policy);
 
             auto data_type = field_meta.get_data_type();
             auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -5836,9 +5828,36 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     // PK-ordered offsets directly, equivalent to the sorted path (design
     // 20261119). Unlimited/NoLimit (-1/0) both map to "all" inside the index
     // implementation (limit <= 0).
+    // Record only completed calls. A registered index can still fall
+    // back to pk2offset when a compatible reader is unavailable.
+    const auto record_path =
+        [&](const char* path, int64_t returned, int64_t index_id = 0) {
+            if (!tracer::IsTraceEnabled()) {
+                return;
+            }
+            auto span = tracer::GetRootSpan();
+            if (!span || !span->IsRecording()) {
+                return;
+            }
+            span->SetAttribute("segment_id", get_segment_id());
+            span->SetAttribute("pk_lookup.path", path);
+            span->SetAttribute("pk_lookup.index_id", index_id);
+            span->SetAttribute("pk_lookup.returned", returned);
+            // Avoid reporting a newer publication's version for this read.
+            auto state = CapturePublishedState();
+            if (state && state->runtime == runtime && state->load_info) {
+                const auto& info = *state->load_info;
+                if (auto revision =
+                        ::ParseLoonManifestPath(info.GetManifestPath())) {
+                    span->SetAttribute("manifest_version", revision->version);
+                }
+            }
+        };
     if (!is_sorted_by_pk_) {
         if (HasPkIndex(runtime)) {
-            auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+            int64_t selected_id = 0;
+            auto pk_reader =
+                CreatePkIndexReader(nullptr, runtime, &selected_id);
             if (pk_reader != nullptr) {
                 switch (primary_key_type_) {
                     case DataType::INT64: {
@@ -5847,6 +5866,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
+                            record_path("system_reader",
+                                        result.first.size(),
+                                        selected_id);
                             return {std::move(result.first), result.second};
                         }
                         break;
@@ -5857,6 +5879,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
+                            record_path("system_reader",
+                                        result.first.size(),
+                                        selected_id);
                             return {std::move(result.first), result.second};
                         }
                         break;
@@ -5870,7 +5895,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
-        return pk_cell->pk2offset().find_first_n(limit, bitset);
+        auto result = pk_cell->pk2offset().find_first_n(limit, bitset);
+        record_path("pk2offset", result.first.size());
+        return result;
     }
     if (limit == Unlimited || limit == NoLimit) {
         limit = runtime != nullptr ? runtime->row_count : 0;
@@ -5917,6 +5944,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                         ++emitted;
                     } else {
                         // A passing group exists beyond the filled limit.
+                        record_path("sorted", offsets.size());
                         return std::pair{std::move(offsets), true};
                     }
                 }
@@ -5930,9 +5958,11 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                 offsets.push_back(group_latest);
                 ++emitted;
             } else {
+                record_path("sorted", offsets.size());
                 return std::pair{std::move(offsets), true};
             }
         }
+        record_path("sorted", offsets.size());
         return std::pair{std::move(offsets), false};
     };
 
@@ -9428,7 +9458,6 @@ static void
 SetLoadStorageSettings(FieldLoadPolicy& policy,
                        const storage::MmapConfig& config) {
     policy.mmap_populate = config.GetMmapPopulate();
-    policy.mmap_writeback = config.GetMmapWriteback();
     policy.mmap_dir_path = storage::LocalChunkManagerSingleton::GetInstance()
                                .GetChunkManager()
                                ->GetRootPath();
@@ -11046,9 +11075,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         id_);
     const bool use_mmap = policy.enable_mmap;
     const auto& mmap_dir_path = policy.mmap_dir_path;
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     int64_t size = runtime.row_count;
     AssertInfo(size > 0, "Chunked Sealed segment must have more than 0 row");
     auto field_data_info = FieldDataInfo(field_id.get(),
@@ -11087,7 +11113,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             use_mmap,
             policy.mmap_populate,
             warmup_policy,
-            writeback_mode,
             struct_offsets);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
         std::move(translator), nullptr);
@@ -11262,9 +11287,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
         const auto& policy = policies.at(field_id);
         const bool use_mmap = policy.enable_mmap;
         const auto& mmap_dir_path = policy.mmap_dir_path;
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         int64_t size = committer.runtime()->row_count;
         AssertInfo(size > 0,
                    "Chunked Sealed segment must have more than 0 row");
@@ -11306,7 +11328,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 use_mmap,
                 policy.mmap_populate,
                 warmup_policy,
-                writeback_mode,
                 struct_offsets);
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translator), nullptr);
@@ -11776,9 +11797,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
         return;
     }
 
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     if (task.action.policy.lazy_materialization) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);
@@ -11847,7 +11865,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),
             /*column_size_estimate=*/std::move(column_size_estimate),
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load,
             std::move(struct_projections));
     const auto chunked_column_group =

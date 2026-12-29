@@ -18,16 +18,13 @@ package proxy
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -36,9 +33,9 @@ import (
 // retryDQL replans the entire request when its read view has
 // retired, including schema lookup and all shard results. This also applies to
 // explicitly loaded collections. Iterators retain their original read binding.
-func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) (bool, error)) error {
-	iteratorValue, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
-	isIterator, _ := strconv.ParseBool(iteratorValue)
+// Each RPC supplies its own iterator decision because Search and Query accept
+// different flag values.
+func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, isIterator bool, execute func(context.Context) (bool, error)) error {
 	refreshes := 0
 	autoLoad := Params.ProxyCfg.EnableAutoLoad.GetAsBool()
 	timing := getDQLTiming(ctx)
@@ -72,7 +69,7 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 
 		timing.Ready()
 		again, err = execute(ctx)
-		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) {
+		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) && retry.IsRecoverable(err) {
 			timing.RetryWait()
 			return true, err
 		}
@@ -188,12 +185,19 @@ func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName stri
 }
 
 func (node *Proxy) shouldRetryDMLLoad(err error) bool {
-	if err == nil || !Params.ProxyCfg.EnableAutoLoad.GetAsBool() ||
-		merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+	if err == nil || !Params.ProxyCfg.EnableAutoLoad.GetAsBool() || merr.IsCanceledOrTimeout(err) {
 		return false
 	}
+	// With automatic loading this Proxy loads a collection that is not loaded,
+	// whoever is at fault. QueryCoord marks CollectionNotLoaded as an input
+	// error when its own copy of proxy.enableAutoLoad is off, and the two
+	// processes do not pick up a change of that setting at the same moment:
+	// this Proxy's value decides, so the mark must not stop the load.
 	if errors.Is(err, merr.ErrCollectionNotLoaded) {
 		return true
+	}
+	if merr.GetErrorType(err) == merr.InputError {
+		return false
 	}
 	return errors.Is(err, merr.ErrQueryViewNotReady)
 }

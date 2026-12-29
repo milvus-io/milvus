@@ -125,5 +125,5 @@ func TestRuntimeRecoversAndAdvancesBM25(t *testing.T) {
 	runtime.Close()
 	runtime.Close()
 	require.ErrorIs(t, runtime.Prepare(ctx, snapshot), context.Canceled)
-	require.Error(t, binding.advance(ctx, target))
+	require.Error(t, binding.advance(ctx, target, 0))
 }

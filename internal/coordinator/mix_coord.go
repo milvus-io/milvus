@@ -275,10 +275,20 @@ func (s *mixCoordImpl) enableExternalAccess() {
 	rootcoord.RegisterDDLCallbacks(s.rootcoordServer)
 	RegisterWALCallbacks(s)
 
-	// Publish Healthy only after every callback is registered. The distributed
-	// server waits on the barrier below before it starts serving external RPCs.
-	s.startAndUpdateHealthy()
+	// Only allocation RPCs can run until every callback is registered.
+	if !s.startAndUpdateHealthy() {
+		return
+	}
 	s.recoveryBarrier.Ready()
+}
+
+func (s *mixCoordImpl) AllocatorsReady() <-chan struct{} {
+	return s.rootcoordServer.AllocatorsReady()
+}
+
+// RecoveryDone is closed when all coordinator services can accept RPCs.
+func (s *mixCoordImpl) RecoveryDone() <-chan struct{} {
+	return s.recoveryBarrier.ready
 }
 
 func (s *mixCoordImpl) WaitForRecovery(ctx context.Context) error {
@@ -305,12 +315,15 @@ func (s *mixCoordImpl) Start() error {
 	return nil
 }
 
-// startAndUpdateHealthy is the internal impl actually start mixcoord
-// it could be invoked by:
-// - `Start()` when enableActiveStandBy is false
-// - `activateFunc` when enableActiveStandBy is true
-func (s *mixCoordImpl) startAndUpdateHealthy() {
-	s.UpdateStateCode(commonpb.StateCode_Healthy)
+// startAndUpdateHealthy transitions mixcoord from StandBy to Healthy and
+// starts active-only background work. It returns false when shutdown has
+// already moved the state out of StandBy.
+func (s *mixCoordImpl) startAndUpdateHealthy() bool {
+	if !s.stateCode.CompareAndSwap(int32(commonpb.StateCode_StandBy), int32(commonpb.StateCode_Healthy)) {
+		mlog.Info(s.ctx, "skip mixCoord activation because state is no longer standby",
+			mlog.String("state", s.GetStateCode().String()))
+		return false
+	}
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
 	s.startPosixCleanupTask()
@@ -325,6 +338,7 @@ func (s *mixCoordImpl) startAndUpdateHealthy() {
 	for _, fn := range fns {
 		fn()
 	}
+	return true
 }
 
 // OnActive runs fn once this replica is ACTIVE: sub-coordinators initialized,
@@ -483,6 +497,7 @@ func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 }
 
 func (s *mixCoordImpl) Stop() error {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	mlog.Info(s.ctx, "graceful stop")
 	// Deferred, not done first: /management/* is how an operator drives a
 	// drain, and unregistering up front would make this coordinator answer 503
@@ -596,6 +611,7 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
 		s.streamingCoord = nil

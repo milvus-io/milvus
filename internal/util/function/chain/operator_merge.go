@@ -410,9 +410,10 @@ func (op *MergeOp) ExecuteMulti(ctx *types.FuncContext, inputs []*DataFrame) (*D
 // mergeInputLayout is resolved and validated once before any strategy reads
 // Arrow values. Candidate identity is determined only by fixed system columns.
 type mergeInputLayout struct {
-	numChunks  int
-	idType     arrow.DataType
-	hasElement bool
+	numChunks   int
+	idType      arrow.DataType
+	hasElement  bool
+	hasPhysical bool
 }
 
 func (op *MergeOp) validateInputs(ctx *types.FuncContext, inputs []*DataFrame) (*mergeInputLayout, error) {
@@ -464,9 +465,27 @@ func (op *MergeOp) validateInputs(ctx *types.FuncContext, inputs []*DataFrame) (
 		}
 	}
 
+	hasPhysical := inputs[0].HasColumn(segmentColumn)
 	hasElement := inputs[0].HasColumn(types.ElementIndicesFieldName)
 	var idType arrow.DataType
 	for inputIdx, df := range inputs {
+		for _, name := range []string{segmentColumn, offsetColumn} {
+			col := df.Column(name)
+			if (col != nil) != hasPhysical {
+				return nil, merr.WrapErrServiceInternalMsg("inconsistent physical hit column %s", name)
+			}
+			if col == nil {
+				continue
+			}
+			if col.DataType().ID() != arrow.INT64 || len(col.Chunks()) != numChunks {
+				return nil, merr.WrapErrServiceInternalMsg("invalid physical hit column %s", name)
+			}
+			for i, n := range df.chunkSizes {
+				if col.Chunk(i).Len() != int(n) || col.Chunk(i).NullN() != 0 {
+					return nil, merr.WrapErrServiceInternalMsg("invalid physical hit rows in %s", name)
+				}
+			}
+		}
 		if df.HasColumn(types.ElementIndicesFieldName) != hasElement {
 			return nil, merr.WrapErrFunctionFailedMsg(
 				"merge_op: input[%d] has inconsistent %s presence", inputIdx, types.ElementIndicesFieldName)
@@ -584,7 +603,7 @@ func (op *MergeOp) validateInputs(ctx *types.FuncContext, inputs []*DataFrame) (
 	if idType == nil {
 		idType = arrow.PrimitiveTypes.Int64
 	}
-	return &mergeInputLayout{numChunks: numChunks, idType: idType, hasElement: hasElement}, nil
+	return &mergeInputLayout{numChunks: numChunks, idType: idType, hasElement: hasElement, hasPhysical: hasPhysical}, nil
 }
 
 // =============================================================================
@@ -623,7 +642,16 @@ func (op *MergeOp) mergeWithScoreCollector(ctx *types.FuncContext, inputs []*Dat
 			return nil, err
 		}
 
-		scores, locs := sortAndExtractResults(candidateScores, candidateLocs, op.SortDescending())
+		var tieKey func(candidateKey, idLocation) candidateKey
+		if layout.hasPhysical {
+			tieKey = func(key candidateKey, loc idLocation) candidateKey {
+				pk := readCandidateKey(inputs[loc.inputIdx].Column(types.IDFieldName).Chunk(chunkIdx), nil, loc.rowIdx)
+				pk.segment, pk.offset = key.segment, key.offset
+				pk.hasElement, pk.elementIndex = key.hasElement, key.elementIndex
+				return pk
+			}
+		}
+		scores, locs := sortAndExtractResults(candidateScores, candidateLocs, op.SortDescending(), tieKey)
 		newChunkSizes[chunkIdx] = int64(len(scores))
 
 		idArr, err := op.buildFieldArrayOfType(ctx, types.IDFieldName, locs, inputs, chunkIdx, layout.idType)
@@ -691,19 +719,14 @@ func (op *MergeOp) collectRRFScores(inputs []*DataFrame, chunkIdx int, layout *m
 	candidateLocs := make(map[candidateKey]idLocation)
 
 	for inputIdx, df := range inputs {
-		idCol := df.Column(types.IDFieldName)
 		pathWeight := 1.0
 		if op.weightsSet {
 			pathWeight = op.weights[inputIdx]
 		}
 
-		idChunk := idCol.Chunk(chunkIdx)
-		var elementChunk arrow.Array
-		if layout.hasElement {
-			elementChunk = df.Column(types.ElementIndicesFieldName).Chunk(chunkIdx)
-		}
-		for rowIdx := 0; rowIdx < idChunk.Len(); rowIdx++ {
-			key := readCandidateKey(idChunk, elementChunk, rowIdx)
+		keys := layout.candidateColumns(df, chunkIdx)
+		for rowIdx := 0; rowIdx < keys.id.Len(); rowIdx++ {
+			key := keys.at(rowIdx)
 
 			// Weighted RRF score: pathWeight / (k + rank), rank is 1-based.
 			// pathWeight defaults to 1 to preserve classic RRF scores.
@@ -732,20 +755,15 @@ func (op *MergeOp) collectWeightedScores(inputs []*DataFrame, chunkIdx int, layo
 	candidateLocs := make(map[candidateKey]idLocation)
 
 	for inputIdx, df := range inputs {
-		idCol := df.Column(types.IDFieldName)
 		scoreCol := df.Column(types.ScoreFieldName)
-		idChunk := idCol.Chunk(chunkIdx)
 		scoreChunk := scoreCol.Chunk(chunkIdx).(*array.Float32)
-		var elementChunk arrow.Array
-		if layout.hasElement {
-			elementChunk = df.Column(types.ElementIndicesFieldName).Chunk(chunkIdx)
-		}
 
 		weight := float32(op.weights[inputIdx])
 		normFunc := op.scoreNormFunc(inputIdx)
 
-		for rowIdx := 0; rowIdx < idChunk.Len(); rowIdx++ {
-			key := readCandidateKey(idChunk, elementChunk, rowIdx)
+		keys := layout.candidateColumns(df, chunkIdx)
+		for rowIdx := 0; rowIdx < keys.id.Len(); rowIdx++ {
+			key := keys.at(rowIdx)
 
 			score := scoreChunk.Value(rowIdx)
 			if normFunc != nil {
@@ -812,19 +830,14 @@ func (op *MergeOp) collectCombinedScores(inputs []*DataFrame, chunkIdx int, layo
 	candidateLocs := make(map[candidateKey]idLocation)
 
 	for inputIdx, df := range inputs {
-		idCol := df.Column(types.IDFieldName)
 		scoreCol := df.Column(types.ScoreFieldName)
-		idChunk := idCol.Chunk(chunkIdx)
 		scoreChunk := scoreCol.Chunk(chunkIdx).(*array.Float32)
-		var elementChunk arrow.Array
-		if layout.hasElement {
-			elementChunk = df.Column(types.ElementIndicesFieldName).Chunk(chunkIdx)
-		}
 
 		normFunc := op.scoreNormFunc(inputIdx)
 
-		for rowIdx := 0; rowIdx < idChunk.Len(); rowIdx++ {
-			key := readCandidateKey(idChunk, elementChunk, rowIdx)
+		keys := layout.candidateColumns(df, chunkIdx)
+		for rowIdx := 0; rowIdx < keys.id.Len(); rowIdx++ {
+			key := keys.at(rowIdx)
 
 			score := scoreChunk.Value(rowIdx)
 			if normFunc != nil {
@@ -866,11 +879,40 @@ const (
 // candidateKey is the internal deduplication identity. The public primary key
 // stays in the source DataFrame and is gathered from the representative row.
 type candidateKey struct {
-	kind         candidateIDKind
-	intID        int64
-	stringID     string
-	elementIndex int32
-	hasElement   bool
+	kind            candidateIDKind
+	intID           int64
+	stringID        string
+	segment, offset int64 // physical tie-breakers after the public PK
+	elementIndex    int32
+	hasElement      bool
+}
+
+type mergeCandidateColumns struct {
+	id, element     arrow.Array
+	segment, offset *array.Int64
+}
+
+func (layout *mergeInputLayout) candidateColumns(df *DataFrame, chunk int) mergeCandidateColumns {
+	cols := mergeCandidateColumns{id: df.Column(types.IDFieldName).Chunk(chunk)}
+	if layout.hasElement {
+		cols.element = df.Column(types.ElementIndicesFieldName).Chunk(chunk)
+	}
+	if layout.hasPhysical {
+		cols.segment = df.Column(segmentColumn).Chunk(chunk).(*array.Int64)
+		cols.offset = df.Column(offsetColumn).Chunk(chunk).(*array.Int64)
+	}
+	return cols
+}
+
+func (cols mergeCandidateColumns) at(row int) candidateKey {
+	if cols.segment == nil {
+		return readCandidateKey(cols.id, cols.element, row)
+	}
+	key := candidateKey{segment: cols.segment.Value(row), offset: cols.offset.Value(row), hasElement: cols.element != nil}
+	if cols.element != nil {
+		key.elementIndex = cols.element.(*array.Int32).Value(row)
+	}
+	return key
 }
 
 // readCandidateKey operates on input that has already passed validateInputs.
@@ -1046,10 +1088,14 @@ type scoredID struct {
 	loc   idLocation
 }
 
-func sortAndExtractResults(candidateScores map[candidateKey]float32, candidateLocs map[candidateKey]idLocation, descending bool) ([]float32, []idLocation) {
+func sortAndExtractResults(candidateScores map[candidateKey]float32, candidateLocs map[candidateKey]idLocation, descending bool, tieKey func(candidateKey, idLocation) candidateKey) ([]float32, []idLocation) {
 	entries := make([]scoredID, 0, len(candidateScores))
 	for key, score := range candidateScores {
-		entries = append(entries, scoredID{key: key, score: score, loc: candidateLocs[key]})
+		loc := candidateLocs[key]
+		if tieKey != nil {
+			key = tieKey(key, loc)
+		}
+		entries = append(entries, scoredID{key: key, score: score, loc: loc})
 	}
 
 	sortScoredIDs(entries, descending)
@@ -1095,6 +1141,12 @@ func compareCandidateKeys(a, b candidateKey) int {
 	}
 	if cmp != 0 {
 		return cmp
+	}
+	if a.segment != b.segment {
+		return compareIDs(a.segment, b.segment)
+	}
+	if a.offset != b.offset {
+		return compareIDs(a.offset, b.offset)
 	}
 	if a.hasElement != b.hasElement {
 		if !a.hasElement {

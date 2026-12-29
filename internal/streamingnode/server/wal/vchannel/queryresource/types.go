@@ -54,5 +54,5 @@ type QueryViewLoadInfo struct {
 
 // QueryRuntimeReleaseModule completes resource transitions before a DataView may Drop.
 type QueryRuntimeReleaseModule interface {
-	BeforeRelease(context.Context, qviews.DataVersion) error
+	BeforeRelease(context.Context, qviews.DataVersion, int64) error
 }

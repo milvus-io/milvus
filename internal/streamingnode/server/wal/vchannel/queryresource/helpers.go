@@ -14,17 +14,21 @@ func defaultQueryRuntimeModuleBuilders(builders []QueryRuntimeModuleBuilder) []Q
 	return append([]QueryRuntimeModuleBuilder(nil), builders...)
 }
 
-func minQueryViewDataVersion(refs map[qviews.QueryViewKey]queryViewRef) (qviews.DataVersion, bool) {
+func minQueryViewReleaseTarget(refs map[qviews.QueryViewKey]queryViewRef) (qviews.DataVersion, int64, bool) {
 	var min qviews.DataVersion
+	var required int64
 	ok := false
-	for key := range refs {
+	for key, ref := range refs {
 		version := key.QueryViewVersion.DataVersion
 		if !ok || min.GT(version) {
 			min = version
+			required = ref.meta.GetRequiredStreamingVersion()
 			ok = true
+		} else if min.EQ(version) {
+			required = max(required, ref.meta.GetRequiredStreamingVersion())
 		}
 	}
-	return min, ok
+	return min, required, ok
 }
 
 func cancelTask(task *scheduledBuild) {

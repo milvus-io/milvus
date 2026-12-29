@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -253,7 +254,10 @@ func runSingleFieldGroupByHotLoop(
 				subResData := subSearchResultData[ref.ResultIdx]
 				if len(ret.Results.FieldsData) > 0 {
 					fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
-					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+					retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 				ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -272,10 +276,6 @@ func runSingleFieldGroupByHotLoop(
 		}
 		realTopK = j
 		ret.Results.Topks = append(ret.Results.Topks, realTopK)
-
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 
 	ret.Results.TopK = realTopK
@@ -377,7 +377,10 @@ func runMultiFieldGroupByHotLoop(
 			subResData := subSearchResultData[ref.ResultIdx]
 			if len(ret.Results.FieldsData) > 0 {
 				fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
-				retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+				retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+				if retSize > maxOutputSize {
+					return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 			}
 			typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 			ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -395,10 +398,6 @@ func runMultiFieldGroupByHotLoop(
 		}
 		realTopK = j
 		ret.Results.Topks = append(ret.Results.Topks, realTopK)
-
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 
 	ret.Results.TopK = realTopK
@@ -655,8 +654,12 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 		ret.GetResults().AllSearchCount = allSearchCount
 	}
 
+	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	subSearchNum := len(subSearchResultData)
 	if subSearchNum == 1 && offset == 0 {
+		if queryclient.SearchFieldsSize(subSearchResultData[0].GetFieldsData()) > maxOutputSize {
+			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
 		// sorting is not needed if there is only one shard and no offset, assigning the result directly.
 		//  we still need to adjust the scores later.
 		ret.Results = subSearchResultData[0]
@@ -692,7 +695,6 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 			idxComputers[i] = typeutil.NewFieldDataIdxComputer(srd.FieldsData)
 		}
 
-		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 		// reducing nq * topk results
 		for i := int64(0); i < nq; i++ {
 			var (
@@ -726,7 +728,11 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 				if len(ret.Results.FieldsData) > 0 {
 					fieldsData := subSearchResultData[subSearchIdx].FieldsData
 					fieldIdxs := idxComputers[subSearchIdx].Compute(resultDataIdx)
-					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
+					retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
+					// limit search result to avoid oom
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.CopyPk(ret.Results.Ids, subSearchResultData[subSearchIdx].GetIds(), int(resultDataIdx))
 				ret.Results.Scores = append(ret.Results.Scores, score)
@@ -750,11 +756,6 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 			}
 			realTopK = j
 			ret.Results.Topks = append(ret.Results.Topks, realTopK)
-
-			// limit search result to avoid oom
-			if retSize > maxOutputSize {
-				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-			}
 		}
 		ret.Results.TopK = realTopK // realTopK is the topK of the nq-th query
 	}
@@ -811,7 +812,7 @@ func shouldRestoreDistance(metricType string, scoreRewritten bool) bool {
 	return !scoreRewritten && !metric.PositivelyRelated(metricType)
 }
 
-func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool) (*milvuspb.SearchResults, error) {
+func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool, physical ...*queryclient.SearchHitMaterialization) (*milvuspb.SearchResults, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "reduceResults")
 	defer sp.End()
 
@@ -828,6 +829,25 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 		return fillInEmptyResult(nq), nil
 	}
 
+	var tags queryclient.HitRowTags
+	var hits *queryclient.SearchHitMaterialization
+	if len(physical) > 0 {
+		hits = physical[0]
+	}
+	if hits != nil {
+		i := 0
+		for _, source := range toReduceResults {
+			if source.GetResultData() == nil && source.GetSlicedBlob() == nil {
+				continue
+			}
+			restore, err := tags.Attach(validSearchResults[i], source.GetHitLocations())
+			if err != nil {
+				return nil, err
+			}
+			defer restore()
+			i++
+		}
+	}
 	// Reduce all search results
 	log.Debug(ctx, "proxy search post execute reduce",
 		mlog.Int64("collection", collectionID),
@@ -841,6 +861,11 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 	if err != nil {
 		log.Warn(ctx, "failed to reduce search results", mlog.Err(err))
 		return nil, err
+	}
+	if hits != nil {
+		if err := hits.Capture(result.Results, &tags); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }

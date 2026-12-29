@@ -528,6 +528,26 @@ WritePosting(TargetBitmap& result, const SortedStringPostingView posting) {
     }
 }
 
+// A packed posting may contain gaps or repeated rows, even when its
+// endpoints look consecutive. Verify the interior with a vectorizable
+// reduction before replacing individual writes with a bitmap fill.
+bool
+CanFillPosting(const SortedStringPostingView& posting, size_t rows) {
+    if (posting.size < 64) {
+        return false;
+    }
+    const size_t start = PostingRow(posting, 0);
+    if (start >= rows || posting.size > rows - start ||
+        PostingRow(posting, posting.size - 1) != start + posting.size - 1) {
+        return false;
+    }
+    uint32_t mismatch = 0;
+    for (size_t i = 0; i < posting.size; ++i) {
+        mismatch |= PostingRow(posting, i) ^ static_cast<uint32_t>(start + i);
+    }
+    return mismatch == 0;
+}
+
 // Sets (set) or clears the rows of postings [first, end).
 template <typename Layout>
 void
@@ -537,41 +557,15 @@ WritePostings(TargetBitmap& result,
               size_t end,
               bool set) {
     for (size_t i = first; i < end; ++i) {
-        if (set) {
-            WritePosting<true>(result, layout.Posting(i));
+        const auto posting = layout.Posting(i);
+        if (CanFillPosting(posting, result.size())) {
+            result.set(PostingRow(posting, 0), posting.size, set);
+        } else if (set) {
+            WritePosting<true>(result, posting);
         } else {
-            WritePosting<false>(result, layout.Posting(i));
+            WritePosting<false>(result, posting);
         }
     }
-}
-
-// Scanning the row -> position map is one sequential pass with a fixed cost
-// per row, cheaper than a raw column scan at any selectivity. Writing matched
-// rows one at a time grows with the match: a random bit write per row, plus a
-// posting lookup per string value that costs a few row writes. These limits
-// are not a tuned crossover; they cap the per-row path at a small multiple of
-// one scan on any machine. Deciding reads O(1) entries for numeric data and
-// packed strings, the layout every loaded index uses. Scan
-// once the work of writing, in row units, exceeds count / divisor.
-constexpr size_t kNumericScanDivisor = 16;
-constexpr size_t kStringScanDivisor = 32;
-constexpr size_t kStringPostingWeight = 4;
-
-// IN values that are not adjacent in sorted order match several position
-// ranges, one vectorized scan each, so the budget grows with the scan count.
-// A scalar lookup per row costs about as much as writing every row, so it
-// never pays.
-bool
-NumericScanPays(size_t count, size_t matched, size_t scans) {
-    return scans <= kNumericScanDivisor &&
-           matched > scans * (count / kNumericScanDivisor);
-}
-
-bool
-StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
-    return scans <= kStringScanDivisor &&
-           postings * kStringPostingWeight + rows >
-               scans * (count / kStringScanDivisor);
 }
 
 // The row -> position map preserves value order, so the valid rows holding
@@ -656,8 +650,9 @@ SelectValues(const Layout& layout,
     // Check the posting count alone first, so a layout that sums rows one
     // posting at a time is never asked to sum more than the scan budget.
     if (positions != nullptr && begin < end &&
-        (StringScanPays(count, end - begin, 0) ||
-         StringScanPays(count, end - begin, layout.PostingRows(begin, end)))) {
+        (sorted_reader_detail::StringScanPays(count, end - begin, 0) ||
+         sorted_reader_detail::StringScanPays(
+             count, end - begin, layout.PostingRows(begin, end)))) {
         return ScanPositions(positions, count, begin, end);
     }
     TargetBitmap result(count, false);

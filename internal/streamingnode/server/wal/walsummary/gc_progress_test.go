@@ -62,6 +62,7 @@ func TestPrefixGCWaitsOnlyForPreTruncateReaders(t *testing.T) {
 				m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 199, 1, 2))
 				require.NoError(t, stageChunk(t, m, 200).Execute(ctx))
 				require.NoError(t, drainSummary(ctx, m))
+				m.AdvanceGCTimeTick("v1", 200)
 				m.SetDataViewRetention("v1", 200)
 				m.cfg.MaxRetentionBytes = m.Manifest().Chunks[1].ObjectSize
 				require.NoError(t, m.GCOnce(ctx))

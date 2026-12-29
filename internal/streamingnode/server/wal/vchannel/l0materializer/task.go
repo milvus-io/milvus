@@ -22,10 +22,12 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
 type materializeTask struct {
+	priority     moduleapi.DataTaskPriority
 	materializer *L0Materializer
 	target       uint64
 	capacity     bool
@@ -35,11 +37,26 @@ type materializeTask struct {
 func (t *materializeTask) Execute(ctx context.Context) error {
 	m := t.materializer
 	m.materializeMu.Lock()
-	defer m.materializeMu.Unlock()
 	if t.done.Load() {
+		m.materializeMu.Unlock()
 		return nil
 	}
 	if err := m.materialize(ctx, t.target, t.capacity); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			m.materializeMu.Unlock()
+			return ctxErr
+		}
+		if isTerminalMaterializeError(err) {
+			t.done.Store(true)
+			flushes, first := m.markTerminal(err)
+			m.materializeMu.Unlock()
+			poisonFlushHandles(ctx, m.vchannel, flushes, err)
+			if first && m.onFatal != nil {
+				m.onFatal(err)
+			}
+			return err
+		}
+		m.materializeMu.Unlock()
 		return errors.Mark(err, nodescheduler.ErrDelay)
 	}
 	// Completion and the next scheduling decision share observation's lock.
@@ -50,6 +67,7 @@ func (t *materializeTask) Execute(ctx context.Context) error {
 	m.task = nil
 	next := m.scheduleLocked()
 	m.mu.Unlock()
+	m.materializeMu.Unlock()
 	m.submit(next)
 	return nil
 }

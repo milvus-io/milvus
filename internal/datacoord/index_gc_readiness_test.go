@@ -183,7 +183,7 @@ func patchIndexGCReadinessExternalIO(t *testing.T, s *Server, catalog *indexGCRe
 		sort.Slice(indexes, func(i, j int) bool { return indexes[i].IndexID < indexes[j].IndexID })
 		return indexes, map[string]struct{}{"index-artifact": {}}, gc.GcNotBlocked
 	}).Build()
-	files := mockey.Mock((*gc.GarbageCollector).RemoveDroppedSegmentFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *meta.SegmentInfo, _ map[string]struct{}) error {
+	files := mockey.Mock((*gc.GarbageCollector).RemoveDroppedSegmentFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *meta.SegmentInfo, _ map[string]struct{}, _ func() bool) error {
 		catalog.mu.Lock()
 		catalog.events = append(catalog.events, "files")
 		catalog.mu.Unlock()

@@ -555,9 +555,10 @@ proxy:
   slowQuerySpanInSeconds: 1 # threshold for slow query detection in seconds. For Search/HybridSearch requests, the time is divided by nq for more accurate per-query measurement. Triggers slow log, WebUI display, and metrics.
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
-  queryView:
-    enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.
-    reduceStreamChunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
+  reduceStream:
+    enabled: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.
+    chunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
+    preAllocFactor: 1 # Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.
   # The minimum data ratio required to return a partial search result instead of failing. The default of
   # 1 disables partial results: a search fails when the shard distribution is not fully serviceable.
   # Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
@@ -1086,7 +1087,7 @@ dataCoord:
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
     multiScalarIndex:
-      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      enable: false # Whether one scalar field may carry several indexes.
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
@@ -1537,7 +1538,7 @@ common:
     # Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
     # management port. The endpoint requires HTTP Basic Auth as root. See
     # docs/design-docs/design_docs/20260902-feature-usage-reporting.md.
-    featureUsageEnabled: false
+    featureUsageEnabled: true
     # Configured initial Broker URLs for External Tables, including legacy Azure Brokers.
     # Redirects follow storage SDK defaults; redirect targets are not checked.
     # JSON array string, not a YAML list or comma-separated URLs.
@@ -1656,7 +1657,9 @@ quotaAndLimits:
     # materialization, including generated fields, row IDs, timestamps, namespace data,
     # and partial-upsert query reconstruction. It does not include later streaming-message
     # properties, encryption expansion, StreamingNode-generated function fields, or the
-    # broker envelope.
+    # broker envelope. For a PK update, the limit applies to the total bytes of all WAL
+    # messages encoded by the Proxy across all VChannels, including repeated assignments
+    # and any encryption overhead added by the Proxy.
     maxInsertSize: 67108864
     # maximum protobuf size of each Proxy-side materialized delete message, in bytes,
     # for both delete and upsert tombstones; -1 means no limit. The check runs after

@@ -39,7 +39,7 @@ func init() {
 }
 
 // GrepOp selects rows and emits matching details. It consumes only offsets;
-// the public text-field input is a native dependency resolved during preparation.
+// the text or JSON input is a native dependency resolved during preparation.
 // Each instance binds one borrowed segment and snapshots its Go parameters.
 // Native compilation and mutable execution state are local to that segment
 // call. No Close is required; the caller keeps the segment pinned.
@@ -62,12 +62,15 @@ func validateGrepRepr(repr *OperatorRepr) (string, error) {
 	if len(repr.Inputs) != 1 || len(repr.Outputs) != 1 {
 		return "", merr.WrapErrParameterInvalidMsg("grep requires exactly one input and one output")
 	}
-	for _, name := range []string{repr.Inputs[0], repr.Outputs[0]} {
-		if name == "" || strings.TrimSpace(name) != name || strings.HasPrefix(name, "$") {
-			return "", merr.WrapErrParameterInvalidMsg("invalid grep field name %q", name)
-		}
+	input := repr.Inputs[0]
+	if input == "" || strings.TrimSpace(input) != input || strings.HasPrefix(input, "$") {
+		return "", merr.WrapErrParameterInvalidMsg("invalid grep input name %q", input)
 	}
-	if repr.Inputs[0] == repr.Outputs[0] {
+	output := repr.Outputs[0]
+	if output == "" || strings.TrimSpace(output) != output || strings.HasPrefix(output, "$") {
+		return "", merr.WrapErrParameterInvalidMsg("invalid grep output name %q", output)
+	}
+	if input == output {
 		return "", merr.WrapErrParameterInvalidMsg("grep output must not overwrite its input field")
 	}
 	arguments, ok := repr.Params["arguments"].GetValue().(*schemapb.FunctionParamValue_StringValue)
@@ -124,7 +127,8 @@ func NewGrepOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBui
 		BaseOp:  BaseOp{inputs: []string{types.SegOffsetFieldName}, outputs: append([]string(nil), repr.Outputs...)},
 		segment: binding.Segment,
 		request: native.ScanRequest{
-			FieldID: binding.FieldID, Spec: *spec, Limit: limit,
+			FieldID: binding.FieldID, JSONPointer: binding.JSONPointer,
+			Spec: *spec, Limit: limit,
 			CompileLimits: compileLimits, ExecutionLimits: executionLimits,
 		},
 	}, nil
