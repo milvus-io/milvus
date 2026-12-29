@@ -51,6 +51,12 @@ ReadComponents(StorageSource source, milvus::OpContext* context) {
                 file->input, file->offset, file->length.value()};
         }
     }
+    // In this fixture, any trailing bytes in a single file hold positions.
+    if (const auto* file = std::get_if<IndexFile>(&source);
+        file && file->length && *file->length > offset) {
+        parts.positions = internal::ComponentSource{
+            {file->input, file->offset + offset, *file->length - offset}};
+    }
     return parts;
 }
 
@@ -60,8 +66,11 @@ ReadComponentsAsync(StorageSource source, milvus::OpContext* context) {
 }
 
 IndexInfo
-ReadInfo(const Components&, milvus::OpContext*) {
-    return {0, {"test.dict", 1}, {"test.post", 1}, std::nullopt};
+ReadInfo(const Components& parts, milvus::OpContext*) {
+    IndexInfo info{0, {"test.dict", 1}, {"test.post", 1}, std::nullopt};
+    if (parts.positions)
+        info.position_format = internal::ComponentFormat{"test.positions", 1};
+    return info;
 }
 
 folly::coro::Task<IndexInfo>
@@ -280,6 +289,37 @@ TEST(Directory, FailedAndCancelledSinksPreserveTheFinishedBuild) {
     ASSERT_TRUE(EmitComponents(*writer, std::ref(retry), nullptr));
     EXPECT_EQ(retry.kinds.size(), names.size());
     EXPECT_TRUE(std::move(*writer).IntoIndex(nullptr));
+}
+
+TEST(Directory, OpenChecksBackendPositionsAgainstStoredFormat) {
+    using Text = InvertedIndex<Utf8>;
+    const LoadConfig config{.options = kOptions};
+    for (bool positioned : {false, true}) {
+        RecordingSink packed{.packed = true};
+        EmitPayload(std::ref(packed));
+        if (positioned)
+            packed.streams[0].Write("p", 1);
+        for (bool reported : {false, true}) {
+            auto state = StartRecording<Utf8>();
+            state->caps.positions = reported;
+            state->inspect = [positioned](const inverted::Components& parts) {
+                EXPECT_EQ(parts.positions.has_value(), positioned);
+            };
+            auto file = Input(packed.streams[0]);
+            auto sync = Text::Open(file, config, nullptr);
+            auto async = folly::coro::blockingWait(
+                Text::OpenAsync(file, config, nullptr));
+            for (const auto* result : {&sync, &async}) {
+                if (positioned == reported) {
+                    ASSERT_TRUE(*result);
+                    EXPECT_EQ(result->value()->Caps().positions, positioned);
+                } else {
+                    ExpectNativeCode(*result, milvus::UnexpectedError);
+                    EXPECT_EQ(state->indexes, 0);
+                }
+            }
+        }
+    }
 }
 
 TEST(Directory, PreflightAndLookupFailures) {

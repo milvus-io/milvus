@@ -31,6 +31,39 @@ PositionedRows(bool null_position = false, uint32_t last_position = 2) {
     return Take(arrow::ListArray::FromArrays(*offsets, *tokens));
 }
 
+TEST(InvertedWriter, ChecksPositionModeBeforeReturningIndex) {
+    for (bool positioned : {false, true}) {
+        for (bool empty : {false, true}) {
+            for (bool reported : {false, true}) {
+                auto state = StartRecording<Utf8>();
+                state->caps.positions = reported;
+                auto writer = InvertedIndexWriter<Utf8>::Create(
+                                  {.row_count = empty ? 0u : 2u,
+                                   .with_positions = positioned,
+                                   .options = kOptions})
+                                  .value();
+                if (!empty) {
+                    auto rows = positioned
+                                    ? PositionedRows()
+                                    : Array<arrow::StringBuilder, std::string>(
+                                          {"red", "fox"});
+                    ASSERT_TRUE(writer->AddRows(*rows, nullptr));
+                }
+                ASSERT_TRUE(writer->Finish(nullptr));
+                auto index = std::move(*writer).IntoIndex(nullptr);
+                EXPECT_FALSE(writer->IsUsable());
+                if (positioned == reported) {
+                    ASSERT_TRUE(index);
+                    EXPECT_EQ((*index)->Caps().positions, positioned);
+                } else {
+                    ExpectNativeCode(index, milvus::UnexpectedError);
+                    EXPECT_EQ(state->indexes, 0);
+                }
+            }
+        }
+    }
+}
+
 TEST(InvertedArrowInput, CancellableValidationKeepsUtf8Boundaries) {
     folly::CancellationSource source;
     milvus::OpContext context;

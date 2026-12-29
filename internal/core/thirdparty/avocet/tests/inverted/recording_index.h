@@ -95,7 +95,10 @@ template <ScalarKey Key>
 std::shared_ptr<InvertedIndex<Key>>
 WrapRecordingIndex(IndexState& state) {
     return InvertedIndex<Key>::Impl::FromBackend(
-        std::make_shared<RecordingIndex<Key>>(state), state.documents, nullptr);
+        std::make_shared<RecordingIndex<Key>>(state),
+        state.documents,
+        state.caps.positions,
+        nullptr);
 }
 
 }  // namespace avocet::test

@@ -332,6 +332,7 @@ InvertedIndexWriter<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
         return InvertedIndex<Key>::Impl::FromBackend(
             std::move(*built).OpenBuilt(context),
             impl_->expected_rows,
+            impl_->with_positions,
             std::move(validity));
     });
 }

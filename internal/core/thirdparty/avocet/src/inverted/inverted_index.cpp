@@ -280,7 +280,10 @@ OpenIndex(inverted::StorageSource input,
         auto opened = backend->Open(std::move(source), config, context);
         internal::CheckCancelled(context);
         return InvertedIndex<Key>::Impl::FromBackend(
-            std::move(opened), info.row_count, std::move(validity));
+            std::move(opened),
+            info.row_count,
+            info.position_format.has_value(),
+            std::move(validity));
     } catch (...) {
         return internal::CurrentFailure();
     }
@@ -315,7 +318,10 @@ OpenIndexAsync(inverted::StorageSource input,
             std::move(source), std::move(config), context);
         internal::CheckSearchCancellation(context, token);
         co_return InvertedIndex<Key>::Impl::FromBackend(
-            std::move(opened), info.row_count, std::move(validity));
+            std::move(opened),
+            info.row_count,
+            info.position_format.has_value(),
+            std::move(validity));
     } catch (...) {
         co_return avocet::internal::CurrentFailure();
     }

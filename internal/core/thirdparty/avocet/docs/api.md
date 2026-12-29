@@ -401,6 +401,10 @@ Both open methods return the same family type on success.
 | `std::optional<ValidityView> Validity() const noexcept` | Borrowed [validity](#validityview). Absence means validity is unknown. |
 | [`CreateSearcher`](#createsearcher) | Create a request for [Search](#search) or [SearchAsync](#searchasync). |
 
+The backend must report the position mode requested at build time or
+declared by the stored index, even for an empty index. A mismatch fails
+`IntoIndex`, `Open` or `OpenAsync` with `Unexpected`.
+
 Use `Supports` for planning. It skips input validation, cancellation
 checks and scratch accounting. Both search modes validate the query first,
 then return `Unsupported` without calling the backend searcher if

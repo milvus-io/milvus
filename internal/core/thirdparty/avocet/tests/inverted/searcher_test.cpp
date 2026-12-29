@@ -140,7 +140,7 @@ std::shared_ptr<InvertedIndex<int64_t>>
 WrapFailureIndex(std::shared_ptr<FailureIndex> backend) {
     const auto rows = static_cast<uint64_t>(backend->rows);
     return InvertedIndex<int64_t>::Impl::FromBackend(
-        std::move(backend), rows, nullptr);
+        std::move(backend), rows, false, nullptr);
 }
 
 TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
@@ -259,7 +259,7 @@ TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
 TEST(InvertedSearcher, RejectsUnsupportedQueriesBeforeDispatch) {
     int calls = 0;
     auto index = InvertedIndex<Utf8>::Impl::FromBackend(
-        std::make_shared<CountingIndex<Utf8>>(calls), 0, nullptr);
+        std::make_shared<CountingIndex<Utf8>>(calls), 0, false, nullptr);
     auto searcher = index->CreateSearcher(nullptr).value();
     const std::array<std::string_view, 2> terms{"red", "fox"};
     const std::array<uint32_t, 2> offsets{0, 1};
@@ -291,7 +291,7 @@ TEST(InvertedSearcher, RejectsUnsupportedQueriesBeforeDispatch) {
 TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {
     int utf8_calls = 0;
     auto utf8_index = InvertedIndex<Utf8>::Impl::FromBackend(
-        std::make_shared<CountingIndex<Utf8>>(utf8_calls), 0, nullptr);
+        std::make_shared<CountingIndex<Utf8>>(utf8_calls), 0, false, nullptr);
     auto utf8 = utf8_index->CreateSearcher(nullptr).value();
 
     const std::array<std::string_view, 2> good_terms{"red", "fox"};
@@ -337,7 +337,7 @@ TEST(InvertedSearcher, ValidatesQueryInputsBeforeBackendDispatch) {
     // Bytes queries permit arbitrary binary payloads except in PrefixedUtf8Pattern suffix.
     int bytes_calls = 0;
     auto bytes_index = InvertedIndex<Bytes>::Impl::FromBackend(
-        std::make_shared<CountingIndex<Bytes>>(bytes_calls), 0, nullptr);
+        std::make_shared<CountingIndex<Bytes>>(bytes_calls), 0, false, nullptr);
     auto bytes = bytes_index->CreateSearcher(nullptr).value();
     EXPECT_TRUE(bytes->Search(Pattern{PatternKind::Prefix, "\xff"},
                               BitmapCollector{{{}, 0}}));

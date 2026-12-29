@@ -99,6 +99,7 @@ struct InvertedCapabilities {
     bool fuzzy = false;
     bool match = false;
     bool phrase = false;
+    // The index stores positions, even if it has no rows.
     bool positions = false;
 };
 
