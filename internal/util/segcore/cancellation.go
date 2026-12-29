@@ -47,18 +47,16 @@ func NewCancellationGuard(ctx context.Context) *CancellationGuard {
 	guard := &CancellationGuard{
 		source: source,
 	}
-	if ctx != nil {
-		if ctx.Err() != nil {
-			C.CancelLoadCancellationSource(source)
-		} else {
-			guard.stop = context.AfterFunc(ctx, func() {
-				guard.mu.Lock()
-				defer guard.mu.Unlock()
-				if !guard.released {
-					C.CancelLoadCancellationSource(guard.source)
-				}
-			})
-		}
+	if ctx.Err() != nil {
+		C.CancelLoadCancellationSource(source)
+	} else if ctx.Done() != nil {
+		guard.stop = context.AfterFunc(ctx, func() {
+			guard.mu.Lock()
+			defer guard.mu.Unlock()
+			if !guard.released {
+				C.CancelLoadCancellationSource(guard.source)
+			}
+		})
 	}
 	return guard
 }
