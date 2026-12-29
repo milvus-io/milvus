@@ -572,7 +572,7 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 			finish(ManifestUpdateResult{}, result.err)
 			return
 		}
-		filtered, replay, err := filterDeltaLogReplays(result.transaction, baseManifestPath, updates)
+		filtered, replay, err := filterDeltaLogReplays(ctx, result.transaction, baseManifestPath, updates)
 		if err != nil {
 			finish(ManifestUpdateResult{}, err)
 			return

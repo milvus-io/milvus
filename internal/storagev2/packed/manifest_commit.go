@@ -23,6 +23,7 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -162,7 +163,7 @@ func CommitManifestUpdates(baseManifestPath string,
 	}
 	defer C.loon_transaction_destroy(handle)
 
-	updates, _, err = filterDeltaLogReplays(handle, baseManifestPath, updates)
+	updates, _, err = filterDeltaLogReplays(context.TODO(), handle, baseManifestPath, updates)
 	if err != nil {
 		return "", err
 	}
@@ -193,7 +194,7 @@ type DeltaLogReplay struct {
 // the latest object in storage. A failed catalog publication can leave a newer
 // unreferenced revision that must not suppress a retry on the published base.
 // The returned mask is indexed by the original DeltaLogs for stats accounting.
-func filterDeltaLogReplays(txn C.LoonTransactionHandle, path string, updates *ManifestUpdates) (*ManifestUpdates, *DeltaLogReplay, error) {
+func filterDeltaLogReplays(ctx context.Context, txn C.LoonTransactionHandle, path string, updates *ManifestUpdates) (*ManifestUpdates, *DeltaLogReplay, error) {
 	if !updates.DeduplicateDeltaLogs || len(updates.DeltaLogs) == 0 {
 		return updates, nil, nil
 	}
@@ -211,8 +212,12 @@ func filterDeltaLogReplays(txn C.LoonTransactionHandle, path string, updates *Ma
 			return nil, nil, merr.WrapErrServiceInternalMsg("invalid delta log %q with %d entries", entry.Path, entry.NumEntries)
 		}
 		if prev, ok := first[entry.Path]; ok {
-			if updates.DeltaLogs[prev].NumEntries != entry.NumEntries {
-				return nil, nil, merr.WrapErrDataIntegrityMsg("conflicting entry counts for delta log %q", entry.Path)
+			if firstCount := updates.DeltaLogs[prev].NumEntries; firstCount != entry.NumEntries {
+				err := merr.WrapErrDataIntegrityMsg("conflicting entry counts for delta log %q in batch (first=%d, incoming=%d)", entry.Path, firstCount, entry.NumEntries)
+				mlog.RatedError(ctx, 1, "L0 delta log entry count mismatch within batch",
+					mlog.String("manifestPath", path), mlog.String("deltaLogPath", entry.Path),
+					mlog.Int64("firstEntries", firstCount), mlog.Int64("incomingEntries", entry.NumEntries), mlog.Err(err))
+				return nil, nil, err
 			}
 			skipped[i] = true
 			continue
@@ -226,8 +231,12 @@ func filterDeltaLogReplays(txn C.LoonTransactionHandle, path string, updates *Ma
 			replay.BaseRows += count
 		}
 		if i, ok := first[existing]; ok {
-			if updates.DeltaLogs[i].NumEntries != count {
-				return merr.WrapErrDataIntegrityMsg("conflicting entry count for delta log %q in manifest %s", existing, path)
+			if incoming := updates.DeltaLogs[i].NumEntries; incoming != count {
+				err := merr.WrapErrDataIntegrityMsg("conflicting entry count for delta log %q in manifest %s (committed=%d, incoming=%d)", existing, path, count, incoming)
+				mlog.RatedError(ctx, 1, "L0 delta log entry count mismatch with committed manifest",
+					mlog.String("manifestPath", path), mlog.String("deltaLogPath", existing),
+					mlog.Int64("committedEntries", count), mlog.Int64("incomingEntries", incoming), mlog.Err(err))
+				return err
 			}
 			skipped[i] = true
 		}

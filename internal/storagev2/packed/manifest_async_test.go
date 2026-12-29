@@ -892,9 +892,17 @@ func TestManifestDeltaReplayUsesPinnedRevision(t *testing.T) {
 	require.ElementsMatch(t, []string{one.Path, two.Path, other.Path}, paths)
 
 	conflict := DeltaLogEntry{Path: one.Path, NumEntries: 8}
-	for _, logs := range [][]DeltaLogEntry{{conflict}, {one, conflict}} {
+	for _, tc := range []struct {
+		logs   []DeltaLogEntry
+		detail string
+	}{
+		{[]DeltaLogEntry{conflict}, "committed=2, incoming=8"},
+		{[]DeltaLogEntry{one, conflict}, "first=2, incoming=8"},
+	} {
 		_, err := CommitManifestUpdatesWithResultAsync(t.Context(), io, result.ManifestPath, cfg,
-			&ManifestUpdates{DeltaLogs: logs, DeduplicateDeltaLogs: true})
+			&ManifestUpdates{DeltaLogs: tc.logs, DeduplicateDeltaLogs: true})
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.ErrorContains(t, err, one.Path)
+		require.ErrorContains(t, err, tc.detail)
 	}
 }
