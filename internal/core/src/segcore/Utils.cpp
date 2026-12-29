@@ -37,6 +37,7 @@
 #include "common/JsonCastType.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/Utils.h"
 #include "folly/FBVector.h"
 #include "glog/logging.h"

@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "common/JsonCastType.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/query/ReaderCaps.h"
 
 // Segment-level collection of index capabilities, readable without pinning.

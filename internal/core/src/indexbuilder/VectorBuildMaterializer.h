@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "common/FieldData.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/ValidityView.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/IArtifactBuilder.h"

@@ -45,6 +45,7 @@
 #include "index/scalar/text/TextIndexReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/version.h"
+#include "common/Geometry.h"
 
 namespace milvus::index::test {
 namespace {

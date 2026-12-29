@@ -28,7 +28,7 @@
 #include <string>
 
 #include "common/GrowingOffsetMapping.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/GrowingBuildOptions.h"

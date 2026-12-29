@@ -52,6 +52,8 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/Util.h"
+#include "common/TypesArrow.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 

@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/Families.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"

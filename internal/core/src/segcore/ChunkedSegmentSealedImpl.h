@@ -57,6 +57,7 @@
 #include "common/SystemProperty.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"

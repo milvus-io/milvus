@@ -16,6 +16,7 @@
 #include <new>
 #include <vector>
 
+#include "common/Json.h"
 #include "common/Types.h"
 #include "knowhere/comp/index_param.h"
 #include "mmap/ChunkVector.h"

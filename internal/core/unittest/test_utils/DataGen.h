@@ -28,6 +28,7 @@
 #include "common/EasyAssert.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "common/VectorTrait.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/operands.h"

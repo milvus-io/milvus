@@ -55,6 +55,7 @@
 #include "milvus-storage/properties.h"
 #include "storage/KeyRetriever.h"
 #include "storage/Util.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace {

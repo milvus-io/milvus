@@ -35,6 +35,7 @@
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
 #include "query/PlanProto.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::segcore;

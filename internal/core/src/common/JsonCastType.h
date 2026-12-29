@@ -15,7 +15,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "fmt/core.h"
 
 namespace milvus {

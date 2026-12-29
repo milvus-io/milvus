@@ -39,7 +39,7 @@
 #include "common/Geometry.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Exception.h"
 #include "folly/CancellationToken.h"
 #include "gtest/gtest.h"

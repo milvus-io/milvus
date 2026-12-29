@@ -22,7 +22,7 @@
 #include <unordered_map>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "fmt/core.h"
 #include "pb/schema.pb.h"
 

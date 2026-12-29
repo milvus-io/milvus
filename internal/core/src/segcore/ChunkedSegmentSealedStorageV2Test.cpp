@@ -76,6 +76,8 @@
 #include "common/Span.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "common/Utils.h"
 #include "common/VirtualPK.h"
 #include "common/protobuf_utils.h"
