@@ -39,14 +39,16 @@ func (s *balanceIDs) Allocate(context.Context) (uint64, error) { return s.next.A
 
 type balanceNodes struct {
 	manager.ManagerClient
-	mu           sync.Mutex
-	unreachable  atomic.Int64
-	groups       map[int64]string
-	firstWriter  *streamingpb.WALAdvertisement
-	allowReports chan struct{}
-	firstSync    chan struct{}
-	once         sync.Once
-	notify       chan struct{}
+	mu              sync.Mutex
+	unreachable     atomic.Int64
+	manualReady     atomic.Bool
+	manualROReports atomic.Int64
+	groups          map[int64]string
+	firstWriter     *streamingpb.WALAdvertisement
+	allowReports    chan struct{}
+	firstSync       chan struct{}
+	once            sync.Once
+	notify          chan struct{}
 }
 
 func (n *balanceNodes) WatchNodeChanged(context.Context) (<-chan struct{}, error) {
@@ -112,6 +114,9 @@ func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
 			local := &streamingpb.LocalWALReplica{Pchannel: t.Pchannel, WalReplicaId: m.WalReplicaId, State: streamingpb.LocalWALReplica_RO}
 			if m.WalReplicaId == t.WriterReplicaId {
 				local.State, local.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(t.WriterTerm)
+			} else if s.id == 3 && t.Pchannel == "p" {
+				local.QueryViewsReady = proto.Bool(s.nodes.manualReady.Load())
+				s.nodes.manualROReports.Add(1)
 			}
 			response.Replicas = append(response.Replicas, local)
 		}
@@ -298,9 +303,48 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		nodes.mu.Unlock()
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		require.NoError(t, b.TransferChannels(ctx, balancer.TransferChannelsRequest{
-			SourceNodeID: 1, TargetNodeID: 3, ChannelName: "p",
-		}))
+		startTransfer := func(ctx context.Context) <-chan error {
+			result := make(chan error, 1)
+			go func() {
+				result <- b.TransferChannels(ctx, balancer.TransferChannelsRequest{
+					SourceNodeID: 1, TargetNodeID: 3, ChannelName: "p",
+				})
+			}()
+			return result
+		}
+		waitWarming := func() {
+			t.Helper()
+			baseline := nodes.manualROReports.Load()
+			require.Eventually(t, func() bool {
+				if b.Trigger(ctx) != nil {
+					return false
+				}
+				return nodes.manualROReports.Load() >= baseline+3
+			}, 5*time.Second, 20*time.Millisecond)
+			current, err := topologies.Get(ctx, "p")
+			require.NoError(t, err)
+			require.Equal(t, third.WriterReplicaId, current.WriterReplicaId)
+			require.Equal(t, third.WriterTerm, current.WriterTerm)
+			require.Len(t, current.Members, 2)
+		}
+		canceled, stop := context.WithCancel(ctx)
+		result := startTransfer(canceled)
+		waitWarming()
+		stop()
+		require.ErrorIs(t, <-result, context.Canceled)
+		require.Eventually(t, func() bool {
+			if b.Trigger(ctx) != nil {
+				return false
+			}
+			current, err := topologies.Get(ctx, "p")
+			return err == nil && len(current.Members) == 1 && current.WriterReplicaId == third.WriterReplicaId
+		}, 5*time.Second, 20*time.Millisecond, "canceled transfer releases its same-group RO")
+		wait("p", 1)
+		result = startTransfer(ctx)
+		waitWarming()
+		nodes.manualReady.Store(true)
+		require.NoError(t, b.Trigger(ctx))
+		require.NoError(t, <-result)
 		require.Greater(t, wait("p", 3).WriterTerm, third.WriterTerm)
 		close(provider.ch)
 	})

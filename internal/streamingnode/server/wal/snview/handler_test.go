@@ -1194,3 +1194,59 @@ func newFullSNViewWithState(version int64, state viewpb.QueryViewState, qnNodeID
 	}
 	return qviews.NewFullQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{}, queryNodes)
 }
+
+func TestQueryViewsReady(t *testing.T) {
+	mgr := newMockResourceManager()
+	up := viewpb.QueryViewState_QueryViewStateUp
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, mgr, []*viewpb.QueryViewOfShard{newSNViewWithState(1, up).IntoProto()})
+	check := func(expected map[qviews.QueryViewKey]struct{}, want bool) <-chan struct{} {
+		t.Helper()
+		ready, changed := h.QueryViewsReady(expected)
+		require.Equal(t, want, ready)
+		return changed
+	}
+	wake := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("missed view transition")
+		}
+	}
+	changed := check(nil, false)
+	recovered, ok := mgr.getAcquired(newPreparingSNView(1).QueryViewKey())
+	require.True(t, ok)
+	go recovered.OnReady()
+	wake(changed)
+	check(nil, true)
+
+	for _, version := range []int64{2, 3} {
+		v := newPreparingSNView(version)
+		targets := map[qviews.QueryViewKey]struct{}{v.QueryViewKey(): {}}
+		changed = check(targets, false)
+		h.ApplyViews([]handler.ApplyView{{View: v}})
+		wake(changed)
+		changed = check(targets, false)
+		req, ok := mgr.getAcquired(v.QueryViewKey())
+		require.True(t, ok)
+		if version == 3 {
+			req.OnUnrecoverable()
+			wake(changed)
+			check(targets, false)
+			continue
+		}
+		req.OnReady()
+		wake(changed)
+		changed = check(targets, false)
+		h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(version, up)}})
+		wake(changed)
+		check(targets, true)
+	}
+	empty := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, mgr, nil)
+	ready, changed := empty.QueryViewsReady(nil)
+	require.True(t, ready)
+	empty.CloseForHandoff()
+	wake(changed)
+	ready, _ = empty.QueryViewsReady(nil)
+	require.False(t, ready)
+}

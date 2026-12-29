@@ -41,6 +41,52 @@ Two events can interrupt any operation. An **instance-wide failure**, such as a 
 
 ## 2. Two IDs in a writer handoff
 
+### Graceful moves and urgent grants
+
+When A is live, eligible and confirmed at its current RW term, Coord moves
+the writer to B in two phases. The same rule covers automatic primary-group
+failback and manual transfers.
+
+1. Keep A's ID and term. Reuse B's reader or add B as RO, including within
+   A's resource group. A matching RO inventory with `query_views_ready=false`
+   holds this placement. A true value, or an absent field from an older
+   replica-aware SN, permits promotion. Repeated identical plans leave the
+   catalog revision unchanged.
+2. Grant B the next writer term and keep A as a member. B's matching RW
+   report completes the migration. Normal retirement then removes A if it
+   belongs to B's group. In different groups A normally remains RO.
+
+Cold startup, registration loss, a definitive RO or Closed writer outcome,
+and evacuation of a stopping or frozen writer bypass warm-up and pacing.
+A live writer with an unresolved grant still needs a definitive report.
+An explicit close and the drain checks for reopening retain their usual rules.
+
+### Automatic pacing
+
+Coord reads the following refreshable settings under `streaming.walBalancer`
+on each planning round. Destinations progress independently.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `gracefulHandoffMaxConcurrencyPerNode` | `1` | Count a slot from admission through confirmation of RW at the granted term. Zero removes the cap while preserving warm-up. |
+| `gracefulHandoffInterval` | `0s` | After RW confirmation, delay new admissions on that target by this interval. Zero allows immediate reuse. |
+| `gracefulHandoffWarmupTimeout` | `2m` | Limit the time waiting for a ready RO. Zero disables this deadline. It never revokes a writer grant. |
+
+Deferred channels keep their current writer. Coord excludes an absent target
+from reader placement until admission, while other groups can still repair
+their readers. If warm-up expires, release the slot, retain A's grant and
+retry the channel after the larger of `backoffMaxInterval` and half the
+warm-up timeout. Ordinary placement retires an extra same-group reader
+and retains an existing cross-group reader. A ready RO at the deadline
+can proceed. Manual transfers bypass these admission limits and backoff.
+
+Slots and deadlines are process-local. After restart, unconfirmed multi-member
+writer grants count against the destination limit. The balance loop wakes at
+the earliest Sync resend, warm-up, interval or backoff deadline. Convergence
+stops Sync retries even when a pacing deadline still needs a wakeup.
+
+### Promotion protocol
+
 Suppose A serves RW(7) and B is RO. Coord persists a topology targeting B as RW(8) and retaining A as RO. Each SN can report Preparing upon accepting that topology. A can continue serving writes after accepting the demotion target.
 
 ```mermaid

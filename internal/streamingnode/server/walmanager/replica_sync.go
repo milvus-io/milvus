@@ -48,7 +48,14 @@ type replicaTarget struct {
 	confirmed bool
 }
 
+type queryViewReadinessReporter interface {
+	QueryViewsReady() (ready bool, followerChanged, viewChanged <-chan struct{})
+}
+
 type localReplica struct {
+	// Readiness is published together with the RO role under ReplicaControl.mu.
+	queryViewsReady *bool
+	readinessCancel context.CancelFunc
 	// opened distinguishes an established replica from a temporary reader owned
 	// by a cold writer Open. Protected by operations.
 	opened bool
@@ -165,6 +172,7 @@ func (s *ReplicaControlStream) Sync(req *streamingpb.SyncWALReplicasRequest) (*s
 			continue
 		}
 		if r.target.channel != next.channel {
+			r.stopReadinessWatchLocked()
 			r.state = streamingpb.LocalWALReplica_PREPARING
 			if r.running {
 				r.cancel()
@@ -173,6 +181,7 @@ func (s *ReplicaControlStream) Sync(req *streamingpb.SyncWALReplicasRequest) (*s
 		r.target = next
 		updatePublisher(r)
 		if (r.state == streamingpb.LocalWALReplica_RW || r.state == streamingpb.LocalWALReplica_RO) && !replicaAvailable(r.instance) {
+			r.stopReadinessWatchLocked()
 			r.state = streamingpb.LocalWALReplica_PREPARING
 		}
 		if r.state == streamingpb.LocalWALReplica_PREPARING && !r.running {
@@ -201,6 +210,8 @@ func (c *ReplicaControl) inventoryLocked() *streamingpb.SyncWALReplicasResponse 
 		local := &streamingpb.LocalWALReplica{Pchannel: name, WalReplicaId: r.id, State: r.state}
 		if r.state == streamingpb.LocalWALReplica_RW {
 			local.WriterTerm = proto.Int64(r.instance.Channel().Term)
+		} else if r.state == streamingpb.LocalWALReplica_RO && r.queryViewsReady != nil {
+			local.QueryViewsReady = proto.Bool(*r.queryViewsReady)
 		}
 		response.Replicas = append(response.Replicas, local)
 	}
@@ -208,6 +219,7 @@ func (c *ReplicaControl) inventoryLocked() *streamingpb.SyncWALReplicasResponse 
 }
 
 func (c *ReplicaControl) startLocked(name string, r *localReplica) {
+	r.stopReadinessWatchLocked()
 	ctx, cancel := context.WithCancel(c.ctx)
 	r.running = true
 	r.cancel = cancel
@@ -222,6 +234,13 @@ func (c *ReplicaControl) startLocked(name string, r *localReplica) {
 		instance := r.instance
 		c.mu.Unlock()
 		w, err := c.reconcile(ctx, name, r, instance, target)
+		// A missing readiness bit identifies an old SN. Never publish that
+		// intermediate state while sampling a new reader for the first time.
+		reporter, _ := w.(queryViewReadinessReporter)
+		var ready bool
+		if err == nil && reporter != nil && w.Channel().AccessMode == types.AccessModeRO {
+			ready, _, _ = reporter.QueryViewsReady()
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		r.instance = w
@@ -256,17 +275,66 @@ func (c *ReplicaControl) startLocked(name string, r *localReplica) {
 			r.state = streamingpb.LocalWALReplica_RW
 		default:
 			r.state = streamingpb.LocalWALReplica_RO
+			if reporter != nil {
+				watchCtx, stop := context.WithCancel(c.ctx)
+				r.readinessCancel = stop
+				r.queryViewsReady = proto.Bool(ready)
+				c.wg.Add(1)
+				go c.watchReadiness(watchCtx, r, w, reporter, ready)
+			}
 		}
 		if c.stopping && len(c.locals) == 0 {
 			c.stopLocked()
 		}
-		if c.connection != nil {
-			select {
-			case c.connection.changed <- struct{}{}:
-			default:
-			}
-		}
+		c.signalChangedLocked()
 	}()
+}
+
+func (c *ReplicaControl) signalChangedLocked() {
+	if c.connection != nil {
+		select {
+		case c.connection.changed <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *localReplica) stopReadinessWatchLocked() {
+	if r.readinessCancel != nil {
+		r.readinessCancel()
+		r.readinessCancel = nil
+	}
+	r.queryViewsReady = nil
+}
+
+func (c *ReplicaControl) watchReadiness(ctx context.Context, r *localReplica, w wal.WAL, reporter queryViewReadinessReporter, last bool) {
+	defer c.wg.Done()
+	for {
+		ready, follower, views := reporter.QueryViewsReady()
+		if ready != last {
+			c.mu.Lock()
+			// A canceled watch can outlive a promotion attempt on the same reader.
+			if ctx.Err() != nil || c.closed || r.instance != w || r.state != streamingpb.LocalWALReplica_RO {
+				c.mu.Unlock()
+				return
+			}
+			r.queryViewsReady = proto.Bool(ready)
+			c.signalChangedLocked()
+			c.mu.Unlock()
+			last = ready
+		}
+		if follower == nil && views == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.Unavailable():
+			return
+		case <-follower:
+		case <-views:
+		}
+	}
 }
 
 func (c *ReplicaControl) retire(ctx context.Context, name string, r *localReplica, current wal.WAL) (wal.WAL, error) {
@@ -501,6 +569,9 @@ func (c *ReplicaControl) WaitForMigration(ctx context.Context) error {
 
 func (c *ReplicaControl) stopLocked() {
 	c.closed = true
+	for _, r := range c.locals {
+		r.stopReadinessWatchLocked()
+	}
 	c.cancel()
 	if c.connection != nil {
 		c.disconnectLocked()

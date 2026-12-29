@@ -8,7 +8,6 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type Catalog interface {
@@ -19,13 +18,19 @@ type Catalog interface {
 // Controller is owned by the serialized balance loop. Desired records and RPC
 // responses are immutable after publication. Each pass gets a new session view.
 type Controller struct {
-	catalog    Catalog
-	allocate   func(context.Context) (uint64, error)
-	desired    map[string]*streamingpb.WALReplicaTopology
-	stale      bool
-	retryAfter map[string]time.Time
-	retryTimer <-chan time.Time
-	retryAt    time.Time
+	catalog           Catalog
+	allocate          func(context.Context) (uint64, error)
+	desired           map[string]*streamingpb.WALReplicaTopology
+	stale             bool
+	retryAfter        map[string]time.Time
+	retryTimer        <-chan time.Time
+	retryAt           time.Time
+	wakeAt            time.Time
+	plannedAt         time.Time
+	now               func() time.Time
+	gracefulInFlight  map[string]*gracefulMigration
+	gracefulBackoff   map[string]time.Time
+	gracefulNextStart map[int64]time.Time
 }
 
 func Recover(ctx context.Context, catalog Catalog, allocate func(context.Context) (uint64, error)) (*Controller, error) {
@@ -41,7 +46,7 @@ func (c *Controller) Channels() []string {
 }
 
 func writerNodeID(t *streamingpb.WALReplicaTopology) int64 {
-	for _, m := range t.Members {
+	for _, m := range t.GetMembers() {
 		if m.WalReplicaId == t.WriterReplicaId {
 			return m.NodeId
 		}
@@ -87,7 +92,7 @@ func (c *Controller) Writers(live map[int64]*types.StreamingNodeInfoWithResource
 	return targets, confirmed
 }
 
-// RetryTimer wakes the balance loop while the last broadcast is still converging.
+// RetryTimer wakes the balance loop for Sync retries and graceful migration deadlines.
 func (c *Controller) RetryTimer() <-chan time.Time {
 	return c.retryTimer
 }
@@ -108,6 +113,14 @@ func (c *Controller) ReloadIfStale(ctx context.Context) error {
 
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
 func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) error {
+	return c.PlanWithOptions(ctx, writers, eligible, live, reports, PlanOptions{})
+}
+
+// PlanWithOptions applies manual pacing overrides only to this balance round.
+func (c *Controller) PlanWithOptions(ctx context.Context, writers map[string]int64,
+	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup,
+	reports map[int64]*streamingpb.SyncWALReplicasResponse, opts PlanOptions,
+) error {
 	if err := c.ReloadIfStale(ctx); err != nil {
 		return err
 	}
@@ -118,6 +131,7 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 		}
 	}
 	observed := c.observe(live, reports)
+	round := c.beginGracefulRound(ctx, writers, eligible, live, observed)
 	for _, name := range slices.Sorted(maps.Keys(writers)) {
 		current := c.desired[name]
 		if current == nil {
@@ -133,16 +147,27 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 		result := observed.members[current.WriterReplicaId]
 		writerResult := result.GetState()
 		writerEnded := writerResult == streamingpb.LocalWALReplica_CLOSED || writerResult == streamingpb.LocalWALReplica_RO
-		writerReady := writerResult == streamingpb.LocalWALReplica_RW && result.GetWriterTerm() == current.WriterTerm
+		writerReady := observed.writerConfirmed(current)
 		currentNode := writerNodeID(current)
 		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !writerReady {
 			continue
 		}
 		retrying := writerNode != 0 && (writerEnded || observed.closed[name])
-		if after := c.retryAfter[name]; retrying && time.Now().Before(after) {
+		if after := c.retryAfter[name]; retrying && round.now.Before(after) {
 			continue
 		}
-		next, err := Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
+		var next *streamingpb.WALReplicaTopology
+		var err error
+		graceful := writerNode != 0 && currentNode != 0 && writerNode != currentNode &&
+			live[currentNode] != nil && eligible[currentNode] != nil && writerReady
+		if graceful {
+			next, err = c.planGraceful(ctx, round, current, currentNode, writerNode, eligible, live, load, observed, opts.ImmediatePacing[name])
+		} else {
+			if writerNode == 0 || writerNode == currentNode {
+				delete(c.gracefulBackoff, name)
+			}
+			next, err = Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
+		}
 		if err != nil {
 			return err
 		}
@@ -153,10 +178,12 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 			c.stale = true
 			return err
 		}
+		if graceful && next.WriterReplicaId != current.WriterReplicaId {
+			c.gracefulInFlight[name].warmingTarget = false
+		}
 		if retrying {
 			// A permanently failing open otherwise drives a tight report/replan loop.
-			delay := paramtable.Get().StreamingCfg.WALBalancerBackoffMaxInterval.GetAsDurationByParse()
-			c.retryAfter[name] = time.Now().Add(delay)
+			c.retryAfter[name] = round.now.Add(round.backoffMax)
 		} else {
 			delete(c.retryAfter, name)
 		}
@@ -168,6 +195,7 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 			load[m.NodeId]++
 		}
 	}
+	c.plannedAt = round.now
 	return nil
 }
 
@@ -247,15 +275,7 @@ func (c *Controller) Request(live map[int64]*types.StreamingNodeInfoWithResource
 	// A retryable SN operation can finish without changing its Preparing
 	// result. Resend the full topology even on an otherwise idle PChannel.
 	// Preserve the deadline across other balance events so they cannot delay retries.
-	if len(live) != 0 && !observed.converged(req.Topologies) {
-		if now := time.Now(); c.retryTimer == nil || !now.Before(c.retryAt) {
-			delay := paramtable.Get().StreamingCfg.WALBalancerBackoffMaxInterval.GetAsDurationByParse()
-			c.retryAt = now.Add(delay)
-			c.retryTimer = time.After(delay)
-		}
-	} else {
-		c.retryTimer = nil
-	}
+	c.scheduleRetry(len(live) != 0 && !observed.converged(req.Topologies))
 	for _, t := range req.Topologies {
 		if len(t.Members) > 0 && observed.complete && !observed.retiring[t.Pchannel] {
 			req.ConfirmedQueryMemberships = append(req.ConfirmedQueryMemberships, t.Pchannel)

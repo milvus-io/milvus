@@ -97,6 +97,11 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 	require.True(t, proto.Equal(initial, c.Request(nodes, nil)), "RW at an old term cannot release the grant")
 	local.WriterTerm = proto.Int64(p.WriterTerm)
 	require.NoError(t, c.Plan(t.Context(), writers, nodes, nodes, ready))
+	require.Same(t, p, c.desired["p"], "the destination must first confirm RO")
+	ready[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: ready[1].ObservedRevision, Replicas: []*streamingpb.LocalWALReplica{
+		{Pchannel: "p", WalReplicaId: writerMember.WalReplicaId, State: streamingpb.LocalWALReplica_RO},
+	}}
+	require.NoError(t, c.Plan(t.Context(), writers, nodes, nodes, ready))
 	require.Error(t, delayed.Plan(t.Context(), writers, nodes, nodes, ready))
 	require.Nil(t, delayed.Request(nodes, nil), "failed CAS invalidates the old broadcast")
 	targets, confirmed := delayed.Writers(nodes, ready)

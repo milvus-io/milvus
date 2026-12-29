@@ -10296,12 +10296,15 @@ type streamingConfig struct {
 	WALScannerPauseConsumption ParamItem `refreshable:"true"`
 
 	// balancer
-	WALBalancerTriggerInterval        ParamItem `refreshable:"true"`
-	WALBalancerBackoffInitialInterval ParamItem `refreshable:"true"`
-	WALBalancerBackoffMultiplier      ParamItem `refreshable:"true"`
-	WALBalancerBackoffMaxInterval     ParamItem `refreshable:"true"`
-	WALBalancerOperationTimeout       ParamItem `refreshable:"true"`
-	WALBalancerNodeLostGracePeriod    ParamItem `refreshable:"true"`
+	WALBalancerTriggerInterval                      ParamItem `refreshable:"true"`
+	WALBalancerBackoffInitialInterval               ParamItem `refreshable:"true"`
+	WALBalancerBackoffMultiplier                    ParamItem `refreshable:"true"`
+	WALBalancerBackoffMaxInterval                   ParamItem `refreshable:"true"`
+	WALBalancerOperationTimeout                     ParamItem `refreshable:"true"`
+	WALBalancerNodeLostGracePeriod                  ParamItem `refreshable:"true"`
+	WALBalancerGracefulHandoffMaxConcurrencyPerNode ParamItem `refreshable:"true"`
+	WALBalancerGracefulHandoffInterval              ParamItem `refreshable:"true"`
+	WALBalancerGracefulHandoffWarmupTimeout         ParamItem `refreshable:"true"`
 
 	// balancer Policy
 	WALBalancerPolicyName                               ParamItem `refreshable:"true"`
@@ -10534,6 +10537,33 @@ If the operation exceeds this timeout, it will be canceled.`,
 		Export:       true,
 	}
 	p.WALBalancerNodeLostGracePeriod.Init(base.mgr)
+
+	p.WALBalancerGracefulHandoffMaxConcurrencyPerNode = ParamItem{
+		Key:          "streaming.walBalancer.gracefulHandoffMaxConcurrencyPerNode",
+		Version:      "3.1.0",
+		Doc:          "Maximum concurrent graceful WAL writer migrations targeting the same StreamingNode, from RO warm-up through RW confirmation. Set to 0 to disable the limit while preserving RO warm-up.",
+		DefaultValue: "1",
+		Export:       true,
+	}
+	p.WALBalancerGracefulHandoffMaxConcurrencyPerNode.Init(base.mgr)
+
+	p.WALBalancerGracefulHandoffInterval = ParamItem{
+		Key:          "streaming.walBalancer.gracefulHandoffInterval",
+		Version:      "3.1.0",
+		Doc:          "Minimum interval between completing a graceful WAL writer migration and starting the next on the same target StreamingNode. Set to 0s to start immediately.",
+		DefaultValue: "0s",
+		Export:       true,
+	}
+	p.WALBalancerGracefulHandoffInterval.Init(base.mgr)
+
+	p.WALBalancerGracefulHandoffWarmupTimeout = ParamItem{
+		Key:          "streaming.walBalancer.gracefulHandoffWarmupTimeout",
+		Version:      "3.1.0",
+		Doc:          "Maximum time to hold a graceful migration slot while waiting for the target RO's QueryViews. On timeout the healthy writer keeps serving RW, the slot is released and the PChannel backs off before retrying. Set to 0s to disable the timeout.",
+		DefaultValue: "2m",
+		Export:       true,
+	}
+	p.WALBalancerGracefulHandoffWarmupTimeout.Init(base.mgr)
 
 	p.WALBalancerPolicyName = ParamItem{
 		Key:          "streaming.walBalancer.balancePolicy.name",

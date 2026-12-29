@@ -189,7 +189,8 @@ func TestReplicaPromotionResults(t *testing.T) {
 	old := grace.SwapTempValue("1ms")
 	t.Cleanup(func() { grace.SwapTempValue(old) })
 	mockey.PatchConvey("a failed promotion preserves the reader until the next writer grant", t, func() {
-		reader := &handoffTestWAL{}
+		reader := &readinessTestWAL{}
+		reader.ready.Store(true)
 		reader.channel = types.PChannelInfo{Name: "p", WALReplicaID: 30, AccessMode: types.AccessModeRO}
 		mockey.Mock((*replicaTestOpener).Open).Return(reader, nil).Build()
 
@@ -241,10 +242,13 @@ func TestReplicaPromotionResults(t *testing.T) {
 
 		require.Equal(t, streamingpb.LocalWALReplica_PREPARING, sync(1, 31, 6).State)
 		require.Equal(t, streamingpb.LocalWALReplica_RO, result().State)
-		require.Equal(t, streamingpb.LocalWALReplica_PREPARING, sync(2, 30, 7).State)
+		pending := sync(2, 30, 7)
+		require.Equal(t, streamingpb.LocalWALReplica_PREPARING, pending.State)
+		require.Nil(t, pending.QueryViewsReady)
 		report := result()
 		require.Equal(t, streamingpb.LocalWALReplica_RO, report.State)
 		require.Nil(t, report.WriterTerm)
+		require.True(t, report.GetQueryViewsReady())
 		require.Same(t, reader, c.lookup("p"))
 		require.False(t, reader.closed.Load())
 		require.Equal(t, streamingpb.LocalWALReplica_RO, sync(3, 30, 7).State)
@@ -253,6 +257,7 @@ func TestReplicaPromotionResults(t *testing.T) {
 		report = result()
 		require.Equal(t, streamingpb.LocalWALReplica_RW, report.State)
 		require.EqualValues(t, 8, report.GetWriterTerm())
+		require.Nil(t, report.QueryViewsReady)
 		require.EqualValues(t, 2, promotions.Load())
 	})
 }
@@ -501,6 +506,9 @@ func TestWaitForMigration(t *testing.T) {
 	c.locals["p"] = &localReplica{id: 10, instance: w, target: replicaTarget{channel: w.channel}, state: streamingpb.LocalWALReplica_RO}
 	s, err := c.Connect()
 	require.NoError(t, err)
+	report, err := s.Inventory()
+	require.NoError(t, err)
+	require.Nil(t, report.Replicas[0].QueryViewsReady, "legacy RO does not implement reporting")
 	expired, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, c.WaitForMigration(expired), context.Canceled)
@@ -515,4 +523,89 @@ func TestWaitForMigration(t *testing.T) {
 	require.True(t, w.closed.Load())
 	_, err = c.Connect()
 	require.Error(t, err)
+}
+
+type readinessTestWAL struct {
+	handoffTestWAL
+	ready   atomic.Bool
+	changed chan struct{}
+}
+
+func (w *readinessTestWAL) QueryViewsReady() (bool, <-chan struct{}, <-chan struct{}) {
+	return w.ready.Load(), w.changed, nil
+}
+
+func (w *readinessTestWAL) Unavailable() <-chan struct{} { return nil }
+
+func TestReplicaSyncReadiness(t *testing.T) {
+	mockey.PatchConvey("RO role and readiness are published atomically", t, func() {
+		reader := &readinessTestWAL{changed: make(chan struct{}, 1)}
+		reader.channel = types.PChannelInfo{Name: "p", WALReplicaID: 30, AccessMode: types.AccessModeRO}
+		mockey.Mock((*replicaTestOpener).Open).Return(reader, nil).Build()
+		c := newReplicaControl(15, &replicaTestOpener{}, func(context.Context, string, *streamingpb.WALAdvertisement) error { return nil })
+		defer c.Close()
+		s, err := c.Connect()
+		require.NoError(t, err)
+		req := &streamingpb.SyncWALReplicasRequest{Topologies: []*streamingpb.WALReplicaTopology{{
+			Pchannel: "p", Revision: 1, WriterReplicaId: 31, WriterTerm: 7, Members: []*streamingpb.WALReplicaPlacement{{NodeId: 15, WalReplicaId: 30}, {NodeId: 16, WalReplicaId: 31}},
+		}}}
+		result := func() *streamingpb.LocalWALReplica {
+			t.Helper()
+			select {
+			case <-s.Changed():
+			case <-time.After(time.Second):
+				t.Fatal("missing inventory update")
+			}
+			report, err := s.Inventory()
+			require.NoError(t, err)
+			return report.Replicas[0]
+		}
+		_, err = s.Sync(req)
+		require.NoError(t, err)
+		initial := result()
+		require.Equal(t, streamingpb.LocalWALReplica_RO, initial.State)
+		require.Equal(t, proto.Bool(false), initial.QueryViewsReady)
+		reader.ready.Store(true)
+		reader.changed <- struct{}{}
+		require.Equal(t, proto.Bool(true), result().QueryViewsReady)
+		require.False(t, initial.GetQueryViewsReady())
+		reader.Close()
+		report, err := s.Sync(req)
+		require.NoError(t, err)
+		require.Equal(t, streamingpb.LocalWALReplica_PREPARING, report.Replicas[0].State)
+		require.Nil(t, report.Replicas[0].QueryViewsReady)
+		closed := result()
+		require.Equal(t, streamingpb.LocalWALReplica_CLOSED, closed.State)
+		require.Nil(t, closed.QueryViewsReady)
+	})
+}
+
+func TestReadinessWatchFencesLateResults(t *testing.T) {
+	c := newReplicaControl(15, nil, nil)
+	defer c.Close()
+	reader := &readinessTestWAL{}
+	r := &localReplica{instance: reader, state: streamingpb.LocalWALReplica_RO, queryViewsReady: proto.Bool(false)}
+	c.locals["p"] = r
+	stream, err := c.Connect()
+	require.NoError(t, err)
+
+	// A failed promotion can restore the same reader in RO before the old
+	// watcher gets the control lock. Only the new watch may publish a result.
+	ctx, stop := context.WithCancel(c.ctx)
+	stop()
+	reader.ready.Store(true)
+	c.wg.Add(1)
+	c.watchReadiness(ctx, r, reader, reader, false)
+	require.Equal(t, proto.Bool(false), r.queryViewsReady)
+	require.Empty(t, stream.Changed())
+
+	mockey.PatchConvey("reader shutdown ends the watch without a readiness change", t, func() {
+		unavailable := make(chan struct{})
+		close(unavailable)
+		reader.changed = make(chan struct{})
+		mockey.Mock((*readinessTestWAL).Unavailable).Return((<-chan struct{})(unavailable)).Build()
+		c.wg.Add(1)
+		c.watchReadiness(c.ctx, r, reader, reader, true)
+		require.Empty(t, stream.Changed())
+	})
 }

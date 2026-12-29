@@ -84,9 +84,11 @@ func RecoverBalancer(
 
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
-	controller     *topology.Controller
-	desiredWriters atomic.Pointer[map[string]int64]
-	peers          *topology.Peers
+	// Only the serialized balance loop accesses manualTransfers.
+	manualTransfers map[string]*manualTransferIntent
+	controller      *topology.Controller
+	desiredWriters  atomic.Pointer[map[string]int64]
+	peers           *topology.Peers
 	mlog.Binder
 
 	ctx                    context.Context
@@ -113,11 +115,20 @@ func (b *balancerImpl) watchBalanceConfigChanges() {
 		default:
 		}
 	})
-	params.Watch(cfg.PrimaryResourceGroup.Key, handler)
-	params.Watch(cfg.WALBalancerPolicyAllowRebalance.Key, handler)
+	keys := []string{
+		cfg.PrimaryResourceGroup.Key,
+		cfg.WALBalancerPolicyAllowRebalance.Key,
+		cfg.WALBalancerGracefulHandoffMaxConcurrencyPerNode.Key,
+		cfg.WALBalancerGracefulHandoffInterval.Key,
+		cfg.WALBalancerGracefulHandoffWarmupTimeout.Key,
+	}
+	for _, key := range keys {
+		params.Watch(key, handler)
+	}
 	b.unwatchBalanceConfig = func() {
-		params.Unwatch(cfg.PrimaryResourceGroup.Key, handler)
-		params.Unwatch(cfg.WALBalancerPolicyAllowRebalance.Key, handler)
+		for _, key := range keys {
+			params.Unwatch(key, handler)
+		}
 	}
 }
 
@@ -552,13 +563,13 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		for id, assigned := range next.ChannelAssignment {
 			targets[id.Name] = assigned.Node.ServerID
 		}
-		for id, route := range requested {
+		for _, route := range requested {
 			if eligible[route.Node.ServerID] == nil || nodeStatus[route.Node.ServerID] == nil {
 				return false, merr.WrapErrServiceUnavailable("requested WAL transfer destination left")
 			}
-			targets[id.Name] = route.Node.ServerID
 		}
-		err = b.controller.Plan(ctx, targets, eligible, live, reports)
+		opts := b.applyManualTransfers(ctx, requested, targets, confirmed, nodeStatus)
+		err = b.controller.PlanWithOptions(ctx, targets, eligible, live, reports, opts)
 		b.publishDesiredWriters()
 		if err != nil {
 			return false, err

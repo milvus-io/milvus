@@ -66,16 +66,19 @@ var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
 //     Repeated Down pushes update the callback without renewing the lease.
 //   - Other states: SM handles coord push and responds accordingly.
 type SNQueryViewHandler struct {
-	feedback      viewFeedback
-	replicas      *replicaDirectory
-	mu            sync.Mutex
-	closed        bool
-	ctx           context.Context
-	pchannel      string
-	shards        map[qviews.ShardID]*snShardView
-	catalog       metastore.StreamingNodeCataLog
-	resMgr        StreamingNodeResourceManager
-	leaseDuration time.Duration
+	// Leaf lock shared by all shards. Never hold it while inspecting a shard.
+	readinessMu      sync.Mutex
+	readinessChanged chan struct{}
+	feedback         viewFeedback
+	replicas         *replicaDirectory
+	mu               sync.Mutex
+	closed           bool
+	ctx              context.Context
+	pchannel         string
+	shards           map[qviews.ShardID]*snShardView
+	catalog          metastore.StreamingNodeCataLog
+	resMgr           StreamingNodeResourceManager
+	leaseDuration    time.Duration
 	// queriesStopped fails new acquisitions once WAL shutdown starts.
 	queriesStopped bool
 }
@@ -123,6 +126,7 @@ func recoverSNQueryViewHandler(
 		}
 		shard.leaseDuration = h.leaseDuration
 		shard.onEmpty = h.makeOnEmpty(shardID)
+		shard.onReadinessChange = h.notifyReadiness
 		h.shards[shardID] = shard
 	}
 	views = slices.Clone(views)
@@ -195,12 +199,63 @@ func (h *SNQueryViewHandler) ApplyViews(views []handler.ApplyView) {
 	}
 }
 
+func (h *SNQueryViewHandler) notifyReadiness() {
+	h.readinessMu.Lock()
+	defer h.readinessMu.Unlock()
+	if h.readinessChanged != nil {
+		close(h.readinessChanged)
+		h.readinessChanged = nil
+	}
+}
+
+// QueryViewsReady checks local state, including catalog recovery that is
+// projected as Up in reports. Subscribe before sampling to avoid lost wakeups.
+func (h *SNQueryViewHandler) QueryViewsReady(expectedUp map[qviews.QueryViewKey]struct{}) (bool, <-chan struct{}) {
+	h.readinessMu.Lock()
+	if h.readinessChanged == nil {
+		h.readinessChanged = make(chan struct{})
+	}
+	changed := h.readinessChanged
+	h.readinessMu.Unlock()
+
+	// onEmpty takes h.mu under the shard lock. Snapshot the directory first.
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return false, changed
+	}
+	shards := make([]*snShardView, 0, len(h.shards))
+	for _, shard := range h.shards {
+		shards = append(shards, shard)
+	}
+	h.mu.Unlock()
+
+	matched := 0
+	for _, shard := range shards {
+		shard.mu.Lock()
+		for version, entry := range shard.views {
+			switch entry.sm.State() {
+			case qviews.QueryViewStateUpRecovering:
+				shard.mu.Unlock()
+				return false, changed
+			case qviews.QueryViewStateUp:
+				if _, ok := expectedUp[qviews.QueryViewKey{ShardID: shard.shardID, QueryViewVersion: version}]; ok {
+					matched++
+				}
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return matched == len(expectedUp), changed
+}
+
 func (h *SNQueryViewHandler) CloseForHandoff() {
 	if h.replicas != nil {
 		h.replicas.Close()
 	}
 	h.mu.Lock()
 	h.closed = true
+	h.notifyReadiness()
 	shards := make([]*snShardView, 0, len(h.shards))
 	for _, shard := range h.shards {
 		shards = append(shards, shard)
@@ -222,15 +277,16 @@ func (h *SNQueryViewHandler) getOrCreateShard(shardID qviews.ShardID) *snShardVi
 	shard, ok := h.shards[shardID]
 	if !ok {
 		shard = &snShardView{
-			replicas:      h.replicas,
-			ctx:           h.ctx,
-			pchannel:      h.pchannel,
-			shardID:       shardID,
-			views:         make(map[qviews.QueryViewVersion]*snViewEntry),
-			catalog:       h.catalog,
-			resMgr:        h.resMgr,
-			onEmpty:       h.makeOnEmpty(shardID),
-			leaseDuration: h.leaseDuration,
+			replicas:          h.replicas,
+			ctx:               h.ctx,
+			pchannel:          h.pchannel,
+			shardID:           shardID,
+			views:             make(map[qviews.QueryViewVersion]*snViewEntry),
+			catalog:           h.catalog,
+			resMgr:            h.resMgr,
+			onEmpty:           h.makeOnEmpty(shardID),
+			onReadinessChange: h.notifyReadiness,
+			leaseDuration:     h.leaseDuration,
 		}
 		shard.queriesStopped = h.queriesStopped
 		h.shards[shardID] = shard

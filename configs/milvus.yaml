@@ -1943,6 +1943,9 @@ streaming:
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
     nodeLostGracePeriod: 5s # Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.
+    gracefulHandoffMaxConcurrencyPerNode: 1 # Maximum concurrent graceful WAL writer migrations targeting the same StreamingNode, from RO warm-up through RW confirmation. Set to 0 to disable the limit while preserving RO warm-up.
+    gracefulHandoffInterval: 0s # Minimum interval between completing a graceful WAL writer migration and starting the next on the same target StreamingNode. Set to 0s to start immediately.
+    gracefulHandoffWarmupTimeout: 2m # Maximum time to hold a graceful migration slot while waiting for the target RO's QueryViews. On timeout the healthy writer keeps serving RW, the slot is released and the PChannel backs off before retrying. Set to 0s to disable the timeout.
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.
