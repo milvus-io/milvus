@@ -2076,6 +2076,28 @@ PhyUnaryRangeFilterExpr::StringLiteralForCostGuard() const {
     }
 }
 
+bool
+PhyUnaryRangeFilterExpr::ConsumesBitmapInput() const {
+    EnsureExecPathDetermined();
+    if (exec_path_ == ExprExecPath::RawData) {
+        return true;
+    }
+    const auto op = expr_->op_type_;
+    if (IsTextIndexOpType(op)) {
+        // ExecTextMatch() answers from the text index.
+        return false;
+    }
+    // The ngram route and the FM-index candidates route recheck only the
+    // rows the mask keeps. An exact pattern-capable index does not read the
+    // mask; counting every pattern op as consuming is the safe answer.
+    if (IsPatternMatchOpType(op) || pinned_ngram_index_.get() != nullptr) {
+        return true;
+    }
+    return ScalarDispatchConsumesBitmapInput(expr_->column_.element_level_
+                                                 ? expr_->column_.element_type_
+                                                 : expr_->column_.data_type_);
+}
+
 void
 PhyUnaryRangeFilterExpr::DetermineExecPath() {
     // TextMatch/PhraseMatch/TextMatchFuzzy use a separate text index path
