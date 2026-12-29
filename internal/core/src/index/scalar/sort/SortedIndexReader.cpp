@@ -311,6 +311,23 @@ class PackedStringLayout final : public SortedStringLayout {
 
     std::string_view
     Value(size_t index) const override {
+        return ValueAtOffset(ValueOffset(index));
+    }
+
+    // Value() in two steps, the offset of a value and then its bytes, for
+    // searches that prefetch each step (detail::VisitOrderedStringMatches).
+    // Both steps are inlined, so Value() keeps the code of a single function
+    // and the search makes no call per value. ParsePacked checked that the
+    // posting sections and the magic number follow the string section, so at
+    // least 16 readable bytes follow every value.
+    void
+    PrefetchValueOffset(size_t index) const {
+        __builtin_prefetch(data_ + descriptor_.string_offsets +
+                           index * sizeof(uint32_t));
+    }
+
+    [[gnu::always_inline]] uint64_t
+    ValueOffset(size_t index) const {
         RequireIndex(index, descriptor_.unique_count, "value");
         const auto relative = descriptor_.string_table.Unwrap(
             index,
@@ -320,7 +337,20 @@ class PackedStringLayout final : public SortedStringLayout {
                      relative,
                      descriptor_.posting_offsets,
                      "value offset");
-        const auto offset = descriptor_.string_data + relative;
+        return descriptor_.string_data + relative;
+    }
+
+    // The length and the bytes that detail::CompareStringProbe loads as an
+    // integer, which can cross a cache line.
+    void
+    PrefetchValueBytes(uint64_t offset) const {
+        __builtin_prefetch(data_ + offset);
+        __builtin_prefetch(data_ + offset + sizeof(uint32_t) +
+                           detail::kStringChunkBytes - 1);
+    }
+
+    [[gnu::always_inline]] std::string_view
+    ValueAtOffset(uint64_t offset) const {
         RequireBytes(offset,
                      sizeof(uint32_t),
                      descriptor_.posting_offsets,
@@ -418,6 +448,29 @@ VisitLayout(const SortedStringLayout& layout, Fn&& fn) {
         return fn(*heap);
     }
     return fn(layout);
+}
+
+// Calls match(i), in increasing order, for the unique ordinals i whose value
+// equals any of `values`. Loaded indexes use the packed layout. The heap
+// layout backs only built, not yet loaded indexes and keeps the gallop over a
+// sorted copy, as does any other layout: their values are not followed by
+// readable bytes, which the lockstep search's comparison reads.
+template <typename Layout, typename Match>
+void
+VisitListMatches(const Layout& layout,
+                 size_t n,
+                 const std::string_view* values,
+                 Match match) {
+    if constexpr (std::is_same_v<Layout, PackedStringLayout>) {
+        detail::VisitStringDictionaryMatches(layout, n, values, match);
+    } else {
+        detail::VisitSortedStringMatches(
+            layout.UniqueCount(),
+            n,
+            values,
+            [&](size_t i) { return layout.Value(i); },
+            match);
+    }
 }
 
 template <typename Layout>
@@ -1549,12 +1602,9 @@ SortedStorageView<std::string_view>::MarkMembership(
     const std::string_view* values,
     bool match) const {
     VisitLayout(*layout_, [&](const auto& layout) {
-        detail::VisitSortedStringMatches(
-            layout.UniqueCount(),
-            n,
-            values,
-            [&](size_t i) { return layout.Value(i); },
-            [&](size_t i) { WritePostings(result, layout, i, i + 1, match); });
+        VisitListMatches(layout, n, values, [&](size_t i) {
+            WritePostings(result, layout, i, i + 1, match);
+        });
     });
 }
 
@@ -1571,12 +1621,8 @@ SortedStorageView<std::string_view>::Membership(size_t count,
         // Matched unique ordinals, ascending; looking them up reads no
         // postings.
         std::vector<size_t> matched;
-        detail::VisitSortedStringMatches(
-            layout.UniqueCount(),
-            n,
-            values,
-            [&](size_t i) { return layout.Value(i); },
-            [&](size_t i) { matched.push_back(i); });
+        VisitListMatches(
+            layout, n, values, [&](size_t i) { matched.push_back(i); });
         if (matched.empty()) {
             return result;
         }
@@ -1602,6 +1648,24 @@ SortedStorageView<std::string_view>::Membership(size_t count,
             }
         }
         return result;
+    });
+}
+
+void
+SortedStorageView<std::string_view>::VisitMatchedOrdinals(
+    std::span<const std::string_view> keys,
+    folly::FunctionRef<void(size_t)> visit) const {
+    VisitLayout(*layout_, [&](const auto& layout) {
+        using Layout = std::decay_t<decltype(layout)>;
+        if constexpr (std::is_same_v<Layout, PackedStringLayout>) {
+            detail::VisitOrderedStringMatchesInRange(layout, keys, visit);
+        } else {
+            detail::VisitOrderedMatches(
+                layout.UniqueCount(),
+                keys,
+                [&](size_t i) { return layout.Value(i); },
+                [&](size_t i, auto) { visit(i); });
+        }
     });
 }
 
