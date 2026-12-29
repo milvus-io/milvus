@@ -88,7 +88,8 @@ func TestPartitionDropFencesLaterMetadataUntilCompletion(t *testing.T) {
 func TestCollectionDropWaitsForL0BeforePublishingTombstone(t *testing.T) {
 	scheduler := &recordingVChannelScheduler{}
 	module, err := NewModule(ModuleConfig{
-		PChannel: "p1", VChannel: "v1", Runtime: moduleapi.Runtime{Scheduler: scheduler},
+		SummaryManager: newTestSummaryManager(t, scheduler),
+		PChannel:       "p1", VChannel: "v1", Runtime: moduleapi.Runtime{Scheduler: scheduler},
 		VChannelMeta: &streamingpb.VChannelMeta{
 			Vchannel: "v1", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 			CheckpointTimeTick: 10, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
@@ -101,6 +102,7 @@ func TestCollectionDropWaitsForL0BeforePublishingTombstone(t *testing.T) {
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	owner := tracker.Track(raw)
 	dispatch := owner.Clone()
+	module.summaryManager.ObserveMessage(t.Context(), raw)
 	observed, observeErr := module.ObserveMessage(context.Background(), dispatch)
 	require.NoError(t, observeErr)
 	require.True(t, observed)

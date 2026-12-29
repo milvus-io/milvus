@@ -16,7 +16,10 @@
 
 package moduleapi
 
-import "sync"
+import (
+	"math"
+	"sync"
+)
 
 // FlushBarrier holds back L1/L0 output after an observed broadcast until its
 // consuming ACK succeeds. The zero value is ready to use.
@@ -75,20 +78,22 @@ func (b *FlushBarrier) ReleasePChannel(id uint64) {
 
 // Allows includes the fence tick itself so the broadcast's own dependencies can finish.
 func (b *FlushBarrier) Allows(vchannel string, through uint64) bool {
+	return through <= b.AllowedUpperBound(vchannel)
+}
+
+// AllowedUpperBound is the inclusive cut shared by all applicable fences.
+func (b *FlushBarrier) AllowedUpperBound(vchannel string) uint64 {
+	bound := uint64(math.MaxUint64)
 	if b == nil {
-		return true
+		return bound
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for _, tick := range b.pchannelFences {
-		if through > tick {
-			return false
-		}
+		bound = min(bound, tick)
 	}
 	for _, tick := range b.vchannelFences[vchannel] {
-		if through > tick {
-			return false
-		}
+		bound = min(bound, tick)
 	}
-	return true
+	return bound
 }

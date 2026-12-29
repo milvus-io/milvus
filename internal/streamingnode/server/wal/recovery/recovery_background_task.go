@@ -125,8 +125,8 @@ func (rs *recoveryStorageImpl) persistDirtySnapshot(ctx context.Context, lvl mlo
 	if err := rs.saveRecoverySnapshot(ctx, recoverySnapshot); err != nil {
 		return err
 	}
-	// Report durable materialization for backlog accounting. Summary retirement
-	// is governed independently by retained DataView frontiers.
+	// Only catalog-confirmed M releases the L0 pin. Summary also waits for
+	// the oldest retained DataView to cover each Transform section.
 	if rs.summaryManager != nil {
 		for vchannel, meta := range recoverySnapshot.VChannels {
 			if frontier := meta.GetTransformMaterializedTimeTick(); frontier > 0 {
