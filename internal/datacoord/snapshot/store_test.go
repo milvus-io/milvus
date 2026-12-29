@@ -3255,6 +3255,103 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		require.False(t, sm2.IsSegmentGCBlocked(316, 8999))
 	})
 
+	t.Run("cross-batch duplicate segment clears stale scan state and recovers after repair", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+		oldBatchSize := objectRefScanBatchSize
+		objectRefScanBatchSize = 1
+		defer func() { objectRefScanBatchSize = oldBatchSize }()
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		sm.chunkManager = cm
+		sm.pinLocks = typeutil.NewConcurrentMap[UniqueID, *sync.Mutex]()
+		sm.pinID2SnapshotID = typeutil.NewConcurrentMap[int64, UniqueID]()
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		sm.SnapshotID2Info.Insert(88, &datapb.SnapshotInfo{
+			Id: 88, CollectionId: 317, Name: "dup_cross_batch", S3Location: "s3://bucket/dup_cross_batch/metadata.json",
+		})
+		sm.SnapshotID2RefIndex.Insert(88, NewSnapshotRefIndex())
+		sm.RebuildAllSegmentProtection()
+
+		pathA := "s3://bucket/dup_cross_batch/8801.avro"
+		pathB := "s3://bucket/dup_cross_batch/8802.avro"
+		segA := &datapb.SegmentDescription{
+			SegmentId:      8801,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: "root/delta_log/317/1/8811/1"}},
+			}},
+		}
+		segB := &datapb.SegmentDescription{
+			SegmentId:      8802,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: "root/delta_log/317/1/8812/2"}},
+			}},
+		}
+
+		repaired := false
+		var readOrder []string
+		func() {
+			patchMeta := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(&snapshotstorage.SnapshotData{
+				SnapshotInfo:  &datapb.SnapshotInfo{Id: 88, CollectionId: 317},
+				SegmentIDs:    []int64{8801, 8802},
+				ManifestPaths: []string{pathA, pathB},
+			}, nil).Build()
+			defer patchMeta.UnPatch()
+
+			patchAvro := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(
+				func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+					readOrder = append(readOrder, paths...)
+					out := make([]*datapb.SegmentDescription, 0, len(paths))
+					for _, p := range paths {
+						if p == pathA && !repaired {
+							// First batch erroneously decodes segment B instead of A.
+							out = append(out, segB)
+						} else if p == pathA {
+							out = append(out, segA)
+						} else {
+							out = append(out, segB)
+						}
+					}
+					return out, nil
+				}).Build()
+			defer patchAvro.UnPatch()
+
+			// Attempt 1: batch 0 caches B, batch 1 sees duplicate B -> fails closed and clears refScans.
+			require.True(t, sm.loadUnloadedRefIndexes())
+			sm.RebuildAllSegmentProtection()
+			ref, ok := sm.SnapshotID2RefIndex.Get(88)
+			require.True(t, ok)
+			require.False(t, ref.IsLoaded())
+			require.True(t, ref.IsFailed())
+			require.True(t, sm.IsSegmentGCBlocked(317, 8999), "collection GC must remain blocked after duplicate error")
+			sm.getStore().refScanMu.Lock()
+			_, hasStaleScan := sm.getStore().refScans[88]
+			sm.getStore().refScanMu.Unlock()
+			require.False(t, hasStaleScan, "cross-batch duplicate must clear cached scan progress")
+
+			// Attempt 2: repair object A and retry on the same SnapshotMeta instance.
+			readOrder = nil
+			repaired = true
+			require.True(t, sm.loadUnloadedRefIndexes())
+			sm.RebuildAllSegmentProtection()
+			require.True(t, ref.IsLoaded(), "repaired snapshot must recover without process restart")
+		}()
+
+		require.Equal(t, []string{pathA, pathB}, readOrder, "retry must re-read from manifest A after clearing stale scan state")
+		for _, expected := range []int64{8801, 8802, 8811, 8812} {
+			require.True(t, sm.IsSegmentGCBlocked(317, expected), "expected segment %d protected", expected)
+		}
+		require.False(t, sm.IsSegmentGCBlocked(317, 8999), "unrelated segment must be unblocked once recovered")
+	})
+
 	t.Run("ambiguous save and retry adoption preserve committed deltalog owners", func(t *testing.T) {
 		for _, mode := range []struct {
 			name         string

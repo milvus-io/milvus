@@ -811,9 +811,6 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 	madeProgress := false
 	for progress.nextIdx < len(manifestPaths) {
 		batchSize := progress.batchSize
-		if batchSize <= 0 {
-			batchSize = max(objectRefScanBatchSize, 1)
-		}
 		end := min(progress.nextIdx+batchSize, len(manifestPaths))
 		segments, err := s.reader.ReadSegmentManifests(ctx, manifestPaths[progress.nextIdx:end], formatVersion)
 		if err != nil {
@@ -830,9 +827,11 @@ func (s *hybridSnapshotStore) readObjectSnapshotReferences(ctx context.Context, 
 			}
 			segID := segment.GetSegmentId()
 			if progress.inlineSeen.Contain(segID) {
+				s.clearRefScanIfMatch(snapshotID, progress)
 				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment %d appears in both manifest_list and segment_meta", segID)
 			}
 			if progress.avroSeen.Contain(segID) || batchSeen.Contain(segID) {
+				s.clearRefScanIfMatch(snapshotID, progress)
 				return nil, merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: duplicate manifest for segment %d", segID)
 			}
 			if manifestPath, ok := progress.manifestBindings[segID]; ok {

@@ -6240,7 +6240,7 @@ func TestRecycleDroppedSegment_RechecksSnapshotProtectionWithoutSummaryMode(t *t
 	sm.RebuildAllSegmentProtection()
 	require.True(t, sm.IsSegmentGCBlocked(100, 1001))
 
-	gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: cm, IndexMeta: im, SnapshotMeta: sm})
+	gc := NewGarbageCollector(m, &struct{ meta.Handler }{}, GcOption{Cli: cm, IndexMeta: im, SnapshotMeta: sm})
 	defer gc.Close()
 
 	// Protected dropped child segment must survive RecycleDroppedSegment even when summary mode is disabled.
