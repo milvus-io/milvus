@@ -156,7 +156,8 @@ ReadFileRowGroupBlock(
     const std::shared_ptr<milvus_storage::PreparedParquetFile>& file,
     int64_t rg_offset,
     int64_t rg_count,
-    int64_t reader_memory_limit) {
+    int64_t reader_memory_limit,
+    const folly::CancellationToken& token = {}) {
     ARROW_ASSIGN_OR_RAISE(
         auto reader,
         file->MakeReader(nullptr,
@@ -168,6 +169,7 @@ ReadFileRowGroupBlock(
     tables.reserve(rg_count);
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
+        storage::ThrowIfCancelled(token, "ReadFileRowGroupBlock");
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));
     }
@@ -273,6 +275,7 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
 
 bool
 TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
     const PreparedParquetFiles& files,
     proto::common::LoadPriority priority,
     OpContext* ctx,
@@ -280,6 +283,8 @@ TryReadGrowingRowGroups(
     if (!storage::LoadAsyncReadEnabled() || files.size() < 2) {
         return false;
     }
+    AssertInfo(paths.size() == files.size(),
+               "[StorageV2] Prepared files must match binlog paths");
     // Keep the existing block splitter for large, unknown or multi-group files.
     for (const auto& file : files) {
         const auto& groups = file->row_group_metadata();
@@ -314,11 +319,11 @@ TryReadGrowingRowGroups(
                       "Growing row group admission cancelled");
         }
         storage::ThrowIfCancelled(token, operation);
-        auto tables = ReadFileRowGroupBlock(file, 0, 1, bytes);
+        auto tables = ReadFileRowGroupBlock(file, 0, 1, bytes, token);
         if (!tables.ok()) {
             ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
                       "[StorageV2] Failed to read growing file {}: {}",
-                      index,
+                      paths[index],
                       tables.status().ToString());
         }
         storage::ThrowIfCancelled(token, operation);

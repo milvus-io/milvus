@@ -376,9 +376,7 @@ TEST_F(GrowingFooterTest, ReadsSmallFilesConcurrentlyWithinBudget) {
     auto ready = second.get_future();
     std::atomic<int> started{0};
     std::vector<int> seen(files.size());
-    auto consume = [&](size_t index, const arrow::Table& table) {
-        EXPECT_EQ(table.num_rows(), 6);
-        ++seen[index];
+    small->counts->on_data_read = [&] {
         const int n = ++started;
         if (n == 1) {
             EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
@@ -395,9 +393,29 @@ TEST_F(GrowingFooterTest, ReadsSmallFilesConcurrentlyWithinBudget) {
             second.set_value();
         }
     };
-    ASSERT_TRUE(TryReadGrowingRowGroups(files, priority, nullptr, consume));
+    auto consume = [&](size_t index, const arrow::Table& table) {
+        EXPECT_EQ(table.num_rows(), 6);
+        ++seen[index];
+    };
+    ASSERT_TRUE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, consume));
+    small->counts->on_data_read = {};
     EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
     EXPECT_EQ(small->counts->footer_reads, footer_reads);
+    EXPECT_EQ(small->counts->handles, 0);
+
+    folly::CancellationSource reopen;
+    OpContext opening(reopen.getToken());
+    const auto before = small->counts->data_reads.load();
+    small->counts->on_open = [&](auto&&...) { reopen.requestCancellation(); };
+    try {
+        TryReadGrowingRowGroups(keys, files, priority, &opening, consume);
+        FAIL() << "expected cancellation during reader creation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    small->counts->on_open = {};
+    EXPECT_EQ(small->counts->data_reads, before);
     EXPECT_EQ(small->counts->handles, 0);
     admission.UpdateMetrics();
     EXPECT_EQ(
@@ -423,7 +441,7 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
     };
     small->counts->fail_reads = true;
     try {
-        TryReadGrowingRowGroups(files, priority, &ctx, consume);
+        TryReadGrowingRowGroups(keys, files, priority, &ctx, consume);
         FAIL() << "expected read failure";
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
@@ -431,7 +449,7 @@ TEST_F(GrowingFooterTest, RowGroupFailureAndCancellationReleaseOnlySlot) {
     EXPECT_EQ(converted, 0);
     small->counts->fail_reads = false;
     try {
-        TryReadGrowingRowGroups(files, priority, &ctx, consume);
+        TryReadGrowingRowGroups(keys, files, priority, &ctx, consume);
         FAIL() << "expected cancellation";
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
@@ -453,14 +471,16 @@ TEST_F(GrowingFooterTest, RowGroupFallbackDoesNotReadData) {
     auto unexpected = [](size_t, const arrow::Table&) {
         FAIL() << "unexpected row group";
     };
-    EXPECT_FALSE(TryReadGrowingRowGroups(files, priority, nullptr, unexpected));
+    EXPECT_FALSE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected));
     EXPECT_EQ(fs->counts->data_reads, 0);
 
     auto small = std::make_shared<CountedFileSystem>(
         MakePackedFile(0, 1).ValueOrDie(), keys);
     files = PrepareGrowingParquetFiles(keys, small, priority, nullptr, 1, 100);
     storage::SetLoadAsyncReadEnabled(false);
-    EXPECT_FALSE(TryReadGrowingRowGroups(files, priority, nullptr, unexpected));
+    EXPECT_FALSE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, unexpected));
     EXPECT_EQ(small->counts->data_reads, 0);
 }
 
