@@ -51,7 +51,7 @@
 #include "test_utils/GenExprProto.h"
 #include "test_utils/storage_test_utils.h"
 
-EXPR_TEST_INSTANTIATE();
+EXPR_TEST_INSTANTIATE_IMPL();
 
 TEST_P(ExprTest, Range) {
     SUCCEED();

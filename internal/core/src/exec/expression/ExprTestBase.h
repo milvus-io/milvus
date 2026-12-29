@@ -136,9 +136,11 @@ class ExprTest
     std::optional<milvus::segcore::ScopedSchemaHandle> schema_handle_;
 };
 
-// Macro to instantiate the ExprTest suite with standard parameter combinations.
-// Use this macro once at the top of each test file after including ExprTestBase.h.
-#define EXPR_TEST_INSTANTIATE()                                                \
+// Macro retained for source compatibility; ExprTestSuite is instantiated once
+// in ExprRangeTest.cpp so multiple Expr*Test.cpp files can share a Unity batch
+// without duplicate static registration symbols while keeping identical GTest
+// suite names (ExprTestSuite/ExprTest.*).
+#define EXPR_TEST_INSTANTIATE_IMPL()                                           \
     INSTANTIATE_TEST_SUITE_P(                                                  \
         ExprTestSuite,                                                         \
         ExprTest,                                                              \
@@ -161,3 +163,5 @@ class ExprTest
             std::make_tuple(std::pair(milvus::DataType::VECTOR_BINARY,         \
                                       knowhere::metric::JACCARD),              \
                             true)))
+
+#define EXPR_TEST_INSTANTIATE() static_assert(true)

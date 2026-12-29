@@ -113,99 +113,267 @@ IsIntegerDataTypeForBitwise(DataType dt) {
            dt == DataType::INT32 || dt == DataType::INT64;
 }
 
-template <proto::plan::ArithOpType arith_op>
 inline int64_t
-EvalInt64Bitwise(int64_t lhs, int64_t rhs) {
-    if constexpr (arith_op == proto::plan::ArithOpType::BitAnd) {
-        return lhs & rhs;
-    } else if constexpr (arith_op == proto::plan::ArithOpType::BitOr) {
-        return lhs | rhs;
-    } else if constexpr (arith_op == proto::plan::ArithOpType::BitXor) {
-        return lhs ^ rhs;
-    } else if constexpr (arith_op == proto::plan::ArithOpType::Shl) {
-        return lhs << rhs;
-    } else if constexpr (arith_op == proto::plan::ArithOpType::Shr) {
-        return lhs >> rhs;
-    } else {
-        ThrowInfo(
-            UnexpectedError,
-            fmt::format("unsupported arith type:{} for bitwise op", arith_op));
+EvalInt64Bitwise(proto::plan::ArithOpType arith_op, int64_t lhs, int64_t rhs) {
+    switch (arith_op) {
+        case proto::plan::ArithOpType::BitAnd:
+            return lhs & rhs;
+        case proto::plan::ArithOpType::BitOr:
+            return lhs | rhs;
+        case proto::plan::ArithOpType::BitXor:
+            return lhs ^ rhs;
+        case proto::plan::ArithOpType::Shl:
+            return lhs << rhs;
+        case proto::plan::ArithOpType::Shr:
+            return lhs >> rhs;
+        default:
+            ThrowInfo(UnexpectedError,
+                      fmt::format("unsupported arith type:{} for bitwise op",
+                                  arith_op));
     }
 }
 
-template <proto::plan::OpType cmp_op>
-struct CmpOpHelper {
-    using op = void;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::Equal> {
-    static constexpr auto op = milvus::bitset::CompareOpType::EQ;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::GreaterEqual> {
-    static constexpr auto op = milvus::bitset::CompareOpType::GE;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::GreaterThan> {
-    static constexpr auto op = milvus::bitset::CompareOpType::GT;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::LessEqual> {
-    static constexpr auto op = milvus::bitset::CompareOpType::LE;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::LessThan> {
-    static constexpr auto op = milvus::bitset::CompareOpType::LT;
-};
-template <>
-struct CmpOpHelper<proto::plan::OpType::NotEqual> {
-    static constexpr auto op = milvus::bitset::CompareOpType::NE;
-};
+inline milvus::bitset::CompareOpType
+ToBitsetCmpOp(proto::plan::OpType cmp_op) {
+    switch (cmp_op) {
+        case proto::plan::OpType::Equal:
+            return milvus::bitset::CompareOpType::EQ;
+        case proto::plan::OpType::NotEqual:
+            return milvus::bitset::CompareOpType::NE;
+        case proto::plan::OpType::GreaterThan:
+            return milvus::bitset::CompareOpType::GT;
+        case proto::plan::OpType::GreaterEqual:
+            return milvus::bitset::CompareOpType::GE;
+        case proto::plan::OpType::LessThan:
+            return milvus::bitset::CompareOpType::LT;
+        case proto::plan::OpType::LessEqual:
+            return milvus::bitset::CompareOpType::LE;
+        default:
+            ThrowInfo(
+                UnexpectedError,
+                fmt::format("unsupported cmp type:{} for ArithOpElementFunc",
+                            cmp_op));
+    }
+}
 
-template <proto::plan::ArithOpType arith_op>
-struct ArithOpHelper {
-    using op = void;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Add> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Add;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Sub> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Sub;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Mul> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Mul;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Div> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Div;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Mod> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Mod;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::BitAnd> {
-    static constexpr auto op = milvus::bitset::ArithOpType::BitAnd;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::BitOr> {
-    static constexpr auto op = milvus::bitset::ArithOpType::BitOr;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::BitXor> {
-    static constexpr auto op = milvus::bitset::ArithOpType::BitXor;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Shl> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Shl;
-};
-template <>
-struct ArithOpHelper<proto::plan::ArithOpType::Shr> {
-    static constexpr auto op = milvus::bitset::ArithOpType::Shr;
-};
+inline milvus::bitset::ArithOpType
+ToBitsetArithOp(proto::plan::ArithOpType arith_op) {
+    switch (arith_op) {
+        case proto::plan::ArithOpType::Add:
+            return milvus::bitset::ArithOpType::Add;
+        case proto::plan::ArithOpType::Sub:
+            return milvus::bitset::ArithOpType::Sub;
+        case proto::plan::ArithOpType::Mul:
+            return milvus::bitset::ArithOpType::Mul;
+        case proto::plan::ArithOpType::Div:
+            return milvus::bitset::ArithOpType::Div;
+        case proto::plan::ArithOpType::Mod:
+            return milvus::bitset::ArithOpType::Mod;
+        case proto::plan::ArithOpType::BitAnd:
+            return milvus::bitset::ArithOpType::BitAnd;
+        case proto::plan::ArithOpType::BitOr:
+            return milvus::bitset::ArithOpType::BitOr;
+        case proto::plan::ArithOpType::BitXor:
+            return milvus::bitset::ArithOpType::BitXor;
+        case proto::plan::ArithOpType::Shl:
+            return milvus::bitset::ArithOpType::Shl;
+        case proto::plan::ArithOpType::Shr:
+            return milvus::bitset::ArithOpType::Shr;
+        default:
+            ThrowInfo(
+                UnexpectedError,
+                fmt::format("unsupported arith type:{} for ArithOpElementFunc",
+                            arith_op));
+    }
+}
+
+template <typename A, typename B>
+inline bool
+EvalArithCmp(proto::plan::OpType cmp_op, A lhs, B rhs) {
+    switch (cmp_op) {
+        case proto::plan::OpType::Equal:
+            return lhs == rhs;
+        case proto::plan::OpType::NotEqual:
+            return lhs != rhs;
+        case proto::plan::OpType::GreaterThan:
+            return lhs > rhs;
+        case proto::plan::OpType::GreaterEqual:
+            return lhs >= rhs;
+        case proto::plan::OpType::LessThan:
+            return lhs < rhs;
+        case proto::plan::OpType::LessEqual:
+            return lhs <= rhs;
+        default:
+            ThrowInfo(
+                UnexpectedError,
+                fmt::format("unsupported cmp type:{} for ArithOpElementFunc",
+                            cmp_op));
+    }
+}
+
+template <typename T, typename HighPrecisionType>
+inline bool
+EvalScalarArithAndCmp(proto::plan::OpType cmp_op,
+                      proto::plan::ArithOpType arith_op,
+                      T raw,
+                      HighPrecisionType right_operand,
+                      HighPrecisionType val) {
+    switch (arith_op) {
+        case proto::plan::ArithOpType::Add:
+            return EvalArithCmp(cmp_op, raw + right_operand, val);
+        case proto::plan::ArithOpType::Sub:
+            return EvalArithCmp(cmp_op, raw - right_operand, val);
+        case proto::plan::ArithOpType::Mul:
+            return EvalArithCmp(cmp_op, raw * right_operand, val);
+        case proto::plan::ArithOpType::Div:
+            return EvalArithCmp(cmp_op, safe_div(raw, right_operand), val);
+        case proto::plan::ArithOpType::Mod:
+            return EvalArithCmp(
+                cmp_op,
+                safe_mod(static_cast<HighPrecisionType>(raw), right_operand),
+                val);
+        case proto::plan::ArithOpType::BitAnd:
+        case proto::plan::ArithOpType::BitOr:
+        case proto::plan::ArithOpType::BitXor:
+        case proto::plan::ArithOpType::Shl:
+        case proto::plan::ArithOpType::Shr:
+            return EvalArithCmp(
+                cmp_op,
+                EvalInt64Bitwise(arith_op,
+                                 static_cast<int64_t>(raw),
+                                 static_cast<int64_t>(right_operand)),
+                val);
+        default:
+            ThrowInfo(
+                UnexpectedError,
+                fmt::format("unsupported arith type:{} for ArithOpElementFunc",
+                            arith_op));
+    }
+}
+
+template <typename T, FilterType filter_type = FilterType::sequential>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void
+EvalArithElement(
+    const T* src,
+    size_t size,
+    std::conditional_t<std::is_integral_v<T> && !std::is_same_v<bool, T>,
+                       int64_t,
+                       T> val,
+    std::conditional_t<std::is_integral_v<T> && !std::is_same_v<bool, T>,
+                       int64_t,
+                       T> right_operand,
+    TargetBitmapView res,
+    proto::plan::OpType cmp_op,
+    proto::plan::ArithOpType arith_op,
+    const int32_t* offsets = nullptr) {
+    if constexpr (!std::is_integral_v<T> || std::is_same_v<T, bool>) {
+        if (IsBitwiseArithOp(arith_op)) {
+            ThrowInfo(ErrorCode::ExprInvalid,
+                      "bitwise operations can only apply on integer types");
+        }
+    }
+    const auto cmp_op_cvt = ToBitsetCmpOp(cmp_op);
+    const auto arith_op_cvt = ToBitsetArithOp(arith_op);
+
+    // Validate divisor for division/modulo operations.
+    if ((arith_op == proto::plan::ArithOpType::Div ||
+         arith_op == proto::plan::ArithOpType::Mod) &&
+        right_operand == 0) {
+        ThrowInfo(ErrorCode::ExprInvalid,
+                  "division or modulus by zero in arithmetic expression");
+    }
+
+    bool scalar_path = filter_type == FilterType::random;
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        // Keep -1 off the SIMD path for integer Div/Mod: INT64_MIN / -1 must
+        // raise an error (see safe_div) and x % -1 must yield 0 (see safe_mod).
+        if ((arith_op == proto::plan::ArithOpType::Div ||
+             arith_op == proto::plan::ArithOpType::Mod) &&
+            right_operand == -1) {
+            scalar_path = true;
+        }
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        // bitset::ArithCompareOperator casts Mod operands to long (truncating
+        // sub-1.0 divisors to 0 and overflowing out-of-range floats); route
+        // floating-point Mod through safe_mod (std::fmod).
+        if (arith_op == proto::plan::ArithOpType::Mod) {
+            scalar_path = true;
+        }
+    }
+    if (scalar_path) {
+        for (size_t i = 0; i < size; ++i) {
+            const auto offset = (filter_type == FilterType::random && offsets)
+                                    ? offsets[i]
+                                    : static_cast<int32_t>(i);
+            res[i] = EvalScalarArithAndCmp(
+                cmp_op, arith_op, src[offset], right_operand, val);
+        }
+        return;
+    }
+    res.inplace_arith_compare<T>(
+        src, right_operand, val, size, arith_op_cvt, cmp_op_cvt);
+}
+
+template <typename T, FilterType filter_type>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+TargetBitmap
+EvalArithIndex(
+    const index::IScalarValueReader<T>* index,
+    size_t size,
+    std::conditional_t<std::is_integral_v<T> && !std::is_same_v<bool, T>,
+                       int64_t,
+                       T> val,
+    std::conditional_t<std::is_integral_v<T> && !std::is_same_v<bool, T>,
+                       int64_t,
+                       T> right_operand,
+    proto::plan::OpType cmp_op,
+    proto::plan::ArithOpType arith_op,
+    const int32_t* offsets = nullptr) {
+    if constexpr (!std::is_integral_v<T> || std::is_same_v<T, bool>) {
+        if (IsBitwiseArithOp(arith_op)) {
+            ThrowInfo(ErrorCode::ExprInvalid,
+                      "bitwise operations can only apply on integer types");
+        }
+    }
+    (void)ToBitsetCmpOp(cmp_op);
+    (void)ToBitsetArithOp(arith_op);
+
+    // Validate divisor for division/modulo operations.
+    if ((arith_op == proto::plan::ArithOpType::Div ||
+         arith_op == proto::plan::ArithOpType::Mod) &&
+        right_operand == 0) {
+        ThrowInfo(ErrorCode::ExprInvalid,
+                  "division or modulus by zero in arithmetic expression");
+    }
+
+    TargetBitmap res(size);
+    // Gather lets a blocked index pin each run once. Bound the offset
+    // scratch even when the caller evaluates the entire segment.
+    constexpr size_t kBatchRows = 128 * 1024;
+    std::vector<int64_t> rows(std::min(size, kBatchRows));
+    for (size_t begin = 0; begin < size; begin += rows.size()) {
+        const size_t count = std::min(rows.size(), size - begin);
+        for (size_t i = 0; i < count; ++i) {
+            rows[i] = filter_type == FilterType::random && offsets
+                          ? offsets[begin + i]
+                          : static_cast<int64_t>(begin + i);
+        }
+        index->Gather(
+            rows.data(), count, [&](int64_t i, const T* value, bool valid) {
+                if (valid) {
+                    res[begin + i] = EvalScalarArithAndCmp(
+                        cmp_op, arith_op, *value, right_operand, val);
+                }
+            });
+    }
+    return res;
+}
 
 }  // namespace
 
@@ -226,239 +394,8 @@ struct ArithOpElementFunc {
                HighPrecisonType right_operand,
                TargetBitmapView res,
                const int32_t* offsets = nullptr) {
-        if constexpr ((!std::is_integral_v<T> ||
-                       std::is_same_v<T, bool>)&&IsBitwiseArithOp(arith_op)) {
-            ThrowInfo(ErrorCode::ExprInvalid,
-                      "bitwise operations can only apply on integer types");
-        }
-        // Validate divisor for division/modulo operations
-        if constexpr (arith_op == proto::plan::ArithOpType::Div ||
-                      arith_op == proto::plan::ArithOpType::Mod) {
-            if (right_operand == 0) {
-                ThrowInfo(
-                    ErrorCode::ExprInvalid,
-                    "division or modulus by zero in arithmetic expression");
-            }
-        }
-
-        // This is the original code, kept here for the documentation purposes
-        // and also this code will be used for iterative filter since iterative filter does not execute as a batch manner
-        bool scalar_path = filter_type == FilterType::random;
-        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> &&
-                      (arith_op == proto::plan::ArithOpType::Div ||
-                       arith_op == proto::plan::ArithOpType::Mod)) {
-            // Keep -1 off the SIMD path: INT64_MIN / -1 must raise an error
-            // (see safe_div) and x % -1 must yield 0 (see safe_mod).
-            scalar_path = scalar_path || right_operand == -1;
-        }
-        if constexpr (std::is_floating_point_v<T> &&
-                      arith_op == proto::plan::ArithOpType::Mod) {
-            // bitset::ArithCompareOperator casts Mod operands to long
-            // (truncating sub-1.0 divisors to 0 and overflowing out-of-range
-            // floats); route floating-point Mod through safe_mod (std::fmod).
-            scalar_path = true;
-        }
-        if (scalar_path) {
-            for (int i = 0; i < size; ++i) {
-                auto offset = (filter_type == FilterType::random && offsets)
-                                  ? offsets[i]
-                                  : i;
-                if constexpr (cmp_op == proto::plan::OpType::Equal) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) == val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] =
-                            EvalInt64Bitwise<arith_op>(
-                                static_cast<int64_t>(src[offset]),
-                                static_cast<int64_t>(right_operand)) == val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                } else if constexpr (cmp_op == proto::plan::OpType::NotEqual) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) != val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] =
-                            EvalInt64Bitwise<arith_op>(
-                                static_cast<int64_t>(src[offset]),
-                                static_cast<int64_t>(right_operand)) != val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                } else if constexpr (cmp_op ==
-                                     proto::plan::OpType::GreaterThan) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) > val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] = EvalInt64Bitwise<arith_op>(
-                                     static_cast<int64_t>(src[offset]),
-                                     static_cast<int64_t>(right_operand)) > val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                } else if constexpr (cmp_op ==
-                                     proto::plan::OpType::GreaterEqual) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) >= val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] =
-                            EvalInt64Bitwise<arith_op>(
-                                static_cast<int64_t>(src[offset]),
-                                static_cast<int64_t>(right_operand)) >= val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                } else if constexpr (cmp_op == proto::plan::OpType::LessThan) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) < val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] = EvalInt64Bitwise<arith_op>(
-                                     static_cast<int64_t>(src[offset]),
-                                     static_cast<int64_t>(right_operand)) < val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                } else if constexpr (cmp_op == proto::plan::OpType::LessEqual) {
-                    if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                        res[i] = (src[offset] + right_operand) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Sub) {
-                        res[i] = (src[offset] - right_operand) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mul) {
-                        res[i] = (src[offset] * right_operand) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Div) {
-                        res[i] = safe_div(src[offset], right_operand) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            safe_mod(static_cast<HighPrecisonType>(src[offset]),
-                                     right_operand) <= val;
-                    } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                        res[i] =
-                            EvalInt64Bitwise<arith_op>(
-                                static_cast<int64_t>(src[offset]),
-                                static_cast<int64_t>(right_operand)) <= val;
-                    } else {
-                        ThrowInfo(UnexpectedError,
-                                  fmt::format("unsupported arith type:{} for "
-                                              "ArithOpElementFunc",
-                                              arith_op));
-                    }
-                }
-            }
-            return;
-        }
-
-        // more efficient SIMD version
-        if constexpr (!std::is_same_v<decltype(CmpOpHelper<cmp_op>::op),
-                                      void>) {
-            constexpr auto cmp_op_cvt = CmpOpHelper<cmp_op>::op;
-            if constexpr (!std::is_same_v<decltype(ArithOpHelper<arith_op>::op),
-                                          void>) {
-                constexpr auto arith_op_cvt = ArithOpHelper<arith_op>::op;
-
-                res.inplace_arith_compare<T, arith_op_cvt, cmp_op_cvt>(
-                    src, right_operand, val, size);
-            } else {
-                ThrowInfo(
-                    UnexpectedError,
-                    fmt::format(
-                        "unsupported arith type:{} for ArithOpElementFunc",
-                        arith_op));
-            }
-        } else {
-            ThrowInfo(
-                UnexpectedError,
-                fmt::format("unsupported cmp type:{} for ArithOpElementFunc",
-                            cmp_op));
-        }
+        EvalArithElement<T, filter_type>(
+            src, size, val, right_operand, res, cmp_op, arith_op, offsets);
     }
 };
 
@@ -478,207 +415,8 @@ struct ArithOpIndexFunc {
                HighPrecisonType val,
                HighPrecisonType right_operand,
                const int32_t* offsets = nullptr) {
-        if constexpr ((!std::is_integral_v<T> ||
-                       std::is_same_v<T, bool>)&&IsBitwiseArithOp(arith_op)) {
-            ThrowInfo(ErrorCode::ExprInvalid,
-                      "bitwise operations can only apply on integer types");
-        }
-        // Validate divisor for division/modulo operations
-        if constexpr (arith_op == proto::plan::ArithOpType::Div ||
-                      arith_op == proto::plan::ArithOpType::Mod) {
-            if (right_operand == 0) {
-                ThrowInfo(
-                    ErrorCode::ExprInvalid,
-                    "division or modulus by zero in arithmetic expression");
-            }
-        }
-
-        TargetBitmap res(size);
-        auto evaluate = [&](size_t i, T raw) {
-            if constexpr (cmp_op == proto::plan::OpType::Equal) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) == val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) == val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            } else if constexpr (cmp_op == proto::plan::OpType::NotEqual) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) != val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) != val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            } else if constexpr (cmp_op == proto::plan::OpType::GreaterThan) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) > val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) > val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            } else if constexpr (cmp_op == proto::plan::OpType::GreaterEqual) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) >= val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) >= val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            } else if constexpr (cmp_op == proto::plan::OpType::LessThan) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) < val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) < val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            } else if constexpr (cmp_op == proto::plan::OpType::LessEqual) {
-                if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw + right_operand) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw - right_operand) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw * right_operand) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw, right_operand) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] = safe_mod(static_cast<HighPrecisonType>(raw),
-                                      right_operand) <= val;
-                } else if constexpr (IsBitwiseArithOp(arith_op)) {
-                    res[i] = EvalInt64Bitwise<arith_op>(
-                                 static_cast<int64_t>(raw),
-                                 static_cast<int64_t>(right_operand)) <= val;
-                } else {
-                    ThrowInfo(
-                        UnexpectedError,
-                        fmt::format(
-                            "unsupported arith type:{} for ArithOpElementFunc",
-                            arith_op));
-                }
-            }
-        };
-
-        // Gather lets a blocked index pin each run once. Bound the offset
-        // scratch even when the caller evaluates the entire segment.
-        constexpr size_t kBatchRows = 128 * 1024;
-        std::vector<int64_t> rows(std::min(size, kBatchRows));
-        for (size_t begin = 0; begin < size; begin += rows.size()) {
-            const size_t count = std::min(rows.size(), size - begin);
-            for (size_t i = 0; i < count; ++i) {
-                rows[i] = filter_type == FilterType::random && offsets
-                              ? offsets[begin + i]
-                              : static_cast<int64_t>(begin + i);
-            }
-            index->Gather(
-                rows.data(), count, [&](int64_t i, const T* value, bool valid) {
-                    if (valid) {
-                        evaluate(begin + i, *value);
-                    }
-                });
-        }
-        return res;
+        return EvalArithIndex<T, filter_type>(
+            index, size, val, right_operand, cmp_op, arith_op, offsets);
     }
 };
 

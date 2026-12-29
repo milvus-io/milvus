@@ -11,5 +11,7 @@
 
 
 add_source_at_current_directory_recursively()
+# VortexColumn.cpp and VortexColumnGroup.cpp both define local ThrowVortexStatus helpers.
+set_source_files_properties(VortexColumnGroup.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(milvus_mmap OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_mmap PUBLIC milvus_conan_deps)

@@ -431,6 +431,28 @@ include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their
 # targets already retain the compiler launcher configured above.
 clear_global_ccache_launchers()
+
+# ---- Fast Linker (Linux only, applied to first-party targets only) ----
+if (LINUX AND MILVUS_USE_FAST_LINKER)
+    find_program(MILVUS_LLD_BIN NAMES ld.lld lld)
+    find_program(MILVUS_MOLD_BIN NAMES mold)
+    if (MILVUS_LLD_BIN)
+        check_cxx_compiler_flag("-fuse-ld=lld" HAS_LLD_LINKER)
+        if (HAS_LLD_LINKER)
+            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld")
+            set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=lld")
+            message(STATUS "Using lld fast linker (${MILVUS_LLD_BIN}) for Milvus targets")
+        endif()
+    elseif (MILVUS_MOLD_BIN)
+        check_cxx_compiler_flag("-fuse-ld=mold" HAS_MOLD_LINKER)
+        if (HAS_MOLD_LINKER)
+            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=mold")
+            set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=mold")
+            message(STATUS "Using mold fast linker (${MILVUS_MOLD_BIN}) for Milvus targets")
+        endif()
+    endif()
+endif ()
+
 add_subdirectory( src )
 
 # Unittest lib

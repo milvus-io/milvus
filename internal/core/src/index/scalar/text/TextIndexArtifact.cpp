@@ -51,7 +51,7 @@ SafePrefix(std::string_view unique_id) {
 }
 
 std::vector<std::filesystem::path>
-IndexFiles(const std::string& directory) {
+ListIndexFiles(const std::string& directory) {
     auto files = storage::ListLocalFiles(
         directory, storage::LocalEntrySelection::RegularFiles, "text index");
     return files;
@@ -117,7 +117,7 @@ CreateTextIndexDirectory(const std::string& parent,
 size_t
 TextIndexDirectoryBytes(const storage::LocalDirectory& directory) {
     size_t total = 0;
-    for (const auto& file : IndexFiles(directory.Path())) {
+    for (const auto& file : ListIndexFiles(directory.Path())) {
         std::error_code error;
         const auto bytes = std::filesystem::file_size(file, error);
         if (error) {
@@ -186,7 +186,7 @@ TextIndexArtifact::SerializeImpl(Output& sink) const {
     AssertInfo(directory_ != nullptr,
                "sealed RAM text artifacts cannot be serialized");
 
-    const auto files = IndexFiles(directory_->Path());
+    const auto files = ListIndexFiles(directory_->Path());
     AssertInfo(!files.empty(), "text artifact has no Tantivy engine files");
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         std::vector<std::string> file_names;

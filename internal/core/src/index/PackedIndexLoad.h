@@ -51,6 +51,27 @@ using PackedSyncFinishFn = PackedSyncFinish<IndexPtr>;
 using PackedAsyncFinishFn = PackedAsyncFinish<IndexPtr>;
 using PackedFinishFn = PackedFinish<IndexPtr>;
 
+namespace detail {
+
+using ErasedPackedSyncFinish =
+    std::function<void(IndexLoadPlan&, const storage::LoadOptions&)>;
+using ErasedPackedAsyncFinish = std::function<folly::coro::Task<void>(
+    IndexLoadPlan&, const storage::LoadOptions&, bool)>;
+using ErasedPackedFinish =
+    std::variant<ErasedPackedSyncFinish, ErasedPackedAsyncFinish>;
+
+folly::coro::Task<void>
+RunPackedIndexLoadErased(PackedIndexSource& source,
+                         storage::LoadOptions options,
+                         PackedPlanFn make_plan,
+                         ErasedPackedFinish finish,
+                         bool (*has_result)(const void*),
+                         void (*reset_result)(void*),
+                         void* result_slot,
+                         milvus::OpContext* context);
+
+}  // namespace detail
+
 /**
  * @brief Plan, read, initialize and commit one packed storage or index generation.
  * @param source Opened packed source; legacy sources cannot enter this

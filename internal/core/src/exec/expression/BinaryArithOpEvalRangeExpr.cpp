@@ -130,6 +130,75 @@ MakeArrayLengthCompare(proto::plan::OpType op, double value) {
     }
 }
 
+template <typename LhsType, typename ValueType>
+inline bool
+EvalBasicArithAndCmp(proto::plan::OpType op_type,
+                     proto::plan::ArithOpType arith_type,
+                     LhsType lhs,
+                     ValueType right_operand,
+                     ValueType val) {
+    switch (arith_type) {
+        case proto::plan::ArithOpType::Add:
+            return EvalArithCmp(op_type, lhs + right_operand, val);
+        case proto::plan::ArithOpType::Sub:
+            return EvalArithCmp(op_type, lhs - right_operand, val);
+        case proto::plan::ArithOpType::Mul:
+            return EvalArithCmp(op_type, lhs * right_operand, val);
+        case proto::plan::ArithOpType::Div:
+            return EvalArithCmp(op_type, safe_div(lhs, right_operand), val);
+        case proto::plan::ArithOpType::Mod:
+            return EvalArithCmp(op_type, safe_mod(lhs, right_operand), val);
+        default:
+            ThrowInfo(UnexpectedError,
+                      fmt::format("unsupported arith type for binary "
+                                  "arithmetic eval expr: {}",
+                                  arith_type));
+    }
+}
+
+inline void
+ValidateBinaryArithOps(proto::plan::OpType op_type,
+                       proto::plan::ArithOpType arith_type,
+                       bool allow_array_length) {
+    switch (op_type) {
+        case proto::plan::OpType::Equal:
+        case proto::plan::OpType::NotEqual:
+        case proto::plan::OpType::GreaterThan:
+        case proto::plan::OpType::GreaterEqual:
+        case proto::plan::OpType::LessThan:
+        case proto::plan::OpType::LessEqual:
+            break;
+        default:
+            ThrowInfo(UnexpectedError,
+                      "unsupported operator type for binary "
+                      "arithmetic eval expr: {}",
+                      op_type);
+    }
+    switch (arith_type) {
+        case proto::plan::ArithOpType::Add:
+        case proto::plan::ArithOpType::Sub:
+        case proto::plan::ArithOpType::Mul:
+        case proto::plan::ArithOpType::Div:
+        case proto::plan::ArithOpType::Mod:
+        case proto::plan::ArithOpType::BitAnd:
+        case proto::plan::ArithOpType::BitOr:
+        case proto::plan::ArithOpType::BitXor:
+        case proto::plan::ArithOpType::Shl:
+        case proto::plan::ArithOpType::Shr:
+            break;
+        case proto::plan::ArithOpType::ArrayLength:
+            if (allow_array_length) {
+                break;
+            }
+            [[fallthrough]];
+        default:
+            ThrowInfo(UnexpectedError,
+                      fmt::format("unsupported arith type for binary "
+                                  "arithmetic eval expr: {}",
+                                  arith_type));
+    }
+}
+
 }  // namespace
 
 void
@@ -370,106 +439,6 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
             "division or modulus by zero in JSON field arithmetic expression");
     }
 
-// For int64_t GetType, uses at_numeric() to extract any JSON number in one
-// parse.  int64 values preserve precision; uint64/double fall back to double.
-// 'cmp' must reference 'json_v' (auto-typed as int64_t or double).
-#define BinaryArithRangeJSONCompare(cmp)                                \
-    do {                                                                \
-        for (size_t i = 0; i < size; ++i) {                             \
-            auto offset = i;                                            \
-            if constexpr (filter_type == FilterType::random) {          \
-                offset = (offsets) ? offsets[i] : i;                    \
-            }                                                           \
-            if (valid_data && !valid_data[offset]) {                    \
-                res[i] = false;                                         \
-                valid_res[i] = false;                                   \
-                continue;                                               \
-            }                                                           \
-            if constexpr (std::is_same_v<GetType, int64_t>) {           \
-                auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
-                    data[offset], pointer);                             \
-                if (!x_num.has_value()) {                               \
-                    res[i] = false;                                     \
-                    valid_res[i] = false;                               \
-                    continue;                                           \
-                }                                                       \
-                if (x_num->is_int64) {                                  \
-                    auto json_v = x_num->int64_val;                     \
-                    res[i] = (cmp);                                     \
-                } else {                                                \
-                    auto json_v = x_num->double_val;                    \
-                    res[i] = (cmp);                                     \
-                }                                                       \
-            } else {                                                    \
-                auto x = data[offset].template at<GetType>(pointer);    \
-                if (x.error()) {                                        \
-                    res[i] = false;                                     \
-                    valid_res[i] = false;                               \
-                    continue;                                           \
-                }                                                       \
-                auto json_v = x.value();                                \
-                res[i] = (cmp);                                         \
-            }                                                           \
-        }                                                               \
-    } while (false)
-
-#define BinaryArithRangeJSONBitwiseCompare(cmp)                        \
-    do {                                                               \
-        for (size_t i = 0; i < size; ++i) {                            \
-            auto offset = i;                                           \
-            if constexpr (filter_type == FilterType::random) {         \
-                offset = (offsets) ? offsets[i] : i;                   \
-            }                                                          \
-            if (valid_data && !valid_data[offset]) {                   \
-                res[i] = false;                                        \
-                valid_res[i] = false;                                  \
-                continue;                                              \
-            }                                                          \
-            auto x_num = ExtractJsonNumberWithUint64DoubleFallback(    \
-                data[offset], pointer);                                \
-            if (!x_num.has_value()) {                                  \
-                res[i] = false;                                        \
-                valid_res[i] = false;                                  \
-                continue;                                              \
-            }                                                          \
-            int64_t json_i64 = 0;                                      \
-            if (x_num->is_int64) {                                     \
-                json_i64 = x_num->int64_val;                           \
-            } else if (!TryConvertToInt64ForBitwise(x_num->double_val, \
-                                                    json_i64)) {       \
-                res[i] = false;                                        \
-                valid_res[i] = false;                                  \
-                continue;                                              \
-            }                                                          \
-            res[i] = (cmp);                                            \
-        }                                                              \
-    } while (false)
-
-#define BinaryArithRangeJONCompareArrayLength(cmp)             \
-    do {                                                       \
-        for (size_t i = 0; i < size; ++i) {                    \
-            auto offset = i;                                   \
-            if constexpr (filter_type == FilterType::random) { \
-                offset = (offsets) ? offsets[i] : i;           \
-            }                                                  \
-            if (valid_data && !valid_data[offset]) {           \
-                res[i] = false;                                \
-                valid_res[i] = false;                          \
-                continue;                                      \
-            }                                                  \
-            int array_length = 0;                              \
-            auto doc = data[offset].doc();                     \
-            auto array = doc.at_pointer(pointer).get_array();  \
-            if (array.error()) {                               \
-                res[i] = false;                                \
-                valid_res[i] = false;                          \
-                continue;                                      \
-            }                                                  \
-            array_length = array.count_elements();             \
-            res[i] = (cmp);                                    \
-        }                                                      \
-    } while (false)
-
     const int64_t rhs_i64 =
         IsBitwiseArithOp(arith_type) ? expr_->right_operand_.int64_val() : 0;
     auto execute_sub_batch =
@@ -489,408 +458,110 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         if (data == nullptr) {
             return;
         }
-        switch (op_type) {
-            case proto::plan::OpType::Equal: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand ==
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand ==
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand ==
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length ==
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) == val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) == val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+        ValidateBinaryArithOps(
+            op_type, arith_type, /*allow_array_length=*/true);
+
+        if (arith_type == proto::plan::ArithOpType::ArrayLength) {
+            for (size_t i = 0; i < size; ++i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
                 }
-                break;
-            }
-            case proto::plan::OpType::NotEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand !=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand !=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand !=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length !=
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) != val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) != val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                break;
-            }
-            case proto::plan::OpType::GreaterThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand >
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand >
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand >
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length >
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) > val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) > val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+                auto doc = data[offset].doc();
+                auto array = doc.at_pointer(pointer).get_array();
+                if (array.error()) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                break;
+                int array_length = array.count_elements();
+                res[i] = EvalArithCmp(op_type, array_length, val);
             }
-            case proto::plan::OpType::GreaterEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand >=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand >=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand >=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length >=
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) >= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) >= val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+            return;
+        }
+
+        if (IsBitwiseArithOp(arith_type)) {
+            for (size_t i = 0; i < size; ++i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
                 }
-                break;
-            }
-            case proto::plan::OpType::LessThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand <
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand <
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand <
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length <
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) < val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) < val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                break;
-            }
-            case proto::plan::OpType::LessEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        BinaryArithRangeJSONCompare(json_v + right_operand <=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        BinaryArithRangeJSONCompare(json_v - right_operand <=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        BinaryArithRangeJSONCompare(json_v * right_operand <=
-                                                    val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(
-                            safe_div(json_v, right_operand) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        BinaryArithRangeJSONCompare(
-                            safe_mod(json_v, right_operand) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::ArrayLength: {
-                        BinaryArithRangeJONCompareArrayLength(array_length <=
-                                                              val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 & rhs_i64) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 | rhs_i64) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 ^ rhs_i64) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 << rhs_i64) <= val);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONBitwiseCompare(
-                            (json_i64 >> rhs_i64) <= val);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
+                auto x_num = ExtractJsonNumberWithUint64DoubleFallback(
+                    data[offset], pointer);
+                if (!x_num.has_value()) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                break;
+                int64_t json_i64 = 0;
+                if (x_num->is_int64) {
+                    json_i64 = x_num->int64_val;
+                } else if (!TryConvertToInt64ForBitwise(x_num->double_val,
+                                                        json_i64)) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
+                }
+                res[i] = EvalArithCmp(
+                    op_type,
+                    EvalInt64Bitwise(arith_type, json_i64, rhs_i64),
+                    val);
             }
-            default:
-                ThrowInfo(UnexpectedError,
-                          "unsupported operator type for binary "
-                          "arithmetic eval expr: {}",
-                          op_type);
+            return;
+        }
+
+        // Arithmetic path (Add/Sub/Mul/Div/Mod).
+        for (size_t i = 0; i < size; ++i) {
+            auto offset = i;
+            if constexpr (filter_type == FilterType::random) {
+                offset = (offsets) ? offsets[i] : i;
+            }
+            if (valid_data && !valid_data[offset]) {
+                res[i] = false;
+                valid_res[i] = false;
+                continue;
+            }
+            if constexpr (std::is_same_v<GetType, int64_t>) {
+                auto x_num = ExtractJsonNumberWithUint64DoubleFallback(
+                    data[offset], pointer);
+                if (!x_num.has_value()) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
+                }
+                if (x_num->is_int64) {
+                    res[i] = EvalBasicArithAndCmp(op_type,
+                                                  arith_type,
+                                                  x_num->int64_val,
+                                                  right_operand,
+                                                  val);
+                } else {
+                    res[i] = EvalBasicArithAndCmp(op_type,
+                                                  arith_type,
+                                                  x_num->double_val,
+                                                  right_operand,
+                                                  val);
+                }
+            } else {
+                auto x = data[offset].template at<GetType>(pointer);
+                if (x.error()) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
+                }
+                res[i] = EvalBasicArithAndCmp(
+                    op_type, arith_type, x.value(), right_operand, val);
+            }
         }
     };
     int64_t processed_size;
@@ -966,52 +637,6 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
             "division or modulus by zero in Array field arithmetic expression");
     }
 
-#define BinaryArithRangeArrayCompare(cmp)                                 \
-    do {                                                                  \
-        for (size_t i = 0; i < size; ++i) {                               \
-            auto offset = i;                                              \
-            if constexpr (filter_type == FilterType::random) {            \
-                offset = (offsets) ? offsets[i] : i;                      \
-            }                                                             \
-            if (valid_data && !valid_data[offset]) {                      \
-                res[i] = false;                                           \
-                valid_res[i] = false;                                     \
-                continue;                                                 \
-            }                                                             \
-            if (!HasArrayElementAt(data[offset], index)) {                \
-                res[i] = false;                                           \
-                valid_res[i] = false;                                     \
-                continue;                                                 \
-            }                                                             \
-            auto value =                                                  \
-                data[offset].template get_data_unchecked<GetType>(index); \
-            res[i] = (cmp);                                               \
-        }                                                                 \
-    } while (false)
-
-#define BinaryArithRangeArrayBitwiseCompare(cmp)                          \
-    do {                                                                  \
-        for (size_t i = 0; i < size; ++i) {                               \
-            auto offset = i;                                              \
-            if constexpr (filter_type == FilterType::random) {            \
-                offset = (offsets) ? offsets[i] : i;                      \
-            }                                                             \
-            if (valid_data && !valid_data[offset]) {                      \
-                res[i] = false;                                           \
-                valid_res[i] = false;                                     \
-                continue;                                                 \
-            }                                                             \
-            if (!HasArrayElementAt(data[offset], index)) {                \
-                res[i] = false;                                           \
-                valid_res[i] = false;                                     \
-                continue;                                                 \
-            }                                                             \
-            const int64_t lhs_i64 =                                       \
-                data[offset].template get_data_unchecked<int64_t>(index); \
-            res[i] = (cmp);                                               \
-        }                                                                 \
-    } while (false)
-
     if (is_nested_array_field_) {
         ThrowInfo(ErrorCode::Unsupported,
                   "nested ARRAY field {} does not support element "
@@ -1039,379 +664,55 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
             if (data == nullptr) {
                 return;
             }
-            switch (op_type) {
-                case proto::plan::OpType::Equal: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(
-                                value + right_operand == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(
-                                value - right_operand == val);
+            ValidateBinaryArithOps(
+                op_type, arith_type, /*allow_array_length=*/false);
 
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(
-                                value * right_operand == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) == val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) == val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
+            if (IsBitwiseArithOp(arith_type)) {
+                for (size_t i = 0; i < size; ++i) {
+                    auto offset = i;
+                    if constexpr (filter_type == FilterType::random) {
+                        offset = (offsets) ? offsets[i] : i;
                     }
-                    break;
-                }
-                case proto::plan::OpType::NotEqual: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(
-                                value + right_operand != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(
-                                value - right_operand != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(
-                                value * right_operand != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) != val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) != val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
+                    if (valid_data && !valid_data[offset]) {
+                        res[i] = false;
+                        valid_res[i] = false;
+                        continue;
                     }
-                    break;
-                }
-                case proto::plan::OpType::GreaterThan: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(value + right_operand >
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(value - right_operand >
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(value * right_operand >
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) > val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) > val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
+                    if (!HasArrayElementAt(data[offset], index)) {
+                        res[i] = false;
+                        valid_res[i] = false;
+                        continue;
                     }
-                    break;
+                    const int64_t lhs_i64 =
+                        data[offset].template get_data_unchecked<int64_t>(
+                            index);
+                    res[i] = EvalArithCmp(
+                        op_type,
+                        EvalInt64Bitwise(arith_type, lhs_i64, rhs_i64),
+                        val);
                 }
-                case proto::plan::OpType::GreaterEqual: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(
-                                value + right_operand >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(
-                                value - right_operand >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(
-                                value * right_operand >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) >= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) >= val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
-                    }
-                    break;
+                return;
+            }
+
+            for (size_t i = 0; i < size; ++i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
                 }
-                case proto::plan::OpType::LessThan: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(value + right_operand <
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(value - right_operand <
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(value * right_operand <
-                                                         val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) < val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) < val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
-                    }
-                    break;
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                case proto::plan::OpType::LessEqual: {
-                    switch (arith_type) {
-                        case proto::plan::ArithOpType::Add: {
-                            BinaryArithRangeArrayCompare(
-                                value + right_operand <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Sub: {
-                            BinaryArithRangeArrayCompare(
-                                value - right_operand <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mul: {
-                            BinaryArithRangeArrayCompare(
-                                value * right_operand <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(
-                                safe_div(value, right_operand) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Mod: {
-                            BinaryArithRangeArrayCompare(
-                                safe_mod(value, right_operand) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 & rhs_i64) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 | rhs_i64) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 ^ rhs_i64) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 << rhs_i64) <= val);
-                            break;
-                        }
-                        case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayBitwiseCompare(
-                                (lhs_i64 >> rhs_i64) <= val);
-                            break;
-                        }
-                        default:
-                            ThrowInfo(
-                                UnexpectedError,
-                                fmt::format("unsupported arith type for binary "
-                                            "arithmetic eval expr: {}",
-                                            arith_type));
-                    }
-                    break;
+                if (!HasArrayElementAt(data[offset], index)) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
                 }
-                default:
-                    ThrowInfo(UnexpectedError,
-                              "unsupported operator type for binary "
-                              "arithmetic eval expr: {}",
-                              op_type);
+                auto elem_val =
+                    data[offset].template get_data_unchecked<GetType>(index);
+                res[i] = EvalBasicArithAndCmp(
+                    op_type, arith_type, elem_val, right_operand, val);
             }
         };
     };
@@ -1657,861 +958,13 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
             HighPrecisionType value,
             HighPrecisionType right_operand,
             const int32_t* offsets = nullptr) {
-        TargetBitmap res;
-        switch (op_type) {
-            case proto::plan::OpType::Equal: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::Equal,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::NotEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::NotEqual,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::GreaterThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterThan,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::GreaterEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::GreaterEqual,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::LessThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessThan,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::LessEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Add,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Sub,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Mul,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Div,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Mod,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::BitAnd,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::BitOr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::BitXor,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Shl,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpIndexFunc<T,
-                                         proto::plan::OpType::LessEqual,
-                                         proto::plan::ArithOpType::Shr,
-                                         filter_type>
-                            func;
-                        res = std::move(func(index_ptr,
-                                             sub_batch_size,
-                                             value,
-                                             right_operand,
-                                             offsets));
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            default:
-                ThrowInfo(UnexpectedError,
-                          "unsupported operator type for binary "
-                          "arithmetic eval expr: {}",
-                          op_type);
-        }
-        return res;
+        return EvalArithIndex<T, filter_type>(index_ptr,
+                                              sub_batch_size,
+                                              value,
+                                              right_operand,
+                                              op_type,
+                                              arith_type,
+                                              offsets);
     };
     if (has_offset_input_) {
         auto res = ProcessValueIndexByOffsets<T>(
@@ -2589,619 +1042,14 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForData(
         if (data == nullptr) {
             return;
         }
-        switch (op_type) {
-            case proto::plan::OpType::Equal: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::Equal,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::NotEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::NotEqual,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::GreaterThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterThan,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::GreaterEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::GreaterEqual,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::LessThan: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessThan,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            case proto::plan::OpType::LessEqual: {
-                switch (arith_type) {
-                    case proto::plan::ArithOpType::Add: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Add,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Sub: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Sub,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mul: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Mul,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Div: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Div,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Mod: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Mod,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitAnd: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::BitAnd,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitOr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::BitOr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::BitXor: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::BitXor,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shl: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Shl,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    case proto::plan::ArithOpType::Shr: {
-                        ArithOpElementFunc<T,
-                                           proto::plan::OpType::LessEqual,
-                                           proto::plan::ArithOpType::Shr,
-                                           filter_type>
-                            func;
-                        func(data, size, value, right_operand, res, offsets);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(
-                            UnexpectedError,
-                            fmt::format("unsupported arith type for binary "
-                                        "arithmetic eval expr: {}",
-                                        arith_type));
-                }
-                break;
-            }
-            default:
-                ThrowInfo(UnexpectedError,
-                          "unsupported operator type for binary "
-                          "arithmetic eval expr: {}",
-                          op_type);
-        }
+        EvalArithElement<T, filter_type>(data,
+                                         size,
+                                         value,
+                                         right_operand,
+                                         res,
+                                         op_type,
+                                         arith_type,
+                                         offsets);
         // there is a batch operation in ArithOpElementFunc,
         // so not divide data again for the reason that it may reduce performance if the null distribution is scattered
         // but to mask res with valid_data after the batch operation.
@@ -3275,9 +1123,5 @@ template VectorPtr
 PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImpl<int64_t>(
     OffsetVector*);  // add this for macos
 
-}  //namespace exec
+}  // namespace exec
 }  // namespace milvus
-
-#undef BinaryArithRangeJSONCompare
-#undef BinaryArithRangeJONCompareArrayLength
-#undef BinaryArithRangeArrayCompare

@@ -38,6 +38,7 @@
 #include "common/OpContext.h"
 #include "common/Slice.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/WithCancellation.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/InlineExecutor.h>
 #include "index/IndexTypeAdapter.h"

@@ -33,7 +33,7 @@ namespace {
 constexpr std::string_view kV3NestedKey = "is_nested";
 
 std::vector<std::filesystem::path>
-IndexFiles(const std::string& directory) {
+ListIndexFiles(const std::string& directory) {
     auto files = storage::ListLocalFiles(
         directory, storage::LocalEntrySelection::NonDirectories, "inverted");
     return files;
@@ -82,7 +82,7 @@ InvertedIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
 template <typename Output>
 void
 InvertedIndexArtifact::SerializeImpl(Output& sink) const {
-    const auto files = IndexFiles(directory_->Path());
+    const auto files = ListIndexFiles(directory_->Path());
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         std::vector<std::string> file_names;
         file_names.reserve(files.size());

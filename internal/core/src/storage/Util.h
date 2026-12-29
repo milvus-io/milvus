@@ -143,7 +143,7 @@ CreateArrowSchema(DataType data_type,
                   bool nullable = false);
 
 int
-GetDimensionFromFileMetaData(const parquet::ColumnDescriptor* schema,
+GetDimensionFromFileMetaData(const ::parquet::ColumnDescriptor* schema,
                              DataType data_type);
 
 std::string
@@ -673,9 +673,10 @@ GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
                             const std::string& filepath);
 
 std::vector<int64_t>
-GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
-                            const std::string& filepath,
-                            const parquet::ReaderProperties& reader_properties);
+GetPackedFileColumnFieldIDs(
+    const milvus_storage::ArrowFileSystemPtr& fs,
+    const std::string& filepath,
+    const ::parquet::ReaderProperties& reader_properties);
 
 // Convert a single row of an Arrow ListArray to a protobuf ScalarField.
 // The element type is inferred from the ListArray's value type.

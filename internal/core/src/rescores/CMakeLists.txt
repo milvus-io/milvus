@@ -10,5 +10,6 @@
 # or implied. See the License for the specific language governing permissions and limitations under the License
 
 add_source_at_current_directory_recursively()
+set_source_files_properties(Murmur3.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(milvus_rescores OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_rescores PUBLIC milvus_conan_deps)
