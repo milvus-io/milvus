@@ -93,11 +93,18 @@ CheckKernelSupport() noexcept {
     // A sandbox can allow setup and registration but deny io_uring_enter.
     // Check before Folly starts its long-lived timer and signal polls.
     io_uring_prep_nop(io_uring_get_sqe(&ring));
-    const int submitted = io_uring_submit_and_wait(&ring, 1);
+    // The kernel may have consumed the NOP before the signal arrived.
+    int submitted;
+    do {
+        submitted = io_uring_submit_and_wait(&ring, 1);
+    } while (submitted == -EINTR);
     if (submitted < 0)
         return submitted;
     io_uring_cqe* cqe = nullptr;
-    const int ready = io_uring_peek_cqe(&ring, &cqe);
+    int ready;
+    do {
+        ready = io_uring_wait_cqe(&ring, &cqe);
+    } while (ready == -EINTR);
     return ready < 0 ? ready : cqe->res;
 }
 
