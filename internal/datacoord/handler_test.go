@@ -3175,7 +3175,8 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
-			require.False(t, sm.IsBuildIDGCBlocked(-1, buildID), "the build is not pinned until SaveSnapshot")
+			require.False(t, sm.IsBuildIDGCBlocked(collectionID+1, buildID), "the build is not pinned until SaveSnapshot")
+			require.True(t, sm.IsBuildIDGCBlocked(-1, buildID), "orphan GC checks fail closed while a snapshot is pending")
 
 			collector.RecycleUnusedIndexFilesV0(ctx)
 			require.FileExists(t, legacy, "GC must keep the captured file while the snapshot is pending")
