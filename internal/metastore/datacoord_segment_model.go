@@ -53,6 +53,10 @@ var SegmentType = RegisterModelType(ModelType{
 		segment := v.(*datapb.SegmentInfo)
 		record := proto.Clone(segment).(*datapb.SegmentInfo)
 		record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
+		if record.Stats != nil {
+			record.Stats.FieldLogicalSizes = nil //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
+		}
+		record.FieldLogicalSizesManifest = "" //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
 		// Row-count reconciliation from the binlogs is V2-only: a V3
 		// segment's arrays may be empty and its row count is authoritative.
 		if !isV3Segment(segment) {
@@ -71,6 +75,10 @@ var SegmentType = RegisterModelType(ModelType{
 		if err := proto.Unmarshal(value, segment); err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal datapb.SegmentInfo")
 		}
+		if segment.Stats != nil {
+			segment.Stats.FieldLogicalSizes = nil //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
+		}
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
 		// JsonKeyStats.Files stay relative; callers rebuild full paths with
 		// the segment's base path. Text log paths need the chunk manager
 		// root: ListSegments rebuilds them.

@@ -138,16 +138,16 @@ func TestTaskResource_StatsTargetsFields(t *testing.T) {
 	assert.Less(t, st.GetTaskResource().Memory, 2*taskresource.BigFixtureSegmentSize)
 }
 
-func TestTaskResource_StatsUnknownText(t *testing.T) {
+func TestTaskResource_StatsTextRecordedGroupSize(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {
 		name       string
 		recorded   int64
 		wantMemory int64
 	}{
-		// Unknown TEXT uses 1000 rows at 64 KiB before the 2x stats factor.
-		// The group's reference bytes must not cap that input estimate.
-		{"reference group below fallback", 8 << 20, 1 << 30},
+		// Inputs below the 512 MiB dictionary floor reserve 1 GiB (2x floor);
+		// larger recorded inputs scale directly by the 2x text stats factor.
+		{"recorded group below dictionary floor", 8 << 20, 1 << 30},
 		{"large standalone input", 768 << 20, 1536 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,7 +171,8 @@ func TestTaskResource_StatsUnknownText(t *testing.T) {
 				CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_TextIndexJob,
 			}, 1, mt, nil, nil, nil, nil)
 			assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: tc.wantMemory}, st.GetTaskResource())
-			_, readBasis := taskresource.StatsInputSizes(mt.Segments.GetSegment(3), schema, st.GetSubJobType())
+			input, readBasis := taskresource.StatsInputSizes(mt.Segments.GetSegment(3), schema, st.GetSubJobType())
+			assert.Equal(t, tc.recorded, input)
 			assert.Equal(t, tc.recorded, readBasis)
 		})
 	}
