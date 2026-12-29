@@ -231,6 +231,13 @@ TEST(LoadCPUQoSTest, Placement) {
         {
             ScopedLoadTask retry;
             EXPECT_EQ(Membership(), child);
+            {
+                detail::ScopedPoolInitialization placement;
+                EXPECT_EQ(Membership(), parent);
+                std::thread sampler([&] { EXPECT_EQ(Membership(), parent); });
+                sampler.join();
+            }
+            EXPECT_EQ(Membership(), child);
         }
         EXPECT_EQ(Membership(), parent);
     });

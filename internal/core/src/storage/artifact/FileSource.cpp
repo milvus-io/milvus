@@ -993,9 +993,7 @@ class V1RemoteSource::Impl {
     LoadSchedulingPriority scheduling_priority;
     proto::common::LoadPriority
     IOPriority() const {
-        return scheduling_priority == LoadSchedulingPriority::Low
-                   ? proto::common::LoadPriority::LOW
-                   : proto::common::LoadPriority::HIGH;
+        return ToIOLoadPriority(scheduling_priority);
     }
     folly::CancellationToken cancellation_token;
     ArtifactStorageNamespace storage_namespace;

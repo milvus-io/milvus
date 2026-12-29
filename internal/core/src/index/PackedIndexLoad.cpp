@@ -87,9 +87,7 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }
-    const auto priority = runtime_priority == LoadSchedulingPriority::Low
-                              ? proto::common::LoadPriority::LOW
-                              : proto::common::LoadPriority::HIGH;
+    const auto priority = ToIOLoadPriority(runtime_priority);
     auto reader = co_await storage::AsyncIndexEntryReader::Open(
         std::move(input), context.fieldDataMeta.collection_id, priority, token);
     co_return PackedIndexSource{

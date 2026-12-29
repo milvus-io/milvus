@@ -561,7 +561,7 @@ IndexEntryReader::ReadEntryAsync(const std::string& name) {
 folly::coro::Task<Entry>
 IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
                                  folly::CancellationToken cancellation_token) {
-    CheckCancelled("IndexEntryReader::ReadPlainEntry");
+    ThrowIfCancelled(cancellation_token, "IndexEntryReader::ReadPlainEntry");
     const auto& pm = std::get<PlainEntrySource>(meta.source);
     Entry result;
     result.data.resize(meta.plaintext_size);
@@ -642,7 +642,7 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
     if (first_error) {
         std::rethrow_exception(first_error);
     }
-    CheckCancelled("IndexEntryReader::ReadPlainEntry");
+    ThrowIfCancelled(cancellation_token, "IndexEntryReader::ReadPlainEntry");
 
     // CRC verification: sequential pass over the assembled buffer
     VerifyCrc32c(
@@ -654,7 +654,8 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
 folly::coro::Task<Entry>
 IndexEntryReader::ReadEncryptedEntry(
     const EntryMeta& meta, folly::CancellationToken cancellation_token) {
-    CheckCancelled("IndexEntryReader::ReadEncryptedEntry");
+    ThrowIfCancelled(cancellation_token,
+                     "IndexEntryReader::ReadEncryptedEntry");
     const auto& em = std::get<EncryptedEntrySource>(meta.source);
     Entry result;
     result.data.resize(meta.plaintext_size);
@@ -729,7 +730,8 @@ IndexEntryReader::ReadEncryptedEntry(
     if (first_error) {
         std::rethrow_exception(first_error);
     }
-    CheckCancelled("IndexEntryReader::ReadEncryptedEntry");
+    ThrowIfCancelled(cancellation_token,
+                     "IndexEntryReader::ReadEncryptedEntry");
 
     // CRC verification over full plaintext buffer
     VerifyCrc32c(

@@ -434,6 +434,20 @@ WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 #endif
 }
 
+detail::ScopedPoolInitialization::ScopedPoolInitialization() noexcept {
+#ifdef __linux__
+    restore_ = current == Placement::Child && Place(false);
+#endif
+}
+
+detail::ScopedPoolInitialization::~ScopedPoolInitialization() {
+#ifdef __linux__
+    if (restore_) {
+        Place(true);
+    }
+#endif
+}
+
 ScopedLoadTask::ScopedLoadTask() {
 #ifdef __linux__
     if (!LoadCPUQoSEnabled()) {

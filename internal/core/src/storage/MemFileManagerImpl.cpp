@@ -150,9 +150,7 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
     const std::vector<std::string>& files,
     LoadSchedulingPriority scheduling_priority,
     folly::CancellationToken token) {
-    const auto priority = scheduling_priority == LoadSchedulingPriority::Low
-                              ? proto::common::LoadPriority::LOW
-                              : proto::common::LoadPriority::HIGH;
+    const auto priority = ToIOLoadPriority(scheduling_priority);
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     token = folly::cancellation_token_merge(token, caller_token);
@@ -181,7 +179,9 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
                 if (window.Enabled() && !(co_await window.Acquire())) {
                     break;
                 }
-                ThrowIfCancelled(token, "legacy index download");
+                if (token.isCancellationRequested()) {
+                    ThrowIfCancelled(token, "legacy index download");
+                }
                 auto read =
                     window.Enabled()
                         ? read_foreground(begin + i, window.TakePermit())

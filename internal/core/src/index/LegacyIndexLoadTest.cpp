@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdlib>
 #include "storage/LoadCPUQoS.h"
+#include "storage/MemFileManagerImpl.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
 #include <atomic>
@@ -418,6 +419,61 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
     std::atomic<size_t> size_calls{0};
     std::function<void(const std::string&)> after_read;
 };
+
+TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    if (!policy) {
+        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    }
+    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    const auto readers = storage::GetQueryReadWorkerLimit();
+    if (readers < 2) {
+        GTEST_SKIP() << "Out-of-order completion needs two readers";
+    }
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    storage::V1DiskSink sink(context_);
+    const std::vector<uint8_t> payload(64, 17);
+    for (size_t i = 0; i <= readers; ++i) {
+        sink.WriteEntry(
+            "part" + std::to_string(i), payload.data(), payload.size());
+    }
+    auto stats = sink.Finish();
+    for (const auto& file : stats.Files()) paths_.push_back(file.file_name);
+    ASSERT_EQ(paths_.size(), readers + 1);
+    std::promise<void> first, last, release;
+    auto released = release.get_future().share();
+    manager->after_read = [&](const std::string& path) {
+        if (path == paths_.front()) {
+            first.set_value();
+            released.wait();
+        } else if (path == paths_.back()) {
+            last.set_value();
+        }
+    };
+    storage::MemFileManagerImpl memory(context_);
+    auto load = std::async(std::launch::async, [&] {
+        return folly::coro::blockingWait(
+                   memory.LoadIndexToMemoryAsync(
+                       paths_, LoadSchedulingPriority::Urgent))
+            .size();
+    });
+    auto cleanup = folly::makeGuard([&] {
+        if (load.valid())
+            load.wait();
+        manager->after_read = {};
+    });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(first.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(last.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    unblock.dismiss();
+    release.set_value();
+    EXPECT_EQ(load.get(), paths_.size());
+    sink.ReleaseLocalStaging();
+}
 
 TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
     const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
