@@ -1186,9 +1186,16 @@ DownloadAndDeserialize(ChunkManager* chunk_manager,
         ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
     }
     auto buf = std::shared_ptr<uint8_t[]>(new uint8_t[fileSize]);
-    chunk_manager->Read(file, buf.get(), fileSize);
+    const auto bytes = chunk_manager->Read(file, buf.get(), fileSize);
     if (cancel_token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+    }
+    if (bytes != fileSize) {
+        ThrowInfo(ErrorCode::FileReadFailed,
+                  "Expected {} bytes from {} but read {}",
+                  fileSize,
+                  file,
+                  bytes);
     }
     auto res = DeserializeFileData(
         buf, fileSize, is_field_data, std::move(array_type));

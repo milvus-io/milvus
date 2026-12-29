@@ -21,6 +21,9 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/ThreadPools.h"
+#include "storage/LocalChunkManager.h"
+#include "storage/Util.h"
+#include "common/FieldData.h"
 #include "storage/LoadCPUQoS.h"
 #include <cstdlib>
 #include "test_utils/DataGen.h"
@@ -123,6 +126,28 @@ TEST_P(ChunkTranslatorAwaitTest, DownloadYieldsAndDrainsBeforeCancellation) {
     }
 }
 
+TEST(ChunkTranslatorDownloadTest, ShortReadFailsBeforeDecode) {
+    class ShortReader final : public storage::LocalChunkManager {
+     public:
+        using LocalChunkManager::LocalChunkManager;
+        uint64_t
+        Size(const std::string&) override {
+            return 32;
+        }
+        uint64_t
+        Read(const std::string&, void*, uint64_t) override {
+            return 0;
+        }
+    } reader(TestMmapPath);
+    try {
+        storage::DownloadAndDeserialize(
+            &reader, false, std::nullopt, "short", {});
+        FAIL() << "expected a short read";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FileReadFailed);
+    }
+}
+
 TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
     const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
     if (!policy) {
@@ -131,22 +156,31 @@ TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
     ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
     auto schema = std::make_shared<Schema>();
     const auto field = schema->AddDebugField("value", DataType::INT64);
-    const auto dataset = DataGen(schema, 16);
     auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
                   .GetRemoteChunkManager();
-    const auto load_info = PrepareInsertBinlog(
-        kCollectionID, kPartitionID, kSegmentID, dataset, cm);
+    std::vector<FieldDataPtr> data;
+    for (int64_t cid = 0; cid < 6; ++cid) {
+        auto values = std::make_shared<milvus::FieldData<int64_t>>(
+            DataType::INT64, false);
+        std::vector<int64_t> rows(16, 100 + cid);
+        values->FillFieldData(rows.data(), rows.size());
+        data.push_back(values);
+    }
+    const auto load_info = PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, field.get(), data, cm);
     const auto& info = load_info.field_infos.at(field.get());
-    ChunkTranslator translator(
-        kSegmentID,
-        (*schema)[field],
-        FieldDataInfo(field.get(), 16 * 6, TestMmapPath),
-        std::vector<ChunkTranslator::FileInfo>(
-            6, {info.insert_files.front(), 16, info.memory_sizes.front()}),
-        GetParam(),
-        true,
-        proto::common::LoadPriority::HIGH,
-        "disable");
+    std::vector<ChunkTranslator::FileInfo> files;
+    for (size_t i = 0; i < data.size(); ++i) {
+        files.push_back({info.insert_files.at(i), 16, info.memory_sizes.at(i)});
+    }
+    ChunkTranslator translator(kSegmentID,
+                               (*schema)[field],
+                               FieldDataInfo(field.get(), 16 * 6, TestMmapPath),
+                               std::move(files),
+                               GetParam(),
+                               true,
+                               proto::common::LoadPriority::HIGH,
+                               "disable");
     auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::HIGH);
     const auto previous_threads = pool.numThreads();
     pool.setNumThreads(1);
@@ -173,6 +207,9 @@ TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
         for (size_t i = 0; i < cells.size(); ++i) {
             EXPECT_EQ(cells[i].first, cids.at(i));
             EXPECT_EQ(cells[i].second->RowNums(), 16);
+            const auto* rows =
+                reinterpret_cast<const int64_t*>(cells[i].second->RawData());
+            EXPECT_EQ(rows[0], 100 + cids.at(i));
         }
         return cells.size();
     });
