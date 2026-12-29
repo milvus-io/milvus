@@ -38,8 +38,7 @@ RunLocalFileIOAsync(std::function<void()> operation,
 
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
-// blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter
-// remains synchronous; callers outside this pool use their own execution threads.
+// blocking syscalls. Synchronous writers still run on the calling thread.
 class LocalFileIOPool {
  public:
     // Returns the process-wide local-file executor.

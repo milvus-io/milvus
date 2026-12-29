@@ -33,6 +33,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "folly/coro/Task.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "pb/common.pb.h"
@@ -240,7 +241,7 @@ class FileHandle {
     FileHandle&
     operator=(const FileHandle&) = delete;
 
-    void
+    folly::coro::Task<void>
     WriteAt(size_t offset, const void* data, size_t size) const;
     void
     Truncate(size_t size);
@@ -278,15 +279,27 @@ class SequentialFileWriter {
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<size_t> reserved_buffer_size = std::nullopt);
 
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<SequentialFileWriter>>
+    OpenAsync(std::string filename,
+              io::Priority priority = io::Priority::MIDDLE,
+              std::optional<size_t> reserved_buffer_size = std::nullopt);
+
     void
     SetFdatasyncOnFinish();
 
     void
     Write(const void* data, size_t size);
 
+    // Borrow data until completion. Appends and Finish must not overlap.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAsync(const void* data, size_t size);
+
     // Flushes pending bytes, closes the file, and returns its logical size.
     size_t
     Finish();
+    [[nodiscard]] folly::coro::Task<size_t>
+    FinishAsync();
 
     // Publish the mode and per-writer buffer size in bytes for new writers.
     static void
@@ -313,9 +326,11 @@ class SequentialFileWriter {
 
     bool
     TryBuffer(const void* data, size_t size);
-    void
+    folly::coro::Task<size_t>
+    FinishInline();
+    folly::coro::Task<void>
     WriteBlocks(const void* data, size_t size);
-    void
+    folly::coro::Task<void>
     AppendBlock(const void* data, size_t size);
     void
     SyncFileData();
@@ -349,12 +364,28 @@ class PositionedFileWriter {
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<PositionedFileWriter>>
+    OpenAsync(std::string filename,
+              size_t file_size,
+              io::Priority priority = io::Priority::MIDDLE,
+              std::optional<FileWriter::WriteMode> mode = std::nullopt);
+
     void
     WriteAt(size_t file_offset, const void* data, size_t size);
+    // Borrow the writer and input until the task completes, including cancellation.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAtAsync(size_t file_offset, const void* data, size_t size);
+
     size_t
     Finish();
+    [[nodiscard]] folly::coro::Task<size_t>
+    FinishAsync();
 
  private:
+    folly::coro::Task<void>
+    WriteAtInline(size_t file_offset, const void* data, size_t size);
+
     const size_t file_size_;
     detail::FileHandle file_;
 };
