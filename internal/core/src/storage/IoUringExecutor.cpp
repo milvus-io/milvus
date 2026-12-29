@@ -62,7 +62,7 @@ CheckKernelSupport() noexcept {
     params.cq_entries = kRingEntries;
     const int result = io_uring_queue_init_params(kRingEntries, &ring, &params);
     if (result < 0)
-        return result;
+        return result == -EINVAL ? -EOPNOTSUPP : result;
     auto cleanup = folly::makeGuard([&] { io_uring_queue_exit(&ring); });
     // Folly opens a socket pair and a raw timer fd before creating its ring.
     // Check that footprint now to avoid leaking the timer on EMFILE.
