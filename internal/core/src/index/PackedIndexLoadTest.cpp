@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <fstream>
+#include "storage/LoadCPUQoS.h"
 #include <array>
 #include <numeric>
 #include "folly/executors/ManualExecutor.h"
@@ -754,7 +756,25 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     TestArtifactData artifact;
     artifact.entries["first"] = {42};
     artifact.entries["next"] = {43};
-    auto input = std::make_shared<storage::RemoteInputStream>(
+    class RecordingStream : public storage::RemoteInputStream {
+     public:
+        using RemoteInputStream::RemoteInputStream;
+        std::string group;
+        size_t
+        ReadAt(void* data, size_t offset, size_t size) override {
+            if (storage::LoadCPUQoSEnabled()) {
+                std::ifstream membership("/proc/thread-self/cgroup");
+                std::getline(membership, group);
+            }
+            return RemoteInputStream::ReadAt(data, offset, size);
+        }
+    };
+    if (const auto* mode = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+        mode && !storage::LoadCPUQoSEnabled() &&
+        std::string_view(mode).starts_with("cpu.")) {
+        ASSERT_TRUE(storage::EnableLoadCPUQoS(mode));
+    }
+    auto input = std::make_shared<RecordingStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
     auto reader = storage::IndexEntryReader::Open(input, input->Size());
@@ -779,6 +799,18 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     ASSERT_TRUE(read());
     EXPECT_EQ(first, 42);
     EXPECT_EQ(next, 43);
+    if (storage::LoadCPUQoSEnabled()) {
+        EXPECT_TRUE(input->group.ends_with("/milvus-load"));
+        std::ifstream membership("/proc/thread-self/cgroup");
+        std::string parent;
+        ASSERT_TRUE(std::getline(membership, parent));
+        OpContext query;
+        query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        reader->SetLoadContext(&query, {});
+        input->group.clear();
+        ASSERT_TRUE(read());
+        EXPECT_EQ(input->group, parent);
+    }
 }
 
 TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {

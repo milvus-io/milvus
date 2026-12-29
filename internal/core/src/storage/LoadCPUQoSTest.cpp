@@ -135,7 +135,8 @@ TEST(LoadCPUQoSTest, Placement) {
     }
 
     const auto extra = GetAsyncLoadWorkerLimit() - GetAsyncLoadThreadPoolSize();
-    EXPECT_EQ(extra, static_cast<size_t>(std::max(1, milvus::CPU_NUM)));
+    const auto cpus = static_cast<size_t>(std::max(1, milvus::CPU_NUM));
+    EXPECT_EQ(extra, cpus + std::min<size_t>(cpus, 4));
     SetAsyncLoadThreadPoolSize(2);
     EXPECT_EQ(GetAsyncLoadWorkerLimit(), 2 + extra);
     auto high = ResolveLoadExecutor({}, LoadSchedulingPriority::High);
@@ -143,6 +144,12 @@ TEST(LoadCPUQoSTest, Placement) {
         ResolveLoadExecutor(high.copy(), LoadSchedulingPriority::Urgent);
     auto low = ResolveLoadExecutor(urgent.copy(), LoadSchedulingPriority::Low);
     EXPECT_EQ(folly::via(high.get(), &Membership).get(), child);
+    const auto nice = getpriority(PRIO_PROCESS, 0);
+    auto query_nice = folly::via(high.get(), [&] {
+        return folly::via(urgent.get(),
+                          [] { return getpriority(PRIO_PROCESS, 0); });
+    });
+    EXPECT_EQ(std::move(query_nice).get(), nice);
     EXPECT_EQ(folly::via(urgent.get(), &Membership).get(), parent);
     auto worker_name = [] {
         std::ifstream comm("/proc/thread-self/comm");
@@ -161,6 +168,16 @@ TEST(LoadCPUQoSTest, Placement) {
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
         auto bound = BindLoadWorker(pool, LoadSchedulingPriority::Urgent);
         EXPECT_EQ(folly::via(bound.get(), &Membership).get(), parent);
+        EXPECT_TRUE(folly::via(bound.get(), worker_name)
+                        .get()
+                        .starts_with("SEGC_QREAD_"));
+        EXPECT_EQ(
+            folly::via(bound.get(), [] { return getpriority(PRIO_PROCESS, 0); })
+                .get(),
+            nice);
+        auto shared = ResolveLoadExecutor(folly::getKeepAliveToken(&pool),
+                                          LoadSchedulingPriority::Urgent);
+        EXPECT_EQ(folly::via(shared.get(), &Membership).get(), parent);
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
     }
     auto& io = LocalFileIOPool::GetInstance();

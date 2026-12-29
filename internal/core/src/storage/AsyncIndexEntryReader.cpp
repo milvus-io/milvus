@@ -586,7 +586,7 @@ TryReadContiguous(
             auto& pool =
                 ThreadPools::GetExecutor(PriorityForLoad(admission_priority));
             auto read =
-                folly::via(&pool, [&] {
+                folly::via(BindLoadWorker(pool, admission_priority), [&] {
                     ThrowIfCancelled(token, "read adjacent index entries");
                     return input.ReadAt(dest, first.offset, length);
                 }).semi();

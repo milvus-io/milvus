@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include "folly/Executor.h"
+#include "folly/Function.h"
 
 namespace milvus::storage {
 
@@ -31,7 +32,14 @@ folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load);
 
-// Scratch and writer estimates must include the lazy, fixed-limit query pool.
+// Startup only. Publish the foreground pools only if the policy commits.
+bool
+InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
+
+folly::Executor::KeepAlive<>
+GetQueryReadExecutor();
+
+// Scratch and writer estimates include both foreground pools.
 [[nodiscard]] size_t
 GetAsyncLoadWorkerLimit();
 

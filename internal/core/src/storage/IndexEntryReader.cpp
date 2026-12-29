@@ -356,9 +356,8 @@ IndexEntryReader::OpenAsync(
     std::shared_ptr<milvus::InputStream> input,
     int64_t file_size,
     int64_t collection_id,
-    ThreadPoolPriority priority,
-    folly::CancellationToken cancellation_token,
-    std::optional<LoadSchedulingPriority> runtime_priority) {
+    std::variant<ThreadPoolPriority, LoadSchedulingPriority> priority,
+    folly::CancellationToken cancellation_token) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     cancellation_token =
@@ -367,9 +366,14 @@ IndexEntryReader::OpenAsync(
     reader->input_ = std::move(input);
     reader->file_size_ = file_size;
     reader->collection_id_ = collection_id;
-    reader->priority_ = priority;
-    reader->admission_priority_ =
-        runtime_priority.value_or(LoadAdmissionPriorityForThreadPool(priority));
+    if (auto* runtime = std::get_if<LoadSchedulingPriority>(&priority)) {
+        reader->admission_priority_ = *runtime;
+        reader->priority_ = PriorityForLoad(*runtime);
+    } else {
+        reader->priority_ = std::get<ThreadPoolPriority>(priority);
+        reader->admission_priority_ =
+            LoadAdmissionPriorityForThreadPool(reader->priority_);
+    }
     reader->cancellation_token_ = cancellation_token;
     reader->CheckCancelled("IndexEntryReader::Open");
     if (file_size <
@@ -380,7 +384,7 @@ IndexEntryReader::OpenAsync(
     }
     auto preparation =
         folly::via(
-            BindLoadWorker(ThreadPools::GetExecutor(priority),
+            BindLoadWorker(ThreadPools::GetExecutor(reader->priority_),
                            reader->admission_priority_),
             [&] {
                 reader->ValidateMagic();

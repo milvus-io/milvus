@@ -82,9 +82,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
             input,
             sync_size,
             context.fieldDataMeta.collection_id,
-            milvus::PriorityForLoad(priority),
-            token,
-            runtime_priority);
+            runtime_priority,
+            token);
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }

@@ -73,20 +73,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
 		return err
 	}
-	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" {
-		if policy == "idle" {
-			policy = "cpu.idle=1"
-		}
-		cPolicy := C.CString(policy)
-		enabled := C.InitLoadCPUQoS(cPolicy)
-		C.free(unsafe.Pointer(cPolicy))
-		if enabled {
-			mlog.Info(ctx, "enabled load CPU QoS", mlog.String("policy", policy))
-		} else {
-			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
-		}
-	}
-
 	nodeID := paramtable.GetNodeID()
 
 	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
@@ -211,6 +197,20 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
 	mlog.Info(ctx, "Load CPU queue configured (restart required)",
 		mlog.Bool("useSequenceQueue", useSequenceQueue))
+
+	if policy := paramtable.Get().QueryNodeCfg.LoadCPUQoS.GetValue(); policy != "off" {
+		if policy == "idle" {
+			policy = "cpu.idle=1"
+		}
+		cPolicy := C.CString(policy)
+		enabled := C.InitLoadCPUQoS(cPolicy)
+		C.free(unsafe.Pointer(cPolicy))
+		if enabled {
+			mlog.Info(ctx, "enabled load CPU QoS", mlog.String("policy", policy))
+		} else {
+			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
+		}
+	}
 
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)

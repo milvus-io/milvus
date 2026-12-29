@@ -131,6 +131,7 @@ func TestAdditionalThreadPools(t *testing.T) {
 		"LOW_SEGC_POOL0":            "segcore_low",
 		"SEGC_IO_123":               "local_file_io",
 		"SEGC_QALOAD_123":           "query_async_load",
+		"SEGC_QREAD_123":            "query_load_read",
 		"SEGC_ALOAD_123":            "async_load",
 		"SEGC_LOAD_123":             "milvus_load",
 		"MILVUS_LOAD_0":             "milvus_load",

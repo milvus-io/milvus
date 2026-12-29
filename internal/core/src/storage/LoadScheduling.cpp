@@ -621,6 +621,17 @@ class PlacedExecutor final : public Base {
     }
 };
 
+// Fixed-role workers only need to retry a failed initial move. They
+// do not need the request context or a wrapper on every continuation.
+class RetryPlacement final : public folly::ThreadPoolExecutor::TaskObserver {
+ public:
+    void
+    taskDequeued(
+        const folly::ThreadPoolExecutor::DequeuedTaskInfo&) noexcept override {
+        ScopedLoadTask retry;
+    }
+};
+
 template <typename Base, typename... Args>
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeExecutor(Args&&... args) {
@@ -639,6 +650,10 @@ BindLoadWorker(folly::CPUThreadPoolExecutor& pool,
     folly::Executor::KeepAlive<> executor = folly::getKeepAliveToken(&pool);
     if (!LoadCPUQoSEnabled()) {
         return executor;
+    }
+    // A foreground read cannot wait for an idle worker to dequeue it.
+    if (priority == LoadSchedulingPriority::Urgent) {
+        executor = GetQueryReadExecutor();
     }
     return ResolveLoadExecutor(std::move(executor), priority);
 }
@@ -675,6 +690,17 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         std::lock_guard lock(state.snapshot_mutex);
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
+    }
+    // MIDDLE is the only shared priority executor (one default queue).
+    if (LoadCPUQoSEnabled() && default_num_priorities != 1) {
+        auto pool = std::make_unique<PriorityThreadPoolExecutor>(
+            threads,
+            weights,
+            std::move(thread_factory),
+            use_sequence_queue,
+            default_num_priorities);
+        pool->addTaskObserver(std::make_unique<RetryPlacement>());
+        return pool;
     }
     return MakeExecutor<PriorityThreadPoolExecutor>(threads,
                                                     weights,

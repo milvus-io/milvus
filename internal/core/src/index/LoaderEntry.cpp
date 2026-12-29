@@ -142,9 +142,8 @@ OpenIndexSource(const IndexLoadRequest& request,
         std::move(input),
         size,
         files.context.fieldDataMeta.collection_id,
-        pool_priority,
-        token,
-        operation.ctx.runtime_load_priority);
+        *operation.ctx.runtime_load_priority,
+        token);
 
     co_return OpenedIndexSource{PackedIndexSource{
         std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};
