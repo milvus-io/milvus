@@ -66,7 +66,7 @@ expressions are #50923.
 ## Motivation
 
 - #55091 needs `$score` as an output column of Query. Today
-  `translateOutputFields` (`internal/proxy/dql/util_dql.go:174`) matches each
+  `translateOutputFields` (`internal/proxy/dql/util_dql.go`) matches each
   item against `*`, an aggregate regex, struct-array names, and schema field
   names, then falls back to a dynamic-field key. It has no `AS` and no virtual
   columns. #55091 depends on the virtual column and on grammar-based parsing
@@ -77,13 +77,13 @@ expressions are #50923.
 
   | Client | Name of the value | Source |
   |---|---|---|
-  | pymilvus | `distance` | `search_result.py:66`, `:343` |
-  | REST | `distance` | `httpserver/utils.go:4451` |
-  | Java SDK | `score` | `SearchResultsWrapper.java:199` |
+  | pymilvus | `distance` | `search_result.py` |
+  | REST | `distance` | `httpserver/utils.go` |
+  | Java SDK | `score` | `SearchResultsWrapper.java` |
   | Node SDK | `score` | example output in the Basic Vector Search guide |
-  | Go SDK | `Scores` | `client/milvusclient/results.go:42` |
-  | Rust SDK | `score` | `src/v1/collection.rs:1163`; `get_scores()` in v2 |
-  | C# SDK | `Scores`; key `"score"` in row form | `Milvus.Client.V2/Response/Dql/SingleResult.cs:37`, `:138` |
+  | Go SDK | `Scores` | `client/milvusclient/results.go` |
+  | Rust SDK | `score` | `src/v1/collection.rs`; `get_scores()` in v2 |
+  | C# SDK | `Scores`; key `"score"` in row form | `Milvus.Client.V2/Response/Dql/SingleResult.cs` |
 
   The Basic Vector Search guide states "The similarity score is also termed
   the distance to the query vector". With a rerank or in hybrid search the
@@ -135,8 +135,6 @@ Non-goals:
   states the rule; the implementation is part of #50923.
 - Aliases as GROUP BY keys (`group_by_fields` naming an alias). Group keys
   are stored fields.
-- Ordering by an aggregate or by its alias. It is rejected today
-  (`internal/proxy/dql/task_query.go:333`) and stays rejected in this step.
 - `having` or an equivalent bucket filter in Search (`search_aggregation`,
   grouping search).
 
@@ -216,7 +214,7 @@ selectItem
   per virtual column. The per-sub-request forms add a parenthesized argument
   after `$score`, `$distance`, or the new `$rank` token: an identifier (field
   name) or a non-negative integer (position). Schema field names cannot start with `$`
-  (`internal/proxy/ddl/util_ddl.go:218`), so there is no collision with stored
+  (`internal/proxy/ddl/util_ddl.go`), so there is no collision with stored
   fields.
 - In this step the visitor accepts only two shapes for `expr` inside
   `selectItem`: a field reference (including the existing dynamic, JSON-path,
@@ -225,9 +223,9 @@ selectItem
 - **Aggregate calls move into the grammar in this step.**
   Every `output_fields` item goes through the parser; there is no regex
   pre-match. Today `count`, `sum`, `avg`, `min`, `max` are recognized by
-  `aggregationPattern` (`internal/agg/aggregate.go:25`,
+  `aggregationPattern` (`internal/agg/aggregate.go`,
   `(?i)^(sum|count|avg|min|max)\s*\(\s*([\w\*]*)\s*\)$`), called from
-  `util_dql.go:221`, `task_query.go:333`, and `feature_usage_hooks.go:557`.
+  `util_dql.go`, `task_query.go`, and `feature_usage_hooks.go`.
   The generic call rule of `Plan.g4` (`Identifier '(' expr, … ')'`) parses
   `sum(price)` as an expression but cannot parse `count(*)`, because `*` is
   not an expression. Add an aggregate-call alternative to `selectItem`, ahead
@@ -239,7 +237,7 @@ selectItem
   pair and keep the same output column name; this includes the empty argument
   (`count()`), which `[\w\*]*` matches.
 - The parser caches the parse tree by expression text
-  (`plan_parser_v2.go:99`). The cache key must include the entry-rule name so
+  (`plan_parser_v2.go`). The cache key must include the entry-rule name so
   that a filter string and an identical `output_fields` string do not share an
   entry.
 
@@ -304,7 +302,7 @@ Rules:
   and `$meta["color"] AS c` are errors, including the case where the alias
   equals the key. A dynamic key is not a column of its own today: the server
   returns the `$meta` JSON column restricted to the requested keys
-  (`internal/proxy/dql/util_dql.go:262`), and the client picks values out of
+  (`internal/proxy/dql/util_dql.go`), and the client picks values out of
   it by key name, so a renamed key has nothing to match.
 - A bare dynamic key never takes an alias, in this step or later. A name that
   is not a schema field resolves to a dynamic key, so a misspelled field in
@@ -312,7 +310,7 @@ Rules:
   that will accept an alias is the explicit path, `$meta["color"] AS c`.
 - The output name of the explicit form `$meta["color"]` is the key, `color`,
   the same as for the bare form. Today the proxy records the raw string
-  `$meta["color"]` as the output name (`internal/proxy/dql/util_dql.go:293`)
+  `$meta["color"]` as the output name (`internal/proxy/dql/util_dql.go`)
   while the returned `$meta` JSON holds the key `color`; pymilvus looks the
   listed name up in the JSON and returns no value for it (reproduced, see
   Compatibility).
@@ -344,8 +342,8 @@ Rules:
 - Element-level results have one more built-in key, `offset`. The REST API
   and pymilvus return the offset of the matched element inside its array
   under `offset`, in the same row as the output columns
-  (`internal/distributed/proxy/httpserver/utils.go:4754`, pymilvus
-  `client/search_result.py:118`): REST overwrites an output column of that
+  (`internal/distributed/proxy/httpserver/utils.go`, pymilvus
+  `client/search_result.py`): REST overwrites an output column of that
   name, and pymilvus `hit["offset"]` finds the built-in value first. In a
   collection with a struct array field the alias `offset` is therefore
   rejected, in Search and in Query. Only such a collection returns
@@ -362,7 +360,7 @@ Rules:
   restriction on the alias `offset` is not relaxed by that, because it
   depends on the collection only.
 - Aliases are case-sensitive, like schema field names.
-  `validateOrderByFieldsWithGroupBy` (`internal/proxy/dql/task_query.go:296`)
+  `validateOrderByFieldsWithGroupBy` (`internal/proxy/dql/task_query.go`)
   lowercases names today and must stop doing so for alias lookup.
 - `*` expands to declared collection fields only. It never includes a virtual
   column.
@@ -438,7 +436,7 @@ Neither name means "exact" or "approximate":
   codes, unless the search refines the candidates. Example: `IVF_RABITQ`
   searches the quantized index and applies the refine step only when the
   request sets `refine_k` and the index was built with a refine index
-  (knowhere `0184cb42`, `src/index/ivf/ivf.cc:1026`-`:1053`). An exact
+  (knowhere `0184cb42`, `src/index/ivf/ivf.cc`). An exact
   distance for every returned row is a different feature: an expression over
   the stored vector and a query vector (#50923 phase 1).
 
@@ -481,7 +479,7 @@ from `SearchResultData.scores` and shown as `distance` (pymilvus, REST),
   score adds `$score` to `output_fields`.
 - The replacement changes the content of `scores` only for a non-iterator
   Search with a rerank. Without a rerank the two values are equal; iterator
-  with function rerank is rejected (`task_search.go:1113`); in hybrid search
+  with function rerank is rejected (`task_search.go`); in hybrid search
   `$distance` is an error.
 
 Why replace `scores` on the server instead of changing SDKs: pymilvus copies
@@ -494,16 +492,16 @@ Client code that depends on the order of `scores` (checked 2026-11-17):
 
 | Client | Checked at | Sorting of results by score | Other dependence on order |
 |---|---|---|---|
-| pymilvus | `7036e78c` | None (`client/search_result.py`) | V1 search iterator derives range bounds from the first and last hit (`orm/iterator.py:643`, `:731`) |
-| Java SDK | `fa1c32d3` | None (`SearchResultsWrapper.java`, `ConvertUtils.java`) | V1 search iterator, same logic (`orm/iterator/SearchIterator.java:298`, `:314`, `:440`); V2 uses the server's `last_bound` |
-| Node SDK | `d3fc4c8` | None (`milvus/utils/Search.ts:640`) | Iterator uses the server's `last_bound` (`milvus/grpc/Data.ts:1003`) |
-| Go SDK | baseline | None (`client/milvusclient/results.go:90`, `read.go:139`) | Iterator uses the server's `last_bound` (`iterator.go:105`) |
-| Rust SDK | `90336e5` | None (`src/v1/query.rs:1552`) | V1 iterator uses the server's `last_bound` (`src/v1/iterator.rs:1493`); V2 iterator filters on the last score of a page (`src/v2/client/iterator.rs:570`, `:1368`) |
-| C# SDK | `2c89871` | None (`SearchResp.cs`, `SingleResult.cs`) | Iterator uses the server's `last_bound` (`MilvusClientV2.Dql.cs:1163`) |
+| pymilvus | `7036e78c` | None (`client/search_result.py`) | V1 search iterator derives range bounds from the first and last hit (`orm/iterator.py`) |
+| Java SDK | `fa1c32d3` | None (`SearchResultsWrapper.java`, `ConvertUtils.java`) | V1 search iterator, same logic (`orm/iterator/SearchIterator.java`); V2 uses the server's `last_bound` |
+| Node SDK | `d3fc4c8` | None (`milvus/utils/Search.ts`) | Iterator uses the server's `last_bound` (`milvus/grpc/Data.ts`) |
+| Go SDK | baseline | None (`client/milvusclient/results.go`, `read.go`) | Iterator uses the server's `last_bound` (`iterator.go`) |
+| Rust SDK | `90336e5` | None (`src/v1/query.rs`) | V1 iterator uses the server's `last_bound` (`src/v1/iterator.rs`); V2 iterator filters on the last score of a page (`src/v2/client/iterator.rs`) |
+| C# SDK | `2c89871` | None (`SearchResp.cs`, `SingleResult.cs`) | Iterator uses the server's `last_bound` (`MilvusClientV2.Dql.cs`) |
 
 The client-side iterators (pymilvus V1, Java V1, Rust V2) are unaffected because `scores` is unchanged in iterator
 requests (see above). The proxy computes the iterator `last_bound`
-(`task_search.go:1736`) before the replacement step.
+(`task_search.go`) before the replacement step.
 
 Availability. **A virtual column that has no value for the request is an error
 at the proxy. It is never returned as 0 or NULL.** This matches #55119, which
@@ -546,7 +544,7 @@ against rendered-page summaries; links in References.
 |---|---|---|---|
 | Azure AI Search | Request parameter `debug` ("Enables a debugging tool"); response `@search.documentDebugInfo.vectors.subscores`: "The breakdown of subscores of the document prior to the chosen result set fusion/combination method such as RRF". Contains `text.searchScore` and, per vector field, `searchScore` and `vectorSimilarity` ("the canonical definition of similarity metric, not the 'distance' version") | Vector field name (map key) | Entry absent: `"vectors": [{}]` in the reference example |
 | MongoDB `$rankFusion` | `scoreDetails: true`; `details[]` with `inputPipelineName`, `rank`, `weight`, `value` | User-given pipeline name | "Rank is `N/A`" |
-| Elasticsearch RRF | `explain=true`; per-query line "rrf score: [..], for rank [2] in query at index [0] ... for matching query with score:" | Query index, or `_name` | A no-match detail: "rrf score: [0], result not found in query ..." (`RRFRankDoc.java:85`) |
+| Elasticsearch RRF | `explain=true`; per-query line "rrf score: [..], for rank [2] in query at index [0] ... for matching query with score:" | Query index, or `_name` | A no-match detail: "rrf score: [0], result not found in query ..." (`RRFRankDoc.java`) |
 | OpenSearch | `hybrid_score_explanation` response processor (2.19): "You can use it as a debugging tool"; nested explanation with the original score under "min_max normalization of:" under "arithmetic_mean combination of:" | Position in the explanation | No node: "a leg that did not match contributes nothing rather than a zero node" (`neural-search`, `FusedDocExplanations.java`) |
 | Vespa | Rank features `distance(dimension,name)`, `closeness(dimension,name)`, `itemRawScore(label)`, `bm25(field)` | `dimension` is `field` or `label`; a label is set on the query item: "useful when having multiple vector fields" | The page lists a default per feature (`distance`: max double value; `closeness`: 0; `itemRawScore`: 0) and states "closeness() is calculated only based on the vectors matched with nearestNeighbor operator"; it does not spell out the unmatched-hit case |
 | LanceDB | Reranker option `return_score="all"` keeps `_distance` and `_score` next to `_relevance_score`; default `"relevance"` drops them. The base, RRF, Cohere, and VoyageAI rerankers on `main` all call the keep-scores merge for `"all"` in hybrid. Source comment: "slower than just keeping relevance score but can be useful for debugging" (`rerankers/base.py`, `_merge_and_keep_scores`) | Fixed columns (one vector query, one full-text query) | NULL: the source appends `pa.array([None] * n)` for the missing column |
@@ -588,7 +586,7 @@ Observations:
   reproduce a rank-based fusion on the client. Milvus RRF computes
   `weight / (k + rank)` per sub-request with a 1-based rank and sums over the
   sub-requests that returned the row
-  (`internal/util/function/chain/operator_merge.go:708`); it does not read the
+  (`internal/util/function/chain/operator_merge.go`); it does not read the
   sub-request scores. The rank cannot be derived from the returned rows,
   because rows that rank higher inside a sub-request may be absent from the
   final top-K. With the column: `$score = Σ weight_x / (k + $rank(x))` over
@@ -633,19 +631,19 @@ Observations:
 
 **Implementation (proxy only when sub-request scores are not rewritten).**
 The hybrid pipelines already hold every sub-request's reduced result next to
-the fused result (`collapsed` and `rank_result`, `search_pipeline.go:3416`).
+the fused result (`collapsed` and `rank_result`, `search_pipeline.go`).
 The per-sub-request columns are produced in the **last step of the proxy
 pipeline**, in the end operator, after requery and any reordering: for each
 requested `(column, x)`, index sub-result `x` by (query index, primary key) —
 and element index for element-level hybrid, as `hybridAssembleOperator` does
-(`:1688`) — and look up each row of the final result. The key must include
+ — and look up each row of the final result. The key must include
 the query index: with `nq > 1` the same primary key can appear under several
 queries with different values. The lookup does not depend on row order, so
 running it last needs no carry step through requery or `order_by`. The end
 operator gets `collapsed` as an additional input.
 
 The source value is the sub-result's `Scores` when
-`searchScoreInfo.Rewritten` is false (`:176`); when a sub-request's scores
+`searchScoreInfo.Rewritten` is false; when a sub-request's scores
 were rewritten on the QueryNode, `$distance(x)` is taken from the `$distance`
 column carried by the worker, the same mechanism as single-vector Search.
 
@@ -663,13 +661,13 @@ and scopes"). This has three problems:
 
 - `offset` is an ordinary name without the `$` prefix, so it collides with a
   user column named `offset`. REST element-level Search overwrites that
-  column with the element offset (`utils.go:4754`).
+  column with the element offset (`utils.go`).
 - It is unconditional: a request cannot alias it or leave it out.
 - In an element-level Query one row can match several elements, and clients
   return different shapes. REST returns one row whose `offset` is the list
-  of offsets (`utils.go:4774`). pymilvus expands the row into one row per
+  of offsets (`utils.go`). pymilvus expands the row into one row per
   matched element, each with one `offset` (pymilvus `3d6d312e`,
-  `client/grpc_handler.py:2447`).
+  `client/grpc_handler.py`).
 
 The element offset therefore becomes a virtual column, `$element_offset`,
 named in `output_fields` and aliasable like the others. Its type is Int64 and
@@ -710,8 +708,8 @@ element-level fails when it names this column:
 | Request | Result |
 |---|---|
 | Element-level Search | `$element_offset` available |
-| Hybrid search where every sub-request is an element-level search on the same struct field | `$element_offset` available. Such a request fuses by (primary key, element offset) (`search_pipeline.go:371`), so each hit is one element |
-| Any other hybrid search | error. The results of element-level sub-requests are collapsed to one row per primary key before the fusion (`collapseElementLevelResult`, `search_pipeline.go:470`), so the final result is row-level and has no element offset |
+| Hybrid search where every sub-request is an element-level search on the same struct field | `$element_offset` available. Such a request fuses by (primary key, element offset) (`search_pipeline.go`), so each hit is one element |
+| Any other hybrid search | error. The results of element-level sub-requests are collapsed to one row per primary key before the fusion (`collapseElementLevelResult`, `search_pipeline.go`), so the final result is row-level and has no element offset |
 | Element-level Query | `$element_offset` available |
 | Iterator over an element-level Query | error. An iterator resumes from the `element_indices` of the last row of the previous page, which a response with the column no longer carries |
 | Any other Search or Query, including aggregation | error |
@@ -723,16 +721,16 @@ segcore uses:
 
 - **Search**: `anns_field` is a vector sub-field of a struct array, and the
   query vector is a single vector rather than an embedding list. The proxy
-  decides in `classifyHybridSubSearch` (`struct_hybrid_search.go:189`), which
+  decides in `classifyHybridSubSearch` (`struct_hybrid_search.go`), which
   hybrid search already uses to tell its sub-requests apart; segcore decides
-  when it parses the query vectors (`query/Plan.cpp:151`).
+  when it parses the query vectors (`query/Plan.cpp`).
 - **Query**: the outermost filter expression is `element_filter`. The proxy
   looks at the plan it built (`plan.query.predicates` is an
   `ElementFilterExpr`); segcore applies the same condition to the same plan
-  (`query/PlanProto.cpp:913`).
+  (`query/PlanProto.cpp`).
 
 Hybrid search uses the proxy's existing `hybridElementLevel`
-(`task_search.go:929`), which is true only when every sub-request is an
+(`task_search.go`), which is true only when every sub-request is an
 element-level search on the same struct field.
 
 #### Relation to the `offset` key
@@ -755,7 +753,7 @@ nothing when it is empty, so:
   the request beyond it, as the reduce does.
 - pymilvus receives an empty `element_indices` and does not expand a second
   time; REST returns early when `element_indices` is empty
-  (`utils.go:4756`). Neither needs a code change, and both return the same
+  (`utils.go`). Neither needs a code change, and both return the same
   rows.
 
 A request that does not name the column gets a byte-identical response, with the
@@ -767,13 +765,12 @@ The offsets need no new producer; the existing `element_indices` already
 carries them to the proxy:
 
 - **Search.** Segcore exports `element_indices_` as the `$element_indices`
-  column of each per-segment Arrow table (`search_result_export_c.cpp:291`).
-  Every reduce path after that carries it (`search_reduce_util.go:260`,
-  `:384`, `:562`, `:734` in the proxy; `task_search.go:2086` for group-by)
+  column of each per-segment Arrow table (`search_result_export_c.cpp`).
+  Every reduce path after that carries it (`search_reduce_util.go` in the proxy; `task_search.go` for group-by)
   up to `SearchResultData.element_indices`, one value per hit.
 - **Query.** Segcore writes the list of offsets of each row into
-  `RetrieveResults.element_indices` (`segcore.proto:64`), which reaches the
-  proxy through `internalpb` (`internal.proto:293`, `query_pipeline.go:208`),
+  `RetrieveResults.element_indices` (`segcore.proto`), which reaches the
+  proxy through `internalpb` (`internal.proto`, `query_pipeline.go`),
   one list per row.
 
 All changes are in the proxy; segcore and the protocol are unchanged. Besides
@@ -814,7 +811,7 @@ Order of evaluation: `filter` → GROUP BY and aggregates → `having` →
 ### Request
 
 - A new key `having` in the Query `query_params`, next to `group_by_fields`
-  and `order_by_fields` (`internal/proxy/dql/keys.go:60`). The value is one
+  and `order_by_fields` (`internal/proxy/dql/keys.go`). The value is one
   expression string. REST adds `having` to the Query request body.
 - `having` requires an aggregation query: `group_by_fields` is set or
   `output_fields` contains an aggregate. Otherwise the request is an error.
@@ -876,7 +873,7 @@ with a message naming the construct.
 Types are checked when the request is bound. Operand types: `count` is
 Int64; `sum` is Int64 or Double; `avg` is Double; `min` / `max` have the type
 of the field; a group key has the type of the field
-(`getAggregateResultType`, `internal/agg/aggregate_reducer.go:156`). The
+(`getAggregateResultType`, `internal/agg/aggregate_reducer.go`). The
 expression must be boolean. A comparison between a numeric and a string
 operand is an error.
 
@@ -884,7 +881,7 @@ A group is returned when the predicate is true. When an operand is NULL
 (`min(price)` of a group whose prices are all NULL, a NULL group key) a
 comparison is NULL, `and` / `or` follow three-valued logic, and a group whose
 predicate is NULL is not returned. `is null` tests the operand directly. Its
-operand is a name in the existing grammar (`Plan.g4:70`), so an aggregate is
+operand is a name in the existing grammar (`Plan.g4`), so an aggregate is
 tested through its alias: `min(price) AS lo` with `having="lo is null"`.
 
 ### Evaluation
@@ -895,7 +892,7 @@ and shard has contributed to it, so the predicate cannot run earlier: a
 group with `count(*) = 3` in each of four segments passes `count(*) > 10`
 only after the merge.
 
-Today's proxy pipelines (`internal/proxy/dql/query_pipeline.go:60`):
+Today's proxy pipelines (`internal/proxy/dql/query_pipeline.go`):
 
 ```
 aggregation:             reduce_by_groups -> slice
@@ -913,7 +910,7 @@ reduce_by_groups(raw) -> having -> [order] -> slice -> agg_remap
   predicate once per group and keeps the groups where it is true. `avg` is
   stored in the raw layout as a sum column and a count column and is
   finalized in the remap step today (`ComputeAvgFromSumAndCount`,
-  `query_pipeline.go:307`); the operator finalizes it before evaluating the
+  `query_pipeline.go`); the operator finalizes it before evaluating the
   predicate.
 - **Evaluator.** The proxy has no evaluator for a parsed expression over
   result columns. The function chain's `FilterOp`
@@ -929,9 +926,9 @@ reduce_by_groups(raw) -> having -> [order] -> slice -> agg_remap
   before the final merge may drop a group that would pass `having`. Two
   places truncate today: segcore keeps the per-segment `limit` of an
   aggregation with ORDER BY when the order covers every group key
-  (`internal/core/src/query/PlanProto.cpp:675`), and the group reducer stops
+  (`internal/core/src/query/PlanProto.cpp`), and the group reducer stops
   admitting new groups at `groupLimit`
-  (`internal/agg/aggregate_reducer.go:418`). With `having`, the proxy sends
+  (`internal/agg/aggregate_reducer.go`). With `having`, the proxy sends
   the plan without a limit and builds its reducer with no group limit;
   `offset` and `limit` are applied by the slice operator after `having`.
 - **Hidden aggregates.** An aggregate referenced only in `having` is appended
@@ -993,12 +990,15 @@ selects and names it from the projection list.
    | Projection list | `-1000 → $seg_id` (QueryNode), `-1001 → $score` (proxy) | Plan; proxy end step |
    | Final output IDs and names, in user order | `[-1000, 101, -1001]` | Proxy output selection |
 
-7. Resolve `order_by` names in the output scope. In this step an alias of a
-   stored field resolves to that field; ordering by a virtual column is
-   rejected unless another design (#55119 for `$score`) enables it.
+7. Resolve `order_by` names in the output scope. An alias of a stored field
+   resolves to that field. In a grouped Query an alias of an aggregate
+   resolves to the aggregate expression, which the grouped ordering of
+   [#56583](https://github.com/milvus-io/milvus/pull/56583) sorts by.
+   Ordering by a virtual column is rejected unless another design (#55119
+   for `$score`) enables it.
 
 Today a single list, `OutputFieldsId`, serves both as "what segcore reads" and
-as "what the proxy keeps" (`task_query.go:1256`). The binder separates them.
+as "what the proxy keeps" (`task_query.go`). The binder separates them.
 
 The binder stays in the proxy. The alias table is request-scoped and is passed
 to the visitor through `ParserVisitorArgs` when a later clause needs it.
@@ -1035,8 +1035,8 @@ Field ID ranges after this change:
 |---|---|
 | 100 and above | Schema fields |
 | 0, 1 | System fields (RowID, Timestamp) |
-| -1 | "No field" sentinel in several places (for example `internal/proxy/search_agg/types.go:9`) |
-| -100 to -999 | segcore-internal hidden columns; -100 and -101 are in use (`internal/core/src/common/Consts.h:42`) |
+| -1 | "No field" sentinel in several places (for example `internal/proxy/search_agg/types.go`) |
+| -100 to -999 | segcore-internal hidden columns; -100 and -101 are in use (`internal/core/src/common/Consts.h`) |
 | -1000 and below | Request-local IDs of projection items |
 
 Positive IDs are not usable: schema field IDs grow as fields are added, and a
@@ -1048,7 +1048,7 @@ equal to the item's ordinal position", `src/include/nodes/primnodes.h`).
 
 `common.IsSystemField` (`fieldID < 100`) is true for these IDs. Its three uses
 on the request path act on schema fields or on the stored-field ID list
-(`task_query.go:454`, `typeutil/schema.go:556`, `:567`), and no code on the
+(`task_query.go`, `typeutil/schema.go`), and no code on the
 result path branches on the sign or range of `FieldData.FieldId`.
 
 **Names.** Between components a column is identified by its ID; `FieldName` is
@@ -1072,26 +1072,26 @@ column branch sits next to it: `$seg_offset` is the offset array itself,
 
 | Output point | Location |
 |---|---|
-| Plan parsing: output IDs are looked up in the schema | `query/PlanProto.cpp:571` |
-| Retrieve output assembly | `FillTargetEntry`, `segcore/SegmentInterface.cpp:657`-`:717` |
-| Retrieve with ORDER BY | `FillOrderByResult`, `segcore/SegmentInterface.cpp:497` (`PhyProjectNode` already emits the offset column for ID -100, `exec/operator/ProjectNode.cpp:179`) |
-| Empty results | `FillEmptyRetrieveFields` (`SegmentInterface.cpp:73`); `BuildEmptyRetrieveBatch` (`retrieve_result_export_c.cpp:108`) |
-| Output size estimate | `get_field_avg_size` (`SegmentInterface.cpp:902`; it asserts a non-negative field ID today) |
-| Arrow transport of a Retrieve result | `PartitionRetrieveResult` (`segcore/segment_c.cpp:1036`): keep projection-item columns in the protobuf header like system fields; the Arrow conversion looks field metadata up in the schema (`:1113`) |
-| Fetch by (segment, offset) for the two-phase Query | `FillRetrieveFieldsOrdered` (`retrieve_result_export_c.cpp:193`): per-segment fetch (`:296`), merge (`:398`), batch schema (`:160`), size estimate (`:271`) |
-| Search late materialization | `FillTargetEntry(plan, SearchResult&)` (`SegmentInterface.cpp:160`, called from `search_result_export_c.cpp:1301`) |
+| Plan parsing: output IDs are looked up in the schema | `query/PlanProto.cpp` |
+| Retrieve output assembly | `FillTargetEntry`, `segcore/SegmentInterface.cpp` |
+| Retrieve with ORDER BY | `FillOrderByResult`, `segcore/SegmentInterface.cpp` (`PhyProjectNode` already emits the offset column for ID -100, `exec/operator/ProjectNode.cpp`) |
+| Empty results | `FillEmptyRetrieveFields` (`SegmentInterface.cpp`); `BuildEmptyRetrieveBatch` (`retrieve_result_export_c.cpp`) |
+| Output size estimate | `get_field_avg_size` (`SegmentInterface.cpp`; it asserts a non-negative field ID today) |
+| Arrow transport of a Retrieve result | `PartitionRetrieveResult` (`segcore/segment_c.cpp`): keep projection-item columns in the protobuf header like system fields; the Arrow conversion looks field metadata up in the schema |
+| Fetch by (segment, offset) for the two-phase Query | `FillRetrieveFieldsOrdered` (`retrieve_result_export_c.cpp`): per-segment fetch, merge, batch schema, size estimate |
+| Search late materialization | `FillTargetEntry(plan, SearchResult&)` (`SegmentInterface.cpp`, called from `search_result_export_c.cpp`) |
 
 `$distance` needs one more change, because the per-segment score is rewritten
 before it leaves segcore:
 
-1. `PhyRescoresNode::GetOutput` (`exec/operator/RescoresNode.cpp:133`)
+1. `PhyRescoresNode::GetOutput` (`exec/operator/RescoresNode.cpp`)
    multiplies or adds the boost score into `SearchResult::distances_` in place
-   and then calls `sort_search_result` (`exec/operator/Utils.h:198`), which
+   and then calls `sort_search_result` (`exec/operator/Utils.h`), which
    permutes `distances_`, `seg_offsets_`, and `element_indices_`. The raw
    distance is not kept.
-2. `AsyncSearch` (`segcore/segment_c.cpp:691`) multiplies every distance by -1
+2. `AsyncSearch` (`segcore/segment_c.cpp`) multiplies every distance by -1
    for metrics where smaller is better, after the plan has run. The exported
-   `$score` column (`search_result_export_c.cpp:409`) has that sign.
+   `$score` column (`search_result_export_c.cpp`) has that sign.
 
 `SearchResult` gets a second vector holding the distance as returned by the
 vector search. `PhyRescoresNode` fills it before applying the boost;
@@ -1107,15 +1107,15 @@ projection-item columns in `fields_data` under their IDs, in all three
 sub-paths (protobuf, Arrow transport, two-phase fetch), and the reduce
 operators treat them like stored fields. On the Arrow path, Go derives the
 Arrow column set as "field order minus the columns present in the header"
-(`queryutil/arrow_materialize.go:114`), so columns that segcore keeps in the
+(`queryutil/arrow_materialize.go`), so columns that segcore keeps in the
 header need no handling there.
 
 Proxy changes:
 
 | Place | Today | Change |
 |---|---|---|
-| Output selection (`queryutil/remap_op.go:96`, list built at `task_query.go:1256`) | Keeps only columns whose ID is in `filterSystemFields(OutputFieldsId)`; an ID missing from the result is skipped silently | Use the binder's final output ID list. A missing projection-item ID is an error; a missing stored-field ID keeps today's behavior |
-| `complement_fields` (`query_pipeline.go:243`) | Fills `FieldName` and `Type` from the schema by field ID | For projection-item IDs, fill them from the projection list; apply aliases after this step |
+| Output selection (`queryutil/remap_op.go`, list built at `task_query.go`) | Keeps only columns whose ID is in `filterSystemFields(OutputFieldsId)`; an ID missing from the result is skipped silently | Use the binder's final output ID list. A missing projection-item ID is an error; a missing stored-field ID keeps today's behavior |
+| `complement_fields` (`query_pipeline.go`) | Fills `FieldName` and `Type` from the schema by field ID | For projection-item IDs, fill them from the projection list; apply aliases after this step |
 | Dynamic-field key removal | None | Last step, after aliases are applied. Runs only when the request has an alias or a virtual column and returns the whole dynamic field; see below |
 
 **Dynamic-field key removal.** Input: the `$meta` JSON column and the set of
@@ -1127,22 +1127,22 @@ runs the same function in the end operator.
 
 ### Search path
 
-Current flow (QueryNode worker, `internal/querynodev2/tasks/`):
+Current flow (QueryNode worker, `internal/views/execution/`):
 
 1. Each segment result is exported as an Arrow table with `$id`, `$score`,
-   `$seg_offset` (`search_task.go:345`).
-2. The L0 function chain, if any, runs on the per-segment tables (`:357`).
+   `$seg_offset` (`view_search.go`).
+2. The L0 function chain, if any, runs on the per-segment tables.
 3. `heapMergeReduce` merges across segments. The merged table keeps `$id` and
    `$score`; the origin of each row is kept in `Sources` as
-   `(InputIdx, SegOffset, OriginalIdx)` (`heap_merge_reduce.go:54`). The L1
-   chain runs after the merge (`search_task.go:403`).
-4. `marshalReduceResult` writes `Ids` and `Scores` to `SearchResultData`;
-   `Sources` is not exported (`marshal_reduce_result.go:35`).
+   `(InputIdx, SegOffset, OriginalIdx)` (`heap_merge_reduce.go`). The L1
+   chain runs after the merge (`view_search.go`).
+4. `marshalReducedResult` writes `Ids` and `Scores` to `SearchResultData`;
+   `Sources` is not exported (`marshal_reduce_result.go`).
 5. `lateMaterializeOutputFields` uses `Sources` to read output fields from
-   segcore into `FieldsData` (`search_task_go_reduce.go:444`).
+   segcore into `FieldsData` (`search_task_go_reduce.go`).
 
 Delegator and proxy reduce copy `FieldsData` column by column without looking
-at the schema (`segments/search_reduce.go:42`,
+at the schema (`segments/search_reduce.go`,
 `proxy/dql/search_reduce_util.go`).
 
 Changes:
@@ -1154,28 +1154,30 @@ Changes:
   under its ID. `round_decimal` is applied to it as to `Scores`.
 - **Delegator / proxy reduce.** No change; the columns travel with the row.
 - **Proxy rerank and hybrid assemble without requery.** No change.
-  `PickFieldData` (`search_pipeline.go:1577`) and `hybridAssembleOperator`
-  (`:1688`) re-select rows from the reduced `FieldsData` generically.
+  `PickFieldData` (`search_pipeline.go`) and `hybridAssembleOperator`
+ re-select rows from the reduced `FieldsData` generically.
   `NewFieldDataIdxComputerWithSchema` treats a column whose field ID is not in
-  the schema as a plain scalar column (`pkg/util/typeutil/schema.go:1078`).
-- **Sign.** The proxy's sign restoration (`search_reduce_util.go:810`) acts on
+  the schema as a plain scalar column (`pkg/util/typeutil/schema.go`).
+- **Sign.** The proxy's sign restoration (`search_reduce_util.go`) acts on
   `Scores` only. `$distance` leaves segcore in its natural direction and is
   not restored.
-- **Proxy requery pipelines.** Requery replaces `FieldsData` with the result of
-  a second Query by primary key (`search_pipeline.go:1375`). `$seg_id` and
-  `$seg_offset` follow the stored scalar output fields: a request with a
-  requery lists them in the output fields of that Query and leaves them out
-  of the Search plan, so they are computed for the final rows only and do
-  not pass through the three reduces; a request without a requery (the
-  default policy requeries only for vector and TEXT output fields) carries
-  them with the Search rows. The requery runs on the query view of the
-  Search with the same timestamps, so it sees the same segments; a row it
-  cannot find fails with the existing inconsistent-requery error, which
-  retries the Search. The requery returns one column per virtual column
-  under its own request-local IDs; the requery operator re-labels them with
-  the IDs of the Search's items before the fields enter the rest of the
-  pipeline. A requery with projection items stays off the Materialize path,
-  which carries schema fields only.
+- **Stored fields read after the reduce.** A Search that returns stored
+  fields which did not travel with the Search rows reads them after the
+  proxy reduce. The QueryNodes return, with every hit, the segment and the
+  row offset it came from (`SearchHitLocations`,
+  [#56683](https://github.com/milvus-io/milvus/pull/56683),
+  [#56685](https://github.com/milvus-io/milvus/pull/56685)), and the proxy
+  reads the fields of the final rows at those locations. `$seg_id` and
+  `$seg_offset` of such a request are these locations: the proxy builds the
+  two columns from the locations of the final rows, one column per item
+  under the item's ID, and the Search plan does not carry them. So they are
+  produced for the final rows only, do not pass through the three reduces,
+  and cost no read of the segments. A request that reads nothing after the
+  reduce (by default only vector and TEXT output fields are read there)
+  carries them with the Search rows. Where the primary-key requery still
+  runs (a Search without hit locations), the two columns are listed in the
+  output fields of that Query, and the requery operator re-labels them with
+  the IDs of the Search's items.
 - **`$distance` without a column.** When nothing between the vector search
   and the result rewrites the scores (no rerank, no Boost scorer in the plan,
   no score-writing function chain, no aggregation), the final `Scores` are
@@ -1191,22 +1193,22 @@ Changes:
   pipeline starts after candidate reduction, so the reduced result is
   recorded before the pipeline runs.
 - **Search with ORDER BY** (`searchWithOrderByPipe`,
-  `search_pipeline.go:3619`). The pipeline always requeries and then reorders
-  every `FieldsData` column generically (`reorderResults`, `:2573`), so
-  `$seg_id` and `$seg_offset` arrive with the requery fields and are
-  reordered with them. The node reorders `Scores` with the rows, and
+  `search_pipeline.go`). The pipeline always reads the stored fields
+  after the reduce and then reorders every `FieldsData` column generically
+  (`reorderResults`), so `$seg_id` and `$seg_offset` arrive with
+  those fields and are reordered with them. The node reorders `Scores` with the rows, and
   `order_by` cannot be combined with a rerank or a function chain, so
   `$distance` is taken from the final `Scores` here as well.
 - **Search iterator.** An iterator request is an ordinary Search whose
   `QueryInfo` carries iterator state; the proxy derives the continuation bound
-  from the final result (`task_search.go:1736`). It uses the same worker path
+  from the final result (`task_search.go`). It uses the same worker path
   and pipelines. Iterator with function rerank is already rejected
-  (`task_search.go:1113`), so `$distance` equals `$score` there.
+  (`task_search.go`), so `$distance` equals `$score` there.
 - **Search aggregation.** The aggregation pipeline does not run the end
   operator and serializes hit fields through a field-ID-to-schema-name map
-  (`search_pipeline.go:914`). Virtual columns are rejected for aggregation
+  (`search_pipeline.go`). Virtual columns are rejected for aggregation
   requests, consistent with the availability table.
-- **Proxy end operator** (`search_pipeline.go:1862`). Today it names columns
+- **Proxy end operator** (`search_pipeline.go`). Today it names columns
   from the schema by field ID and drops every column not in the output list.
   It becomes the place where the projection list is completed:
   1. Evaluate the proxy-stage items: `$score` from the final `Scores`; the
@@ -1259,7 +1261,7 @@ it, but no writer was found in this repository. This design does not use it.
   returns no virtual columns. Two checks make the request fail instead of
   returning rows with a column missing: the reduce input validation requires
   every input to have the same columns in the same positions
-  (`queryutil/helpers.go:118`), which catches a mix of old and new nodes; and
+  (`queryutil/helpers.go`), which catches a mix of old and new nodes; and
   the proxy's presence check on projection-item IDs catches the case where
   every node is old.
 - **Old proxy, new SDK.** `$seg_id` is not a valid identifier for the old
@@ -1271,7 +1273,7 @@ it, but no writer was found in this repository. This design does not use it.
 - **Server-returned output name list.** `QueryResults.output_fields` and
   `SearchResultData.output_fields` must list the final output names (aliases
   applied, virtual columns included). Search sets it from the user's raw list
-  today (`internal/proxy/dql/task_search.go:1703`). pymilvus, the Java SDK, and
+  today (`internal/proxy/dql/task_search.go`). pymilvus, the Java SDK, and
   the REST gateway all treat a listed name that has no matching column as a
   dynamic-field key.
 - **SDKs and REST** (decoding of a column that is not in the collection
@@ -1279,13 +1281,13 @@ it, but no writer was found in this repository. This design does not use it.
 
   | Client | Checked at | Behavior | Change needed |
   |---|---|---|---|
-  | pymilvus | `1988124c` (2026-11-11) | Query rows keyed by `FieldData.field_name`, decoded by `FieldData.type` (`grpc_handler.py:2428`); Search entities likewise (`search_result.py:79`). `output_fields` strings passed through. | None expected |
-  | Java SDK | `fa1c32d3` (2026-11-06) | Search rows built by iterating the server's `output_fields` and matching `FieldData.fieldName` (`SearchResultsWrapper.java:222`); Query rows by field name. | None expected |
-  | REST gateway | baseline | Rows keyed by `FieldData.FieldName`, typed by `FieldData.Type`; schema used only to find the primary-key name (`internal/distributed/proxy/httpserver/utils.go:4451`). | None expected |
-  | Go SDK (`client/`) | baseline | Columns are built by name and type, but the *request* strings minus schema field names are treated as dynamic keys, and a returned column removes only an entry equal to its own name (`client/milvusclient/read.go:212`, `:271`). `"$seg_id"` works; `"title AS t"` leaves `title AS t` unresolved and fails with "extra output fields" when the result has no dynamic column. | Yes: resolve against the server's `output_fields` or parse the alias |
-  | Node SDK | `d3fc4c8` (2026-11-17) | Rows are flat: built-in `score` first, then one key per name in the server's `results.output_fields` (falling back to the `fields_data` names when that list is empty); a name with no matching column is read from the dynamic column (`milvus/utils/Search.ts:624`, `:655`, `:673`). | None expected |
-  | Rust SDK | `90336e5` (2026-11-17) | Columnar: each `FieldData` becomes a `FieldColumn` named by `field_name` and typed by `type`, with no schema lookup (`src/v1/data.rs:68`, `src/v1/query.rs:1537`). | None expected |
-  | C# SDK | `2c89871` (2026-11-17) | Columns keyed by `FieldData.FieldName`; row form writes one key per output column, then `"score"` only "when no output field is literally named \"score\"" (`SingleResult.cs:129`-`:138`). | None expected |
+  | pymilvus | `1988124c` (2026-11-11) | Query rows keyed by `FieldData.field_name`, decoded by `FieldData.type` (`grpc_handler.py`); Search entities likewise (`search_result.py`). `output_fields` strings passed through. | None expected |
+  | Java SDK | `fa1c32d3` (2026-11-06) | Search rows built by iterating the server's `output_fields` and matching `FieldData.fieldName` (`SearchResultsWrapper.java`); Query rows by field name. | None expected |
+  | REST gateway | baseline | Rows keyed by `FieldData.FieldName`, typed by `FieldData.Type`; schema used only to find the primary-key name (`internal/distributed/proxy/httpserver/utils.go`). | None expected |
+  | Go SDK (`client/`) | baseline | Columns are built by name and type, but the *request* strings minus schema field names are treated as dynamic keys, and a returned column removes only an entry equal to its own name (`client/milvusclient/read.go`). `"$seg_id"` works; `"title AS t"` leaves `title AS t` unresolved and fails with "extra output fields" when the result has no dynamic column. | Yes: resolve against the server's `output_fields` or parse the alias |
+  | Node SDK | `d3fc4c8` (2026-11-17) | Rows are flat: built-in `score` first, then one key per name in the server's `results.output_fields` (falling back to the `fields_data` names when that list is empty); a name with no matching column is read from the dynamic column (`milvus/utils/Search.ts`). | None expected |
+  | Rust SDK | `90336e5` (2026-11-17) | Columnar: each `FieldData` becomes a `FieldColumn` named by `field_name` and typed by `type`, with no schema lookup (`src/v1/data.rs`, `src/v1/query.rs`). | None expected |
+  | C# SDK | `2c89871` (2026-11-17) | Columns keyed by `FieldData.FieldName`; row form writes one key per output column, then `"score"` only "when no output field is literally named \"score\"" (`SingleResult.cs`). | None expected |
 
 - **REST Search rows are flat.** The gateway writes the primary key, `distance`,
   and every output column into one map; the built-in `distance` is written
@@ -1302,10 +1304,10 @@ it, but no writer was found in this repository. This design does not use it.
   requests: element offsets"), and the column is returned intact. The same
   holds for the two SDK row formats that are flat and
   write the built-in `score` before the output columns: Java V1
-  `getRowRecords` (`SearchResultsWrapper.java:114`) and the Node SDK
-  (`milvus/utils/Search.ts:655`). The C# row form resolves the same collision
+  `getRowRecords` (`SearchResultsWrapper.java`) and the Node SDK
+  (`milvus/utils/Search.ts`). The C# row form resolves the same collision
   the other way: an output column named `score` is kept and the built-in
-  value is not written (`SingleResult.cs:136`).
+  value is not written (`SingleResult.cs`).
 - **REST writes no `distance` key when a similarity virtual column is
   named.** The rules above close the collision for aliases, but one case has
   no way out: a dynamic-field key named `distance`. A dynamic key cannot be
@@ -1321,16 +1323,16 @@ it, but no writer was found in this repository. This design does not use it.
   in the same request. The change is in the REST gateway. The handler uses
   the entry the proxy parses `output_fields` items with to find these
   projection items, and passes `nil` for `scores` when there is one; the key
-  is written only when `scores` is non-nil (`utils.go:4728`). Three call
-  sites: `handler_v1.go:1036`, `handler_v2.go:2491`, `:2691`. `scores` in the
+  is written only when `scores` is non-nil (`utils.go`). Three call
+  sites: `handler_v1.go`, `handler_v2.go`. `scores` in the
   gRPC response is unchanged, so SDKs are unaffected. The Node SDK does not
   need the rule: it writes the built-in `score` first and the output columns
-  after it (`milvus/utils/Search.ts:701`, `:720`, `075cc30`), so a user
+  after it (`milvus/utils/Search.ts`, `075cc30`), so a user
   column of that name replaces the built-in value, and with `$score` named
   the built-in value is under `$score`; both values are returned.
 - **REST Query rows have no `distance` key.** Both Query handlers pass `nil`
-  for `scores` (`handler_v2.go:1668`, `:1745`; `handler_v1.go:557`, `:637`),
-  and the key is written only when `scores` is non-nil (`utils.go:4728`). The
+  for `scores` (`handler_v2.go`; `handler_v1.go`),
+  and the key is written only when `scores` is non-nil (`utils.go`). The
   restriction on the aliases `distance` and `score` therefore applies to
   Search only.
 
@@ -1370,7 +1372,8 @@ it, but no writer was found in this repository. This design does not use it.
 4. segcore: projection-item branch at the Retrieve output points; Query
    `$seg_id` / `$seg_offset`.
 5. segcore: Search late materialization branch; Search `$seg_id` /
-   `$seg_offset`, from the requery when the request has one.
+   `$seg_offset`, from the hit locations when the request reads stored
+   fields after the reduce.
 6. segcore: raw-distance vector and export; Search `$distance`;
    `$distance AS distance`.
 7. Hybrid search `$score(x)`, `$distance(x)`, `$rank(x)`.
@@ -1429,7 +1432,8 @@ were run on #56698 as unit tests and end-to-end cases.
   `distance` / `score` in Search: the three allowed forms accepted, every
   other form rejected; both accepted in Query; alias equal to the primary-key
   name rejected in Search; case
-  sensitivity; `order_by` on an alias of a stored field; `*` excludes virtual
+  sensitivity; `order_by` on an alias of a stored field, and in a grouped
+  Query on an alias of an aggregate; `*` excludes virtual
   columns.
 - **Projection list.** IDs follow `output_fields` order; the same virtual
   column under two aliases returns two columns; virtual columns before,
