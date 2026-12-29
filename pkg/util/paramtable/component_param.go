@@ -5563,7 +5563,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 	p.LoadCPUQoS = ParamItem{
 		Forbidden:    true,
 		Key:          "queryNode.segcore.load.cpuQoS",
-		Version:      "3.0.1",
+		Version:      "3.0.9",
 		DefaultValue: "off",
 		Export:       false,
 		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers. The MILVUS_LOAD_ executor is excluded. Choose off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Requires delegation and a restart. With a finite loadTransientBudgetBytes, urgent reads may wait for background tasks to release memory, especially under cpu.idle. Use cpu.weight for sustained contention.",
