@@ -1911,13 +1911,35 @@ func TestRunAnalyzer(t *testing.T) {
 	})
 
 	p.UpdateStateCode(commonpb.StateCode_Healthy)
+	t.Run("reject invalid UTF-8 before dispatch", func(t *testing.T) {
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		p.mixCoord = mixCoord
+		for _, req := range []*milvuspb.RunAnalyzerRequest{
+			{AnalyzerParams: `{"type":"chinese"}`},
+			{CollectionName: "test_collection", FieldName: "test_text"},
+		} {
+			req.Placeholder = [][]byte{[]byte("valid"), {0xff}}
+			resp, err := p.RunAnalyzer(ctx, req)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+			require.Contains(t, resp.GetStatus().GetReason(), "placeholder[1]")
+			require.Equal(t, "true", resp.GetStatus().GetExtraInfo()[merr.InputErrorFlagKey])
+			require.False(t, resp.GetStatus().GetRetriable())
+			require.Empty(t, resp.GetResults())
+		}
+		mixCoord.AssertNumberOfCalls(t, "RunAnalyzer", 0)
+	})
+
 	t.Run("run analyzer with mixcoord success", func(t *testing.T) {
 		mockMixcoord := mocks.NewMockMixCoordClient(t)
 		p.mixCoord = mockMixcoord
-		mockMixcoord.EXPECT().RunAnalyzer(mock.Anything, mock.Anything, mock.Anything).Return(&milvuspb.RunAnalyzerResponse{Status: merr.Status(nil)}, nil)
+		texts := [][]byte{[]byte("test doc"), []byte("中文分词"), {}}
+		mockMixcoord.EXPECT().RunAnalyzer(mock.Anything, mock.Anything).Run(func(_ context.Context, req *querypb.RunAnalyzerRequest, _ ...grpc.CallOption) {
+			require.Equal(t, texts, req.GetPlaceholder())
+		}).Return(&milvuspb.RunAnalyzerResponse{Status: merr.Success()}, nil).Once()
 
 		resp, err := p.RunAnalyzer(context.Background(), &milvuspb.RunAnalyzerRequest{
-			Placeholder: [][]byte{[]byte("test doc")},
+			Placeholder: texts,
 		})
 
 		require.NoError(t, err)
