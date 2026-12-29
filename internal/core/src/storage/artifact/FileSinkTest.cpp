@@ -17,7 +17,9 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <fstream>
 #include <filesystem>
 #include <iterator>
@@ -25,6 +27,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -33,7 +36,11 @@
 #include "common/Common.h"
 #include "common/Slice.h"
 #include "storage/ChunkManager.h"
+#include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
+#include "folly/coro/WithCancellation.h"
 #include "storage/FileManager.h"
+#include "storage/FileWriter.h"
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/RemoteOutputStream.h"
 #include "storage/Types.h"
@@ -241,6 +248,69 @@ class V1BorrowedFileTest : public ::testing::Test {
     std::shared_ptr<LocalDirectory> root_;
     std::unique_ptr<FileManagerContext> context_;
 };
+
+TEST_F(V1BorrowedFileTest, CancelledStagingPreservesExistingFile) {
+    const std::string payload(256 * 1024, 'x');
+    V1DiskSink sink(*context_);
+    sink.WriteEntry("payload", payload.data(), payload.size());
+    const auto stats = sink.Finish();
+    std::vector<std::string> paths;
+    paths.reserve(stats.Files().size());
+    for (const auto& file : stats.Files()) paths.push_back(file.file_name);
+    V1RemoteSource source(*context_,
+                          std::move(paths),
+                          {},
+                          ArtifactStorageNamespace::Index,
+                          V1SourceLayout::MemoryEntries);
+    const auto dir = root_->Path() + "/staging";
+    std::filesystem::create_directories(dir);
+    const auto target = dir + "/original";
+    std::ofstream(target) << "keep";
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    const auto mode = FileWriter::GetMode();
+    const auto capacity = FileWriter::GetBufferSize();
+    auto restore =
+        folly::makeGuard([&] { FileWriter::Configure(mode, capacity); });
+    for (auto bytes : {payload.size() / 2, payload.size()}) {
+        FileWriter::Configure(FileWriter::WriteMode::BUFFERED, bytes);
+        limiter.Configure(100000, 40960, 40960, 1, 1, 1);
+        folly::CancellationSource cancel;
+        auto load = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(),
+                source.ReadEntryToLocalFileAsync("payload", target, false)));
+        });
+        auto reset = folly::makeGuard([&] {
+            cancel.requestCancellation();
+            limiter.Configure(100000, 40960, 40960, -1, -1, -1);
+        });
+        const auto staging_started = [&] {
+            for (const auto& file : std::filesystem::directory_iterator(dir))
+                if (file.path() != target && file.file_size() != 0)
+                    return true;
+            return false;
+        };
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!staging_started() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_TRUE(staging_started());
+        cancel.requestCancellation();
+        ASSERT_EQ(load.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        try {
+            load.get();
+            FAIL() << "expected cancellation during staging";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
+        EXPECT_FALSE(staging_started());
+        std::ifstream file(target);
+        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}),
+                  "keep");
+    }
+}
 
 TEST_F(V1BorrowedFileTest, SameFilesystemLinksAndPreservesBorrowedSource) {
     FileSliceSizeGuard slice_size(3);
