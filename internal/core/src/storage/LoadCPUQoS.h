@@ -33,7 +33,8 @@ enum class SetupStage {
     BeforeChanges,
     ChangingHierarchy,
     StartingProbe,
-    InChild
+    InChild,
+    RetryRemoval
 };
 using ProbeGate = std::function<void(SetupStage)>;
 bool
