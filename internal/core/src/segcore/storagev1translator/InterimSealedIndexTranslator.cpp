@@ -123,6 +123,7 @@ InterimSealedIndexTranslator::get_cells(
         ctx, segment_id_, "InterimSealedIndexTranslator::get_cells()");
 
     std::unique_ptr<index::VectorIndex> vec_index = nullptr;
+    vec_data_->Prepare(ctx);
     auto num_chunk = vec_data_->num_chunks();
     if (vec_data_->IsNullable()) {
         vec_data_->BuildValidRowIds(ctx);

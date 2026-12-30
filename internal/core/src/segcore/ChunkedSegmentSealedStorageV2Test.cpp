@@ -1001,6 +1001,14 @@ TEST_P(TestLazyManifest, LazyManifestNullableVectorMaterializesOnRetrieve) {
     ASSERT_TRUE(proxy->IsLazy());
     ASSERT_FALSE(proxy->IsMaterialized());
 
+    // A cancelled prefetch must not open the lazy column to count its chunks.
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    OpContext cancelled(cancel.getToken());
+    cancelled.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    EXPECT_THROW(segment_impl->prefetch_chunks(&cancelled, vec), SegcoreError);
+    EXPECT_FALSE(proxy->IsMaterialized());
+
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
     plan->plan_node_->plannodes_ = milvus::test::CreateRetrievePlanByExpr(

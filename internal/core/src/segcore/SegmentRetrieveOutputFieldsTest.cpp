@@ -122,6 +122,48 @@ class InstrumentedRetrieveSegment : public SegmentGrowingImpl {
         before_system_fetch;
 };
 
+TEST(RetrieveOutputFields, MissingStructChildKeepsSiblingReadContext) {
+    const FieldId pk(100), source(101), added(102);
+    auto schema = std::make_shared<Schema>();
+    schema->AddField(FieldName("pk"), pk, DataType::INT64, false, std::nullopt);
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldName("items[source]"),
+                     source,
+                     DataType::ARRAY,
+                     DataType::INT32,
+                     false,
+                     false);
+    InstrumentedRetrieveSegment segment(schema);
+    auto data = DataGen(schema, 1);
+    auto insert = *data.raw_;
+    segment.Insert(segment.PreInsert(1),
+                   1,
+                   data.row_ids_.data(),
+                   data.timestamps_.data(),
+                   &insert);
+
+    FieldMeta missing(FieldName("items[added]"),
+                      added,
+                      DataType::ARRAY,
+                      DataType::INT32,
+                      false,
+                      true,
+                      std::nullopt);
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    bool read = false;
+    segment.before_fetch = [&](FieldId id, OpContext* ctx) {
+        EXPECT_EQ(id, source);
+        EXPECT_EQ(ctx, &query);
+        read = true;
+    };
+    const int64_t offset = 0;
+    auto result = BulkSubscriptWithSnapshot(
+        &segment, nullptr, &query, added, missing, &offset, 1);
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(read);
+}
+
 class RetrieveOutputFieldsTest : public ::testing::Test {
  protected:
     void
