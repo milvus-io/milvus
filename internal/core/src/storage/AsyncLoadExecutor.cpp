@@ -138,8 +138,7 @@ InitializeQueryLoadExecutors() {
     auto query = MakeLoadPriorityExecutor(
         {query_threads, query_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
-    // The same workers run synchronous reads and Knowhere operations.
-    // Preserve sequence ordering for queued reloads, and FIFO when disabled.
+    // Preserve sequence ordering for foreground reads, and FIFO when disabled.
     auto sync = MakeLoadPriorityExecutor(
         {sync_threads, sync_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QSLOAD_"),

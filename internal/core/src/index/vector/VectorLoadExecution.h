@@ -27,9 +27,6 @@
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/vector/KnowhereEngine.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/ThreadPools.h"
-#include "storage/LoadScheduling.h"
-#include "storage/AsyncLoadExecutor.h"
 
 namespace milvus::index {
 
@@ -59,30 +56,16 @@ CreateVectorSlot(LegacyIndexSource source,
                  Load load_engine) {
     // Keep Knowhere reads on the source's pinned mode across warmup and reloads.
     options.params[ENABLE_ASYNC_LOAD] = source.use_async;
-    bool sync_warmup = cache.meta.cache_warmup_policy ==
-                       CacheWarmupPolicy::CacheWarmupPolicy_Sync;
     auto load = [source = std::move(source),
                  options = std::move(options),
-                 sync_warmup,
                  load_engine](OpContext* ctx) mutable
         -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
         folly::Executor::KeepAlive<> executor;
         if (source.use_async) {
-            // CreateCacheSlot drives synchronous warmup on its caller, which may
-            // already occupy MIDDLE. Never queue back to that pool in this case.
-            if (std::exchange(sync_warmup, false)) {
-                executor = folly::getKeepAliveToken(
-                    co_await folly::coro::co_current_executor);
-            } else if (storage::QueryLoadExecutorsEnabled() && ctx &&
-                       ctx->runtime_load_priority ==
-                           LoadSchedulingPriority::Urgent) {
-                // A priority queue cannot preempt a running background
-                // deserialization. Keep query reloads off a saturated MIDDLE.
-                executor = storage::ResolveLoadExecutor(
-                    storage::GetQuerySyncExecutor(), ctx);
-            } else {
-                executor = ThreadPools::GetMiddleLoadExecutor(ctx);
-            }
+            // The waiting pin or warmup caller drives this executor even after
+            // RunLegacyLoad switches to ASYNC_LOAD. Don't requeue to its pool.
+            executor = folly::getKeepAliveToken(
+                co_await folly::coro::co_current_executor);
         }
         auto open = [&](storage::FileSource& files,
                         const storage::LoadOptions& opts,
@@ -92,7 +75,6 @@ CreateVectorSlot(LegacyIndexSource source,
         co_return co_await RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
             source, options, open, ctx);
     };
-    // RunLegacyLoad binds ASYNC_LOAD after we capture the warmup executor.
     return cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
         std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
             std::move(cache), /*use_async=*/false, std::move(load)),
