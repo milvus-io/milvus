@@ -97,7 +97,12 @@ func (r *TermNormalizationRewriter) rewriteIn(in *expressions.SpecialFormExpress
 	for _, literal := range literals {
 		args = append(args, executionLiteral(literal))
 	}
-	var result expressions.Expression = expressions.NewSpecialFormExpression(expressions.In, args)
+	var result expressions.Expression
+	if listTemplate := firstCandidateTemplate(literals); listTemplate != "" {
+		result = expressions.NewBoundInExpression(args, listTemplate)
+	} else {
+		result = expressions.NewSpecialFormExpression(expressions.In, args)
+	}
 	if negation != nil {
 		result = expressions.NewLogicalExpression(expressions.Not, []expressions.Expression{result})
 	}
@@ -135,7 +140,7 @@ func (r *TermNormalizationRewriter) comparison(operator functionutils.OperatorTy
 		}
 		return nil, false, err
 	}
-	call, err := expressions.NewCallExpression(r.context, handle, []expressions.Expression{reference, executionLiteral(literal)})
+	call, err := expressions.NewCallExpression(r.context, handle, []expressions.Expression{reference, literal})
 	if err != nil {
 		return nil, false, err
 	}
@@ -148,6 +153,17 @@ func executionLiteral(literal *expressions.LiteralExpression) *expressions.Liter
 		return literal
 	}
 	return expressions.NewLiteralExpression(literal.Value())
+}
+
+// firstCandidateTemplate returns the first non-empty candidate template name,
+// which identifies the whole-list binding of an imported IN.
+func firstCandidateTemplate(literals []*expressions.LiteralExpression) string {
+	for _, literal := range literals {
+		if name := literal.TemplateVariableName(); name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 // For JSON scalars, != preserves the behavior of NOT IN [a] on missing paths,
