@@ -34,9 +34,14 @@ func helper(name string, cols ...ColumnRef) *Expr {
 	return e
 }
 
-// NumCombine defaults to sum. Set mode and weights with WithParam.
-func NumCombine(cols ...ColumnRef) *Expr {
-	return helper("num_combine", cols...).WithParam("mode", "sum")
+// NumCombine combines column references (Col) and finite signed integer or
+// floating-point literals (int, int8, int16, int32, int64, float32, float64).
+// The default mode is sum. The first mode skips NULLs by default, while
+// other modes propagate NULLs unless null_policy is set.
+func NumCombine(args ...any) *Expr {
+	e := NewExpr("num_combine", args...)
+	e.helper = true
+	return e.WithParam("mode", "sum")
 }
 
 // BoostScore produces an L0 boost score with no public column arguments.
@@ -93,7 +98,91 @@ func oneOf(v any, values ...string) bool {
 	return false
 }
 
+func finiteNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float32:
+		f := float64(n)
+		return f, !math.IsNaN(f) && !math.IsInf(f, 0)
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	default:
+		return 0, false
+	}
+}
+
+func (e *Expr) validateNumCombine() error {
+	hasColumn := false
+	for _, arg := range e.Args {
+		if col, ok := arg.(ColumnRef); ok && col.Name != "" {
+			hasColumn = true
+		} else if _, ok := finiteNumber(arg); !ok {
+			return fmt.Errorf("num_combine: arguments must be non-empty columns or finite numbers")
+		}
+	}
+	if !hasColumn {
+		return fmt.Errorf("num_combine: requires at least one column")
+	}
+	lo, hasMin := e.Params["min_value"]
+	hi, hasMax := e.Params["max_value"]
+	if len(e.Args) < 2 && !hasMin && !hasMax {
+		return fmt.Errorf("num_combine: requires at least two arguments without a clamp")
+	}
+	minValue, minOK := finiteNumber(lo)
+	maxValue, maxOK := finiteNumber(hi)
+	if (hasMin && !minOK) || (hasMax && !maxOK) {
+		return fmt.Errorf("num_combine: min_value and max_value must be finite numbers")
+	}
+	if hasMin && hasMax && minValue > maxValue {
+		return fmt.Errorf("num_combine: min_value must not exceed max_value")
+	}
+	if policy, ok := e.Params["null_policy"]; ok && !oneOf(policy, "propagate", "as_zero", "skip") {
+		return fmt.Errorf("num_combine: unsupported null_policy")
+	}
+
+	mode := e.Params["mode"]
+	weights, has := e.Params["weights"]
+	if oneOf(mode, "sum", "multiply", "max", "min", "avg", "first") {
+		if has {
+			return fmt.Errorf("num_combine: weights require weighted or weighted_avg mode")
+		}
+		return nil
+	}
+	if !oneOf(mode, "weighted", "weighted_avg") {
+		return fmt.Errorf("num_combine: unsupported mode")
+	}
+	if !has {
+		return fmt.Errorf("num_combine: %s mode requires weights", mode)
+	}
+	v := reflect.ValueOf(weights)
+	if (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) || v.Len() != len(e.Args) {
+		return fmt.Errorf("num_combine: weights must match argument count")
+	}
+	for i := 0; i < v.Len(); i++ {
+		w, ok := finiteNumber(v.Index(i).Interface())
+		if !ok {
+			return fmt.Errorf("num_combine: weights must be finite numbers")
+		}
+		if mode == "weighted_avg" && w < 0 {
+			return fmt.Errorf("num_combine: weighted_avg weights must be non-negative")
+		}
+	}
+	return nil
+}
+
 func (e *Expr) validateHelper() error {
+	if e.Name == "num_combine" {
+		return e.validateNumCombine()
+	}
 	for _, a := range e.Args {
 		c, ok := a.(ColumnRef)
 		if !ok || c.Name == "" {
@@ -102,32 +191,6 @@ func (e *Expr) validateHelper() error {
 	}
 	bad := func(s string) error { return fmt.Errorf("%s: %s", e.Name, s) }
 	switch e.Name {
-	case "num_combine":
-		if len(e.Args) < 2 {
-			return bad("requires at least two columns")
-		}
-		mode := e.Params["mode"]
-		if !oneOf(mode, "sum", "multiply", "max", "min", "avg", "weighted") {
-			return bad("unsupported mode")
-		}
-		weights, has := e.Params["weights"]
-		if mode == "weighted" && !has {
-			return bad("weighted mode requires weights")
-		}
-		if has {
-			if mode != "weighted" {
-				return bad("weights require weighted mode")
-			}
-			v := reflect.ValueOf(weights)
-			if !v.IsValid() || (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) || v.Len() != len(e.Args) {
-				return bad("weights must match column count")
-			}
-			for i := 0; i < v.Len(); i++ {
-				if !numeric(v.Index(i).Interface()) {
-					return bad("weights must be numeric")
-				}
-			}
-		}
 	case "boost_score":
 		if len(e.Args) != 0 {
 			return bad("does not accept public arguments")
