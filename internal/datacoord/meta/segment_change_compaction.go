@@ -20,10 +20,14 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -39,7 +43,7 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
 	for _, g := range m.segmentChangeGroups {
-		if g.IsTerminal() {
+		if g.IsTerminal() || g.IsClusterSnapshotPublish() {
 			continue
 		}
 		if g.VChannel != "" {
@@ -58,7 +62,9 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 // as group ID gives retries a durable identity, including empty-output tasks.
 // Inspect this identity before consulting the opt-in flag or parent health.
 func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
-	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction && task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
+	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction &&
+		task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_ClusterShuffleCompaction &&
+		task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
 		return nil, nil
 	}
 	g := m.segmentChangeGroups[task.GetPlanID()]
@@ -76,15 +82,18 @@ func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.
 		return nil, nil
 	}
 	source := model.SegmentChangeSourceMixCompaction
-	if task.GetType() == datapb.CompactionType_SortCompaction {
+	switch task.GetType() {
+	case datapb.CompactionType_SortCompaction:
 		source = model.SegmentChangeSourceSortCompaction
-	}
-	if task.GetType() == datapb.CompactionType_BumpSchemaVersionCompaction {
+	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		source = model.SegmentChangeSourceBumpSchema
+	case datapb.CompactionType_ClusteringCompaction:
+		source = model.SegmentChangeSourceClustering
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		source = model.SegmentChangeSourceClusterShuffle
 	}
 	parents := task.GetInputSegments()
-	if task.GetType() == datapb.CompactionType_ClusteringCompaction {
-		source = model.SegmentChangeSourceClustering
+	if task.GetType() == datapb.CompactionType_ClusteringCompaction && !g.HasCluster() {
 		parents = ClusteringPublicationGroup(task).SupersededSegmentIDs
 	}
 	if g.Source != source || g.SourceJobID != task.GetPlanID() || g.CollectionID != task.GetCollectionID() ||
@@ -146,16 +155,69 @@ func (m *Meta) stagedCompactionResultLocked(task *datapb.CompactionTask, result 
 // Sorting incomplete outputs remain private members of this group until their
 // sort results replace them through completeGroupSortLocked.
 func (m *Meta) canStageCompactionOutputs(task *datapb.CompactionTask, outputs []*SegmentInfo) bool {
-	return Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction
+	if task.GetType() != datapb.CompactionType_MixCompaction {
+		return false
+	}
+	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
+		return true
+	}
+	for _, out := range outputs {
+		if clusterutil.HasClusterOwnership(out) {
+			return true
+		}
+	}
+	if m != nil && m.Segments != nil {
+		for _, inID := range task.GetInputSegments() {
+			if clusterutil.HasClusterOwnership(m.Segments.GetSegment(inID)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo) error {
+func buildClusterDeltaState(scope *clusteringpb.ClusterScope, baseSnapshotVer int64, result *datapb.CompactionPlanResult) *model.ClusterChangeState {
+	if scope == nil || result == nil {
+		return nil
+	}
+	if result.GetClusterDeltaLogId() <= 0 && len(result.GetGroupRowDeltas()) == 0 && result.GetChangedRows() <= 0 {
+		return nil
+	}
+	out := &model.ClusterChangeState{
+		ClusterScope:        proto.Clone(scope).(*clusteringpb.ClusterScope),
+		BaseSnapshotVersion: baseSnapshotVer,
+		DeltaLogID:          result.GetClusterDeltaLogId(),
+		ChangedRows:         result.GetChangedRows(),
+	}
+	if len(result.GetGroupRowDeltas()) > 0 {
+		out.GroupRowDeltas = make(map[int64]int64, len(result.GetGroupRowDeltas()))
+		for k, v := range result.GetGroupRowDeltas() {
+			if k > 0 && v != 0 {
+				out.GroupRowDeltas[k] = v
+			}
+		}
+	}
+	return out
+}
+
+func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo, deltaState *model.ClusterChangeState) error {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
+	partID := task.GetPartitionID()
+	vchannel := task.GetChannel()
+	if len(outputs) > 0 && outputs[0] != nil {
+		if partID <= 0 {
+			partID = outputs[0].GetPartitionID()
+		}
+		if vchannel == "" {
+			vchannel = outputs[0].GetInsertChannel()
+		}
+	}
 	g := &model.SegmentChangeGroup{
 		GroupID: task.GetPlanID(), SourceJobID: task.GetPlanID(), Source: model.SegmentChangeSourceMixCompaction,
-		CollectionID: task.GetCollectionID(), PartitionID: task.GetPartitionID(),
+		CollectionID: task.GetCollectionID(), PartitionID: partID, VChannel: vchannel,
 		State: model.SegmentChangeStateStaged, SupersededSegmentIDs: append([]int64(nil), task.GetInputSegments()...),
+		Cluster:  deltaState.Clone(),
 		CreateTS: time.Now().Unix(),
 	}
 	if task.GetType() == datapb.CompactionType_SortCompaction {
@@ -184,12 +246,13 @@ func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.Co
 	return nil
 }
 
-// Only unsorted STAGED members may enter a sort task. Other compactions still
-// exclude both unpublished outputs and superseded parents.
+// Only non-cluster unsorted STAGED members may enter a sort task. Cluster L2
+// segments build STL_SORT PK lookup indexes instead of running private SortCompaction.
 func (m *Meta) canSortGroupMemberLocked(id int64) bool {
 	g := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
 	seg := m.Segments.GetSegment(id)
-	return g != nil && g.State == model.SegmentChangeStateStaged && seg != nil && IsFlushState(seg.GetState()) &&
+	return g != nil && !g.HasCluster() && g.State == model.SegmentChangeStateStaged &&
+		seg != nil && !clusterutil.HasClusterOwnership(seg) && IsFlushState(seg.GetState()) &&
 		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !isEmptySegmentChangeOutput(seg)
 }
 
@@ -210,9 +273,10 @@ func (m *Meta) ReserveGroupSort(task *datapb.CompactionTask) bool {
 		return false
 	}
 	id := task.GetInputSegments()[0]
-	defer m.LockSegments(id)()
-	m.groupMu.RLock()
-	defer m.groupMu.RUnlock()
+	dest := task.GetPreAllocatedSegmentIDs().GetBegin()
+	defer m.LockSegments(id, dest)()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	seg := m.Segments.GetSegment(id)
 	if !m.canSortGroupMemberLocked(id) || seg.IsCompacting || seg.GetCollectionID() != task.GetCollectionID() {
 		return false

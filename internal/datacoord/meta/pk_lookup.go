@@ -19,6 +19,7 @@ package meta
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 )
 
@@ -36,11 +37,27 @@ func NewPKLookupPolicy(collection *CollectionInfo) PKLookupPolicy {
 	return PKLookupPolicyForSchema(collection.Schema)
 }
 
+func hasSchemaClusteringKey(schema *schemapb.CollectionSchema) bool {
+	for _, f := range schema.GetFields() {
+		if f.GetIsClusteringKey() {
+			return true
+		}
+	}
+	return false
+}
+
 // PKLookupPolicyForSchema uses the same eligibility for planning, scheduling
 // and publication. In particular a namespace requires physical ordering.
+// Cluster Index collections always enable STL_SORT PK lookup (even if the global
+// policy is set to "sorted") because ClusterShuffle outputs omit physical sorting.
 func PKLookupPolicyForSchema(schema *schemapb.CollectionSchema) PKLookupPolicy {
 	mode := resolvePKReadyPolicy()
 	if mode != pkReadyPolicyEither && mode != pkReadyPolicyPkIndexed {
+		if mode == pkReadyPolicySorted && Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() && hasSchemaClusteringKey(schema) {
+			if id := indexparams.PKLookupFieldID(schema); id != 0 {
+				return PKLookupPolicy{FieldID: id, mode: pkReadyPolicyEither}
+			}
+		}
 		return PKLookupPolicy{mode: mode}
 	}
 	id := indexparams.PKLookupFieldID(schema)
@@ -50,9 +67,10 @@ func PKLookupPolicyForSchema(schema *schemapb.CollectionSchema) PKLookupPolicy {
 	return PKLookupPolicy{FieldID: id, mode: mode}
 }
 
-// Builds includes staged mix outputs. A pre-upgrade invisible flush must finish
-// its original replacement, since only sort compaction can make it visible.
-// Import and clustering intermediates retain their own publication protocols.
+// Builds includes visible L1/L2 segments and staged compaction outputs. A
+// pre-upgrade invisible flush must finish its original replacement, since only
+// sort compaction can make it visible. Import and legacy clustering
+// intermediates retain their own publication protocols.
 func (p PKLookupPolicy) Builds(segment *SegmentInfo) bool {
 	if p.FieldID == 0 || segment.GetNumOfRows() <= 0 || segment.GetIsImporting() || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
@@ -60,13 +78,22 @@ func (p PKLookupPolicy) Builds(segment *SegmentInfo) bool {
 	if segment.GetIsSorted() || segment.GetIsSortedByNamespace() {
 		return p.mode == pkReadyPolicyPkIndexed
 	}
-	return segment.GetLevel() == datapb.SegmentLevel_L1 &&
-		(!segment.GetIsInvisible() || (segment.GetCreatedByCompaction() && len(segment.GetCompactionFrom()) > 0))
+	if !segment.GetIsInvisible() {
+		return true
+	}
+	if !segment.GetCreatedByCompaction() || len(segment.GetCompactionFrom()) == 0 {
+		return false
+	}
+	return segment.GetLevel() != datapb.SegmentLevel_L2 || clusterutil.HasClusterOwnership(segment)
 }
 
-// AllowsSort leaves eligibility checks to the sort scheduler. Under either,
-// a retained failed lookup allows the scheduler to replace the segment.
+// AllowsSort leaves eligibility checks to the sort scheduler. Cluster-owned
+// segments preserve input sort order when physical sorting is required and
+// abort-rollback on terminal PK lookup failure rather than running SortCompaction.
 func (p PKLookupPolicy) AllowsSort(segment *SegmentInfo, catalog SegmentIndexCatalog) bool {
+	if clusterutil.HasClusterOwnership(segment) {
+		return false
+	}
 	if !p.Builds(segment) {
 		return true
 	}

@@ -49,6 +49,19 @@ func (m *dataViewManager) collectionStates() []*collectionState {
 	return slices.Collect(maps.Values(m.states))
 }
 
+func (m *dataViewManager) allRetainedStates() []*collectionState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	states := make([]*collectionState, 0, len(m.states)+len(m.detached))
+	for _, state := range m.states {
+		states = append(states, state)
+	}
+	for state := range m.detached {
+		states = append(states, state)
+	}
+	return states
+}
+
 // Snapshot only immutable map references. Never call into SegmentMeta with
 // state.mu held. Even temporary tombstones can become acquirable on a failed drop.
 func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
@@ -58,6 +71,9 @@ func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
 	defer state.mu.Unlock()
 	versions := make([]map[int64]int64, 0, len(state.versions))
 	for _, entry := range state.versions {
+		if state.dropped && entry.refs.count == 0 {
+			continue
+		}
 		versions = append(versions, entry.manifestVersions)
 	}
 	return versions, true
@@ -67,7 +83,7 @@ func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
 // not be sampled. Unknown owners must be retained if any collection was busy.
 func (m *dataViewManager) ReferencedSegmentsNonBlocking() (segments, busyCollections map[int64]struct{}) {
 	segments, busyCollections = make(map[int64]struct{}), make(map[int64]struct{})
-	for _, state := range m.collectionStates() {
+	for _, state := range m.allRetainedStates() {
 		versions, ok := state.retainedManifests()
 		if !ok {
 			busyCollections[state.id] = struct{}{}

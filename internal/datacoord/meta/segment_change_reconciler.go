@@ -119,6 +119,17 @@ func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager data
 }
 
 func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator) error {
+	if g.IsClusterSnapshotPublish() {
+		if g.Cluster == nil || !m.ClusterScopeLive(g.Cluster.Scope()) {
+			return m.AbortProducerChange(ctx, g, "cluster scope dropped")
+		}
+		// Empty-member snapshot publications have no Phase-1 segment writes and require a
+		// recovered DataViewManager for atomic CAS + ledger publication; defer to inspector.
+		return nil
+	}
+	if g.HasCluster() && !m.ClusterScopeLive(g.Cluster.Scope()) {
+		return m.AbortProducerChange(ctx, g, "cluster scope dropped")
+	}
 	visible, incomplete, allEmpty := false, false, true
 	commitTS := g.CommitTS
 	var registrationOps []UpdateOperator
@@ -181,12 +192,24 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 	if visible && g.AwaitCommitFence && g.CommitTS == 0 {
 		return merr.WrapErrDataIntegrityMsg("import group %d became visible before its WAL commit fence", g.GroupID)
 	}
+	started := visible
+	if g.HasCluster() {
+		for _, id := range g.SupersededSegmentIDs {
+			p := m.GetSegment(ctx, id)
+			if p != nil && p.GetState() == commonpb.SegmentState_Dropped && p.GetCompacted() {
+				started = true
+			}
+		}
+		if !started && !incomplete {
+			return nil
+		}
+	}
 	emptyPublishAllowed := !g.AwaitCommitFence || g.CommitTS != 0
 	if g.PreviousGroupID != 0 {
 		previous := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.PreviousGroupID)
 		emptyPublishAllowed = emptyPublishAllowed && previous != nil && previous.State == model.SegmentChangeStateCommitted
 	}
-	if visible || (allEmpty && g.State == model.SegmentChangeStateReady && emptyPublishAllowed) {
+	if started || (allEmpty && g.State == model.SegmentChangeStateReady && emptyPublishAllowed) {
 		if incomplete || g.State != model.SegmentChangeStateReady {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d has visible members without a recoverable READY publish", g.GroupID)
 		}

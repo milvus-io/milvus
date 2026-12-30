@@ -18,6 +18,7 @@ package txn
 
 import (
 	"context"
+	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -201,40 +202,63 @@ func flushNonCommitOps(ctx context.Context, txn kv.TxnKV, limit int, ops []op) e
 	return nil
 }
 
+func isTxnMessageTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "request is too large") ||
+		strings.Contains(msg, "trying to send message larger than max")
+}
+
+func flushChunk(ctx context.Context, txn kv.TxnKV, kind opKind, chunk []op) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	var err error
+	switch kind {
+	case opPut:
+		kvs := make(map[string]string, len(chunk))
+		for _, o := range chunk {
+			kvs[o.key] = o.value
+		}
+		err = txn.MultiSave(ctx, kvs)
+	case opDel:
+		keys := make([]string, 0, len(chunk))
+		for _, o := range chunk {
+			keys = append(keys, o.key)
+		}
+		err = txn.MultiSaveAndRemove(ctx, nil, keys)
+	case opDelPrefix:
+		prefixes := make([]string, 0, len(chunk))
+		for _, o := range chunk {
+			prefixes = append(prefixes, o.key)
+		}
+		err = txn.MultiSaveAndRemoveWithPrefix(ctx, nil, prefixes)
+	}
+	if err != nil && len(chunk) > 1 && isTxnMessageTooLarge(err) {
+		mid := len(chunk) / 2
+		if leftErr := flushChunk(ctx, txn, kind, chunk[:mid]); leftErr != nil {
+			return leftErr
+		}
+		return flushChunk(ctx, txn, kind, chunk[mid:])
+	}
+	return err
+}
+
 // flushRun flushes a single run of same-kind ops in contiguous chunks of up
 // to limit entries, in the run's recorded (index) order. Chunking the slice
 // directly - rather than routing through a map-based helper - is what
 // preserves within-run cross-batch ordering: chunk k always lands before
-// chunk k+1.
+// chunk k+1. If a non-atomic chunk exceeds the backend's gRPC/request byte
+// ceiling (e.g. >2 MiB in etcd), flushChunk adaptively halves it in order.
 func flushRun(ctx context.Context, txn kv.TxnKV, limit int, kind opKind, run []op) error {
 	for i := 0; i < len(run); i += limit {
 		end := i + limit
 		if end > len(run) {
 			end = len(run)
 		}
-		chunk := run[i:end]
-		var err error
-		switch kind {
-		case opPut:
-			kvs := make(map[string]string, len(chunk))
-			for _, o := range chunk {
-				kvs[o.key] = o.value
-			}
-			err = txn.MultiSave(ctx, kvs)
-		case opDel:
-			keys := make([]string, 0, len(chunk))
-			for _, o := range chunk {
-				keys = append(keys, o.key)
-			}
-			err = txn.MultiSaveAndRemove(ctx, nil, keys)
-		case opDelPrefix:
-			prefixes := make([]string, 0, len(chunk))
-			for _, o := range chunk {
-				prefixes = append(prefixes, o.key)
-			}
-			err = txn.MultiSaveAndRemoveWithPrefix(ctx, nil, prefixes)
-		}
-		if err != nil {
+		if err := flushChunk(ctx, txn, kind, run[i:end]); err != nil {
 			return err
 		}
 	}

@@ -29,10 +29,17 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // This file implements the group lifecycle layer of segment change staging:
@@ -112,9 +119,27 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	if g == nil {
 		return merr.WrapErrServiceInternalMsg("cannot publish a nil segment change group")
 	}
+	if (g.HasCluster() || g.IsClusterSnapshotPublish()) && m.DataViewManager == nil {
+		return merr.WrapErrServiceNotReadyMsg("cluster publication requires a DataView")
+	}
 	if g.State != model.SegmentChangeStateReady {
 		return merr.WrapErrServiceInternalMsg(
 			"segment change group %d cannot be published in state %s (requires READY)", g.GroupID, g.State)
+	}
+	if g.IsClusterSnapshotPublish() {
+		return m.publishClusterSnapshotGroup(ctx, g, alloc)
+	}
+	// Resolve SpecialGroupID pre-lock so validateClusterCommitLocked never performs object-storage I/O under locks.
+	if g.HasCluster() && g.Cluster.SpecialGroupID <= 0 && g.Cluster.ExpectedSnapshot != nil &&
+		m.ChunkManager != nil && g.Cluster.ExpectedSnapshot.GetPath() != "" {
+		snap, sErr := m.LoadClusterStatsSnapshot(ctx, g.Cluster.ExpectedSnapshot.GetPath(), g.Cluster.ExpectedSnapshot)
+		if sErr != nil {
+			return sErr
+		}
+		if sgid := ResolveSnapshotSpecialGroupID(snap.Metadata()); sgid > 0 {
+			g = g.Clone()
+			g.Cluster.SpecialGroupID = sgid
+		}
 	}
 	if g.AwaitCommitFence && g.CommitTS == 0 {
 		return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for its WAL commit fence", g.GroupID)
@@ -125,7 +150,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for subgroup %d", g.GroupID, g.PreviousGroupID)
 		}
 	}
-	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 		if m.IsCollectionCompactionBlocked(g.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for collection snapshot protection", g.GroupID)
 		}
@@ -159,18 +184,19 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	}
 	defer locks.UnlockMany(segmentIDs)
 
-	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). The
-	// inspector may have marked the group READY up to a tick ago; in the window
-	// a member's index state can regress (rebuild retry / index DDL) or a
-	// schema bump can land, and publishing would expose an indexed-out or
-	// schema-behind member while its superseded parents are retired — data
-	// temporarily vanishing from queries. A failed re-check returns an error
-	// and the caller regresses the group to STAGED for re-evaluation.
+	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). Capture
+	// the collection schema and index completion AFTER acquiring the manifest
+	// locks so neither can go stale while PublishGroup waits for them, and
+	// BEFORE taking groupMu or any segment writer lock so PublishGroup never
+	// calls into IndexMeta while holding lower-tier locks (global lock order is
+	// segment manifest locks -> IndexMeta.RWMutex -> segment writer locks ->
+	// groupMu; see CommitSegmentManifest and segment_locks.go).
 	coll := m.GetCollection(g.CollectionID)
 	readiness := m.PrepareReadiness(coll)
 	if readiness == nil {
 		return merr.WrapErrServiceInternalMsg("segment change group %d collection or schema is unavailable at publish", g.GroupID)
 	}
+	readiness.SnapshotIndexedSegments(segmentIDs)
 
 	// Phase 2: read and validate the members under groupMu.RLock and build the
 	// loadable projection. The read lock is released before the DataView lock is
@@ -308,7 +334,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	}
 	for _, id := range g.SupersededSegmentIDs {
 		operators = append(operators, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 			operators = append(operators, UpdateCompactedOperator(id))
 		}
 	}
@@ -329,6 +355,150 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	groupActions := []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)}
 
 	return m.updateSegmentChanges(ctx, view, groupActions, recovery, operators...)
+}
+
+func (m *Meta) tryActiveVectorFieldMetricForPublish(coll *CollectionInfo, fieldID int64) (metric string, check bool, hasIndex bool, acquired bool) {
+	if coll == nil || coll.Schema == nil {
+		return "", false, false, true
+	}
+	field := typeutil.GetFieldByID(coll.Schema, fieldID)
+	if field == nil || !clusterutil.IsVectorClusterDataType(field.GetDataType()) {
+		return "", false, false, true
+	}
+	if tryGetter, ok := m.IndexCatalog.(interface {
+		TryGetActiveFieldMetricType(collID, fieldID UniqueID) (string, bool, bool)
+	}); ok {
+		norm, has, acq := tryGetter.TryGetActiveFieldMetricType(coll.ID, fieldID)
+		return norm, true, has, acq
+	}
+	return "", false, true, true
+}
+
+func (m *Meta) publishClusterSnapshotGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator) error {
+	scope := g.Cluster.Scope()
+	if !m.ClusterScopeLive(scope) {
+		return ErrSegmentChangeGroupCollectionDropped
+	}
+	if m.IsCollectionCompactionBlocked(g.CollectionID) {
+		return merr.WrapErrServiceUnavailableMsg("cluster snapshot group %d is waiting for collection snapshot protection", g.GroupID)
+	}
+
+	if g.Source == model.SegmentChangeSourceClusterStatsInit {
+		unlockTrunc := m.RLockCollectionTruncate(g.CollectionID)
+		defer unlockTrunc()
+	}
+
+	// Pre-read immutable S3 snapshot metric_type (if vector Init) BEFORE taking DataView state.mu
+	// so state.mu hold time remains purely in-memory.
+	var expectedVecMetric string
+	checkVecMetric := false
+	if g.Source == model.SegmentChangeSourceClusterStatsInit {
+		coll := m.GetCollection(g.CollectionID)
+		if coll == nil || coll.Schema == nil {
+			return ErrSegmentChangeGroupCollectionDropped
+		}
+		if field := typeutil.GetFieldByID(coll.Schema, scope.GetFieldId()); field != nil && clusterutil.IsVectorClusterDataType(field.GetDataType()) {
+			pub := g.Cluster.PublishedSnapshot
+			if m.ChunkManager != nil && pub.GetPath() != "" {
+				snap, sErr := m.LoadClusterStatsSnapshot(ctx, pub.GetPath(), pub)
+				if sErr != nil {
+					return sErr
+				}
+				norm, nErr := clusterutil.NormalizeMetricType(snap.Metadata().GetVector().GetMetricType())
+				if nErr != nil || norm == "" {
+					return merr.WrapErrDataIntegrityMsg("ClusterStatsInit snapshot %s has invalid vector metric_type", pub.GetPath())
+				}
+				expectedVecMetric = norm
+				checkVecMetric = true
+			}
+		}
+	}
+
+	commitTs := g.CommitTS
+	if commitTs == 0 {
+		if alloc != nil {
+			var err error
+			commitTs, err = alloc.AllocTimestamp(ctx)
+			if err != nil {
+				return err
+			}
+		} else {
+			commitTs = tsoutil.ComposeTSByTime(time.Now())
+		}
+	}
+
+	cutoverStart := time.Now()
+	view, commitView, abortView, prepErr := m.DataViewManager.PrepareClusterStatsSnapshot(
+		ctx,
+		g.Cluster.ExpectedSnapshot,
+		g.Cluster.PublishedSnapshot,
+	)
+	if prepErr != nil {
+		if errors.Is(prepErr, merr.ErrCollectionNotFound) {
+			return ErrSegmentChangeGroupCollectionDropped
+		}
+		return prepErr
+	}
+	if view == nil {
+		return ErrSegmentChangeGroupCollectionDropped
+	}
+
+	if !m.ClusterScopeLive(scope) {
+		abortView()
+		return ErrSegmentChangeGroupCollectionDropped
+	}
+	if g.Source == model.SegmentChangeSourceClusterStatsInit {
+		coll := m.GetCollection(g.CollectionID)
+		if coll == nil {
+			abortView()
+			return ErrSegmentChangeGroupCollectionDropped
+		}
+		_, hasTruncProp := common.GetStringValue(coll.Properties, common.CollectionOnTruncatingKey)
+		if hasTruncProp || broadcast.HasPendingBroadcast(coll.ID, message.MessageTypeTruncateCollection) ||
+			!m.ClusterInitInputsNotTruncated(ctx, g.CollectionID, g.PartitionID, g.Cluster.InitSegmentIDs) {
+			abortView()
+			return merr.WrapErrDataIntegrityMsg("ClusterStatsInit group %d inputs were truncated before publish", g.GroupID)
+		}
+		if checkVecMetric {
+			activeMetric, checkActive, hasIdx, acquired := m.tryActiveVectorFieldMetricForPublish(coll, scope.GetFieldId())
+			if !acquired {
+				abortView()
+				return merr.WrapErrServiceUnavailableMsg("index metadata lock busy during ClusterStatsInit group %d publish", g.GroupID)
+			}
+			if checkActive && (!hasIdx || activeMetric == "" || activeMetric != expectedVecMetric) {
+				abortView()
+				return merr.WrapErrDataIntegrityMsg(
+					"ClusterStatsInit group %d active vector metric %q (hasIndex=%v) mismatches snapshot metric %q",
+					g.GroupID, activeMetric, hasIdx, expectedVecMetric)
+			}
+		}
+	}
+
+	committed := g.Clone()
+	committed.State = model.SegmentChangeStateCommitted
+	committed.CommitTS = commitTs
+	committed.CommitTime = time.Now().Unix()
+	groupActions := []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)}
+
+	var reclaimIDs []int64
+	if err := m.updateClusterSnapshotChanges(ctx, view, groupActions, &reclaimIDs); err != nil {
+		abortView()
+		return err
+	}
+	commitView()
+	if g.Source == model.SegmentChangeSourceClusterStatsRefresh {
+		metrics.ClusterRefreshCutoverLockDurationUs.WithLabelValues().Observe(float64(time.Since(cutoverStart).Microseconds()))
+	}
+	if len(reclaimIDs) > 0 {
+		m.DeleteConsumedClusterDeltaFiles(ctx, scope, reclaimIDs)
+	}
+	mlog.Info(ctx, "cluster snapshot segment change group published",
+		mlog.Int64("groupID", g.GroupID),
+		mlog.FieldCollectionID(g.CollectionID),
+		mlog.String("source", g.Source.String()),
+		mlog.Int64("version", g.Cluster.PublishedSnapshot.GetVersion()),
+		mlog.Uint64("commitTS", commitTs))
+	return nil
 }
 
 // loadableSegmentOf converts a segment into the DataView loadable projection,

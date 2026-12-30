@@ -62,6 +62,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -328,11 +329,63 @@ const RestartIndexID = UniqueID(800)
 const RestartBuildID = UniqueID(8100)
 
 type metaMemoryKV struct {
+	txnMu sync.Mutex
 	memkv.MemoryKV
 }
 
 func NewMetaMemoryKV() *metaMemoryKV {
 	return &metaMemoryKV{MemoryKV: *memkv.NewMemoryKV()}
+}
+
+func (mm *metaMemoryKV) evalPredicatesLocked(ctx context.Context, preds []predicates.Predicate) error {
+	for _, pred := range preds {
+		exists, err := mm.Has(ctx, pred.Key())
+		if err != nil {
+			return err
+		}
+		switch pred.Target() {
+		case predicates.PredTargetKeyNotExist:
+			if exists {
+				return predicates.ErrNotMet
+			}
+		case predicates.PredTargetKeyExist:
+			if !exists {
+				return predicates.ErrNotMet
+			}
+		case predicates.PredTargetValueEqual:
+			if !exists {
+				return predicates.ErrNotMet
+			}
+			val, err := mm.Load(ctx, pred.Key())
+			if err != nil {
+				return err
+			}
+			if !pred.IsTrue(val) {
+				return predicates.ErrNotMet
+			}
+		default:
+			return merr.WrapErrServiceUnavailable("predicate target not supported")
+		}
+	}
+	return nil
+}
+
+func (mm *metaMemoryKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	mm.txnMu.Lock()
+	defer mm.txnMu.Unlock()
+	if err := mm.evalPredicatesLocked(ctx, preds); err != nil {
+		return err
+	}
+	return mm.MemoryKV.MultiSaveAndRemove(ctx, saves, removals)
+}
+
+func (mm *metaMemoryKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	mm.txnMu.Lock()
+	defer mm.txnMu.Unlock()
+	if err := mm.evalPredicatesLocked(ctx, preds); err != nil {
+		return err
+	}
+	return mm.MemoryKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removals)
 }
 
 func (mm *metaMemoryKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
