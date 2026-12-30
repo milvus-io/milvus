@@ -164,6 +164,36 @@ ParsePolicy(std::string_view text, Policy& policy) {
             policy.value <= 19);
 }
 
+// A reused child can retain restrictions Milvus never configured. Keep
+// the existing limits and skip activation if they would restrict workers.
+bool
+CanReuseLoadGroup(const fs::path& load) {
+    for (const auto* name : {"pids.max", "cpu.max"}) {
+        const auto limit = load / name;
+        if (fs::exists(limit) && !HasToken(limit, "max")) {
+            LOG_WARN(
+                "Cannot reuse load cgroup. {} must be readable and "
+                "unlimited.",
+                limit.c_str());
+            return false;
+        }
+    }
+    const auto mems = load / "cpuset.mems.effective";
+    if (fs::exists(mems)) {
+        std::string parent_mems;
+        if (!(std::ifstream(load.parent_path() / "cpuset.mems.effective") >>
+              parent_mems) ||
+            !HasToken(mems, parent_mems)) {
+            LOG_WARN(
+                "Cannot verify that {} allows the same NUMA nodes as "
+                "its parent. Skipping the load CPU cgroup policy.",
+                mems.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 bool
 Prepare(Groups& groups,
         const Policy& policy,
@@ -316,6 +346,9 @@ Prepare(Groups& groups,
         if (!enabled_cpu) {
             return false;
         }
+    }
+    if (!created && !CanReuseLoadGroup(load)) {
+        return false;
     }
     // The supervisor retains the lock and rollback guards until the
     // probe has exited, even if startup has already timed out.
