@@ -791,7 +791,18 @@ func (m *IndexMeta) HasLegacyRowDomainScalarIndex(collectionID, segmentID Unique
 	return matchedIndexID != 0, matchedIndexID, matchedFileKeys
 }
 
+// GetIndexedSegments requires an index definition for every explicitly requested field.
 func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, true)
+}
+
+// GetSegmentsWithReadyIndexes checks the live indexes on the selected fields.
+// Resolve the active definitions in one snapshot, including during schema evolution.
+func (m *IndexMeta) GetSegmentsWithReadyIndexes(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, false)
+}
+
+func (m *IndexMeta) getIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID, requireDefinition bool) []int64 {
 	var schema *schemapb.CollectionSchema
 	if m.getCollectionSchema != nil {
 		schema = m.getCollectionSchema(collectionID)
@@ -816,13 +827,13 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	targetIndexIDs := targetIDBuf[:0]
 	var matchedMask uint16
 	var matchedFields typeutil.UniqueSet
-	if fieldIDSet != nil {
+	if requireDefinition && fieldIDSet != nil {
 		matchedFields = make(typeutil.UniqueSet, len(fieldIDSet))
 	}
 
 	m.fieldIndexLock.RLock()
 	indexes, exists := m.Indexes[collectionID]
-	if !exists {
+	if !exists && (requireDefinition || len(fieldIDs) == 0) {
 		m.fieldIndexLock.RUnlock()
 		return nil
 	}
@@ -847,13 +858,17 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 			if !fieldIDSet.Contain(index.FieldID) {
 				continue
 			}
-			matchedFields.Insert(index.FieldID)
+			if requireDefinition {
+				matchedFields.Insert(index.FieldID)
+			}
 		} else {
 			pos := slices.Index(uniqueFields, index.FieldID)
 			if pos < 0 {
 				continue
 			}
-			matchedMask |= 1 << uint(pos)
+			if requireDefinition {
+				matchedMask |= 1 << uint(pos)
+			}
 		}
 		if kind == indexPhysical {
 			targetIndexIDs = append(targetIndexIDs, index.IndexID)
@@ -866,24 +881,20 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	}
 	logicalOnly = liveCount > 0 && logicalOnly
 
-	// A required field without any live definition is still missing an index.
-	var targetFieldCount int
-	if fieldIDSet != nil {
-		targetFieldCount = len(fieldIDSet)
-		if len(matchedFields) != targetFieldCount {
-			return nil
-		}
-	} else {
-		targetFieldCount = len(uniqueFields)
-		if targetFieldCount > 0 && matchedMask != (uint16(1)<<uint(targetFieldCount))-1 {
+	if requireDefinition {
+		if fieldIDSet != nil {
+			if len(matchedFields) != len(fieldIDSet) {
+				return nil
+			}
+		} else if matchedMask != (uint16(1)<<uint(len(uniqueFields)))-1 {
 			return nil
 		}
 	}
 
-	// Explicit non-physical targets require no segment records. For an empty
-	// target list, bypass the legacy map gate only when every live definition
-	// is a logical JSON index or a channel-level index.
-	if len(targetIndexIDs) == 0 && (targetFieldCount > 0 || logicalOnly) {
+	// No physical index on a selected field means no segment build to wait for.
+	// With no selected fields, keep the legacy check except for logical or
+	// channel-level indexes.
+	if len(targetIndexIDs) == 0 && (len(fieldIDs) > 0 || logicalOnly) {
 		return append([]int64(nil), segmentIDs...)
 	}
 
