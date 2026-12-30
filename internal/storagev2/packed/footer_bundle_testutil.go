@@ -368,7 +368,7 @@ func MakeEncryptedMagicParquetBytes(t *testing.T, data []byte) []byte {
 
 // ReadParquetRowsFromManifest reads (id, text, val) rows through FFIPackedReader.
 // Borrowed records returned by ReadNext are owned by the reader and must not be
-// released by the caller.
+// released by the caller; string values are cloned before advancing the reader.
 func ReadParquetRowsFromManifest(
 	t *testing.T,
 	manifestPath string,
@@ -405,7 +405,7 @@ func ReadParquetRowsFromManifest(
 		for i := 0; i < int(rec.NumRows()); i++ {
 			rows = append(rows, TestParquetRow{
 				ID:   ids.Value(i),
-				Text: texts.Value(i),
+				Text: strings.Clone(texts.Value(i)),
 				Val:  vals.Value(i),
 			})
 		}
@@ -789,4 +789,8 @@ func destroyColumnGroupsForTest(cgs *C.LoonColumnGroups) {
 	if cgs != nil {
 		C.loon_column_groups_destroy(cgs)
 	}
+}
+
+func loonInvalidArgsErrCodeForTest() int32 {
+	return int32(C.loon_errcode_invalid_args)
 }

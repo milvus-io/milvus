@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -240,6 +241,7 @@ ReadIdsFromChunkedSegment(const std::string& manifest_path,
                           const SchemaPtr& schema,
                           int64_t segment_id,
                           int64_t num_rows) {
+    const char* stage = "segment_load";
     try {
         proto::segcore::SegmentLoadInfo info;
         info.set_segmentid(segment_id);
@@ -255,6 +257,7 @@ ReadIdsFromChunkedSegment(const std::string& manifest_path,
         milvus::tracer::TraceContext trace_ctx;
         segment.Load(trace_ctx, nullptr);
 
+        stage = "bulk_subscript";
         std::vector<int64_t> offsets(static_cast<size_t>(num_rows));
         for (int64_t i = 0; i < num_rows; ++i) {
             offsets[static_cast<size_t>(i)] = i;
@@ -265,7 +268,8 @@ ReadIdsFromChunkedSegment(const std::string& manifest_path,
         return std::vector<int64_t>(long_data.data().begin(),
                                     long_data.data().end());
     } catch (const std::exception& e) {
-        return arrow::Status::Invalid(e.what());
+        return arrow::Status::UnknownError(std::string(stage) + ": " +
+                                           e.what());
     }
 }
 
@@ -277,6 +281,7 @@ ReadIdsViaIndexBuildAdapter(const std::string& manifest_path,
                             const std::string& local_root,
                             int64_t segment_id,
                             int64_t num_rows) {
+    const char* stage = "adapt_build_index_info";
     try {
         proto::indexcgo::BuildIndexInfo info;
         info.set_collectionid(1);
@@ -301,9 +306,11 @@ ReadIdsViaIndexBuildAdapter(const std::string& manifest_path,
             info, milvus::indexbuilder::BuildPurpose::ScalarIndex);
         auto props = prepared.file_manager_context.loon_ffi_properties;
         if (props == nullptr) {
-            return arrow::Status::Invalid("AdaptBuildIndexInfo returned null loon_ffi_properties");
+            return arrow::Status::UnknownError(
+                "adapt_build_index_info: returned null loon_ffi_properties");
         }
 
+        stage = "visit_field_data_from_manifest";
         storage::FieldDataMeta meta{1, 1, segment_id, 101, id_field_schema};
         std::vector<int64_t> out;
         storage::VisitFieldDataFromManifest(
@@ -323,7 +330,8 @@ ReadIdsViaIndexBuildAdapter(const std::string& manifest_path,
             });
         return out;
     } catch (const std::exception& e) {
-        return arrow::Status::Invalid(e.what());
+        return arrow::Status::UnknownError(std::string(stage) + ": " +
+                                           e.what());
     }
 }
 
@@ -351,7 +359,7 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
     if (!loon_ffi_is_success(&prop_res)) {
         std::string msg = loon_ffi_get_errmsg(&prop_res);
         loon_ffi_free_result(&prop_res);
-        return arrow::Status::Invalid("loon_properties_create: " + msg);
+        return arrow::Status::UnknownError("loon_properties_create: " + msg);
     }
     auto prop_guard = folly::makeGuard([&] { loon_properties_free(&c_props); });
 
@@ -361,7 +369,7 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
     if (!loon_ffi_is_success(&txn_res)) {
         std::string msg = loon_ffi_get_errmsg(&txn_res);
         loon_ffi_free_result(&txn_res);
-        return arrow::Status::Invalid("loon_transaction_begin: " + msg);
+        return arrow::Status::UnknownError("loon_transaction_open: " + msg);
     }
     auto txn_guard = folly::makeGuard([&] { loon_transaction_destroy(txn); });
 
@@ -370,7 +378,8 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
     if (!loon_ffi_is_success(&man_res)) {
         std::string msg = loon_ffi_get_errmsg(&man_res);
         loon_ffi_free_result(&man_res);
-        return arrow::Status::Invalid("loon_transaction_get_manifest: " + msg);
+        return arrow::Status::UnknownError("loon_transaction_get_manifest: " +
+                                           msg);
     }
     auto man_guard = folly::makeGuard([&] { loon_manifest_destroy(manifest); });
 
@@ -403,8 +412,8 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
         kParquetExternalSpec,
         64 * 1024 * 1024);
     if (open_status.error_code != 0) {
-        return arrow::Status::Invalid("open_ffi_reader: " +
-                                      ConsumeCStatusMessage(open_status));
+        return arrow::Status::UnknownError("open_ffi_reader: " +
+                                           ConsumeCStatusMessage(open_status));
     }
     auto reader_guard = folly::makeGuard([&] {
         auto close_st = CloseFFIReader(reader);
@@ -414,8 +423,8 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
     struct ArrowArrayStream c_stream = {};
     auto stream_status = GetFFIReaderStream(reader, &c_stream);
     if (stream_status.error_code != 0) {
-        return arrow::Status::Invalid("get_ffi_stream: " +
-                                      ConsumeCStatusMessage(stream_status));
+        return arrow::Status::UnknownError(
+            "get_ffi_stream: " + ConsumeCStatusMessage(stream_status));
     }
     ARROW_ASSIGN_OR_RAISE(auto batch_reader,
                           arrow::ImportRecordBatchReader(&c_stream));
@@ -425,7 +434,7 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
         std::shared_ptr<arrow::RecordBatch> batch;
         auto st = batch_reader->ReadNext(&batch);
         if (!st.ok()) {
-            return arrow::Status::Invalid("read_next: " + st.ToString());
+            return st.WithMessage("read_next: " + st.ToString());
         }
         if (!batch) {
             break;
@@ -438,14 +447,122 @@ ReadIdsViaFFIPackedReader(const std::string& base_path,
     return out;
 }
 
-void
-ExpectFooterMagicError(const arrow::Status& status, const char* context) {
-    ASSERT_FALSE(status.ok()) << context << " expected footer error, got OK";
+bool
+HasAnySubstring(const std::string& msg,
+                std::initializer_list<const char*> needles) {
+    for (const char* needle : needles) {
+        if (msg.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+IsParquetOpenStage(const std::string& msg) {
+    return HasAnySubstring(msg,
+                           {"Failed to get record batch reader:",
+                            "get_ffi_stream:",
+                            "get chunk reader failed"});
+}
+
+bool
+IsBatchReadStage(const std::string& msg) {
+    return HasAnySubstring(
+        msg,
+        {"Failed to read batch:", "Failed to read record batch:", "read_next:"});
+}
+
+bool
+IsManifestOpenStage(const std::string& msg) {
+    return HasAnySubstring(
+        msg, {"Failed to open transaction:", "loon_transaction_open:"});
+}
+
+bool
+IsParquetFooterOpenError(const arrow::Status& status) {
+    if (status.ok()) {
+        return false;
+    }
     const auto msg = status.ToString();
-    EXPECT_TRUE(msg.find("Parquet magic") != std::string::npos ||
-                msg.find("footer") != std::string::npos ||
-                msg.find("Invalid") != std::string::npos)
-        << context << " unexpected error: " << msg;
+    return IsParquetOpenStage(msg) &&
+           msg.find("Parquet magic bytes not found") != std::string::npos;
+}
+
+bool
+IsCorruptedDataPageReadError(const arrow::Status& status) {
+    if (status.ok()) {
+        return false;
+    }
+    const auto msg = status.ToString();
+    return IsBatchReadStage(msg) &&
+           HasAnySubstring(msg,
+                           {"Deserializing page header failed",
+                            "Couldn't deserialize thrift"});
+}
+
+bool
+IsMissingSourceFileOpenError(const arrow::Status& status,
+                             const std::string& filename) {
+    if (status.ok()) {
+        return false;
+    }
+    const auto msg = status.ToString();
+    return IsParquetOpenStage(msg) &&
+           msg.find(filename) != std::string::npos &&
+           msg.find("Failed to open local file") != std::string::npos &&
+           msg.find("No such file or directory") != std::string::npos;
+}
+
+bool
+IsMissingManifestOpenError(const arrow::Status& status,
+                           const std::string& manifest_filename) {
+    if (status.ok()) {
+        return false;
+    }
+    const auto msg = status.ToString();
+    return IsManifestOpenStage(msg) &&
+           msg.find(manifest_filename) != std::string::npos &&
+           HasAnySubstring(msg,
+                           {"Failed to open local file",
+                            "No such file or directory",
+                            "File not found"});
+}
+
+void
+ExpectParquetFooterOpenError(const arrow::Status& status, const char* context) {
+    ASSERT_FALSE(status.ok()) << context << " expected footer error, got OK";
+    EXPECT_TRUE(IsParquetFooterOpenError(status))
+        << context << " unexpected error: " << status.ToString();
+}
+
+void
+ExpectCorruptedDataPageReadError(const arrow::Status& status,
+                                 const char* context) {
+    ASSERT_FALSE(status.ok())
+        << context << " expected corrupted data page read error, got OK";
+    EXPECT_TRUE(IsCorruptedDataPageReadError(status))
+        << context << " unexpected error: " << status.ToString();
+}
+
+void
+ExpectMissingSourceFileOpenError(const arrow::Status& status,
+                                 const std::string& filename,
+                                 const char* context) {
+    ASSERT_FALSE(status.ok())
+        << context << " expected missing source file open error, got OK";
+    EXPECT_TRUE(IsMissingSourceFileOpenError(status, filename))
+        << context << " unexpected error: " << status.ToString();
+}
+
+void
+ExpectMissingManifestOpenError(const arrow::Status& status,
+                               const std::string& manifest_filename,
+                               const char* context) {
+    ASSERT_FALSE(status.ok())
+        << context << " expected missing manifest open error, got OK";
+    EXPECT_TRUE(IsMissingManifestOpenError(status, manifest_filename))
+        << context << " unexpected error: " << status.ToString();
 }
 
 }  // namespace
@@ -578,10 +695,63 @@ TEST(ExternalFooterBundleTest,
 
     auto idx_dis_bad = ReadIdsViaIndexBuildAdapter(
         bundled_manifest, id_field_schema, root, 4003, 5);
-    ExpectFooterMagicError(idx_dis_bad.status(), "Index readEnabled=false tail-zeroed");
+    ExpectParquetFooterOpenError(idx_dis_bad.status(),
+                                 "Index readEnabled=false tail-zeroed");
 
     auto ffi_dis_bad = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
-    ExpectFooterMagicError(ffi_dis_bad.status(), "FFI reader readEnabled=false tail-zeroed");
+    ExpectParquetFooterOpenError(ffi_dis_bad.status(),
+                                 "FFI reader readEnabled=false tail-zeroed");
+
+    // Negative controls against the exact fault predicates BEFORE restoring
+    // intact sources: neither an unrelated schema mismatch nor a real missing
+    // manifest v2 open failure may satisfy any Parquet/source fault oracle.
+    const std::string ext_file_1_name =
+        std::filesystem::path(ext_file_1).filename().string();
+    const auto unrelated_schema =
+        arrow::Status::Invalid("unrelated schema mismatch");
+    EXPECT_FALSE(IsParquetFooterOpenError(unrelated_schema));
+    EXPECT_FALSE(IsCorruptedDataPageReadError(unrelated_schema));
+    EXPECT_FALSE(
+        IsMissingSourceFileOpenError(unrelated_schema, ext_file_1_name));
+
+    const auto unrelated_open_stage = arrow::Status::Invalid(
+        "Failed to get record batch reader: Invalid: unrelated schema mismatch");
+    EXPECT_FALSE(IsParquetFooterOpenError(unrelated_open_stage));
+    EXPECT_FALSE(IsCorruptedDataPageReadError(unrelated_open_stage));
+    EXPECT_FALSE(
+        IsMissingSourceFileOpenError(unrelated_open_stage, ext_file_1_name));
+
+    const int64_t missing_ver = bundled_ver + 1;
+    const std::string missing_manifest_file =
+        "manifest-" + std::to_string(missing_ver) + ".avro";
+    const std::string missing_manifest =
+        MakeManifestPathJSON(bundled_base, missing_ver);
+
+    auto idx_missing_manifest = ReadIdsViaIndexBuildAdapter(
+        missing_manifest, id_field_schema, root, 4003, 5);
+    ExpectMissingManifestOpenError(idx_missing_manifest.status(),
+                                   missing_manifest_file,
+                                   "Index missing manifest v2 counterexample");
+    EXPECT_FALSE(IsParquetFooterOpenError(idx_missing_manifest.status()))
+        << idx_missing_manifest.status().ToString();
+    EXPECT_FALSE(IsCorruptedDataPageReadError(idx_missing_manifest.status()))
+        << idx_missing_manifest.status().ToString();
+    EXPECT_FALSE(IsMissingSourceFileOpenError(idx_missing_manifest.status(),
+                                              ext_file_1_name))
+        << idx_missing_manifest.status().ToString();
+
+    auto ffi_missing_manifest =
+        ReadIdsViaFFIPackedReader(bundled_base, missing_ver, root);
+    ExpectMissingManifestOpenError(ffi_missing_manifest.status(),
+                                   missing_manifest_file,
+                                   "FFI missing manifest v2 counterexample");
+    EXPECT_FALSE(IsParquetFooterOpenError(ffi_missing_manifest.status()))
+        << ffi_missing_manifest.status().ToString();
+    EXPECT_FALSE(IsCorruptedDataPageReadError(ffi_missing_manifest.status()))
+        << ffi_missing_manifest.status().ToString();
+    EXPECT_FALSE(IsMissingSourceFileOpenError(ffi_missing_manifest.status(),
+                                              ext_file_1_name))
+        << ffi_missing_manifest.status().ToString();
 
     // Restore intact Parquet files: disabled switch MUST succeed via native tail read.
     WriteLocalFileBytes(ext_file_0, orig_bytes_0);
@@ -632,27 +802,36 @@ TEST(ExternalFooterBundleTest,
     EXPECT_EQ(*ffi_missing, all_ids);
 
     // 7) REAL DATA-SOURCE ERROR PROPAGATION with intact bundle:
-    // (a) Corrupted Parquet data pages must surface read error;
+    // (a) Corrupted Parquet data pages must surface batch-read page/thrift error;
     WriteLocalFileBytes(bundle_disk_path, orig_bundle_bytes);
     CorruptParquetDataPages(ext_file_0);
     auto qn_bad_data = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4007, 5);
-    EXPECT_FALSE(qn_bad_data.ok()) << "QueryNode must surface corrupted data pages";
+    ExpectCorruptedDataPageReadError(qn_bad_data.status(),
+                                     "QueryNode corrupted data pages");
     auto idx_bad_data = ReadIdsViaIndexBuildAdapter(
         bundled_manifest, id_field_schema, root, 4007, 5);
-    EXPECT_FALSE(idx_bad_data.ok()) << "Index must surface corrupted data pages";
+    ExpectCorruptedDataPageReadError(idx_bad_data.status(),
+                                     "Index corrupted data pages");
     auto ffi_bad_data = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
-    EXPECT_FALSE(ffi_bad_data.ok()) << "FFI reader must surface corrupted data pages";
+    ExpectCorruptedDataPageReadError(ffi_bad_data.status(),
+                                     "FFI reader corrupted data pages");
 
-    // (b) Missing external Parquet file must surface file-not-found error.
+    // (b) Missing external Parquet file must surface source-open file-not-found error.
     WriteLocalFileBytes(ext_file_0, orig_bytes_0);
     ASSERT_TRUE(std::filesystem::remove(ext_file_1));
     auto qn_no_file = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4008, 5);
-    EXPECT_FALSE(qn_no_file.ok()) << "QueryNode must surface missing external file";
+    ExpectMissingSourceFileOpenError(qn_no_file.status(),
+                                     ext_file_1_name,
+                                     "QueryNode missing external file");
     auto idx_no_file = ReadIdsViaIndexBuildAdapter(
         bundled_manifest, id_field_schema, root, 4008, 5);
-    EXPECT_FALSE(idx_no_file.ok()) << "Index must surface missing external file";
+    ExpectMissingSourceFileOpenError(idx_no_file.status(),
+                                     ext_file_1_name,
+                                     "Index missing external file");
     auto ffi_no_file = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
-    EXPECT_FALSE(ffi_no_file.ok()) << "FFI reader must surface missing external file";
+    ExpectMissingSourceFileOpenError(ffi_no_file.status(),
+                                     ext_file_1_name,
+                                     "FFI reader missing external file");
 }
 
 // Verifies F4 encrypted-file skip: in a mixed group containing a real AES-GCM

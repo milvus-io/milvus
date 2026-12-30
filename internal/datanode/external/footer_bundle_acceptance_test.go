@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -140,7 +141,7 @@ func runRefreshTask(
 
 // readFunctionInputTexts reads the exact input "text" field values through
 // openInputReader. Borrowed records from reader.Next() are owned by the reader
-// and must not be released by the caller.
+// and must not be released by the caller; strings are cloned while alive.
 func readFunctionInputTexts(
 	ctx context.Context,
 	schema *schemapb.CollectionSchema,
@@ -169,7 +170,7 @@ func readFunctionInputTexts(
 		}
 		col := rec.Column(102).(*array.String)
 		for i := 0; i < col.Len(); i++ {
-			texts = append(texts, col.Value(i))
+			texts = append(texts, strings.Clone(col.Value(i)))
 		}
 	}
 	return texts, nil

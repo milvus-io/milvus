@@ -20,6 +20,7 @@ package packed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -53,6 +54,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func isParquetFooterMagicError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "Parquet magic bytes not found")
+}
+
+func isCorruptedDataPageReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to read next record") &&
+		(strings.Contains(msg, "Deserializing page header failed") ||
+			strings.Contains(msg, "Couldn't deserialize thrift"))
+}
+
+func isMissingSourceObjectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	hasStage := strings.Contains(msg, "failed to get reader stream") ||
+		strings.Contains(msg, "failed to read next record")
+	hasNotFound := strings.Contains(msg, "RESOURCE_NOT_FOUND") ||
+		strings.Contains(msg, "AwsErrorNotFound") ||
+		strings.Contains(msg, "NoSuchKey") ||
+		strings.Contains(msg, "Path does not exist") ||
+		strings.Contains(msg, "No such file or directory")
+	return hasStage && hasNotFound
+}
 
 func testSampleSchema(source, spec string) *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{
@@ -409,8 +442,14 @@ func TestF2_F3_F4_EndToEndBundleBuildReadHitAndFallbacks(t *testing.T) {
 		s3Srv.Put(keyA, ScrambleParquetTailBytes(t, bytesA))
 		s3Srv.Put(keyB, ScrambleParquetTailBytes(t, bytesB))
 		s3Srv.Put(keyC, ScrambleParquetTailBytes(t, bytesC))
+		s3Srv.ResetRequests()
 		_, err := SampleExternalFieldSizes(bundledManifest, 5, extCtx.CollectionID, extCtx.Source, extCtx.Spec, schema, cfg)
 		require.Error(t, err, "readEnabled=false must bypass footer bundle in Go SampleExternalFieldSizes")
+		require.True(t, isParquetFooterMagicError(err), "expected Parquet footer magic error, got: %v", err)
+		require.False(t, isCorruptedDataPageReadError(err))
+		require.False(t, isMissingSourceObjectError(err))
+		_, badTailGets := s3Srv.CountHeadAndTailGets(keyC, footerStartC, int64(len(bytesC)))
+		require.Positive(t, badTailGets, "readEnabled=false sampling must attempt native tail GET before failing")
 
 		restoreIntactFiles()
 		s3Srv.ResetRequests()
@@ -473,14 +512,36 @@ func TestF2_F3_F4_EndToEndBundleBuildReadHitAndFallbacks(t *testing.T) {
 		restoreIntactFiles()
 		restoreBundles()
 
+		unrelatedErr := merr.WrapErrStorage(errors.New("unrelated schema mismatch"), "unrelated")
+		require.False(t, isParquetFooterMagicError(unrelatedErr))
+		require.False(t, isCorruptedDataPageReadError(unrelatedErr))
+		require.False(t, isMissingSourceObjectError(unrelatedErr))
+
 		s3Srv.Put(keyB, ScrambleParquetDataPagesBytes(t, bytesB))
+		s3Srv.ResetRequests()
 		_, err := ReadParquetRowsFromManifest(t, bundledManifest, cfg, extCtx)
 		require.Error(t, err, "corrupted Parquet data pages must surface error")
+		require.Positive(t, s3Srv.CountPathRequests("/"+keyB), "corrupted data page read must request %s", keyB)
+		require.True(t, isCorruptedDataPageReadError(err), "expected batch-read page corruption error, got: %v", err)
+		require.False(t, isMissingSourceObjectError(err), "page corruption must not match missing-object oracle: %v", err)
+		require.False(t, isParquetFooterMagicError(err), "page corruption must not match footer-magic oracle: %v", err)
 
 		s3Srv.Put(keyB, bytesB)
 		s3Srv.Delete(keyC)
+		s3Srv.ResetRequests()
 		_, err = ReadParquetRowsFromManifest(t, bundledManifest, cfg, extCtx)
 		require.Error(t, err, "missing external Parquet file must surface error")
+		keyCRequested := false
+		for _, req := range s3Srv.Requests() {
+			if req.Method == http.MethodGet && req.Path == "/"+s3Srv.Bucket()+"/"+keyC {
+				keyCRequested = true
+				break
+			}
+		}
+		require.True(t, keyCRequested, "missing external source read must issue GET for absent %s", keyC)
+		require.True(t, isMissingSourceObjectError(err), "expected missing-source error for %s, got: %v", keyC, err)
+		require.False(t, isCorruptedDataPageReadError(err), "missing-source error must not match page-corruption oracle: %v", err)
+		require.False(t, isParquetFooterMagicError(err), "missing-source error must not match footer-magic oracle: %v", err)
 	})
 }
 
@@ -542,12 +603,20 @@ func TestF2_StartupReadDisabledBypassSubprocess(t *testing.T) {
 	_, tailGets := extS3.CountHeadAndTailGets(extKey, footerStart, int64(len(parquetBytes)))
 	require.Positive(t, tailGets, "readEnabled=false at startup must perform native tail GET")
 
-	// Tail-zeroed source: must fail and still issue 0 requests to primary footer bundle.
+	// Tail-zeroed source: must fail with Parquet footer magic error at stream open
+	// while still issuing 0 requests to primary footer bundle.
 	extS3.Put(extKey, ScrambleParquetTailBytes(t, parquetBytes))
 	primaryS3.ResetRequests()
+	extS3.ResetRequests()
 	_, err = ReadParquetRowsFromManifest(t, manifest, primaryCfg, extCtx)
 	require.Error(t, err, "readEnabled=false at startup must fail on tail-zeroed external Parquet")
+	require.True(t, isParquetFooterMagicError(err), "expected Parquet footer magic error, got: %v", err)
+	require.Contains(t, err.Error(), "failed to get reader stream")
+	require.False(t, isCorruptedDataPageReadError(err))
+	require.False(t, isMissingSourceObjectError(err))
 	require.Zero(t, primaryS3.CountPathRequests("/footers-"))
+	_, badTailGets := extS3.CountHeadAndTailGets(extKey, footerStart, int64(len(parquetBytes)))
+	require.Positive(t, badTailGets, "readEnabled=false at startup must attempt native tail GET")
 }
 
 // TestF3_NonParquetAndInternalTablesDoNotBuildFooterBundles verifies that even with
@@ -737,9 +806,21 @@ func TestF4_UnextractableAndEncryptedSkipPlusErrorPropagation(t *testing.T) {
 		defer FreeProperties(props)
 		_, err = buildFooterBundle(context.Background(), "", cgs, props)
 		require.Error(t, err, "empty basePath must trigger hard LOON_INVALID_ARGS FFI failure")
+		require.ErrorIs(t, err, merr.ErrStorage)
+		require.ErrorIs(t, err, ErrLoonPermanent, "LOON_INVALID_ARGS must classify as permanent FFI error")
+		require.NotErrorIs(t, err, ErrLoonTransient)
+		require.Contains(t, err.Error(), "loon_exttable_build_footer_bundle failed")
+		require.Contains(t, err.Error(), fmt.Sprintf("code=%d", loonInvalidArgsErrCodeForTest()))
+		require.Contains(t, err.Error(), "Missing footer bundle build argument")
 
 		hardBase := filepath.Join(root, "insert_log", "4001", "10", "9011")
-		hardErr := merr.WrapErrStorage(merr.ErrServiceInternal, "injected hard builder FFI error")
+		injectedCause := errors.New("injected hard builder FFI cause")
+		hardErr := merr.WrapErrStorage(injectedCause, "injected hard builder FFI error")
+		// Negative control: merr.Is matches by outer error code alone, so a
+		// distinct ErrStorage failure must NOT satisfy the injected cause sentinel.
+		unrelatedStorageErr := merr.WrapErrStorage(errors.New("unrelated storage failure"), "unrelated")
+		require.NotErrorIs(t, unrelatedStorageErr, injectedCause)
+
 		buildPatch := mockey.Mock(buildFooterBundle).Return(nil, hardErr).Build()
 		defer buildPatch.UnPatch()
 		commitPatch := mockey.Mock(commitTransactionWithContext).Return("", nil).Build()
@@ -751,6 +832,8 @@ func TestF4_UnextractableAndEncryptedSkipPlusErrorPropagation(t *testing.T) {
 			cfg, extCtx,
 		)
 		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrStorage)
+		require.ErrorIs(t, err, injectedCause, "injected hard builder cause must survive error chain")
 		require.Equal(t, 1, buildPatch.Times())
 		require.Equal(t, 0, commitPatch.Times(), "hard builder failure must forbid manifest commit")
 		_, statErr := os.Stat(filepath.Join(hardBase, ManifestDir, "manifest-1.avro"))
