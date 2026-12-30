@@ -64,6 +64,7 @@ var _ SearchOption = (*searchOption)(nil)
 type searchOption struct {
 	annRequest                 *AnnRequest
 	collectionName             string
+	dbName                     string
 	partitionNames             []string
 	namespace                  *string
 	rlsPrincipal               string
@@ -514,6 +515,20 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption {
 	opt.partitionNames = partitionNames
 	return opt
+}
+
+// WithDatabaseName overrides the database used for this search request. An
+// empty value (the default) uses the client's current database. It is honored
+// by both Client.Search and Client.ExecuteDQL.
+func (opt *searchOption) WithDatabaseName(dbName string) *searchOption {
+	opt.dbName = dbName
+	return opt
+}
+
+// DatabaseName returns the per-request database override, or an empty string
+// when the client's current database should be used.
+func (opt *searchOption) DatabaseName() string {
+	return opt.dbName
 }
 
 // WithNamespace sets the collection namespace on the request.

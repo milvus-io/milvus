@@ -194,6 +194,44 @@ func (s *ReadSuite) TestSearch() {
 	})
 }
 
+func (s *ReadSuite) TestSearchHonorsDatabaseName() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	dbName := "db_x"
+	s.client.collCache.collections.Insert(
+		newCollectionCacheKey(dbName, collectionName), &entity.Collection{Name: collectionName, Schema: s.schema})
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		s.Equal(dbName, sr.GetDbName())
+		return &milvuspb.SearchResults{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       1,
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", []int64{1}),
+				},
+				Ids: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{Data: []int64{1}},
+					},
+				},
+				Scores: make([]float32, 1),
+				Topks:  []int64{1},
+			},
+		}, nil
+	}).Once()
+
+	_, err := s.client.Search(ctx, NewSearchOption(collectionName, 1, []entity.Vector{
+		entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 {
+			return rand.Float32()
+		})),
+	}).WithDatabaseName(dbName))
+	s.NoError(err)
+}
+
 func (s *ReadSuite) TestParseEmptyNullableStructArrayFromWire() {
 	schema := entity.NewSchema().WithField(entity.NewField().
 		WithName("clips").
