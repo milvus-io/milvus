@@ -1848,13 +1848,10 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
 
             # Wait for all indexes to finish building on the flushed segment so snapshot copies index files.
             # Physical indexes must report indexed_rows == nb; JSON Flat (idx_meta_nested_flat) is logical-only.
-            for idx_name, expected_rows in (
-                ("vector", nb),
-                ("sparse_bm25", nb),
-                ("idx_meta_category", nb),
-                ("idx_meta_score", nb),
-                ("idx_meta_nested_flat", None),
-            ):
+            json_index_rows = {"idx_meta_category": nb, "idx_meta_score": nb, "idx_meta_nested_flat": None}
+            definition_keys = ("field_name", "index_type", "json_path", "json_cast_type")
+            source_json_index_defs = {}
+            for idx_name, expected_rows in (("vector", nb), ("sparse_bm25", nb), *json_index_rows.items()):
                 deadline = time.time() + 120
                 last_info = None
                 while time.time() < deadline:
@@ -1875,6 +1872,10 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
                         f"Index {idx_name} on {collection_name} did not become ready within 120s "
                         f"(expected_rows={expected_rows}): {last_info}"
                     )
+                if idx_name in json_index_rows:
+                    definition = {key: idx_info.get(key) for key in definition_keys}
+                    assert all(definition.values()), f"Incomplete JSON index definition for {idx_name}: {definition}"
+                    source_json_index_defs[idx_name] = definition
 
             source_desc, _ = self.describe_collection(client, collection_name)
             source_collection_id = source_desc["collection_id"]
@@ -1928,9 +1929,14 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
             restored_doc_text_field_id = next(f["field_id"] for f in restored_desc["fields"] if f["name"] == "doc_text")
 
             restored_indexes, _ = self.list_indexes(client, restored_collection_name)
-            for expected_idx in ("idx_meta_category", "idx_meta_score", "idx_meta_nested_flat"):
-                assert expected_idx in restored_indexes, (
-                    f"Expected JSON index {expected_idx} in restored indexes {restored_indexes}"
+            for idx_name, source_def in source_json_index_defs.items():
+                assert idx_name in restored_indexes, (
+                    f"Expected JSON index {idx_name} in restored indexes {restored_indexes}"
+                )
+                restored_info, _ = self.describe_index(client, restored_collection_name, idx_name)
+                restored_def = {key: restored_info.get(key) for key in definition_keys}
+                assert restored_def == source_def, (
+                    f"Restored JSON index {idx_name} definition mismatch: expected {source_def}, got {restored_def}"
                 )
 
             # Capture a verification snapshot of the restored collection before loading and verify its target
