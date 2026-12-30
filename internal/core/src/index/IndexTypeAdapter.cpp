@@ -392,15 +392,16 @@ AdaptIndexType(const IndexTypeAdapterRequest& request) {
                 "array text index requires a VarChar struct sub-field");
             result.family =
                 ScalarFamily(request.index_type, result.value_type, true);
+        } else if (request.is_nested && request.index_type == "Asceneding") {
+            // Historical releases registered "Asceneding" with STLSORTChecker,
+            // which permitted string elements on ARRAY, and the previous
+            // nested branch routed it directly to kSort.
+            result.family = families::kSort;
         } else {
-            const bool legacy_nested_ascending =
-                request.is_nested && request.index_type == "Asceneding" &&
-                !IsStringType(request.element_type);
             if (request.index_type != HYBRID_INDEX_TYPE &&
                 request.index_type != BITMAP_INDEX_TYPE &&
                 request.index_type != INVERTED_INDEX_TYPE &&
-                request.index_type != ASCENDING_SORT &&
-                !legacy_nested_ascending) {
+                request.index_type != ASCENDING_SORT) {
                 ThrowInfo(Unsupported,
                           "unsupported ARRAY index type: {}",
                           request.index_type);

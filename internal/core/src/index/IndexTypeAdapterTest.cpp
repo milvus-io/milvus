@@ -185,7 +185,16 @@ TEST(IndexTypeAdapterTest, LegacyAscenedingCompatibilityPreserved) {
     EXPECT_EQ(nested.family, families::kSort);
     EXPECT_EQ(nested.artifact_type, ScalarIndexType::STLSORT);
 
-    // String fields, non-nested ARRAY, and nested string ARRAY remain rejected.
+    // Nested string ARRAY also keeps legacy "Asceneding" load compatibility
+    // because the historical STLSORTChecker permitted string ARRAY elements.
+    const auto nested_str = AdaptIndexType({.index_type = "Asceneding",
+                                            .field_type = DataType::ARRAY,
+                                            .element_type = DataType::VARCHAR,
+                                            .is_nested = true});
+    EXPECT_EQ(nested_str.family, families::kSort);
+    EXPECT_EQ(nested_str.artifact_type, ScalarIndexType::STLSORT);
+
+    // Primitive string fields and non-nested ARRAY remain rejected.
     for (const auto field_type :
          {DataType::VARCHAR, DataType::STRING, DataType::TEXT}) {
         SCOPED_TRACE(static_cast<int>(field_type));
@@ -199,12 +208,6 @@ TEST(IndexTypeAdapterTest, LegacyAscenedingCompatibilityPreserved) {
                                           .field_type = DataType::ARRAY,
                                           .element_type = DataType::INT64,
                                           .is_nested = false}));
-    });
-    ExpectSegcoreError(ErrorCode::Unsupported, [&] {
-        static_cast<void>(AdaptIndexType({.index_type = "Asceneding",
-                                          .field_type = DataType::ARRAY,
-                                          .element_type = DataType::VARCHAR,
-                                          .is_nested = true}));
     });
 }
 
