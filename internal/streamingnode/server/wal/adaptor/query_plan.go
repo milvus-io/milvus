@@ -169,7 +169,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	}
 	readyCtx, cancel := context.WithDeadlineCause(ctx, readyWaitDeadline, errLocalReadWaitTimeout)
 	defer cancel()
-	response, err = planner.plan(ctx, readyCtx, ctx, req)
+	response, err = planner.plan(ctx, planWait{ready: readyCtx, progress: ctx}, req)
 	if err == errLocalReadWaitTimeout {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -202,7 +202,11 @@ type queryPlanner struct {
 	resources queryReadRuntimeProvider
 }
 
-func (p queryPlanner) plan(ctx, readyCtx, progressCtx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+type planWait struct {
+	ready, progress context.Context
+}
+
+func (p queryPlanner) plan(ctx context.Context, wait planWait, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
 	if req == nil || req.GetShardId() == nil {
 		return nil, viewerror.NewUnknownError("query plan request misses shard id")
 	}
@@ -232,10 +236,10 @@ func (p queryPlanner) plan(ctx, readyCtx, progressCtx context.Context, req *view
 		schema = nil
 		opts.BypassHandoff = true
 	}
-	lease, err := views.AcquireUpViewForPlanning(ctx, readyCtx, progressCtx, shardID, schema, opts)
+	lease, err := views.AcquireUpViewForPlanning(ctx, wait.ready, wait.progress, shardID, schema, opts)
 	leaseTimer.End(err)
 	if err != nil {
-		return nil, readWaitError(ctx, readyCtx, err)
+		return nil, readWaitError(ctx, wait.ready, err)
 	}
 	defer lease.Release()
 	if req.GetStatisticsRequest() == nil && schemaVersion != lease.Meta.GetSchemaVersion() {
@@ -259,13 +263,13 @@ func (p queryPlanner) plan(ctx, readyCtx, progressCtx context.Context, req *view
 	}
 
 	var skipSearch bool // Per-View pruning can also leave an empty topology. Only an optimizer skip applies to both Views.
-	primary, err := p.buildPlannedQueryForLease(ctx, progressCtx, req, lease, viewShardID, mvcc, nil, &skipSearch)
+	primary, err := p.buildPlannedQueryForLease(ctx, wait.progress, req, lease, viewShardID, mvcc, nil, &skipSearch)
 	if err != nil {
 		return nil, err
 	}
 	response = &viewpb.GetQueryPlanResponse{Primary: primary}
 	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
-		target, err := p.buildPlannedQueryForLease(ctx, progressCtx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+		target, err := p.buildPlannedQueryForLease(ctx, wait.progress, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
 		// Only a failure local to the mirror may fall back to the source.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

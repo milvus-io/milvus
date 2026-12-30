@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -55,8 +54,8 @@ func (q roQuery) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (res
 				return q.resolve(ctx, waitCtx, req, vc, target, barrier)
 			},
 		}
-		resp, err := planner.plan(planCtx, waitCtx, waitCtx, req)
-		if err = q.mapError(ctx, err, false); err != nil {
+		resp, err := planner.plan(planCtx, planWait{ready: waitCtx, progress: waitCtx}, req)
+		if err = q.mapPlanError(ctx, err); err != nil {
 			return nil, err
 		}
 		return resp, nil
@@ -67,8 +66,8 @@ func (q roQuery) openScope(ctx context.Context, scope viewquery.ReadScope) (*vie
 	w := q.reader
 	deadline := readWALWaitDeadline(ctx)
 	return w.withReadLifetime(ctx, w.availableCtx, func(scopeCtx context.Context) (*viewquery.OpenedReadScope, error) {
-		if w.readViews == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
-			return nil, viewerror.NewNotPrimaryError("query replica lacks serving view")
+		if err := w.validateViewScope(w.readViews, scope); err != nil {
+			return nil, q.mapScopeError(ctx, err)
 		}
 		waitCtx, cancel := context.WithDeadlineCause(scopeCtx, deadline, errLocalReadWaitTimeout)
 		defer cancel()
@@ -76,12 +75,12 @@ func (q roQuery) openScope(ctx context.Context, scope viewquery.ReadScope) (*vie
 		var err error
 		// A just-committed Strong plan may be ahead of the writer heartbeat.
 		if floor := max(scope.MVCC.GetGrowingTimetick(), scope.MVCC.GetTransformingTimetick()); !scope.SkipGrowing && floor > 0 {
-			err = w.replicaBuffer.WaitThrough(waitCtx, floor)
+			err = q.waitThrough(waitCtx, floor)
 		}
 		if err == nil {
-			opened, err = w.openViewScope(scopeCtx, waitCtx, w.readViews, scope)
+			opened, err = w.readViews.OpenScopeWithWaitContext(scopeCtx, waitCtx, scope)
 		}
-		if err = q.mapError(ctx, readWaitError(scopeCtx, waitCtx, err), true); err != nil {
+		if err = q.mapScopeError(ctx, readWaitError(scopeCtx, waitCtx, err)); err != nil {
 			if opened != nil {
 				opened.Release()
 			}
@@ -93,24 +92,40 @@ func (q roQuery) openScope(ctx context.Context, scope viewquery.ReadScope) (*vie
 
 var errMissingBaseline = errors.New("query replica has no MVCC baseline")
 
-func (q roQuery) mapError(ctx context.Context, err error, execution bool) error {
+func (q roQuery) mapPlanError(ctx context.Context, err error) error {
+	if err == errMissingBaseline {
+		err = viewerror.NewNotPrimaryError("%s", err)
+	}
+	return q.mapReadError(ctx, err)
+}
+
+func (q roQuery) mapScopeError(ctx context.Context, err error) error {
+	if err != nil {
+		ve := viewerror.AsViewError(err)
+		if ve.IsViewNotFound() || ve.IsViewInvalidated() {
+			err = viewerror.NewNotPrimaryError("query replica lacks serving view")
+		}
+	}
+	return q.mapReadError(ctx, err)
+}
+
+func (q roQuery) mapReadError(ctx context.Context, err error) error {
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	if q.reader.availableCtx.Err() != nil || errors.Is(err, io.EOF) {
+	if q.reader.availableCtx.Err() != nil {
 		return viewerror.NewOnShutdownError("query replica WAL is unavailable")
 	}
-	if err == nil {
-		return nil
-	}
-	if err == errLocalReadWaitTimeout || err == errMissingBaseline {
+	if err == errLocalReadWaitTimeout {
 		return viewerror.NewNotPrimaryError("%s", err)
 	}
-	if execution {
-		ve := viewerror.AsViewError(err)
-		if ve.IsViewNotFound() || ve.IsViewInvalidated() {
-			return viewerror.NewNotPrimaryError("query replica lacks serving view")
-		}
+	return err
+}
+
+func (q roQuery) waitThrough(ctx context.Context, target uint64) error {
+	err := q.reader.replicaBuffer.WaitThrough(ctx, target)
+	if errors.Is(err, io.EOF) {
+		return viewerror.NewOnShutdownError("query replica WAL is unavailable")
 	}
 	return err
 }
@@ -152,12 +167,15 @@ func (q roQuery) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (target, ba
 func (q roQuery) resolve(ctx, waitCtx context.Context, req *viewpb.GetQueryPlanRequest, vc string, target, barrier uint64) (*viewpb.QueryPlanMVCC, error) {
 	w := q.reader
 	if source, physical := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc); physical {
-		if err := w.replicaBuffer.WaitThrough(waitCtx, target); err != nil {
+		if err := q.waitThrough(waitCtx, target); err != nil {
 			return nil, readWaitError(ctx, waitCtx, err)
 		}
 		return source.QueryPlanMvcc, nil
 	}
 	if err := w.writerClock.WaitCovered(ctx, waitCtx, w.replicaBuffer, target); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
+		}
 		return nil, readWaitError(ctx, waitCtx, err)
 	}
 	current, ok := w.replicaBuffer.QuerySnapshot(vc, barrier)

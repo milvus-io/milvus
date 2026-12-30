@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -115,7 +116,7 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 	waitCtx, cancel := context.WithDeadlineCause(ctx, deadline, errLocalReadWaitTimeout)
 	defer cancel()
 	pair, err := q.resolve(ctx, waitCtx, req, vc, target, barrier)
-	return pair, q.mapError(ctx, err, false)
+	return pair, q.mapPlanError(ctx, err)
 }
 
 func TestROQueryPlanIdleBounded(t *testing.T) {
@@ -790,10 +791,19 @@ func TestROQueryErrorMapping(t *testing.T) {
 	q := roQuery{newQueryReader(t, 100)}
 	ctx := t.Context()
 	for _, err := range []error{viewerror.NewViewNotFound("missing candidate"), viewerror.NewViewInvalidated("schema changed")} {
-		require.Same(t, err, q.mapError(ctx, err, false))
-		require.True(t, viewerror.AsViewError(q.mapError(ctx, err, true)).IsNotPrimary())
+		require.Same(t, err, q.mapPlanError(ctx, err))
+		require.True(t, viewerror.AsViewError(q.mapScopeError(ctx, err)).IsNotPrimary())
 	}
+	// EOF outside the replica buffer and writer clock belongs to its source.
+	require.ErrorIs(t, q.mapPlanError(ctx, io.EOF), io.EOF)
+	require.ErrorIs(t, q.mapScopeError(ctx, io.EOF), io.EOF)
+	q.reader.replicaBuffer.Close()
+	_, err := q.reader.OpenScope(ctx, phase2Scope(101, 101))
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+	q.reader.readViews = nil
+	_, err = q.reader.OpenScope(ctx, phase2Scope(101, 101))
+	require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "validate the scope before waiting on the closed buffer")
 	// An unrelated deadline from the optimizer must not be mistaken for a wait.
-	require.ErrorIs(t, q.mapError(ctx, context.DeadlineExceeded, false), context.DeadlineExceeded)
-	require.ErrorIs(t, q.mapError(ctx, readWaitError(ctx, ctx, context.DeadlineExceeded), false), context.DeadlineExceeded)
+	require.ErrorIs(t, q.mapPlanError(ctx, context.DeadlineExceeded), context.DeadlineExceeded)
+	require.ErrorIs(t, q.mapPlanError(ctx, readWaitError(ctx, ctx, context.DeadlineExceeded)), context.DeadlineExceeded)
 }

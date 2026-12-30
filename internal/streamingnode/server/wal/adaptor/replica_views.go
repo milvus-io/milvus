@@ -201,6 +201,12 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bool) {
 	key := op.command.View.QueryViewKey()
 	target := op.command.View.State()
+	// Preparing has its own Ready wait. One Up command shares a deadline
+	// across pre-commit Ready reports, commit retries and activation.
+	var upDeadline time.Time
+	if target == qviews.QueryViewStateUp {
+		upDeadline = replicaSyncDeadline()
+	}
 	defer func() {
 		h.mu.Lock()
 		if h.operations[key] == op {
@@ -234,7 +240,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		}
 		switch {
 		case target == qviews.QueryViewStateUp && !appliedUp && (state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUp):
-			if !committed && !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, op.command.View.IntoProto()) {
+			if !committed && !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, upDeadline, op.command.View.IntoProto()) {
 				return
 			}
 			// Serialize the last publication and local dispatch with the next
@@ -247,6 +253,10 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			h.mu.Unlock()
 			appliedUp = true
 			continue
+		case target == qviews.QueryViewStateUp && appliedUp && state == qviews.QueryViewStateUp:
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp, upDeadline) != nil {
+				return
+			}
 		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateReady:
 			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, replicaSyncDeadline()) != nil {
 				return
@@ -262,7 +272,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 				if target != qviews.QueryViewStateDown && !retireUp {
 					h.publishDown(op)
 				}
-				if !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateDown, result.IntoProto()) {
+				if !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateDown, replicaSyncDeadline(), result.IntoProto()) {
 					return
 				}
 			}
@@ -304,11 +314,10 @@ func replicaSyncDeadline() time.Time {
 	return time.Now().Add(paramtable.Get().QueryViewCfg.ReplicaSyncTimeout.GetAsDurationByParse())
 }
 
-func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, v *viewpb.QueryViewOfShard) bool {
+func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time, v *viewpb.QueryViewOfShard) bool {
 	catalog := h.catalog.(interface {
 		CommitReplicaQueryView(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error
 	})
-	deadline := replicaSyncDeadline()
 	for ctx.Err() == nil {
 		err := h.publisher.WithReports(ctx, key, want, deadline, func(t *streamingpb.WALReplicaTopology) error {
 			// A superseding command must wait for this bounded attempt. Canceling

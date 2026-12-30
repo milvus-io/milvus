@@ -123,14 +123,15 @@ idle TimeTicks free of additional WAL writes.
 The RO reports local state in `view_report` and sends a separate
 `WALReplicaShardAccessReport` only for nonempty per-shard counts, checked
 once a second. The writer merges counts on its own feedback window.
-`buffer_floor` carries `WALReplicaBufferFloor.time_tick`, the inclusive lower
-bound of the retained suffix including active recovery pins. Each connection
+`buffer_floor` carries `WALReplicaBufferFloor.time_tick`, the inclusive upper
+bound of the released prefix. The retained suffix is `(floor, through]`.
+Active recovery pins limit how far the floor can advance. Each connection
 reports again. Replaced watches lose their votes and floors. Metadata GC
 requires a confirmed membership and a floor from every member. The RW uses
 their minimum with its local floor and checks the PChannel revision in the
 GC transaction. [Tombstone collection](wal-replica-commit.md#recoverystorage-tombstone-collection)
 
-The RW seeds the initial snapshot with durable Up records from its own PChannel catalog. On promotion it drops local Preparing views absent from that catalog. QueryCoord's ViewSync syncer replays outstanding Preparing, unacknowledged Up, Down and Dropped commands when it reconnects. A replayed Preparing or uncommitted Up waits for the required segment assignments before the RW sends Preparing to ROs. The RW captures the signal set and latest checkpoint and registers the subscriber under the same lock. Later changes enter a bounded queue. Updates for one view may coalesce to its latest action. Withdrawing Preparing requires an explicit Down or Dropped. A slow subscriber disconnects and reconciles from a new snapshot. Only absence from a **complete snapshot** triggers the RO's existing retirement, lease and reference-drain rules. [Coord recovery](../../../../internal/views/coord/coordview/shard_view_registry.go) · [Syncer retry semantics](../qviews/syncer.md)
+The RW seeds the initial snapshot with durable Up records from its own PChannel catalog. On promotion it drops local Preparing views absent from that catalog. QueryCoord's ViewSync syncer replays outstanding Preparing, unacknowledged Up, Down and Dropped commands when it reconnects. A replayed Preparing or uncommitted Up waits for the required segment assignments before the RW sends Preparing to ROs. The RW captures the signal set and latest checkpoint and registers the subscriber under the same lock. For a slow subscriber, `Publisher` coalesces changes to the latest checkpoint and view targets. The watch worker sends each diff to the RPC goroutine over an unbuffered channel. Withdrawing Preparing requires an explicit Down or Dropped. If the transport or stream disconnects, the RO reconciles from a fresh snapshot on reconnect. Only absence from a **complete snapshot** triggers the RO's existing retirement, lease and reference-drain rules. [Coord recovery](../../../../internal/views/coord/coordview/shard_view_registry.go) · [Syncer retry semantics](../qviews/syncer.md)
 
 An RO restoring an Up from the SN catalog starts in UpRecovering. For in-progress Preparing and Down targets, Coord's durable intent and the RW's synchronization govern the outcome. An RO can start from etcd without an RW. Serving requires a confirmed target, recovered resources and a valid read lease. An unconfirmed view remains in recovery. The RO uses the complete definition supplied by the current writer. After reconnect or source change it drains a local view missing from the snapshot using its saved definition. A repeated Down uses the newly supplied control fields so it can preempt an existing lease. The RW applies replayed commands to its local view and its subscribers. Coord persists a target before sending it. [SN Up records](../../../../internal/metastore/kv/streamingnode/kv_catalog.go) · [Coord publication order](../../../../internal/views/coord/coordview/dirty_view_flush_scheduler.go)
 
@@ -138,15 +139,15 @@ A cold process can recover a durable Up while a Down command is pending. It inhe
 
 ## 4. Confirming Up and Down
 
-`queryView.replicaSyncTimeout` (default `10s`, refreshable) limits each wait
-for RO reports. Reports from all current members of a confirmed topology
+`queryView.replicaSyncTimeout` (default `10s`, refreshable) bounds the RW's
+wait for RO reports per QueryView command. Reports from all current members of a confirmed topology
 finish the wait early. On timeout the RW logs lagging replica IDs, the view
 key and the target state, then proceeds. A nonpositive value skips waiting
 for RO reports. A superseding command cancels the current wait.
 
 1. On Preparing, each replica pins its suffix and subscription, loads the durable baseline and verifies schema, ownership and catch-up. Once locally Ready, the RW waits for Ready reports before reporting Ready to Coord. Up also satisfies Ready.
-2. On Up, the RW waits for Ready before committing durable Up. It publishes and applies Up locally, then reports Up to Coord immediately. Phase 1 can wait for a matching Ready replica to activate. An RO must still prepare locally before serving.
-3. On Down, the RW forwards the drain target. Each participant honors its own leases and references. After local drain the RW waits for Down or Dropped reports, deletes durable Up and reports Down. Expiry permits deletion while an RO is still draining. A restarted writer receives outstanding targets from ViewSync.
+2. On Up, the RW sets one deadline when coordination starts. Unless Up is already durable, the RW waits for Ready reports before committing Up. It publishes Up and applies it locally, then waits for Up reports before reporting Up to Coord. Both waits share the deadline, including time spent retrying the commit. This gives healthy ROs time to switch to a new version even when the schema is unchanged, as with Truncate. An RO still on the previous version at expiry may lag behind Coord.
+3. On Down, the RW forwards the drain target. Each participant honors its own leases and references. After local drain the RW waits for Down or Dropped reports, deletes durable Up and reports Down. Expiry permits deletion while an RO is still draining. A query holding an RO plan beyond `replicaSyncTimeout` may need to retry if a remote QueryNode retires the view. A restarted writer receives outstanding targets from ViewSync.
 4. The RO sends the logical view key and local state in WALQueryViewReport. The RW takes WALReplicaID and writer term from the current watch and tracks each view per replica. Only reports valid for the current transition advance confirmation. A repeated Ready counts once. Once the target is Down, a late Ready cannot confirm drain. An RO accepts an asynchronous preparation result only if it still belongs to the current resource reference. [Report matching](../../../../internal/views/coord/coordview/syncer/pending_sync_query_views.go) · [Preparation checks](../../../../internal/streamingnode/server/wal/vchannel/queryresource/manager.go)
 
 If an RO fails to load a given (ShardID, QueryViewVersion), it stays Preparing and retries that version with backoff. Success produces a Ready report on the current watch without a new QueryCoord command. The RW reports its own permanent preparation or assignment failure through ViewSync and publishes Down for that version. An existing Up version continues under its lease.

@@ -647,10 +647,9 @@ func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
 	require.EqualValues(t, 1, window.Shards[shard].RequestCount)
 
 	// Exercise the actual writer append and scanner across in-place handoff.
-	inspector := resource.Resource().TimeTickInspector()
 	w := writer.(*walAdaptorImpl)
 	before := w.param.MVCCManager.GetConfirmedTimeTick()
-	inspector.TriggerRecoveryBarrier(channel)
+	w.TriggerRecoveryBarrier()
 	require.Eventually(t, func() bool {
 		pair, ok := reader.replicaBuffer.QuerySnapshot("historical", 0)
 		return ok && pair.GrowingTimetick > before && pair.TransformingTimetick == pair.GrowingTimetick &&

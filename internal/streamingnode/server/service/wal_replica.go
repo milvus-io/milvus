@@ -8,7 +8,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
@@ -80,6 +79,7 @@ func (s *WALReplicaService) SyncWALReplicas(stream streamingpb.StreamingNodeWALR
 }
 
 type replicaWatchTarget interface {
+	TriggerRecoveryBarrier()
 	ReplicaPublisher() *replica.Publisher
 	ReplicaTimeTick() (persisted, confirmed uint64)
 	MergeShardAccess(qviews.ShardID, uint64)
@@ -112,9 +112,7 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 		return err
 	}
 	defer sub.Close()
-	if r := resource.Resource(); r != nil && r.TimeTickInspector() != nil {
-		r.TimeTickInspector().TriggerRecoveryBarrier(route)
-	}
+	target.TriggerRecoveryBarrier()
 
 	if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: snapshot}}); err != nil {
 		return err

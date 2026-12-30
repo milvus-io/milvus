@@ -363,3 +363,67 @@ func TestPlanningReadyWait(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanningUnknownReplicaWakeup(t *testing.T) {
+	for _, scenario := range []string{"preparing sibling", "new shard", "all preparing"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				mgr := newMockResourceManager()
+				h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), mgr, nil)
+				apply := func(id int64, state viewpb.QueryViewState) qviews.QueryViewKey {
+					meta := buildHandlerTestMeta(1)
+					meta.ReplicaId, meta.State = id, state
+					view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+					h.ApplyViews([]handler.ApplyView{{View: view}})
+					return view.QueryViewKey()
+				}
+				ready := func(key qviews.QueryViewKey) {
+					res, ok := mgr.getAcquired(key)
+					require.True(t, ok)
+					res.OnReady()
+				}
+
+				first := apply(1, viewpb.QueryViewState_QueryViewStatePreparing)
+				if scenario != "all preparing" {
+					ready(first)
+				}
+				var sibling qviews.QueryViewKey
+				if scenario != "new shard" {
+					sibling = apply(2, viewpb.QueryViewState_QueryViewStatePreparing)
+				}
+
+				id := qviews.ShardID{VChannel: testVChannel, ReplicaID: qviews.UnknownReplicaID}
+				wait, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				result := make(chan queryLeaseResult, 1)
+				start := time.Now()
+				go func() {
+					lease, err := h.AcquireUpViewForPlanning(ctx, wait, ctx, id, nil, PlanningOptions{WaitForReady: true})
+					result <- queryLeaseResult{lease, err}
+				}()
+				synctest.Wait()
+				if scenario == "all preparing" {
+					got := <-result
+					require.Nil(t, got.lease)
+					require.True(t, viewerror.AsViewError(got.err).IsViewNotFound())
+				} else {
+					require.Empty(t, result)
+					if scenario == "new shard" {
+						sibling = apply(3, viewpb.QueryViewState_QueryViewStatePreparing)
+						synctest.Wait()
+					}
+					ready(sibling)
+					synctest.Wait()
+					require.Empty(t, result)
+					apply(sibling.ShardID.ReplicaID, viewpb.QueryViewState_QueryViewStateUp)
+					got := <-result
+					require.NoError(t, got.err)
+					defer got.lease.Release()
+					require.Equal(t, sibling.ShardID.ReplicaID, got.lease.Meta.ReplicaId)
+				}
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
+}

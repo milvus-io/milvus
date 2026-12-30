@@ -68,10 +68,17 @@ func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadSc
 }
 
 func (w *roWALAdaptorImpl) openViewScope(ctx, waitCtx context.Context, h *snview.SNQueryViewHandler, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
-	if h == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
-		return nil, viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
+	if err := w.validateViewScope(h, scope); err != nil {
+		return nil, err
 	}
 	return h.OpenScopeWithWaitContext(ctx, waitCtx, scope)
+}
+
+func (w *roWALAdaptorImpl) validateViewScope(h *snview.SNQueryViewHandler, scope viewquery.ReadScope) error {
+	if h == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
+		return viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
+	}
+	return nil
 }
 
 func (w *roWALAdaptorImpl) withReadLifetime(ctx, available context.Context, open func(context.Context) (*viewquery.OpenedReadScope, error)) (*viewquery.OpenedReadScope, error) {

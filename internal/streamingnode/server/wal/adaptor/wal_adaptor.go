@@ -156,6 +156,10 @@ func (w *walAdaptorImpl) PersistedTimeTick() (uint64, error) {
 	return w.param.WriteAheadBuffer.PersistedTimeTick()
 }
 
+func (w *walAdaptorImpl) TriggerRecoveryBarrier() {
+	resource.Resource().TimeTickInspector().TriggerRecoveryBarrier(w.Channel())
+}
+
 func (w *walAdaptorImpl) ReplicaTimeTick() (uint64, uint64) {
 	return w.param.MVCCManager.GetReplicaTimeTick()
 }

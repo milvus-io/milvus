@@ -73,6 +73,7 @@ type SNQueryViewHandler struct {
 	ctx           context.Context
 	pchannel      string
 	shards        map[qviews.ShardID]*snShardView
+	shardsChanged chan struct{}
 	catalog       metastore.StreamingNodeCataLog
 	resMgr        StreamingNodeResourceManager
 	leaseDuration time.Duration
@@ -124,6 +125,7 @@ func recoverSNQueryViewHandler(
 		shard.leaseDuration = h.leaseDuration
 		shard.onEmpty = h.makeOnEmpty(shardID)
 		h.shards[shardID] = shard
+		h.notifyShardsChangedLocked()
 	}
 	views = slices.Clone(views)
 	// A vchannel runtime is shared by replicas. Register the oldest recovered
@@ -206,6 +208,7 @@ func (h *SNQueryViewHandler) CloseForHandoff() {
 		shards = append(shards, shard)
 	}
 	h.shards = make(map[qviews.ShardID]*snShardView)
+	h.notifyShardsChangedLocked()
 	h.mu.Unlock()
 
 	for _, shard := range shards {
@@ -234,8 +237,16 @@ func (h *SNQueryViewHandler) getOrCreateShard(shardID qviews.ShardID) *snShardVi
 		}
 		shard.queriesStopped = h.queriesStopped
 		h.shards[shardID] = shard
+		h.notifyShardsChangedLocked()
 	}
 	return shard
+}
+
+func (h *SNQueryViewHandler) notifyShardsChangedLocked() {
+	if h.shardsChanged != nil {
+		close(h.shardsChanged)
+		h.shardsChanged = nil
+	}
 }
 
 func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardView) {
@@ -244,6 +255,7 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 		defer h.mu.Unlock()
 		if h.shards[shardID] == emptyShard {
 			delete(h.shards, shardID)
+			h.notifyShardsChangedLocked()
 		}
 	}
 }
@@ -287,34 +299,52 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx, readyCtx, recoveryCtx
 			return nil, viewerror.NewOnShutdownError("query view handler is shutting down")
 		}
 		var candidates []*snShardView
-		if shard := h.shards[shardID]; shard != nil {
-			candidates = append(candidates, shard)
-		} else if shardID.ReplicaID == qviews.UnknownReplicaID {
+		var shardsChanged <-chan struct{}
+		if shardID.ReplicaID == qviews.UnknownReplicaID {
+			if h.shardsChanged == nil {
+				h.shardsChanged = make(chan struct{})
+			}
+			shardsChanged = h.shardsChanged
 			for id, candidate := range h.shards {
 				if id.VChannel == shardID.VChannel {
 					candidates = append(candidates, candidate)
 				}
 			}
+		} else if shard := h.shards[shardID]; shard != nil {
+			candidates = append(candidates, shard)
 		}
 		h.mu.Unlock()
 		// Check every replica before waiting: a recovering replica must not
 		// hide an already servable one. Never nest shard locks under h.mu.
-		recovering := false
+		hasWait, recovering := false, false
 		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
 		for _, candidate := range candidates {
+			// Subscribe before scanning so a Preparing sibling cannot reach
+			// Up between the failed lookup and notification registration.
+			var changed <-chan struct{}
+			if len(candidates) > 1 {
+				changed = candidate.watchRecovery()
+			}
 			lease, wait, err := candidate.tryAcquireUpViewForSchema(ctx, schema, opts)
 			if lease != nil {
 				return lease, nil
 			}
 			if wait != nil {
+				hasWait = true
 				recovering = recovering || wait.recovering
-				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(wait.changed)})
+				changed = wait.changed
 			} else if !viewerror.AsViewError(err).IsViewNotFound() {
 				return nil, err
 			}
+			if changed != nil {
+				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+			}
 		}
-		if len(waits) == 1 {
+		if !hasWait {
 			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
+		}
+		if shardsChanged != nil {
+			waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(shardsChanged)})
 		}
 		// An eligible recovery takes precedence over Ready, including for
 		// requests that can use any logical replica of the VChannel.

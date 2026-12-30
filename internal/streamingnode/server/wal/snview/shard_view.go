@@ -597,6 +597,12 @@ func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32)
 	}
 }
 
+func (s *snShardView) watchRecovery() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recoveryChangedLocked()
+}
+
 // Caller holds the shard mutex. Notifications carry no references to resources.
 func (s *snShardView) recoveryChangedLocked() <-chan struct{} {
 	if s.recoveryChanged == nil {

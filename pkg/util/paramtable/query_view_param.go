@@ -154,7 +154,7 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Formatter:    formatDurationWithMillisecondFallback,
 		Version:      "3.1.0",
 		DefaultValue: "10s",
-		Doc:          "Maximum time the RW waits for RO replicas to acknowledge QueryView state transitions (Ready, Up, Down) before proceeding with local/catalog state progression. Non-positive values proceed immediately without waiting for RO reports. Does not affect metadata GC buffer_floor synchronization.",
+		Doc:          "RW wait budget for RO reports per QueryView command. Preparing waits for Ready. Up shares one deadline across Ready before commit and Up before reporting to Coord. Down waits for Down or Dropped. Non-positive values skip report waits. Metadata GC still requires buffer_floor synchronization.",
 		Export:       true,
 	}
 	p.ReplicaSyncTimeout.Init(base.mgr)

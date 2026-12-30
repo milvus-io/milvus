@@ -53,6 +53,11 @@ the second value without a physical WAL append. The RO clears both values on
 disconnect or a fresh snapshot. The RO sends per-shard counts separately in
 nonempty `WALReplicaShardAccessReport` frames.
 
+For slow subscribers, `Publisher` coalesces checkpoint and view changes to
+the latest state. The watch worker hands diffs to the RPC goroutine over
+an unbuffered channel. After a stream or transport disconnect, the RO
+reconciles from a fresh snapshot.
+
 For Bounded, Session and scalar barriers, `covered(target)` holds when the
 scanner has reached the target, or the writer has confirmed the target and
 the scanner has reached the writer's persisted prefix. The first condition
@@ -82,21 +87,20 @@ On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Prep
 ## QueryView confirmation across replicas
 
 The RW matches reports by active watch, ShardID and QueryViewVersion.
-`queryView.replicaSyncTimeout` (default `10s`) bounds each wait for RO
-acknowledgements. A nonpositive value skips these waits. After local
-preparation the RW waits for Ready before reporting Ready to Coord.
-When Coord requests Up, it waits for Ready before persisting Up, then
-publishes and applies Up locally and immediately reports Up to Coord.
-For Down the RW distributes the drain request, drains locally
-and waits for Down before deleting durable Up. A lagging or disconnected
-RO can delay each step only until its deadline. Local leases, call
-references and resource preparation still apply on every replica.
+`queryView.replicaSyncTimeout` (default `10s`) bounds RO report waits per
+command. A nonpositive value skips these waits.
+
+- Preparing waits for RO Ready reports after local preparation, then the RW reports Ready to Coord.
+- Up starts one deadline for both the Ready reports before committing Up and the Up reports after publication and local activation. The RW reports Up to Coord when current ROs acknowledge Up or the remaining budget expires. Healthy ROs can switch versions before Coord observes a same-schema change such as Truncate.
+- Down drains local leases and references, then waits for RO Down or Dropped reports before deleting durable Up. On timeout the RW may proceed while an RO still drains. A query holding an RO plan longer than `replicaSyncTimeout` may need to retry if a remote QueryNode retires the view.
 
 `Publisher.WithReports` always captures a confirmed topology under its
 mutex for a catalog commit. It releases the mutex before the transaction,
 which checks both topology and writer term. Retries reuse the original
-deadline. Metadata GC still requires the inclusive `WALReplicaBufferFloor.time_tick`
-of every current subscriber, including recovery pins, and a confirmed revision.
+deadline. Metadata GC still requires a confirmed revision and a `buffer_floor`
+from every current RO. `WALReplicaBufferFloor.time_tick` is the inclusive
+upper bound of the released prefix. Each RO retains `(floor, through]`,
+with active recovery pins limiting floor advancement.
 [Membership confirmation](wal-replica-protocol.md#4-confirming-up-and-down)
 
 ## Runtime costs

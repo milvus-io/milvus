@@ -18,7 +18,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
@@ -38,8 +37,10 @@ func (*replicaFloorManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error)
 type gcWriterWAL struct {
 	wal.WAL
 	publisher *replica.Publisher
+	barriers  atomic.Int32
 }
 
+func (w *gcWriterWAL) TriggerRecoveryBarrier()                 { w.barriers.Add(1) }
 func (w *gcWriterWAL) ReplicaTimeTick() (uint64, uint64)       { return 0, 0 }
 func (w *gcWriterWAL) MergeShardAccess(qviews.ShardID, uint64) { panic("unexpected shard access") }
 func (w *gcWriterWAL) ReplicaPublisher() *replica.Publisher    { return w.publisher }
@@ -194,8 +195,6 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 	paramtable.Init()
 	grace := &paramtable.Get().CommonCfg.GracefulTime
 	defer grace.SwapTempValue(grace.SwapTempValue("5000"))
-	resource.InitForTest(t)
-	defer resource.Release()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -209,11 +208,8 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 		var accesses uint64
 		defer mockey.Mock((*gcWriterWAL).ReplicaTimeTick).To(func() (uint64, uint64) { p.CleanupFloor(0); return persisted.Load(), confirmed.Load() }).Build().UnPatch()
 		defer mockey.Mock((*gcWriterWAL).MergeShardAccess).To(func(_ qviews.ShardID, n uint64) { p.CleanupFloor(0); accesses += n }).Build().UnPatch()
-		defer mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build().UnPatch()
-		var triggers []types.PChannelInfo
-		defer mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "TriggerRecoveryBarrier")).To(func(ch types.PChannelInfo) {
-			triggers = append(triggers, ch)
-		}).Build().UnPatch()
+		writer := &gcWriterWAL{publisher: p}
+		defer mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(writer, nil).Build().UnPatch()
 		w := &timeTickWatch{
 			ctx: ctx, requests: make(chan *streamingpb.WatchWALReplicaStateRequest),
 			sent: make(chan *streamingpb.WatchWALReplicaStateResponse, 16),
@@ -222,7 +218,7 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 		result := make(chan error, 1)
 		go func() { result <- NewWALReplicaService(&replicaFloorManager{}, nil).WatchWALReplicaState(w) }()
 		synctest.Wait()
-		require.Equal(t, []types.PChannelInfo{{Name: "p", Term: 4, WALReplicaID: 1, AccessMode: types.AccessModeRW}}, triggers)
+		require.EqualValues(t, 1, writer.barriers.Load())
 		require.NotNil(t, (<-w.sent).GetSnapshot())
 		require.EqualValues(t, 125, (<-w.sent).GetTimeTick().ConfirmedTimeTick)
 		// The already armed timer samples unchanged values, then picks up
