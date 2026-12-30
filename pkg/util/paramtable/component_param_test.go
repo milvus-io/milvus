@@ -3328,6 +3328,7 @@ func TestQueryNodeLoadCPUCgroupPolicy(t *testing.T) {
 		{"cpu.weight.nice=10;cpu.weight=1", "cpu.weight.nice", "cpu.weight"},
 		{"idle;cpu.idle=1", "cpu.idle", "cpu.idle"},
 		{"cpu.weight=1;cpu.weight=10", "cpu.weight", "cpu.weight"},
+		{"cpu.idle=1;cpu.weight=5;cpu.weight.nice=10", "cpu.idle", "cpu.weight"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
