@@ -242,7 +242,7 @@ class Future : public IFuture {
     async(folly::Executor::KeepAlive<> executor,
           int priority,
           Fn&& fn,
-          PoolType pool_type = PoolType::kSearch) noexcept {
+          PoolType pool_type = PoolType::kSearch) {
         auto future = std::make_unique<Future<R>>(pool_type);
         // setup the interrupt handler for the promise.
         future->setInterruptHandler();
@@ -371,7 +371,7 @@ class Future : public IFuture {
 
     /// @brief async consume the result of the future.
     void
-    registerConsumeCallback() noexcept {
+    registerConsumeCallback() {
         // set up the result consume arm and exception consume arm.
         promise_->getSemiFuture()
             .via(&folly::InlineExecutor::instance())

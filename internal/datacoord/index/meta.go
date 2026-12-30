@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -631,7 +632,7 @@ func (m *IndexMeta) GetIndexIDByName(collID int64, indexName string) map[int64]u
 	return indexID2CreateTs
 }
 
-func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID UniqueID) *indexpb.SegmentIndexState {
+func (m *IndexMeta) GetSegmentIndexState(collID, segmentID, indexID UniqueID) *indexpb.SegmentIndexState {
 	classify := m.indexClassifier(collID)
 	state := &indexpb.SegmentIndexState{
 		SegmentID:  segmentID,
@@ -1087,7 +1088,7 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 	return nil
 }
 
-func (m *IndexMeta) IsUnIndexedSegment(collectionID UniqueID, segID UniqueID) bool {
+func (m *IndexMeta) IsUnIndexedSegment(collectionID, segID UniqueID) bool {
 	return m.GetUnIndexedSegmentIDsForIndexTask(collectionID, []UniqueID{segID}).Contain(segID)
 }
 
@@ -1176,6 +1177,73 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 		}
 	}
 	return indexes, segmentIndexes
+}
+
+// GetActiveFieldIndexType returns the active non-deleted index type configured on
+// (collectionID, fieldID) for ClusterRouteHook telemetry/policy, or "" when absent.
+func (m *IndexMeta) GetActiveFieldIndexType(collectionID, fieldID UniqueID) string {
+	if m == nil || collectionID <= 0 || fieldID <= 0 {
+		return ""
+	}
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+	var latest *model.Index
+	for _, idx := range m.Indexes[collectionID] {
+		if idx != nil && !idx.IsDeleted && idx.FieldID == fieldID {
+			if latest == nil || idx.IndexID > latest.IndexID {
+				latest = idx
+			}
+		}
+	}
+	if latest == nil {
+		return ""
+	}
+	for _, raw := range []string{common.GetIndexType(latest.IndexParams), common.GetIndexType(latest.TypeParams)} {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" && !strings.EqualFold(trimmed, meta.InvalidIndexType) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// TryGetActiveFieldMetricType performs a non-blocking read of the active non-deleted
+// index metric_type on (collectionID, fieldID). Returns (metric, hasActiveIndex, acquiredLock);
+// acquiredLock == false indicates fieldIndexLock contention so callers holding outer locks
+// (such as DataView state.mu) can abort and retry without lock-order inversion.
+func (m *IndexMeta) TryGetActiveFieldMetricType(collectionID, fieldID UniqueID) (string, bool, bool) {
+	if m == nil || collectionID <= 0 || fieldID <= 0 {
+		return "", false, true
+	}
+	if !m.fieldIndexLock.TryRLock() {
+		return "", false, false
+	}
+	defer m.fieldIndexLock.RUnlock()
+	var latest *model.Index
+	for _, idx := range m.Indexes[collectionID] {
+		if idx != nil && !idx.IsDeleted && idx.FieldID == fieldID {
+			if latest == nil || idx.IndexID > latest.IndexID {
+				latest = idx
+			}
+		}
+	}
+	if latest == nil {
+		return "", false, true
+	}
+	for _, kv := range latest.IndexParams {
+		if strings.EqualFold(kv.GetKey(), common.MetricTypeKey) {
+			if v := strings.ToUpper(strings.TrimSpace(kv.GetValue())); v != "" {
+				return v, true, true
+			}
+		}
+	}
+	for _, kv := range latest.TypeParams {
+		if strings.EqualFold(kv.GetKey(), common.MetricTypeKey) {
+			if v := strings.ToUpper(strings.TrimSpace(kv.GetValue())); v != "" {
+				return v, true, true
+			}
+		}
+	}
+	return "", true, true
 }
 
 // getCurrentSegmentIndexTasks snapshots current task slots without the physical
@@ -1987,7 +2055,7 @@ func (m *IndexMeta) GetIndexJSON(collectionID int64) string {
 	return string(ret)
 }
 
-func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID UniqueID) (bool, []*metricsinfo.IndexedField) {
+func (m *IndexMeta) GetSegmentIndexedFields(collectionID, segmentID UniqueID) (bool, []*metricsinfo.IndexedField) {
 	m.fieldIndexLock.RLock()
 	fieldIndexesMap, ok := m.Indexes[collectionID]
 	if !ok {

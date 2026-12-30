@@ -382,26 +382,30 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
     } catch (...) {
         error = std::current_exception();
     }
-    auto future = milvus::futures::Future<Plan>::async(
-        milvus::futures::getLoadCPUExecutor(),
-        milvus::futures::ExecutePriority::HIGH,
-        [segment,
-         info = std::move(info),
-         fields = std::move(fields),
-         metadata = std::move(metadata),
-         error](folly::CancellationToken token) -> Plan* {
-            if (error) {
-                std::rethrow_exception(error);
-            }
-            milvus::OpContext ctx(token);
-            return segment
-                ->PrepareLoadPlan(
-                    &ctx, info ? &*info : nullptr, fields, metadata)
-                .release();
-        },
-        milvus::futures::PoolType::kLoad);
-    return static_cast<CFuture*>(static_cast<void*>(
-        static_cast<milvus::futures::IFuture*>(future.release())));
+    try {
+        auto future = milvus::futures::Future<Plan>::async(
+            milvus::futures::getLoadCPUExecutor(),
+            milvus::futures::ExecutePriority::HIGH,
+            [segment,
+             info = std::move(info),
+             fields = std::move(fields),
+             metadata = std::move(metadata),
+             error](folly::CancellationToken token) -> Plan* {
+                if (error) {
+                    std::rethrow_exception(error);
+                }
+                milvus::OpContext ctx(token);
+                return segment
+                    ->PrepareLoadPlan(
+                        &ctx, info ? &*info : nullptr, fields, metadata)
+                    .release();
+            },
+            milvus::futures::PoolType::kLoad);
+        return static_cast<CFuture*>(static_cast<void*>(
+            static_cast<milvus::futures::IFuture*>(future.release())));
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 CStatus
@@ -432,7 +436,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
 }
 
 CFuture*
-AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) {
+AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) try {
     auto* plan = static_cast<
         milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
     const auto sequence_id = milvus::OpContext{}.sequence_id;
@@ -448,6 +452,8 @@ AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) {
         milvus::futures::PoolType::kLoad);
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }
 
 void
@@ -531,16 +537,20 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
         return static_cast<CFuture*>(static_cast<void*>(
             static_cast<milvus::futures::IFuture*>(future.release())));
     } catch (...) {
-        auto error = std::current_exception();
-        auto future = milvus::futures::Future<bool>::async(
-            milvus::futures::getLoadCPUExecutor(),
-            milvus::futures::ExecutePriority::NORMAL,
-            [error](folly::CancellationToken) -> bool* {
-                std::rethrow_exception(error);
-            },
-            milvus::futures::PoolType::kLoad);
-        return static_cast<CFuture*>(static_cast<void*>(
-            static_cast<milvus::futures::IFuture*>(future.release())));
+        try {
+            auto error = std::current_exception();
+            auto future = milvus::futures::Future<bool>::async(
+                milvus::futures::getLoadCPUExecutor(),
+                milvus::futures::ExecutePriority::NORMAL,
+                [error](folly::CancellationToken) -> bool* {
+                    std::rethrow_exception(error);
+                },
+                milvus::futures::PoolType::kLoad);
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(future.release())));
+        } catch (...) {
+            return nullptr;
+        }
     }
 }
 
@@ -580,41 +590,52 @@ AsyncReopenSegment(CTraceContext c_trace,
             milvus::futures::PoolType::kLoad);
         return static_cast<CFuture*>(static_cast<void*>(
             static_cast<milvus::futures::IFuture*>(future.release())));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     } catch (std::exception& e) {
-        // Keep the ORIGINAL error code (a typed SegcoreError, e.g. a
-        // retriable storage failure from preflight, must not collapse into
-        // UnexpectedError) while still prefixing the preflight context.
-        auto code = milvus::UnexpectedError;
-        if (auto* se = dynamic_cast<const milvus::SegcoreError*>(&e)) {
-            code = se->get_error_code();
+        try {
+            // Keep the ORIGINAL error code (a typed SegcoreError, e.g. a
+            // retriable storage failure from preflight, must not collapse into
+            // UnexpectedError) while still prefixing the preflight context.
+            auto code = milvus::UnexpectedError;
+            if (auto* se = dynamic_cast<const milvus::SegcoreError*>(&e)) {
+                code = se->get_error_code();
+            }
+            std::string error_msg = e.what();
+            auto future = milvus::futures::Future<bool>::async(
+                milvus::futures::getLoadCPUExecutor(),
+                milvus::futures::ExecutePriority::NORMAL,
+                [code, error_msg = std::move(error_msg)](
+                    folly::CancellationToken cancel_token) -> bool* {
+                    (void)cancel_token;
+                    ThrowInfo(code,
+                              "AsyncReopenSegment preflight failed: {}",
+                              error_msg);
+                    return nullptr;
+                },
+                milvus::futures::PoolType::kLoad);
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(future.release())));
+        } catch (...) {
+            return nullptr;
         }
-        std::string error_msg = e.what();
-        auto future = milvus::futures::Future<bool>::async(
-            milvus::futures::getLoadCPUExecutor(),
-            milvus::futures::ExecutePriority::NORMAL,
-            [code, error_msg = std::move(error_msg)](
-                folly::CancellationToken cancel_token) -> bool* {
-                (void)cancel_token;
-                ThrowInfo(
-                    code, "AsyncReopenSegment preflight failed: {}", error_msg);
-                return nullptr;
-            },
-            milvus::futures::PoolType::kLoad);
-        return static_cast<CFuture*>(static_cast<void*>(
-            static_cast<milvus::futures::IFuture*>(future.release())));
     } catch (...) {
-        auto eptr = std::current_exception();
-        auto future = milvus::futures::Future<bool>::async(
-            milvus::futures::getLoadCPUExecutor(),
-            milvus::futures::ExecutePriority::NORMAL,
-            [eptr](folly::CancellationToken cancel_token) -> bool* {
-                (void)cancel_token;
-                std::rethrow_exception(eptr);
-                return nullptr;
-            },
-            milvus::futures::PoolType::kLoad);
-        return static_cast<CFuture*>(static_cast<void*>(
-            static_cast<milvus::futures::IFuture*>(future.release())));
+        try {
+            auto eptr = std::current_exception();
+            auto future = milvus::futures::Future<bool>::async(
+                milvus::futures::getLoadCPUExecutor(),
+                milvus::futures::ExecutePriority::NORMAL,
+                [eptr](folly::CancellationToken cancel_token) -> bool* {
+                    (void)cancel_token;
+                    std::rethrow_exception(eptr);
+                    return nullptr;
+                },
+                milvus::futures::PoolType::kLoad);
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(future.release())));
+        } catch (...) {
+            return nullptr;
+        }
     }
 }
 
@@ -664,7 +685,7 @@ SegmentLoad(CTraceContext c_trace,
 }
 
 CFuture*
-AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
+AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) try {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
 
     const auto sequence_id = milvus::OpContext{}.sequence_id;
@@ -683,6 +704,8 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
         milvus::futures::PoolType::kLoad);
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }
 
 CStatus
@@ -843,6 +866,65 @@ AsyncSearch(CTraceContext c_trace,
             uint64_t entity_ttl_physical_time_us,
             bool filter_only,
             bool enable_expr_cache) {
+    return AsyncSearchWithClusterHints(c_trace,
+                                       c_segment,
+                                       c_plan,
+                                       c_placeholder_group,
+                                       timestamp,
+                                       consistency_level,
+                                       collection_ttl,
+                                       entity_ttl_physical_time_us,
+                                       filter_only,
+                                       enable_expr_cache,
+                                       0,
+                                       0,
+                                       0,
+                                       nullptr,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       0);
+}
+
+CFuture*  // Future<milvus::SearchResult*>
+AsyncSearchWithClusterHints(CTraceContext c_trace,
+                            CSegmentInterface c_segment,
+                            CSearchPlan c_plan,
+                            CPlaceholderGroup c_placeholder_group,
+                            uint64_t timestamp,
+                            int32_t consistency_level,
+                            uint64_t collection_ttl,
+                            uint64_t entity_ttl_physical_time_us,
+                            bool filter_only,
+                            bool enable_expr_cache,
+                            int64_t expected_rows,
+                            int64_t field_id,
+                            int64_t nq,
+                            const uint32_t* query_indices,
+                            const uint32_t* cluster_counts,
+                            int64_t active_count,
+                            const int32_t* cluster_ids,
+                            int64_t cluster_id_count,
+                            const int32_t* topks,
+                            int64_t topks_count,
+                            const int32_t* search_budgets,
+                            int64_t search_budgets_count) try {
+    auto cluster_hints = milvus::CopyClusterSearchHints(expected_rows,
+                                                        field_id,
+                                                        nq,
+                                                        query_indices,
+                                                        cluster_counts,
+                                                        active_count,
+                                                        cluster_ids,
+                                                        cluster_id_count,
+                                                        topks,
+                                                        topks_count,
+                                                        search_budgets,
+                                                        search_budgets_count);
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::Plan*>(c_plan);
     auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
@@ -859,7 +941,8 @@ AsyncSearch(CTraceContext c_trace,
          collection_ttl,
          entity_ttl_physical_time_us,
          filter_only,
-         enable_expr_cache](folly::CancellationToken cancel_token) {
+         enable_expr_cache,
+         cluster_hints](folly::CancellationToken cancel_token) {
             milvus::tracer::StorageTrace trace("SegCoreSearch", parent);
             AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
                        "search requires non-empty placeholder group");
@@ -918,7 +1001,8 @@ AsyncSearch(CTraceContext c_trace,
                     filter_only,
                     enable_expr_cache,
                     trace.Span(),
-                    trace_ctx);
+                    trace_ctx,
+                    cluster_hints);
             }
             search_result->read_lease_ = std::move(read_lease);
             if (!filter_only &&
@@ -934,6 +1018,10 @@ AsyncSearch(CTraceContext c_trace,
 
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    // CopyClusterSearchHints is noexcept; only Future::async allocation can throw here,
+    // and Go's cgo.Async maps a nullptr CFuture directly to CodeMemAllocateFailed.
+    return nullptr;
 }
 
 void
@@ -970,7 +1058,7 @@ AsyncRetrieve(CTraceContext c_trace,
               bool ignore_non_pk,
               int32_t consistency_level,
               uint64_t collection_ttl,
-              uint64_t entity_ttl_physical_time_us) {
+              uint64_t entity_ttl_physical_time_us) try {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
     auto future = milvus::futures::Future<CRetrieveResult>::async(
@@ -1018,6 +1106,8 @@ AsyncRetrieve(CTraceContext c_trace,
         });
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }
 
 namespace {
@@ -1547,7 +1637,7 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
                      int64_t limit_size,
                      int32_t consistency_level,
                      uint64_t collection_ttl,
-                     uint64_t entity_ttl_physical_time_us) {
+                     uint64_t entity_ttl_physical_time_us) try {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
     auto future = milvus::futures::Future<CRetrieveArrowResult>::async(
@@ -1705,6 +1795,8 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
         });
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }
 
 void
@@ -1733,7 +1825,7 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
                            CRetrievePlan c_plan,
                            int64_t* offsets,
                            int64_t len,
-                           bool identity_take_allowed) {
+                           bool identity_take_allowed) try {
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<const milvus::query::RetrievePlan*>(c_plan);
 
@@ -1790,6 +1882,8 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
         });
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }
 
 CFuture*

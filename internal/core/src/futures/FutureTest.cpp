@@ -813,3 +813,44 @@ TEST(Futures, ConsumeAndDestroyDuringNotification) {
     state.finish.signal();
     executor.join();
 }
+
+TEST(Futures, SynchronousBadAllocPropagatesWithoutTerminate) {
+    using ProducerFn = int* (*)(folly::CancellationToken);
+    static_assert(
+        !noexcept(
+            Future<int>::async(std::declval<folly::Executor::KeepAlive<>>(),
+                               0,
+                               std::declval<ProducerFn>())),
+        "Future::async must not be noexcept so synchronous std::bad_alloc "
+        "propagates to extern C catch (...) -> nullptr");
+
+    struct ThrowingMoveProducer {
+        bool arm_throw = false;
+        ThrowingMoveProducer() = default;
+        ThrowingMoveProducer(const ThrowingMoveProducer&) = default;
+        ThrowingMoveProducer(ThrowingMoveProducer&& other)
+            : arm_throw(other.arm_throw) {
+            if (arm_throw) {
+                throw std::bad_alloc();
+            }
+        }
+        int*
+        operator()(folly::CancellationToken) const {
+            return new int(1);
+        }
+    };
+
+    folly::CPUThreadPoolExecutor executor(1);
+    const double inflight_before =
+        milvus::monitor::internal_cgo_inflight_task_total_search.Value();
+
+    ThrowingMoveProducer producer;
+    producer.arm_throw = true;
+    EXPECT_THROW(Future<int>::async(&executor, 0, std::move(producer)),
+                 std::bad_alloc);
+
+    EXPECT_DOUBLE_EQ(
+        inflight_before,
+        milvus::monitor::internal_cgo_inflight_task_total_search.Value());
+    executor.join();
+}
