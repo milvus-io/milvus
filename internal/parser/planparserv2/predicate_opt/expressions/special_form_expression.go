@@ -226,27 +226,33 @@ func (e *SpecialFormExpression) exportIn(reference *ReferenceExpression) (*planp
 	if reference.Type().IsUnion() {
 		return exportUnionIn(reference.ColumnInfo(), e.arguments[1:], values, e.listTemplate), nil
 	}
-	return exportInTerm(reference.ColumnInfo(), values, e.listTemplate), nil
+	return exportInTerm(reference.ColumnInfo(), values, termRedactionName(e.listTemplate, e.arguments[1:])), nil
 }
 
 // Groups concrete candidate types in first-seen order and joins homogeneous terms with OR.
+// Each emitted term keeps a redaction name derived from the whole-list binding or its own
+// candidates, so a split bound list is never exported with caller-supplied values unredacted.
 func exportUnionIn(column *planpb.ColumnInfo, candidates []Expression, values []*planpb.GenericValue, templateVariableName string) *planpb.Expr {
-	groups := make(map[schemapb.DataType][]*planpb.GenericValue)
+	type termGroup struct {
+		values     []*planpb.GenericValue
+		candidates []Expression
+	}
+	groups := make(map[schemapb.DataType]*termGroup)
 	var kinds []schemapb.DataType
 	for i, candidate := range candidates {
 		kind := candidate.Type().Kind()
-		if _, exists := groups[kind]; !exists {
+		group, exists := groups[kind]
+		if !exists {
+			group = &termGroup{}
+			groups[kind] = group
 			kinds = append(kinds, kind)
 		}
-		groups[kind] = append(groups[kind], values[i])
-	}
-	// A subset of the original list cannot be rebound as the whole list.
-	if len(kinds) > 1 {
-		templateVariableName = ""
+		group.values = append(group.values, values[i])
+		group.candidates = append(group.candidates, candidate)
 	}
 	var result *planpb.Expr
 	for _, kind := range kinds {
-		term := exportInTerm(column, groups[kind], templateVariableName)
+		term := exportInTerm(column, groups[kind].values, termRedactionName(templateVariableName, groups[kind].candidates))
 		if result == nil {
 			result = term
 		} else {
@@ -274,6 +280,21 @@ func exportInTerm(column *planpb.ColumnInfo, values []*planpb.GenericValue, temp
 		}},
 		IsTemplate: templateVariableName != "",
 	}
+}
+
+// termRedactionName returns a non-empty name when the whole-list binding or any
+// candidate carries template provenance, so the exported term is elided by the
+// redactor. The name is a redaction hint, not a fill binding.
+func termRedactionName(listTemplate string, candidates []Expression) string {
+	if listTemplate != "" {
+		return listTemplate
+	}
+	for _, candidate := range candidates {
+		if literal, ok := candidate.(*LiteralExpression); ok && literal.TemplateVariableName() != "" {
+			return literal.TemplateVariableName()
+		}
+	}
+	return ""
 }
 
 // Reports an encoding capability refusal independently of semantic validity.

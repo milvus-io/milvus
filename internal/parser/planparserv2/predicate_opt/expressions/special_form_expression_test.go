@@ -56,7 +56,8 @@ func TestSpecialFormIn(t *testing.T) {
 	require.Equal(t, IncompatibleChildren, failure.Category())
 }
 
-// Scalar placeholders do not identify a list binding, even when their names coincide.
+// Template-derived candidates name the exported term even without a whole-list
+// binding, so caller-supplied values are always redacted.
 func TestInTemplateExport(t *testing.T) {
 	field := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64}, semantics.Int64Type, "age")
 	value := semantics.NewInteger(semantics.Int64Type, 18)
@@ -75,8 +76,8 @@ func TestInTemplateExport(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			native, err := NewSpecialFormExpression(In, args).ToExpr()
 			require.NoError(t, err)
-			require.Empty(t, native.GetTermExpr().GetTemplateVariableName())
-			require.False(t, native.GetIsTemplate())
+			require.Equal(t, "x", native.GetTermExpr().GetTemplateVariableName())
+			require.True(t, native.GetIsTemplate())
 			require.Len(t, native.GetTermExpr().GetValues(), 1)
 		})
 	}
@@ -86,17 +87,26 @@ func TestInTemplateExport(t *testing.T) {
 	require.NoError(t, err)
 	native, err := rebuilt.ToExpr()
 	require.NoError(t, err)
-	require.Empty(t, native.GetTermExpr().GetTemplateVariableName())
-	require.False(t, native.GetIsTemplate())
+	require.Equal(t, "x", native.GetTermExpr().GetTemplateVariableName())
+	require.True(t, native.GetIsTemplate())
 
 	union := NewBoundInExpression([]Expression{path, y, fraction}, "y")
 	split, err := union.ToExpr()
 	require.NoError(t, err)
 	for _, part := range []*planpb.Expr{split.GetBinaryExpr().GetLeft(), split.GetBinaryExpr().GetRight()} {
 		require.Len(t, part.GetTermExpr().GetValues(), 1)
-		require.Empty(t, part.GetTermExpr().GetTemplateVariableName())
-		require.False(t, part.GetIsTemplate())
+		require.Equal(t, "y", part.GetTermExpr().GetTemplateVariableName())
+		require.True(t, part.GetIsTemplate())
 	}
+}
+
+// termRedactionName prefers the whole-list binding, then any candidate's name.
+func TestInTermRedactionName(t *testing.T) {
+	plain := NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, 1))
+	x := NewTemplateLiteralExpression(semantics.NewInteger(semantics.Int64Type, 2), "x")
+	require.Equal(t, "", termRedactionName("", []Expression{plain, plain}))
+	require.Equal(t, "x", termRedactionName("", []Expression{plain, x}))
+	require.Equal(t, "list", termRedactionName("list", []Expression{plain}))
 }
 
 // Verify NULL testing accepts any semantic Type while native export distinguishes columns from paths and constants.
