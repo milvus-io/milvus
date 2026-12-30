@@ -112,7 +112,7 @@ type candidateBuild struct {
 	firstReplicaIDs map[int64]bool
 }
 
-func (p queryPlanner) buildCandidates(ctx context.Context, progressDeadline time.Time, req *viewpb.GetQueryPlanRequest, route candidate.RouteRequest, snap *candidate.Snapshot) (*viewpb.GetQueryPlanResponse, error) {
+func (p queryPlanner) buildCandidates(ctx context.Context, progressDeadline time.Time, req *viewpb.GetQueryPlanRequest, route candidate.RouteRequest, snap *candidate.Snapshot) (*viewpb.GetQueryPlanResponse, bool, error) {
 	b := candidateBuild{
 		planner: p, req: req, route: route, snap: snap,
 		set: candidatePlanSet{pins: make(map[*viewpb.ReplicaRoute]*snview.QueryViewLease)},
@@ -121,31 +121,31 @@ func (p queryPlanner) buildCandidates(ctx context.Context, progressDeadline time
 	versions, byDV := groupCandidates(snap)
 	var groups []*stagedGroup
 	for _, dv := range versions {
-		g, err := b.stageGroup(ctx, progressDeadline, dv, byDV[dv])
-		if err != nil || g == nil {
-			return nil, err // A retired pin or changed snapshot requires a fresh scan.
+		g, rescan, err := b.stageGroup(ctx, progressDeadline, dv, byDV[dv])
+		if err != nil || rescan {
+			return nil, rescan, err // A retired pin or changed snapshot requires a fresh scan.
 		}
 		if len(g.wire.GetRoutes()) > 0 {
 			groups = append(groups, g)
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if snap.Changed() {
-		return nil, nil
+		return nil, true, nil
 	}
 	if len(groups) == 0 {
 		if b.unavailable != nil {
-			return nil, b.unavailable
+			return nil, false, b.unavailable
 		}
-		return nil, viewerror.NewAllCandidatesExcluded()
+		return nil, false, viewerror.NewAllCandidatesExcluded()
 	}
 	groups = b.set.retainGroups(groups)
 	return p.finalizeCandidates(ctx, req, route, snap, b.set, groups, b.mvcc, b.skip)
 }
 
-func (b *candidateBuild) stageGroup(ctx context.Context, progressDeadline time.Time, dv qviews.DataVersion, routes []stagedRoute) (*stagedGroup, error) {
+func (b *candidateBuild) stageGroup(ctx context.Context, progressDeadline time.Time, dv qviews.DataVersion, routes []stagedRoute) (*stagedGroup, bool, error) {
 	g := &stagedGroup{rows: make(map[int64]int64)}
 	newReplicaIDs := make(map[int64]bool)
 	for _, item := range routes {
@@ -159,13 +159,13 @@ func (b *candidateBuild) stageGroup(ctx context.Context, progressDeadline time.T
 		}
 		rescan, err := b.tryRoute(ctx, progressDeadline, dv, item, g, newReplicaIDs)
 		if err != nil || rescan {
-			return nil, err
+			return nil, rescan, err
 		}
 	}
 	if b.firstReplicaIDs == nil && len(newReplicaIDs) > 0 {
 		b.firstReplicaIDs = newReplicaIDs
 	}
-	return g, nil
+	return g, false, nil
 }
 
 // Rejected routes release their pins immediately. A stale snapshot invalidates
@@ -174,7 +174,7 @@ func (b *candidateBuild) tryRoute(ctx context.Context, progressDeadline time.Tim
 	c, r := item.candidate, item.route
 	id := c.ShardID
 	v := qviews.QueryViewVersion{DataVersion: dv, QueryVersion: r.QueryVersion}
-	lease, err := b.planner.views.PinView(ctx, id, v, false)
+	lease, err := b.planner.views.PinView(ctx, id, v, candidate.RenewOnCommit)
 	if err != nil {
 		if ve := viewerror.AsViewError(err); ve.IsViewInvalidated() || ve.IsViewNotFound() {
 			return true, nil
@@ -266,13 +266,13 @@ func (set candidatePlanSet) retainGroups(groups []*stagedGroup) []*stagedGroup {
 
 // Only a completely built and still-current response can advance a window,
 // extend leases or contribute feedback.
-func (p queryPlanner) finalizeCandidates(ctx context.Context, req *viewpb.GetQueryPlanRequest, route candidate.RouteRequest, snap *candidate.Snapshot, set candidatePlanSet, groups []*stagedGroup, mvcc *viewpb.QueryPlanMVCC, skip bool) (*viewpb.GetQueryPlanResponse, error) {
+func (p queryPlanner) finalizeCandidates(ctx context.Context, req *viewpb.GetQueryPlanRequest, route candidate.RouteRequest, snap *candidate.Snapshot, set candidatePlanSet, groups []*stagedGroup, mvcc *viewpb.QueryPlanMVCC, skip bool) (*viewpb.GetQueryPlanResponse, bool, error) {
 	response := &viewpb.GetQueryPlanResponse{Mvcc: mvcc}
 	emitted := make(map[int64][]*viewpb.ReplicaRoute)
 	var replicas []int64
 	for _, g := range groups {
 		if err := p.finishGroup(ctx, g, mvcc, set, skip); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		response.Groups = append(response.Groups, g.wire)
 		for _, r := range g.wire.Routes {
@@ -284,10 +284,10 @@ func (p queryPlanner) finalizeCandidates(ctx context.Context, req *viewpb.GetQue
 	}
 	qviews.OmitUnchangedQueryPayloads(response, req)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if snap.Changed() {
-		return nil, nil
+		return nil, true, nil
 	}
 
 	// Publish only after every group and the final snapshot check succeeded.
@@ -310,7 +310,7 @@ func (p queryPlanner) finalizeCandidates(ctx context.Context, req *viewpb.GetQue
 		}
 	}
 	p.views.RecordShardAccess(qviews.ShardID{VChannel: route.VChannel, ReplicaID: replicas[rand.IntN(len(replicas))]})
-	return response, nil
+	return response, false, nil
 }
 
 func (p queryPlanner) finishGroup(ctx context.Context, g *stagedGroup, mvcc *viewpb.QueryPlanMVCC, set candidatePlanSet, skip bool) error {

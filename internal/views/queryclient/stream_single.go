@@ -104,7 +104,7 @@ func (s *shardExecutor) QueryStream(ctx context.Context, req *ShardQueryRequest,
 	}
 	request := *req
 	request.setupCtx, request.registerCancel = nil, nil
-	params := request.params()
+	params := request.params(s.selectionConfig(), execStream)
 	// The immutable schema is shared. Keep the reducer's order and aggregate
 	// specifications independent of the caller without copying its wire plan.
 	schema := request.Schema

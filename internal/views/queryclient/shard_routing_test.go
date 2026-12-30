@@ -152,13 +152,13 @@ func TestPlanningFailuresDoNotCreateExclusions(t *testing.T) {
 			client := newTestShard(1, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
 			defer client.Close()
 			ctx, permit := beginBreakerTest(t, client.breaker, "p_1v0")
-			plan, err := client.executeRoutingAttempt(ctx, "p_1v0", &shardExecParams{
+			pick, _, err := client.selectOrPlan(ctx, &shardExecParams{
 				buildPlanReq: func(channel string) *viewpb.GetQueryPlanRequest {
 					return &viewpb.GetQueryPlanRequest{Vchannel: channel}
 				},
-			}, permit, &shardRetryState{retry: NewQueryRetryContext()})
+			}, permit, &shardRetryState{retry: permit.retry, key: logicalShard{vchannel: "p_1v0"}})
 			require.ErrorIs(t, err, failure)
-			require.Nil(t, plan)
+			require.Nil(t, pick.Primary)
 			require.Empty(t, client.breaker.Snapshot("").GoneNodes)
 			require.Empty(t, client.breaker.Snapshot("p_1v0").ExcludedViews)
 			require.Empty(t, permit.retry.failedNodes)

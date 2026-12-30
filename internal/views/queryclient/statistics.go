@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -35,8 +36,9 @@ func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *
 }
 
 func (s *shardExecutor) statistics(ctx context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {
-	var rows atomic.Int64
-	_, err := s.executeShard(ctx, channel, &shardExecParams{
+	params := &shardExecParams{
+		selection:    s.selectionConfig(),
+		mode:         execStatistics,
 		collectionID: collectionID,
 		barrierMVCC:  barrierMVCC,
 		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
@@ -45,38 +47,43 @@ func (s *shardExecutor) statistics(ctx context.Context, channel string, collecti
 				Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: req},
 			}
 		},
-		execute: func(ctx context.Context, a *plannedShard) (result *ShardPlan, err error) {
-			timer := clientFanout.Begin()
-			defer timer.EndError(&err)
-			plan := a.response
-			statistics := a.response.GetGrowingInlineResponse().GetStatisticsResponse()
-			if statistics == nil || plan.GetStatisticsRequest() == nil {
-				return a.plan, merr.WrapErrServiceInternalMsg("statistics response misses growing result or partition scope")
-			}
-			for _, node := range plan.WorkNodes {
-				if node.GetQueryNode() == nil {
-					return a.plan, merr.WrapErrServiceInternalMsg("statistics plan contains a non-QueryNode worker")
-				}
-			}
-			// Each retry replaces both the growing count and any partial QN counts.
-			rows.Store(statistics.GetRowCount())
-			workers := s.dispatch(a.opts)
-			err = workers.fanOutToWorkNodes(ctx, a.plan.WorkNodes, plan, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shard qviews.ShardID) error {
-				response, err := workers.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
-					ShardId: shard.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
-					PartitionIds: plan.GetStatisticsRequest().GetPartitionIds(),
-				})
-				if err != nil {
-					return err
-				}
-				rows.Add(response.GetRowCount())
-				return nil
-			})
-			return a.plan, err
-		},
-	})
-	if err != nil {
-		return 0, err
 	}
-	return rows.Load(), nil
+	dispatch := func(ctx context.Context, a *plannedShard, _ time.Time) (result attemptResult[int64]) {
+		result.plan = a.plan
+		var rows atomic.Int64
+		timer := clientFanout.Begin()
+		defer timer.EndError(&result.err)
+		plan := a.response
+		statistics := a.response.GetGrowingInlineResponse().GetStatisticsResponse()
+		if statistics == nil || plan.GetStatisticsRequest() == nil {
+			result.err = merr.WrapErrServiceInternalMsg("statistics response misses growing result or partition scope")
+			return result
+		}
+		for _, node := range plan.WorkNodes {
+			if node.GetQueryNode() == nil {
+				result.err = merr.WrapErrServiceInternalMsg("statistics plan contains a non-QueryNode worker")
+				return result
+			}
+		}
+		// Each retry replaces both the growing count and any partial QN counts.
+		rows.Store(statistics.GetRowCount())
+		workers := s.dispatch(a.opts)
+		result.err = workers.fanOutToWorkNodes(ctx, a.plan.WorkNodes, plan, a.plan.ShardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shard qviews.ShardID) error {
+			response, err := workers.StatisticsOnView(ctx, node, &viewpb.StatisticsOnViewRequest{
+				ShardId: shard.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
+				PartitionIds: plan.GetStatisticsRequest().GetPartitionIds(),
+			})
+			if err != nil {
+				return err
+			}
+			rows.Add(response.GetRowCount())
+			return nil
+		})
+		if result.err == nil {
+			result.value = rows.Load()
+		}
+		return result
+	}
+	result := executeShard(ctx, s, channel, params, &shardRetryState{}, dispatch)
+	return result.value, result.err
 }

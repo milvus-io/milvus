@@ -81,10 +81,11 @@ func TestHedgeDispatchOptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resp := retrySearchPlan("p_1v0", 1, 11, true)
 		s := hedgeTestClient(t, resp, &legacyServiceClient{})
-		params := retrySearchRequest().params()
-		params.execute = func(ctx context.Context, primary *plannedShard) (*ShardPlan, error) {
+		params := retrySearchRequest().params(s.selectionConfig(), execBatch)
+		r := &shardRetryState{}
+		dispatch := func(ctx context.Context, primary *plannedShard, _ time.Time) attemptResult[*batchResponses[int]] {
 			started := make(chan struct{})
-			res := runHedge(ctx, s, params.retryState, params.selection, primary, func(branch context.Context, shard *plannedShard, _ *batchResponses[int]) error {
+			return runHedge(ctx, s, r, params.selection, primary, func(branch context.Context, shard *plannedShard, _ *batchResponses[int]) error {
 				opts := shard.opts
 				assert.Equal(t, shard == primary, opts.pending != nil)
 				assert.True(t, opts.clonePayload)
@@ -101,11 +102,10 @@ func TestHedgeDispatchOptions(t *testing.T) {
 				assert.NotSame(t, primary.opts.observation, opts.observation)
 				return nil
 			})
-			return res.plan, res.err
 		}
-		plan, err := s.executeShard(t.Context(), "p_1v0", params)
-		require.NoError(t, err)
-		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+		result := executeShard(t.Context(), s, "p_1v0", params, r, dispatch)
+		require.NoError(t, result.err)
+		require.EqualValues(t, 2, result.plan.ShardID.ReplicaID)
 	})
 }
 

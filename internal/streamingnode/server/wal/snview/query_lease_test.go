@@ -347,35 +347,60 @@ func TestControlledDownClearsFreshLeaseWithoutActiveCalls(t *testing.T) {
 	require.Nil(t, entry.downTimer)
 }
 
+func TestPinViewRenewalMode(t *testing.T) {
+	h, shard, entry, _, _ := leasedUpView(t, time.Hour)
+	ctx, id := t.Context(), shard.shardID
+	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
+	before := entry.leaseExpireAt
+	pin, err := h.PinView(ctx, id, version, candidate.RenewOnCommit)
+	require.NoError(t, err)
+	require.Equal(t, before, entry.leaseExpireAt)
+	pin.Release()
+	pin.Renew()
+	require.Equal(t, before, entry.leaseExpireAt)
+
+	_, err = h.PinView(ctx, qviews.ShardID{VChannel: "missing"}, version, candidate.RenewOnAcquire)
+	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = h.PinView(canceled, id, version, candidate.RenewOnAcquire)
+	require.ErrorIs(t, err, context.Canceled)
+
+	pin, err = h.PinView(ctx, id, version, candidate.RenewOnAcquire)
+	require.NoError(t, err)
+	pin.Release()
+	require.True(t, entry.leaseExpireAt.After(before))
+}
+
 func TestPinViewRechecksPendingDownAndShutdown(t *testing.T) {
 	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
 	ctx, id := t.Context(), shard.shardID
-	candidate, err := h.InspectCandidate(ctx, id, candidate.RouteRequest{})
+	cand, err := h.InspectCandidate(ctx, id, candidate.RouteRequest{})
 	require.NoError(t, err)
-	require.NotNil(t, candidate.Target)
-	version := *candidate.Target
-	_, err = h.PinView(ctx, id, qviews.QueryViewVersion{}, true)
+	require.NotNil(t, cand.Target)
+	version := *cand.Target
+	_, err = h.PinView(ctx, id, qviews.QueryViewVersion{}, candidate.RenewOnAcquire)
 	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 
-	lease, err := h.PinView(ctx, id, version, true)
+	lease, err := h.PinView(ctx, id, version, candidate.RenewOnAcquire)
 	require.NoError(t, err)
 	lease.Release()
 	pushLeaseDown(h, reports)
 	shard.mu.Lock()
 	entry.leaseExpireAt = time.Now().Add(-time.Second)
 	shard.mu.Unlock()
-	_, err = h.PinView(ctx, id, version, true)
+	_, err = h.PinView(ctx, id, version, candidate.RenewOnAcquire)
 	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 	require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
 	require.Zero(t, entry.queryRefs)
 	select {
-	case <-candidate.Changed:
+	case <-cand.Changed:
 	default:
 		t.Fatal("snapshot must observe the completed Down")
 	}
 
 	shard.stopQueryAcquisition()
-	_, err = h.PinView(ctx, id, version, false)
+	_, err = h.PinView(ctx, id, version, candidate.RenewOnCommit)
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 	_, err = h.AcquireLatestUpView(ctx, id)
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())

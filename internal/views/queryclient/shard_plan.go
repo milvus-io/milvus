@@ -30,7 +30,7 @@ type plannedShard struct {
 
 func (s *shardExecutor) planShard(ctx context.Context, vchannel string, params *shardExecParams, attempt *routingAttempt, r *shardRetryState, bypass bool, opts wal.PlanOptions) error {
 	req := params.buildPlanReq(vchannel)
-	req.PrimaryOnly = bypass || !params.allowMirror
+	req.PrimaryOnly = bypass || params.mode != execBatch
 	req.RoutingConstraints = attempt.constraints
 	if !bypass {
 		req.RoutingConstraints = nil

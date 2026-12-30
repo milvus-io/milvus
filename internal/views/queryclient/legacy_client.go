@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -187,14 +186,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	retry := QueryRetryContextFromContext(ctx)
 	if req.Plans != nil {
 		result, err = c.queryRetainedPlans(ctx, req)
-		// Decide from the winning failure only. A sibling disconnect must
-		// not turn a terminal error or a local reduction into a retry.
-		public := retry.publicError(err)
-		if errors.IsAny(public, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) &&
-			retry.WorkerAttributedFailure() && !IsAllCandidatesExcluded(public) && retryableQueryError(err) {
-			retry.MarkRetainedFailure()
-		}
-		return result, public
+		return result, retry.retainedError(err, ToMilvusError)
 	}
 	defer func() { err = retry.publicError(err) }()
 	if req.AllowStreaming {

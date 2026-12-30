@@ -85,8 +85,8 @@ func stubPins(t *testing.T, leases ...*snview.QueryViewLease) *mockey.Mocker {
 	}
 	scan := mockey.Mock(candidate.Scan).Return(&candidate.Snapshot{Replicas: replicas}, nil).Build()
 	t.Cleanup(func() { scan.UnPatch() })
-	return mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, v qviews.QueryViewVersion, renew bool) (*snview.QueryViewLease, error) {
-		if renew {
+	return mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, v qviews.QueryViewVersion, mode candidate.PinLeaseMode) (*snview.QueryViewLease, error) {
+		if mode != candidate.RenewOnCommit {
 			panic("unexpected early renewal")
 		}
 		for _, l := range leases {
@@ -1035,7 +1035,7 @@ func TestQueryPlanSearchTuningInputs(t *testing.T) {
 
 func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 	paramtable.Init()
-	for _, scenario := range []string{"backfill", "overflow", "primary", "tie", "promote", "all_excluded", "shutdown"} {
+	for _, scenario := range []string{"backfill", "overflow", "primary", "tie", "promote", "all_excluded", "shutdown", "retired"} {
 		t.Run(scenario, func(t *testing.T) {
 			patchQueryReadRuntime(t)
 			defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build().UnPatch()
@@ -1059,9 +1059,12 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 				}
 				snapshot.Replicas = append(snapshot.Replicas, cand)
 			}
-			defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, v qviews.QueryViewVersion, early bool) (*snview.QueryViewLease, error) {
-				require.False(t, early)
+			defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, v qviews.QueryViewVersion, mode candidate.PinLeaseMode) (*snview.QueryViewLease, error) {
+				require.Equal(t, candidate.RenewOnCommit, mode)
 				ver := v.QueryVersion
+				if scenario == "retired" && ver == 23 {
+					return nil, viewerror.NewViewInvalidated("retired")
+				}
 				if scenario == "shutdown" && ver == 23 {
 					return nil, viewerror.NewOnShutdownError("closed")
 				}
@@ -1086,11 +1089,15 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 			}
 			req := &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}
 			route := candidate.RouteRequest{VChannel: req.Vchannel, PrimaryOnly: scenario == "primary" || scenario == "tie", Exclusions: qviews.NewQueryRoutingExclusions(req.Vchannel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: excluded})}
-			resp, err := planner.buildCandidates(t.Context(), t.Context(), req, route, snapshot)
+			resp, rescan, err := planner.buildCandidates(t.Context(), t.Context(), req, route, snapshot)
 			require.Equal(t, pins, releases)
 			feedback := h.TakeViewFeedback().Shards
-			if scenario == "all_excluded" || scenario == "shutdown" {
-				if scenario == "shutdown" {
+			require.Equal(t, scenario == "retired", rescan)
+			if rescan || scenario == "all_excluded" || scenario == "shutdown" {
+				require.Nil(t, resp)
+				if rescan {
+					require.NoError(t, err)
+				} else if scenario == "shutdown" {
 					require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 				} else {
 					require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
@@ -1172,8 +1179,8 @@ func TestCandidateRetirementReleasesBeforeRescan(t *testing.T) {
 		}
 		return &candidate.Snapshot{Replicas: []candidate.Candidate{one}}, nil
 	}).Build().UnPatch()
-	defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, renew bool) (*snview.QueryViewLease, error) {
-		require.False(t, renew)
+	defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, mode candidate.PinLeaseMode) (*snview.QueryViewLease, error) {
+		require.Equal(t, candidate.RenewOnCommit, mode)
 		if id == two.ShardID {
 			return nil, viewerror.NewViewInvalidated("retired after scan")
 		}
@@ -1223,7 +1230,7 @@ func TestFeedbackSamplesDistinctReplicasAcrossRotatingWindows(t *testing.T) {
 				}
 				for i := range requests {
 					group.wire.Routes = windows[i%size]
-					_, err := planner.finalizeCandidates(t.Context(), req, route, snap, set, []*stagedGroup{group}, &viewpb.QueryPlanMVCC{}, true)
+					_, _, err := planner.finalizeCandidates(t.Context(), req, route, snap, set, []*stagedGroup{group}, &viewpb.QueryPlanMVCC{}, true)
 					if err != nil {
 						t.Fatal(err)
 					}

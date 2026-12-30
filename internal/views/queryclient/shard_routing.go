@@ -99,7 +99,7 @@ func (s *shardExecutor) selectLocal(ctx context.Context, r *shardRetryState, att
 		FailedQueryNodes: failed,
 		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, attempt.constraints),
 		TriedRoutes:      r.tried, TriedReplicas: r.replicas,
-		AllowMirror: params.allowMirror, BypassHandoff: bypass,
+		AllowMirror: params.mode == execBatch, BypassHandoff: bypass,
 		RequireNewReplica: r.overload != nil,
 	})
 }

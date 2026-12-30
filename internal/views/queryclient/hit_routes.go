@@ -252,15 +252,10 @@ func (s *searchHitRoutes) Read(ctx context.Context, loc *internalpb.SearchHitLoc
 		b.prepareScatter(n)
 		return nil
 	}); err != nil {
-		public := hitReadError(err)
 		if r := QueryRetryContextFromContext(ctx); r != nil {
-			_ = r.publicError(err)
-			if errors.IsAny(public, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) &&
-				r.WorkerAttributedFailure() && !IsAllCandidatesExcluded(public) && retryableQueryError(err) {
-				r.MarkRetainedFailure()
-			}
+			return nil, r.retainedError(err, hitReadError)
 		}
-		return nil, public
+		return nil, hitReadError(err)
 	}
 	return scatterSearchHits(slots)
 }

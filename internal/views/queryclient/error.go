@@ -33,9 +33,24 @@ func (r *QueryRetryContext) markWholeChargeLocked(worker *workNodeFailure) {
 	}
 }
 
-// publicError records the authoritative stage outcome. A recovered RPC must
-// not make a later local resolver or reducer failure eligible for whole retry.
 func (r *QueryRetryContext) publicError(err error) error {
+	r.recordStageFailure(err)
+	return ToMilvusError(err)
+}
+
+// Decide from the winning failure only. A sibling disconnect must not turn a
+// terminal error or a local reduction into a retry. Hit reads keep their own projection.
+func (r *QueryRetryContext) retainedError(err error, project func(error) error) error {
+	attributed := r.recordStageFailure(err)
+	public := project(err)
+	if attributed && errors.IsAny(public, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) &&
+		!IsAllCandidatesExcluded(public) && retryableQueryError(err) {
+		r.MarkRetainedFailure()
+	}
+	return public
+}
+
+func (r *QueryRetryContext) recordStageFailure(err error) bool {
 	var worker *workNodeFailure
 	attributed := errors.As(err, &worker)
 	r.mu.Lock()
@@ -44,7 +59,7 @@ func (r *QueryRetryContext) publicError(err error) error {
 		r.markWholeChargeLocked(worker)
 	}
 	r.mu.Unlock()
-	return ToMilvusError(err)
+	return attributed
 }
 
 // Preserve attribution on the terminal receive error across public conversion.

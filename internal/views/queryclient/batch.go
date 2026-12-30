@@ -3,14 +3,18 @@ package queryclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-func (req *ShardSearchRequest) params() *shardExecParams {
+func (req *ShardSearchRequest) params(cfg SelectionConfig, mode shardExecMode) *shardExecParams {
 	return &shardExecParams{
+		selection:        cfg,
+		mode:             mode,
+		round:            req.round,
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
@@ -25,8 +29,10 @@ func (req *ShardSearchRequest) params() *shardExecParams {
 	}
 }
 
-func (req *ShardQueryRequest) params() *shardExecParams {
+func (req *ShardQueryRequest) params(cfg SelectionConfig, mode shardExecMode) *shardExecParams {
 	return &shardExecParams{
+		selection:        cfg,
+		mode:             mode,
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
@@ -69,12 +75,6 @@ func (b *batchResponses[T]) discard() {
 	b.values = nil
 }
 
-type attemptResult[T any] struct {
-	plan  *ShardPlan
-	value T
-	err   error
-}
-
 // raceMirror owns first-success publication and warmup lifetime. The target
 // runs without foreground routing state from the outset. Only observations
 // available at foreground completion can affect this request.
@@ -111,11 +111,11 @@ func runMirror[T any](ctx context.Context, s *shardExecutor, primary *plannedSha
 	return result
 }
 
-func batch[T any](s *shardExecutor, params *shardExecParams,
+func batch[T any](s *shardExecutor, params *shardExecParams, r *shardRetryState,
 	prepare func(context.Context, *plannedShard, *searchOptimization) error,
 	dispatch func(context.Context, workerDispatcher, qviews.WorkNode, *executionPlan, qviews.ShardID, *searchOptimization) (*T, error),
 	reducer batchReducer[T],
-) func(context.Context, *plannedShard) (*ShardPlan, error) {
+) shardDispatch[*batchResponses[T]] {
 	// Keep the reducer and the caller's request out of background callbacks.
 	run := func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) (err error) {
 		timer := clientFanout.Begin()
@@ -135,36 +135,37 @@ func batch[T any](s *shardExecutor, params *shardExecParams,
 			return err
 		})
 	}
-	return func(ctx context.Context, primary *plannedShard) (*ShardPlan, error) {
+	return func(ctx context.Context, primary *plannedShard, _ time.Time) attemptResult[*batchResponses[T]] {
 		var result attemptResult[*batchResponses[T]]
 		if primary.mirror != nil {
 			result = runMirror(ctx, s, primary, run)
 		} else if params.selection.HedgeEnabled && primary.hasDifferentReplica &&
-			params.retryState.overload == nil && params.retryState.retry.CanClaimExecHedge(params.retryState.key) {
-			result = runHedge(ctx, s, params.retryState, params.selection, primary, run)
+			r.overload == nil && r.retry.CanClaimExecHedge(r.key) {
+			result = runHedge(ctx, s, r, params.selection, primary, run)
 		} else {
 			result.plan = primary.plan
 			result.value = &batchResponses[T]{values: make([]*T, 0, len(primary.plan.WorkNodes))}
 			result.err = run(ctx, primary, result.value)
 		}
 		if result.err != nil {
-			return result.plan, result.err
+			return result
 		}
 		for _, resp := range result.value.values {
 			if err := reducer.Add(result.plan.ShardID, resp); err != nil {
 				reducer.ResetShard(result.plan.ShardID)
-				return result.plan, err
+				result.err = err
+				return result
 			}
 		}
-		return result.plan, nil
+		return result
 	}
 }
 
 func (s *shardExecutor) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
-	params := req.params()
-	params.allowMirror = true
+	params := req.params(s.selectionConfig(), execBatch)
+	r := &shardRetryState{}
 	channelCount, collectUsage := req.TotalChannelNum, req.Req.GetCollectSearchReadUsage()
-	params.execute = batch(s, params, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
+	dispatch := batch(s, params, r, func(ctx context.Context, a *plannedShard, stage *searchOptimization) error {
 		return s.dispatch(a.opts).prepareSearchOptimization(ctx, a.response, a.plan.ShardID, channelCount, stage, nil)
 	}, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, stage *searchOptimization) (*viewpb.SearchOnViewResponse, error) {
 		resp, err := workers.SearchOnView(ctx, wal.WrapNode(node, plan.source), &viewpb.SearchOnViewRequest{
@@ -183,14 +184,15 @@ func (s *shardExecutor) Search(ctx context.Context, req *ShardSearchRequest) (*S
 		}
 		return resp, nil
 	}, req.Reducer)
-	return s.executeShard(ctx, req.VChannel, params)
+	result := executeShard(ctx, s, req.VChannel, params, r, dispatch)
+	return result.plan, result.err
 }
 
 func (s *shardExecutor) Query(ctx context.Context, req *ShardQueryRequest) (*ShardPlan, error) {
-	params := req.params()
-	params.allowMirror = true
+	params := req.params(s.selectionConfig(), execBatch)
+	r := &shardRetryState{}
 	collectUsage := req.Req.GetCollectQueryReadUsage()
-	params.execute = batch(s, params, nil, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
+	dispatch := batch(s, params, r, nil, func(ctx context.Context, workers workerDispatcher, node qviews.WorkNode, plan *executionPlan, id qviews.ShardID, _ *searchOptimization) (*viewpb.QueryOnViewResponse, error) {
 		resp, err := workers.QueryOnView(ctx, wal.WrapNode(node, plan.source), &viewpb.QueryOnViewRequest{
 			LegacyReq:        legacyRetrieveRequestForNode(plan, node),
 			SegmentSelection: qviews.WorkNodeSelection(plan.WorkNodes, node).GetSegmentSelection(),
@@ -204,5 +206,6 @@ func (s *shardExecutor) Query(ctx context.Context, req *ShardQueryRequest) (*Sha
 		}
 		return resp, nil
 	}, req.Reducer)
-	return s.executeShard(ctx, req.VChannel, params)
+	result := executeShard(ctx, s, req.VChannel, params, r, dispatch)
+	return result.plan, result.err
 }

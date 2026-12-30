@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -53,7 +54,7 @@ func (h *SNQueryViewHandler) acquireView(ctx context.Context, waitDeadline time.
 
 // PinView takes a planning reference without waiting for recovery. A retired
 // snapshot must be re-evaluated across replicas before any wait or renewal.
-func (h *SNQueryViewHandler) PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, renewOnAcquire bool) (*QueryViewLease, error) {
+func (h *SNQueryViewHandler) PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, mode candidate.PinLeaseMode) (*QueryViewLease, error) {
 	shard, err := h.queryShard(ctx, id)
 	if err != nil {
 		return nil, err
@@ -74,7 +75,7 @@ func (h *SNQueryViewHandler) PinView(ctx context.Context, id qviews.ShardID, ver
 	if entry.servingView == nil || entry.leaseDisabled {
 		return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
 	}
-	return shard.newQueryViewLeaseLocked(version, entry, snapshotLease, renewOnAcquire), nil
+	return shard.newQueryViewLeaseLocked(version, entry, snapshotLease, mode == candidate.RenewOnAcquire), nil
 }
 
 // StopQueryAcquisition wakes recovery waiters without releasing resources used

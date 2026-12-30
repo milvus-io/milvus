@@ -128,7 +128,7 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 			ShardID: qviews.ShardID{VChannel: route.VChannel, ReplicaID: 1}, Target: &qviews.QueryViewVersion{},
 		}}}, nil
 	}).Build().UnPatch()
-	defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ bool) (*snview.QueryViewLease, error) {
+	defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ candidate.PinLeaseMode) (*snview.QueryViewLease, error) {
 		view := newQueryShutdownTestView(id.VChannel, id.ReplicaID, viewpb.QueryViewState_QueryViewStateUp)
 		return &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}, Renew: func() {}}, nil
 	}).Build().UnPatch()
@@ -444,7 +444,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 			bypasses = append(bypasses, route.PrimaryOnly)
 			return candidate.Candidate{Generation: &candidate.GenerationSnapshot{DataVersion: version.DataVersion}, ShardID: id, Target: &version}, nil
 		}).Build().UnPatch()
-		defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ bool) (*snview.QueryViewLease, error) {
+		defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ candidate.PinLeaseMode) (*snview.QueryViewLease, error) {
 			view := newQueryShutdownTestView(replicaVC, id.ReplicaID, viewpb.QueryViewState_QueryViewStateUp)
 			return &snview.QueryViewLease{Meta: view.Meta, View: view, Version: version, Release: func() {}, Renew: func() {}}, nil
 		}).Build().UnPatch()

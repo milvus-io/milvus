@@ -11,12 +11,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+// PinLeaseMode controls when a planning pin extends timed retention.
+type PinLeaseMode int
+
+const (
+	RenewOnCommit PinLeaseMode = iota // The caller renews only published routes.
+	RenewOnAcquire
+)
+
 // CandidateStore owns all synchronization and lease state. Inspection grants
 // no references. PinView rechecks serving eligibility under the shard lock.
 type CandidateStore interface {
 	ListCandidates(qviews.ShardID) (Candidates, error)
 	InspectCandidate(ctx context.Context, id qviews.ShardID, req RouteRequest) (Candidate, error)
-	PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, renewOnAcquire bool) (*QueryViewLease, error)
+	PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, mode PinLeaseMode) (*QueryViewLease, error)
 }
 
 // Candidate describes the eligible generation of one replica. A nil Target
@@ -187,6 +195,10 @@ func (s *Snapshot) Wait(ctx context.Context, readyDeadline, recoveryDeadline tim
 // AcquireSnapshot supports explicit snapshot readers. Phase 1 uses Scan and
 // stages all of its own pins until route admission has completed.
 func AcquireSnapshot(ctx context.Context, readyDeadline, recoveryDeadline time.Time, store CandidateStore, req RouteRequest, skipped map[int64]struct{}) (*QueryViewLease, error) {
+	mode := RenewOnAcquire
+	if req.Exclusions.HasExcludedNodes() {
+		mode = RenewOnCommit
+	}
 	for {
 		snap, err := Scan(ctx, store, req, true)
 		if err != nil {
@@ -207,7 +219,7 @@ func AcquireSnapshot(ctx context.Context, readyDeadline, recoveryDeadline time.T
 			if !allowed(v) {
 				continue
 			}
-			lease, err := store.PinView(ctx, id, *v, !req.Exclusions.HasExcludedNodes())
+			lease, err := store.PinView(ctx, id, *v, mode)
 			if err != nil {
 				if ve := viewerror.AsViewError(err); ve.IsViewNotFound() || ve.IsViewInvalidated() {
 					break
@@ -215,7 +227,7 @@ func AcquireSnapshot(ctx context.Context, readyDeadline, recoveryDeadline time.T
 				return nil, err
 			}
 			if v == c.HandoffSource && allowed(c.Target) && !req.PrimaryOnly && !req.BypassHandoff && c.AdvanceMirror != nil && c.AdvanceMirror() {
-				if peer, err := store.PinView(ctx, id, *c.Target, !req.Exclusions.HasExcludedNodes()); err == nil {
+				if peer, err := store.PinView(ctx, id, *c.Target, mode); err == nil {
 					release := lease.Release
 					lease.Mirror = peer
 					lease.Release = func() { peer.Release(); release() }

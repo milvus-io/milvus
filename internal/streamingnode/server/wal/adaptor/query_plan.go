@@ -136,10 +136,11 @@ func (p queryPlanner) plan(ctx context.Context, wait planWait, req *viewpb.GetQu
 			}
 			continue
 		}
-		response, err := p.buildCandidates(ctx, wait.progress, req, route, snap)
-		if err != nil || response != nil {
-			return response, err
+		response, rescan, err := p.buildCandidates(ctx, wait.progress, req, route, snap)
+		if rescan {
+			continue
 		}
+		return response, err
 	}
 }
 

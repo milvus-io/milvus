@@ -49,7 +49,7 @@ func (s *shardExecutor) SearchStreams(ctx context.Context, req *ShardSearchReque
 	}
 	request := *req
 	request.setupCtx, request.registerCancel = nil, nil
-	params := request.params()
+	mode := execStream
 	// A late opener can outlive the caller. Snapshot reducer inputs without
 	// copying vector payloads. Hybrid expansion already owns its requests.
 	hybrid, channels := request.Req.GetIsAdvanced(), request.TotalChannelNum
@@ -61,13 +61,13 @@ func (s *shardExecutor) SearchStreams(ctx context.Context, req *ShardSearchReque
 			return nil, nil, err
 		}
 		// All sub-searches commit to the same plan at successful setup.
-		params.hybrid = true
-		params.round = req.round
+		mode = execHybrid
 	} else {
 		reducerReq := shallowcopy.Message(request.Req)
 		reducerReq.GroupByFieldIds = slices.Clone(reducerReq.GroupByFieldIds)
 		requests = []*internalpb.SearchRequest{reducerReq}
 	}
+	params := request.params(s.selectionConfig(), mode)
 	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(planCtx, streamCtx context.Context, a *plannedShard, register func(context.CancelFunc)) (streams []*workerGroup[*internalpb.SearchResults], err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)

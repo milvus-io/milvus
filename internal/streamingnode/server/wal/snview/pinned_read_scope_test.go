@@ -10,6 +10,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -216,7 +217,7 @@ func TestReadyScopeRetirement(t *testing.T) {
 			require.Equal(t, qviews.QueryViewStateReady, entry.sm.State())
 			require.NotNil(t, entry.sm.Meta())
 			require.Nil(t, entry.servingView)
-			_, err := h.PinView(ctx, key.ShardID, scope.Version, true)
+			_, err := h.PinView(ctx, key.ShardID, scope.Version, candidate.RenewOnAcquire)
 			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 			_, err = h.AcquireUpView(ctx, key.ShardID, scope.Version)
 			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())

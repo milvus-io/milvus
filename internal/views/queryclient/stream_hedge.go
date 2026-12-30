@@ -87,10 +87,10 @@ func (b *streamBranch[T]) prime(execCtx, planCtx, streamCtx context.Context, sha
 	return first, err
 }
 
-func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor, params *shardExecParams,
+func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor, params *shardExecParams, r *shardRetryState,
 	primary *plannedShard, open streamOpener[T],
 ) attemptResult[streamResult[T]] {
-	r, cfg := params.retryState, params.selection
+	cfg := params.selection
 
 	var branches [2]*streamBranch[T]
 	discard := func(i int) {
@@ -121,6 +121,6 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor,
 	}
 	b.gate.activate(s.breaker)
 	result.value = streamResult[T]{streamCancel: b.streamCancel, replicaID: result.plan.ShardID.ReplicaID, hedgeSent: sent, hasAlternative: shard.hasDifferentReplica}
-	result.value.publish(streams, first, params, result.plan)
+	result.value.publish(streams, first, params, r, result.plan)
 	return result
 }

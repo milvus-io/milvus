@@ -328,6 +328,12 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 					},
 				}
 				client := newTestShard(2, source, service)
+				defer client.Close()
+				var samples atomic.Int32
+				client.config = func() SelectionConfig {
+					samples.Add(1)
+					return SelectionConfig{}
+				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				var err, again error
@@ -349,6 +355,7 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 				require.ErrorIs(t, err, failure)
 				require.ErrorIs(t, again, failure)
 				require.Equal(t, wantAttempts, plans.Load(), "opening and Recv must share one shard budget")
+				require.EqualValues(t, 1, samples.Load(), "restarts must reuse the selection snapshot")
 				for _, worker := range queryWorkers {
 					require.Equal(t, 1, worker.closeCount())
 				}
