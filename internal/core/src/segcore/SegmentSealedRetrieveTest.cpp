@@ -23,6 +23,7 @@
 #include "common/LoadInfo.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/protobuf_utils.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"

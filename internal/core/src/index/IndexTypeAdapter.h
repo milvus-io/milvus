@@ -21,7 +21,7 @@
 #include <string_view>
 
 #include "common/JsonCastType.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/Families.h"
 #include "index/contracts/Registry.h"
 

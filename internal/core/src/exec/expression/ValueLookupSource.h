@@ -22,7 +22,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "exec/expression/IndexPathSelection.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "segcore/SegmentInterface.h"

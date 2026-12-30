@@ -22,6 +22,7 @@
 #include "arrow/array/array_primitive.h"
 #include "common/Span.h"
 #include "parquet/types.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 

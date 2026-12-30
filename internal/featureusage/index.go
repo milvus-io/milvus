@@ -31,10 +31,11 @@ import (
 // metadata: index_types, metric_types, index_params, and the is_auto_index
 // predicate of declared. Deleted indexes must be filtered by the caller.
 //
-// index_type and metric_type values are emitted verbatim: they are validated
-// by indexparamcheck when the index is created and cannot otherwise reach the
-// metadata, so they are a code-defined set even though this package does not
-// enumerate them.
+// index_type values are emitted verbatim: every index, vector or scalar, has
+// its type resolved to a registered checker when it is created, so the values
+// are a code-defined set even though this package does not enumerate them.
+// metric_type is not checked on a scalar index, so it goes through
+// MetricTypeEntryName, which names the recognized values only.
 func ComputeIndexEntries(indexes []*model.Index) []*internalpb.FeatureEntry {
 	c := newCollector()
 	c.ensure(GroupDeclared, DeclaredIsAutoIndex, "")
@@ -59,7 +60,7 @@ func ComputeIndexEntries(indexes []*model.Index) []*internalpb.FeatureEntry {
 			c.addOnce(s, GroupIndexTypes, t, "")
 		}
 		if m, ok := firstParam(idx, common.MetricTypeKey); ok && m != "" {
-			c.addOnce(s, GroupMetricTypes, m, "")
+			c.addOnce(s, GroupMetricTypes, MetricTypeEntryName(m), "")
 		}
 		// The Proxy sets IsAutoIndex only for scalar fields; a vector field
 		// built with AUTOINDEX (or no index_type) keeps AUTOINDEX as its user

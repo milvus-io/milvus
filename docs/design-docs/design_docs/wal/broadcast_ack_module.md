@@ -12,10 +12,6 @@ persistence component.
 The common lifetime contract is defined in
 [WAL Message Ack Design](message_ack.md).
 
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained for future QueryView wiring; the two implementations are not run together.
-
 ## 1. Ownership
 
 ```go
@@ -34,8 +30,8 @@ BroadcastAck registers one exclusive callback. The callback fires when all
 local Retained consumers have released and BroadcastAck is the only remaining
 Owner holder. Explicit Flush/lifecycle requests include L0Materializer among
 these consumers: readiness waits for L1 final commit, required L0 output, and
-installation of dirty materialization metadata. The current WAL materializer also retains ordinary Delete handles through
-output and registration. L1/L0 work on an explicit request joins through message handles; L0 waits for
+installation of dirty materialization metadata. Summary owns ordinary Delete effects.
+L1/L0 work on an explicit request joins through message handles; L0 waits for
 final publication of every L1 created before its materialization boundary.
 
 For successful consumers the callback marks the task ready and nonblockingly
@@ -209,8 +205,8 @@ The RPC waits for every split message's L1 final commits and L0 output/registrat
 independently of unrelated VChannels holding the global recovery checkpoint.
 
 Each VChannel uses its ManualFlush message TimeTick as the completion boundary.
-L0 batches stop at each explicit WAL flush/lifecycle message, including ManualFlush
-and FlushAll queued behind an active task; later Deletes stay in the next batch.
+Queued explicit requests can share empty intervals. L0 keeps Deletes on
+opposite sides of a request boundary in separate outputs, even without a fence.
 No independent coordinator TSO or BarrierTimeTick is needed. The returned FlushTs
 is zero: completion is already guaranteed by the successful RPC. GetFlushState
 checks the supplied segment states, then returns true for zero FlushTs even if

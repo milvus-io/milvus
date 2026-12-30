@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -2761,6 +2762,68 @@ func TestIndexAPIsRequireIndexName(t *testing.T) {
 	alterResp := postJSON(versionalV2(IndexCategory, AlterPropertiesAction),
 		`{"collectionName":"coll_a","indexName":"idx_age","properties":{"visible":false}}`)
 	assert.Equal(t, float64(0), alterResp["code"])
+}
+
+func TestLoadCollectionPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(CollectionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items"}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadCollectionRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
+}
+
+func TestLoadPartitionsPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(PartitionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items","partitionNames":["p"]}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadPartitionsRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","partitionNames":["p"],"priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
 }
 
 func TestCollectionFieldProperties(t *testing.T) {
@@ -8846,17 +8909,26 @@ func TestImportJobProgressLogicalWriteBytesJSON(t *testing.T) {
 // successful request. timeoutMiddleware copies the context keys back to the
 // original context, which is the one the access log reads.
 func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
+	// The code of this error maps to system_error by default, and the error is
+	// marked as an input error. A failed request must report input_error, which
+	// only the classification of the error itself can give, not its code.
+	callErr := merr.WrapErrAsInputError(merr.ErrCollectionNotFound)
+	require.Equal(t, merr.SystemError, merr.ErrorTypeOfCode(merr.Code(callErr)))
 	failing := func(context.Context, any) (any, error) {
-		return nil, merr.WrapErrIndexNotFoundForCollection("books")
+		return nil, callErr
 	}
 	for _, tc := range []struct {
 		name      string
 		ignoreErr bool
-		wantCode  int32
-		wantType  string
+		// handlerFails: the handler ends the request with the tolerated
+		// error itself, as the import job handlers do.
+		handlerFails bool
+		wantCode     int32
+		wantType     string
 	}{
-		{"tolerated failure, request succeeds", true, 0, ""},
-		{"failure ends the request", false, merr.Code(merr.ErrIndexNotFound), merr.GetErrorType(merr.ErrIndexNotFound).String()},
+		{"tolerated failure, request succeeds", true, false, 0, ""},
+		{"failure ends the request", false, false, merr.Code(callErr), merr.InputError.String()},
+		{"handler ends the request with the tolerated failure", true, true, merr.Code(callErr), merr.InputError.String()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var outer *gin.Context
@@ -8870,6 +8942,10 @@ func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
 				func(ctx context.Context, c *gin.Context, req any, dbName string) (interface{}, error) {
 					_, err := (&HandlersV2{}).wrapperProxy(ctx, c, &milvuspb.DescribeIndexRequest{}, false, tc.ignoreErr, "/milvus.proto.milvus.MilvusService/DescribeIndex", failing)
 					if err != nil && !tc.ignoreErr {
+						return nil, err
+					}
+					if err != nil && tc.handlerFails {
+						writeImportJobError(c, err)
 						return nil, err
 					}
 					HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil)})

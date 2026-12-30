@@ -17,13 +17,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "mmap/SparseVortexFileSystem.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/properties.h"
@@ -61,6 +62,9 @@ class VortexColumnGroup {
         std::string mmap_dir_path;
         int64_t segment_id = 0;
         int64_t column_group_index = 0;
+        // Process-global stateless retriever (storage::MakeManifestKeyRetriever)
+        // or empty for plaintext; CanReproject compares presence only.
+        std::function<std::string(const std::string&)> key_retriever;
     };
 
     struct Slice {
@@ -152,6 +156,11 @@ class VortexColumnGroup {
 
     size_t
     num_fields() const;
+
+    const std::function<std::string(const std::string&)>&
+    key_retriever() const {
+        return physical_->options.key_retriever;
+    }
 
  private:
     // Reopening a projection must not cancel the previous generation's slots.

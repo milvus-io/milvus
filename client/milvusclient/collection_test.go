@@ -119,6 +119,26 @@ func (s *CollectionSuite) TestCreateCollection() {
 		err := s.client.CreateCollection(ctx, SimpleCreateCollectionOptions("test_collection", 128))
 		s.Error(err)
 	})
+
+	s.Run("await_index_failure", func() {
+		s.mock.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexDescriptions: []*milvuspb.IndexDescription{
+				{
+					FieldName:            "vector",
+					IndexName:            "vector",
+					State:                commonpb.IndexState_Failed,
+					IndexStateFailReason: "build failed",
+				},
+			},
+		}, nil).Once()
+
+		err := s.client.CreateCollection(ctx, SimpleCreateCollectionOptions("test_collection", 128))
+		s.Require().Error(err)
+		s.Contains(err.Error(), "build failed")
+	})
 }
 
 func (s *CollectionSuite) TestCreateCollectionQuickMetricType() {

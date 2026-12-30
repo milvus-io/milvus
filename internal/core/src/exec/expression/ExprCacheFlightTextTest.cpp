@@ -23,6 +23,7 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/segment_c.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::query;

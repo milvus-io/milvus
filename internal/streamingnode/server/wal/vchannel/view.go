@@ -41,11 +41,15 @@ func newVChannelView(
 	persistedMetaTimeTick uint64,
 	dirty bool,
 ) *VChannelView {
+	var persistedM uint64
+	if persistedMetaTimeTick != 0 {
+		persistedM = meta.GetTransformMaterializedTimeTick()
+	}
 	return &VChannelView{
 		meta:                          meta,
 		persistedSegmentDataVersion:   qviews.FromProtoDataVersion(meta.GetSegmentDataVersionSummary()),
 		persistedMetaTimeTick:         persistedMetaTimeTick,
-		persistedMaterializedTimeTick: meta.GetTransformMaterializedTimeTick(),
+		persistedMaterializedTimeTick: persistedM,
 		dirty:                         dirty,
 		schemaDirty:                   dirty,
 	}
@@ -78,8 +82,9 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 			},
 			EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
 		},
-		CheckpointTimeTick:       msg.TimeTick(),
-		CreateCollectionTimeTick: msg.TimeTick(),
+		CheckpointTimeTick:            msg.TimeTick(),
+		CreateCollectionTimeTick:      msg.TimeTick(),
+		TransformMaterializedTimeTick: msg.TimeTick(),
 	}
 }
 

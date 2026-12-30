@@ -36,6 +36,7 @@
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/packed/writer.h"
 #include "parquet/properties.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 

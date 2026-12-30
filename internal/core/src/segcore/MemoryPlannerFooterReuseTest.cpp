@@ -31,6 +31,7 @@
 
 #include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/LoadAdmissionMetrics.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"

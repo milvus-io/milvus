@@ -20,16 +20,20 @@
 #include <type_traits>
 
 #include "Array.h"
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "VectorArray.h"
-#include "knowhere/operands.h"
+
+namespace knowhere::sparse {
+template <typename T>
+class SparseRow;
+}  // namespace knowhere::sparse
 
 namespace milvus {
 
 class ArrayValue;
 class ArrayValueView;
 
-using SparseValueType = typename knowhere::sparse_u32_f32::ValueType;
+using SparseValueType = float;
 
 template <typename T>
 constexpr bool IsVector = std::is_base_of_v<VectorTrait, T>;

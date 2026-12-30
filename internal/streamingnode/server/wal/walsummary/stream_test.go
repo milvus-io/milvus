@@ -133,6 +133,7 @@ func TestQueryStreamResumesAfterGC(t *testing.T) {
 	manager, store := newTestManagerWithStore(t)
 	manager.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 10, 1, 10))
 	require.NoError(t, persistSummary(ctx, manager))
+	manager.AdvanceGCTimeTick("v1", 10)
 	manager.SetDataViewRetention("v1", 10)
 	manager.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(ctx, manager))

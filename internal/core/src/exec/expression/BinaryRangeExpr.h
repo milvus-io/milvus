@@ -36,6 +36,7 @@
 #include "common/Json.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/ActiveRows.h"

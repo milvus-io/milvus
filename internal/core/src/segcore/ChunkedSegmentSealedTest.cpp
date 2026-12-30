@@ -61,6 +61,7 @@
 #include "common/Schema.h"
 #include "common/Span.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"

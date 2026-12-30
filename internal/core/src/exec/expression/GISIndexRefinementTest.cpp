@@ -27,6 +27,7 @@
 #include "common/GeometryCache.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "exec/expression/GISFunctionFilterExpr.h"
 #include "expr/ITypeExpr.h"

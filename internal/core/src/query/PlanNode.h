@@ -20,7 +20,7 @@
 #include "common/FeatureBits.h"
 #include "common/FieldMeta.h"
 #include "common/QueryInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 
 namespace milvus::plan {
 class PlanNode;

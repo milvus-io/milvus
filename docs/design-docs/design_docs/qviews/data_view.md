@@ -612,8 +612,8 @@ by their recovered creation TimeTicks (or zero if unknown).
 SN merges returned entries into its per-VChannel retention map before GC. An
 omission never clears a pin. Summary remains a continuous PChannel log: each
 chunk's Transform sections are checked against their own frontiers, and the
-scan stops at the first blocked chunk. The active WAL L0 materializer consumes
-retained WAL handles; durable M is not an additional Summary retirement gate.
+scan stops at the first blocked chunk. The durable L0 cursor must also cover
+each Transform section before retirement.
 
 ## Removed responsibilities
 
