@@ -327,6 +327,30 @@ func TestL0DeltalogProbeFailure(t *testing.T) {
 	}
 }
 
+func TestL0DeltalogProbeBoundaries(t *testing.T) {
+	read := WithDeltalogReadAt(func(context.Context, string, int64, int64) ([]byte, error) {
+		t.Fatal("invalid metadata must fail before accessing storage")
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		path  string
+		count int64
+	}{
+		{"", 1}, {"file", -1},
+	} {
+		_, err := NewL0DeltalogReader(t.Context(), schemapb.DataType_Int64, tc.path, read, WithDeltalogEntries(tc.count))
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, "file", WithDeltalogEntries(1),
+		WithDeltalogReadAt(func(context.Context, string, int64, int64) ([]byte, error) {
+			cancel()
+			return []byte("PAR1"), nil
+		}))
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestL0DeltalogCountAndOwnership(t *testing.T) {
 	ctx := t.Context()
 	value := singleFieldL0Blob(t, "42,100")
@@ -356,6 +380,45 @@ func TestL0DeltalogCountAndOwnership(t *testing.T) {
 	require.NoError(t, r.Close())
 }
 
+// The historical writer left physical column names empty. V2 can read it,
+// so the same object distinguishes a hard FFI error from a decoder retry.
+func TestL0DeltalogNoFallbackToPathReader(t *testing.T) {
+	ctx := t.Context()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	path := filepath.Join(cfg.RootPath, "unnamed")
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 1, DataType: schemapb.DataType_Int64},
+	}}
+	writer, err := NewPackedRecordWriter("", []string{path}, schema, packed.DefaultWriteBufferSize,
+		packed.DefaultMultiPartUploadSize, []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, 1}}}, cfg, nil)
+	require.NoError(t, err)
+	record, _, _, err := BuildDeleteRecord([]PrimaryKey{NewInt64PrimaryKey(42)}, []Timestamp{100})
+	require.NoError(t, err)
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+
+	// Existing target-segment reads remain path-based.
+	target, err := NewDeltalogReader(ctx, schemapb.DataType_Int64, []string{path},
+		WithStorageConfig(cfg), WithVersion(StorageV3))
+	require.NoError(t, err)
+	got, err := target.Next()
+	require.NoError(t, err)
+	require.EqualValues(t, 42, got.Column(0).(*array.Int64).Value(0))
+	require.NoError(t, target.Close())
+
+	cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
+	reader, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path,
+		WithStorageConfig(cfg), WithDeltalogReadAt(cm.ReadAt), WithDeltalogEntries(1))
+	if err == nil {
+		_, err = reader.Next()
+		require.NoError(t, reader.Close())
+	}
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
+}
+
 func TestL0DeltalogNoDecoderRetry(t *testing.T) {
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 	cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
@@ -374,7 +437,28 @@ func TestL0DeltalogNoDecoderRetry(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.NoError(t, reader.Close())
 
-	r, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, opts...)
+	// Simulate a transport error after consuming the first real FFI batch.
+	r, err := NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, append(opts, WithDeltalogEntries(2))...)
+	require.NoError(t, err)
+	l0 := r.(*l0DeltalogReader)
+	require.IsType(t, (*ffiPackedRecordReader)(nil), l0.reader)
+	failures, seen := 0, 0
+	l0.reader = &IterativeRecordReader{cur: l0.reader, iterate: func() (RecordReader, error) {
+		failures++
+		return nil, io.ErrUnexpectedEOF
+	}}
+	err = VisitDeltalog(ctx, r, schemapb.DataType_Int64, func(batch *DeleteBatch) error {
+		seen += len(batch.Pks)
+		return nil
+	})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = r.Next()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, 1, failures)
+	require.Equal(t, 2, seen)
+	require.NoError(t, r.Close())
+
+	r, err = NewL0DeltalogReader(ctx, schemapb.DataType_Int64, path, opts...)
 	require.NoError(t, err)
 	stop := merr.WrapErrServiceUnavailableMsg("visitor failed")
 	calls := 0
