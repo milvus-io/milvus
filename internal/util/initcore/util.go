@@ -55,6 +55,12 @@ func UpdateStreamBudgetRatio(ratio float64) {
 	C.SetStreamBudgetRatio(C.double(ratio))
 }
 
+// InitStoragePoolNice configures the native pools before their first use.
+func InitStoragePoolNice() {
+	cfg := &paramtable.Get().CommonCfg
+	C.SetStoragePoolNice(C.int(cfg.HighPriorityNice.GetAsInt()), C.int(cfg.MiddlePriorityNice.GetAsInt()), C.int(cfg.LowPriorityNice.GetAsInt()))
+}
+
 func UpdateHighPriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetHighPriorityThreadCoreCoefficient(C.float(coefficient))
 }

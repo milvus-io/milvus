@@ -323,6 +323,9 @@ type commonConfig struct {
 
 	IndexSliceSize                      ParamItem `refreshable:"false"`
 	StreamBudgetRatio                   ParamItem `refreshable:"true"`
+	HighPriorityNice                    ParamItem `refreshable:"false"`
+	MiddlePriorityNice                  ParamItem `refreshable:"false"`
+	LowPriorityNice                     ParamItem `refreshable:"false"`
 	HighPriorityThreadCoreCoefficient   ParamItem `refreshable:"true"`
 	MiddlePriorityThreadCoreCoefficient ParamItem `refreshable:"true"`
 	LowPriorityThreadCoreCoefficient    ParamItem `refreshable:"true"`
@@ -824,6 +827,27 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export: true,
 	}
 	p.LowPriorityThreadCoreCoefficient.Init(base.mgr)
+
+	initPoolNice := func(item *ParamItem, key, defaultNice string) {
+		*item = ParamItem{
+			Key:          "common.threadCoreCoefficient." + key,
+			Version:      "2.6.28",
+			DefaultValue: defaultNice,
+			Doc:          "Linux nice value for storage pool workers (0-19). Higher values lower CPU priority. Requires restart.",
+			Export:       false,
+			Formatter: func(v string) string {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 || n > 19 {
+					return defaultNice
+				}
+				return v
+			},
+		}
+		item.Init(base.mgr)
+	}
+	initPoolNice(&p.HighPriorityNice, "highPriorityNice", "10")
+	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice", "10")
+	initPoolNice(&p.LowPriorityNice, "lowPriorityNice", "19")
 
 	p.BM25LoadThreadCoreCoefficient = ParamItem{
 		Key:          "common.threadCoreCoefficient.bm25Load",
@@ -2135,6 +2159,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2216,6 +2242,26 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "2.6.28",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				log.RatedWarn(1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: false,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "2.6.27",
@@ -3808,6 +3854,7 @@ type queryNodeConfig struct {
 	MmapScalarField                     ParamItem `refreshable:"false"`
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
+	MmapWriteback                       ParamItem `refreshable:"true"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -4727,6 +4774,15 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Export:       false,
 	}
 	p.MmapPopulate.Init(base.mgr)
+
+	p.MmapWriteback = ParamItem{
+		Key:          "queryNode.mmap.writeback",
+		Version:      "2.6.28",
+		DefaultValue: "false",
+		Doc:          "Call fdatasync when finishing each buffered mmap field data file. Each mmap writer reads this setting once when created.",
+		Export:       false,
+	}
+	p.MmapWriteback.Init(base.mgr)
 
 	p.MmapJSONStats = ParamItem{
 		Key:          "queryNode.mmap.jsonShredding",
