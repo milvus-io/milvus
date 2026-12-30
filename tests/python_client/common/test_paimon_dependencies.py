@@ -1,7 +1,10 @@
 """Offline tests for preparing the Paimon fixture generator's Maven cache."""
 
 import json
+import os
 import sys
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from common.common_type import CaseLabel
@@ -29,7 +32,8 @@ def test_invalid_maven_requirements(tmp_path, manifest):
         build_fixtures.load_artifacts(path)
 
 
-def test_prepare_and_reuse_maven_cache(tmp_path, monkeypatch):
+@pytest.fixture
+def maven_repository(tmp_path, monkeypatch):
     repository = tmp_path / "repository"
     cache = tmp_path / "cache"
     jars = [repository / "org/z.jar", repository / "org/a.jar"]
@@ -46,9 +50,14 @@ def test_prepare_and_reuse_maven_cache(tmp_path, monkeypatch):
     assert list(artifacts) == ["org/z.jar", "org/a.jar"]
     monkeypatch.setattr(build_fixtures, "ARTIFACTS", artifacts)
     monkeypatch.setattr(build_fixtures, "jdk17", lambda home: True)
-    monkeypatch.setattr(build_fixtures, "check_format_packages", lambda: pytest.fail("unexpected format check"))
     monkeypatch.setenv("PAIMON_MAVEN_REPOSITORY", repository.as_uri())
     monkeypatch.setenv("PAIMON_DEPENDENCY_CACHE", str(cache))
+    return cache, jars
+
+
+def test_prepare_and_reuse_maven_cache(maven_repository, monkeypatch):
+    cache, jars = maven_repository
+    monkeypatch.setattr(build_fixtures, "check_format_packages", lambda: pytest.fail("unexpected format check"))
     monkeypatch.setattr(sys, "argv", ["build_fixtures.py", "--dependencies-only"])
 
     build_fixtures.main()
@@ -60,6 +69,27 @@ def test_prepare_and_reuse_maven_cache(tmp_path, monkeypatch):
     (cache / jars[1].name).write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="cached dependency digest mismatch"):
         build_fixtures.dependencies(cache)
+
+
+def test_output_preserves_manifest_classpath_order(maven_repository, tmp_path, monkeypatch):
+    cache, jars = maven_repository
+    expected = [str(cache / jar.name) for jar in jars]
+    run = Mock()
+    monkeypatch.setattr(build_fixtures.subprocess, "run", run)
+    monkeypatch.setattr(build_fixtures.importlib.metadata, "version", build_fixtures.FORMAT_PACKAGES.__getitem__)
+    monkeypatch.setitem(sys.modules, "vortex_fixture", Mock())
+    monkeypatch.setattr(sys, "argv", ["build_fixtures.py", "--output", str(tmp_path / "bundle.zip")])
+
+    build_fixtures.main()
+
+    javac, *java_calls = [call.args[0] for call in run.call_args_list]
+    assert Path(javac[0]).name == "javac"
+    assert javac[javac.index("-cp") + 1].split(os.pathsep) == expected
+    classes = javac[javac.index("-d") + 1]
+    assert len(java_calls) == len(build_fixtures.SCENARIOS)
+    for java in java_calls:
+        assert Path(java[0]).name == "java"
+        assert java[java.index("-cp") + 1].split(os.pathsep) == [*expected, classes]
 
 
 def test_bad_download_is_not_published(tmp_path):
