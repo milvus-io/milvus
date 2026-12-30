@@ -556,7 +556,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source",
 		},
 		&viewpb.DataViewOfPartition{}: {
-			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
+			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version", "cluster_stats",
 		},
 	} {
 		fields := message.ProtoReflect().Descriptor().Fields()
@@ -588,7 +588,19 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"split-source": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].SplitSource = &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 10}
 		},
-		"stats":    func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"stats": func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"cluster-stats": func(v *viewpb.DataViewOfCollection) {
+			partition(v).ClusterStats = []*viewpb.PartitionClusterStats{
+				{FieldId: 100, AnalyzeVersion: 1, Version: 1, AttemptId: "a1"},
+				{FieldId: 101, AnalyzeVersion: 1, Version: 2, AttemptId: "a2"},
+			}
+		},
+		"unsorted-cluster-stats": func(v *viewpb.DataViewOfCollection) {
+			partition(v).ClusterStats = []*viewpb.PartitionClusterStats{
+				{FieldId: 101, AnalyzeVersion: 1, Version: 2, AttemptId: "a2"},
+				{FieldId: 100, AnalyzeVersion: 1, Version: 1, AttemptId: "a1"},
+			}
+		},
 		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++

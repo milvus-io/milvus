@@ -26,8 +26,10 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // deleteGroupCleanup aborts (if non-terminal) then deletes a group. Used by
@@ -1323,4 +1325,56 @@ func TestMeta_LoadSegmentChangeGroups_MemberConflictFailClosed(t *testing.T) {
 
 	_, _, _, err = m.loadSegmentChangeGroups(ctx)
 	require.Error(t, err, "persisted member overlap must fail recovery")
+}
+
+func TestMeta_UpdateSegmentsInfoAndChangeGroups_RejectsMultiDeltaGroupsInOneWrite(t *testing.T) {
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	scope1 := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch-1", FieldId: 101}
+	scope2 := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 101, Channel: "ch-1", FieldId: 101}
+
+	g1 := &model.SegmentChangeGroup{
+		GroupID:              901,
+		SourceJobID:          901,
+		Source:               model.SegmentChangeSourceMixCompaction,
+		CollectionID:         10,
+		PartitionID:          100,
+		VChannel:             "ch-1",
+		State:                model.SegmentChangeStateStaged,
+		NewSegmentIDs:        []int64{1001},
+		SupersededSegmentIDs: []int64{2001},
+		Cluster: &model.ClusterChangeState{
+			ClusterScope:        scope1,
+			BaseSnapshotVersion: 1,
+			DeltaLogID:          5001,
+			ChangedRows:         10,
+		},
+	}
+	g2 := &model.SegmentChangeGroup{
+		GroupID:              902,
+		SourceJobID:          902,
+		Source:               model.SegmentChangeSourceBumpSchema,
+		CollectionID:         10,
+		PartitionID:          101,
+		VChannel:             "ch-1",
+		State:                model.SegmentChangeStateStaged,
+		NewSegmentIDs:        []int64{1002},
+		SupersededSegmentIDs: []int64{2002},
+		Cluster: &model.ClusterChangeState{
+			ClusterScope:        scope2,
+			BaseSnapshotVersion: 1,
+			DeltaLogID:          5002,
+			ChangedRows:         20,
+		},
+	}
+
+	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{
+		metastore.SaveSegmentChangeGroup(g1),
+		metastore.SaveSegmentChangeGroup(g2),
+	})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Nil(t, m.GetSegmentChangeGroup(ctx, 10, 901))
+	require.Nil(t, m.GetSegmentChangeGroup(ctx, 10, 902))
 }

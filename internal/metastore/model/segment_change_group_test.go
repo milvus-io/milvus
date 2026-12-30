@@ -21,6 +21,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSegmentChangeGroupSortLineageCodec(t *testing.T) {
@@ -199,4 +202,157 @@ func TestSegmentChangeSourcePreservesLogicalData(t *testing.T) {
 	} {
 		require.Equal(t, want, source.PreservesLogicalData(), source.String())
 	}
+}
+
+func TestSegmentChangeGroup_ValidateClusterStateCrossChecks(t *testing.T) {
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: 10,
+		PartitionId:  100,
+		Channel:      "ch-1",
+		FieldId:      101,
+	}
+	snapRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:   scope,
+		Version: 3,
+		Path:    "files/cluster_snapshot/10/100/ch-1/101/1/3-att1/snapshot",
+	}
+
+	// 1. ClusterShuffle requires non-nil Cluster state.
+	shuffleMissingCluster := testGroup()
+	shuffleMissingCluster.VChannel = "ch-1"
+	shuffleMissingCluster.Source = SegmentChangeSourceClusterShuffle
+	shuffleMissingCluster.Cluster = nil
+	require.ErrorIs(t, shuffleMissingCluster.Validate(), merr.ErrDataIntegrity)
+
+	// 2. Valid Shuffle group with matching ClusterScope, ExpectedSnapshot, and flat Delta passes.
+	validShuffle := testGroup()
+	validShuffle.VChannel = "ch-1"
+	validShuffle.Source = SegmentChangeSourceClusterShuffle
+	validShuffle.Cluster = &ClusterChangeState{
+		ClusterScope:        scope,
+		BaseSnapshotVersion: 3,
+		AnalyzeVersion:      1,
+		ExpectedSnapshot:    snapRef,
+		DeltaLogID:          5001,
+		ChangedRows:         42,
+	}
+	require.NoError(t, validShuffle.Validate())
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SegmentChangeGroup)
+	}{
+		{
+			name: "ClusterScope mismatches ExpectedSnapshot.Scope",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.ClusterScope = &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch-1", FieldId: 999}
+			},
+		},
+		{
+			name: "BaseSnapshotVersion mismatches ExpectedSnapshot.Version",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.BaseSnapshotVersion = 4
+			},
+		},
+		{
+			name: "Non-snapshot group carries PublishedSnapshot",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.PublishedSnapshot = snapRef
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := validShuffle.Clone()
+			tc.mutate(bad)
+			require.ErrorIs(t, bad.Validate(), merr.ErrDataIntegrity)
+		})
+	}
+
+	// 3. Delta-only MixCompaction / BumpSchema group cross-validates scope and versions.
+	validDeltaOnly := testGroup()
+	validDeltaOnly.VChannel = "ch-1"
+	validDeltaOnly.Source = SegmentChangeSourceBumpSchema
+	validDeltaOnly.Cluster = &ClusterChangeState{
+		ClusterScope:        scope,
+		BaseSnapshotVersion: 2,
+		AnalyzeVersion:      1,
+		DeltaLogID:          6001,
+		ChangedRows:         10,
+	}
+	require.NoError(t, validDeltaOnly.Validate())
+
+	emptyDeltaOnly := validDeltaOnly.Clone()
+	emptyDeltaOnly.Cluster.DeltaLogID = 0
+	emptyDeltaOnly.Cluster.ChangedRows = 0
+	emptyDeltaOnly.Cluster.GroupRowDeltas = nil
+	require.ErrorIs(t, emptyDeltaOnly.Validate(), merr.ErrDataIntegrity)
+
+	wrongPartDeltaOnly := validDeltaOnly.Clone()
+	wrongPartDeltaOnly.PartitionID = 999
+	require.ErrorIs(t, wrongPartDeltaOnly.Validate(), merr.ErrDataIntegrity)
+
+	mismatchedDeltaScope := validDeltaOnly.Clone()
+	mismatchedDeltaScope.Cluster.ClusterScope = &clusteringpb.ClusterScope{
+		CollectionId: 10,
+		PartitionId:  100,
+		Channel:      "ch-other",
+		FieldId:      201,
+	}
+	require.ErrorIs(t, mismatchedDeltaScope.Validate(), merr.ErrDataIntegrity)
+
+	mismatchedDeltaVer := validDeltaOnly.Clone()
+	mismatchedDeltaVer.Cluster.BaseSnapshotVersion = 0
+	require.ErrorIs(t, mismatchedDeltaVer.Validate(), merr.ErrDataIntegrity)
+
+	// 4. Empty-member ClusterStatsInit & ClusterStatsRefresh snapshot publication groups.
+	initSnap := &clusteringpb.ClusterSnapshotRef{
+		Scope:   scope,
+		Version: 1,
+		Path:    "files/cluster_snapshot/10/100/ch-1/101/1/1-attempt1/snapshot",
+	}
+	initGroup := &SegmentChangeGroup{
+		GroupID:      91,
+		Source:       SegmentChangeSourceClusterStatsInit,
+		CollectionID: 10,
+		PartitionID:  100,
+		VChannel:     "ch-1",
+		SourceJobID:  91,
+		State:        SegmentChangeStateReady,
+		Cluster: &ClusterChangeState{
+			ClusterScope:      scope,
+			PublishedSnapshot: initSnap,
+			InitSegmentIDs:    []int64{1001, 1002},
+		},
+	}
+	require.NoError(t, initGroup.Validate())
+	require.True(t, initGroup.IsClusterSnapshotPublish())
+	require.False(t, initGroup.HasCluster())
+
+	badInitWithMembers := initGroup.Clone()
+	badInitWithMembers.NewSegmentIDs = []int64{1001}
+	require.ErrorIs(t, badInitWithMembers.Validate(), merr.ErrDataIntegrity)
+
+	refreshNext := &clusteringpb.ClusterSnapshotRef{
+		Scope:   scope,
+		Version: 2,
+		Path:    "files/cluster_snapshot/10/100/ch-1/101/1/2-attempt2/snapshot",
+	}
+	refreshGroup := &SegmentChangeGroup{
+		GroupID:      92,
+		Source:       SegmentChangeSourceClusterStatsRefresh,
+		CollectionID: 10,
+		PartitionID:  100,
+		VChannel:     "ch-1",
+		SourceJobID:  92,
+		State:        SegmentChangeStateReady,
+		Cluster: &ClusterChangeState{
+			ClusterScope:        scope,
+			BaseSnapshotVersion: 1,
+			ExpectedSnapshot:    initSnap,
+			PublishedSnapshot:   refreshNext,
+		},
+	}
+	require.NoError(t, refreshGroup.Validate())
+	require.True(t, refreshGroup.IsClusterSnapshotPublish())
+	require.False(t, refreshGroup.HasCluster())
 }

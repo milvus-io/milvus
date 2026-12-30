@@ -89,11 +89,15 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		unlock()
 		return nil, nil, nil, err
 	}
+	projected := next
+	if m.pendingTransformProjector != nil && len(event.SupersededSegmentIDs) > 0 {
+		projected = canonicalDataViewClone(next)
+	}
 	if err := removeSegments(next, event.SupersededSegmentIDs); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
-	if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
+	if err := m.advanceTransformFrontiersProjected(ctx, next, projected, nil); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
