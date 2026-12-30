@@ -4175,3 +4175,21 @@ func TestBuildMilvusTableFileInfosFromSnapshotMetadata_SegmentIDs(t *testing.T) 
 		})
 	}
 }
+
+func TestExternalDeltalogHeaderRange(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	file := filepath.Join(cfg.RootPath, "delta_log/1/2/3/4")
+	require.NoError(t, WriteFile(cfg, file, []byte("PAR1body")))
+	header, err := ReadFileRangeWithExternalSpec(t.Context(), cfg, file, ExternalSpecContext{}, 0, 4)
+	require.NoError(t, err)
+	require.Equal(t, []byte("PAR1"), header)
+	for _, bounds := range [][2]int64{{0, 0}, {-1, 1}, {6, 4}} {
+		data, err := ReadFileRangeWithExternalSpec(t.Context(), cfg, file, ExternalSpecContext{}, bounds[0], bounds[1])
+		require.Error(t, err)
+		require.Nil(t, data)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = ReadFileRangeWithExternalSpec(ctx, cfg, file, ExternalSpecContext{}, 0, 4)
+	require.ErrorIs(t, err, context.Canceled)
+}

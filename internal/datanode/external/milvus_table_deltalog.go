@@ -94,41 +94,24 @@ func (t *RefreshExternalCollectionTask) prepareMilvusTableL0Deltalogs(
 	ctx context.Context,
 	fragments []packed.Fragment,
 ) ([]packed.DeltaLogEntry, error) {
+	refs, err := collectMilvusTableDeltalogRefs(fragments)
+	if err != nil {
+		return nil, err
+	}
 	var entries []packed.DeltaLogEntry
-	seen := make(map[string]struct{})
-	for _, fragment := range fragments {
-		for _, fieldBinlog := range fragment.Deltalogs {
-			for _, binlog := range fieldBinlog.GetBinlogs() {
-				sourcePath := binlog.GetLogPath()
-				if sourcePath == "" {
-					continue
-				}
-				if _, ok := seen[sourcePath]; ok {
-					continue
-				}
-				seen[sourcePath] = struct{}{}
-				if err := packed.ValidateMilvusTableSourceDeltalogPath(sourcePath); err != nil {
-					return nil, err
-				}
-				logID := binlog.GetLogID()
-				if logID == 0 {
-					return nil, merr.WrapErrServiceInternalMsg("milvus-table source deltalog %s has no allocated log ID", sourcePath)
-				}
-				if err := ensureContext(ctx); err != nil {
-					return nil, err
-				}
-				entries = append(entries, packed.DeltaLogEntry{
-					Path:       sourcePath,
-					NumEntries: binlog.GetEntriesNum(),
-				})
-			}
+	for _, ref := range refs {
+		if ref.logID == 0 {
+			return nil, merr.WrapErrServiceInternalMsg("milvus-table source deltalog %s has no allocated log ID", ref.sourcePath)
 		}
+		if err := ensureContext(ctx); err != nil {
+			return nil, err
+		}
+		entries = append(entries, packed.DeltaLogEntry{Path: ref.sourcePath, NumEntries: ref.numEntries})
 	}
 	return entries, nil
 }
 
-// milvusTableDeltalogRef identifies one source StorageV3 deltalog that may
-// need to be translated into a target virtual-PK deltalog.
+// A real-PK table retains this reference. A virtual-PK table translates it.
 type milvusTableDeltalogRef struct {
 	sourcePath string
 	logID      int64
@@ -344,26 +327,40 @@ func (t *RefreshExternalCollectionTask) prepareMilvusTableVirtualPKDeltalogs(
 // collectMilvusTableDeltalogRefs collects unique source deltalog paths from the
 // fragments selected for a target segment.
 func collectMilvusTableDeltalogRefs(fragments []packed.Fragment) ([]milvusTableDeltalogRef, error) {
-	seen := make(map[string]struct{})
+	seen := make(map[string]int)
 	var refs []milvusTableDeltalogRef
 	for _, fragment := range fragments {
 		for _, fieldBinlog := range fragment.Deltalogs {
 			for _, binlog := range fieldBinlog.GetBinlogs() {
-				sourcePath := binlog.GetLogPath()
+				sourcePath, count := binlog.GetLogPath(), binlog.GetEntriesNum()
+				if count < 0 {
+					return nil, merr.WrapErrDataIntegrityMsg("negative milvus-table deltalog entry count for %s", sourcePath)
+				}
 				if sourcePath == "" {
+					if count > 0 {
+						return nil, merr.WrapErrDataIntegrityMsg("missing milvus-table source deltalog path")
+					}
 					continue
 				}
-				if _, ok := seen[sourcePath]; ok {
+				if i, ok := seen[sourcePath]; ok {
+					// The same overlay can be attached to several fragments.
+					// Zero means unknown. Conflicting positive bounds could
+					// silently truncate an FFI scan depending on input order.
+					known := refs[i].numEntries
+					if known > 0 && count > 0 && known != count {
+						return nil, merr.WrapErrDataIntegrityMsg("conflicting milvus-table deltalog entry counts for %s", sourcePath)
+					}
+					refs[i].numEntries = max(known, count)
 					continue
 				}
 				if err := packed.ValidateMilvusTableSourceDeltalogPath(sourcePath); err != nil {
 					return nil, err
 				}
-				seen[sourcePath] = struct{}{}
+				seen[sourcePath] = len(refs)
 				refs = append(refs, milvusTableDeltalogRef{
 					sourcePath: sourcePath,
 					logID:      binlog.GetLogID(),
-					numEntries: binlog.GetEntriesNum(),
+					numEntries: count,
 				})
 			}
 		}
@@ -624,31 +621,9 @@ func (t *RefreshExternalCollectionTask) newMilvusTableSourceDeltalogReader(
 	if err := packed.ValidateMilvusTableSourceDeltalogPath(ref.sourcePath); err != nil {
 		return nil, err
 	}
-	return storage.NewDeltalogReader(
-		ctx,
-		sourcePKType,
-		[]string{ref.sourcePath},
-		storage.WithVersion(storage.StorageV1),
-		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
-			return t.readMilvusTableSourceFiles(ctx, paths)
-		}),
-	)
-}
-
-func (t *RefreshExternalCollectionTask) readMilvusTableSourceFiles(ctx context.Context, paths []string) ([][]byte, error) {
-	extfs := t.milvusTableExternalSpecContext()
-	files := make([][]byte, 0, len(paths))
-	for _, filePath := range paths {
-		if err := ensureContext(ctx); err != nil {
-			return nil, err
-		}
-		data, err := packed.ReadFileWithExternalSpec(t.req.GetStorageConfig(), filePath, extfs)
-		if err != nil {
-			return nil, merr.Wrapf(err, "read milvus-table source file %s", filePath)
-		}
-		files = append(files, data)
-	}
-	return files, nil
+	return storage.NewL0DeltalogReader(ctx, sourcePKType, ref.sourcePath,
+		storage.WithDeltalogEntries(ref.numEntries),
+		storage.WithExternalDeltalogSource(t.req.GetStorageConfig(), t.milvusTableExternalSpecContext()))
 }
 
 // appendMilvusTableSourceDeleteEventsFromRecord decodes one deltalog batch into

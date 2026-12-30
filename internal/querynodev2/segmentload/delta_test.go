@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -36,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -314,7 +317,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestStorageV
 	suite.EqualValues(1, readerCalled.Load())
 }
 
-func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0UsesLegacyReader() {
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestL0UsesContentReader() {
 	ctx := context.Background()
 
 	msgLength := 4
@@ -361,12 +364,12 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 		Build()
 	defer patchSourceDeltalogs.UnPatch()
 
-	legacyReaderCalled := atomic.NewInt32(0)
-	patchReader := mockey.Mock(storage.NewDeltalogReader).
-		To(func(_ context.Context, pkType schemapb.DataType, paths []string, option ...storage.RwOption) (storage.RecordReader, error) {
-			legacyReaderCalled.Inc()
+	overlayReaderCalled := atomic.NewInt32(0)
+	patchReader := mockey.Mock(storage.NewL0DeltalogReader).
+		To(func(_ context.Context, pkType schemapb.DataType, path string, option ...storage.RwOption) (storage.RecordReader, error) {
+			overlayReaderCalled.Inc()
 			suite.Equal(schemapb.DataType_Int64, pkType)
-			suite.Equal([]string{sourceDeltaPath}, paths)
+			suite.Equal(sourceDeltaPath, path)
 			return eofRecordReader{}, nil
 		}).Build()
 	defer patchReader.UnPatch()
@@ -380,7 +383,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 	})
 
 	suite.NoError(err)
-	suite.EqualValues(1, legacyReaderCalled.Load())
+	suite.EqualValues(1, overlayReaderCalled.Load())
 }
 
 // TestLoadDeltaLogsV1StillUsesPathRead ensures the skip logic does not break
@@ -556,4 +559,113 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	})
 	suite.Error(err)
 	suite.Contains(err.Error(), "manifest read failed")
+}
+
+func TestLoadDeltalogsExternalMixedL0(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	ctx := t.Context()
+	root := t.TempDir()
+	pt := paramtable.Get()
+	defer pt.CommonCfg.StorageType.SwapTempValue(pt.CommonCfg.StorageType.SwapTempValue("local"))
+	defer pt.LocalStorageCfg.Path.SwapTempValue(pt.LocalStorageCfg.Path.SwapTempValue(root))
+	cfg := packed.CreateStorageConfig()
+	cm := storage.NewLocalChunkManager()
+	const pkType = schemapb.DataType_Int64
+	native := filepath.Join(root, "source/insert_log/1/2/3/_delta/1")
+	legacy := filepath.Join(root, "archive/_delta/bundle/delta_log/1/2/4/2")
+	standalone := filepath.Join(root, "source/delta_log/1/2/5/3")
+	var logs []*datapb.Binlog
+	for i, key := range []string{native, legacy, standalone} {
+		version := storage.StorageV2
+		if key == legacy {
+			version = storage.StorageV1
+		}
+		id := int64(i + 1)
+		w, err := storage.NewDeltalogWriter(ctx, 1, 2, 3, id, pkType, key,
+			storage.WithVersion(version), storage.WithStorageConfig(cfg), storage.WithUploader(cm.MultiWrite))
+		require.NoError(t, err)
+		rec, _, _, err := storage.BuildDeleteRecord([]storage.PrimaryKey{storage.NewInt64PrimaryKey(id)}, []uint64{uint64(100 + i)})
+		require.NoError(t, err)
+		require.NoError(t, w.Write(rec))
+		rec.Release()
+		require.NoError(t, w.Close())
+		logs = append(logs, &datapb.Binlog{LogPath: key, EntriesNum: 1, TimestampTo: uint64(100 + i)})
+	}
+	fields := []*datapb.FieldBinlog{{Binlogs: logs}}
+	manifest := packed.MarshalManifestPath(filepath.Join(root, "target/insert_log/2/3/4"), 1)
+	cfgInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: manifest}
+	segment := newLoadedTestSegment(t, milvusTableCollectionSchema(false), cfgInfo)
+	loader := &Loader{} // No target chunk manager is available for source objects.
+	var applied *storage.DeltaData
+	defer mockey.Mock((*segments.LocalSegment).LoadDeltaData).To(func(_ *segments.LocalSegment, _ context.Context, data *storage.DeltaData) error {
+		applied = data
+		return nil
+	}).Build().UnPatch()
+	resolve := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(fields, nil).Build()
+	defer resolve.UnPatch()
+	for _, explicit := range []bool{false, true} {
+		want := []uint64{100, 101, 102}
+		if explicit {
+			cfgInfo.Deltalogs = fields
+			want = want[1:]
+		}
+		applied = nil
+		require.NoError(t, loader.loadDeltalogs(ctx, segment, cfgInfo, 101))
+		require.NotNil(t, applied)
+		require.Equal(t, want, applied.DeleteTimestamps())
+		for i, ts := range want {
+			require.EqualValues(t, ts-99, applied.DeletePks().Get(i).GetValue())
+		}
+	}
+	require.EqualValues(t, 1, resolve.Times())
+	// Historical explicit paths can have an unknown count. They still
+	// participate in replay, even beside a counted native delta.
+	logs[2].EntriesNum = 0
+	applied = nil
+	require.NoError(t, loader.loadDeltalogs(ctx, segment, cfgInfo, 0))
+	require.NotNil(t, applied)
+	require.Equal(t, []uint64{100, 101, 102}, applied.DeleteTimestamps())
+	logs[2].EntriesNum = 1
+
+	// A terminal error after the legacy batch must not publish a prefix.
+	applied = nil
+	require.NoError(t, cm.Write(ctx, standalone, []byte("PAR1")))
+	require.Error(t, loader.loadDeltalogs(ctx, segment, cfgInfo, 0))
+	require.Nil(t, applied)
+}
+
+func TestLoadDeltalogsExternalProbeAccess(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	schema := milvusTableCollectionSchema(false)
+	schema.ExternalSource = "s3://source-bucket/snapshots/1/metadata/2.json"
+	const key = "s3://source-bucket/files/delta_log/1/2/3/4"
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1000, SegmentID: 3000,
+		ManifestPath: packed.MarshalManifestPath("target/insert_log/1/2/3", 1),
+		Deltalogs:    []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: key, EntriesNum: 1}}}},
+	}
+	segment := newLoadedTestSegment(t, schema, info)
+	probe := mockey.Mock(packed.ReadFileRangeWithExternalSpec).To(
+		func(_ context.Context, _ *indexpb.StorageConfig, path string, extfs packed.ExternalSpecContext, off, size int64) ([]byte, error) {
+			require.Equal(t, key, path)
+			require.Equal(t, schema.ExternalSource, extfs.Source)
+			require.Equal(t, schema.ExternalSpec, extfs.Spec)
+			require.Equal(t, info.CollectionID, extfs.CollectionID)
+			require.Zero(t, off)
+			require.EqualValues(t, 4, size)
+			return nil, merr.ErrIoPermissionDenied
+		}).Build()
+	defer probe.UnPatch()
+	loader := &Loader{}
+	require.ErrorIs(t, loader.loadDeltalogs(t.Context(), segment, info, 0), merr.ErrIoPermissionDenied)
+	info.Deltalogs[0].Binlogs[0].LogPath = "s3://source-bucket/files/other/invalid"
+	require.Error(t, loader.loadDeltalogs(t.Context(), segment, info, 0))
+	info.ManifestPath = ""
+	info.Deltalogs[0].Binlogs[0].LogPath = ""
+	require.ErrorIs(t, loader.loadDeltalogs(t.Context(), segment, info, 0), merr.ErrDataIntegrity)
+	info.Deltalogs[0].Binlogs[0] = &datapb.Binlog{LogPath: key, EntriesNum: -1}
+	require.ErrorIs(t, loader.loadDeltalogs(t.Context(), segment, info, 0), merr.ErrDataIntegrity)
+	require.EqualValues(t, 1, probe.Times(), "invalid references must be rejected before source access")
 }

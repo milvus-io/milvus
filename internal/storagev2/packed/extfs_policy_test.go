@@ -46,6 +46,9 @@ func TestExternalSpecRejectsNonRemoteStorageType(t *testing.T) {
 			for name, read := range map[string]func(*indexpb.StorageConfig, string, ExternalSpecContext) ([]byte, error){
 				"source":   readExternalSourceFile,
 				"resolved": ReadFileWithExternalSpec,
+				"probe": func(cfg *indexpb.StorageConfig, file string, source ExternalSpecContext) ([]byte, error) {
+					return ReadFileRangeWithExternalSpec(t.Context(), cfg, file, source, 0, 4)
+				},
 			} {
 				data, err := read(config, source, extfs)
 				require.ErrorIs(t, err, ErrLoonPermanent, name)

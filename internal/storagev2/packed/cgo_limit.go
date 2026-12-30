@@ -55,7 +55,7 @@ import (
 //   GetDeltaLogsFromManifestWithExtfs, ReadMilvusTableSnapshotMetadata.
 //
 // Blocking manifest filesystem I/O (wrapped):
-//   - readFileWithExternalSpec (C.loon_filesystem_read_file_all)  ffi_filesystem.go
+//   - readExternalObject (C.loon_filesystem_read_file[_all])  ffi_filesystem.go
 //   - WriteFile               (C.loon_filesystem_create_dir /
 //                              C.loon_filesystem_write_file)      ffi_filesystem.go
 //

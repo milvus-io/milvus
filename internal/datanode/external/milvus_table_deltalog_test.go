@@ -63,27 +63,38 @@ func (s *RefreshExternalCollectionTaskSuite) TestReadMilvusTableSourceFilesUsesR
 		StorageConfig:  storageConfig,
 	}
 	task := NewRefreshExternalCollectionTask(ctx, req)
-	paths := []string{
-		"s3://minio/minio/files/insert_log/1",
-		"s3://minio/minio/files/insert_log/2",
+	file := "s3://minio/minio/files/delta_log/1/2/3/4"
+	blob, err := storage.NewDeleteCodec().Serialize(1, 2, 3, storage.NewDeleteData([]storage.PrimaryKey{
+		storage.NewInt64PrimaryKey(42),
+	}, []uint64{100}))
+	s.Require().NoError(err)
+	check := func(cfg *indexpb.StorageConfig, path string, extfs packed.ExternalSpecContext) {
+		s.Same(storageConfig, cfg)
+		s.Equal(file, path)
+		s.Equal(req.GetCollectionID(), extfs.CollectionID)
+		s.Equal(req.GetExternalSource(), extfs.Source)
+		s.Equal(req.GetExternalSpec(), extfs.Spec)
 	}
-
-	var gotPaths []string
-	patchRead := mockey.Mock(packed.ReadFileWithExternalSpec).
-		To(func(sc *indexpb.StorageConfig, filePath string, extfs packed.ExternalSpecContext) ([]byte, error) {
-			s.Same(storageConfig, sc)
-			s.Equal(req.GetCollectionID(), extfs.CollectionID)
-			s.Equal(req.GetExternalSource(), extfs.Source)
-			s.Equal(req.GetExternalSpec(), extfs.Spec)
-			gotPaths = append(gotPaths, filePath)
-			return []byte(filePath), nil
+	probe := mockey.Mock(packed.ReadFileRangeWithExternalSpec).To(
+		func(_ context.Context, cfg *indexpb.StorageConfig, path string, extfs packed.ExternalSpecContext, off, size int64) ([]byte, error) {
+			check(cfg, path, extfs)
+			s.Zero(off)
+			s.EqualValues(4, size)
+			return blob.Value[:4], nil
 		}).Build()
-	defer patchRead.UnPatch()
-
-	data, err := task.readMilvusTableSourceFiles(ctx, paths)
-	s.NoError(err)
-	s.Equal(paths, gotPaths)
-	s.Equal([][]byte{[]byte(paths[0]), []byte(paths[1])}, data)
+	defer probe.UnPatch()
+	read := mockey.Mock(packed.ReadFileWithExternalSpec).To(
+		func(cfg *indexpb.StorageConfig, path string, extfs packed.ExternalSpecContext) ([]byte, error) {
+			check(cfg, path, extfs)
+			return blob.Value, nil
+		}).Build()
+	defer read.UnPatch()
+	ref := milvusTableDeltalogRef{sourcePath: file, logID: 4, numEntries: 1}
+	deletes, _, err := task.loadMilvusTableSourceDeltalogDeletes(ctx, ref, schemapb.DataType_Int64)
+	s.Require().NoError(err)
+	s.Equal([]milvusTableSourceDeleteEvent{{sourcePKKey: "i:42", deleteTimestamp: 100}}, deletes.events)
+	s.EqualValues(1, probe.Times())
+	s.EqualValues(1, read.Times())
 }
 
 func (r *fakeMilvusTableDeltalogReader) Next() (storage.Record, error) {
@@ -182,6 +193,15 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(20), storage.NewInt64PrimaryKey(999)},
 		[]storage.Timestamp{100, 101})
 
+	legacyPath := filepath.Join(dir, "archive/_delta/bundle/delta_log/10/20/31/9002")
+	legacy, err := storage.NewDeleteCodec().Serialize(10, 20, 31, storage.NewDeleteData(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(10)}, []uint64{50}))
+	s.Require().NoError(err)
+	s.Require().NoError(packed.WriteFile(storageConfig, legacyPath, legacy.Value))
+	packedPath := filepath.Join(dir, "delta_log/10/20/32/9003")
+	writeDeltalog(s.T(), storageConfig, packedPath, schemapb.DataType_Int64,
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(30)}, []storage.Timestamp{80})
+
 	req := &datapb.RefreshExternalCollectionTaskRequest{
 		CollectionID:   s.collectionID,
 		PartitionID:    2000,
@@ -233,20 +253,30 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 				LogPath:    sourceDeltalogPath,
 				LogID:      9001,
 				EntriesNum: 2,
-			}},
+			}, {LogPath: legacyPath, LogID: 9002, EntriesNum: 1}, {LogPath: packedPath, LogID: 9003, EntriesNum: 1}},
 		}},
 	}})
 	s.Require().NoError(err)
 	s.Equal("manifest-with-delta", manifestPath)
-	s.Equal([]packed.DeltaLogEntry{{
-		Path:       filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9001"),
-		NumEntries: 2,
-	}}, capturedEntries)
-	s.Require().Len(capturedEntries, 1)
+	s.Equal([]packed.DeltaLogEntry{
+		{
+			Path:       filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9001"),
+			NumEntries: 2,
+		},
+		{Path: filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9002"), NumEntries: 1},
+		{Path: filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9003"), NumEntries: 1},
+	}, capturedEntries)
+	s.Require().Len(capturedEntries, 3)
 
 	pks, tss := readInt64Deltalog(s.T(), storageConfig, capturedEntries[0].Path)
 	s.Equal([]int64{testVirtualPK(3000, 1), testVirtualPK(3000, 2)}, pks)
 	s.Equal([]int64{100, 100}, tss)
+	pks, tss = readInt64Deltalog(s.T(), storageConfig, capturedEntries[1].Path)
+	s.Equal([]int64{testVirtualPK(3000, 0)}, pks)
+	s.Equal([]int64{50}, tss)
+	pks, tss = readInt64Deltalog(s.T(), storageConfig, capturedEntries[2].Path)
+	s.Equal([]int64{testVirtualPK(3000, 3)}, pks)
+	s.Equal([]int64{80}, tss)
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_MilvusTableVirtualPKRecordsNoopDeltalogMarker() {
@@ -492,7 +522,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 	}})
 	s.Empty(manifestPath)
 	s.Error(err)
-	s.Contains(err.Error(), "only supports StorageV3 source deltalogs under _delta or legacy L0 deltalogs under delta_log")
+	s.Contains(err.Error(), "only supports StorageV3 source deltalogs under _delta or explicit L0 deltalogs under delta_log")
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_MilvusTableVirtualPKReadsSourcePKWithExtfs() {
@@ -1138,10 +1168,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestLoadMilvusTableSourceDeltalogDe
 	s.Run("legacy_l0_success", func() {
 		legacyRef := milvusTableDeltalogRef{sourcePath: "files/delta_log/1/2/3/10", logID: 10, numEntries: 2}
 		reader := &fakeMilvusTableDeltalogReader{}
-		mockReader := mockey.Mock(storage.NewDeltalogReader).
-			To(func(_ context.Context, pkType schemapb.DataType, paths []string, option ...storage.RwOption) (storage.RecordReader, error) {
+		mockReader := mockey.Mock(storage.NewL0DeltalogReader).
+			To(func(_ context.Context, pkType schemapb.DataType, path string, option ...storage.RwOption) (storage.RecordReader, error) {
 				s.Equal(schemapb.DataType_Int64, pkType)
-				s.Equal([]string{legacyRef.sourcePath}, paths)
+				s.Equal(legacyRef.sourcePath, path)
 				return reader, nil
 			}).Build()
 		defer mockReader.UnPatch()
@@ -1389,4 +1419,41 @@ func readInt64Deltalog(t *testing.T, storageConfig *indexpb.StorageConfig, path 
 
 func testVirtualPK(segmentID int64, offset int64) int64 {
 	return ((segmentID & 0xFFFFFFFF) << 32) | (offset & 0xFFFFFFFF)
+}
+
+func TestMilvusTableMissingOverlayPath(t *testing.T) {
+	fragments := []packed.Fragment{{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1}}}}}}
+	task := &RefreshExternalCollectionTask{}
+	_, err := task.prepareMilvusTableL0Deltalogs(t.Context(), fragments)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = collectMilvusTableDeltalogRefs(fragments)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestMilvusTableL0ReferenceCounts(t *testing.T) {
+	const key = "files/delta_log/1/2/3/4"
+	ref := func(count int64) packed.Fragment {
+		return packed.Fragment{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+			{LogPath: key, LogID: 4, EntriesNum: count},
+		}}}}
+	}
+	task := &RefreshExternalCollectionTask{}
+	// Never choose a shorter FFI range just because that reference came first.
+	for _, counts := range [][2]int64{{1, 2}, {2, 1}, {-1, 0}} {
+		files := []packed.Fragment{ref(counts[0]), ref(counts[1])}
+		_, err := collectMilvusTableDeltalogRefs(files)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		_, err = task.prepareMilvusTableL0Deltalogs(t.Context(), files)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+	for _, counts := range [][2]int64{{0, 2}, {2, 0}, {0, 0}, {2, 2}} {
+		files := []packed.Fragment{ref(counts[0]), ref(counts[1])}
+		expected := max(counts[0], counts[1])
+		refs, err := collectMilvusTableDeltalogRefs(files)
+		require.NoError(t, err)
+		require.Equal(t, []milvusTableDeltalogRef{{sourcePath: key, logID: 4, numEntries: expected}}, refs)
+		entries, err := task.prepareMilvusTableL0Deltalogs(t.Context(), files)
+		require.NoError(t, err)
+		require.Equal(t, []packed.DeltaLogEntry{{Path: key, NumEntries: expected}}, entries)
+	}
 }

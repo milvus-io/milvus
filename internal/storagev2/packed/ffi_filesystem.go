@@ -125,6 +125,31 @@ func readFileWithExternalSpec(
 	extfs ExternalSpecContext,
 	pathForm externalPathForm,
 ) ([]byte, error) {
+	return readExternalObject(context.Background(), storageConfig, filePath, extfs, pathForm, 0, 0)
+}
+
+// ReadFileRangeWithExternalSpec reads an exact range from a resolved source
+// object. Use the same filesystem alias and key as the subsequent full read.
+func ReadFileRangeWithExternalSpec(ctx context.Context, storageConfig *indexpb.StorageConfig, filePath string,
+	extfs ExternalSpecContext, offset, length int64,
+) ([]byte, error) {
+	if offset < 0 || length <= 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid external file range %d + %d", offset, length)
+	}
+	return readExternalObject(ctx, storageConfig, filePath, extfs, externalPathResolved, offset, length)
+}
+
+func readExternalObject(
+	ctx context.Context,
+	storageConfig *indexpb.StorageConfig,
+	filePath string,
+	extfs ExternalSpecContext,
+	pathForm externalPathForm,
+	offset, length int64,
+) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to create properties")
@@ -136,7 +161,7 @@ func readFileWithExternalSpec(
 
 	filesystemPath, normalizedFilePath, err := normalizeExternalPathForFilesystemForm(filePath, cProperties, extfs, pathForm)
 	if err != nil {
-		return nil, merr.WrapErrServiceInternalErr(err, "normalize external file path")
+		return nil, merr.Wrap(err, "normalize external file path")
 	}
 	cPath := C.CString(normalizedFilePath)
 	defer C.free(unsafe.Pointer(cPath))
@@ -151,10 +176,21 @@ func readFileWithExternalSpec(
 	}
 	defer C.loon_filesystem_destroy(fsHandle)
 
+	if err := acquireManifestFFI(ctx); err != nil {
+		return nil, err
+	}
+	defer releaseManifestFFI()
+	if length > 0 {
+		data := make([]byte, length)
+		result = C.loon_filesystem_read_file(fsHandle, cPath, pathLen, C.uint64_t(offset), C.uint64_t(length),
+			(*C.uint8_t)(unsafe.Pointer(&data[0])))
+		if err := HandleLoonFFIResult(result); err != nil {
+			return nil, merr.Wrapf(err, "read range in external file %s", normalizedFilePath)
+		}
+		return data, ctx.Err()
+	}
 	var outData *C.uint8_t
 	var outSize C.uint64_t
-	acquireManifestFFI(context.Background())
-	defer releaseManifestFFI()
 	result = C.loon_filesystem_read_file_all(fsHandle, cPath, pathLen, &outData, &outSize)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, merr.Wrapf(err, "read file %s via filesystem %s", normalizedFilePath, filesystemPath)
