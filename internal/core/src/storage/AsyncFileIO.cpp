@@ -131,17 +131,8 @@ AsyncFileIO::SyncData(int fd) const {
 
 folly::coro::Task<int>
 AsyncFileIO::Close(int& fd) const {
-#ifdef __linux__
-    if (ring_) {
-        io_uring_sqe sqe{};
-        io_uring_prep_close(&sqe, fd);
-        const auto result = co_await folly::coro::co_withCancellation(
-            folly::CancellationToken{}, ring_->Submit(sqe, order_));
-        if (result.received_cqe)
-            fd = -1;
-        co_return result.res;
-    }
-#endif
+    // An io_uring error can precede or follow fd removal. Issue close(2)
+    // exactly once on a worker so a reused descriptor is never retried.
     co_return co_await folly::coro::co_withCancellation(
         folly::CancellationToken{},
         OnFileWorker(order_, [&fd] { return ::close(std::exchange(fd, -1)); }));

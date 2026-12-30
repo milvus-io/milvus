@@ -148,7 +148,32 @@ TEST_F(AsyncFileIOTest, CancelWhileQueuedPreservesExistingFile) {
     EXPECT_EQ(content, "preserve");
 }
 
-TEST_F(AsyncFileIOTest, NativeOperationsBypassBusyFileWorker) {
+TEST_F(AsyncFileIOTest, CloseUsesOneWorkerTaskEvenAfterCancellation) {
+    for (auto backend : {Backend::Pool, Backend::IoUring}) {
+        const AsyncFileIO io(backend, {});
+        int fd = ::open(path, O_RDWR);
+        ASSERT_GE(fd, 0);
+        auto release = BlockWorker();
+        const auto worker = pool.GetExecutor();
+        auto* cpu = dynamic_cast<folly::CPUThreadPoolExecutor*>(worker.get());
+        ASSERT_NE(cpu, nullptr);
+        folly::CancellationSource cancel;
+        cancel.requestCancellation();
+        folly::ManualExecutor caller;
+        auto close =
+            co_withExecutor(
+                &caller, co_withCancellation(cancel.getToken(), io.Close(fd)))
+                .start();
+        caller.drain();
+        EXPECT_EQ(cpu->getPendingTaskCount(), 1);
+        release.set_value();
+        caller.waitFor(close);
+        EXPECT_EQ(std::move(close).get(), 0);
+        EXPECT_EQ(fd, -1);
+    }
+}
+
+TEST_F(AsyncFileIOTest, NativeDataOperationsBypassBusyFileWorker) {
     const AsyncFileIO io(Backend::IoUring, {LoadSchedulingPriority::Urgent, 7});
     if (!io.UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
@@ -159,7 +184,7 @@ TEST_F(AsyncFileIOTest, NativeOperationsBypassBusyFileWorker) {
         const std::byte data{};
         EXPECT_EQ(blockingWait(io.WriteAt(fd, 0, {&data, 1})), 1);
         EXPECT_EQ(blockingWait(io.SyncData(fd)), 0);
-        EXPECT_EQ(blockingWait(io.Close(fd)), 0);
+        EXPECT_EQ(::close(fd), 0);
     });
     EXPECT_EQ(done.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);

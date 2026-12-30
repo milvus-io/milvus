@@ -30,8 +30,10 @@ class IoUringExecutor;
  * Instances share the process ring or existing file workers. Keep this object,
  * paths, buffers and descriptors alive until the corresponding tasks finish.
  * Operations return the syscall result or negative errno. Open and WriteAt
- * honor cancellation until admission. SyncData and Close always drain.
- * Each pool operation queues once. Never block a file worker waiting on it.
+ * honor cancellation until admission. SyncData and Close ignore cancellation.
+ * Limit outstanding requests or bytes before allocating buffers. The ring's
+ * admission limit does not bound its queue. Resume on a non-inline executor.
+ * Never block a file worker waiting for another operation on the same pool.
  */
 class AsyncFileIO {
  public:
@@ -51,11 +53,12 @@ class AsyncFileIO {
     [[nodiscard]] folly::coro::Task<int>
     WriteAt(int fd, size_t offset, std::span<const std::byte> data) const;
 
+    // Await all writes and short-write retries first. SyncData does not order them.
     [[nodiscard]] folly::coro::Task<int>
     SyncData(int fd) const;
 
-    // Drain all operations first. A completed close consumes fd even on error.
-    // A rejection before submission leaves fd with the caller.
+    // Await all operations first. Both backends close on a file worker.
+    // The worker sets fd to -1 before close(2), including on syscall failure.
     [[nodiscard]] folly::coro::Task<int>
     Close(int& fd) const;
 
