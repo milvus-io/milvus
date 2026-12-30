@@ -315,7 +315,26 @@ func (s *scannerAdaptorImpl) waitWriteAheadBuffer() (wab.ROWriteAheadBuffer, err
 // consumeEventLoop consumes the message from the message channel and handle it.
 func (s *scannerAdaptorImpl) consumeEventLoop(msgChan <-chan message.ImmutableMessage) error {
 	s.waitUntilStartConsumption()
+	var nextMsg message.ImmutableMessage
 	for {
+		if nextMsg == nil {
+			if msg := s.pendingQueue.Next(); msg != nil {
+				if s.decryptOnRead {
+					var err error
+					msg, err = message.DecryptImmutableMessage(s.Context(), msg)
+					if err != nil {
+						// DecryptImmutableMessage already retries all retryable cipher/KMS errors
+						// until ctx is done. Any error returned while ctx is still active is
+						// terminal and must propagate as unrecoverable to stop consumer retries.
+						if s.Context().Err() == nil {
+							return status.NewUnrecoverableError("decrypt WAL message failed: %s", err)
+						}
+						return err
+					}
+				}
+				nextMsg = msg
+			}
+		}
 		var upstream <-chan message.ImmutableMessage
 		if s.pendingQueue.Len() > 16 {
 			// If the pending queue is full, we need to wait until it's consumed to avoid scanner overloading.
@@ -327,12 +346,13 @@ func (s *scannerAdaptorImpl) consumeEventLoop(msgChan <-chan message.ImmutableMe
 		handleResult := s.readOption.MesasgeHandler.Handle(message.HandleParam{
 			Ctx:      s.Context(),
 			Upstream: upstream,
-			Message:  s.pendingQueue.Next(),
+			Message:  nextMsg,
 		})
 		if handleResult.Error != nil {
 			return handleResult.Error
 		}
 		if handleResult.MessageHandled {
+			nextMsg = nil
 			s.pendingQueue.UnsafeAdvance()
 			s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
 		}
@@ -445,13 +465,13 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 			s.replicaPending = nil
 		}
 	}
-	return s.enqueue(msgs)
+	s.enqueue(msgs)
+	return nil
 }
 
-// enqueue applies public control-message projection, delivery filters, and
-// optional WAL egress decryption in one place, after ordering and transaction
-// effects have completed across both catchup and WAB tailing paths.
-func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) error {
+// enqueue applies public control-message projection and delivery filters in one
+// place, after ordering and transaction effects have completed.
+func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) {
 	deliver := msgs[:0]
 	for _, msg := range msgs {
 		if !s.deliverWALControl && msg.MessageType() == message.MessageTypeAlterWAL {
@@ -469,24 +489,10 @@ func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) error {
 		if msg.MessageType() == message.MessageTypeTimeTick && !msg.IsPersisted() && (len(deliver) > 0 || s.pendingQueue.Len() > 0) {
 			continue
 		}
-		if s.decryptOnRead {
-			var err error
-			msg, err = message.DecryptImmutableMessage(s.Context(), msg)
-			if err != nil {
-				// DecryptImmutableMessage already retries all retryable cipher/KMS errors
-				// until ctx is done. Any error returned while ctx is still active is
-				// terminal and must propagate as unrecoverable to stop consumer retries.
-				if s.Context().Err() == nil {
-					return errors.Join(status.NewUnrecoverableError("decrypt WAL message failed: %s", err), err)
-				}
-				return err
-			}
-		}
 		deliver = append(deliver, msg)
 	}
 	s.pendingQueue.Add(deliver)
 	s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
-	return nil
 }
 
 // pushToReorderBuffer reports whether the message was accepted for ordering.

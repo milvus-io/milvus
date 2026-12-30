@@ -922,3 +922,110 @@ func TestScannerAdaptorCMEKStopsOnTerminalDecryptError(t *testing.T) {
 	require.True(t, status.AsStreamingError(s.Close()).IsUnrecoverable())
 	assert.Equal(t, int64(1), wrongKeyStub.getDecryptorCnt.Load())
 }
+
+func TestScannerAdaptorCMEKDecryptsHeadOnlySoEarlierMessagesDeliverFirst(t *testing.T) {
+	resource.InitForTest(t)
+
+	encryptStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x73}, 32)}}
+	useAdaptorTestCipher(t, encryptStub)
+	_, blockedEnc := buildScannerTestEncryptedInsert(t, 2, 15, 55, 4002, "cmek_blocked_col")
+
+	// Swap to a cipher that returns retryable ErrKmsKeyInvalid so decrypting
+	// blockedEnc blocks indefinitely until scanner cancellation.
+	revokedStub := &adaptorTestCipher{
+		box:             adaptorTestAESBox{key: bytes.Repeat([]byte{0x73}, 32)},
+		getDecryptorErr: message.ErrKmsKeyInvalid,
+	}
+	useAdaptorTestCipher(t, revokedStub)
+
+	pchannel := types.PChannelInfo{Name: "test-cmek-head-only-decrypt", AccessMode: types.AccessModeRW}
+	wb := mock_wab.NewMockROWriteAheadBuffer(t)
+	wb.EXPECT().ReadFromExclusiveTimeTick(mock.Anything, mock.Anything).Return(nil, wab.ErrEvicted).Maybe()
+
+	// Earlier unencrypted control/plaintext record shares the SAME confirmed batch
+	// with blockedEnc; it must still be delivered before blockedEnc is decrypted.
+	earlierPlain := newScannerTestMessage(t, 10, "test-cmek-v1", message.MessageTypeInsert, true)
+	tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+
+	upstream := make(chan message.ImmutableMessage, 3)
+	upstream <- earlierPlain
+	upstream <- blockedEnc
+	upstream <- tt1
+
+	innerScanner := mock_walimpls.NewMockScannerImpls(t)
+	innerScanner.EXPECT().Chan().Return(upstream)
+	innerScanner.EXPECT().Close().Return(nil).Once()
+
+	l := mock_walimpls.NewMockWALImpls(t)
+	l.EXPECT().Channel().Return(pchannel)
+	l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+	s := newScannerAdaptor("scanner-cmek-head-only", l,
+		wal.ReadOption{
+			DeliverPolicy:          options.DeliverPolicyAll(),
+			IgnorePauseConsumption: true,
+			AllowPlaintext:         true,
+		},
+		metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+		func() {}, scannerConfig{writeAheadBuffer: wb})
+	defer s.Close()
+
+	// If blockedEnc were decrypted before earlierPlain was delivered (e.g. in enqueue),
+	// retryable ErrKmsKeyInvalid would block here until readScannerTestMsg timed out.
+	gotFirst := readScannerTestMsg(t, s)
+	assert.Equal(t, uint64(10), gotFirst.TimeTick())
+	require.NoError(t, s.Close())
+}
+
+func TestScannerAdaptorCMEKPluginContextCanceledRemainsUnrecoverable(t *testing.T) {
+	resource.InitForTest(t)
+
+	encryptStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x74}, 32)}}
+	useAdaptorTestCipher(t, encryptStub)
+	_, enc := buildScannerTestEncryptedInsert(t, 1, 10, 55, 4003, "cmek_plugin_canceled_col")
+	tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+
+	// Plugin returns a wrapped context.Canceled from its own internal context while
+	// the scanner context is still active; execute() must not swallow it as clean close.
+	pluginCanceledStub := &adaptorTestCipher{
+		box:             adaptorTestAESBox{key: bytes.Repeat([]byte{0x74}, 32)},
+		getDecryptorErr: errors.Wrap(context.Canceled, "plugin internal canceled"),
+	}
+	useAdaptorTestCipher(t, pluginCanceledStub)
+
+	pchannel := types.PChannelInfo{Name: "test-cmek-plugin-canceled", AccessMode: types.AccessModeRW}
+	wb := mock_wab.NewMockROWriteAheadBuffer(t)
+	wb.EXPECT().ReadFromExclusiveTimeTick(mock.Anything, mock.Anything).Return(nil, wab.ErrEvicted).Maybe()
+
+	upstream := make(chan message.ImmutableMessage, 2)
+	upstream <- enc
+	upstream <- tt1
+
+	innerScanner := mock_walimpls.NewMockScannerImpls(t)
+	innerScanner.EXPECT().Chan().Return(upstream)
+	innerScanner.EXPECT().Close().Return(nil).Once()
+
+	l := mock_walimpls.NewMockWALImpls(t)
+	l.EXPECT().Channel().Return(pchannel)
+	l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+	s := newScannerAdaptor("scanner-cmek-plugin-canceled", l,
+		wal.ReadOption{
+			DeliverPolicy:          options.DeliverPolicyAll(),
+			IgnorePauseConsumption: true,
+			AllowPlaintext:         true,
+		},
+		metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+		func() {}, scannerConfig{writeAheadBuffer: wb})
+	t.Cleanup(func() { _ = s.Close() })
+
+	select {
+	case <-s.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("scanner did not stop after plugin context.Canceled error")
+	}
+	require.Error(t, s.Error())
+	require.False(t, errors.Is(s.Error(), context.Canceled))
+	require.True(t, status.AsStreamingError(s.Error()).IsUnrecoverable(), "expected unrecoverable error, got %v", s.Error())
+	assert.Equal(t, int64(1), pluginCanceledStub.getDecryptorCnt.Load())
+}
