@@ -1703,12 +1703,13 @@ func (sm *SnapshotMeta) ClearSnapshotPending(collectionID int64) {
 		mlog.Int64("collectionID", collectionID))
 }
 
-// HasSnapshotPending reports whether any collection currently has a pending
+// IsOrphanGCBlocked reports whether orphan GC without a collection context must
+// fail closed because any collection has an unloaded RefIndex or a pending
 // snapshot creation.
-func (sm *SnapshotMeta) HasSnapshotPending() bool {
+func (sm *SnapshotMeta) IsOrphanGCBlocked() bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	return sm.SnapshotPendingCollections.Len() > 0
+	return sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0
 }
 
 // isProtectionActive returns true if the given expiry timestamp represents

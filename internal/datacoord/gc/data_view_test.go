@@ -594,7 +594,7 @@ func TestGCManifestProtectionDuringMigration(t *testing.T) {
 	gc.Meta.Segments.SetSegment(3, legacy)
 	ref := pinGCView(t, gc.Meta, 3, 0)
 	defer ref.Deref()
-	require.True(t, gc.dataViewRetainsSegment(-1, 3, nil))
+	require.True(t, gc.dataViewRetainsSegment(-1, 3))
 	require.False(t, gc.dataViewHasLaggingManifest(ctx, 1))
 	require.False(t, gc.blocksBuild(ctx, 1, 3, 5))
 	gc.Meta.Segments.SetSegment(3, seg)
