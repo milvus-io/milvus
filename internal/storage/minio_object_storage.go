@@ -308,12 +308,14 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 		}
 	}
 
-	filteredErrors, overflow := obs.Snapshot()
-	if overflow {
+	filteredErrors, obsOverflow, obsReadErr := obs.Snapshot()
+	if obsReadErr != nil {
 		nonFallbackBatchErr = true
-		if batchErr == nil {
-			batchErr = merr.WrapErrIoFailedMsg("bulk remove response exceeded inspection limit")
-		}
+		batchErr = merr.Combine(batchErr, merr.WrapErrIoFailedMsg("bulk remove response read failed: %v", obsReadErr))
+	}
+	if obsOverflow {
+		nonFallbackBatchErr = true
+		batchErr = merr.Combine(batchErr, merr.WrapErrIoFailedMsg("bulk remove response exceeded inspection limit"))
 	}
 	for key, errs := range filteredErrors {
 		indexes, ok := positions[key]

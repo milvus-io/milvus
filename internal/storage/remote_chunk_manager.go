@@ -147,9 +147,19 @@ func (l *GCDeleteRateLimiter) WaitSlice(ctx context.Context, remaining, maxChunk
 	l.mu.Unlock()
 
 	if err := limiter.WaitN(ctx, granted); err != nil {
-		return 0, err
+		return 0, normalizeContextErr(ctx, err)
 	}
 	return granted, nil
+}
+
+func normalizeContextErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 // Wait blocks until n delete-key tokens are available or ctx is canceled.
@@ -479,6 +489,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 	for start := 0; start < len(keys); {
 		granted, err := mcm.deleteLimiter.WaitSlice(ctx, len(keys)-start, maxBulkRemoveKeys)
 		if err != nil {
+			err = normalizeContextErr(ctx, err)
 			unsent := len(keys) - start
 			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Add(float64(unsent))
 			var canceled, failed int
@@ -591,7 +602,7 @@ func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys
 		group.Go(func() error {
 			if limit != nil {
 				if err := limit.Acquire(ctx); err != nil {
-					mappedErr := objectstorage.ToMilvusIoError(key, err)
+					mappedErr := objectstorage.ToMilvusIoError(key, normalizeContextErr(ctx, err))
 					recordIndividualRemoveEarlyFailure(mappedErr)
 					results[i] = RemoveResult{Path: key, Err: mappedErr}
 					return nil
@@ -605,7 +616,7 @@ func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys
 				return nil
 			}
 			if err := mcm.deleteLimiter.Wait(ctx, 1); err != nil {
-				mappedErr := objectstorage.ToMilvusIoError(key, err)
+				mappedErr := objectstorage.ToMilvusIoError(key, normalizeContextErr(ctx, err))
 				recordIndividualRemoveEarlyFailure(mappedErr)
 				results[i] = RemoveResult{Path: key, Err: mappedErr}
 				return nil

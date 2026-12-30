@@ -30,7 +30,50 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+type nopRoundTripper struct {
+	resp *http.Response
+}
+
+func (n *nopRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return n.resp, nil
+}
+
+type shortReadCloser struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *shortReadCloser) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, r.err
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func (r *shortReadCloser) Close() error { return nil }
+
 func TestBulkDeleteObserverTransport(t *testing.T) {
+	t.Run("non-observed POST with query allocates zero times", func(t *testing.T) {
+		stub := &nopRoundTripper{resp: &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}}
+		tr := WrapBulkDeleteObserverTransport(stub)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://example.com/bucket/key?uploads=", nil)
+		require.NoError(t, err)
+
+		allocs := testing.AllocsPerRun(100, func() {
+			resp, rtErr := tr.RoundTrip(req)
+			if rtErr != nil || resp == nil {
+				t.Fatalf("unexpected error=%v resp=%v", rtErr, resp)
+			}
+		})
+		assert.Zero(t, allocs, "non-observed POST ?uploads must perform zero query/context allocations")
+	})
+
 	t.Run("idempotent wrap and fast path without observation", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -81,8 +124,9 @@ func TestBulkDeleteObserverTransport(t *testing.T) {
 		// Closing a second time must be idempotent.
 		require.NoError(t, resp.Body.Close())
 
-		filtered, overflow := obs.Snapshot()
+		filtered, overflow, readErr := obs.Snapshot()
 		assert.False(t, overflow)
+		assert.NoError(t, readErr)
 		require.Len(t, filtered, 2)
 		require.Len(t, filtered["a"], 1)
 		assert.ErrorIs(t, filtered["a"][0], merr.ErrIoInvalidArgument)
@@ -115,8 +159,60 @@ func TestBulkDeleteObserverTransport(t *testing.T) {
 		assert.Equal(t, body, string(gotBody))
 		require.NoError(t, resp.Body.Close())
 
-		filtered, overflow := obs.Snapshot()
+		filtered, overflow, readErr := obs.Snapshot()
 		assert.True(t, overflow)
+		assert.NoError(t, readErr)
+		assert.Empty(t, filtered)
+	})
+
+	t.Run("short read after complete DeleteResult preserves readErr and filteredErrors", func(t *testing.T) {
+		payload := []byte(`<DeleteResult><Deleted><Key>a</Key></Deleted><Error><Key>a</Key><Code>InvalidArgument</Code><Message>bad</Message></Error></DeleteResult>`)
+		stub := &nopRoundTripper{
+			resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       &shortReadCloser{data: payload, err: io.ErrUnexpectedEOF},
+			},
+		}
+		tr := WrapBulkDeleteObserverTransport(stub)
+		ctx, obs := WithBulkDeleteObservation(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.com/bucket?delete=", nil)
+		require.NoError(t, err)
+
+		resp, err := tr.RoundTrip(req)
+		require.NoError(t, err)
+		_, readErr := io.ReadAll(resp.Body)
+		assert.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
+		require.NoError(t, resp.Body.Close())
+
+		filtered, overflow, obsReadErr := obs.Snapshot()
+		assert.False(t, overflow)
+		assert.ErrorIs(t, obsReadErr, io.ErrUnexpectedEOF)
+		require.Len(t, filtered["a"], 1)
+		assert.ErrorIs(t, filtered["a"][0], merr.ErrIoInvalidArgument)
+	})
+
+	t.Run("short read after overflow preserves both overflow and readErr", func(t *testing.T) {
+		payload := []byte(`<DeleteResult><Deleted><Key>` + strings.Repeat("y", 64) + `</Key></Deleted></DeleteResult>`)
+		stub := &nopRoundTripper{
+			resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       &shortReadCloser{data: payload, err: io.ErrUnexpectedEOF},
+			},
+		}
+		tr := &bulkDeleteObserverTransport{base: stub, maxBytes: 32}
+		ctx, obs := WithBulkDeleteObservation(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.com/bucket?delete=", nil)
+		require.NoError(t, err)
+
+		resp, err := tr.RoundTrip(req)
+		require.NoError(t, err)
+		_, readErr := io.ReadAll(resp.Body)
+		assert.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
+		require.NoError(t, resp.Body.Close())
+
+		filtered, overflow, obsReadErr := obs.Snapshot()
+		assert.True(t, overflow)
+		assert.ErrorIs(t, obsReadErr, io.ErrUnexpectedEOF)
 		assert.Empty(t, filtered)
 	})
 }

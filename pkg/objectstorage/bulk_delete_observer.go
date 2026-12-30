@@ -41,6 +41,7 @@ type BulkDeleteObservation struct {
 	mu             sync.Mutex
 	filteredErrors map[string][]error
 	overflow       bool
+	readErr        error
 }
 
 // WithBulkDeleteObservation attaches a BulkDeleteObservation to ctx so any
@@ -72,23 +73,32 @@ func (o *BulkDeleteObservation) markOverflow() {
 	o.mu.Unlock()
 }
 
+func (o *BulkDeleteObservation) addReadError(err error) {
+	if o == nil || err == nil {
+		return
+	}
+	o.mu.Lock()
+	o.readErr = merr.Combine(o.readErr, err)
+	o.mu.Unlock()
+}
+
 // Snapshot returns a copy of all SDK-filtered per-key errors observed on this
-// request context and whether any inspected HTTP 200 response exceeded the
-// observation buffer limit.
-func (o *BulkDeleteObservation) Snapshot() (map[string][]error, bool) {
+// request context, whether any inspected HTTP 200 response exceeded the
+// observation buffer limit, and any non-EOF response body read error.
+func (o *BulkDeleteObservation) Snapshot() (map[string][]error, bool, error) {
 	if o == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.filteredErrors) == 0 {
-		return nil, o.overflow
+		return nil, o.overflow, o.readErr
 	}
 	copied := make(map[string][]error, len(o.filteredErrors))
 	for k, errs := range o.filteredErrors {
 		copied[k] = append([]error(nil), errs...)
 	}
-	return copied, o.overflow
+	return copied, o.overflow, o.readErr
 }
 
 type bulkDeleteObserverTransport struct {
@@ -114,11 +124,11 @@ func WrapBulkDeleteObserverTransport(base http.RoundTripper) http.RoundTripper {
 }
 
 func (t *bulkDeleteObserverTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.Method != http.MethodPost || req.URL == nil || !req.URL.Query().Has("delete") {
+	if req == nil {
 		return t.base.RoundTrip(req)
 	}
 	obs, _ := req.Context().Value(bulkDeleteObservationKey{}).(*BulkDeleteObservation)
-	if obs == nil {
+	if obs == nil || req.Method != http.MethodPost || req.URL == nil || !req.URL.Query().Has("delete") {
 		return t.base.RoundTrip(req)
 	}
 	resp, err := t.base.RoundTrip(req)
@@ -189,27 +199,27 @@ func (b *bulkDeleteObserveBody) Close() error {
 	readErr := b.readErr
 	overflow := b.overflow
 	var data []byte
-	if readErr == nil && !overflow && b.buf.Len() > 0 {
+	if !overflow && b.buf.Len() > 0 {
 		data = append([]byte(nil), b.buf.Bytes()...)
 	}
 	b.buf.Reset()
 	b.mu.Unlock()
 
-	if readErr != nil {
-		return closeErr
-	}
 	if overflow {
 		b.obs.markOverflow()
-		return closeErr
 	}
-	if len(data) == 0 {
+	if readErr != nil {
+		b.obs.addReadError(readErr)
+	}
+	if overflow || len(data) == 0 {
 		return closeErr
 	}
 
 	var parsed bulkDeleteResultXML
 	if err := xml.Unmarshal(data, &parsed); err != nil {
-		// minio-go's xmlDecoder already reports XML syntax / truncation errors;
-		// avoid duplicating or masking those parse failures.
+		// When readErr != nil, obs.readErr already forces fail-closed; when
+		// readErr == nil, minio-go's xmlDecoder already reports XML syntax /
+		// truncation errors via resultCh.
 		return closeErr
 	}
 	for _, entry := range parsed.Errors {

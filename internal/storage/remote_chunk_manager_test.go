@@ -1222,6 +1222,163 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 			assert.Equal(t, float64(1), cancelAfter-cancelBefore)
 		})
 	})
+
+	t.Run("short read after complete DeleteResult with InvalidArgument fails closed", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+
+		payload := `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Error><Key>a</Key><Code>InvalidArgument</Code><Message>rejected</Message></Error></DeleteResult>`
+		var bulkCalls atomic.Int32
+		var individualCalls atomic.Int32
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				bulkCalls.Add(1)
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("expected http.Hijacker")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, bufrw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				_, _ = fmt.Fprintf(bufrw, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(payload)+1, payload)
+				_ = bufrw.Flush()
+				_ = conn.Close()
+			case r.Method == http.MethodDelete:
+				individualCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "a"})
+		require.Len(t, results, 2)
+		assert.EqualValues(t, 1, bulkCalls.Load())
+		assert.Zero(t, individualCalls.Load())
+		for i, r := range results {
+			assert.Equal(t, "a", r.Path)
+			require.Error(t, r.Err, "position %d must fail closed on short-read DeleteResult", i)
+			assert.ErrorIs(t, r.Err, merr.ErrIoFailed)
+			assert.NotErrorIs(t, r.Err, merr.ErrIoKeyNotFound)
+			assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+		}
+	})
+
+	t.Run("short read after complete DeleteResult padded past 8 MiB overflow fails closed", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+
+		const head = `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Deleted><Key>b</Key></Deleted>`
+		const tail = `</DeleteResult>`
+		const padBytes = (8 << 20) + 1024
+		totalBodyLen := len(head) + padBytes + len(tail)
+
+		var bulkCalls atomic.Int32
+		var individualCalls atomic.Int32
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				bulkCalls.Add(1)
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("expected http.Hijacker")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, bufrw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				_, _ = fmt.Fprintf(bufrw, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", totalBodyLen+1, head)
+				spaces := strings.Repeat(" ", 64*1024)
+				for rem := padBytes; rem > 0; {
+					chunk := spaces
+					if rem < len(chunk) {
+						chunk = chunk[:rem]
+					}
+					_, _ = bufrw.WriteString(chunk)
+					rem -= len(chunk)
+				}
+				_, _ = bufrw.WriteString(tail)
+				_ = bufrw.Flush()
+				_ = conn.Close()
+			case r.Method == http.MethodDelete:
+				individualCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+		require.Len(t, results, 2)
+		assert.EqualValues(t, 1, bulkCalls.Load())
+		assert.Zero(t, individualCalls.Load())
+		for _, r := range results {
+			require.Error(t, r.Err, "key %s must fail closed on overflow + short-read DeleteResult", r.Path)
+			assert.ErrorIs(t, r.Err, merr.ErrIoFailed)
+			assert.NotErrorIs(t, r.Err, merr.ErrIoKeyNotFound)
+			assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+		}
+	})
+
+	t.Run("WithCancelCause ErrIoKeyNotFound on Acquire cancellation never counts as Removed", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "false"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, "1"))
+
+		ctx, cancelCause := context.WithCancelCause(context.Background())
+		defer cancelCause(nil)
+
+		// Saturate capacity-1 removal semaphore so multiRemoveIndividually blocks in Acquire(ctx).
+		removalLimit := syncutil.NewSemaphore(1)
+		require.NoError(t, removalLimit.Acquire(context.Background()))
+		defer removalLimit.Release()
+
+		var deleteCalls atomic.Int32
+		mcm := &RemoteChunkManager{
+			client: &cancelCauseAcquireStorage{
+				walk: func(_ context.Context, _, _ string, _ bool, walkFunc ChunkObjectWalkFunc) error {
+					require.True(t, walkFunc(&ChunkObjectInfo{FilePath: "p/a"}))
+					// Cancel with an ErrIoKeyNotFound cause right after LIST delivers p/a.
+					// Without ctx.Err() normalization, Acquire(ctx) returns ErrIoKeyNotFound
+					// and MultiRemoveWithPrefix would falsely count Removed=1, Err=nil!
+					cancelCause(merr.WrapErrIoKeyNotFound("other"))
+					return nil
+				},
+				remove: func(_ context.Context, _, _ string) error {
+					deleteCalls.Add(1)
+					return nil
+				},
+			},
+			bucketName:    "bucket",
+			deleteLimiter: NewGCDeleteRateLimiter(),
+		}
+
+		totalBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+		cancelBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+		failBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel))
+
+		prefixResults := mcm.MultiRemoveWithPrefix(WithRemoveConcurrencyLimit(ctx, removalLimit), []string{"p/"})
+		require.Len(t, prefixResults, 1)
+		assert.Zero(t, deleteCalls.Load(), "canceled Acquire must not issue DELETE")
+		assert.Equal(t, 1, prefixResults[0].Listed)
+		assert.Equal(t, 0, prefixResults[0].Removed, "ErrIoKeyNotFound cancel cause must never be normalized as Removed=1")
+		require.Error(t, prefixResults[0].Err)
+		assert.ErrorIs(t, prefixResults[0].Err, context.Canceled)
+		assert.NotErrorIs(t, prefixResults[0].Err, merr.ErrIoKeyNotFound)
+
+		totalAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+		cancelAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+		failAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel))
+		assert.Equal(t, float64(1), totalAfter-totalBefore)
+		assert.Equal(t, float64(1), cancelAfter-cancelBefore)
+		assert.Equal(t, float64(0), failAfter-failBefore)
+	})
 }
 
 func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
@@ -1447,6 +1604,7 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 		defer cancel()
 
 		var sliceCount atomic.Int32
+		var observedNegativeTokens atomic.Bool
 		limiter := NewGCDeleteRateLimiter()
 		limiter.beforeWaitSlice = func() {
 			if sliceCount.Add(1) == 2 {
@@ -1463,6 +1621,7 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 					defer ticker.Stop()
 					for {
 						if rl != nil && rl.Tokens() < -1 {
+							observedNegativeTokens.Store(true)
 							cancel()
 							return
 						}
@@ -1491,6 +1650,7 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 		start := time.Now()
 		results := mcm.MultiRemoveWithResult(ctx, keys)
 		elapsed := time.Since(start)
+		require.True(t, observedNegativeTokens.Load(), "expected slice 2 WaitN to reserve tokens (Tokens() < -1) before canceling")
 		require.Len(t, results, 25)
 		require.Len(t, client.removeBatches, 1)
 		assert.Less(t, elapsed, 700*time.Millisecond, "WaitSlice must abort promptly on cancel")
@@ -1635,6 +1795,20 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 type slowdownPrefixObjectStorageTarget struct {
 	prefixBatchObjectStorageTarget
 	walk func(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error
+}
+
+type cancelCauseAcquireStorage struct {
+	ObjectStorage
+	walk   func(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error
+	remove func(ctx context.Context, bucketName, objectName string) error
+}
+
+func (s *cancelCauseAcquireStorage) WalkWithObjects(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error {
+	return s.walk(ctx, bucketName, prefix, recursive, walkFunc)
+}
+
+func (s *cancelCauseAcquireStorage) RemoveObject(ctx context.Context, bucketName, objectName string) error {
+	return s.remove(ctx, bucketName, objectName)
 }
 
 func (s *slowdownPrefixObjectStorageTarget) WalkWithObjects(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error {
