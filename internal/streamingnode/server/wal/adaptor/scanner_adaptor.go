@@ -121,7 +121,6 @@ func newScannerAdaptor(
 type scannerAdaptorImpl struct {
 	replicaObserve      func([]message.ImmutableMessage, uint64)
 	replicaTombstones   *utility.TxnTombstones
-	replicaPending      []message.ImmutableMessage // assembled messages awaiting a physical confirmation
 	replicaBuffer       *replica.Buffer
 	deliverWALControl   bool
 	verifyStartPosition bool
@@ -129,6 +128,7 @@ type scannerAdaptorImpl struct {
 	startupTxnBuffer    *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
 	writeAheadBuffer wab.ROWriteAheadBuffer
+	dynamicWAB       atomic.Pointer[wabBinding]
 	logger           *mlog.Logger
 	innerWAL         walimpls.ROWALImpls
 	readOption       wal.ReadOption
@@ -140,6 +140,68 @@ type scannerAdaptorImpl struct {
 	cleanup   func()
 	clearOnce sync.Once
 	metrics   *metricsutil.ScannerMetrics
+}
+
+// wabBinding owns one dynamic attachment, independently of the WAB's lifetime.
+type wabBinding struct {
+	wb     *wab.WriteAheadBuffer
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// BindWriteAheadBuffer attaches a local writer's WAB. Replacing a binding wakes
+// its tailing reader so it can catch up to the new writer through the WAL.
+func (s *scannerAdaptorImpl) BindWriteAheadBuffer(wb *wab.WriteAheadBuffer) {
+	if wb == nil {
+		s.UnbindWriteAheadBuffer(nil)
+		return
+	}
+	for {
+		cur := s.dynamicWAB.Load()
+		if cur != nil && cur.wb == wb {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		binding := &wabBinding{wb: wb, ctx: ctx, cancel: cancel}
+		if s.dynamicWAB.CompareAndSwap(cur, binding) {
+			if cur != nil {
+				cur.cancel()
+			}
+			return
+		}
+		cancel()
+	}
+}
+
+// UnbindWriteAheadBuffer detaches wb if it is still bound. Passing nil detaches
+// any binding. Detaching never closes the writer-owned WAB.
+func (s *scannerAdaptorImpl) UnbindWriteAheadBuffer(wb *wab.WriteAheadBuffer) {
+	if wb == nil {
+		if cur := s.dynamicWAB.Swap(nil); cur != nil {
+			cur.cancel()
+		}
+		return
+	}
+	for {
+		cur := s.dynamicWAB.Load()
+		if cur == nil || cur.wb != wb {
+			return
+		}
+		if s.dynamicWAB.CompareAndSwap(cur, nil) {
+			cur.cancel()
+			return
+		}
+	}
+}
+
+func (s *scannerAdaptorImpl) loadDynamicWAB() *wabBinding {
+	return s.dynamicWAB.Load()
+}
+
+func (s *scannerAdaptorImpl) unbindDynamicWAB(binding *wabBinding) {
+	if binding != nil && s.dynamicWAB.CompareAndSwap(binding, nil) {
+		binding.cancel()
+	}
 }
 
 // Channel returns the channel assignment info of the wal.
@@ -164,6 +226,7 @@ func (s *scannerAdaptorImpl) Close() error {
 // clear clears the resources of the scanner.
 func (s *scannerAdaptorImpl) clear() {
 	s.clearOnce.Do(func() {
+		s.UnbindWriteAheadBuffer(nil)
 		if s.cleanup != nil {
 			s.cleanup()
 		}
@@ -227,6 +290,8 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 	}
 
 	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier)
+	scanner.(*catchupScanner).loadWAB = s.loadDynamicWAB
+	scanner.(*catchupScanner).unbindWAB = s.unbindDynamicWAB
 	scanner.(*catchupScanner).verifyStartPosition = s.verifyStartPosition
 	s.logger.Info(context.TODO(), "start produce loop of scanner at model", mlog.String("model", getScannerModel(scanner)))
 	for {
@@ -336,6 +401,13 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 	var isTailing bool
 	msg, isTailing = isTailingScanImmutableMessage(msg)
 	s.metrics.ObserveMessage(isTailing, msg.MessageType(), msg.EstimateSize())
+	if s.replicaBuffer != nil && !msg.IsPersisted() {
+		// A replica scanner only commits persisted confirmations to replicaBuffer.
+		// Volatile heartbeats from an in-process WAB must not advance reorderBuffer
+		// or txnBuffer (for example, when a fenced writer emits a volatile tick past
+		// a newer term's persisted writes before Demote detaches its WAB).
+		return nil
+	}
 
 	// Ordinary records, including exclusive control operations, share ordering
 	// and deduplication. Pure confirmations need no reorder-buffer entry.
@@ -375,23 +447,20 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 				s.replicaBuffer.ObserveSwitch(msg.TimeTick(), start)
 			}
 		}
-		s.replicaPending = append(s.replicaPending, msgs...)
-		if msg.IsPersisted() {
-			// The buffer may truncate these transactions before a future writer replays them.
-			s.replicaTombstones.Advance(msg.TimeTick())
-			for _, assembled := range s.replicaPending {
-				if transaction, ok := assembled.(message.ImmutableTxnMessage); ok {
-					s.replicaTombstones.Observe(transaction)
-				}
+		// Only persisted confirmations reach this point. Retain transaction results
+		// before the buffer can truncate them for a future writer's replay.
+		s.replicaTombstones.Advance(msg.TimeTick())
+		for _, assembled := range msgs {
+			if transaction, ok := assembled.(message.ImmutableTxnMessage); ok {
+				s.replicaTombstones.Observe(transaction)
 			}
-			if msg.MessageType() == message.MessageTypeRecoveryBarrier {
-				s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer, s.replicaTombstones)
-			}
-			s.replicaBuffer.Observe(s.replicaPending, msg.TimeTick())
-			if s.replicaObserve != nil {
-				s.replicaObserve(s.replicaPending, msg.TimeTick())
-			}
-			s.replicaPending = nil
+		}
+		if msg.MessageType() == message.MessageTypeRecoveryBarrier {
+			s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer, s.replicaTombstones)
+		}
+		s.replicaBuffer.Observe(msgs, msg.TimeTick())
+		if s.replicaObserve != nil {
+			s.replicaObserve(msgs, msg.TimeTick())
 		}
 	}
 	s.enqueue(msgs)
