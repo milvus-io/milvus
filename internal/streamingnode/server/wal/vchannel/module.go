@@ -193,6 +193,16 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 		initialM = max(initialM, config.SummaryManager.InitialCoverageFloor())
 	}
 	module.l0Materializer = l0materializer.New(l0materializer.Config{
+		SchemaAt: func(tt uint64) *schemapb.CollectionSchema {
+			module.mu.Lock()
+			view := module.vchannelView
+			module.mu.Unlock()
+			if view == nil {
+				return nil
+			}
+			_, schema := view.GetSchema(tt)
+			return schema
+		},
 		Reader:               reader,
 		VChannel:             config.VChannel,
 		MaterializedTimeTick: initialM,
@@ -808,10 +818,8 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 	}
 	_, queryReferenced := m.oldestQueryVersionLocked()
 	if m.vchannelView != nil {
-		dropSnapshot, cleanupPartitions := m.vchannelView.TombstonedCleanupPlan(
-			physical,
-			m.vchannelView.PersistedMaterializedTimeTick(),
-		)
+		persistedM := m.vchannelView.PersistedMaterializedTimeTick()
+		dropSnapshot, cleanupPartitions := m.vchannelView.TombstonedCleanupPlan(physical, persistedM)
 		dropReady := dropSnapshot != nil && len(m.segments) == 0 && !queryReferenced
 		if dropReady && m.summaryManager != nil {
 			// The durable tombstone rejects new query references, and all existing
@@ -848,6 +856,13 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 			segments := make([]segment.SchemaReference, 0, len(m.segments))
 			for _, view := range m.segments {
 				segments = append(segments, view.SchemaReference())
+			}
+			// Summary can outlive WAL replay. Keep the schema covering the first
+			// unmaterialized mutation until the L0 frontier is durable.
+			if m.summaryManager != nil && persistedM < schemaFloor {
+				if first := m.summaryManager.TransformStats(m.vchannel, persistedM, schemaFloor).FirstTimeTick; first != 0 {
+					schemaFloor = first
+				}
 			}
 			owner := m.vchannelView
 			schema, marked := owner.schemaCleanupPlan(schemaFloor, segments, cleanup.Replicated)

@@ -801,7 +801,7 @@ func TestCapacityFindsRecoveredDeleteBeyondBound(t *testing.T) {
 	m.reader.(*walsummary.Manager).ObserveMessage(t.Context(), msg)
 	m.ObserveMessage(msg)
 	require.Equal(t, 2, stats.Times())
-	require.Equal(t, uint64(100), m.lastDeleteTimeTick)
+	require.Equal(t, uint64(100), m.lastMutationTimeTick)
 	observeBarrier(t, m, 300)
 	require.Equal(t, 2, stats.Times())
 	require.Empty(t, *tasks)
@@ -820,7 +820,7 @@ func TestCapacityTailAtMaxTimeTick(t *testing.T) {
 	m.ObserveMessage(msg)
 	require.True(t, m.summaryTailChecked)
 	require.Equal(t, uint64(math.MaxUint64), m.capacityCheckedSafe)
-	require.Zero(t, m.lastDeleteTimeTick)
+	require.Zero(t, m.lastMutationTimeTick)
 	require.Empty(t, *tasks)
 }
 
