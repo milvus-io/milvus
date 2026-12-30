@@ -91,6 +91,10 @@ type PChannelIndexManager struct {
 	// nextRefreshAt is the next instant the driver should submit a periodic
 	// manifest refresh pass. Owned exclusively by the driver goroutine.
 	nextRefreshAt time.Time
+	// metricsMu serializes updateMetrics sampling and gauge publication so
+	// concurrent callers (e.g. parallel recovery installTask completions) cannot
+	// overwrite a newer snapshot with an older one. Lock order: metricsMu -> mu.
+	metricsMu sync.Mutex
 
 	// opMu serializes OpenIndex, DropIndex and Close, so that the engine IO
 	// of an open happens outside mu.
@@ -534,6 +538,9 @@ func (c *PChannelIndexManager) checkpointLag() time.Duration {
 // is read-only and checks c.closed under c.mu when writing per-pchannel gauges
 // so it never recreates label series deleted by Close.
 func (c *PChannelIndexManager) updateMetrics() {
+	c.metricsMu.Lock()
+	defer c.metricsMu.Unlock()
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

@@ -24,24 +24,6 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex"
 )
 
-// CurrentVersion is the codec format version recorded in Manifest.codec_version
-// for newly created and flushed manifests.
-//
-// Version 1 encodes:
-//   - valueKindTombstone (0x00): [0x00]
-//   - valueKindPKEntry   (0x01): [0x01][PartitionID 8B BE] (9 bytes)
-//
-// Version 0 (proto3 default / unversioned pre-release manifest) is unsupported
-// and rejected by IsSupportedVersion.
-const CurrentVersion uint32 = 1
-
-// IsSupportedVersion reports whether a Manifest.codec_version value can be
-// decoded by this binary. Valid manifests carry version in [1, CurrentVersion];
-// version 0 (unversioned) and future versions (> CurrentVersion) are rejected.
-func IsSupportedVersion(v uint32) bool {
-	return v >= 1 && v <= CurrentVersion
-}
-
 // valueKind is the first byte of a stored value and selects its layout:
 //
 //	| kind | name               | layout                    | meaning       |

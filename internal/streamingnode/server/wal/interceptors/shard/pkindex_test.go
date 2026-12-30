@@ -1312,6 +1312,7 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 
 	ctx := context.Background()
 	var tt atomic.Uint64
+	var persistedDeletes atomic.Int64
 	var wg sync.WaitGroup
 	const workers = 8
 	const rounds = 40
@@ -1321,8 +1322,10 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for r := 0; r < rounds; r++ {
-				pk := int64((id + r) % 4)
-				if (id+r)%2 == 0 {
+				// Choose key and operation independently so inserts and AllPartitions
+				// deletes concurrently contend on the same PKs {0, 1, 2, 3}.
+				pk := int64(r % 4)
+				if id%2 == 0 {
 					msg := newPKTestInsertV2(vch, 1, 10, []int64{pk}, []int64{int64(r)})
 					curTT := tt.Inc()
 					_, err := runPKWrite(ctx, impl, msg, curTT, func(context.Context, message.MutableMessage) (message.MessageID, error) {
@@ -1333,6 +1336,7 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 					msg := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{pk, pk + 100})
 					curTT := tt.Inc()
 					_, err := runPKWrite(ctx, impl, msg, curTT, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+						persistedDeletes.Add(1)
 						body, bErr := message.MustAsMutableDeleteMessageV1(m).Body(ctx)
 						if assert.NoError(t, bErr) {
 							// pk+100 is never inserted so it must always be pruned when delete is persisted.
@@ -1348,6 +1352,7 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+	assert.Positive(t, persistedDeletes.Load(), "concurrent inserts and AllPartitions deletes must contend on overlapping PKs")
 
 	// Observe past max TT to drain all committed in-flight entries and verify zero leaks.
 	finalTT := tt.Load() + 1

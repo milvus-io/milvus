@@ -259,6 +259,7 @@ func TestSSTStoreDownloadErrorCancelsSiblingsAndCleansOrphans(t *testing.T) {
 	base := newFakeStore()
 
 	goodDownloaded := make(chan struct{})
+	slowStarted := make(chan struct{}, 2)
 	siblingCanceled := make(chan struct{}, 4)
 
 	var goodKey, badKey string
@@ -274,8 +275,10 @@ func TestSSTStoreDownloadErrorCancelsSiblingsAndCleansOrphans(t *testing.T) {
 				return nil
 			case badKey:
 				<-goodDownloaded
+				<-slowStarted
 				return errors.Mark(errors.New("missing sst"), pkroot.ErrCorrupted)
 			default:
+				slowStarted <- struct{}{}
 				<-dlCtx.Done()
 				siblingCanceled <- struct{}{}
 				return dlCtx.Err()
@@ -383,19 +386,18 @@ func TestSSTStoreDownloadContextCancellation(t *testing.T) {
 func TestDownloadPoolCloseDrainsAndRejectsNewWork(t *testing.T) {
 	p := newDownloadPool(2)
 
-	started := make(chan struct{})
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- p.run(context.Background(), 2, 0, func(ctx context.Context, i int) error {
-			if i == 0 {
-				close(started)
-			}
+			started <- struct{}{}
 			<-release
 			return nil
 		})
 	}()
 
+	<-started
 	<-started
 	closeDone := make(chan struct{})
 	go func() {

@@ -687,3 +687,27 @@ func TestActiveL0FilesTrigger(t *testing.T) {
 	assert.Zero(t, a.activeL0Files(), "handover rotated active generation and cleared active L0 count")
 	assert.Zero(t, b.LastCommittedTimeTick())
 }
+
+func TestActiveL0TriggerDoesNotPreemptRefreshOnCASLoss(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Simulate a periodic manifest refresh winning the schedule CAS between
+	// evaluate() and submitHandoverPicks().
+	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
+	t.Cleanup(func() { idx.schedule.running.Store(scheduleIdle) })
+
+	canceled := false
+	idx.refreshMu.Lock()
+	idx.refreshCancel = func() { canceled = true }
+	idx.refreshMu.Unlock()
+
+	// Non-urgent active_l0 pick without walUrgent must yield and NOT cancel refresh.
+	ch.submitHandoverPicks([]flushPick{{idx: idx, trigger: flushTriggerActiveL0}}, nil)
+	assert.False(t, canceled, "active_l0 trigger must not preempt refresh when not WAL-urgent")
+
+	// When the same index is also WAL-urgent, submitHandoverPicks must preempt refresh.
+	ch.submitHandoverPicks([]flushPick{{idx: idx, trigger: flushTriggerActiveL0}}, idx)
+	assert.True(t, canceled, "active_l0 trigger must preempt refresh when index is WAL-urgent")
+}

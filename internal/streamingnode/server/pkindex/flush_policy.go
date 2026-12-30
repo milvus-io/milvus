@@ -168,6 +168,13 @@ func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
 	return params.StallTimeout > 0 && stalledFor >= params.StallTimeout
 }
 
+// isUrgentHandoverTrigger reports whether a handover trigger should preempt an
+// in-flight periodic manifest refresh. Per-index size and active-L0 triggers
+// yield to periodic refresh unless a WAL-bound urgent trigger also applies.
+func isUrgentHandoverTrigger(trigger flushTrigger) bool {
+	return trigger != flushTriggerSize && trigger != flushTriggerActiveL0
+}
+
 // pickPreemptedRefreshes returns indexes currently running a periodic manifest
 // refresh that block an urgent handover (explicit flush, or WAL-bound tail /
 // stall trigger on the oldest dirty index) and are not in retry backoff.

@@ -102,6 +102,11 @@ func (e *Engine) MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error) 
 	// Phase 1: check active generation then frozen generations newest-first.
 	// Any hit (including a tombstone) resolves the key and masks older layers.
 	for i, key := range keys {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		v, found, err := e.lookupGenerations(key)
 		if err != nil {
 			return nil, err
@@ -133,6 +138,9 @@ func (e *Engine) MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error) 
 	// with bounded parallelism while preserving strict newest-first order
 	// across runs.
 	for _, run := range e.committedRuns {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var (
 			resolved bool
 			err      error

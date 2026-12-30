@@ -292,7 +292,6 @@ func TestColdRecoveryUpdatesMetricsOnIdleChannel(t *testing.T) {
 		Version:            1,
 		SSTBasePath:        idx.sstStore.sstBasePath,
 		CheckpointTimeTick: 100,
-		CodecVersion:       1,
 		SSTs:               []sst.Info{sstInfo},
 	})
 

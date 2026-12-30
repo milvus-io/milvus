@@ -712,7 +712,7 @@ Metrics:
 | Key | Default | Refreshable | Meaning |
 |---|---|---|---|
 | `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Gates creating new `KV` (`unique=true`) primary key indexes on Proxy/DataCoord; existing indexes always recover on streaming nodes. |
-| `streaming.pkindex.blockCacheSize` | `0` (auto 8% cgroup RAM, 64 MiB floor) | No, forbidden at runtime | Committed SST block cache that all indexes on one streaming node share; explicit positive values override auto-sizing. |
+| `streaming.pkindex.blockCacheSize` | `0` (auto 8% cgroup RAM, 64 MiB floor) | No, forbidden at runtime | Committed SST `blockCache` that all indexes on one streaming node share; explicit positive values override auto-sizing. Active/frozen generation Pebble DBs use a separate lazy `generation.cache` sized to `max(blockCache, 512 MiB)` so memtable reservations never evict committed SST blocks. |
 | `streaming.pkindex.maxOpenFiles` | `4096` | No, forbidden at runtime | Table cache size that all indexes on one streaming node share. |
 | `streaming.pkindex.handover.activeBytes` | `64m` | Yes, at the next observed TimeTick | Size trigger. |
 | `streaming.pkindex.handover.maxActiveL0Files` | `12` | Yes, at the next observed TimeTick | Active-layer L0 SST file count trigger (`0` disables). |

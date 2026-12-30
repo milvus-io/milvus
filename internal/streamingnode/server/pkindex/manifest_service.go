@@ -191,7 +191,6 @@ func viewOf(m *pkindexpb.Manifest) ManifestView {
 		Version:            m.GetVersion(),
 		SSTBasePath:        m.GetSstBasePath(),
 		CheckpointTimeTick: m.GetCheckpointTimeTick(),
-		CodecVersion:       m.GetCodecVersion(),
 		SSTs:               ssts,
 	}
 }

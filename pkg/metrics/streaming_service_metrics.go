@@ -315,17 +315,17 @@ var (
 
 	StreamingNodePKIndexBlockCacheHitsTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_block_cache_hits_total",
-		Help: "Total hits in the node-level shared primary key index block cache",
+		Help: "Total hits in the node-level shared committed SST primary key index block cache",
 	})
 
 	StreamingNodePKIndexBlockCacheMissesTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_block_cache_misses_total",
-		Help: "Total misses in the node-level shared primary key index block cache",
+		Help: "Total misses in the node-level shared committed SST primary key index block cache",
 	})
 
 	StreamingNodePKIndexBlockCacheBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
 		Name: "pkindex_block_cache_bytes",
-		Help: "Current bytes in use by the node-level shared primary key index block cache",
+		Help: "Current bytes in use by the node-level shared committed SST primary key index block cache",
 	})
 
 	// StreamingNodePKIndexFatalTotal counts the failures of the primary key

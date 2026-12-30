@@ -349,14 +349,24 @@ outside every one of these locks.
 
 ### Shared caches
 
-`SharedResources` holds one block cache and one table cache per node.
-Generations and committed readers all attach to it. `sst.ReadInfo`, which only
-reads metadata, reads without caching. `SharedConfig` sizes it: the block cache
-budget in bytes (default 8 MiB, as in pebble), the number of sstables the table
-cache keeps open (default 4096), and the number of table cache shards (default
-`GOMAXPROCS`, as in pebble). The table cache serves only the generations' DBs;
-a committed reader holds its own file handle. Turning these sizes into Milvus
-configuration waits until a component uses the engine.
+`SharedResources` holds node-level Pebble resources separated by layer:
+
+- `blockCache` serves read-only committed `sst.Reader` instances exclusively
+  (sized by `SharedConfig.CacheBytes`, default 8 MiB in the engine library;
+  configured on streaming nodes via `streaming.pkindex.blockCacheSize`, auto
+  8% of cgroup RAM with a 64 MiB floor). Because no `pebble.DB` attaches to
+  `blockCache`, Pebble's memtable `Cache.Reserve` accounting can never evict
+  committed Bloom filter or index blocks.
+- `generation.cache` and `generation.tableCache` serve active and frozen
+  generation Pebble DBs. `generation.cache` is sized lazily to
+  `max(blockCache, 512 MiB)` (Pebble's `NewCache` allocates memory on demand)
+  so multiple active vchannels' memtable + recycled-arena reservations leave
+  headroom for active/frozen L0 blocks; `generation.tableCache` bounds open
+  generation L0 file handles (`MaxOpenFiles`, default 4096; `TableCacheShards`,
+  default `GOMAXPROCS`). Committed readers hold their own file handles and do
+  not use `generation.tableCache`.
+
+`sst.ReadInfo`, which only reads metadata, reads without caching.
 
 A lookup on the write path runs while the caller holds a lock, so it must not
 be the thing that faults an index or a filter in from disk. `InstallCommitted`

@@ -23,7 +23,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
 
@@ -72,13 +71,7 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: term %d is not the assigned term", args.VChannel, args.PChannelTerm)
 	}
 	if cur == nil {
-		cur = &FakeManifest{View: ManifestView{
-			SSTBasePath:  basePath,
-			CodecVersion: codec.CurrentVersion,
-		}}
-	}
-	if !codec.IsSupportedVersion(cur.View.CodecVersion) {
-		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: unsupported codec version %d", args.VChannel, cur.View.CodecVersion)
+		cur = &FakeManifest{View: ManifestView{SSTBasePath: basePath}}
 	}
 	if args.CheckpointTimeTick <= cur.View.CheckpointTimeTick {
 		if args.PChannelTerm != cur.LastFlushTerm {

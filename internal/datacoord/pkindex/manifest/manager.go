@@ -31,7 +31,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
-	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -98,9 +97,6 @@ var (
 	// SST ID that is not above the reclaimed SST ID of the pointer: garbage
 	// collection may have deleted that SST. The edit did not take effect.
 	ErrSSTReclaimed = errors.New("sst ID is not above the reclaimed sst ID")
-	// ErrUnsupportedCodecVersion reports a manifest whose codec_version is
-	// missing (0) or newer than this binary supports.
-	ErrUnsupportedCodecVersion = errors.New("unsupported primary key index codec version")
 )
 
 var marshal = proto.MarshalOptions{Deterministic: true}
@@ -631,12 +627,10 @@ type Compaction struct {
 
 // applyFlush applies a flush to cur, which is nil when the vchannel has no
 // manifest; then the flush applies to an empty manifest of version 0 that
-// takes the collection and vchannel from the flush, sstBasePath, and
-// codec.CurrentVersion. It returns a new version when the checkpoint moves
-// forward: the new SSTs go in front of the SST list, the checkpoint is raised,
-// and the flush term becomes the last flush term. Existing manifests with an
-// unsupported codec_version (including 0) are rejected with
-// ErrUnsupportedCodecVersion before mutating etcd. A flush with no SSTs only moves the
+// takes the collection and vchannel from the flush and sstBasePath. It returns
+// a new version when the checkpoint moves forward: the new SSTs go in front of
+// the SST list, the checkpoint is raised, and the flush term becomes the last
+// flush term. A flush with no SSTs only moves the
 // checkpoint. When the checkpoint does not move forward and the flush term
 // equals the last flush term, the flush is an applied retry and applyFlush
 // returns nil; it does not look at the SSTs of the flush. It returns
@@ -654,12 +648,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 			IndexId:      req.GetIndexId(),
 			Vchannel:     req.GetVchannel(),
 			SstBasePath:  sstBasePath,
-			CodecVersion: codec.CurrentVersion,
 		}
-	}
-	if !codec.IsSupportedVersion(base.GetCodecVersion()) {
-		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (supported 1..%d)",
-			base.GetVchannel(), base.GetCodecVersion(), codec.CurrentVersion)
 	}
 	if req.GetCheckpointTimeTick() <= base.GetCheckpointTimeTick() {
 		if req.GetPchannelTerm() != base.GetLastFlushTerm() {

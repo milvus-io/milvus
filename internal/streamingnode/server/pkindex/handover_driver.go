@@ -149,7 +149,7 @@ func (c *PChannelIndexManager) submitHandoverPicks(picks []flushPick, walUrgent 
 			if p.trigger == flushTriggerStall {
 				stalled = true
 			}
-		} else if p.trigger != flushTriggerSize || p.idx == walUrgent {
+		} else if isUrgentHandoverTrigger(p.trigger) || p.idx == walUrgent {
 			// An urgent handover lost the CAS to a concurrent periodic refresh;
 			// cancel the refresh so it yields and wakes the driver promptly.
 			p.idx.cancelRefresh()

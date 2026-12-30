@@ -10822,7 +10822,7 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Key:          "streaming.pkindex.blockCacheSize",
 		Version:      "3.0.0",
 		Forbidden:    true,
-		Doc:          "The size of the block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB).",
+		Doc:          "The size of the committed SST block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB). Active/frozen generation Pebble DBs use a separate lazy cache sized to max(blockCacheSize, 512 MiB).",
 		DefaultValue: "0",
 		Formatter: func(v string) string {
 			if parseSize(v) > 0 {

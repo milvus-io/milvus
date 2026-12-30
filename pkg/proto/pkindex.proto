@@ -43,11 +43,6 @@ message Manifest {
   string sst_base_path = 7;
   // The ID of the primary key index.
   int64 index_id = 8;
-  // Format version of the key/value encoding stored in the SSTs of this
-  // manifest. Valid manifests carry codec_version >= 1; 0 (unversioned) and
-  // versions newer than this binary supports are rejected.
-  // codec_version = 1 encodes valueKindPKEntry as [0x01][PartitionID 8B BE].
-  uint32 codec_version = 9;
 }
 
 // SSTRef describes one SST. The fields mirror the engine's sst.Info.

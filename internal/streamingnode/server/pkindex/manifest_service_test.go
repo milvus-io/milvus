@@ -26,7 +26,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
-	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -84,7 +83,6 @@ func TestManifestServiceCommitFlushTranslatesFieldsAndErrors(t *testing.T) {
 			Version:            3,
 			CheckpointTimeTick: 900,
 			SstBasePath:        "root/pk_index/7/11/ch_0_7v0/sst",
-			CodecVersion:       codec.CurrentVersion,
 			Ssts: []*pkindexpb.SSTRef{
 				{Id: 42, Size: 100, MinKey: []byte("a"), MaxKey: []byte("z"), NumEntries: 5},
 			},
@@ -106,7 +104,6 @@ func TestManifestServiceCommitFlushTranslatesFieldsAndErrors(t *testing.T) {
 	assert.EqualValues(t, 800, svc.flushReq.GetResetTimeTick())
 	assert.EqualValues(t, 3, view.Version)
 	assert.EqualValues(t, 900, view.CheckpointTimeTick)
-	assert.Equal(t, codec.CurrentVersion, view.CodecVersion)
 	require.Len(t, view.SSTs, 1)
 	assert.Equal(t, sst.ID(42), view.SSTs[0].ID)
 
@@ -147,7 +144,6 @@ func TestManifestServiceGetAndReadManifests(t *testing.T) {
 		Version:            2,
 		SstBasePath:        "root/pk_index/7/11/v0/sst",
 		CheckpointTimeTick: 500,
-		CodecVersion:       codec.CurrentVersion,
 		Ssts:               []*pkindexpb.SSTRef{{Id: 9, Size: 10}},
 	})
 	require.NoError(t, err)
@@ -192,7 +188,6 @@ func TestManifestServiceGetAndReadManifests(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, view.Version)
 	assert.EqualValues(t, 500, view.CheckpointTimeTick)
-	assert.Equal(t, codec.CurrentVersion, view.CodecVersion)
 
 	_, err = c.ReadManifest(ctx, "bad")
 	assert.True(t, errors.Is(err, pkroot.ErrCorrupted), "got %v", err)
