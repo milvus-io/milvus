@@ -22,10 +22,12 @@
 #include <utility>
 #include <vector>
 
+#include "common/JsonCastType.h"
 #include "index/Meta.h"
+#include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INullReader.h"
-#include "storage/artifact/LocalDirectory.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "storage/artifact/LocalDirectory.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 
@@ -242,6 +244,100 @@ TEST(InvertedIndexArtifactTest, V3PublishesFileInventoryAndNullSidecar) {
     EXPECT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
     for (const auto& file : files) {
         EXPECT_TRUE(persisted.entries.contains(file));
+    }
+}
+
+// Negated predicates must exclude rows without a comparable JSON value even
+// when a legacy index records only field-level NULLs.
+TEST(InvertedIndexArtifactTest,
+     LegacyJsonScalarCastValidityRequiresPostingReconstruction) {
+    // Model old files by omitting cast-failure rows from null offsets while
+    // retaining their empty Tantivy documents.
+    constexpr size_t kRows = 12;
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDouble");
+    ScalarTestData<double> data(
+        {1.0, 2.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0});
+    for (const size_t row :
+         {size_t{3}, size_t{4}, size_t{5}, size_t{6}, size_t{7}, size_t{8},
+          size_t{10}, size_t{11}}) {
+        data.validity.reset(row);
+    }
+    const ScalarTestInput<double> input(data);
+    const BackendCaseMetadata metadata{
+        .row_count = kRows,
+        .values = {{"non_exist_offsets", std::vector<size_t>{3, 4, 6}}}};
+    auto artifact = backend.Build(input.View(), metadata);
+
+    struct LegacyShape {
+        bool packed;
+        bool has_non_exist_sidecar;
+    };
+    for (const auto shape :
+         {LegacyShape{false, true},
+          LegacyShape{false, false},
+          LegacyShape{true, true}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "packed=" << shape.packed
+                     << " has_non_exist_sidecar="
+                     << shape.has_non_exist_sidecar);
+        auto persisted = shape.packed ? SerializeV3(*artifact)
+                                      : SerializeV1V2(*artifact);
+        ASSERT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
+
+        auto& null_offsets = persisted.entries.at(INDEX_NULL_OFFSET);
+        const size_t field_null = 6;
+        null_offsets.resize(sizeof(field_null));
+        std::memcpy(null_offsets.data(), &field_null, sizeof(field_null));
+
+        if (!shape.has_non_exist_sidecar) {
+            persisted.entries.erase(INDEX_NON_EXIST_OFFSET_FILE_NAME);
+            persisted.metadata.erase("has_non_exist");
+        }
+
+        auto reader = shape.packed
+                          ? OpenV3(backend, persisted, metadata)
+                          : OpenV1V2(backend, persisted, metadata);
+        ASSERT_NE(reader, nullptr);
+
+        const auto check_scalar_reader =
+            [&](const IIndexReaderBase* scalar_reader) {
+                ASSERT_NE(scalar_reader, nullptr);
+                const auto* nulls =
+                    dynamic_cast<const INullReader*>(scalar_reader);
+                const auto* predicates =
+                    dynamic_cast<const IScalarPredicateReader<double>*>(
+                        scalar_reader);
+                ASSERT_NE(nulls, nullptr);
+                ASSERT_NE(predicates, nullptr);
+
+                ExpectHits(nulls->IsNotNull(), kRows, {0, 1, 2, 9});
+
+                const double two = 2.0;
+                ExpectHits(predicates->In(1, &two), kRows, {1});
+                ExpectHits(predicates->NotIn(1, &two), kRows, {0, 2, 9});
+                ExpectHits(predicates->Range(two, CompareOp::NotEqual),
+                           kRows,
+                           {0, 2, 9});
+                const double excluded[] = {1.0, 3.0};
+                ExpectHits(predicates->NotIn(2, excluded), kRows, {1, 2});
+            };
+
+        const auto* json =
+            dynamic_cast<const IJsonIndexReader*>(reader.get());
+        if (shape.has_non_exist_sidecar) {
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->Exists("/a"),
+                       kRows,
+                       {0, 1, 2, 5, 7, 8, 9, 10, 11});
+            auto resolved =
+                json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            ASSERT_TRUE(resolved);
+            check_scalar_reader(resolved.get());
+        } else {
+            EXPECT_EQ(json, nullptr);
+            check_scalar_reader(reader.get());
+        }
     }
 }
 
