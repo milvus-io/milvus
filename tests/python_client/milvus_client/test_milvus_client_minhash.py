@@ -5526,6 +5526,8 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             )
         )
 
+        self.create_collection(client, collection_name, schema=schema)
+
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(
             field_name=default_minhash_field_name,
@@ -5533,14 +5535,14 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             metric_type="MHJACCARD",
             params={"mh_lsh_band": band_value},
         )
-        self.create_collection(
+        err, _ = self.create_index(
             client,
             collection_name,
-            schema=schema,
             index_params=index_params,
             check_task=CheckTasks.err_res,
             check_items={ct.err_code: 1100, ct.err_msg: "mh_lsh_band must be a positive integer"},
         )
+        assert err.code == 1100
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_minhash_search_wrong_metric_type(self):
@@ -5620,6 +5622,8 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             )
         )
 
+        self.create_collection(client, collection_name, schema=schema)
+
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(
             field_name=default_minhash_field_name,
@@ -5627,14 +5631,14 @@ class TestMilvusClientMinHashNegativeExtended(TestMilvusClientV2Base):
             metric_type="MHJACCARD",
             params={"mh_lsh_band": default_num_hashes + 10},  # Exceeds num_hashes
         )
-        self.create_collection(
+        err, _ = self.create_index(
             client,
             collection_name,
-            schema=schema,
             index_params=index_params,
             check_task=CheckTasks.err_res,
             check_items={ct.err_code: 1100, ct.err_msg: "must not exceed num_hashes"},
         )
+        assert err.code == 1100
 
 
 class TestMilvusClientMinHashEdgeCases(TestMilvusClientV2Base):
