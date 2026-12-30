@@ -260,13 +260,19 @@ and optional finite score. An inline string or a line containing just the
 term defaults to NNP with score 0. Reject duplicate term/POS pairs, empty
 lines, terms over 255 UTF-8 bytes, more than 65,536 entries or over 4 MiB.
 
-A process shares verified Core bytes among Japanese analyzers. Kiwi builds a
-separate model for each distinct active user vocabulary. Tokenizer clones
-share their dictionary or model. Each backend caches by vocabulary content,
-keeps one recent custom build warm and reuses other builds while in use.
-The first compilation of a new vocabulary can consume substantial CPU and
-memory. Resolve the registered resource and check its contents on each
-analyzer construction, including cache hits.
+Sudachi, Kiwi and Lindera each keep the two most recently used dictionaries
+or models in memory per process. Sudachi and Kiwi share those slots between
+base models and builds with a user vocabulary. Lindera attaches its user
+dictionary to the analyzer separately. Sudachi also shares the pinned Core
+bytes across the process.
+
+Analyzers resolve resource IDs before cache lookup. Keys include the dictionary
+directory and any inputs to the build, such as the Kiwi library path or the
+user vocabulary digest. Concurrent requests for the same key share a build.
+Eviction drops the cache reference. Existing analyzers and their clones
+keep their model, but a new request for an evicted key can build another copy.
+Allow memory for active analyzers and in-flight builds in addition to the
+cached entries. The on-demand file lease controls disk retention separately.
 
 ## Design details
 

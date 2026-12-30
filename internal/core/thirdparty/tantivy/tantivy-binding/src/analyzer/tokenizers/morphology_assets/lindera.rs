@@ -11,7 +11,7 @@ use ::lindera::dictionary::{
 use serde_json::Value;
 
 use super::{load_or_install, Asset};
-use crate::analyzer::dict::lindera::cached_dictionary;
+use crate::analyzer::dict::lindera::DICTIONARIES;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError::InternalError};
 
@@ -66,7 +66,7 @@ pub(in crate::analyzer::tokenizers) fn load_lindera(
     // Bind before looking in the cache so validation always records the ID.
     let bound = asset.bind(reference, helper)?;
     let key = (kind.as_str().to_owned(), Some(bound.dir.clone()));
-    cached_dictionary(key, || {
+    DICTIONARIES.get_or_load(key, || {
         let load =
             |dir: &Path| load_dictionary_from_path(dir).map_err(|e| InternalError(e.to_string()));
         load_or_install(&bound.dir, load, |stage| {

@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use libloading::Library;
 use serde_json::{Map, Value};
@@ -13,6 +13,7 @@ use tantivy::tokenizer::Token;
 
 use super::chunks::{chunks, Limit};
 use super::morphology::{resource_dir, Morphology};
+use crate::analyzer::dictionary_cache::DictionaryCache;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError::InternalError};
 
@@ -224,6 +225,15 @@ struct Model {
     handle: NonNull<c_void>,
 }
 
+// Only inputs to the native model belong here. Token filters are per analyzer.
+#[derive(PartialEq, Eq)]
+struct ModelKey {
+    library: PathBuf,
+    dir: PathBuf,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
+}
+
 // SAFETY: only immutable, synchronous Kiwi::analyze is exposed. Kiwi 0.26.0
 // uses this same const method concurrently in Kiwi::_asyncAnalyze; scratch
 // buffers and errors are thread-local. Each call owns its own kiwi_res_h.
@@ -268,6 +278,23 @@ impl Analysis<'_> {
 }
 
 impl Model {
+    fn cached(
+        library: &Path,
+        dir: &Path,
+        configured: bool,
+        user_digest: Option<[u8; 32]>,
+        load: impl FnOnce() -> Result<Self>,
+    ) -> Result<Arc<Self>> {
+        static CACHE: DictionaryCache<ModelKey, Model> = DictionaryCache::new();
+        let key = ModelKey {
+            library: library.to_owned(),
+            dir: dir.to_owned(),
+            configured,
+            user_digest,
+        };
+        CACHE.get_or_load(key, load)
+    }
+
     fn open(library: &Path, model: &Path, configured: bool) -> Result<Self> {
         let api = Api::load(library)?;
         verify_model(model, configured)?;
@@ -311,19 +338,9 @@ impl KiwiTokenizer {
     }
 
     fn shared_model(library: &Path, dir: &Path, configured: bool) -> Result<Arc<Model>> {
-        // Keep the most recently opened model warm. Failed loads leave it intact.
-        static CACHE: Mutex<Option<(PathBuf, PathBuf, Arc<Model>)>> = Mutex::new(None);
-        let mut cache = CACHE
-            .lock()
-            .map_err(|_| InternalError("Kiwi cache unavailable".into()))?;
-        if let Some((lib, root, model)) = cache.as_ref() {
-            if lib == library && root == dir {
-                return Ok(Arc::clone(model));
-            }
-        }
-        let model = Arc::new(Model::open(library, dir, configured)?);
-        *cache = Some((library.to_owned(), dir.to_owned(), Arc::clone(&model)));
-        Ok(model)
+        Model::cached(library, dir, configured, None, || {
+            Model::open(library, dir, configured)
+        })
     }
 
     fn chunk(&self, text: &str, base: usize, pos: &mut usize, out: &mut Vec<Token>) -> Result<()> {
@@ -546,6 +563,18 @@ mod tests {
             options: Arc::new(Options::parse(params.as_object()).unwrap()),
         };
         let filtered = make(json!({}));
+        // Two FileResource IDs can point to the same release in different directories.
+        // Opening B between two uses of A must not rebuild A.
+        let other = tempfile::tempdir().unwrap();
+        for &(name, _, _) in MODEL_FILES {
+            let src = dir.join(name);
+            let dst = other.path().join(name);
+            std::fs::hard_link(&src, &dst)
+                .or_else(|_| std::fs::copy(src, dst).map(drop))
+                .unwrap();
+        }
+        let second = KiwiTokenizer::shared_model(&lib, other.path(), false).unwrap();
+        assert!(!Arc::ptr_eq(&filtered.model, &second));
         let all = make(json!({"filter_pos":false}));
         assert!(Arc::ptr_eq(&filtered.model, &all.model));
         let terms = |params: Value, text: &str| {

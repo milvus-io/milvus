@@ -352,8 +352,8 @@ Lindera can also load a registered system dictionary. For example, register
 `lindera:ipadic:2.7.0-20070801` as `ja_ipadic` with `AddFileResource`,
 then set `dict_kind` to `ipadic` and `system_resource` to
 `{"type":"remote","resource_name":"ja_ipadic"}`.
-The node builds the dictionary once per cold resource cache from the verified
-archive. Explicit bindings never fall back to an embedded dictionary or a
+The node builds the dictionary from the verified archive on a cold cache
+miss. Explicit bindings never fall back to an embedded dictionary or a
 public download. A separate `user_dict` reference still works. See the
 [registration paths for all five dictionaries](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#lindera-system-dictionaries).
 
@@ -373,10 +373,18 @@ node's global mapping. A missing dictionary during live writer initialization
 can panic a StreamingNode. Use preinstalled dictionaries for live text
 matching. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
 
+The native `DictionaryCache` keeps the two most recently used entries per
+backend (Lindera, Sudachi or Kiwi). Eviction leaves existing analyzers
+usable. The file lease controls the on-disk directory independently.
+For a new dictionary-backed tokenizer, create one static
+`DictionaryCache<Key, Model>` and call `get_or_load(key, build)` after
+resolving the caller's resource IDs. Include the resolved directory and all
+model inputs in the key. Keep per-analyzer filters outside the shared model.
+
 The Kiwi shared library is supplied by the deployment.
-Neither backend accepts paths from the analyzer JSON. Sudachi accepts a
-registered CSV user dictionary. Kiwi accepts inline terms or a registered
-UTF-8 TXT/TSV dictionary. Both use the existing remote resource reference
+Sudachi and Kiwi do not accept system dictionary paths from analyzer JSON.
+Sudachi accepts a registered CSV user dictionary. Kiwi accepts inline terms
+or a registered UTF-8 TXT/TSV dictionary. Both use the remote resource reference
 with resource_name and file_name. Validation records the resolved ID even
 when reusing compiled vocabulary. WAL replication carries the schema and
 each deployment supplies its own system assets.

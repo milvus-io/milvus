@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use once_cell::sync::Lazy;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sudachi::config::Config;
@@ -15,7 +14,7 @@ use sudachi::dic::subset::InfoSubset;
 use sudachi::dic::word_id::{DictId, WordId};
 use sudachi::dic::{DictionaryAccess, LexiconAccess};
 
-use super::sudachi_tokenizer::DictionaryCache;
+use super::sudachi_tokenizer::cached_dictionary;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 
@@ -182,9 +181,9 @@ pub(super) fn load(
     validate(value)?;
     // Serialize CSV reads as well as compilation. Waiting requests should
     // not each hold a full CSV while Sudachi indexes the Core lexicon.
-    static CACHE: Lazy<Mutex<DictionaryCache>> = Lazy::new(Default::default);
-    let mut cache = CACHE.lock().map_err(|_| {
-        TantivyBindingError::InternalError("Sudachi user dictionary cache unavailable".into())
+    static CSV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CSV_LOCK.lock().map_err(|_| {
+        TantivyBindingError::InternalError("Sudachi user dictionary lock poisoned".into())
     })?;
     // Resolve the name through the caller's schema snapshot on every build.
     // This records the ID for DDL and keeps same-name replacements isolated.
@@ -195,7 +194,7 @@ pub(super) fn load(
     // The same user CSV can refer to different POS IDs and split entries
     // when compiled against another version of the system dictionary.
     let csv_digest = Sha256::digest(&csv).into();
-    cache.get_or_build(dir, configured, Some(csv_digest), |system| {
+    cached_dictionary(dir, configured, Some(csv_digest), |system| {
         build(system, csv)
     })
 }
@@ -359,11 +358,9 @@ mod tests {
         std::fs::write(&replacement, CSV.replace("検索製品", "別名")).unwrap();
         let b = acquire(&info);
         assert!(!Arc::ptr_eq(&a, &b));
-        let weak_b = Arc::downgrade(&b);
-        drop(b);
         info["resource_map"]["products"] = json!(42);
         assert!(Arc::ptr_eq(&a, &acquire(&info)));
-        assert!(weak_b.upgrade().is_none());
+        drop((a, b));
         info["resource_map"]["products"] = json!(43);
         std::fs::write(&replacement, b"").unwrap();
         assert!(matches!(

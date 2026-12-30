@@ -1,12 +1,11 @@
 //! Japanese morphology using Sudachi.rs and verified dictionary snapshots.
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::OnceCell;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sudachi::analysis::stateless_tokenizer::StatelessTokenizer;
@@ -22,6 +21,7 @@ use super::chunks::{packed_len, Limit};
 use super::morphology::{resource_dir, Morphology};
 use super::sudachi_plugins::{ConfiguredDictionary, InputNormalization};
 use super::sudachi_user_dictionary;
+use crate::analyzer::dictionary_cache::DictionaryCache;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 mod options;
@@ -99,65 +99,32 @@ fn load_dictionary(system: Storage) -> Result<JapaneseDictionary> {
     })
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct DictionaryKey {
     dir: PathBuf,
     configured: bool,
     user_digest: Option<[u8; 32]>,
 }
 
-#[derive(Default)]
-pub(super) struct DictionaryCache {
-    // Preserve one warm pinned dictionary. Other versions only stay alive
-    // while an analyzer still owns them, even if their files are evicted.
-    recent: Option<Arc<JapaneseDictionary>>,
-    live: HashMap<DictionaryKey, Weak<JapaneseDictionary>>,
-}
-
-impl DictionaryCache {
-    pub(super) fn get_or_build(
-        &mut self,
-        dir: &Path,
-        configured: bool,
-        user_digest: Option<[u8; 32]>,
-        build: impl FnOnce(Storage) -> Result<JapaneseDictionary>,
-    ) -> Result<Arc<JapaneseDictionary>> {
-        let key = DictionaryKey {
-            dir: dir.to_owned(),
-            configured,
-            user_digest,
-        };
-        let dictionary = match self.live.get(&key).and_then(Weak::upgrade) {
-            Some(dict) => dict,
-            None => {
-                let system = system_storage(dir, configured)?;
-                // Incompatible dictionary data must fail construction without
-                // poisoning the cache or unwinding through the C interface.
-                let dict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(system)))
-                    .map_err(|_| {
-                        TantivyBindingError::InternalError(
-                            "Sudachi dictionary initialization failed".into(),
-                        )
-                    })??;
-                let dict = Arc::new(dict);
-                self.live.insert(key, Arc::downgrade(&dict));
-                dict
-            }
-        };
-        if !configured {
-            self.recent = Some(dictionary.clone());
-        }
-        self.live.retain(|_, entry| entry.strong_count() > 0);
-        Ok(dictionary)
-    }
-}
-
-fn dictionary(dir: &Path, configured: bool) -> Result<Arc<JapaneseDictionary>> {
-    static CACHE: Lazy<Mutex<DictionaryCache>> = Lazy::new(Default::default);
-    let mut cache = CACHE.lock().map_err(|_| {
-        TantivyBindingError::InternalError("Sudachi dictionary cache lock poisoned".into())
-    })?;
-    cache.get_or_build(dir, configured, None, load_dictionary)
+pub(super) fn cached_dictionary(
+    dir: &Path,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
+    build: impl FnOnce(Storage) -> Result<JapaneseDictionary>,
+) -> Result<Arc<JapaneseDictionary>> {
+    static CACHE: DictionaryCache<DictionaryKey, JapaneseDictionary> = DictionaryCache::new();
+    let key = DictionaryKey {
+        dir: dir.to_owned(),
+        configured,
+        user_digest,
+    };
+    CACHE.get_or_load(key, || {
+        let system = system_storage(dir, configured)?;
+        // Incompatible dictionaries must not unwind through the C interface.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(system))).map_err(|_| {
+            TantivyBindingError::InternalError("Sudachi dictionary initialization failed".into())
+        })?
+    })
 }
 
 #[derive(Clone)]
@@ -205,7 +172,7 @@ impl SudachiTokenizer {
         )?;
         let inner = match opts.user_dictionary {
             Some(value) => sudachi_user_dictionary::load(&dir, configured, value, helper)?,
-            None => dictionary(&dir, configured)?,
+            None => cached_dictionary(&dir, configured, None, load_dictionary)?,
         };
         let pos_actions = pos_actions(&inner, opts.filter_pos, &opts.stop_tags)?;
         let dict = ConfiguredDictionary::new(
@@ -481,7 +448,7 @@ mod tests {
         let file = dir.join("system.dic");
         let original = b"configured snapshot";
         std::fs::write(&file, original).unwrap();
-        assert!(dictionary(dir, true).is_err());
+        assert!(cached_dictionary(dir, true, None, load_dictionary).is_err());
         let Storage::Owned(bytes) = system_storage(dir, true).unwrap() else {
             panic!("configured dictionaries must own their bytes")
         };

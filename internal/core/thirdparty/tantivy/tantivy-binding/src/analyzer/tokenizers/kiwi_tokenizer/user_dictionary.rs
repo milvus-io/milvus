@@ -2,9 +2,9 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -216,13 +216,6 @@ fn build(library: &Path, dir: &Path, configured: bool, words: &[Word]) -> Result
     Ok(Model { api, handle })
 }
 
-struct Entry {
-    library: PathBuf,
-    dir: PathBuf,
-    digest: [u8; 32],
-    model: Weak<Model>,
-}
-
 pub(super) fn load(
     library: &Path,
     dir: &Path,
@@ -238,39 +231,16 @@ pub(super) fn load(
         hash.update(word.pos.to_bytes_with_nul());
         hash.update(word.score.to_le_bytes());
     }
-    let digest: [u8; 32] = hash.finalize().into();
-    // Serialize expensive native builds. Retain only one idle model, and
-    // reuse any other model still owned by live analyzers. Never mutate the
-    // default model or put a failed/partial build into this cache.
-    static CACHE: Mutex<(Vec<Entry>, Option<Arc<Model>>)> = Mutex::new((Vec::new(), None));
-    let mut cache = CACHE
-        .lock()
-        .map_err(|_| InternalError("Kiwi user dictionary cache unavailable".into()))?;
-    let (entries, recent) = &mut *cache;
-    entries.retain(|entry| entry.model.strong_count() != 0);
-    let hit = entries
-        .iter()
-        .find(|e| e.library == library && e.dir == dir && e.digest == digest)
-        .and_then(|e| e.model.upgrade());
-    let model = match hit {
-        Some(model) => model,
-        None => {
-            let model = Arc::new(build(library, dir, configured, &words)?);
-            entries.push(Entry {
-                library: library.to_owned(),
-                dir: dir.to_owned(),
-                digest,
-                model: Arc::downgrade(&model),
-            });
-            model
-        }
-    };
-    *recent = Some(model.clone());
-    Ok(model)
+    let digest = hash.finalize().into();
+    Model::cached(library, dir, configured, Some(digest), || {
+        build(library, dir, configured, &words)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::analyzer::tokenizers::morphology_tests::check_index_with_resources;
     use crate::analyzer::{create_analyzer, set_options, validate_analyzer};
