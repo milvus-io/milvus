@@ -511,7 +511,7 @@ func (s *CopySegmentTaskSuite) TestCreateTaskOnWorkerUsesJobExternalFlag() {
 			s.NoError(copyMeta.AddJob(context.Background(), job))
 
 			req := &datapb.CopySegmentRequest{TaskID: task.GetTaskId()}
-			mockAssemble := mockey.Mock(AssembleCopySegmentRequest).Return(req, nil).Build()
+			mockAssemble := mockey.Mock(assembleCopySegmentRequest).Return(req, nil).Build()
 			defer mockAssemble.UnPatch()
 
 			charged := taskcommon.Resource{CPU: 3, Memory: 123 << 20}
@@ -548,7 +548,7 @@ func (s *CopySegmentTaskSuite) TestCreateTaskOnWorkerFailsUnsupportedExternalTas
 	s.NoError(copyMeta.AddJob(context.Background(), job))
 
 	req := &datapb.CopySegmentRequest{TaskID: task.GetTaskId()}
-	assembleMock := mockey.Mock(AssembleCopySegmentRequest).Return(req, nil).Build()
+	assembleMock := mockey.Mock(assembleCopySegmentRequest).Return(req, nil).Build()
 	defer assembleMock.UnPatch()
 
 	cluster := &copySegmentClusterMock{}
@@ -604,7 +604,7 @@ func (s *CopySegmentTaskSuite) TestCreateTaskOnWorkerRetriesOtherErrors() {
 			s.NoError(copyMeta.AddJob(context.Background(), job))
 
 			req := &datapb.CopySegmentRequest{TaskID: task.GetTaskId()}
-			assembleMock := mockey.Mock(AssembleCopySegmentRequest).Return(req, nil).Build()
+			assembleMock := mockey.Mock(assembleCopySegmentRequest).Return(req, nil).Build()
 			defer assembleMock.UnPatch()
 
 			cluster := &copySegmentClusterMock{}
@@ -3090,12 +3090,12 @@ func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
 	}).Build()
 	defer byID.UnPatch()
 	exact := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: 901, SnapshotId: 10}, SnapshotCache: &CopySegmentSnapshotCache{}}
-	data, err := loadCopySnapshot(ctx, exact, source, nil, nil)
+	data, err := loadCopySnapshot(ctx, waitForSnapshot, exact, source, nil, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 10, data.SnapshotInfo.GetId())
 	generation = 11
 	exact.SnapshotCache = &CopySegmentSnapshotCache{}
-	_, err = loadCopySnapshot(ctx, exact, source, nil, nil)
+	_, err = loadCopySnapshot(ctx, waitForSnapshot, exact, source, nil, nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.Zero(t, byPin.Times())
 	require.Zero(t, byName.Times())
@@ -3104,7 +3104,7 @@ func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
 			CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: pinID},
 			SnapshotCache:  &CopySegmentSnapshotCache{},
 		}
-		return loadCopySnapshot(ctx, job, source, nil, nil)
+		return loadCopySnapshot(ctx, waitForSnapshot, job, source, nil, nil)
 	}
 	old, err := load(900)
 	require.NoError(t, err)

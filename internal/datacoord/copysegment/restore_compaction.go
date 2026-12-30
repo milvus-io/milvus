@@ -73,7 +73,7 @@ func (c *Checker) materializeRestoreDeletes(job CopySegmentJob) (bool, error) {
 		}
 		return true, nil
 	}
-	snapshot, err := loadCopySnapshot(withNonBlockingSnapshotLoad(c.Ctx), job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO, c.Meta.ReadManifestSnapshotMetaWithIO)
+	snapshot, err := loadCopySnapshot(c.Ctx, pollSnapshot, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO, c.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
 		return false, err
 	}

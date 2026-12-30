@@ -161,76 +161,51 @@ func TestWithSnapshotReadTimeout_PreservesDefaultBehaviorAndParentCancel(t *test
 		_, readErr := reader.ReadSnapshot(ctx, metaPath, false)
 		require.ErrorIs(t, readErr, context.Canceled)
 	})
+}
 
-	t.Run("deferred manifest index resolution propagates timeout key without starting timer before permit", func(t *testing.T) {
-		paramtable.Init()
-		manifestPath := `{"base_path":"insert_log/1/2/1","ver":1}`
-		newSnap := func() *SnapshotData {
-			return &SnapshotData{
-				SnapshotInfo:           &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
-				IndexFilesFromManifest: true,
-				BuildIDs:               []int64{101},
-				Indexes:                []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100}},
-				Segments: []*datapb.SegmentDescription{
-					{
-						SegmentId:        1,
-						PartitionId:      2,
-						ManifestPath:     manifestPath,
-						StorageVersion:   milvusstorage.StorageV3,
-						ManifestHasIndex: proto.Bool(true),
-					},
-				},
-			}
-		}
-		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: "files"}
+func TestResolveSnapshotIndexFiles_UsesExecutorTimeout(t *testing.T) {
+	paramtable.Init()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	base := path.Join(cfg.RootPath, "insert_log/1/2/1")
+	initial := packed.MarshalManifestPath(base, packed.ManifestEarliest)
+	version := indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
+	prefix := metautil.NewIndexPathBuilder(cfg.RootPath, version, 1, 2, 1, 101, 1).WithManifestPath(initial).BuildPrefix()
+	relative, err := packed.ManifestIndexRelativePath(base, prefix)
+	require.NoError(t, err)
+	manifest, err := packed.CommitManifestUpdates(initial, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{{
+		ColumnName: "vec", IndexName: "idx", IndexType: "HNSW", Path: relative,
+		IndexID: 10, FieldID: 100, BuildID: 101, IndexVersion: 1,
+		IndexStorePathVersion: version, IndexFileKeys: []string{"index_0"},
+	}}})
+	require.NoError(t, err)
+	snap := &SnapshotData{
+		SnapshotInfo:           &datapb.SnapshotInfo{Id: 1, CollectionId: 1},
+		IndexFilesFromManifest: true,
+		BuildIDs:               []int64{101},
+		Indexes:                []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100}},
+		Segments: []*datapb.SegmentDescription{{
+			SegmentId: 1, PartitionId: 2, ManifestPath: manifest,
+			StorageVersion: milvusstorage.StorageV3, ManifestHasIndex: proto.Bool(true),
+		}},
+	}
 
-		var calls atomic.Int32
-		var sawDeadline atomic.Bool
-		err := ResolveSnapshotIndexFilesWithStats(context.Background(), newSnap(), cfg,
-			func(ctx context.Context, _ *packed.ManifestIOContext, resolvedManifestPath string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-				calls.Add(1)
-				opCtx, cancel := ApplySnapshotReadTimeout(ctx)
-				defer cancel()
-				_, hasDeadline := opCtx.Deadline()
-				sawDeadline.Store(hasDeadline)
-				prefix := metautil.NewIndexPathBuilder(
-					cfg.GetRootPath(), indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-					1, 2, 1, 101, 1,
-				).WithManifestPath(resolvedManifestPath).BuildPrefix()
-				return []packed.ManifestIndexInfo{{
-					BuildID:               101,
-					IndexID:               10,
-					FieldID:               100,
-					IndexName:             "idx",
-					IndexType:             "HNSW",
-					IndexVersion:          1,
-					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-					Path:                  prefix,
-					IndexFileKeys:         []string{"index_0"},
-				}}, nil
-			}, nil)
-		require.NoError(t, err)
-		require.EqualValues(t, 1, calls.Load())
-		require.False(t, sawDeadline.Load(), "default caller without WithSnapshotReadTimeout must not get a deadline")
+	// Force expiry at the native open, without giving the reader a deadline
+	// while it waits for admission.
+	var called, earlyDeadline atomic.Bool
+	read := func(ctx context.Context, io *packed.ManifestIOContext, file string, cfg *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+		called.Store(true)
+		_, hasDeadline := ctx.Deadline()
+		earlyDeadline.Store(hasDeadline)
+		return packed.GetManifestIndexInfosAsync(ctx, io, file, cfg)
+	}
+	ctx := WithSnapshotReadTimeout(context.Background(), time.Nanosecond)
+	err = ResolveSnapshotIndexFilesWithStats(ctx, snap, cfg, read, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, called.Load())
+	require.False(t, earlyDeadline.Load())
+	require.Empty(t, snap.Segments[0].GetIndexFiles())
 
-		calls.Store(0)
-		var sawPrePermitDeadline atomic.Bool
-		var sawPostPermitDeadline atomic.Bool
-		err = ResolveSnapshotIndexFilesWithStats(WithSnapshotReadTimeout(context.Background(), 50*time.Millisecond), newSnap(), cfg,
-			func(ctx context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-				calls.Add(1)
-				_, preHasDeadline := ctx.Deadline()
-				sawPrePermitDeadline.Store(preHasDeadline)
-				opCtx, cancel := ApplySnapshotReadTimeout(ctx)
-				defer cancel()
-				_, postHasDeadline := opCtx.Deadline()
-				sawPostPermitDeadline.Store(postHasDeadline)
-				<-opCtx.Done()
-				return nil, opCtx.Err()
-			}, nil)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.EqualValues(t, 1, calls.Load())
-		require.False(t, sawPrePermitDeadline.Load(), "deadline must not start before reader acquires shared manifest permit")
-		require.True(t, sawPostPermitDeadline.Load(), "ApplySnapshotReadTimeout must attach deadline after permit acquisition")
-	})
+	require.NoError(t, ResolveSnapshotIndexFilesWithStats(context.Background(), snap, cfg, packed.GetManifestIndexInfosAsync, nil))
+	require.Len(t, snap.Segments[0].GetIndexFiles(), 1)
+	require.EqualValues(t, 101, snap.Segments[0].GetIndexFiles()[0].GetBuildID())
 }

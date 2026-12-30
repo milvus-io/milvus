@@ -120,10 +120,6 @@ func (q *snapshotLoadQueue) request(c *CopySegmentSnapshotCache, loader snapshot
 }
 
 func (q *snapshotLoadQueue) drain(ctx context.Context) {
-	// Cleanup-only inspectors can reload worker assignments without a snapshot loader.
-	if q == nil {
-		return
-	}
 	for ctx.Err() == nil {
 		q.mu.Lock()
 		head := q.waiting.Front()
@@ -290,19 +286,14 @@ func (s *Inspector) ReloadFromMeta() {
 
 	for _, job := range jobs {
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
-		hasInProgress := false
 		for _, task := range tasks {
-			// Failed tasks can retain scheduler polling for cleanup admission.
+			// Resume polling without reading the source. A completed worker
+			// may need the same manifest permit to verify its target.
 			if task.GetTaskState() == taskcommon.InProgress {
-				hasInProgress = true
 				s.Scheduler.Enqueue(task)
 			}
 		}
-		if hasInProgress {
-			s.prewarmSnapshotForPending(job)
-		}
 	}
-	s.preloads.drain(s.Ctx)
 	mlog.Info(s.Ctx, "copy segment inspector reloaded tasks from meta",
 		mlog.Int("jobCount", len(jobs)))
 }
@@ -365,7 +356,7 @@ func (s *Inspector) prewarmSnapshotForPending(job CopySegmentJob) bool {
 		readIndexes = s.Meta.ReadManifestIndexesWithIO
 		readMeta = s.Meta.ReadManifestSnapshotMetaWithIO
 	}
-	_, _, _, err := j.SnapshotCache.load(s.Ctx, true, true, newCopySnapshotLoader(job, m.SnapshotMeta, readIndexes, readMeta))
+	_, _, _, err := j.SnapshotCache.load(s.Ctx, prewarmSnapshot, newCopySnapshotLoader(job, m.SnapshotMeta, readIndexes, readMeta))
 	if err == nil || IsPermanentSnapshotError(err) {
 		return false
 	}

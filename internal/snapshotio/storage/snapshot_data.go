@@ -928,10 +928,7 @@ func WithSnapshotReadTimeout(ctx context.Context, timeout time.Duration) context
 	return context.WithValue(ctx, snapshotReadTimeoutKey{}, timeout)
 }
 
-// ApplySnapshotReadTimeout derives a per-object timeout context when ctx carries
-// a timeout configured via WithSnapshotReadTimeout. Callers that do not set the
-// key retain ctx unchanged.
-func ApplySnapshotReadTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+func applySnapshotReadTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if timeout, ok := ctx.Value(snapshotReadTimeoutKey{}).(time.Duration); ok && timeout > 0 {
 		return context.WithTimeout(ctx, timeout)
 	}
@@ -939,7 +936,7 @@ func ApplySnapshotReadTimeout(ctx context.Context) (context.Context, context.Can
 }
 
 func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) (*datapb.SnapshotMetadata, error) {
-	readCtx, cancel := ApplySnapshotReadTimeout(ctx)
+	readCtx, cancel := applySnapshotReadTimeout(ctx)
 	defer cancel()
 	data, err := r.chunkManager.Read(readCtx, NormalizeSnapshotObjectPath(filePath))
 	if err != nil {
@@ -955,7 +952,7 @@ func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) 
 
 // ReadSegmentManifest reads one snapshot Avro using its captured format version.
 func (r *SnapshotReader) ReadSegmentManifest(ctx context.Context, filePath string, formatVersion int) (*datapb.SegmentDescription, error) {
-	readCtx, cancel := ApplySnapshotReadTimeout(ctx)
+	readCtx, cancel := applySnapshotReadTimeout(ctx)
 	defer cancel()
 	data, err := r.chunkManager.Read(readCtx, NormalizeSnapshotObjectPath(filePath))
 	if err != nil {

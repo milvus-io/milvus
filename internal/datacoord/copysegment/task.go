@@ -227,9 +227,6 @@ type Task struct {
 	// so retain their prefixes for bounded abandoned-attempt cleanup.
 	retryNotBefore       time.Time
 	attemptIndexPrefixes map[string]bool
-	// Guarded by attemptMu; instructs AssembleCopySegmentRequest to poll cold
-	// snapshot loads without blocking GlobalTaskScheduler's execPool/AwaitAll.
-	nonBlockingSnapshotLoad atomic.Bool
 
 	Ctx          context.Context
 	CopyMeta     CopySegmentMeta          // For accessing job metadata and updating task state
@@ -257,19 +254,13 @@ var (
 	copySnapshotLoadPermits = syncutil.NewSemaphore(defaultCopySnapshotLoadConcurrency)
 )
 
-type nonBlockingSnapshotLoadKey struct{}
+type snapshotLoadMode uint8
 
-func withNonBlockingSnapshotLoad(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, nonBlockingSnapshotLoadKey{}, true)
-}
-
-func isNonBlockingSnapshotLoad(ctx context.Context) bool {
-	nonBlocking, _ := ctx.Value(nonBlockingSnapshotLoadKey{}).(bool)
-	return nonBlocking
-}
+const (
+	waitForSnapshot snapshotLoadMode = iota
+	pollSnapshot
+	prewarmSnapshot // Leave permanent failures for the dispatching task.
+)
 
 func copySegmentSnapshotReadTimeout() time.Duration {
 	timeout := defaultCopySegmentSnapshotReadTimeout
@@ -452,13 +443,13 @@ func (c *CopySegmentSnapshotCache) readyForDispatch() bool {
 
 func (c *CopySegmentSnapshotCache) load(
 	ctx context.Context,
-	nonBlocking bool,
-	keepPermanentErr bool,
+	mode snapshotLoadMode,
 	loader snapshotLoader,
 ) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	nonBlocking := mode != waitForSnapshot
 	permitHeld := false
 	defer func() {
 		if permitHeld {
@@ -486,7 +477,7 @@ func (c *CopySegmentSnapshotCache) load(
 		}
 		if c.inFlight != nil {
 			if c.inFlight.Done() {
-				data, inlineSegments, foreignConfig, err := c.settleDoneLocked(c.inFlight, keepPermanentErr)
+				data, inlineSegments, foreignConfig, err := c.settleDoneLocked(c.inFlight, mode == prewarmSnapshot)
 				c.mu.Unlock()
 				return data, inlineSegments, foreignConfig, err
 			}
@@ -741,11 +732,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 			return
 		}
 	}
-	req, err := func() (*datapb.CopySegmentRequest, error) {
-		t.nonBlockingSnapshotLoad.Store(true)
-		defer t.nonBlockingSnapshotLoad.Store(false)
-		return AssembleCopySegmentRequest(t, job)
-	}()
+	req, err := assembleCopySegmentRequest(t, job, pollSnapshot)
 	if err != nil {
 		if errors.Is(err, errCopySnapshotLoading) {
 			mlog.Debug(ctx, "copy segment snapshot is loading in background, deferring dispatch",
@@ -1215,6 +1202,10 @@ func WrapCopySegmentTaskLog(task CopySegmentTask, fields ...mlog.Field) []mlog.F
 // - Source: Full binlog paths from snapshot (what to copy)
 // - Target: Only IDs (where to copy, paths generated on DataNode)
 func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*datapb.CopySegmentRequest, error) {
+	return assembleCopySegmentRequest(task, job, waitForSnapshot)
+}
+
+func assembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob, mode snapshotLoadMode) (*datapb.CopySegmentRequest, error) {
 	t := task.(*Task)
 	ctx := t.Ctx
 	if ctx == nil {
@@ -1231,11 +1222,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		)
 	}
 
-	loadCtx := ctx
-	if t.nonBlockingSnapshotLoad.Load() {
-		loadCtx = withNonBlockingSnapshotLoad(ctx)
-	}
-	snapshotData, inlineSegments, foreignConfig, err := loadCopySnapshotWithSegments(loadCtx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO, t.Meta.ReadManifestSnapshotMetaWithIO)
+	snapshotData, inlineSegments, foreignConfig, err := loadCopySnapshotWithSegments(ctx, mode, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO, t.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
 		return nil, err
 	}
@@ -2760,10 +2747,10 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 	return nil
 }
 
-func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource,
+func loadCopySnapshot(ctx context.Context, mode snapshotLoadMode, job CopySegmentJob, snapshots SnapshotSource,
 	readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader,
 ) (*snapshotstorage.SnapshotData, error) {
-	data, _, _, err := loadCopySnapshotWithSegments(ctx, job, snapshots, readManifestIndexes, readManifestMeta)
+	data, _, _, err := loadCopySnapshotWithSegments(ctx, mode, job, snapshots, readManifestIndexes, readManifestMeta)
 	return data, err
 }
 
@@ -2780,8 +2767,7 @@ func newCopySnapshotLoader(
 		var config *indexpb.StorageConfig
 		var err error
 		if job.GetExternal() {
-			// Pass loadCtx (full load lifetime) so GCS clients with explicit TLS
-			// retain a live context in their OAuth2 token source across reads.
+			// GCS token sources retain the client context across object reads.
 			resolved, resolveErr := snapshotstorage.ResolveForeignStorage(
 				loadCtx,
 				snapshotstorage.InstanceConfigFromParamtable(Params),
@@ -2859,7 +2845,7 @@ func (t *Task) ShouldDeferDispatch() bool {
 	return !job.SnapshotCache.readyForDispatch()
 }
 
-func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
+func loadCopySnapshotWithSegments(ctx context.Context, mode snapshotLoadMode, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {
 		return nil, nil, nil, merr.WrapErrServiceInternalMsg(
@@ -2870,5 +2856,5 @@ func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snaps
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return concreteJob.SnapshotCache.load(ctx, isNonBlockingSnapshotLoad(ctx), false, newCopySnapshotLoader(job, snapshots, readManifestIndexes, readManifestMeta))
+	return concreteJob.SnapshotCache.load(ctx, mode, newCopySnapshotLoader(job, snapshots, readManifestIndexes, readManifestMeta))
 }

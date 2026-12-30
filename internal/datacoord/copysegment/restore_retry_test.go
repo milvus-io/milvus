@@ -160,7 +160,7 @@ func TestRestoreRetryUnsupportedWorkerDispatch(t *testing.T) {
 		task, copies, _, job := newForwardRetryTestJob(t)
 		require.NoError(t, copies.UpdateJob(t.Context(), job.JobId, func(j CopySegmentJob) { j.(*Job).External = true }))
 		require.NoError(t, copies.UpdateTask(t.Context(), task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending)))
-		mockey.Mock(AssembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: task.GetTaskId()}, nil).Build()
+		mockey.Mock(assembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: task.GetTaskId()}, nil).Build()
 		patch := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(merr.ErrServiceUnimplemented).Build()
 		task.CreateTaskOnWorker(42, &copySegmentClusterMock{}, task.GetTaskResource())
 		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
@@ -231,7 +231,7 @@ func TestRestoreRegistrationFailureClassification(t *testing.T) {
 		mockey.PatchConvey("dispatch "+sourceErr.Error(), t, func() {
 			task, copies, _, job := newForwardRetryTestJob(t)
 			require.NoError(t, copies.UpdateTask(t.Context(), task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending)))
-			mockey.Mock(AssembleCopySegmentRequest).Return(nil, sourceErr).Build()
+			mockey.Mock(assembleCopySegmentRequest).Return(nil, sourceErr).Build()
 			task.CreateTaskOnWorker(42, &copySegmentClusterMock{}, task.GetTaskResource())
 			expected := datapb.CopySegmentJobState_CopySegmentJobExecuting
 			if tc.permanent {
@@ -337,7 +337,7 @@ func TestCopyAttemptPersistenceFailure(t *testing.T) {
 	mockey.PatchConvey("a failed durable assignment cannot create a worker task", t, func() {
 		task, copies, _, _ := newForwardRetryTestJob(t)
 		require.NoError(t, copies.UpdateTask(t.Context(), task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending), UpdateCopyTaskIndexWriteToManifest(false)))
-		mockey.Mock(AssembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: task.GetTaskId()}, nil).Build()
+		mockey.Mock(assembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: task.GetTaskId()}, nil).Build()
 		mockey.Mock((*Meta).UpdateTask).Return(merr.ErrServiceUnavailable).Build()
 		send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
 		task.CreateTaskOnWorker(42, &copySegmentClusterMock{}, task.GetTaskResource())
@@ -431,7 +431,7 @@ func TestCopyAttemptPreDispatchFailure(t *testing.T) {
 		require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(),
 			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending), UpdateCopyTaskNodeID(meta.NullNodeID)))
 		send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
-		assemble := mockey.Mock(AssembleCopySegmentRequest).Return(nil, merr.ErrServiceUnavailable).Build()
+		assemble := mockey.Mock(assembleCopySegmentRequest).Return(nil, merr.ErrServiceUnavailable).Build()
 		dispatch := func() {
 			task.CreateTaskOnWorker(42, &copySegmentClusterMock{}, task.GetTaskResource())
 			require.Zero(t, send.Times())
@@ -650,7 +650,7 @@ func TestCopyAttemptMissingWorkerFence(t *testing.T) {
 			}
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
 			require.EqualValues(t, meta.NullNodeID, task.GetNodeId())
-			mockey.Mock(AssembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: id}, nil).Build()
+			mockey.Mock(assembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: id}, nil).Build()
 			send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
 			if tc.queryErr == merr.ErrNodeNotFound || tc.dropErr != nil {
 				require.Greater(t, ambiguousDropCooldownDuration(), 30*time.Second)
@@ -679,7 +679,7 @@ func TestCopyAttemptBoundedCleanup(t *testing.T) {
 			root := t.TempDir()
 			mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
 			cluster := &copySegmentClusterMock{}
-			mockey.Mock(AssembleCopySegmentRequest).To(func(CopySegmentTask, CopySegmentJob) (*datapb.CopySegmentRequest, error) {
+			mockey.Mock(assembleCopySegmentRequest).To(func(CopySegmentTask, CopySegmentJob, snapshotLoadMode) (*datapb.CopySegmentRequest, error) {
 				build := task.GetTaskVersion() + 1
 				return &datapb.CopySegmentRequest{
 					TaskID: task.GetTaskId(), StorageConfig: &indexpb.StorageConfig{RootPath: root},
