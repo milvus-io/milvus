@@ -293,7 +293,7 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 			mockBroadcaster := mock_broadcaster.NewMockBroadcastAPI(t)
 			mockBroadcaster.EXPECT().Close().Maybe()
 			mockBroadcaster.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types.BroadcastAppendResult{}, nil).Maybe()
-			lockMocker := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(mockBroadcaster, nil).Build()
+			lockMocker := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(mockBroadcaster, nil).Build()
 			defer lockMocker.UnPatch()
 			cacheMocker := mockey.Mock((*Core).getCacheExpireForCollection).Return(nil, nil).Build()
 			defer cacheMocker.UnPatch()

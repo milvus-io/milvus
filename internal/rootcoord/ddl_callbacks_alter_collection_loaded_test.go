@@ -22,12 +22,18 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -228,4 +234,268 @@ func TestAlterCollectionFieldRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 		nil,
 		[]string{common.WarmupVectorFieldKey},
 	))
+}
+
+type aliasLockTestMeta struct {
+	IMetaTable
+	getByName func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error)
+}
+
+func (m *aliasLockTestMeta) GetCollectionByName(ctx context.Context, dbName string, collectionName string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+	return m.getByName(ctx, dbName, collectionName, ts, allowUnavailable)
+}
+
+type aliasLockTestBroadcast struct {
+	broadcaster.BroadcastAPI
+	name   string
+	closed int
+}
+
+func (b *aliasLockTestBroadcast) Close() {
+	b.closed++
+}
+
+func TestStartBroadcastWithAliasOrCollectionLockAndGetCollection(t *testing.T) {
+	t.Run("retries when alias redirects to another collection", func(t *testing.T) {
+		collA := &model.Collection{CollectionID: 101, Name: "coll_a", DBName: "default"}
+		collB := &model.Collection{CollectionID: 102, Name: "coll_b", DBName: "default"}
+		seq := []*model.Collection{collA, collB, collB, collB}
+		calls := 0
+		meta := &aliasLockTestMeta{
+			getByName: func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+				require.Equal(t, "default", dbName)
+				require.Equal(t, "alias_x", name)
+				idx := calls
+				calls++
+				return seq[idx], nil
+			},
+		}
+
+		var lockedNames []string
+		var apis []*aliasLockTestBroadcast
+		lockPatch := mockey.Mock((*Core).startBroadcastWithCollectionLock).To(func(_ *Core, _ context.Context, dbName, collName string) (broadcaster.BroadcastAPI, error) {
+			require.Equal(t, "default", dbName)
+			lockedNames = append(lockedNames, collName)
+			api := &aliasLockTestBroadcast{name: collName}
+			apis = append(apis, api)
+			return api, nil
+		}).Build()
+		defer lockPatch.UnPatch()
+
+		core := &Core{meta: meta}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(context.Background(), "default", "alias_x")
+		require.NoError(t, err)
+		require.Equal(t, []string{"coll_a", "coll_b"}, lockedNames)
+		require.Len(t, apis, 2)
+		require.Equal(t, 1, apis[0].closed, "stale lock on coll_a must be released before retry")
+		require.Equal(t, 0, apis[1].closed, "matched lock on coll_b must stay open for caller")
+		require.Same(t, apis[1], bc)
+		require.Equal(t, collB.CollectionID, coll.CollectionID)
+		require.Equal(t, collB.Name, coll.Name)
+	})
+
+	t.Run("retries when collection ID changes under same name", func(t *testing.T) {
+		collOld := &model.Collection{CollectionID: 101, Name: "coll_a", DBName: "default"}
+		collNew := &model.Collection{CollectionID: 202, Name: "coll_a", DBName: "default"}
+		seq := []*model.Collection{collOld, collNew, collNew, collNew}
+		calls := 0
+		meta := &aliasLockTestMeta{
+			getByName: func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+				idx := calls
+				calls++
+				return seq[idx], nil
+			},
+		}
+
+		var apis []*aliasLockTestBroadcast
+		lockPatch := mockey.Mock((*Core).startBroadcastWithCollectionLock).To(func(_ *Core, _ context.Context, _, collName string) (broadcaster.BroadcastAPI, error) {
+			api := &aliasLockTestBroadcast{name: collName}
+			apis = append(apis, api)
+			return api, nil
+		}).Build()
+		defer lockPatch.UnPatch()
+
+		core := &Core{meta: meta}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(context.Background(), "default", "coll_a")
+		require.NoError(t, err)
+		require.Len(t, apis, 2)
+		require.Equal(t, 1, apis[0].closed)
+		require.Equal(t, 0, apis[1].closed)
+		require.Same(t, apis[1], bc)
+		require.Equal(t, collNew.CollectionID, coll.CollectionID)
+	})
+
+	t.Run("closes lock on post-lock lookup error", func(t *testing.T) {
+		collA := &model.Collection{CollectionID: 101, Name: "coll_a", DBName: "default"}
+		calls := 0
+		meta := &aliasLockTestMeta{
+			getByName: func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+				calls++
+				if calls == 1 {
+					return collA, nil
+				}
+				return nil, merr.WrapErrCollectionNotFound(name)
+			},
+		}
+
+		api := &aliasLockTestBroadcast{name: "coll_a"}
+		lockPatch := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(api, nil).Build()
+		defer lockPatch.UnPatch()
+
+		core := &Core{meta: meta}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(context.Background(), "default", "alias_x")
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.Nil(t, bc)
+		require.Nil(t, coll)
+		require.Equal(t, 1, api.closed)
+	})
+
+	t.Run("returns error on pre-lock lookup failure", func(t *testing.T) {
+		meta := &aliasLockTestMeta{
+			getByName: func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+				return nil, merr.WrapErrCollectionNotFound(name)
+			},
+		}
+		core := &Core{meta: meta}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(context.Background(), "default", "missing")
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.Nil(t, bc)
+		require.Nil(t, coll)
+	})
+
+	t.Run("returns error on lock acquisition failure", func(t *testing.T) {
+		collA := &model.Collection{CollectionID: 101, Name: "coll_a", DBName: "default"}
+		meta := &aliasLockTestMeta{
+			getByName: func(ctx context.Context, dbName, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+				return collA, nil
+			},
+		}
+		lockErr := merr.WrapErrServiceUnavailableMsg("lock unavailable")
+		lockPatch := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(nil, lockErr).Build()
+		defer lockPatch.UnPatch()
+
+		core := &Core{meta: meta}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(context.Background(), "default", "alias_x")
+		require.ErrorIs(t, err, lockErr)
+		require.Nil(t, bc)
+		require.Nil(t, coll)
+	})
+
+	t.Run("stops retrying when context is canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		core := &Core{meta: &aliasLockTestMeta{}}
+		bc, coll, err := core.startBroadcastWithAliasOrCollectionLockAndGetCollection(ctx, "default", "alias_x")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, bc)
+		require.Nil(t, coll)
+	})
+}
+
+func TestAlterCollectionAndFieldRejectLoadedTargetAfterAliasRedirect(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	dbName := "testDB" + funcutil.RandomString(10)
+	collAName := "testCollA" + funcutil.RandomString(10)
+	collBName := "testCollB" + funcutil.RandomString(10)
+	aliasName := "testAlias" + funcutil.RandomString(10)
+
+	createCollectionForTest(t, ctx, core, dbName, collAName)
+	schemaBytes, err := proto.Marshal(&schemapb.CollectionSchema{
+		Name:        collBName,
+		Description: "description",
+		Fields: []*schemapb.FieldSchema{
+			{Name: "field1", DataType: schemapb.DataType_Int64},
+		},
+	})
+	require.NoError(t, err)
+	resp, err := core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+		DbName:           dbName,
+		CollectionName:   collBName,
+		Properties:       []*commonpb.KeyValuePair{{Key: common.CollectionReplicaNumber, Value: "1"}},
+		Schema:           schemaBytes,
+		ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+
+	collA, err := core.meta.GetCollectionByName(ctx, dbName, collAName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	collB, err := core.meta.GetCollectionByName(ctx, dbName, collBName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+
+	// Mark only collB as loaded; collA stays unloaded.
+	require.NoError(t, qvresource.Resource().LoadConfigs.Put(ctx, &loadmgr.LoadConfig{
+		CollectionID: collB.CollectionID,
+		PartitionIDs: []int64{collB.Partitions[0].PartitionID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1, ResourceGroup: "rg"}},
+	}))
+
+	// Point alias to collB, then simulate a concurrent AlterAlias race where the
+	// first pre-lock resolution returns collA while subsequent lookups see collB.
+	resp, err = core.CreateAlias(ctx, &milvuspb.CreateAliasRequest{
+		DbName:         dbName,
+		CollectionName: collBName,
+		Alias:          aliasName,
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "alter_collection",
+			run: func() error {
+				return core.broadcastAlterCollectionForAlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+					DbName:         dbName,
+					CollectionName: aliasName,
+					Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+				})
+			},
+		},
+		{
+			name: "alter_collection_field",
+			run: func() error {
+				return core.broadcastAlterCollectionV2ForAlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+					DbName:         dbName,
+					CollectionName: aliasName,
+					FieldName:      "field1",
+					Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origMeta := core.meta
+			t.Cleanup(func() { core.meta = origMeta })
+
+			aliasLookups := 0
+			core.meta = &aliasLockTestMeta{
+				IMetaTable: origMeta,
+				getByName: func(ctx context.Context, db, name string, ts typeutil.Timestamp, allowUnavailable bool) (*model.Collection, error) {
+					if name == aliasName {
+						aliasLookups++
+						if aliasLookups == 1 {
+							return collA, nil
+						}
+					}
+					return origMeta.GetCollectionByName(ctx, db, name, ts, allowUnavailable)
+				},
+			}
+
+			var locked []string
+			lockPatch := mockey.Mock((*Core).startBroadcastWithCollectionLock).To(func(_ *Core, ctx context.Context, db, collName string) (broadcaster.BroadcastAPI, error) {
+				locked = append(locked, collName)
+				return broadcast.StartBroadcastWithResourceKeys(ctx,
+					message.NewSharedDBNameResourceKey(db),
+					message.NewExclusiveCollectionNameResourceKey(db, collName),
+				)
+			}).Build()
+			t.Cleanup(func() { lockPatch.UnPatch() })
+
+			err := tc.run()
+			require.ErrorIs(t, err, merr.ErrCollectionLoaded)
+			require.Equal(t, []string{collAName, collBName}, locked)
+		})
+	}
 }

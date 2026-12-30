@@ -53,7 +53,7 @@ func TestTTLPropertiesVersionImmutableSnapshot(t *testing.T) {
 			}
 			original := proto.Clone(coll.ToCollectionSchemaPB())
 			api := &ttlSchemaBroadcast{}
-			patch := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(api, nil).Build()
+			patch := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(api, nil).Build()
 			defer patch.UnPatch()
 			patch = mockey.Mock((*ttlSchemaBroadcast).Close).Return().Build()
 			defer patch.UnPatch()
