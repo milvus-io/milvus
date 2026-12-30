@@ -340,8 +340,17 @@ mod tests {
         let lib = PathBuf::from(std::env::var_os(super::super::LIB_ENV).unwrap());
         let mut helper = FileResourcePathHelper::from_json(&info, true).unwrap();
         let from_file = load(&lib, &dir, false, &resource, &mut helper).unwrap();
+        // Successive writers can keep all three vocabularies alive at once.
+        let other_terms = ["벡터검색서비스", "벡터검색도구"];
+        let others =
+            other_terms.map(|word| load(&lib, &dir, false, &json!([word]), &mut helper).unwrap());
         let from_list = load(&lib, &dir, false, &json!([original]), &mut helper).unwrap();
         assert!(Arc::ptr_eq(&from_file, &from_list));
+        for (model, word) in others.iter().zip(other_terms) {
+            let again = load(&lib, &dir, false, &json!([word]), &mut helper).unwrap();
+            assert!(Arc::ptr_eq(model, &again));
+        }
+        drop(others);
         check_index_with_resources(&remote, &info, original, original);
         let mut registered = create_analyzer(&remote, &info).unwrap().clone();
         std::fs::write(&file, [0xff]).unwrap();

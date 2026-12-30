@@ -373,9 +373,10 @@ node's global mapping. A missing dictionary during live writer initialization
 can panic a StreamingNode. Use preinstalled dictionaries for live text
 matching. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
 
-The native `DictionaryCache` keeps the two most recently used entries per
-backend (Lindera, Sudachi or Kiwi). Eviction leaves existing analyzers
-usable. The file lease controls the on-disk directory independently.
+The native `DictionaryCache` shares each model while any analyzer uses it.
+On lookup, each backend retains the two most recently used idle entries
+and evicts older idle entries. The file lease controls the on-disk directory
+independently.
 For a new dictionary-backed tokenizer, create one static
 `DictionaryCache<Key, Model>` and call `get_or_load(key, build)` after
 resolving the caller's resource IDs. Include the resolved directory and all

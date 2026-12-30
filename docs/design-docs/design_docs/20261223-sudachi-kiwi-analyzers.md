@@ -260,19 +260,18 @@ and optional finite score. An inline string or a line containing just the
 term defaults to NNP with score 0. Reject duplicate term/POS pairs, empty
 lines, terms over 255 UTF-8 bytes, more than 65,536 entries or over 4 MiB.
 
-Sudachi, Kiwi and Lindera each keep the two most recently used dictionaries
-or models in memory per process. Sudachi and Kiwi share those slots between
-base models and builds with a user vocabulary. Lindera attaches its user
-dictionary to the analyzer separately. Sudachi also shares the pinned Core
-bytes across the process.
+Sudachi, Kiwi and Lindera each share one dictionary or model per active key
+within a process. On the next cache access after analyzers release their
+references, each backend keeps up to two idle entries in order of recent use.
+Base models and builds with a user vocabulary share this idle budget in
+Sudachi and Kiwi. Lindera attaches its user dictionary to each analyzer
+separately. Sudachi also shares the pinned Core bytes across the process.
 
 Analyzers resolve resource IDs before cache lookup. Keys include the dictionary
 directory and any inputs to the build, such as the Kiwi library path or the
 user vocabulary digest. Concurrent requests for the same key share a build.
-Eviction drops the cache reference. Existing analyzers and their clones
-keep their model, but a new request for an evicted key can build another copy.
-Allow memory for active analyzers and in-flight builds in addition to the
-cached entries. The on-demand file lease controls disk retention separately.
+Active models and in-flight builds stay outside the idle limit. The
+on-demand file lease controls disk retention separately.
 
 ## Design details
 

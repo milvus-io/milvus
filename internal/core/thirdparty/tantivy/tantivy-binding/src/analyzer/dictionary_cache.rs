@@ -5,7 +5,7 @@ use once_cell::sync::OnceCell;
 
 use crate::error::Result;
 
-const CAPACITY: usize = 2;
+const IDLE_CAPACITY: usize = 2;
 
 struct Entry<K, V> {
     key: K,
@@ -14,7 +14,7 @@ struct Entry<K, V> {
 }
 
 pub(super) struct DictionaryCache<K, V> {
-    // Most recently used first. In-flight builds do not consume a ready slot.
+    // Most recently used first. Only idle dictionaries count towards the limit.
     entries: Mutex<Vec<Entry<K, V>>>,
 }
 
@@ -33,7 +33,10 @@ impl<K: Eq, V> DictionaryCache<K, V> {
             .iter()
             .position(|e| &e.key == key || e.alias.as_ref() == Some(key))?;
         entries[..=index].rotate_right(1);
-        entries[0].value.get().cloned()
+        let value = entries[0].value.get().cloned();
+        drop(entries);
+        self.trim();
+        value
     }
 
     pub(super) fn get_or_load(&self, key: K, load: impl FnOnce() -> Result<V>) -> Result<Arc<V>> {
@@ -52,9 +55,6 @@ impl<K: Eq, V> DictionaryCache<K, V> {
                 entries[..=index].rotate_right(1);
                 if alias.is_some() {
                     entries[0].alias = alias;
-                }
-                if let Some(value) = entries[0].value.get() {
-                    return Ok(Arc::clone(value));
                 }
             } else {
                 entries.insert(
@@ -79,16 +79,24 @@ impl<K: Eq, V> DictionaryCache<K, V> {
 
     fn trim(&self) {
         let mut entries = self.entries.lock().unwrap();
-        // A failed load leaves an empty cell. Only keep it if another
-        // caller is still loading or waiting on that key.
-        entries.retain(|e| Arc::strong_count(&e.value) > 1 || e.value.get().is_some());
-        let oldest = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.value.get().is_some())
-            .nth(CAPACITY)
-            .map(|(i, _)| i);
-        let evicted = oldest.map(|index| entries.remove(index));
+        let mut idle = 0;
+        let evicted: Vec<_> = entries
+            .extract_if(.., |entry| {
+                // Builders and waiters own the cell. Analyzers own the dictionary.
+                if Arc::strong_count(&entry.value) > 1 {
+                    return false;
+                }
+                let Some(value) = entry.value.get() else {
+                    return true; // Failed load with no remaining waiters.
+                };
+                if Arc::strong_count(value) > 1 {
+                    return false;
+                }
+                idle += 1;
+                idle > IDLE_CAPACITY
+            })
+            .collect();
+        // Closing a native model can be expensive.
         drop(entries);
         drop(evicted);
     }
@@ -103,7 +111,7 @@ mod tests {
     use crate::error::TantivyBindingError::InternalError;
 
     #[test]
-    fn reuses_idle_values_and_evicts_the_least_recently_used() {
+    fn keeps_live_values_and_evicts_only_idle_values() {
         let cache = DictionaryCache::new();
         let builds = AtomicUsize::new(0);
         let load = |key| {
@@ -111,28 +119,42 @@ mod tests {
                 .get_or_load(key, || Ok(builds.fetch_add(1, Ordering::Relaxed)))
                 .unwrap()
         };
-        assert_eq!(*load('a'), 0);
-        let b = load('b');
-        assert_eq!(*load('a'), 0);
-        assert_eq!(*load('c'), 2);
-        assert_eq!(Arc::strong_count(&b), 1);
-        assert_eq!(*load('b'), 3);
-        assert_eq!(*b, 1);
-        assert_eq!(cache.entries.lock().unwrap().len(), CAPACITY);
+        let live = [load('a'), load('b'), load('c')];
+        for (key, value) in ['a', 'b', 'c'].into_iter().zip(&live) {
+            assert!(Arc::ptr_eq(value, &load(key)));
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+        // Keep all three consumers alive while four other keys rotate.
+        for key in ['d', 'e', 'f', 'g'] {
+            drop(load(key));
+        }
+        assert!(Arc::ptr_eq(&live[0], &load('a')));
+        assert_eq!(
+            cache.entries.lock().unwrap().len(),
+            live.len() + IDLE_CAPACITY
+        );
+        drop(live);
+        // A hit must also trim entries released since the previous lookup.
+        let a = load('a');
+        assert_eq!(cache.entries.lock().unwrap().len(), 1 + IDLE_CAPACITY);
+        assert_eq!(*a, 0);
+        assert_eq!(*load('f'), 5);
+        assert_eq!(*load('g'), 6);
+        assert_eq!(*load('b'), 7);
     }
 
     #[test]
     fn failed_builds_do_not_replace_ready_values() {
         let cache = DictionaryCache::new();
-        for key in 0..CAPACITY {
+        for key in 0..IDLE_CAPACITY {
             cache.get_or_load(key, || Ok(key)).unwrap();
         }
-        for key in CAPACITY..20 {
+        for key in IDLE_CAPACITY..20 {
             assert!(cache
                 .get_or_load(key, || Err(InternalError("missing".into())))
                 .is_err());
         }
-        assert_eq!(cache.entries.lock().unwrap().len(), CAPACITY);
+        assert_eq!(cache.entries.lock().unwrap().len(), IDLE_CAPACITY);
         assert_eq!(
             *cache
                 .get_or_load(0, || panic!("unexpected reload"))

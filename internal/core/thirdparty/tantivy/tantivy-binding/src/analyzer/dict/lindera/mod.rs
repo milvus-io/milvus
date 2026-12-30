@@ -130,12 +130,10 @@ mod tests {
         let a = load(0);
         let b = load(1);
         assert!(Arc::ptr_eq(&a, &load(0)));
-        drop(load(2));
-        // Eviction only releases the cache's reference. Existing consumers
-        // keep their dictionary and a later caller can reload it.
-        assert_eq!(Arc::strong_count(&b), 1);
+        let c = load(2);
         assert!(Arc::ptr_eq(&a, &load(0)));
-        assert!(!Arc::ptr_eq(&b, &load(1)));
+        assert!(Arc::ptr_eq(&b, &load(1)));
+        assert!(Arc::ptr_eq(&c, &load(2)));
     }
 
     #[test]
