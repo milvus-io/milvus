@@ -29,8 +29,7 @@ mkdir milvus-deb/milvus/milvus-lib
 ## binary
 cp milvus/bin/milvus milvus-deb/milvus/milvus-bin/
 ## lib
-find milvus/lib -maxdepth 1 ! -type d -exec cp -d -t milvus-deb/milvus/milvus-lib/ {} + || exit 1
-cp -a milvus/lib/kiwi milvus-deb/milvus/milvus-lib/ || exit 1
+cp -d milvus/lib/* milvus-deb/milvus/milvus-lib/
 cp /usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0 milvus-deb/milvus/milvus-lib/libgomp.so.1
 ## script
 cp -r scripts milvus-deb/milvus/

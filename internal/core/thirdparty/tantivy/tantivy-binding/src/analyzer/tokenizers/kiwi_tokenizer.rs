@@ -26,7 +26,7 @@ const LIB_ENV: &str = "MILVUS_KIWI_LIBRARY";
 fn library_path(configured: Option<OsString>) -> PathBuf {
     match configured {
         Some(path) => path.into(),
-        None => format!("/milvus/lib/kiwi/libkiwi.so.{VERSION}").into(),
+        None => format!("/milvus/lib/libkiwi.so.{VERSION}").into(),
     }
 }
 
@@ -519,7 +519,7 @@ mod tests {
     fn kiwi_library_path_defaults_to_image_location() {
         assert_eq!(
             library_path(None),
-            Path::new("/milvus/lib/kiwi/libkiwi.so.0.26.0")
+            Path::new("/milvus/lib/libkiwi.so.0.26.0")
         );
         let custom = Path::new("/opt/kiwi/libkiwi.so");
         assert_eq!(library_path(Some(custom.into())), custom);

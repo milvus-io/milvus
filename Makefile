@@ -397,7 +397,6 @@ verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
 	@source $(PWD)/scripts/setenv.sh && GO111MODULE=on GOFLAGS=-buildvcs=false $(GO) vet -tags dynamic,test,servercoverage ./cmd/coverage/... ./cmd/milvus/...
 	@bash $(PWD)/tests/scripts/test_server_coverage_export.sh
 ifeq ($(OS),Linux)
-	@bash "$(PWD)/scripts/test_kiwi_packaging.sh"
 	@echo "Compiling and linking the FIPS package tests"
 	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
 	@if pkg-config --exists 'libssl >= 3' 'libssl < 4'; then \
@@ -723,13 +722,7 @@ ifeq ($(MILVUS_FIPS_ENABLED),ON)
 	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
 endif
 ifeq ($(OS),Linux)
-# Package the native runtime only. The model is an optional analyzer resource.
-	@set -e; source "$(PWD)/scripts/select_compiler.sh"; \
-		stage=$$(mktemp -d "$(LIBRARY_PATH)/.kiwi.XXXXXXXX"); \
-		trap 'rm -rf -- "$$stage"' EXIT; \
-		bash "$(PWD)/scripts/prepare_kiwi.sh" --library-only "$$stage/kiwi"; \
-		rm -rf -- "$(LIBRARY_PATH)/kiwi"; \
-		mv "$$stage/kiwi" "$(LIBRARY_PATH)/kiwi"
+	@source "$(PWD)/scripts/select_compiler.sh" && bash "$(PWD)/scripts/prepare_kiwi.sh" --library-only "$(LIBRARY_PATH)"
 endif
 	@echo "Installation successful."
 

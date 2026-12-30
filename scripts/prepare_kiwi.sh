@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build Kiwi 0.26.0 and install the verified CoNGram base dictionary.
 # Usage: scripts/prepare_kiwi.sh DICT_ROOT LIB_DIR [LOCAL_ARCHIVES_DIR]
-#        scripts/prepare_kiwi.sh --library-only NEW_PACKAGE_DIR [LOCAL_ARCHIVES_DIR]
+#        scripts/prepare_kiwi.sh --library-only LIB_DIR [LOCAL_ARCHIVES_DIR]
 # Destinations must be operator-owned and separate from uploaded resources.
 # Requires Python 3, tar, CMake, a C++17 compiler and curl (online only).
 # Offline builds take MILVUS_KIWI_ARCHIVES_DIR or a final directory argument.
@@ -19,12 +19,12 @@ import sys
 import tempfile
 
 if len(sys.argv) not in (3, 4) or not all(sys.argv[1:]):
-    sys.exit("usage: scripts/prepare_kiwi.sh (DICT_ROOT LIB_DIR | --library-only NEW_PACKAGE_DIR) [LOCAL_ARCHIVES_DIR]")
+    sys.exit("usage: scripts/prepare_kiwi.sh DICT_ROOT|--library-only LIB_DIR [LOCAL_ARCHIVES_DIR]")
 
 version = "0.26.0"
 library_only = sys.argv[1] == "--library-only"
-lib_dir = Path(sys.argv[2]).absolute()
-model = None if library_only else Path(sys.argv[1]).resolve() / "kiwi" / version
+model = Path(sys.argv[1]).resolve() / "kiwi" / version if not library_only else None
+lib_dir = Path(sys.argv[2]).resolve()
 archives = sys.argv[3] if len(sys.argv) == 4 else os.environ.get("MILVUS_KIWI_ARCHIVES_DIR")
 cache = Path(archives) if archives else None
 if not cache and os.environ.get("CARGO_NET_OFFLINE", "").lower() in ("1", "on", "true"):
@@ -36,9 +36,10 @@ elif sys.platform.startswith("linux"):
 else:
     sys.exit("Kiwi installation supports macOS and Linux")
 library = lib_dir / lib_name
-for target in ((lib_dir,) if library_only else (model, library)):
-    if target.exists() or target.is_symlink():
-        sys.exit(f"Refusing to overwrite {target}")
+if not library_only:
+    for target in (model, library):
+        if target.exists() or target.is_symlink():
+            sys.exit(f"Refusing to overwrite {target}")
 
 # The source archives correspond to the v0.26.0 tag and its submodule SHAs.
 # https://github.com/bab2min/Kiwi/tree/v0.26.0/third_party
@@ -101,28 +102,28 @@ with tempfile.TemporaryDirectory() as scratch:
     native.kiwi_version.restype = ctypes.c_char_p
     if native.kiwi_version() != version.encode():
         sys.exit("Unexpected Kiwi library version")
-    data.mkdir(exist_ok=True)
-    for notice in ("LICENSE", "NOTICE", "third_party/json/LICENSE.MIT", "third_party/eigen/COPYING.MPL2"):
-        shutil.copyfile(src / notice, data / Path(notice).name)
-
+    notices = ("LICENSE", "NOTICE", "third_party/json/LICENSE.MIT", "third_party/eigen/COPYING.MPL2")
+    lib_dir.mkdir(parents=True, exist_ok=True)
     if library_only:
-        for dependency in ("cpp-btree", "streamvbyte"):
-            shutil.copyfile(src / "third_party" / dependency / "LICENSE", data / f"LICENSE.{dependency}")
-        # Keep the exact source locations with the packaged third-party notices.
-        (data / "SOURCES").write_text("".join(f"{url}  sha256:{sha}\n" for url, sha in sources.values()))
-        lib_dir.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=lib_dir.parent) as stage:
-            ready = Path(stage) / "kiwi"
-            ready.mkdir()
-            shutil.copytree(data, ready / "licenses")
-            shutil.copy(build / lib_name, ready / lib_name)
-            ready.rename(lib_dir)
-        print(f"Installed Kiwi {version} library and notices in {lib_dir}")
+        # Keep the runtime and its notices alongside other packaged shared libraries.
+        notices += ("third_party/cpp-btree/LICENSE", "third_party/streamvbyte/LICENSE")
+        with tempfile.TemporaryDirectory(dir=lib_dir) as stage:
+            notice = Path(stage) / "libkiwi.NOTICE"
+            with notice.open("wb") as out:
+                for url, sha in sources.values():
+                    out.write(f"{url}  sha256:{sha}\n".encode())
+                for name in notices:
+                    out.write(f"\n--- {name} ---\n".encode() + (src / name).read_bytes())
+            tmp = Path(shutil.copy(build / lib_name, stage))
+            notice.replace(lib_dir / notice.name)
+            tmp.replace(library)
         sys.exit(0)
+
+    for notice in notices:
+        shutil.copyfile(src / notice, data / Path(notice).name)
 
     # Each artifact is staged on its destination filesystem. Publish the
     # model as a directory so a running process cannot see partial files.
-    lib_dir.mkdir(parents=True, exist_ok=True)
     model.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=lib_dir) as libs, tempfile.TemporaryDirectory(dir=model.parent) as stage:
         tmp = Path(libs) / lib_name

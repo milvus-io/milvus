@@ -270,8 +270,8 @@ analyzer construction, including cache hits.
    when building an analyzer. An analyzer clone shares the immutable model.
    User dictionaries use the file-resource cache. Failed builds are never cached.
 2. Sudachi uses the embedded configuration and a verified owned dictionary
-   snapshot. Kiwi uses the versioned C API loaded from the absolute path in the
-   process environment. The library must remain installed at a trusted location.
+   snapshot. Kiwi loads the versioned C API from the standard image path or
+   an absolute path set by the operator. Keep the library at a trusted location.
    The wrapper owns the library, model and per-call results, checks the runtime
    version, and translates UTF-16 offsets to UTF-8 byte boundaries. Interior
    NULs are separators for Kiwi. Overlapping offsets and elided, zero-width
@@ -477,14 +477,16 @@ a software upgrade. A dictionary registration never installs native code.
 
 ### Packaging and mirrors
 
-On Linux, `make install` builds libkiwi from pinned sources and stages
-it with its license notices in `lib/kiwi/`. The tokenizer defaults to
-`/milvus/lib/kiwi/libkiwi.so.0.26.0` in the standard images. Set
-`MILVUS_KIWI_LIBRARY` to an absolute path to override it, as the DEB and
-RPM services do. For builds without network access, set
-`MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
-the five source archives named in `scripts/prepare_kiwi.sh`. The model
-archive is unnecessary for this packaging step.
+On Linux, `make install` stages the library and `libkiwi.NOTICE` in `lib/`.
+Standard images use `/milvus/lib/libkiwi.so.0.26.0`. For offline builds,
+set `MILVUS_KIWI_ARCHIVES_DIR` to the directory with the five pinned source
+archives. This step does not download a model.
+
+For native packages, set `MILVUS_KIWI_LIBRARY` in the service environment.
+DEB packages built from the standard image copy the library to
+`/usr/lib/milvus/libkiwi.so.0.26.0`. RPM users can install the library
+with `scripts/prepare_kiwi.sh --library-only /opt/milvus/kiwi` and point
+the variable to `/opt/milvus/kiwi/libkiwi.so.0.26.0`.
 
 To mirror the shipped releases, configure the relevant HTTPS lists in
 `milvus.yaml`. Use the exact published archives, including their original

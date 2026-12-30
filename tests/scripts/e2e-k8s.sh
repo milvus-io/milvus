@@ -344,16 +344,13 @@ if [[ -z "${SKIP_BUILD_IMAGE:-}" ]]; then
   pushd "${ROOT}"
     # Build Milvus Docker Image
     trace "build milvus image" "${ROOT}/build/${BUILD_IMAGE_SCRIPT}"
-    # Check the native runtime in the final CPU or GPU image without fetching a model.
     trace "verify Kiwi library" docker run --rm --network none -e LD_PRELOAD= \
       --entrypoint python3.12 "${MILVUS_IMAGE_REPO}:${MILVUS_IMAGE_TAG}" -c '
 import ctypes
-version = "0.26.0"
-kiwi = ctypes.CDLL(f"/milvus/lib/kiwi/libkiwi.so.{version}")
-kiwi.kiwi_version.restype = ctypes.c_char_p
-if kiwi.kiwi_version() != version.encode():
-    raise SystemExit("Unexpected Kiwi library version")
-'
+version = ctypes.CDLL("/milvus/lib/libkiwi.so.0.26.0").kiwi_version
+version.restype = ctypes.c_char_p
+if version() != b"0.26.0":
+    raise SystemExit("Unexpected Kiwi library version")'
     trace "push milvus image" docker push "${MILVUS_IMAGE_REPO}:${MILVUS_IMAGE_TAG}"
   popd
 fi
