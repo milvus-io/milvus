@@ -15,16 +15,13 @@ add_source_at_current_directory_recursively()
 add_library(milvus_pb OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_pb PUBLIC milvus_conan_deps)
 
-# Generated protobuf code is table-driven (TcParseTable) and boilerplate-heavy;
-# -O3 vectorization/unrolling and DWARF debug emission add substantial compile
-# time without runtime benefit. The coordinator RPC protos below are only linked
-# for transitive descriptor registration (via IndexStorePathVersion) and are not
-# on segcore execution paths, so compile them at -O0 -g0.
+# Limit the cheaper protobuf flags to Release so debug and coverage builds
+# keep their toolchain settings.
 if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
-    NOT BUILD_COVERAGE AND
-    NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    NOT BUILD_COVERAGE AND NOT BUILD_SERVER_COVERAGE)
     target_compile_options(milvus_pb PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:-O2 -g0>)
+        "$<$<CONFIG:Release>:-O2;-g0>")
+    # Segcore only needs descriptor registration for these RPC messages.
     set(_PB_COLD_RPC_SRCS
         milvus.pb.cc
         internal.pb.cc
@@ -35,7 +32,7 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
     foreach(_pb_src IN LISTS _PB_COLD_RPC_SRCS)
         if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_pb_src}")
             set_source_files_properties(${_pb_src} PROPERTIES
-                COMPILE_OPTIONS "-O0;-g0")
+                COMPILE_OPTIONS "$<$<CONFIG:Release>:-O0>")
         endif()
     endforeach()
 endif()

@@ -99,6 +99,22 @@ if(_AZURE_INCLUDE_DIR)
     target_include_directories(milvus_conan_deps INTERFACE "${_AZURE_INCLUDE_DIR}")
 endif()
 
+# Only modules with the same compile requirements can share a unity target.
+# Keep modules with their own definitions or dependencies (e.g. grep) separate.
+if (MILVUS_UNITY_BUILD)
+    add_library(milvus_core_small_unity OBJECT)
+    target_link_libraries(milvus_core_small_unity PUBLIC milvus_conan_deps)
+endif()
+
+function(milvus_add_small_module target)
+    if (MILVUS_UNITY_BUILD)
+        target_sources(milvus_core_small_unity PRIVATE ${ARGN})
+    else()
+        add_library(${target} OBJECT ${ARGN})
+        target_link_libraries(${target} PUBLIC milvus_conan_deps)
+    endif()
+endfunction()
+
 add_subdirectory( pb )
 add_subdirectory( config )
 add_subdirectory( common )
@@ -124,57 +140,11 @@ milvus_add_pkg_config("milvus_core")
 # globally also changes vendored targets (notably Knowhere/FAISS), which contain
 # translation-unit-local symbols that collide when their sources are merged.
 # Protobuf-generated sources are not unity-compatible.
-set(_MILVUS_SMALL_UNITY_TARGETS)
-set(_MILVUS_SMALL_C_OBJECTS)
 if (MILVUS_UNITY_BUILD)
-    # Merge the 10-11 small/medium modules (1-10 files each) into a single
-    # super-unity OBJECT library so they share header parsing & template
-    # instantiations across ~2 balanced batches instead of 11+ separate TUs.
-    set(_MILVUS_SMALL_UNITY_TARGETS
-        milvus_config milvus_plan milvus_clustering milvus_futures
-        milvus_monitor milvus_mmap milvus_indexbuilder milvus_query
-        milvus_storage_artifact milvus_rescores)
-    if (NOT BUILD_UNIT_TEST)
-        # When BUILD_UNIT_TEST=ON, milvus_grep adds -DMILVUS_GREP_TEST_HOOKS.
-        list(APPEND _MILVUS_SMALL_UNITY_TARGETS milvus_grep)
-    endif()
-
-    set(_MILVUS_SMALL_CXX_SRCS)
-    set(_MILVUS_SMALL_C_SRCS)
-    foreach(_t IN LISTS _MILVUS_SMALL_UNITY_TARGETS)
-        set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL TRUE)
-        get_target_property(_t_srcs ${_t} SOURCES)
-        get_target_property(_t_dir ${_t} SOURCE_DIR)
-        foreach(_s IN LISTS _t_srcs)
-            if (IS_ABSOLUTE "${_s}")
-                set(_abs "${_s}")
-            else()
-                set(_abs "${_t_dir}/${_s}")
-            endif()
-            if (_abs MATCHES "\\.c$")
-                list(APPEND _MILVUS_SMALL_C_SRCS "${_abs}")
-            else()
-                list(APPEND _MILVUS_SMALL_CXX_SRCS "${_abs}")
-            endif()
-        endforeach()
-    endforeach()
-
-    add_library(milvus_core_small_unity OBJECT ${_MILVUS_SMALL_CXX_SRCS})
-    target_link_libraries(milvus_core_small_unity PUBLIC milvus_conan_deps tantivy_binding)
-    if (TARGET install_tantivy_target)
-        add_dependencies(milvus_core_small_unity install_tantivy_target)
-    endif()
-    # Assign sources to fixed unity groups via a deterministic MD5 hash of
-    # their repo-relative path rather than list position. This spreads heavy
-    # files evenly across groups (avoiding alphabetical clustering) AND ensures
-    # that adding, renaming, or deleting a source file in a PR only invalidates
-    # its single bucket in ccache instead of shifting every subsequent batch.
-    # Bucket counts target ~12-16 files/group to balance cold-build speed,
-    # peak per-process RAM in CI pods, and 1-file PR warm-ccache rebuild time.
+    # Hash paths so adding a source leaves the other unity groups unchanged.
     function(_milvus_set_balanced_unity target num_groups)
         get_target_property(_srcs ${target} SOURCES)
         get_target_property(_t_dir ${target} SOURCE_DIR)
-        list(SORT _srcs)
         foreach(_s IN LISTS _srcs)
             if (IS_ABSOLUTE "${_s}")
                 set(_abs "${_s}")
@@ -193,27 +163,23 @@ if (MILVUS_UNITY_BUILD)
         endforeach()
         set_target_properties(${target} PROPERTIES
             UNITY_BUILD ON
-            UNITY_BUILD_MODE GROUP)
+            UNITY_BUILD_MODE GROUP
+            # CMake 4+ can emit relative includes for shared CI caches.
+            UNITY_BUILD_RELOCATABLE ON)
     endfunction()
 
     _milvus_set_balanced_unity(milvus_core_small_unity 4)
-
-    if (_MILVUS_SMALL_C_SRCS)
-        add_library(milvus_core_small_c OBJECT ${_MILVUS_SMALL_C_SRCS})
-        target_link_libraries(milvus_core_small_c PUBLIC milvus_conan_deps)
-        set(_MILVUS_SMALL_C_OBJECTS $<TARGET_OBJECTS:milvus_core_small_c>)
-    endif()
-
     _milvus_set_balanced_unity(milvus_common 2)
     _milvus_set_balanced_unity(milvus_storage 3)
     _milvus_set_balanced_unity(milvus_segcore 4)
     _milvus_set_balanced_unity(milvus_exec 4)
     _milvus_set_balanced_unity(milvus_index 5)
-    if (BUILD_UNIT_TEST)
-        set_target_properties(milvus_grep PROPERTIES
-            UNITY_BUILD ON
-            UNITY_BUILD_BATCH_SIZE 16)
-    endif()
+    _milvus_set_balanced_unity(milvus_grep 1)
+    set(_milvus_small_targets milvus_core_small_unity)
+else()
+    set(_milvus_small_targets
+        milvus_config milvus_mmap milvus_monitor milvus_storage_artifact milvus_query
+        milvus_indexbuilder milvus_clustering milvus_futures milvus_rescores milvus_plan)
 endif()
 
 # ---- Precompiled Headers (PCH) ----
@@ -232,16 +198,10 @@ if (MILVUS_USE_PCH)
     # source files compiled with special target flags (-mavx512f, -march=armv8-a+sve)
     # which are incompatible with PCH compiled under default target features.
     set(MILVUS_PCH_TARGETS
-        milvus_common milvus_config milvus_monitor milvus_storage
-        milvus_storage_artifact milvus_index
-        milvus_mmap milvus_query milvus_segcore milvus_indexbuilder milvus_clustering
-        milvus_exec milvus_futures milvus_rescores
-        milvus_plan)
+        milvus_common milvus_storage milvus_index milvus_segcore milvus_exec
+        ${_milvus_small_targets})
     if (NOT BUILD_UNIT_TEST)
         list(APPEND MILVUS_PCH_TARGETS milvus_grep)
-    endif()
-    if (TARGET milvus_core_small_unity)
-        list(APPEND MILVUS_PCH_TARGETS milvus_core_small_unity)
     endif()
 
     if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
@@ -271,50 +231,11 @@ if (MILVUS_USE_PCH)
     endif()
 endif()
 
-if (MILVUS_UNITY_BUILD)
-    # Order longest-compiling targets first (LPT scheduling) so Ninja dispatches
-    # heavy exec/index/segcore TUs immediately after milvus_pch completes and
-    # packs shorter targets into the tail instead of stalling on a late straggler.
-    set(_MILVUS_CORE_OBJECTS
-        $<TARGET_OBJECTS:milvus_pb>
-        $<TARGET_OBJECTS:milvus_exec>
-        $<TARGET_OBJECTS:milvus_index>
-        $<TARGET_OBJECTS:milvus_segcore>
-        $<TARGET_OBJECTS:milvus_core_small_unity>
-        ${_MILVUS_SMALL_C_OBJECTS}
-        $<TARGET_OBJECTS:milvus_storage>
-        $<TARGET_OBJECTS:milvus_common>
-        $<TARGET_OBJECTS:milvus_bitset>
-        $<TARGET_OBJECTS:milvus_minhash>
-    )
-    if (BUILD_UNIT_TEST)
-        list(APPEND _MILVUS_CORE_OBJECTS $<TARGET_OBJECTS:milvus_grep>)
-    endif()
-else()
-    set(_MILVUS_CORE_OBJECTS
-        $<TARGET_OBJECTS:milvus_pb>
-        $<TARGET_OBJECTS:milvus_config>
-        $<TARGET_OBJECTS:milvus_common>
-        $<TARGET_OBJECTS:milvus_grep>
-        $<TARGET_OBJECTS:milvus_mmap>
-        $<TARGET_OBJECTS:milvus_monitor>
-        $<TARGET_OBJECTS:milvus_storage>
-        $<TARGET_OBJECTS:milvus_storage_artifact>
-        $<TARGET_OBJECTS:milvus_index>
-        $<TARGET_OBJECTS:milvus_query>
-        $<TARGET_OBJECTS:milvus_segcore>
-        $<TARGET_OBJECTS:milvus_indexbuilder>
-        $<TARGET_OBJECTS:milvus_clustering>
-        $<TARGET_OBJECTS:milvus_exec>
-        $<TARGET_OBJECTS:milvus_bitset>
-        $<TARGET_OBJECTS:milvus_futures>
-        $<TARGET_OBJECTS:milvus_rescores>
-        $<TARGET_OBJECTS:milvus_plan>
-        $<TARGET_OBJECTS:milvus_minhash>
-    )
-endif()
-
-add_library(milvus_core SHARED ${_MILVUS_CORE_OBJECTS})
+add_library(milvus_core SHARED)
+foreach(_target milvus_pb milvus_exec milvus_index milvus_segcore ${_milvus_small_targets}
+        milvus_murmur3 milvus_grep milvus_storage milvus_common milvus_bitset milvus_minhash)
+    target_sources(milvus_core PRIVATE $<TARGET_OBJECTS:${_target}>)
+endforeach()
 
 set(LINK_TARGETS
     boost_bitset_ext

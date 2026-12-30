@@ -208,7 +208,8 @@ include( AwsRuntime )
 # Prefer mold > lld when no explicit -fuse-ld= flag is configured and the
 # active compiler/linker toolchain accepts the flag (e.g. GCC < 12.1 does not
 # support -fuse-ld=mold).
-if (LINUX AND
+# ServerCoverage.cmake requires GNU ld's --dynamic-list-data.
+if (LINUX AND NOT BUILD_SERVER_COVERAGE AND
     NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "-fuse-ld=" AND
     NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=")
     include(CheckLinkerFlag)
