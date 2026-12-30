@@ -122,12 +122,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	r.RequireTextStats = len(r.textStatsFieldIDs) > 0
 	r.RequireJSONKeyStats = len(r.jsonKeyStatsFieldIDs) > 0
 
-	// Index term: all vector fields, struct vector sub-fields included, must be
-	// indexed; when DVForceAllIndexReady every scalar-indexed field must be too
-	// (the same target set as FilterInIndexedSegments). A pure-scalar
-	// collection, with no top-level or sub-field vector, leaves the vector set
-	// empty: the term would otherwise be vacuously satisfied, so degrade to
-	// "every scalar index on the collection is Finished" (design §5.3, O3).
+	// Wait for defined vector indexes, plus scalar indexes when requested.
+	// Pure-scalar collections always wait for their scalar indexes here.
 	if m.IndexCatalog != nil && m.IndexCatalog.HasIndex(collection.ID) {
 		r.HasIndex = true
 		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
@@ -193,7 +189,7 @@ func (r *segmentReadiness) IndexReady(segment *SegmentInfo) bool {
 // segmentIndexed reports whether every target index on the collection is in
 // Finished state for this segment.
 func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
-	indexed := r.indexMeta.GetIndexedSegments(r.collectionID, []UniqueID{segment.GetID()}, r.TargetFieldIDs)
+	indexed := r.indexMeta.GetSegmentsWithReadyIndexes(r.collectionID, []UniqueID{segment.GetID()}, r.TargetFieldIDs)
 	return len(indexed) > 0
 }
 

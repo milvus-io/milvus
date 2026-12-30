@@ -230,7 +230,7 @@ DataFrame columns: $id, $source_row, views, query_score
 | Expressions | `decay`, `num_combine`, `round_decimal`, `py_udf`, `xgboost` | `rerank_model`, `boost_score`, unknown functions |
 
 - `decay` takes one numeric column and returns Float32.
-- `num_combine` takes at least two numeric columns and returns Float32; existing mode/weight/null-policy rules apply.
+- [`num_combine`](20260624-function-chain-api.md#num_combine) combines numeric columns and finite numeric literals into a Float32 column. It requires at least one column and at least two arguments unless `min_value` or `max_value` is set.
 - `round_decimal` takes Float32, returns Float32, and accepts decimal in `[0, 6]`. No automatic Float64 conversion is added.
 - PyUDF output remains limited to the existing supported scalar types. PyUDF requires an enabled Proxy worker and a synced wheel. XGBoost requires a synced model resource and numeric features in model order.
 - Preserve current static/runtime validation boundaries. Conditions checked only in Execute are not guaranteed to fail before querying or on empty results.

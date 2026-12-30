@@ -203,18 +203,19 @@ func (s *NumCombineExprTestSuite) TestNewNumCombineExprFromParams_DefaultMode() 
 
 func (s *NumCombineExprTestSuite) TestNewNumCombineExprFromParams_NullPolicyExecution() {
 	for _, test := range []struct {
-		name   string
-		policy *schemapb.FunctionParamValue
-		values []float32
-		valid  []bool
+		name, mode string
+		policy     *schemapb.FunctionParamValue
+		values     []float32
+		valid      []bool
 	}{
-		{"omitted", nil, []float32{3, 0, 0}, []bool{true, false, false}},
-		{"propagate", stringParam("propagate"), []float32{3, 0, 0}, []bool{true, false, false}},
-		{"as_zero", stringParam("as_zero"), []float32{3, 3, 0}, []bool{true, true, true}},
-		{"skip", stringParam("skip"), []float32{3, 6, 0}, []bool{true, true, false}},
+		{"first_omitted", ModeFirst, nil, []float32{2, 6, 0}, []bool{true, true, false}},
+		{"omitted", ModeAvg, nil, []float32{3, 0, 0}, []bool{true, false, false}},
+		{"propagate", ModeAvg, stringParam("propagate"), []float32{3, 0, 0}, []bool{true, false, false}},
+		{"as_zero", ModeAvg, stringParam("as_zero"), []float32{3, 3, 0}, []bool{true, true, true}},
+		{"skip", ModeAvg, stringParam("skip"), []float32{3, 6, 0}, []bool{true, true, false}},
 	} {
 		s.Run(test.name, func() {
-			params := map[string]*schemapb.FunctionParamValue{ModeKey: stringParam(ModeAvg)}
+			params := map[string]*schemapb.FunctionParamValue{ModeKey: stringParam(test.mode)}
 			if test.policy != nil {
 				params[NullPolicyKey] = test.policy
 			}
@@ -224,7 +225,7 @@ func (s *NumCombineExprTestSuite) TestNewNumCombineExprFromParams_NullPolicyExec
 			defer first.Release()
 			second := s.createNullableFloat32ChunkedArray([]float32{4, 6, 0}, []bool{true, true, false})
 			defer second.Release()
-			outputs, err := expression.Execute(types.NewFuncContext(s.pool), []*arrow.Chunked{first, second})
+			outputs, err := expression.Execute(types.NewFuncContext(s.pool), types.ColumnInputs(first, second))
 			s.Require().NoError(err)
 			defer outputs[0].Release()
 			result := outputs[0].Chunk(0).(*array.Float32)
@@ -278,7 +279,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Multiply() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -300,7 +301,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Sum() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -321,7 +322,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Max() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -342,7 +343,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Min() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -363,7 +364,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Avg() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -385,7 +386,7 @@ func (s *NumCombineExprTestSuite) TestExecute_Weighted() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -406,7 +407,7 @@ func (s *NumCombineExprTestSuite) TestExecute_PropagatesNullInputsByDefault() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -429,7 +430,7 @@ func (s *NumCombineExprTestSuite) TestExecute_TreatsNullInputsAsZero() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2, col3})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2, col3))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -452,7 +453,7 @@ func (s *NumCombineExprTestSuite) TestExecute_TreatsNullInputsAsZeroWeighted() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -473,7 +474,7 @@ func (s *NumCombineExprTestSuite) TestExecute_SkipsNullInputs() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2, col3})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2, col3))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -495,7 +496,7 @@ func (s *NumCombineExprTestSuite) TestExecute_SkipsNullInputsMultiply() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -514,7 +515,7 @@ func (s *NumCombineExprTestSuite) TestExecute_TreatsNullInputsAsZeroMultiply() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -533,7 +534,7 @@ func (s *NumCombineExprTestSuite) TestExecute_MultipleChunks() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -563,7 +564,7 @@ func (s *NumCombineExprTestSuite) TestExecute_ThreeInputColumns() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2, col3})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2, col3))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -582,10 +583,10 @@ func (s *NumCombineExprTestSuite) TestExecute_TooFewInputs() {
 
 	ctx := types.NewFuncContext(s.pool)
 	// Execute with only 1 input
-	_, err = expr.Execute(ctx, []*arrow.Chunked{col1})
+	_, err = expr.Execute(ctx, types.ColumnInputs(col1))
 	s.Error(err)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
-	s.Contains(err.Error(), "at least 2 input columns")
+	s.Contains(err.Error(), "at least 2 input arguments")
 }
 
 func (s *NumCombineExprTestSuite) TestExecute_WeightedModeWrongWeightsCount() {
@@ -601,7 +602,7 @@ func (s *NumCombineExprTestSuite) TestExecute_WeightedModeWrongWeightsCount() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{col1, col2, col3})
+	_, err = expr.Execute(ctx, types.ColumnInputs(col1, col2, col3))
 	s.Error(err)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
 	s.Contains(err.Error(), "weighted mode requires 3 weights, got 2")
@@ -645,7 +646,7 @@ func (s *NumCombineExprTestSuite) TestMemoryLeak_NumCombineExecution() {
 		s.Require().NoError(err)
 
 		ctx := types.NewFuncContext(s.pool)
-		outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+		outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 		s.Require().NoError(err)
 
 		outputs[0].Release()
@@ -759,7 +760,7 @@ func (s *NumCombineExprTestSuite) TestExecute_SkipsNullInputsWeighted() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -779,13 +780,13 @@ func (s *NumCombineExprTestSuite) TestExecute_RejectsMismatchedChunksAndUnsuppor
 	s.Require().NoError(err)
 	ctx := types.NewFuncContext(s.pool)
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{col1, col2})
+	_, err = expr.Execute(ctx, types.ColumnInputs(col1, col2))
 	s.Error(err)
 	s.Contains(err.Error(), "input 0 has 1 chunks")
 
 	shortCol := s.createFloat32ChunkedArray([]float32{1.0})
 	defer shortCol.Release()
-	_, err = expr.Execute(ctx, []*arrow.Chunked{col1, shortCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(col1, shortCol))
 	s.Error(err)
 	s.Contains(err.Error(), "has 2 rows")
 
@@ -797,7 +798,7 @@ func (s *NumCombineExprTestSuite) TestExecute_RejectsMismatchedChunksAndUnsuppor
 	stringArray.Release()
 	defer stringCol.Release()
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{col1, stringCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(col1, stringCol))
 	s.Error(err)
 	s.Contains(err.Error(), "unsupported input column type")
 }
@@ -885,5 +886,330 @@ func (s *NumCombineExprTestSuite) TestNonFiniteWeights() {
 			s.Equal("true", status.ExtraInfo[merr.InputErrorFlagKey])
 			s.Contains(status.Reason, "weight[1] must be finite")
 		})
+	}
+}
+
+func (s *NumCombineExprTestSuite) TestMixedArguments() {
+	first := s.createNullableFloat32ChunkedArray([]float32{2, 0, 2, 0}, []bool{true, false, true, false})
+	defer first.Release()
+	constant := s.createFloat32ChunkedArray([]float32{4, 4, 4, 4})
+	defer constant.Release()
+	second := s.createNullableFloat32ChunkedArray([]float32{8, 8, 0, 0}, []bool{true, true, false, false})
+	defer second.Release()
+	for _, tc := range []struct {
+		mode, policy string
+		want         []float32
+	}{
+		{ModeFirst, "skip", []float32{2, 4, 2, 4}},
+		{ModeFirst, "as_zero", []float32{2, 0, 2, 0}},
+		{ModeFirst, "propagate", []float32{2}},
+		{ModeWeighted, "skip", []float32{22, 20, 6, 4}},
+		{ModeWeightedAvg, "skip", []float32{5.5, 20.0 / 3, 3, 4}},
+		{ModeWeightedAvg, "as_zero", []float32{5.5, 5, 1.5, 1}},
+	} {
+		s.Run(tc.mode+"_"+tc.policy, func() {
+			params := map[string]*schemapb.FunctionParamValue{ModeKey: stringParam(tc.mode), NullPolicyKey: stringParam(tc.policy)}
+			if tc.mode != ModeFirst {
+				params[WeightsKey] = arrayParam(intParam(1), intParam(1), intParam(2))
+			}
+			fn, err := NewNumCombineExprFromParams(types.FunctionBuildContext{}, types.FunctionConfig{Params: params})
+			s.Require().NoError(err)
+			out, err := fn.Execute(types.NewFuncContext(s.pool), types.ColumnInputs(first, constant, second))
+			s.Require().NoError(err)
+			defer out[0].Release()
+			result := out[0].Chunk(0).(*array.Float32)
+			for i, want := range tc.want {
+				s.True(result.IsValid(i))
+				s.Equal(want, result.Value(i))
+			}
+			for i := len(tc.want); i < result.Len(); i++ {
+				s.True(result.IsNull(i))
+			}
+		})
+	}
+}
+
+func (s *NumCombineExprTestSuite) TestSkipNullAndZeroWeights() {
+	a := s.createNullableFloat32ChunkedArray([]float32{3, 0, 3}, []bool{true, false, true})
+	defer a.Release()
+	b := s.createNullableFloat32ChunkedArray([]float32{0, 0, 0}, []bool{false, false, true})
+	defer b.Release()
+	for _, tc := range []struct {
+		name, mode string
+		weights    []float64
+		policy     NumCombineNullPolicy
+		valid      []bool
+		want       []float32
+	}{
+		{"first", ModeFirst, nil, NumCombineNullSkip, []bool{true, false, true}, []float32{3, 0, 3}},
+		{"skip", ModeWeightedAvg, []float64{0, 1}, NumCombineNullSkip, []bool{false, false, true}, []float32{0, 0, 0}},
+		{"as_zero", ModeWeightedAvg, []float64{0, 1}, NumCombineNullAsZero, []bool{true, true, true}, []float32{0, 0, 0}},
+		{"all_zero", ModeWeightedAvg, []float64{0, 0}, NumCombineNullSkip, []bool{false, false, false}, nil},
+		{"weighted_sum", ModeWeighted, []float64{0, 0}, NumCombineNullSkip, []bool{true, false, true}, []float32{0, 0, 0}},
+	} {
+		s.Run(tc.name, func() {
+			fn, err := NewNumCombineExpr(tc.mode, tc.weights, WithNullPolicy(tc.policy))
+			s.Require().NoError(err)
+			out, err := fn.Execute(types.NewFuncContext(s.pool), types.ColumnInputs(a, b))
+			s.Require().NoError(err)
+			defer out[0].Release()
+			result := out[0].Chunk(0).(*array.Float32)
+			for i, valid := range tc.valid {
+				s.Equal(valid, result.IsValid(i), "row %d", i)
+				if valid {
+					s.Equal(tc.want[i], result.Value(i), "row %d", i)
+				}
+			}
+		})
+	}
+}
+
+func (s *NumCombineExprTestSuite) TestClamp() {
+	fn, err := NewNumCombineExprFromParams(types.FunctionBuildContext{}, types.FunctionConfig{
+		Params: map[string]*schemapb.FunctionParamValue{MinValueKey: intParam(0), MaxValueKey: doubleParam(2.5)},
+	})
+	s.Require().NoError(err)
+	a := s.createNullableFloat32ChunkedArray([]float32{-1, 2, 4, float32(math.NaN()), 0}, []bool{true, true, true, true, false})
+	defer a.Release()
+	out, err := fn.Execute(types.NewFuncContext(s.pool), types.ColumnInputs(a))
+	s.Require().NoError(err)
+	defer out[0].Release()
+	result := out[0].Chunk(0).(*array.Float32)
+	s.Equal([]float32{0, 2, 2.5}, result.Float32Values()[:3])
+	s.True(math.IsNaN(float64(result.Value(3))))
+	s.True(result.IsNull(4))
+}
+
+func (s *NumCombineExprTestSuite) TestInvalidWeightsBoundsAndInputs() {
+	for _, weights := range [][]float64{nil, {-1, 1}, {1, math.Inf(1)}} {
+		_, err := NewNumCombineExpr(ModeWeightedAvg, weights)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+	}
+	for _, opts := range [][]NumCombineOption{{WithMinValue(math.NaN())}, {WithMaxValue(math.Inf(-1))}, {WithMinValue(2), WithMaxValue(1)}} {
+		_, err := NewNumCombineExpr(ModeSum, nil, opts...)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+	}
+	cfg := types.FunctionConfig{
+		Args: []*schemapb.FunctionChainExprArg{
+			{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: "a"}}},
+			{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: doubleParam(1.5)}},
+		},
+		Params: map[string]*schemapb.FunctionParamValue{ModeKey: stringParam(ModeWeightedAvg), WeightsKey: arrayParam(intParam(1))},
+	}
+	_, err := NewNumCombineExprFromParams(types.FunctionBuildContext{}, cfg)
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.ErrorContains(err, "weighted_avg mode requires 2 weights, got 1")
+
+	ctx := types.NewFuncContext(s.pool)
+	fn, err := NewNumCombineExpr(ModeWeightedAvg, []float64{1})
+	s.Require().NoError(err)
+	a := s.createFloat32ChunkedArray([]float32{2})
+	defer a.Release()
+	b := s.createFloat32ChunkedArray([]float32{3})
+	defer b.Release()
+	_, err = fn.Execute(ctx, types.ColumnInputs(a, b))
+	s.ErrorContains(err, "weighted_avg mode requires 2 weights, got 1")
+	_, err = fn.Execute(ctx, types.ColumnInputs(a))
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+}
+
+func (s *NumCombineExprTestSuite) TestExecuteWithScalarInputs() {
+	ctx := types.NewFuncContext(s.pool)
+	makeChunks := func(thirdNull bool) *arrow.Chunked {
+		b0 := array.NewFloat32Builder(s.pool)
+		b0.AppendValues([]float32{2, 4}, []bool{true, true})
+		c0 := b0.NewArray()
+		b0.Release()
+		b1 := array.NewFloat32Builder(s.pool)
+		c1 := b1.NewArray()
+		b1.Release()
+		b2 := array.NewFloat32Builder(s.pool)
+		if thirdNull {
+			b2.AppendNull()
+		} else {
+			b2.Append(0)
+		}
+		c2 := b2.NewArray()
+		b2.Release()
+		col := arrow.NewChunked(arrow.PrimitiveTypes.Float32, []arrow.Array{c0, c1, c2})
+		c0.Release()
+		c1.Release()
+		c2.Release()
+		return col
+	}
+	col := makeChunks(false)
+	defer col.Release()
+	nullCol := makeChunks(true)
+	defer nullCol.Release()
+
+	// Mixed [Scalar(int64), Column, Scalar(double)] across multi-chunk including 0-row chunk.
+	sumFn, err := NewNumCombineExpr(ModeSum, nil)
+	s.Require().NoError(err)
+	out, err := sumFn.Execute(ctx, []types.ExprInput{
+		types.ScalarInput(intParam(10)),
+		types.ColumnInput(col),
+		types.ScalarInput(doubleParam(1.5)),
+	})
+	s.Require().NoError(err)
+	defer out[0].Release()
+	s.Require().Len(out[0].Chunks(), 3)
+	s.Equal([]float32{13.5, 15.5}, out[0].Chunk(0).(*array.Float32).Float32Values())
+	s.Equal(0, out[0].Chunk(1).Len())
+	s.Equal([]float32{11.5}, out[0].Chunk(2).(*array.Float32).Float32Values())
+
+	// first with scalar fallback when column value is null.
+	firstFn, err := NewNumCombineExpr(ModeFirst, nil)
+	s.Require().NoError(err)
+	out, err = firstFn.Execute(ctx, []types.ExprInput{
+		types.ColumnInput(nullCol),
+		types.ScalarInput(doubleParam(9.5)),
+	})
+	s.Require().NoError(err)
+	defer out[0].Release()
+	s.Equal([]float32{2, 4}, out[0].Chunk(0).(*array.Float32).Float32Values())
+	s.Equal(0, out[0].Chunk(1).Len())
+	s.Equal([]float32{9.5}, out[0].Chunk(2).(*array.Float32).Float32Values())
+
+	// weighted_avg with scalar literal.
+	wavgFn, err := NewNumCombineExpr(ModeWeightedAvg, []float64{1, 3})
+	s.Require().NoError(err)
+	out, err = wavgFn.Execute(ctx, []types.ExprInput{
+		types.ColumnInput(col),
+		types.ScalarInput(intParam(6)),
+	})
+	s.Require().NoError(err)
+	defer out[0].Release()
+	s.Equal([]float32{5, 5.5}, out[0].Chunk(0).(*array.Float32).Float32Values())
+	s.Equal(0, out[0].Chunk(1).Len())
+	s.Equal([]float32{4.5}, out[0].Chunk(2).(*array.Float32).Float32Values())
+
+	// Reject all-scalar inputs.
+	_, err = sumFn.Execute(ctx, []types.ExprInput{
+		types.ScalarInput(intParam(1)),
+		types.ScalarInput(doubleParam(2)),
+	})
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.ErrorContains(err, "at least one input column")
+
+	// Reject NaN/Inf and string scalars.
+	for _, bad := range []*schemapb.FunctionParamValue{
+		doubleParam(math.NaN()),
+		doubleParam(math.Inf(1)),
+		doubleParam(math.Inf(-1)),
+		stringParam("2"),
+	} {
+		_, err = sumFn.Execute(ctx, []types.ExprInput{
+			types.ColumnInput(col),
+			types.ScalarInput(bad),
+		})
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+		s.ErrorContains(err, "arg[1]")
+		s.ErrorContains(err, "finite numeric literal")
+	}
+
+	// Reject nil column input.
+	_, err = sumFn.Execute(ctx, []types.ExprInput{
+		types.ColumnInput(col),
+		{},
+	})
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "column is nil")
+}
+
+func (s *NumCombineExprTestSuite) TestWeightedAvgExtremeWeights() {
+	for _, tc := range []struct {
+		weights, values []float64
+		want            float64
+	}{
+		{[]float64{1e308, 1e308}, []float64{1, 1}, 1},
+		{[]float64{1e308, 1e308}, []float64{0.25, 0.25}, 0.25},
+		{[]float64{1e308, 0}, []float64{2, 2}, 2},
+		{[]float64{1e-320, 1e-320}, []float64{0.1, 0.1}, 0.1},
+		{[]float64{0, 1}, []float64{math.Inf(1), 3}, 3},
+		{[]float64{1, 0}, []float64{3, math.NaN()}, 3},
+	} {
+		fn, err := NewNumCombineExpr(ModeWeightedAvg, tc.weights)
+		s.Require().NoError(err)
+		s.Equal(tc.want, fn.combine(tc.values, tc.weights))
+	}
+	// A skipped weight must not set the scale for the remaining values.
+	fn, err := NewNumCombineExpr(ModeWeightedAvg, []float64{1e308, 1e-320}, WithNullPolicy(NumCombineNullSkip))
+	s.Require().NoError(err)
+	a := s.createNullableFloat32ChunkedArray([]float32{0}, []bool{false})
+	defer a.Release()
+	out, err := fn.Execute(types.NewFuncContext(s.pool), []types.ExprInput{types.ColumnInput(a), types.ScalarInput(doubleParam(0.1))})
+	s.Require().NoError(err)
+	defer out[0].Release()
+	s.Equal(float32(0.1), out[0].Chunk(0).(*array.Float32).Value(0))
+}
+
+func (s *NumCombineExprTestSuite) TestEmptyAndMalformedInputs() {
+	fn, err := NewNumCombineExpr(ModeSum, nil)
+	s.Require().NoError(err)
+	ctx := types.NewFuncContext(s.pool)
+	col := arrow.NewChunked(arrow.PrimitiveTypes.Float32, nil)
+	defer col.Release()
+	str := arrow.NewChunked(arrow.BinaryTypes.String, nil)
+	defer str.Release()
+	out, err := fn.Execute(ctx, types.ColumnInputs(col, col))
+	s.Require().NoError(err)
+	defer out[0].Release()
+	s.Empty(out[0].Chunks())
+	_, err = fn.Execute(ctx, types.ColumnInputs(col, str))
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.ErrorContains(err, "expected numeric type")
+}
+
+func (s *NumCombineExprTestSuite) TestLaterChunkFailureReleasesOutput() {
+	fn, err := NewNumCombineExpr(ModeSum, nil)
+	s.Require().NoError(err)
+	a := s.createMultiChunkFloat32Array([]float32{1}, []float32{2})
+	defer a.Release()
+	b := s.createMultiChunkFloat32Array([]float32{1}, []float32{2, 3})
+	defer b.Release()
+	before := s.pool.CurrentAlloc()
+	out, err := fn.Execute(types.NewFuncContext(s.pool), []types.ExprInput{
+		types.ScalarInput(intParam(10)),
+		types.ColumnInput(a),
+		types.ScalarInput(doubleParam(1.5)),
+		types.ColumnInput(b),
+	})
+	s.Nil(out)
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "chunk 1")
+	s.Equal(before, s.pool.CurrentAlloc())
+}
+
+func (s *NumCombineExprTestSuite) TestRejectWeightsForNonWeightedModes() {
+	for _, mode := range []string{"", ModeMultiply, ModeSum, ModeMin, ModeMax, ModeAvg, ModeFirst} {
+		_, err := NewNumCombineExpr(mode, []float64{1})
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+		for _, weights := range []*schemapb.FunctionParamValue{arrayParam(), arrayParam(intParam(1))} {
+			_, err := NewNumCombineExprFromParams(types.FunctionBuildContext{}, types.FunctionConfig{Params: map[string]*schemapb.FunctionParamValue{ModeKey: stringParam(mode), WeightsKey: weights}})
+			s.ErrorIs(err, merr.ErrParameterInvalid)
+			s.ErrorContains(err, "weights are only allowed")
+		}
+	}
+}
+
+func (s *NumCombineExprTestSuite) TestValidateArgsAtConstruction() {
+	col := &schemapb.FunctionChainExprArg{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: "a"}}}
+	lit := &schemapb.FunctionChainExprArg{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: intParam(1)}}
+	fn, err := NewNumCombineExpr(ModeMultiply, nil)
+	s.Require().NoError(err)
+	for _, tc := range []struct {
+		args    []*schemapb.FunctionChainExprArg
+		message string
+	}{
+		{[]*schemapb.FunctionChainExprArg{nil}, "expr arg[0] is nil"},
+		{[]*schemapb.FunctionChainExprArg{col, {}}, "arg[1]"},
+		{[]*schemapb.FunctionChainExprArg{col}, "expected at least 2 input arguments, got 1"},
+		{[]*schemapb.FunctionChainExprArg{lit, lit}, "at least one input column is required"},
+	} {
+		_, factoryErr := NewNumCombineExprFromParams(types.FunctionBuildContext{}, types.FunctionConfig{Args: tc.args})
+		for _, err := range []error{fn.ValidateArgs(tc.args), factoryErr} {
+			s.ErrorIs(err, merr.ErrParameterInvalid)
+			s.ErrorContains(err, tc.message)
+		}
 	}
 }

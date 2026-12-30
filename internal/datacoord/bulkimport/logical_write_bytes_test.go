@@ -19,12 +19,14 @@ package bulkimport
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -42,32 +44,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
-func newV3SegmentWithLogicalSizes(
-	segID int64,
-	state commonpb.SegmentState,
-	rows int64,
-	fields map[int64]*datapb.FieldLogicalSize,
-) *meta.SegmentInfo {
+func newV3Segment(segID int64, state commonpb.SegmentState, rows int64) *meta.SegmentInfo {
 	manifest := packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/100/1/%d", segID), 1)
 	return &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
-			ID:                        segID,
-			CollectionID:              100,
-			PartitionID:               1,
-			InsertChannel:             "ch1",
-			State:                     state,
-			StorageVersion:            storage.StorageV3,
-			Level:                     datapb.SegmentLevel_L1,
-			NumOfRows:                 rows,
-			ManifestPath:              manifest,
-			FieldLogicalSizesManifest: packed.ManifestPathKey(manifest),
-			Stats: &datapb.Statistics{
-				FieldLogicalSizes: &datapb.FieldLogicalSizes{
-					Version:  storage.FieldLogicalSizeVersion,
-					RowCount: rows,
-					Fields:   fields,
-				},
-			},
+			ID:             segID,
+			CollectionID:   100,
+			PartitionID:    1,
+			InsertChannel:  "ch1",
+			State:          state,
+			StorageVersion: storage.StorageV3,
+			Level:          datapb.SegmentLevel_L1,
+			NumOfRows:      rows,
+			ManifestPath:   manifest,
+			Stats:          &datapb.Statistics{InsertBinlogSize: 64},
 		},
 	}
 }
@@ -106,17 +96,21 @@ func testRichSchema(autoID bool, allowInsertAutoID bool) *schemapb.CollectionSch
 	}
 }
 
-func TestComputeLogicalWriteBytesFields(t *testing.T) {
-	segment := newV3SegmentWithLogicalSizes(10, commonpb.SegmentState_Flushed, 10, map[int64]*datapb.FieldLogicalSize{
-		0: {PayloadBytes: 80}, 1: {PayloadBytes: 80}, // system fields
-		100: {PayloadBytes: 80}, // PK
-		101: {PayloadBytes: 1280, ValidityBits: 10},
-		102: {PayloadBytes: 200}, // ten default-filled TEXT values
-		103: {PayloadBytes: 640}, // function output
-		104: {PayloadBytes: 20},  // empty $meta
-		106: {PayloadBytes: 300}, // struct subfield
-		107: {PayloadBytes: 900}, // struct function output
-	})
+func TestSumLogicalWriteBytesFields(t *testing.T) {
+	sizes := &datapb.FieldLogicalSizes{
+		Version:  storage.FieldLogicalSizeVersion,
+		RowCount: 10,
+		Fields: map[int64]*datapb.FieldLogicalSize{
+			0: {PayloadBytes: 80}, 1: {PayloadBytes: 80}, // system fields
+			100: {PayloadBytes: 80}, // PK
+			101: {PayloadBytes: 1280, ValidityBits: 10},
+			102: {PayloadBytes: 200}, // ten default-filled TEXT values
+			103: {PayloadBytes: 640}, // function output
+			104: {PayloadBytes: 20},  // empty $meta
+			106: {PayloadBytes: 300}, // struct subfield
+			107: {PayloadBytes: 900}, // struct function output
+		},
+	}
 	for _, tc := range []struct {
 		name                string
 		autoID, allowInsert bool
@@ -127,27 +121,17 @@ func TestComputeLogicalWriteBytesFields(t *testing.T) {
 		{"user PK", false, false, 1880},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := &Job{ImportJob: &datapb.ImportJob{Schema: testRichSchema(tc.autoID, tc.allowInsert)}}
-			require.Equal(t, LogicalWriteSnapshot{Bytes: tc.want}, ComputeLogicalWriteBytes(job, []*meta.SegmentInfo{segment}))
+			schema := testRichSchema(tc.autoID, tc.allowInsert)
+			total, ok := storage.SumLogicalWriteBytes(schema, sizes, 10)
+			require.True(t, ok)
+			require.Equal(t, tc.want, total)
 		})
 	}
-}
 
-func TestLogicalWriteGeneratedPK(t *testing.T) {
-	// An omitted AutoID PK is materialized by DataNode. The same schema
-	// rule applies whether or not the file contained the column.
-	schema := &schemapb.CollectionSchema{
-		Fields:     []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64}},
-		Properties: []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
-	}
-	job := &Job{ImportJob: &datapb.ImportJob{Schema: schema}}
-	sizes := map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 8}}
-	segments := []*meta.SegmentInfo{newV3SegmentWithLogicalSizes(1, commonpb.SegmentState_Flushed, 1, sizes)}
-	require.Equal(t, LogicalWriteSnapshot{Bytes: 8}, ComputeLogicalWriteBytes(job, segments))
-	delete(sizes, 100)
-	require.Equal(t, "missing_field", ComputeLogicalWriteBytes(job, segments).Reason)
-	schema.Properties = nil
-	require.Equal(t, LogicalWriteSnapshot{}, ComputeLogicalWriteBytes(job, segments))
+	// Missing required user field returns ok=false.
+	delete(sizes.Fields, 101)
+	_, ok := storage.SumLogicalWriteBytes(testRichSchema(false, false), sizes, 10)
+	require.False(t, ok)
 }
 
 func TestLogicalWriteFunctionOutputs(t *testing.T) {
@@ -168,78 +152,193 @@ func TestLogicalWriteFunctionOutputs(t *testing.T) {
 			{Type: schemapb.FunctionType_TextEmbedding, OutputFieldIds: []int64{104}},
 		},
 	}
-	sizes := map[int64]*datapb.FieldLogicalSize{
-		100: {PayloadBytes: 10}, 101: {PayloadBytes: 1024}, 102: {PayloadBytes: 50},
-		103: {PayloadBytes: 100}, 104: {PayloadBytes: 512}, 105: {PayloadBytes: 256},
+	sizes := &datapb.FieldLogicalSizes{
+		Version:  storage.FieldLogicalSizeVersion,
+		RowCount: 1,
+		Fields: map[int64]*datapb.FieldLogicalSize{
+			100: {PayloadBytes: 10}, 101: {PayloadBytes: 1024}, 102: {PayloadBytes: 50},
+			103: {PayloadBytes: 100}, 104: {PayloadBytes: 512}, 105: {PayloadBytes: 256},
+		},
 	}
-	segments := []*meta.SegmentInfo{newV3SegmentWithLogicalSizes(1, commonpb.SegmentState_Flushed, 1, sizes)}
-	job := &Job{ImportJob: &datapb.ImportJob{Schema: schema}}
-	require.Equal(t, LogicalWriteSnapshot{Bytes: 10}, ComputeLogicalWriteBytes(job, segments))
-	schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAllowInsertNonBM25FunctionOutputs, Value: "false"}}
-	require.Equal(t, LogicalWriteSnapshot{Bytes: 10}, ComputeLogicalWriteBytes(job, segments))
-	schema.Properties[0].Value = "true"
-	require.Equal(t, []int64{100, 101, 104, 105}, logicalWriteAllowedFieldIDs(schema))
-	require.Equal(t, LogicalWriteSnapshot{Bytes: 1802}, ComputeLogicalWriteBytes(job, segments))
-	delete(sizes, 102)
-	delete(sizes, 103)
-	require.Equal(t, LogicalWriteSnapshot{Bytes: 1802}, ComputeLogicalWriteBytes(job, segments))
-	delete(sizes, 105)
-	require.Equal(t, LogicalWriteSnapshot{
-		Reason: "missing_field", segmentID: 1, storageVersion: storage.StorageV3, fieldID: 105,
-	}, ComputeLogicalWriteBytes(job, segments))
+
+	total, ok := storage.SumLogicalWriteBytes(schema, sizes, 1)
+	require.True(t, ok)
+	require.EqualValues(t, 10, total)
+
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAllowInsertNonBM25FunctionOutputs, Value: "true"}}
+	require.Equal(t, []int64{100, 101, 104, 105}, storage.LogicalWriteAllowedFieldIDs(schema))
+	total, ok = storage.SumLogicalWriteBytes(schema, sizes, 1)
+	require.True(t, ok)
+	require.EqualValues(t, 1802, total)
+
+	delete(sizes.Fields, 102)
+	delete(sizes.Fields, 103)
+	total, ok = storage.SumLogicalWriteBytes(schema, sizes, 1)
+	require.True(t, ok)
+	require.EqualValues(t, 1802, total)
+
+	delete(sizes.Fields, 105)
+	_, ok = storage.SumLogicalWriteBytes(schema, sizes, 1)
+	require.False(t, ok)
 }
 
-func TestLogicalWriteNilSchema(t *testing.T) {
-	require.Empty(t, logicalWriteAllowedFieldIDs(nil))
-	job := &Job{ImportJob: &datapb.ImportJob{}}
-	segments := []*meta.SegmentInfo{newV3SegmentWithLogicalSizes(1, commonpb.SegmentState_Flushed, 1, nil)}
-	require.Equal(t, LogicalWriteSnapshot{}, ComputeLogicalWriteBytes(job, segments))
-}
-
-func TestComputeLogicalWriteBytesFallbacks(t *testing.T) {
+func TestLogicalWriteSaturationOverflow(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, DataType: schemapb.DataType_Int64},
 		{FieldID: 101, DataType: schemapb.DataType_Text},
 	}}
-	segment := func(id int64) *meta.SegmentInfo {
-		return newV3SegmentWithLogicalSizes(id, commonpb.SegmentState_Flushed, 1, map[int64]*datapb.FieldLogicalSize{
-			100: {PayloadBytes: 8}, 101: {},
-		})
+	// Single uint64 PayloadBytes exceeding math.MaxInt64 saturates cleanly.
+	sizes := &datapb.FieldLogicalSizes{
+		Version:  storage.FieldLogicalSizeVersion,
+		RowCount: 1,
+		Fields: map[int64]*datapb.FieldLogicalSize{
+			100: {PayloadBytes: 8},
+			101: {PayloadBytes: math.MaxUint64},
+		},
 	}
-	first, zero := segment(1), segment(6)
-	zero.Stats.FieldLogicalSizes.Fields[100].PayloadBytes = 0
-	v2, missing, partial, stale := segment(2), segment(3), segment(4), segment(5)
-	v2.StorageVersion = storage.StorageV2
-	missing.Stats = nil
-	delete(partial.Stats.FieldLogicalSizes.Fields, 101)
-	stale.FieldLogicalSizesManifest = ""
+	total, ok := storage.SumLogicalWriteBytes(schema, sizes, 1)
+	require.True(t, ok)
+	require.Equal(t, int64(math.MaxInt64), total)
+
+	// Multi-task int64 accumulation saturates at math.MaxInt64 without wrapping negative.
+	t1 := &Task{}
+	t1.Task.Store(&datapb.ImportTaskV2{TaskID: 1, State: datapb.ImportTaskStateV2_Completed, LogicalWriteBytes: proto.Int64(math.MaxInt64 - 10)})
+	t2 := &Task{}
+	t2.Task.Store(&datapb.ImportTaskV2{TaskID: 2, State: datapb.ImportTaskStateV2_Completed, LogicalWriteBytes: proto.Int64(100)})
+	job := &Job{ImportJob: &datapb.ImportJob{Schema: schema}}
+	require.Equal(t, LogicalWriteSnapshot{Bytes: math.MaxInt64}, ComputeLogicalWriteBytes(job, []ImportTask{t1, t2}))
+}
+
+func TestLogicalWriteNilSchema(t *testing.T) {
+	require.Empty(t, storage.LogicalWriteAllowedFieldIDs(nil))
+	job := &Job{ImportJob: &datapb.ImportJob{}}
+	task := &Task{}
+	task.Task.Store(&datapb.ImportTaskV2{TaskID: 1, State: datapb.ImportTaskStateV2_Completed})
+	require.Equal(t, LogicalWriteSnapshot{}, ComputeLogicalWriteBytes(job, []ImportTask{task}))
+}
+
+func TestExtractSegmentAndTaskLogicalWriteBytes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64},
+	}}
+	job := &Job{ImportJob: &datapb.ImportJob{Schema: schema}}
+	manifest := packed.MarshalManifestPath("files/insert_log/100/1/1", 1)
+
+	// Zero-row segment yields explicit 0 even with empty manifest and nil bytes.
+	got := extractSegmentLogicalWriteBytes(job, 0, "", nil)
+	require.NotNil(t, got)
+	require.Zero(t, *got)
+
+	// Explicit 0 bytes on non-empty V3 segment.
+	got = extractSegmentLogicalWriteBytes(job, 5, manifest, proto.Int64(0))
+	require.NotNil(t, got)
+	require.Zero(t, *got)
+
+	// Positive bytes on V3 segment.
+	got = extractSegmentLogicalWriteBytes(job, 5, manifest, proto.Int64(40))
+	require.NotNil(t, got)
+	require.EqualValues(t, 40, *got)
+
+	// Missing manifest, missing bytes, or negative bytes fail open to nil.
+	require.Nil(t, extractSegmentLogicalWriteBytes(job, 5, "", proto.Int64(40)))
+	require.Nil(t, extractSegmentLogicalWriteBytes(job, 5, manifest, nil))
+	require.Nil(t, extractSegmentLogicalWriteBytes(job, 5, manifest, proto.Int64(-1)))
+
+	// V2 and V3 multi-segment aggregation and saturation.
+	v2Total := extractImportV2TaskLogicalWriteBytes(job, []*datapb.ImportSegmentInfo{
+		{SegmentID: 1, ImportedRows: 0},
+		{SegmentID: 2, ImportedRows: 5, ManifestPath: manifest, LogicalWriteBytes: proto.Int64(math.MaxInt64 - 5)},
+		{SegmentID: 3, ImportedRows: 5, ManifestPath: manifest, LogicalWriteBytes: proto.Int64(100)},
+	})
+	require.NotNil(t, v2Total)
+	require.Equal(t, int64(math.MaxInt64), *v2Total)
+	require.Nil(t, extractImportV2TaskLogicalWriteBytes(job, []*datapb.ImportSegmentInfo{
+		{SegmentID: 2, ImportedRows: 5, ManifestPath: manifest, LogicalWriteBytes: proto.Int64(40)},
+		{SegmentID: 3, ImportedRows: 5, ManifestPath: manifest, LogicalWriteBytes: nil},
+	}))
+
+	v3Total := extractImportV3TaskLogicalWriteBytes(job, []*datapb.ImportTaskV3Result{
+		{Rows: 0},
+		{Rows: 5, ManifestPath: manifest, LogicalWriteBytes: proto.Int64(64)},
+	})
+	require.NotNil(t, v3Total)
+	require.EqualValues(t, 64, *v3Total)
+	require.Nil(t, extractImportV3TaskLogicalWriteBytes(job, []*datapb.ImportTaskV3Result{
+		{Rows: 5, ManifestPath: manifest, LogicalWriteBytes: proto.Int64(-5)},
+	}))
+}
+
+func TestComputeLogicalWriteBytes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64},
+	}}
+	v2Task := func(id int64, bytes *int64) ImportTask {
+		task := &Task{}
+		task.Task.Store(&datapb.ImportTaskV2{
+			TaskID:            id,
+			State:             datapb.ImportTaskStateV2_Completed,
+			SegmentIDs:        []int64{id * 10, id*10 + 1},
+			LogicalWriteBytes: bytes,
+		})
+		return task
+	}
+	v3Task := func(id int64, bytes *int64) ImportTask {
+		return NewImportTaskV3(&datapb.ImportTaskV3{
+			TaskId:            id,
+			State:             datapb.ImportTaskStateV2_Completed,
+			SegmentId:         id * 10,
+			LogicalWriteBytes: bytes,
+		}, nil, nil, nil)
+	}
+
+	first := v2Task(1, proto.Int64(8))
+	second := v3Task(2, proto.Int64(12))
+	zero := v2Task(3, proto.Int64(0))
+	missing := v2Task(4, nil)
+
 	for _, tc := range []struct {
-		name     string
-		option   string
-		segments []*meta.SegmentInfo
-		want     int64
-		reason   string
+		name      string
+		option    string
+		tasks     []ImportTask
+		want      int64
+		reason    string
+		wantSegID int64
 	}{
-		{"empty", "", nil, 0, ""},
-		{"known zero total", "", []*meta.SegmentInfo{zero}, 0, ""},
-		{"known zero TEXT", "", []*meta.SegmentInfo{first}, 8, ""},
-		{"backup", importutilv2.BackupFlag, []*meta.SegmentInfo{first, missing}, 0, ""},
-		{"L0", importutilv2.L0Import, []*meta.SegmentInfo{first, missing}, 0, ""},
-		{"StorageV2 even with stats", "", []*meta.SegmentInfo{first, v2}, 0, "missing_stats"},
-		{"missing stats", "", []*meta.SegmentInfo{first, missing}, 0, "missing_stats"},
-		{"missing TEXT after known field", "", []*meta.SegmentInfo{first, partial}, 0, "missing_field"},
-		{"unbound stats", "", []*meta.SegmentInfo{first, stale}, 0, "missing_stats"},
+		{"empty", "", nil, 0, "", 0},
+		{"known zero total distinguished from unset", "", []ImportTask{zero}, 0, "", 0},
+		{"multi-task sum", "", []ImportTask{first, second, zero}, 20, "", 0},
+		{"backup exempt", importutilv2.BackupFlag, []ImportTask{first, missing}, 0, "", 0},
+		{"L0 exempt", importutilv2.L0Import, []ImportTask{first, missing}, 0, "", 0},
+		{"missing task scalar", "", []ImportTask{first, missing}, 0, missingStats, 40},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := &Job{ImportJob: &datapb.ImportJob{Schema: schema}}
 			if tc.option != "" {
 				job.Options = []*commonpb.KeyValuePair{{Key: tc.option, Value: "true"}}
 			}
-			snapshot := ComputeLogicalWriteBytes(job, tc.segments)
+			snapshot := ComputeLogicalWriteBytes(job, tc.tasks)
 			require.Equal(t, tc.want, snapshot.Bytes)
 			require.Equal(t, tc.reason, snapshot.Reason)
+			require.Equal(t, tc.wantSegID, snapshot.segmentID)
 		})
 	}
+}
+
+func TestTaskRetryClearsLogicalWriteBytes(t *testing.T) {
+	v2 := &Task{}
+	v2.Task.Store(&datapb.ImportTaskV2{TaskID: 1, State: datapb.ImportTaskStateV2_Completed, LogicalWriteBytes: proto.Int64(128)})
+	UpdateState(datapb.ImportTaskStateV2_Pending)(v2)
+	UpdateLogicalWriteBytes(nil)(v2)
+	_, ok := v2.getLogicalWriteBytes()
+	require.False(t, ok)
+	require.Nil(t, v2.Task.Load().LogicalWriteBytes)
+
+	v3 := NewImportTaskV3(&datapb.ImportTaskV3{TaskId: 2, State: datapb.ImportTaskStateV2_Completed, LogicalWriteBytes: proto.Int64(256)}, nil, nil, nil)
+	UpdateState(datapb.ImportTaskStateV2_Pending)(v3)
+	UpdateLogicalWriteBytes(nil)(v3)
+	_, ok = v3.getLogicalWriteBytes()
+	require.False(t, ok)
+	require.Nil(t, v3.task.Load().LogicalWriteBytes)
 }
 
 type importMeteringCatalog struct {
@@ -292,39 +391,51 @@ func TestImportingPersistsLogicalWriteBytes(t *testing.T) {
 			ctx := t.Context()
 			job, mt, catalog, imports := newImportMeteringJob(t, tc.version, "")
 			for _, id := range []int64{10, 20, 30} {
-				mt.Segments.SetSegment(id, newV3SegmentWithLogicalSizes(id, commonpb.SegmentState_Flushed, id,
-					map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: uint64(id * 8)}}))
+				mt.Segments.SetSegment(id, newV3Segment(id, commonpb.SegmentState_Flushed, id))
 			}
-			mt.Segments.SetSegment(40, newV3SegmentWithLogicalSizes(40, commonpb.SegmentState_Dropped, 10, nil))
-			mt.Segments.SetSegment(50, newV3SegmentWithLogicalSizes(50, commonpb.SegmentState_Flushed, 0, nil))
-			addV2 := func(id, segment int64, source datapb.ImportTaskSourceV2) {
+			mt.Segments.SetSegment(50, newV3Segment(50, commonpb.SegmentState_Flushed, 0))
+
+			addV2 := func(id, segment int64, source datapb.ImportTaskSourceV2, logicalBytes *int64) {
 				task := &Task{}
 				task.Task.Store(&datapb.ImportTaskV2{
-					JobID: 1, TaskID: id, CollectionID: 100, Source: source, State: datapb.ImportTaskStateV2_Completed,
-					SegmentIDs: []int64{segment}, SortedSegmentIDs: []int64{99},
+					JobID: 1, TaskID: id, CollectionID: 100, Source: source,
+					State:             datapb.ImportTaskStateV2_Completed,
+					SegmentIDs:        []int64{segment},
+					SortedSegmentIDs:  []int64{99},
+					LogicalWriteBytes: logicalBytes,
 				})
 				require.NoError(t, imports.AddTask(ctx, task))
 			}
-			addV3 := func(id, segment int64) {
+			addV3 := func(id, segment int64, logicalBytes *int64) {
 				require.NoError(t, imports.AddTask(ctx, NewImportTaskV3(&datapb.ImportTaskV3{
-					JobId: 1, TaskId: id, CollectionId: 100, State: datapb.ImportTaskStateV2_Completed, SegmentId: segment,
+					JobId: 1, TaskId: id, CollectionId: 100,
+					State:             datapb.ImportTaskStateV2_Completed,
+					SegmentId:         segment,
+					LogicalWriteBytes: logicalBytes,
 				}, imports, mt, nil)))
 			}
 			v3 := tc.version == internalpb.ImportVersion_ImportVersionV3
-			for i, segment := range []int64{10, 10, 20, 40, 50, 99} {
+			// Task 1: 80 B, Task 2: 160 B, Task 3: 0 B (empty segment) -> total 240 B.
+			for i, entry := range []struct{ seg, bytes int64 }{{10, 80}, {20, 160}, {50, 0}} {
 				if v3 {
-					addV3(int64(i+1), segment)
+					addV3(int64(i+1), entry.seg, proto.Int64(entry.bytes))
 				} else {
-					addV2(int64(i+1), segment, datapb.ImportTaskSourceV2_Request)
+					addV2(int64(i+1), entry.seg, datapb.ImportTaskSourceV2_Request, proto.Int64(entry.bytes))
 				}
 			}
-			// An unrelated task type and a non-request V2 task must not add segment 30.
+			// Unrelated task types / non-request V2 tasks must not contribute.
 			if v3 {
-				addV2(7, 30, datapb.ImportTaskSourceV2_Request)
+				addV2(7, 30, datapb.ImportTaskSourceV2_Request, proto.Int64(240))
 			} else {
-				addV3(7, 30)
-				addV2(8, 30, datapb.ImportTaskSourceV2_L0Compaction)
+				addV3(7, 30, proto.Int64(240))
+				addV2(8, 30, datapb.ImportTaskSourceV2_L0Compaction, proto.Int64(240))
 			}
+
+			// Reload ImportMeta to verify per-task scalar LogicalWriteBytes survives restart.
+			imports, err := NewImportMeta(ctx, catalog, nil, mt)
+			require.NoError(t, err)
+			job = imports.GetJob(ctx, 1).(*Job)
+
 			checker := &Checker{Ctx: ctx, Meta: mt, ImportMeta: imports}
 			checkerV3 := &importCheckerV3{ctx: ctx, meta: mt, importMeta: imports}
 			tick := func() {
@@ -342,20 +453,22 @@ func TestImportingPersistsLogicalWriteBytes(t *testing.T) {
 				require.Equal(t, state, got.GetState())
 				require.Equal(t, bytes, got.GetLogicalWriteBytes())
 			}
+
 			require.NoError(t, imports.UpdateTask(ctx, 1, UpdateState(datapb.ImportTaskStateV2_InProgress)))
 			catalog.jobWrites = 0
 			tick()
 			require.Zero(t, catalog.jobWrites)
+
 			require.NoError(t, imports.UpdateTask(ctx, 1, UpdateState(datapb.ImportTaskStateV2_Completed)))
 			catalog.fail = true
 			tick()
 			checkSaved(internalpb.ImportJobState_Importing, 0)
 			if v3 {
-				// Segment schema updates must precede the job transition and survive its retry.
 				require.Equal(t, job.GetSchema().GetVersion(), mt.GetSegment(ctx, 10).GetSchemaVersion())
 				require.Equal(t, job.GetSchema().GetVersion(), mt.GetSegment(ctx, 20).GetSchemaVersion())
 			}
 			require.Equal(t, 1, catalog.jobWrites)
+
 			catalog.fail = false
 			tick()
 			require.Equal(t, 2, catalog.jobWrites)
@@ -371,31 +484,29 @@ func TestLogicalWriteFallbackAfterPersistence(t *testing.T) {
 	for _, version := range []internalpb.ImportVersion{internalpb.ImportVersion_ImportVersionV2, internalpb.ImportVersion_ImportVersionV3} {
 		for _, tc := range []struct {
 			name   string
-			fields map[int64]*datapb.FieldLogicalSize
+			bytes  *int64
 			option string
 			reason string
 			want   int64
 		}{
-			{"missing stats", nil, "", "missing_stats", 0},
-			{"missing field", map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 8}}, "", "missing_field", 0},
-			{"known zero", map[int64]*datapb.FieldLogicalSize{100: {}}, "", "", 0},
-			{"complete", map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 8}}, "", "", 8},
+			{"missing stats", nil, "", missingStats, 0},
+			{"known zero", proto.Int64(0), "", "", 0},
+			{"complete", proto.Int64(8), "", "", 8},
 			{"backup", nil, importutilv2.BackupFlag, "", 0},
 			{"L0", nil, importutilv2.L0Import, "", 0},
 		} {
 			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
 				ctx := t.Context()
 				job, mt, catalog, imports := newImportMeteringJob(t, version, tc.option)
-				segment := newV3SegmentWithLogicalSizes(10, commonpb.SegmentState_Flushed, 1, tc.fields)
-				if tc.fields == nil {
-					segment.Stats = nil
-				}
-				mt.Segments.SetSegment(10, segment)
+				mt.Segments.SetSegment(10, newV3Segment(10, commonpb.SegmentState_Flushed, 1))
 				tick := func() { (&Checker{Ctx: ctx, Meta: mt, ImportMeta: imports}).CheckImportingJob(job) }
 				next := internalpb.ImportJobState_Sorting
 				if isV3Job(job) {
 					require.NoError(t, imports.AddTask(ctx, NewImportTaskV3(&datapb.ImportTaskV3{
-						JobId: 1, TaskId: 1, CollectionId: 100, State: datapb.ImportTaskStateV2_Completed, SegmentId: 10,
+						JobId: 1, TaskId: 1, CollectionId: 100,
+						State:             datapb.ImportTaskStateV2_Completed,
+						SegmentId:         10,
+						LogicalWriteBytes: tc.bytes,
 					}, imports, mt, nil)))
 					checker := &importCheckerV3{ctx: ctx, meta: mt, importMeta: imports}
 					tick = func() { checker.checkJob(job) }
@@ -403,26 +514,28 @@ func TestLogicalWriteFallbackAfterPersistence(t *testing.T) {
 				} else {
 					task := &Task{}
 					task.Task.Store(&datapb.ImportTaskV2{
-						JobID: 1, TaskID: 1, CollectionID: 100, State: datapb.ImportTaskStateV2_Completed, SegmentIDs: []int64{10},
+						JobID: 1, TaskID: 1, CollectionID: 100,
+						State:             datapb.ImportTaskStateV2_Completed,
+						SegmentIDs:        []int64{10},
+						LogicalWriteBytes: tc.bytes,
 					})
 					require.NoError(t, imports.AddTask(ctx, task))
 				}
 
 				sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-				counter := func(reason string) float64 {
+				counter := func() float64 {
 					return testutil.ToFloat64(metrics.ImportLogicalWriteBytesFallbacks.With(prometheus.Labels{
-						"reason": reason, "job_version": version.String(),
+						"reason": missingStats, "job_version": version.String(),
 					}))
 				}
-				before := map[string]float64{"missing_stats": counter("missing_stats"), "missing_field": counter("missing_field")}
+				before := counter()
 				check := func(persisted bool) {
 					t.Helper()
-					for reason, value := range before {
-						if persisted && reason == tc.reason {
-							value++
-						}
-						require.Equal(t, value, counter(reason), reason)
+					wantCount := before
+					if persisted && tc.reason != "" {
+						wantCount++
 					}
+					require.Equal(t, wantCount, counter())
 					logs := sink.String()
 					const warning = "import logical size unavailable"
 					if !persisted || tc.reason == "" {
@@ -432,58 +545,27 @@ func TestLogicalWriteFallbackAfterPersistence(t *testing.T) {
 					require.Equal(t, 1, strings.Count(logs, warning))
 					require.Contains(t, logs, "reason="+tc.reason)
 					require.Contains(t, logs, "segmentID=10")
-					if tc.reason == "missing_field" {
-						require.Contains(t, logs, "fieldID=100")
-					}
 				}
 
 				catalog.fail = true
 				tick()
 				require.Equal(t, internalpb.ImportJobState_Importing, imports.GetJob(ctx, 1).GetState())
 				check(false)
+
 				catalog.fail = false
 				tick()
 				require.Equal(t, next, imports.GetJob(ctx, 1).GetState())
 				require.Equal(t, tc.want, imports.GetJob(ctx, 1).GetLogicalWriteBytes())
 				check(true)
-				// Even a stale Importing tick cannot re-report the transition.
+
+				// Stale repeat tick and terminal transition cannot double-count.
 				tick()
 				check(true)
 				require.NoError(t, imports.UpdateJob(ctx, 1, UpdateJobState(internalpb.ImportJobState_Failed)))
-				tick() // UpdateJob returns nil without applying the actions.
+				tick()
 				require.Equal(t, internalpb.ImportJobState_Failed, imports.GetJob(ctx, 1).GetState())
 				check(true)
 			})
 		}
-	}
-}
-
-func TestLegacyCompletionPreservesLogicalWriteBytes(t *testing.T) {
-	ctx := t.Context()
-	for _, version := range []internalpb.ImportVersion{internalpb.ImportVersion_ImportVersionV2, internalpb.ImportVersion_ImportVersionV3} {
-		t.Run(version.String(), func(t *testing.T) {
-			catalog := &datacoordkv.Catalog{MetaKv: meta.NewMetaMemoryKV()}
-			imports, err := NewImportMeta(ctx, catalog, nil, nil)
-			require.NoError(t, err)
-			for id, bytes := range []int64{0, 1234} {
-				// Jobs upgraded after Importing lack a snapshot. Completion must
-				// preserve either value without accessing any segment metadata.
-				job := NewJob(&datapb.ImportJob{
-					JobID: int64(id + 1), CollectionID: 100, Version: version,
-					State: internalpb.ImportJobState_Committing, LogicalWriteBytes: bytes,
-				})
-				require.NoError(t, imports.AddJob(ctx, job))
-				if isV3Job(job) {
-					checker := &importCheckerV3{ctx: ctx, importMeta: imports}
-					require.NoError(t, committingHandler{}.Handle(newImportV3JobContext(checker, job)))
-				} else {
-					checker := &Checker{Ctx: ctx, ImportMeta: imports}
-					checker.CheckCommittingJob(job)
-				}
-				got := imports.GetJob(ctx, job.GetJobID())
-				require.Equal(t, internalpb.ImportJobState_Completed, got.GetState())
-				require.Equal(t, bytes, got.GetLogicalWriteBytes())
-			}
-		})
 	}
 }

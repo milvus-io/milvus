@@ -46,8 +46,8 @@ func (e *doubleScoreExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 func (e *doubleScoreExpr) IsRunnable(stage string) bool { return true }
-func (e *doubleScoreExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	input := inputs[0]
+func (e *doubleScoreExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	input := inputs[0].Column()
 	chunks := make([]arrow.Array, len(input.Chunks()))
 	for i, chunk := range input.Chunks() {
 		f32 := chunk.(*array.Float32)
@@ -70,7 +70,7 @@ func (e *doubleScoreExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunke
 }
 
 type captureInputsExpr struct {
-	inputs []*arrow.Chunked
+	inputs []types.ExprInput
 }
 
 func (e *captureInputsExpr) Name() string { return "capture_inputs" }
@@ -78,8 +78,8 @@ func (e *captureInputsExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 func (e *captureInputsExpr) IsRunnable(stage string) bool { return true }
-func (e *captureInputsExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	e.inputs = append([]*arrow.Chunked(nil), inputs...)
+func (e *captureInputsExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	e.inputs = append([]types.ExprInput(nil), inputs...)
 	return (&doubleScoreExpr{}).Execute(ctx, inputs[:1])
 }
 
@@ -91,7 +91,7 @@ func (e *errorExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 func (e *errorExpr) IsRunnable(stage string) bool { return true }
-func (e *errorExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *errorExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	return nil, fmt.Errorf("intentional error")
 }
 
@@ -103,7 +103,7 @@ func (e *wrongOutputCountExpr) OutputDataTypes() []arrow.DataType {
 	return nil // dynamic output types
 }
 func (e *wrongOutputCountExpr) IsRunnable(stage string) bool { return true }
-func (e *wrongOutputCountExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *wrongOutputCountExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	// Return 2 outputs
 	b1 := array.NewFloat32Builder(ctx.Pool())
 	b1.Append(1.0)
@@ -129,7 +129,7 @@ type dynamicFloat64OutputExpr struct{}
 func (e *dynamicFloat64OutputExpr) Name() string                      { return "dynamic_float64" }
 func (e *dynamicFloat64OutputExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (e *dynamicFloat64OutputExpr) IsRunnable(stage string) bool      { return true }
-func (e *dynamicFloat64OutputExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *dynamicFloat64OutputExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	b := array.NewFloat64Builder(ctx.Pool())
 	b.Append(1.5)
 	arr := b.NewArray()
@@ -145,7 +145,7 @@ type dynamicInt64OutputExpr struct{}
 func (e *dynamicInt64OutputExpr) Name() string                      { return "dynamic_int64" }
 func (e *dynamicInt64OutputExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (e *dynamicInt64OutputExpr) IsRunnable(stage string) bool      { return true }
-func (e *dynamicInt64OutputExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *dynamicInt64OutputExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	b := array.NewInt64Builder(ctx.Pool())
 	b.Append(16777217)
 	arr := b.NewArray()
@@ -161,7 +161,7 @@ type dynamicStringOutputExpr struct{}
 func (e *dynamicStringOutputExpr) Name() string                      { return "dynamic_string" }
 func (e *dynamicStringOutputExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (e *dynamicStringOutputExpr) IsRunnable(stage string) bool      { return true }
-func (e *dynamicStringOutputExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *dynamicStringOutputExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	b := array.NewStringBuilder(ctx.Pool())
 	b.Append("not a score")
 	arr := b.NewArray()
@@ -184,7 +184,7 @@ type dynamicFloatingOutputExpr struct {
 func (e *dynamicFloatingOutputExpr) Name() string                      { return "dynamic_floating" }
 func (e *dynamicFloatingOutputExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (e *dynamicFloatingOutputExpr) IsRunnable(stage string) bool      { return true }
-func (e *dynamicFloatingOutputExpr) Execute(ctx *types.FuncContext, _ []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *dynamicFloatingOutputExpr) Execute(ctx *types.FuncContext, _ []types.ExprInput) ([]*arrow.Chunked, error) {
 	chunks := make([]arrow.Array, 0, 2)
 	for _, values := range [][]float64{{1}, {2, e.value}} {
 		builder := array.NewBuilder(ctx.Pool(), e.dataType)
@@ -209,7 +209,7 @@ func (e *dynamicFloatingOutputExpr) Execute(ctx *types.FuncContext, _ []*arrow.C
 func (e *dynamicNullableOutputExpr) Name() string                      { return "dynamic_nullable" }
 func (e *dynamicNullableOutputExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (e *dynamicNullableOutputExpr) IsRunnable(stage string) bool      { return true }
-func (e *dynamicNullableOutputExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *dynamicNullableOutputExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	var output arrow.Array
 	switch e.dataType {
 	case arrow.FLOAT32:
@@ -387,9 +387,9 @@ func (s *MapOpTestSuite) TestMapOpExecutePreservesDuplicateInputPositions() {
 	defer result.Release()
 
 	s.Require().Len(fn.inputs, 3)
-	s.Same(df.Column(types.ScoreFieldName), fn.inputs[0])
-	s.Same(df.Column(types.ScoreFieldName), fn.inputs[1])
-	s.Same(df.Column(types.IDFieldName), fn.inputs[2])
+	s.Same(df.Column(types.ScoreFieldName), fn.inputs[0].Column())
+	s.Same(df.Column(types.ScoreFieldName), fn.inputs[1].Column())
+	s.Same(df.Column(types.IDFieldName), fn.inputs[2].Column())
 }
 
 func (s *MapOpTestSuite) TestMapOpExecuteColumnNotFound() {
@@ -740,4 +740,70 @@ func (s *MapOpTestSuite) TestMapOpReleasesPartialOutputsOnFunctionError() {
 	s.Nil(result)
 	s.ErrorIs(err, merr.ErrServiceUnavailable)
 	// TearDownTest checks that the partial output has been released.
+}
+
+func (s *MapOpTestSuite) TestReadExprInputs() {
+	df := s.createTestDF(
+		[]int64{1, 2, 3},
+		[]float32{1.0, 2.0, 3.0},
+		[]int64{2, 1},
+	)
+	defer df.Release()
+
+	allocBefore := s.pool.CurrentAlloc()
+	op := &BaseOp{inputs: []string{types.IDFieldName, types.ScoreFieldName}}
+
+	intLit := &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 42}}
+	doubleLit := &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_DoubleValue{DoubleValue: 1.5}}
+	stringLit := &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_StringValue{StringValue: "hi"}}
+
+	exprArgs := []*schemapb.FunctionChainExprArg{
+		{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: intLit}},
+		{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: types.ScoreFieldName}}},
+		{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: doubleLit}},
+		{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: stringLit}},
+	}
+	op.setExprArgs(exprArgs, nil)
+	inputs, err := op.ReadExprInputs("test_op", df)
+	s.Require().NoError(err)
+	s.Require().Len(inputs, 4)
+	s.True(inputs[0].IsScalar())
+	s.Same(intLit, inputs[0].Scalar())
+	s.False(inputs[1].IsScalar())
+	s.Same(df.Column(types.ScoreFieldName), inputs[1].Column())
+	s.True(inputs[2].IsScalar())
+	s.Same(doubleLit, inputs[2].Scalar())
+	s.True(inputs[3].IsScalar())
+	s.Same(stringLit, inputs[3].Scalar())
+	s.Equal(allocBefore, s.pool.CurrentAlloc(), "ReadExprInputs must not allocate Arrow buffers")
+
+	for _, bad := range []*schemapb.FunctionParamValue{
+		nil,
+		{},
+		{Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}},
+		{Value: &schemapb.FunctionParamValue_BytesValue{BytesValue: []byte{1, 2}}},
+		{Value: &schemapb.FunctionParamValue_ArrayValue{ArrayValue: &schemapb.FunctionParamArray{}}},
+		{Value: &schemapb.FunctionParamValue_ObjectValue{ObjectValue: &schemapb.FunctionParamObject{}}},
+	} {
+		op.exprArgs = []*schemapb.FunctionChainExprArg{
+			{Arg: &schemapb.FunctionChainExprArg_Literal{Literal: bad}},
+		}
+		got, err := op.ReadExprInputs("test_op", df)
+		s.Nil(got)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+	}
+
+	op.exprArgs = []*schemapb.FunctionChainExprArg{{}}
+	got, err := op.ReadExprInputs("test_op", df)
+	s.Nil(got)
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.ErrorContains(err, "unset")
+
+	op.exprArgs = []*schemapb.FunctionChainExprArg{
+		{Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: "missing"}}},
+	}
+	got, err = op.ReadExprInputs("test_op", df)
+	s.Nil(got)
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "missing")
 }

@@ -426,7 +426,7 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 		retained[id] = owner.Clone()
 		m.Accept(owner, nil)
 		m.ackTaskMu.Lock()
-		task = m.ackTasks[i]
+		task = m.allList.back
 		m.ackTaskMu.Unlock()
 	}
 	done := make(chan struct{})

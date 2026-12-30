@@ -9,7 +9,7 @@
 # is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 # or implied. See the License for the specific language governing permissions and limitations under the License.
 
-FROM ghcr.io/astral-sh/uv:0.12.24 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17 AS uv
 
 FROM ubuntu:focal-20240530
 
@@ -20,7 +20,6 @@ ARG MILVUS_TSAN_OPTIONS=halt_on_error=1:exitcode=66
 ARG MILVUS_JEMALLOC_LIB=/milvus/lib/libjemalloc.so
 ARG MILVUS_RUNTIME_USER=milvus:milvus
 
-COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
@@ -38,6 +37,8 @@ RUN apt-get update && \
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
+# Removed after the last install below. The runtime does not need uv.
+COPY --from=uv /uv /usr/local/bin/uv
 RUN uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
     rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \
@@ -58,7 +59,7 @@ COPY --chown=milvus:milvus --chmod=774 ./lib/ /milvus/lib/
 
 RUN uv --no-cache pip install --python python3.12 --system --break-system-packages \
         /milvus/lib/pyudf/milvus_pyudf_runtime-*.whl && \
-    rm -rf /milvus/lib/pyudf
+    rm -rf /milvus/lib/pyudf /usr/local/bin/uv
 
 ENV PATH=/milvus/bin:$PATH
 ENV LD_LIBRARY_PATH=/milvus/lib:$LD_LIBRARY_PATH:/usr/lib

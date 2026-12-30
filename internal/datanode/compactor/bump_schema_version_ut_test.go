@@ -925,12 +925,8 @@ func TestBumpUTLegacyCoordinatorGetsCompleteManifest(t *testing.T) {
 	}
 	expected := expectedBM25SparseRows(t, fix.targetSchema, fix.targetSchema.GetFunctions()[0], texts)
 	requireSparseRows(t, fix, seg.GetManifest(), 102, len(fix.rows), expected)
-	var payload uint64
-	for _, row := range expected {
-		payload += uint64(len(row))
-	}
-	require.Equal(t, []int64{102}, seg.GetFieldLogicalSizeUpdateIds())
-	require.Equal(t, map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: payload}}, seg.GetStats().GetFieldLogicalSizes().GetFields())
+	require.Empty(t, seg.GetFieldLogicalSizeUpdateIds())  //nolint:staticcheck
+	require.Nil(t, seg.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 	stats, err := packed.NewStatsResolver(seg.GetManifest(), fix.cfg).BM25StatsPaths()
 	require.NoError(t, err)
 	require.NotEmpty(t, stats[102])
@@ -1133,13 +1129,8 @@ func TestBumpUTAdditiveMixedColumns(t *testing.T) {
 	verifySegmentData(t, fix.cfg, manifest, readSchema, want)
 	verifyManifestFields(t, fix.cfg, manifest, []int64{nullID, defID, textID}, nil)
 	require.EqualValues(t, 3, seg.GetStats().GetInsertBinlogCount())
-	require.ElementsMatch(t, []int64{nullID, defID, textID}, seg.GetFieldLogicalSizeUpdateIds())
-	sizes := seg.GetStats().GetFieldLogicalSizes()
-	n := uint64(len(fix.rows))
-	require.EqualValues(t, n, sizes.GetRowCount())
-	require.Equal(t, map[int64]*datapb.FieldLogicalSize{
-		nullID: {ValidityBits: n}, defID: {PayloadBytes: 8 * n, ValidityBits: n}, textID: {ValidityBits: n},
-	}, sizes.GetFields())
+	require.Empty(t, seg.GetFieldLogicalSizeUpdateIds())  //nolint:staticcheck
+	require.Nil(t, seg.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 // [A4][S0] BM25 materialization: sparse output present for every row and the
@@ -2392,12 +2383,10 @@ func TestBumpUTFullRewriteTextLOBRewritesAcrossPartitionNamespaces(t *testing.T)
 
 	gotPayloads := readLOBPayloads(t, fix, segment.GetManifest(), textID)
 	require.Len(t, gotPayloads, rows)
-	var payloadBytes int
 	for i := 0; i < rows; i++ {
 		require.Equal(t, bumpFxLobText(i), gotPayloads[i])
-		payloadBytes += len(gotPayloads[i])
 	}
-	require.EqualValues(t, payloadBytes, segment.GetStats().GetFieldLogicalSizes().GetFields()[textID].GetPayloadBytes())
+	require.Nil(t, segment.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 	for _, lobFile := range mustManifestLobFiles(t, fix, segment.GetManifest()) {
 		if lobFile.FieldID == textID {
 			require.NotContains(t, lobFile.Path, "/files/insert_log/")
