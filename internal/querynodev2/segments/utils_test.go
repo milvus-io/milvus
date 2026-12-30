@@ -516,7 +516,7 @@ func TestRecordLoadedSegmentSizeV3ManifestAndStats(t *testing.T) {
 				Columns: []string{"100"},
 				Format:  "vortex",
 				Files: []packed.ColumnGroupFileEntry{
-					{Path: sharedFile, StartIndex: 0, EndIndex: 5, Properties: map[string]string{"file_size": "1200"}},
+					{Path: sharedFile, StartIndex: 0, EndIndex: 5, Properties: map[string]string{"file_size": "4800"}},
 					{Path: sharedFile, StartIndex: 5, EndIndex: 10, Properties: map[string]string{"file_size": "4800"}},
 				},
 			},
