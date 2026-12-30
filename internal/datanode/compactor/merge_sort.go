@@ -89,7 +89,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 			reader.Close()
 			return err
 		}
-		reader = newMaterializedRecordReader(reader, materializer)
+		reader = newMaterializedRecordReader(reader, materializer, writer.batchBytes)
 		segmentReaders[i] = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
 		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
 			storage.WithBufferSize(mergeBudget),

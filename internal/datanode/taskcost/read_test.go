@@ -69,6 +69,9 @@ func TestReadBatchMinimum(t *testing.T) {
 
 func TestWriteBufferBytes(t *testing.T) {
 	paramtable.Init()
+	require.EqualValues(t, 1<<30, NewBudget(8<<30).WriteBufferBytes(1))
+	require.EqualValues(t, 1<<30, NewTaskBudget(16<<30, 0).Writers(2, false).Share)
+	require.EqualValues(t, 512<<20, NewTaskBudget(16<<30, 0).WriteBufferBytes(8))
 	require.EqualValues(t, 64<<20, NewBudget(1<<30).WriteBufferBytes(8))
 	require.EqualValues(t, 16, NewBudget(100).WriteBufferBytes(3))
 	require.EqualValues(t, 1, NewBudget(1).WriteBufferBytes(3))

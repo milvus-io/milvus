@@ -22,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -35,15 +36,21 @@ import (
 // RowBatch shares a source batch across destinations without copying rows
 // until the destination has space. The source is immutable during routing.
 type RowBatch struct {
-	schema *schemapb.CollectionSchema
-	data   *storage.InsertData
-	fields []storage.FieldData
+	schema        *schemapb.CollectionSchema
+	data          *storage.InsertData
+	fields        []storage.FieldData
+	encodedArrays []*storage.ArrayFieldData
 }
 
 func NewRowBatch(schema *schemapb.CollectionSchema, data *storage.InsertData) *RowBatch {
 	b := &RowBatch{schema: schema, data: data}
 	for _, field := range data.Data {
 		b.fields = append(b.fields, field)
+	}
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		if arr, ok := data.Data[field.GetFieldID()].(*storage.ArrayFieldData); ok && !typeutil.IsNativeListArrayField(field) {
+			b.encodedArrays = append(b.encodedArrays, arr)
+		}
 	}
 	return b
 }
@@ -65,6 +72,12 @@ func (b *RowBatch) SelectWithSizes(rows []int, limit int64, visit func(int64)) (
 			if field.GetNullable() {
 				width++
 			}
+		}
+		// Legacy arrays become protobuf blobs. Negative small integers can
+		// expand to ten bytes. Bound the Arrow batch without changing the
+		// logical widths used for fragment boundaries.
+		for _, arr := range b.encodedArrays {
+			limit -= int64(max(0, proto.Size(arr.Data[row])+4-arr.GetRowSize(row)))
 		}
 		if i > 0 && size+width > limit {
 			return rows[:i], size

@@ -772,30 +772,20 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	defer output.Wait()
 	var readRows int64
 	var writtenRows int64
-	for {
-		record, err := records.Next()
-		if err != nil {
-			if err == sio.EOF {
-				break
-			}
-			return nil, err
-		}
+	batches := newMaterializedBatches(records.Next, materializer, uint64(writeBytes))
+	defer batches.release()
+	batches.selectRows = func(record storage.Record) (*recordSelection, error) {
 		readRows += int64(record.Len())
-
-		var selection *recordSelection
 		if preMaterializeFilter {
-			selection, err = selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
-			if err != nil {
-				return nil, err
-			}
-			if selection != nil && selection.Len() == 0 {
-				continue
-			}
+			return selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
 		}
-
-		// record stays owned by the reader (released on its next Next/Close);
-		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.WrapWithSelection(record, selection)
+		return nil, nil
+	}
+	for {
+		wrapped, err := batches.Next()
+		if err == sio.EOF {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -804,7 +794,6 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			if out != wrapped {
 				out.Release()
 			}
-			cleanupMaterializedRecord(wrapped)
 			return nil, err
 		}
 		if out != wrapped {
@@ -812,7 +801,6 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 
 		writtenRows += int64(wrapped.Len())
-		cleanupMaterializedRecord(wrapped)
 	}
 
 	if err := output.Wait(); err != nil {
@@ -1058,6 +1046,7 @@ func (l *bumpSchemaVersionWriterLease) Cleanup() {
 }
 
 type bumpSchemaVersionWriterResult struct {
+	batchBytes     uint64
 	writer         bumpSchemaVersionBatchWriter
 	columnGroups   []storagecommon.ColumnGroup
 	storageVersion int64
@@ -1131,6 +1120,7 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 
 	return &bumpSchemaVersionWriterResult{
 		writer:         writer,
+		batchBytes:     uint64(buffer),
 		columnGroups:   columnGroups,
 		storageVersion: segment.GetStorageVersion(),
 		basePath:       basePath,
@@ -1295,24 +1285,23 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	var output storage.RecordOutput
 	defer output.Wait()
 	var totalRows int64
-	for {
-		readStart := time.Now()
+	read := func() (storage.Record, error) {
+		start := time.Now()
 		record, err := records.Next()
-		if err != nil {
-			if err == sio.EOF {
-				readDuration += time.Since(readStart)
-				break
-			}
-			span.End()
-			return nil, err
+		readDuration += time.Since(start)
+		return record, err
+	}
+	batches := newMaterializedBatches(read, materializer, writerResult.batchBytes)
+	defer batches.release()
+	// A partial rewrite writes only the new fields.
+	batches.schema = outputSchema
+	for {
+		start, previousRead := time.Now(), readDuration
+		wrapped, err := batches.Next()
+		computeDuration += time.Since(start) - (readDuration - previousRead)
+		if err == sio.EOF {
+			break
 		}
-		readDuration += time.Since(readStart)
-
-		computeStart := time.Now()
-		// record stays owned by the reader (released on its next Next/Close);
-		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.Wrap(record)
-		computeDuration += time.Since(computeStart)
 		if err != nil {
 			span.End()
 			return nil, err
@@ -1322,7 +1311,6 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			outputFieldID := outputField.GetFieldID()
 			outputCol := wrapped.Column(outputFieldID)
 			if outputCol == nil {
-				cleanupMaterializedRecord(wrapped)
 				span.End()
 				if outputField.GetIsFunctionOutput() {
 					return nil, merr.WrapErrFunctionFailedMsg("function output field %d not found in materialized record", outputFieldID)
@@ -1333,7 +1321,6 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			if stats, ok := statsByField[outputFieldID]; ok {
 				bm25MemSize, err := appendBM25StatsFromArrowArray(stats, outputCol)
 				if err != nil {
-					cleanupMaterializedRecord(wrapped)
 					span.End()
 					return nil, err
 				}
@@ -1347,14 +1334,12 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 
 		writeStart := time.Now()
 		if err := output.Write(wrapped, writerResult.writer.Write); err != nil {
-			cleanupMaterializedRecord(wrapped)
 			span.End()
 			return nil, err
 		}
 		writeDuration += time.Since(writeStart)
 
 		totalRows += int64(wrapped.Len())
-		cleanupMaterializedRecord(wrapped)
 	}
 	writeStart := time.Now()
 	err = output.Wait()

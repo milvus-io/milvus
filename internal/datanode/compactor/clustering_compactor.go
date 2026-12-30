@@ -855,7 +855,7 @@ func (t *clusteringCompactionTask) openClusteringSegment(ctx context.Context, se
 		mlog.Warn(ctx, "new record materializer wrong", mlog.Err(err))
 		return nil, err
 	}
-	rr = newMaterializedRecordReader(rr, materializer)
+	rr = newMaterializedRecordReader(rr, materializer, uint64(t.budget.WriteBufferBytes(len(t.clusterBuffers))))
 	rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
 	return rr, nil
 }

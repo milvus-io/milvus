@@ -1207,3 +1207,41 @@ func TestSortColumnsTextStringAndEmptyChunks(t *testing.T) {
 	require.Equal(t, []string{"<NULL>", "twenty", "thirty"}, gotTxt)
 	require.Equal(t, []string{"a", "<NULL>", "c"}, gotStr)
 }
+
+func TestSortChunksBeforeGather(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "s", DataType: schemapb.DataType_VarChar},
+	}}
+	rec := mergeSortTestRec(t, map[FieldID][]int64{100: {3, 1, 4, 2}}, map[FieldID][]string{101: {"x", "abcdefgh", "y", "abcdefgh"}})
+	defer rec.Release()
+	var batches []int
+	var keys []int64
+	var values []string
+	writer := &MockRecordWriter{writefn: func(r Record) error {
+		batches = append(batches, r.Len())
+		for i := 0; i < r.Len(); i++ {
+			keys = append(keys, r.Column(100).(*array.Int64).Value(i))
+			values = append(values, strings.Clone(r.Column(101).(*array.String).Value(i)))
+		}
+		return nil
+	}}
+	var chunks []int
+	_, _, err := Sort(26, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, nil, []int64{100}, func(tbl arrow.Table, _ map[FieldID]int) {
+		for _, chunk := range tbl.Column(1).Data().Chunks() {
+			chunks = append(chunks, chunk.Len())
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{1, 1, 2}, chunks)
+	require.Equal(t, chunks, batches)
+	require.Equal(t, []int64{1, 2, 3, 4}, keys)
+	require.Equal(t, []string{"abcdefgh", "abcdefgh", "x", "y"}, values)
+}
+
+func TestArrowOffsetBoundary(t *testing.T) {
+	const limit = 1<<31 - 1
+	require.NoError(t, checkArrowOffset(limit-1, 1))
+	require.Error(t, checkArrowOffset(limit-1, 2))
+	require.Error(t, checkArrowOffset(0, limit+1))
+}

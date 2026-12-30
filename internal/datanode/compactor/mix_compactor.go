@@ -325,11 +325,13 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 	records := storage.NewRecordIterator(reader)
 	defer records.Release()
+	batches := newMaterializedBatches(records.Next, materializer, mWriter.batchBytes)
+	defer batches.release()
 	var output storage.RecordOutput
 	defer output.Wait()
 	for {
 		var r storage.Record
-		r, err = records.Next()
+		r, err = batches.Next()
 		if err != nil {
 			if err == sio.EOF {
 				err = nil
@@ -338,13 +340,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				mlog.Warn(context.TODO(), "compact wrong, failed to iter through data", mlog.Err(err))
 				return
 			}
-		}
-
-		baseRecord := r
-		r, err = materializer.Wrap(baseRecord)
-		if err != nil {
-			mlog.Warn(ctx, "compact wrong, failed to materialize record", mlog.Err(err))
-			return
 		}
 
 		var (
@@ -387,7 +382,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					// row and must never reach Build.
 					if err = rb.Append(r, sliceStart, i); err != nil {
 						rb.Release()
-						cleanupMaterializedRecord(r)
 						return 0, 0, err
 					}
 				}
@@ -404,7 +398,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			if sliceStart != -1 {
 				if err = rb.Append(r, sliceStart, r.Len()); err != nil {
 					rb.Release()
-					cleanupMaterializedRecord(r)
 					return 0, 0, err
 				}
 			}
@@ -420,7 +413,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				}()
 				if err != nil {
 					rb.Release()
-					cleanupMaterializedRecord(r)
 					return 0, 0, err
 				}
 			}
@@ -432,11 +424,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				out.Release()
 			}
 			if err != nil {
-				cleanupMaterializedRecord(r)
 				return 0, 0, err
 			}
 		}
-		cleanupMaterializedRecord(r)
 	}
 
 	if err = output.Wait(); err != nil {

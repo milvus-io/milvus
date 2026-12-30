@@ -102,12 +102,15 @@ func (b Budget) ReadBatchBytes(readers int) int64 {
 	return max(int64(1), readCapacity/ReadBatchCount()/int64(max(1, readers)))
 }
 
-// WriteBufferBytes divides the admitted output budget once across all
-// destinations.
+// Cap each destination after division. Leave headroom below Arrow's signed
+// 32-bit offsets for variable-width values, including an indivisible row.
+const maxWriteBufferBytes = 1 << 30
+
+// WriteBufferBytes divides the admitted output budget across destinations.
 func (b Budget) WriteBufferBytes(outputs int) int64 {
 	coefficient := paramtable.Get().CommonCfg.WriteBufferCoefficient.GetAsInt64()
 	share := b.writeCapacity / uint64(coefficient) / uint64(max(1, outputs))
-	return max(1, int64(min(share, math.MaxInt64)))
+	return max(1, int64(min(share, maxWriteBufferBytes)))
 }
 
 // WriterPlan keeps the original destination share for both routing and
