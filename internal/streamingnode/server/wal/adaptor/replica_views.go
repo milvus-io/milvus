@@ -202,11 +202,9 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 	key := op.command.View.QueryViewKey()
 	target := op.command.View.State()
 	// Preparing has its own Ready wait. One Up command shares a deadline
-	// across pre-commit Ready reports, commit retries and activation.
+	// across pre-commit Ready reports, commit retries and activation,
+	// starting once local preparation and publication have finished.
 	var upDeadline time.Time
-	if target == qviews.QueryViewStateUp {
-		upDeadline = replicaSyncDeadline()
-	}
 	defer func() {
 		h.mu.Lock()
 		if h.operations[key] == op {
@@ -240,6 +238,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		}
 		switch {
 		case target == qviews.QueryViewStateUp && !appliedUp && (state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUp):
+			upDeadline = replicaSyncDeadline()
 			if !committed && !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, upDeadline, op.command.View.IntoProto()) {
 				return
 			}

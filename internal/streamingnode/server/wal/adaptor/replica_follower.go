@@ -98,6 +98,14 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 func (f *replicaFollower) command(ctx context.Context, key qviews.QueryViewKey, cmd *followerView, state viewpb.QueryViewState) handler.ApplyView {
 	def := proto.CloneOf(cmd.definition)
 	def.Meta.State = state
+	if state == viewpb.QueryViewState_QueryViewStateDown && cmd.target == viewpb.QueryViewState_QueryViewStateDropped {
+		// Reconciling a terminal removal (including a snapshot after a timed-out
+		// Down) must stop lease renewals so active RO queries cannot pin the view.
+		if def.Meta.Control == nil {
+			def.Meta.Control = &viewpb.QueryViewControl{}
+		}
+		def.Meta.Control.PreemptServingLease = true
+	}
 	view := qviews.NewQueryViewAtWorkNodeFromProto(def)
 	return handler.ApplyView{View: view, OnReport: func(result qviews.QueryViewAtWorkNode) {
 		f.mu.Lock()

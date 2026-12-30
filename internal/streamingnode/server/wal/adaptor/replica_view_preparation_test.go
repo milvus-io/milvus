@@ -926,3 +926,46 @@ func TestReplicaSyncDeadlineSurvivesCommitRetry(t *testing.T) {
 		require.Equal(t, time.Second+100*time.Millisecond, time.Since(start))
 	})
 }
+
+func TestWriterUpReportBudgetStartsAfterLocalPreparation(t *testing.T) {
+	timeout := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer timeout.SwapTempValue(timeout.SwapTempValue("1s"))
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		p := replica.NewPublisher(nil)
+		defer p.Close()
+		p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+		catalog := streamingnode.NewCataLog(nil)
+		defer mockey.Mock(mockey.GetMethod(catalog, "CommitReplicaQueryView")).Return(nil).Build().UnPatch()
+		res := newQueryShutdownTestResMgr(nil)
+		views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+		defer views.CloseForHandoff()
+		local := &roWALAdaptorImpl{readViews: views, follower: newFollower("p", views, nil)}
+		h := newWriterViewControl(ctx, local, p, nil, catalog)
+		defer h.Stop()
+		view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+		f := &replicaPreparationTest{t: t, ctx: ctx, control: h, template: view, key: viewKey(view)}
+		report := f.subscribe(2)
+		f.reports = f.push(qviews.QueryViewStateUp)
+		load, ok := res.getAcquired(f.key)
+		require.True(t, ok)
+
+		// Local preparation exceeds ReplicaSyncTimeout; RO must still get a full budget afterward.
+		time.Sleep(1500 * time.Millisecond)
+		readyAt := time.Now()
+		load.OnReady()
+		synctest.Wait()
+		require.False(t, h.up[f.key])
+
+		time.Sleep(600 * time.Millisecond)
+		report(viewpb.QueryViewState_QueryViewStateReady)
+		synctest.Wait()
+		require.True(t, h.up[f.key])
+		require.Empty(t, f.reports)
+
+		time.Sleep(200 * time.Millisecond)
+		report(viewpb.QueryViewState_QueryViewStateUp)
+		f.expectReport(qviews.QueryViewStateUp)
+		require.Equal(t, 800*time.Millisecond, time.Since(readyAt))
+	})
+}

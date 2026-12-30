@@ -949,3 +949,63 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	_, err = c.Window(ctx, 20, "")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestReplicaFollowerSnapshotRemovalPreemptsServingLease(t *testing.T) {
+	leaseCfg := &paramtable.Get().QueryViewCfg.LeaseDuration
+	defer leaseCfg.SwapTempValue(leaseCfg.SwapTempValue("30s"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	released := make(chan qviews.QueryViewKey, 1)
+	res := newQueryShutdownTestResMgr(func(r snview.ReleaseResource) {
+		released <- r.Key
+	})
+	views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+	defer views.CloseForHandoff()
+	follower := newFollower("p", views, nil)
+
+	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	key := viewKey(view)
+	require.NoError(t, follower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{view}}, true))
+	acquired, ok := res.getAcquired(key)
+	require.True(t, ok)
+	acquired.OnReady()
+
+	report, err := follower.next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
+	report, err = follower.next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, report.LocalState)
+
+	lease, err := views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+	require.NoError(t, err)
+
+	// Reconnect after the writer timed out Down and dropped the view from the snapshot.
+	require.NoError(t, follower.apply(ctx, &streamingpb.WALReplicaState{}, true))
+
+	// New lease acquisitions must be rejected immediately rather than renewing the 30s lease.
+	_, err = views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+	require.Error(t, err)
+	select {
+	case k := <-released:
+		t.Fatalf("view %s released while an active call still holds a lease", k)
+	default:
+	}
+
+	// Once the in-flight call finishes, Down -> Dropped completes immediately without waiting 30s.
+	lease.Release()
+	report, err = follower.next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, report.LocalState)
+	select {
+	case k := <-released:
+		require.Equal(t, key, k)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for view release after lease drain: %v", ctx.Err())
+	}
+	report, err = follower.next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, report.LocalState)
+}
