@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -1005,6 +1006,53 @@ func TestQueryTaskOrderByDrainsBeyondPage(t *testing.T) {
 	}
 }
 
+func TestQueryTaskOrderByTimestamptz(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz, Nullable: true,
+	})
+	shard := func(pks, micros []int64, valid []bool) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    makeTestIntIDs(pks),
+			FieldsData: []*schemapb.FieldData{
+				makeTestInt64Field(100, "pk", pks),
+				{
+					Type: schemapb.DataType_Timestamptz, FieldId: 202, FieldName: "ts",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						ValidData: valid,
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: micros},
+						},
+					}},
+				},
+			},
+		}
+	}
+	// Each shard returns its rows by ts descending with NULLs first.
+	legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
+		shard([]int64{1, 2, 3}, []int64{0, 3_000_000, 1_000_000}, []bool{false, true, true}),
+		shard([]int64{4, 5}, []int64{2_000_000, -1_000_000}, []bool{true, true}),
+	}}}
+	const limit, offset = 2, 1
+	task := newQueryViewQueryTask(t, legacy, limit+offset)
+	task.ctx = t.Context()
+	task.schema = mustNewSchemaInfo(schema)
+	task.resolvedTimezoneStr = "UTC"
+	task.request.OutputFields = []string{"pk", "ts"}
+	task.queryParams = &queryParams{orderByFields: []string{"ts:desc"}, limit: limit, offset: offset}
+	require.NoError(t, task.createPlan(t.Context()))
+	require.NoError(t, task.Execute(t.Context()))
+	require.NoError(t, task.PostExecute(t.Context()))
+
+	// Plain Query does not keep the requested column order, so look columns up by ID.
+	fields := task.Result().GetFieldsData()
+	require.Len(t, fields, 2)
+	require.Equal(t, []int64{2, 4}, reduce.FindFieldDataByID(fields, 100).GetScalars().GetLongData().GetData())
+	require.Equal(t, []string{"1970-01-01T00:00:03Z", "1970-01-01T00:00:02Z"},
+		reduce.FindFieldDataByID(fields, 202).GetScalars().GetStringData().GetData())
+}
+
 func TestQueryTaskUnlimitedStreamEnforcesMaxOutputSize(t *testing.T) {
 	params := paramtable.Get()
 	key := params.QuotaConfig.MaxOutputSize.Key
@@ -1752,14 +1800,6 @@ func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
 		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz,
 	})
-	// A TIMESTAMPTZ group key stays unsortable, as it is without an aggregate key.
-	keyOrder := newQueryViewQueryTask(t, &fakeLegacyQueryClient{}, 1)
-	keyOrder.ctx = t.Context()
-	keyOrder.schema = mustNewSchemaInfo(schema)
-	keyOrder.request.OutputFields = []string{"ts"}
-	keyOrder.queryParams = &queryParams{groupByFields: []string{"ts"}, orderByFields: []string{"ts:desc", "count(*):desc"}, limit: 1}
-	require.ErrorContains(t, keyOrder.createPlan(t.Context()), "not sortable")
-
 	timestamp := func(value int64) *schemapb.FieldData {
 		return &schemapb.FieldData{
 			Type: schemapb.DataType_Timestamptz, FieldId: 202, FieldName: "ts",
@@ -1772,6 +1812,30 @@ func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
 	}
 	const micros = 1765830345123456
 	const iso = "2025-12-15T20:25:45.123456Z"
+
+	// A TIMESTAMPTZ group key sorts with and without an aggregate key.
+	for _, order := range [][]string{{"ts:desc"}, {"ts:desc", "count(*):desc"}} {
+		t.Run("group key "+strings.Join(order, ","), func(t *testing.T) {
+			legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
+				{Status: merr.Success(), FieldsData: []*schemapb.FieldData{timestamp(micros - 1_000_000), makeTestInt64Field(0, "count(*)", []int64{5})}},
+				{Status: merr.Success(), FieldsData: []*schemapb.FieldData{timestamp(micros), makeTestInt64Field(0, "count(*)", []int64{1})}},
+			}}}
+			task := newQueryViewQueryTask(t, legacy, 1)
+			task.ctx = t.Context()
+			task.schema = mustNewSchemaInfo(schema)
+			task.resolvedTimezoneStr = "UTC"
+			task.request.OutputFields = []string{"ts", "count(*)"}
+			task.queryParams = &queryParams{groupByFields: []string{"ts"}, orderByFields: order, limit: 1}
+			require.NoError(t, task.createPlan(t.Context()))
+			require.NoError(t, task.Execute(t.Context()))
+			require.NoError(t, task.PostExecute(t.Context()))
+			fields := task.Result().GetFieldsData()
+			require.Len(t, fields, 2)
+			require.Equal(t, []string{iso}, fields[0].GetScalars().GetStringData().GetData())
+			require.Equal(t, []int64{1}, fields[1].GetScalars().GetLongData().GetData())
+		})
+	}
+
 	query := func(t *testing.T, names []string, params queryParams, values ...*schemapb.FieldData) *milvuspb.QueryResults {
 		t.Helper()
 		params.groupByFields = []string{"val"}

@@ -90,7 +90,7 @@ Finalize distinct scalar sort keys across all groups, then select the page by ro
 
 The final reduce stream returns each group once, so the Proxy joins its chunks without grouping them again. Batch results can repeat a group and are merged first. The output quota uses the visible projection for its early size estimate and checks the serialized response size after timestamp formatting. Percentile queries without an aggregate sort key follow the same steps: the Proxy selects the page first and computes percentiles only for its groups. Other group-key-only requests keep their existing execution path. The existing Query order strings and grouped aggregation protocol suffice for this final Proxy sort.
 
-The Proxy compares TIMESTAMPTZ minima, maxima and percentiles before formatting them for the response. A TIMESTAMPTZ grouping key still cannot be an explicit sort key. It can only break ties.
+The Proxy compares TIMESTAMPTZ grouping keys, minima, maxima and percentiles before formatting them for the response.
 
 ### Percentile ordering
 

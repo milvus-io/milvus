@@ -248,7 +248,8 @@ func AppendGroupByTieBreakers(orderByFields []*OrderByField, groupByFieldIDs []i
 	return completed, nil
 }
 
-// IsSortableType checks if a data type can be used in ORDER BY
+// IsSortableType reports whether Query and Search accept a field of this type
+// as an ORDER BY key. Search can also sort by a path inside a JSON field.
 func IsSortableType(dt schemapb.DataType) bool {
 	switch dt {
 	case schemapb.DataType_Bool,
@@ -259,7 +260,8 @@ func IsSortableType(dt schemapb.DataType) bool {
 		schemapb.DataType_Float,
 		schemapb.DataType_Double,
 		schemapb.DataType_String,
-		schemapb.DataType_VarChar:
+		schemapb.DataType_VarChar,
+		schemapb.DataType_Timestamptz:
 		return true
 	default:
 		return false

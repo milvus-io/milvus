@@ -598,6 +598,59 @@ class TestMilvusClientTimestamptzValid(TestMilvusClientV2Base):
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)
+    def test_milvus_client_timestamptz_order_by(self):
+        """
+        target: test query and search ordered by a nullable timestamptz field
+        method:
+            1. Insert two rows and flush them, then insert two more rows
+            2. Query and search with order_by on the timestamptz field
+        expected: rows follow the instants, not the input strings, with NULL last for asc and first for desc
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        schema = self.create_schema(client, enable_dynamic_field=False)[0]
+        schema.add_field(default_primary_key_field_name, DataType.INT64, is_primary=True, auto_id=False)
+        schema.add_field(default_vector_field_name, DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field(default_timestamp_field_name, DataType.TIMESTAMPTZ, nullable=True)
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(default_vector_field_name, index_type="AUTOINDEX")
+        self.create_collection(
+            client, collection_name, default_dim, schema=schema, consistency_level="Strong", index_params=index_params
+        )
+
+        timestamps = ["2025-01-01T08:00:00+08:00", None, "2024-12-31T23:00:00-05:00", "2025-01-01T02:00:00Z"]
+        vectors = cf.gen_vectors(len(timestamps), default_dim)
+        rows = [
+            {
+                default_primary_key_field_name: i + 1,
+                default_vector_field_name: vectors[i],
+                default_timestamp_field_name: timestamps[i],
+            }
+            for i in range(len(timestamps))
+        ]
+        self.insert(client, collection_name, rows[:2])
+        self.flush(client, collection_name)
+        self.insert(client, collection_name, rows[2:])
+
+        # The sort key does not have to be an output field.
+        both_fields = [default_primary_key_field_name, default_timestamp_field_name]
+        for order, output_fields, expected in (
+            ("asc", both_fields, [1, 4, 3, 2]),
+            ("desc", [default_primary_key_field_name], [2, 3, 4, 1]),
+        ):
+            params = {
+                "limit": len(rows),
+                "output_fields": output_fields,
+                "order_by_fields": [{"field": default_timestamp_field_name, "order": order}],
+            }
+            res = self.query(client, collection_name, filter="", **params)[0]
+            assert [row[default_primary_key_field_name] for row in res] == expected
+            res = self.search(client, collection_name, vectors[:1], **params)[0]
+            assert [hit[default_primary_key_field_name] for hit in res[0]] == expected
+
+        self.drop_collection(client, collection_name)
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_milvus_client_timestamptz_add_collection_field(self):
         """
         target:  Milvus raise error when add collection field with timestamptz
