@@ -971,13 +971,14 @@ func TestReplicaFollowerSnapshotRemovalPreemptsServingLease(t *testing.T) {
 	acquired, ok := res.getAcquired(key)
 	require.True(t, ok)
 	acquired.OnReady()
-
-	report, err := follower.next(ctx)
-	require.NoError(t, err)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
-	report, err = follower.next(ctx)
-	require.NoError(t, err)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, report.LocalState)
+	for {
+		report, err := follower.next(ctx)
+		require.NoError(t, err)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+			break
+		}
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
+	}
 
 	lease, err := views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
 	require.NoError(t, err)
@@ -996,16 +997,83 @@ func TestReplicaFollowerSnapshotRemovalPreemptsServingLease(t *testing.T) {
 
 	// Once the in-flight call finishes, Down -> Dropped completes immediately without waiting 30s.
 	lease.Release()
-	report, err = follower.next(ctx)
-	require.NoError(t, err)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, report.LocalState)
 	select {
 	case k := <-released:
 		require.Equal(t, key, k)
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for view release after lease drain: %v", ctx.Err())
 	}
-	report, err = follower.next(ctx)
-	require.NoError(t, err)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, report.LocalState)
+	for {
+		report, err := follower.next(ctx)
+		require.NoError(t, err)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateDropped {
+			break
+		}
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, report.LocalState)
+	}
+}
+
+func TestStopFollowingDrainsFollowerContinuation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	res := newQueryShutdownTestResMgr(nil)
+	views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+	defer views.CloseForHandoff()
+	follower := newFollower("p", views, nil)
+
+	followCtx, stopFollow := context.WithCancel(ctx)
+	followDone := make(chan struct{})
+	close(followDone)
+	w := &roWALAdaptorImpl{
+		follower:   follower,
+		stopFollow: stopFollow,
+		followDone: followDone,
+	}
+
+	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	key := viewKey(view)
+	require.NoError(t, follower.apply(followCtx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{view}}, true))
+	acquired, ok := res.getAcquired(key)
+	require.True(t, ok)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var orig func(*snview.SNQueryViewHandler, []handler.ApplyView)
+	var enteredOnce sync.Once
+	patch := mockey.Mock((*snview.SNQueryViewHandler).ApplyViews).To(func(h *snview.SNQueryViewHandler, batch []handler.ApplyView) {
+		if len(batch) == 1 && batch[0].View.State() == qviews.QueryViewStateUp {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+		orig(h, batch)
+	}).Origin(&orig).Build()
+	defer patch.UnPatch()
+
+	// Ready spawns the asynchronous Up continuation while holding applyMu.
+	acquired.OnReady()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for follower Up continuation to enter ApplyViews")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		w.stopFollowing()
+		close(stopped)
+	}()
+
+	// stopFollowing must wait for the in-flight continuation before promotion takes over.
+	select {
+	case <-stopped:
+		t.Fatal("stopFollowing returned while follower continuation was still inside ApplyViews")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("stopFollowing did not complete after follower continuation finished")
+	}
 }

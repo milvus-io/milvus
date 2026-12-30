@@ -326,6 +326,9 @@ func (w *roWALAdaptorImpl) stopFollowing() {
 	if w.stopFollow != nil {
 		w.stopFollow()
 		<-w.followDone
+		if w.follower != nil {
+			w.follower.drainApply()
+		}
 		w.stopFollow = nil
 	}
 }

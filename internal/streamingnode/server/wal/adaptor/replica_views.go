@@ -149,6 +149,11 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 			if !committed {
 				signal = initial
 			}
+		} else if target == viewpb.QueryViewState_QueryViewStatePreparing && committed {
+			// A recovered Coord may replay Preparing after this writer already
+			// committed Up. Keep Publisher at Up so lagging/reconnecting ROs
+			// still activate Up instead of stalling at Ready.
+			signal = viewpb.QueryViewState_QueryViewStateUp
 		}
 		retireUp := target == viewpb.QueryViewState_QueryViewStateDropped && mayBeUp
 		if retireUp {
@@ -156,7 +161,11 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 		}
 		gate := signal == viewpb.QueryViewState_QueryViewStatePreparing && def.Meta.RequiredStreamingVersion > 0
 		if !gate {
-			h.publisher.PublishView(def, signal)
+			published := def
+			if retireUp {
+				published = viewWithPreemptServingLease(def)
+			}
+			h.publisher.PublishView(published, signal)
 		}
 		// A demoted reader retires keys omitted from its new writer's snapshot.
 		f := h.readSide.follower
@@ -263,6 +272,12 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, h.syncDeadline(op.command.View.IntoProto())) != nil {
 				return
 			}
+		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateUp:
+			// Fast-forwarding a replayed Preparing for an already-committed Up
+			// preserves the Up activation wait before reporting Up to Coord.
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp, h.syncDeadline(op.command.View.IntoProto())) != nil {
+				return
+			}
 		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
 			// Readers drain the failed view, including in a new writer's first
 			// snapshot. Coord still receives the local failure and owns retirement.
@@ -309,7 +324,16 @@ func (h *writerViewControl) publishDownLocked(op *viewOperation) {
 	if op.cancelPublication != nil {
 		op.cancelPublication()
 	}
-	h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDown)
+	h.publisher.PublishView(viewWithPreemptServingLease(op.command.View.IntoProto()), viewpb.QueryViewState_QueryViewStateDown)
+}
+
+func viewWithPreemptServingLease(view *viewpb.QueryViewOfShard) *viewpb.QueryViewOfShard {
+	next := proto.CloneOf(view)
+	if next.Meta.Control == nil {
+		next.Meta.Control = &viewpb.QueryViewControl{}
+	}
+	next.Meta.Control.PreemptServingLease = true
+	return next
 }
 
 func replicaSyncDeadline() time.Time {

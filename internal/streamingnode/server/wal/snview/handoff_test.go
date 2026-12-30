@@ -1,7 +1,6 @@
 package snview
 
 import (
-	"context"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -610,11 +609,10 @@ func TestFenceCommittedUpViewsAndNonEquivalentReplacement(t *testing.T) {
 	require.NotNil(t, wait)
 	require.True(t, wait.recovering)
 
-	// Exact-version snapshot acquisition on a fenced Preparing view also waits.
-	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	_, err = h.AcquireUpView(waitCtx, v2Key.ShardID, v2Key.QueryViewVersion)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	// Exact-version snapshot acquisition on a Preparing view still fails immediately
+	// without blocking callers (only UpRecovering blocks exact-version acquisition).
+	_, err = h.AcquireUpView(ctx, v2Key.ShardID, v2Key.QueryViewVersion)
+	require.Error(t, err)
 
 	// If V2 becomes Unrecoverable, V1 stays fenced out rather than serving stale data.
 	acq2, ok := resources.getAcquired(v2Key)

@@ -1096,10 +1096,13 @@ func TestWarmPromotionFencesCommittedNonEquivalentView(t *testing.T) {
 			roV1Acq, ok := roRes.getAcquired(f.v1)
 			require.True(t, ok)
 			roV1Acq.OnReady()
-			for _, want := range []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStateReady, viewpb.QueryViewState_QueryViewStateUp} {
+			for {
 				rep, err := roFollower.next(f.ctx)
 				require.NoError(t, err)
-				require.Equal(t, want, rep.LocalState)
+				if rep.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+					break
+				}
+				require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, rep.LocalState)
 			}
 
 			// Old RW times out waiting for the lagging RO and commits V2 Up to etcd while V1 is still durable.
@@ -1168,4 +1171,201 @@ func TestWarmPromotionFencesCommittedNonEquivalentView(t *testing.T) {
 			res.lease.Release()
 		})
 	}
+}
+
+func TestWriterRetireUpPreemptsROServingLease(t *testing.T) {
+	leaseCfg := &paramtable.Get().QueryViewCfg.LeaseDuration
+	defer leaseCfg.SwapTempValue(leaseCfg.SwapTempValue("30s"))
+	syncCfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer syncCfg.SwapTempValue(syncCfg.SwapTempValue("10s"))
+
+	f := newReplicaPreparationTest(t)
+	f.key = f.v1
+	f.template = newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	f.control.publisher.PublishView(f.template, viewpb.QueryViewState_QueryViewStateUp)
+
+	roRes := newQueryShutdownTestResMgr(nil)
+	roViews := snview.RecoverPChannelSNQueryViewHandler(f.ctx, "p", nil, roRes, nil)
+	defer roViews.CloseForHandoff()
+	roFollower := newFollower("p", roViews, nil)
+	sub, snapshot, err := f.control.publisher.Subscribe(2)
+	require.NoError(t, err)
+	defer sub.Close()
+	require.NoError(t, roFollower.apply(f.ctx, snapshot, true))
+	roAcq, ok := roRes.getAcquired(f.v1)
+	require.True(t, ok)
+	roAcq.OnReady()
+	for {
+		rep, err := roFollower.next(f.ctx)
+		require.NoError(t, err)
+		sub.Report(rep)
+		if qviews.FromProtoQueryViewVersion(rep.GetView().GetVersion()) == f.v1.QueryViewVersion && rep.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+			break
+		}
+	}
+
+	// RO holds an active 30s serving lease when Coord sends Dropped directly (retireUp).
+	report3 := f.subscribe(3)
+	lease, err := roViews.AcquireUpView(f.ctx, f.v1.ShardID, f.v1.QueryViewVersion)
+	require.NoError(t, err)
+
+	f.template = newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateDropped)
+	f.reports = f.push(qviews.QueryViewStateDropped)
+	report3(viewpb.QueryViewState_QueryViewStateDown)
+
+	delta, err := sub.Next(f.ctx)
+	require.NoError(t, err)
+	require.Len(t, delta.QueryViews, 1)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, delta.QueryViews[0].GetMeta().GetState())
+	require.True(t, delta.QueryViews[0].GetMeta().GetControl().GetPreemptServingLease())
+	require.NoError(t, roFollower.apply(f.ctx, delta, false))
+
+	// New RO queries must be rejected immediately rather than renewing the 30s lease.
+	_, err = roViews.AcquireUpView(f.ctx, f.v1.ShardID, f.v1.QueryViewVersion)
+	require.Error(t, err)
+
+	// Releasing the active call drains RO -> Down -> RW confirms Dropped well below ReplicaSyncTimeout.
+	start := time.Now()
+	lease.Release()
+	for {
+		rep, err := roFollower.next(f.ctx)
+		require.NoError(t, err)
+		sub.Report(rep)
+		if qviews.FromProtoQueryViewVersion(rep.GetView().GetVersion()) == f.v1.QueryViewVersion && rep.LocalState == viewpb.QueryViewState_QueryViewStateDown {
+			break
+		}
+	}
+	f.expectReport(qviews.QueryViewStateDropped)
+	require.Less(t, time.Since(start), 2*time.Second)
+	durable, err := f.catalog.ListQueryViews(f.ctx, "p")
+	require.NoError(t, err)
+	require.Empty(t, durable)
+}
+
+func TestROFencesNonEquivalentCommittedUpWhilePreparing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name     string
+		minDV    int64
+		allowOld bool
+	}{
+		{name: "truncate_fences_v1", minDV: 2, allowOld: false},
+		{name: "flush_allows_v1", minDV: 1, allowOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roRes := newQueryShutdownTestResMgr(nil)
+			roViews := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, roRes, nil)
+			defer roViews.CloseForHandoff()
+			roFollower := newFollower("p", roViews, nil)
+
+			v1 := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+			v1Key := viewKey(v1)
+			require.NoError(t, roFollower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v1}}, true))
+			acq1, ok := roRes.getAcquired(v1Key)
+			require.True(t, ok)
+			acq1.OnReady()
+			for {
+				rep, err := roFollower.next(ctx)
+				require.NoError(t, err)
+				if rep.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+					break
+				}
+			}
+
+			// RO receives committed V2 Up (after RW timed out waiting) while V2 is still loading.
+			v2 := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+			v2.Meta.Version.QueryVersion = 2
+			v2.Meta.Version.DataVersion.StreamingVersion = 2
+			v2.Meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: tc.minDV}
+			v2Key := viewKey(v2)
+			require.NoError(t, roFollower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v2}}, false))
+			acq2, ok := roRes.getAcquired(v2Key)
+			require.True(t, ok)
+
+			schema := v1.Meta.GetSchemaVersion()
+			if tc.allowOld {
+				lease, err := roViews.AcquireUpViewForPlanning(ctx, time.Now().Add(20*time.Millisecond), time.Now().Add(20*time.Millisecond), v1Key.ShardID, &schema, snview.PlanningOptions{WaitForReady: true})
+				require.NoError(t, err)
+				require.Equal(t, v1Key.QueryViewVersion, lease.Version)
+				lease.Release()
+				return
+			}
+
+			// Non-equivalent V2 Up fences V1 immediately on RO even before V2 finishes loading.
+			_, err := roViews.AcquireUpViewForPlanning(ctx, time.Now().Add(30*time.Millisecond), time.Now().Add(30*time.Millisecond), v1Key.ShardID, &schema, snview.PlanningOptions{WaitForReady: true})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			planCh := make(chan *snview.QueryViewLease, 1)
+			go func() {
+				lease, err := roViews.AcquireUpViewForPlanning(ctx, time.Now().Add(time.Second), time.Now().Add(time.Second), v1Key.ShardID, &schema, snview.PlanningOptions{WaitForReady: true})
+				require.NoError(t, err)
+				planCh <- lease
+			}()
+			acq2.OnReady()
+			lease := <-planCh
+			require.Equal(t, v2Key.QueryViewVersion, lease.Version)
+			lease.Release()
+		})
+	}
+}
+
+func TestWriterReplayedPreparingKeepsCommittedUpPublished(t *testing.T) {
+	eqCfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer eqCfg.SwapTempValue(eqCfg.SwapTempValue("1s"))
+	nonEqCfg := &paramtable.Get().QueryViewCfg.NonEquivalentReplicaSyncTimeout
+	defer nonEqCfg.SwapTempValue(nonEqCfg.SwapTempValue("1s"))
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		p := replica.NewPublisher(nil)
+		defer p.Close()
+		p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+		catalog := streamingnode.NewCataLog(nil)
+		commits := 0
+		defer mockey.Mock(mockey.GetMethod(catalog, "CommitReplicaQueryView")).To(func(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error {
+			commits++
+			return nil
+		}).Build().UnPatch()
+		res := newQueryShutdownTestResMgr(nil)
+		views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+		defer views.CloseForHandoff()
+		local := &roWALAdaptorImpl{readViews: views, follower: newFollower("p", views, nil)}
+		h := newWriterViewControl(ctx, local, p, nil, catalog)
+		defer h.Stop()
+
+		view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+		f := &replicaPreparationTest{t: t, ctx: ctx, control: h, template: view, key: viewKey(view)}
+		report := f.subscribe(2)
+		f.reports = f.push(qviews.QueryViewStateUp)
+		load, ok := res.getAcquired(f.key)
+		require.True(t, ok)
+		load.OnReady()
+		synctest.Wait()
+		report(viewpb.QueryViewState_QueryViewStateReady)
+		synctest.Wait()
+		require.True(t, h.up[f.key])
+		require.Equal(t, 1, commits)
+
+		// Coord restarts from persisted Preparing while RW is still waiting for RO Up.
+		f.reports = f.push(qviews.QueryViewStatePreparing)
+		synctest.Wait()
+		require.Empty(t, f.reports)
+
+		// Publisher must remain at Up for lagging/reconnecting ROs, never downgraded to Preparing.
+		sub, snap, err := p.Subscribe(2)
+		require.NoError(t, err)
+		defer sub.Close()
+		require.Len(t, snap.QueryViews, 1)
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, snap.QueryViews[0].GetMeta().GetState())
+
+		// Reporting Up unblocks the replayed Preparing fast-forward without a second catalog commit.
+		sub.Report(&streamingpb.WALQueryViewReport{
+			View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
+			LocalState: viewpb.QueryViewState_QueryViewStateUp,
+		})
+		f.expectReport(qviews.QueryViewStateUp)
+		require.Equal(t, 1, commits)
+	})
 }

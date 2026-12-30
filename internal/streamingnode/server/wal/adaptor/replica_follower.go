@@ -64,12 +64,14 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 		}
 	}
 	var preparing, retiring []handler.ApplyView
+	var committedUp []*viewpb.QueryViewOfShard
 	for key, cmd := range targets {
 		target := cmd.target
 		f.current[key] = cmd
 		first := target
 		if target == viewpb.QueryViewState_QueryViewStateUp {
 			first = viewpb.QueryViewState_QueryViewStatePreparing
+			committedUp = append(committedUp, cmd.definition)
 		}
 		if target == viewpb.QueryViewState_QueryViewStateDropped {
 			first = viewpb.QueryViewState_QueryViewStateDown
@@ -91,21 +93,32 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 		// A multi-shard batch is grouped by ShardID inside the handler.
 		f.handler.ApplyViews(preparing[i : i+1])
 	}
+	if len(committedUp) > 0 {
+		// Fence committed non-equivalent Up targets immediately so new RO plans
+		// cannot pick a retired older generation while the newer view loads.
+		f.handler.FenceCommittedUpViews(committedUp)
+	}
 	f.handler.ApplyViews(retiring)
 	return nil
 }
 
+// drainApply waits for any in-flight follower continuation holding applyMu to
+// finish after the watch context has been canceled.
+func (f *replicaFollower) drainApply() {
+	f.applyMu.Lock()
+	f.applyMu.Unlock() //nolint:staticcheck // barrier against in-flight ApplyViews continuations
+}
+
 func (f *replicaFollower) command(ctx context.Context, key qviews.QueryViewKey, cmd *followerView, state viewpb.QueryViewState) handler.ApplyView {
-	def := proto.CloneOf(cmd.definition)
-	def.Meta.State = state
+	var def *viewpb.QueryViewOfShard
 	if state == viewpb.QueryViewState_QueryViewStateDown && cmd.target == viewpb.QueryViewState_QueryViewStateDropped {
 		// Reconciling a terminal removal (including a snapshot after a timed-out
 		// Down) must stop lease renewals so active RO queries cannot pin the view.
-		if def.Meta.Control == nil {
-			def.Meta.Control = &viewpb.QueryViewControl{}
-		}
-		def.Meta.Control.PreemptServingLease = true
+		def = viewWithPreemptServingLease(cmd.definition)
+	} else {
+		def = proto.CloneOf(cmd.definition)
 	}
+	def.Meta.State = state
 	view := qviews.NewQueryViewAtWorkNodeFromProto(def)
 	return handler.ApplyView{View: view, OnReport: func(result qviews.QueryViewAtWorkNode) {
 		f.mu.Lock()
