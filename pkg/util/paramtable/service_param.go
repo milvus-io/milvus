@@ -1568,7 +1568,7 @@ type PulsarConfig struct {
 }
 
 // GetMessageSizeLimitsFor reserves space for record properties and broker metadata
-// under the active backend limit. The remainder holds one framed payload chunk.
+// under the active backend limit. The writer reserves compression overhead separately.
 func (p *PulsarConfig) GetMessageSizeLimitsFor(maxMessageSize int) (int, int) {
 	return maxMessageSize, normalizePulsarMessageReserve(maxMessageSize, p.MessageReserveSize.GetAsInt())
 }
@@ -1711,7 +1711,8 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
-		Doc: `Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+		Doc: `Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit.
+For Pulsar, StreamingNode also reserves space for worst-case compression expansion based on the producer codec and message-size limit.
 The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.`,
 		Export: true,
 		Formatter: func(value string) string {

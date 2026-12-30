@@ -433,6 +433,24 @@ func (l *inspectingLog) TruncatedMessageID(_ context.Context, walName message.WA
 	return l.truncated, nil
 }
 
+type compressedLog struct{ *physicalLog }
+
+func (*compressedLog) CompressionOverhead(limit int) int { return limit / 256 }
+
+func TestCompressionOverheadFollowsActiveWriter(t *testing.T) {
+	compressed := &compressedLog{&physicalLog{name: message.WALNamePulsar}}
+	other := &physicalLog{name: message.WALNameWoodpecker}
+	auto := New(compressed, func(context.Context, message.WALName, types.AccessMode) (walimpls.WALImpls, error) {
+		return other, nil
+	})
+	defer auto.Close()
+	require.Equal(t, 8192, auto.CompressionOverhead(2<<20))
+	require.NoError(t, auto.SwitchWriterForRecovery(t.Context(), other.name))
+	require.Zero(t, auto.CompressionOverhead(2<<20))
+	require.NoError(t, auto.SwitchWriterForRecovery(t.Context(), compressed.name))
+	require.Equal(t, 20480, auto.CompressionOverhead(5<<20))
+}
+
 func TestAutoWALTruncatedMessageID(t *testing.T) {
 	p, w, _ := installBackends(t)
 	want := pulsar.NewPulsarID(pulsarclient.NewMessageID(1, 2, 0, 0))

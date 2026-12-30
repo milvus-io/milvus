@@ -2,6 +2,7 @@ package pulsar
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -110,6 +111,38 @@ func TestNewWALProducerCompression(t *testing.T) {
 			require.Len(t, c.options, 1)
 			assert.Equal(t, tc.wantType, c.options[0].CompressionType)
 			assert.Equal(t, tc.wantLevel, c.options[0].CompressionLevel)
+		})
+	}
+}
+
+func TestPulsarChunkBudget(t *testing.T) {
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(""))
+	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(""))
+	for _, tc := range []struct {
+		codec                     string
+		limit, reserve, expansion int
+	}{
+		{"none", 2 << 20, 8 << 10, 0},
+		{"zstd", 2 << 20, 8 << 10, 8192},
+		{"invalid", 2 << 20, 8 << 10, 8192}, // producer falls back to ZSTD
+		{"lz4", 2 << 20, 8 << 10, 8240},
+		{"lz4", 5 << 20, 8 << 10, 20576},
+		{"lz4", 20 << 20, 64 << 10, 82257},
+	} {
+		t.Run(tc.codec+"/"+strconv.Itoa(tc.limit), func(t *testing.T) {
+			defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(tc.codec))
+			p, err := newWALProducer(t.Context(), (&fakeProducerClient{}).factory(), testProducerTopic, mlog.With())
+			require.NoError(t, err)
+			t.Cleanup(p.Close)
+			w := &walImpl{producer: p}
+			cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(tc.limit))
+			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.reserve))
+			require.Equal(t, tc.limit-tc.reserve-tc.expansion, walimpls.ChunkPayloadSize(w))
+
+			// Refreshing the reserve must never squeeze a chunk below the supported minimum.
+			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.limit - paramtable.MinWALRecordBudget))
+			require.Equal(t, paramtable.MinWALRecordBudget, walimpls.ChunkPayloadSize(w))
 		})
 	}
 }

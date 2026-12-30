@@ -18,10 +18,14 @@ also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
 Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
 to apply configuration changes.
 
-Milvus splits messages before Pulsar compresses them, so the WAL size budget
-still applies to uncompressed records. The Pulsar reader decodes each entry
-using its metadata. Compressed and uncompressed entries can share a topic,
-and each cluster in a CDC topology chooses its own settings.
+Milvus splits messages before Pulsar compresses them. In addition to
+`pulsar.messageReserveSize` for metadata, the chunk budget accounts for the
+active producer's worst-case compression expansion. It uses the full record
+limit because Pulsar compresses per-message metadata together with the payload.
+The configured reserve must still cover the serialized properties, chunk
+markers and Pulsar metadata.
+The Pulsar reader uses each entry's metadata to decode mixed codecs on one
+topic. Each cluster in a CDC topology chooses its own settings.
 
 ## WALImpls Interface
 

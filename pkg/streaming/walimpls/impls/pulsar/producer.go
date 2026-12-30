@@ -19,8 +19,9 @@ type clientFactory func() (pulsar.Client, error)
 // Close closes the client after the producer, so the broker drops the producer even if a reconnection
 // registered it again on a new connection.
 type walProducer struct {
-	client   pulsar.Client
-	producer pulsar.Producer
+	client          pulsar.Client
+	producer        pulsar.Producer
+	compressionType pulsar.CompressionType
 }
 
 // newWALProducer makes one producer creation attempt on a dedicated client.
@@ -74,7 +75,7 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 	logger.Info(ctx, "pulsar create producer done",
 		mlog.String("producerAccessMode", accessModeValue),
 		mlog.String("producerCompression", compression))
-	return &walProducer{client: client, producer: producer}, nil
+	return &walProducer{client: client, producer: producer, compressionType: compressionType}, nil
 }
 
 // producerCompressionFromConfig returns the SDK options and the effective setting for logging.

@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var (
@@ -50,6 +51,29 @@ type WALImpls interface {
 
 	// Truncate truncates the wal to the given id (inclusive).
 	Truncate(ctx context.Context, id message.MessageID) error
+}
+
+// CompressionSizer reports the extra bytes needed by the active writer's codec.
+// The bound includes any batch metadata compressed together with the payload.
+type CompressionSizer interface {
+	CompressionOverhead(maxMessageSize int) int
+}
+
+// ChunkPayloadSize returns the current physical payload budget, or zero for an unbounded WAL.
+func ChunkPayloadSize(w WALImpls) int {
+	walName := w.WALName()
+	params := paramtable.Get()
+	maxMessageSize := params.WALMaxMessageSize(walName.String())
+	_, reserve := params.PulsarCfg.GetMessageSizeLimitsFor(maxMessageSize)
+	if maxMessageSize <= 0 || reserve < 0 || reserve >= maxMessageSize {
+		return 0
+	}
+	budget := maxMessageSize - reserve
+	if sizer, ok := w.(CompressionSizer); ok {
+		// Preserve the existing payload floor for unusually large metadata reserves.
+		budget = max(paramtable.MinWALRecordBudget, budget-sizer.CompressionOverhead(maxMessageSize))
+	}
+	return budget
 }
 
 // TruncationInspector is optionally implemented by WAL backends whose

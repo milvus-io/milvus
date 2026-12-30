@@ -20,7 +20,9 @@ A chunk is not a valid standalone body. The Produce ingress keeps its existing r
 
 `WALMaxMessageSize` selects the effective limit for Pulsar or Kafka and the configured chunk threshold for Woodpecker. RocksMQ has no chunk budget. Numeric bounded limits are normalized to at least 256 KiB. External broker/topic limits must support the effective Milvus configuration; local normalization cannot raise an external limit.
 
-The maximum payload per physical record is `maxMessageSize - pulsar.messageReserveSize`. The reserve defaults to 64 KiB and has an 8 KiB minimum. At least 16 KiB remains for the chunk payload. The adaptor refreshes the cached size within one second and invalidates it on an AlterWAL switch.
+The payload budget starts at `maxMessageSize - pulsar.messageReserveSize`. The metadata reserve defaults to 64 KiB and has an 8 KiB minimum. It must cover the properties, chunk markers and broker metadata on each physical record.
+
+Pulsar also deducts the active producer's compression expansion bound for the full record limit `n` because per-message metadata is compressed with the payload. This costs `floor(n / 255) + 16` bytes for LZ4, `floor(n / 256)` for ZSTD at supported limits, and zero for uncompressed writes. The payload budget retains its 16 KiB floor. The adaptor refreshes the cached size within one second and invalidates it on an AlterWAL switch.
 
 The shard interceptor writes the receiver's segment assignments into the message header after successful assignment. Flush and schema DDLs write complete local segment lists. A persisted MVCCBarrier carries every pending scope in one logical message. Each header can span physical records with its body. Volatile confirmations bypass physical append. See [WAL message header body framing](wal/message_header_body_framing.md).
 

@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -411,10 +410,9 @@ const chunkPayloadSizeRefresh = time.Second
 
 // chunkPayloadSize reports the physical record budget per WAL record: the
 // active backend's enforced limit, or Woodpecker's configured Milvus chunk
-// threshold, minus reserve headroom for framing and bounded metadata added
-// during append. A zero value disables chunking because no
-// limit/threshold is configured (RocksMQ or an unrecognized WAL); bounded WAL
-// configuration is normalized to at least 256 KiB before reaching this path.
+// threshold, minus headroom for framing, metadata and compression expansion.
+// RocksMQ and unrecognized WALs have no configured limit and return zero
+// to disable chunking. Bounded limits are normalized to at least 256 KiB.
 //
 // Served from a cache refreshed at most once per chunkPayloadSizeRefresh:
 // GetConfig traverses two concurrent lookup structures plus source resolution,
@@ -425,21 +423,10 @@ func (w *walAdaptorImpl) chunkPayloadSize() int {
 	if last != 0 && now-last < int64(chunkPayloadSizeRefresh) {
 		return int(w.chunkPayloadSizeValue.Load())
 	}
-	size := w.computeChunkPayloadSize()
+	size := walimpls.ChunkPayloadSize(w.rwWALImpls)
 	w.chunkPayloadSizeValue.Store(int64(size))
 	w.chunkPayloadSizeAt.Store(now)
 	return size
-}
-
-func (w *walAdaptorImpl) computeChunkPayloadSize() int {
-	walName := w.rwWALImpls.WALName()
-	params := paramtable.Get()
-	maxMessageSize := params.WALMaxMessageSize(walName.String())
-	_, reserve := params.PulsarCfg.GetMessageSizeLimitsFor(maxMessageSize)
-	if maxMessageSize <= 0 || reserve < 0 || reserve >= maxMessageSize {
-		return 0
-	}
-	return maxMessageSize - reserve
 }
 
 // appendOne observes one call into the WAL implementation, including all of
