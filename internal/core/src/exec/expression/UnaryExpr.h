@@ -983,6 +983,9 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
     }
 
+    bool
+    ConsumesBitmapInput() const override;
+
     std::optional<ExprIndexRequirement>
     GetIndexRequirement() const override;
 

@@ -91,6 +91,11 @@ class PhyAlwaysTrueExpr : public Expr {
         batch_size_ = active_count_;
     }
 
+    bool
+    ConsumesBitmapInput() const override {
+        return false;
+    }
+
  private:
     std::shared_ptr<const milvus::expr::AlwaysTrueExpr> expr_;
     int64_t active_count_;
