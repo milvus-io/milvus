@@ -341,11 +341,10 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending && task.GetTaskVersion() > 0 {
 			t.retryNotBefore = time.Now().Add(ambiguousDropCooldownDuration())
 		}
-		// A failed task may have crashed before persisting cleanup admission.
-		// Poll it again without reviving the durable state; once CleanupRequired
-		// is already durable, ReleaseCopyTask can drop the worker directly.
+		// A failed task may have crashed before persisting cleanup admission or
+		// releasing its worker. Poll it again without reviving the durable state.
 		t.cleanupAdmissionPending.Store(task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed &&
-			!task.GetCleanupRequired() && len(task.GetCleanupPrefixes()) > 0 && task.GetNodeId() != meta.NullNodeID)
+			len(task.GetCleanupPrefixes()) > 0 && task.GetNodeId() != meta.NullNodeID)
 		tasks.add(t)
 	}
 

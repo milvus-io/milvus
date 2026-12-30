@@ -69,10 +69,9 @@ func CreateTestCopyTask(collectionID int64, segmentID int64) CopySegmentTask {
 func NewTestCopyJob(jobID int64, state datapb.CopySegmentJobState) CopySegmentJob {
 	return &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             jobID,
-			CollectionId:      100,
-			State:             state,
-			CreatesCollection: true,
+			JobId:        jobID,
+			CollectionId: 100,
+			State:        state,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -89,9 +88,6 @@ func NewCopySegmentTaskTestMeta(t *testing.T, task *Task) (CopySegmentMeta, *met
 	}
 	copyMeta, err := NewCopySegmentMeta(ctx, catalog, m, nil, nil, nil)
 	assert.NoError(t, err)
-	job := NewTestCopyJob(task.GetJobId(), datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
-	job.CollectionId = task.GetCollectionId()
-	assert.NoError(t, copyMeta.AddJob(ctx, job))
 	assert.NoError(t, copyMeta.AddTask(ctx, task))
 	return copyMeta, m
 }

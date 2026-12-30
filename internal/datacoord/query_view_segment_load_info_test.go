@@ -93,7 +93,10 @@ func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 
 func newQueryViewL0Server(t *testing.T) *Server {
 	t.Helper()
-	m, logs := newLegacyCopySegmentChangeMeta(t)
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1", "ch-2"}})
+	logs := []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 11, EntriesNum: 84}}}}
 	im := index.CreateTestIndexMeta(t, 10, nil, m.Catalog)
 	m.IndexCatalog = im
 	copies, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, im, nil, nil)
@@ -144,9 +147,13 @@ func TestGetQueryViewSegmentLoadInfos_WALBackedL0(t *testing.T) {
 
 	// A legacy job on this collection owns only the L1, not the WAL deletes.
 	require.NoError(t, s.copySegmentMeta.AddJob(ctx, &copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
-		JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobFailed,
+		JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobCompleted,
 		IdMappings: []*datapb.CopySegmentIDMapping{{TargetSegmentId: 11}},
 	}}))
+	recovered, err := copysegment.RecoverLegacyCopyJobs(ctx, s.meta, s.copySegmentMeta)
+	require.NoError(t, err)
+	s.legacyCopyL0IDs = recovered.L0IDs
+	require.Empty(t, s.legacyCopyL0IDs)
 	results, _, err := s.GetQueryViewSegmentLoadInfos(ctx, 10, []int64{11}, types.QueryViewIndexFull)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
@@ -180,11 +187,14 @@ func TestGetQueryViewSegmentLoadInfos_LegacyL0Payload(t *testing.T) {
 			}
 			require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(l0)))
 			require.NoError(t, s.copySegmentMeta.AddJob(ctx, &copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
-				JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobFailed,
+				JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobCompleted,
 				CreatesCollection: tc.createsCollection,
 				IdMappings:        []*datapb.CopySegmentIDMapping{{TargetSegmentId: 21, PartitionId: 100}},
 			}}))
 
+			recovered, err := copysegment.RecoverLegacyCopyJobs(ctx, s.meta, s.copySegmentMeta)
+			require.NoError(t, err)
+			s.legacyCopyL0IDs = recovered.L0IDs
 			results, _, err := s.GetQueryViewSegmentLoadInfos(ctx, 10, []int64{11, 13, 14}, types.QueryViewIndexFull)
 			require.NoError(t, err)
 			require.Len(t, results, 3)

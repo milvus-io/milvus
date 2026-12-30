@@ -60,9 +60,10 @@ func WithoutCopyJobStates(states ...datapb.CopySegmentJobState) CopySegmentJobFi
 }
 
 // CopyJobTimeoutTs returns the job timeout deadline as a hybrid TSO timestamp
-// (physical milliseconds << 18), matching tsoutil.PhysicalTime and how
-// CleanupTs is composed. Storing UnixNano here instead would be interpreted as
-// a TSO landing centuries in the future.
+// (physical milliseconds << 18), matching how tryTimeoutJob reads it back via
+// tsoutil.PhysicalTime and how CleanupTs is composed. Storing UnixNano here
+// instead would be interpreted as a TSO landing centuries in the future, so
+// the job timeout would never fire.
 func CopyJobTimeoutTs(timeout time.Duration) uint64 {
 	return tsoutil.AddPhysicalDurationOnTs(tsoutil.ComposeTSByTime(time.Now()), timeout)
 }
@@ -181,16 +182,6 @@ func (j *Job) Clone() CopySegmentJob {
 		Tr:             j.Tr,
 		SnapshotCache:  j.SnapshotCache,
 	}
-}
-
-// legacyUpgradeCopyJobFailReason instructs users how to recover from a pre-master
-// CopySegmentJob (CreatesCollection=false) that cannot continue after upgrade.
-const legacyUpgradeCopyJobFailReason = "pre-master copy segment job cannot continue after upgrade; drop the incomplete target collection or retry RestoreSnapshot with a new collection name"
-
-// isLegacyUpgradeCopyJob reports whether job originated from a pre-master release
-// (CreatesCollection=false), which lacks atomic collection restoration on master.
-func isLegacyUpgradeCopyJob(job CopySegmentJob) bool {
-	return job != nil && !job.GetCreatesCollection()
 }
 
 // allRestoreSegmentsCopied proves coverage from durable task records, including

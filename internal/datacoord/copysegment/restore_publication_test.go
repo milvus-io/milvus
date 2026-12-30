@@ -67,9 +67,9 @@ func TestRestorePublicationRetriesWithoutNewState(t *testing.T) {
 	recovered, err := NewCopySegmentMeta(ctx, meta.Catalog, meta, nil, nil, nil)
 	require.NoError(t, err)
 	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: meta, CollectionRestorer: &restoreCollectionTarget{}}
-	patch := mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(merr.ErrServiceUnavailable).Build()
-	checker.checkJobs()
+	checker.tryTimeoutJob(job)
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, recovered.GetJob(ctx, 100).GetState())
+	patch := mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(merr.ErrServiceUnavailable).Build()
 	checker.publishRestoredCollection(job, 10)
 	patch.UnPatch()
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, recovered.GetJob(ctx, 100).GetState())
@@ -81,7 +81,7 @@ func TestRestorePublicationRetriesWithoutNewState(t *testing.T) {
 	patch = mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(nil).Build()
 	checker.publishRestoredCollection(job, 10)
 	patch.UnPatch()
-	checker.checkJobs()
+	checker.tryTimeoutJob(job) // Snapshot from before completion.
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, recovered.GetJob(ctx, 100).GetState())
 }
 
@@ -197,7 +197,7 @@ func TestSnapshotRestoreLatencyMetrics_AfterReload(t *testing.T) {
 	require.NoError(t, err)
 	before := &dto.Metric{}
 	require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
-	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: mt, CollectionRestorer: noopCollectionRestorer{}}
+	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: mt}
 	checker.publishRestoredCollection(recovered.GetJob(ctx, 100), 10)
 	completed := recovered.GetJob(ctx, 100)
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, completed.GetState())
@@ -225,7 +225,7 @@ func TestSnapshotRestoreLatencyMetrics_InvalidStartTime(t *testing.T) {
 			require.NoError(t, copies.AddJob(ctx, job))
 			before := &dto.Metric{}
 			require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
-			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: mt, CollectionRestorer: noopCollectionRestorer{}}
+			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: mt}
 			checker.publishRestoredCollection(job, 10)
 			after := &dto.Metric{}
 			require.NoError(t, metrics.CopySegmentJobLatency.Write(after))

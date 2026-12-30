@@ -59,8 +59,8 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	// retires L0 and publishes target deltas together, so observing retirement
 	// must never allow a pre-compaction data snapshot through.
 	var legacyL0s copysegment.LegacyCopyL0s
-	if indexMode != types.QueryViewIndexMetadataOnly {
-		legacyL0s = copysegment.SnapshotLegacyCopyL0s(ctx, s.meta, s.copySegmentMeta, collectionID)
+	if ids := s.legacyCopyL0IDs[collectionID]; len(ids) > 0 && indexMode != types.QueryViewIndexMetadataOnly {
+		legacyL0s = copysegment.SnapshotLegacyCopyL0s(ctx, s.meta, collectionID, ids)
 	}
 	indexes, segmentIndexes, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
 	indexInfos := packQueryViewCollectionIndexInfos(indexes)

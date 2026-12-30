@@ -20,39 +20,21 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
-	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
-
-type recordingCopyScheduler struct {
-	task2.GlobalScheduler
-	enqueuedTaskIDs []int64
-	removedTaskIDs  []int64
-	abortedTaskIDs  []int64
-}
-
-func (r *recordingCopyScheduler) Enqueue(t task2.Task) {
-	if copyTask, ok := t.(CopySegmentTask); ok {
-		r.enqueuedTaskIDs = append(r.enqueuedTaskIDs, copyTask.GetTaskId())
-	}
-}
-
-func (r *recordingCopyScheduler) RemoveTask(taskID int64) {
-	r.removedTaskIDs = append(r.removedTaskIDs, taskID)
-}
-
-func (r *recordingCopyScheduler) AbortAndRemoveTask(taskID int64) {
-	r.abortedTaskIDs = append(r.abortedTaskIDs, taskID)
-}
 
 type CopySegmentInspectorSuite struct {
 	suite.Suite
@@ -60,10 +42,11 @@ type CopySegmentInspectorSuite struct {
 	collectionID int64
 	jobID        int64
 
-	catalog   *kvdatacoord.Catalog
+	catalog   *mocks.GenericCatalog
+	broker    *broker.MockBroker
 	meta      *meta.Meta
 	copyMeta  CopySegmentMeta
-	scheduler *recordingCopyScheduler
+	scheduler *task2.MockGlobalScheduler
 	inspector *Inspector
 }
 
@@ -73,10 +56,25 @@ func (s *CopySegmentInspectorSuite) SetupTest() {
 	s.collectionID = 1
 	s.jobID = 100
 
-	s.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	s.catalog = mocks.NewGenericCatalog(s.T())
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+
+	s.broker = broker.NewMockBroker(s.T())
 
 	dm := &index.IndexTestMetas{}
-	s.meta, err = meta.NewMeta(context.TODO(), s.catalog, nil, metacache.NewMetaStore(s.catalog), nil, index.LoadIndexTestMetas(s.catalog, dm))
+	s.meta, err = meta.NewMeta(context.TODO(), s.catalog, nil, metacache.NewMetaStore(s.catalog), s.broker, index.LoadIndexTestMetas(s.catalog, dm))
 	s.NoError(err)
 	s.meta.AddCollection(&meta.CollectionInfo{
 		ID:     s.collectionID,
@@ -86,7 +84,7 @@ func (s *CopySegmentInspectorSuite) SetupTest() {
 	s.copyMeta, err = NewCopySegmentMeta(context.TODO(), s.catalog, s.meta, dm.IndexMeta, nil, nil)
 	s.NoError(err)
 
-	s.scheduler = &recordingCopyScheduler{}
+	s.scheduler = task2.NewMockGlobalScheduler(s.T())
 
 	s.inspector = NewCopySegmentInspector(
 		context.TODO(),
@@ -105,13 +103,15 @@ func TestCopySegmentInspector(t *testing.T) {
 }
 
 func (s *CopySegmentInspectorSuite) TestReloadFromMeta_NoPendingTasks() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -135,17 +135,18 @@ func (s *CopySegmentInspectorSuite) TestReloadFromMeta_NoPendingTasks() {
 
 	// Reload should not enqueue completed tasks
 	s.inspector.ReloadFromMeta()
-	s.Empty(s.scheduler.enqueuedTaskIDs)
 }
 
 func (s *CopySegmentInspectorSuite) TestReloadFromMeta_WithInProgressTasks() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
+
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -183,18 +184,24 @@ func (s *CopySegmentInspectorSuite) TestReloadFromMeta_WithInProgressTasks() {
 	s.NoError(err)
 
 	// Expect only the in-progress task to be enqueued
+	s.scheduler.EXPECT().Enqueue(mock.MatchedBy(func(t any) bool {
+		copyTask, ok := t.(CopySegmentTask)
+		return ok && copyTask.GetTaskId() == 1001
+	})).Once()
+
 	s.inspector.ReloadFromMeta()
-	s.Equal([]int64{1001}, s.scheduler.enqueuedTaskIDs)
 }
 
 func (s *CopySegmentInspectorSuite) TestProcessPending() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -217,11 +224,20 @@ func (s *CopySegmentInspectorSuite) TestProcessPending() {
 	s.NoError(err)
 
 	// Expect task to be enqueued
+	s.scheduler.EXPECT().Enqueue(mock.MatchedBy(func(t any) bool {
+		copyTask, ok := t.(CopySegmentTask)
+		return ok && copyTask.GetTaskId() == 1001
+	})).Once()
+
 	s.inspector.processPending(task)
-	s.Equal([]int64{1001}, s.scheduler.enqueuedTaskIDs)
 }
 
 func (s *CopySegmentInspectorSuite) TestProcessFailed_DropTargetSegments() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+
 	// Create target segments
 	seg1 := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:            101,
@@ -247,10 +263,9 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_DropTargetSegments() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobFailed,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -291,13 +306,15 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_DropTargetSegments() {
 }
 
 func (s *CopySegmentInspectorSuite) TestProcessFailed_NoTargetSegment() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil)
+
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobFailed,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -332,6 +349,11 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_NoTargetSegment() {
 }
 
 func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
+
 	// Create target segment
 	seg1 := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:            101,
@@ -347,10 +369,9 @@ func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             s.jobID,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -406,9 +427,14 @@ func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
 	err = s.copyMeta.AddTask(context.TODO(), task3)
 	s.NoError(err)
 
+	// Expect only the pending task to be enqueued
+	s.scheduler.EXPECT().Enqueue(mock.MatchedBy(func(t any) bool {
+		copyTask, ok := t.(CopySegmentTask)
+		return ok && copyTask.GetTaskId() == 1001
+	})).Once()
+
 	// Inspect should process pending and failed tasks
 	s.inspector.inspect()
-	s.Equal([]int64{1001}, s.scheduler.enqueuedTaskIDs)
 
 	// Verify failed task's target segment is dropped
 	segment := s.meta.GetSegment(context.TODO(), 101)
@@ -416,13 +442,15 @@ func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
 }
 
 func (s *CopySegmentInspectorSuite) TestInspect_MultipleJobs() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(2)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(2)
+
 	// Create two jobs
 	job1 := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             100,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        100,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("job1"),
 	}
@@ -431,10 +459,9 @@ func (s *CopySegmentInspectorSuite) TestInspect_MultipleJobs() {
 
 	job2 := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:             200,
-			CollectionId:      s.collectionID,
-			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			CreatesCollection: true,
+			JobId:        200,
+			CollectionId: s.collectionID,
+			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 		},
 		Tr: timerecord.NewTimeRecorder("job2"),
 	}
@@ -471,8 +498,9 @@ func (s *CopySegmentInspectorSuite) TestInspect_MultipleJobs() {
 	s.NoError(err)
 
 	// Expect both tasks to be enqueued
+	s.scheduler.EXPECT().Enqueue(mock.Anything).Times(2)
+
 	s.inspector.inspect()
-	s.Equal([]int64{1001, 2001}, s.scheduler.enqueuedTaskIDs)
 }
 
 func (s *CopySegmentInspectorSuite) TestClose() {
@@ -491,15 +519,17 @@ func (s *CopySegmentInspectorSuite) TestInspect_EmptyJobs() {
 }
 
 func (s *CopySegmentInspectorSuite) TestInspect_JobsAreSorted() {
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentJobType)).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CopySegmentTaskType)).Return(nil).Times(3)
+
 	// Create jobs with non-sequential IDs to test sorting
 	jobs := []int64{300, 100, 200}
 	for _, jobID := range jobs {
 		job := &Job{
 			CopySegmentJob: &datapb.CopySegmentJob{
-				JobId:             jobID,
-				CollectionId:      s.collectionID,
-				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
-				CreatesCollection: true,
+				JobId:        jobID,
+				CollectionId: s.collectionID,
+				State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
 			},
 			Tr: timerecord.NewTimeRecorder("job"),
 		}
@@ -522,8 +552,16 @@ func (s *CopySegmentInspectorSuite) TestInspect_JobsAreSorted() {
 		s.NoError(err)
 	}
 
+	// Track the order of task IDs being enqueued
+	var enqueuedTaskIDs []int64
+	s.scheduler.EXPECT().Enqueue(mock.Anything).Run(func(t task2.Task) {
+		copyTask, ok := t.(CopySegmentTask)
+		s.True(ok)
+		enqueuedTaskIDs = append(enqueuedTaskIDs, copyTask.GetTaskId())
+	}).Times(3)
+
 	s.inspector.inspect()
 
 	// Verify tasks were processed in order of job IDs (100, 200, 300)
-	s.Equal([]int64{1001, 2001, 3001}, s.scheduler.enqueuedTaskIDs)
+	s.Equal([]int64{1001, 2001, 3001}, enqueuedTaskIDs)
 }

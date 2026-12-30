@@ -205,3 +205,37 @@ func TestRestoreCollectionEnforcesMultiIndexGateAndCap(t *testing.T) {
 		})
 	})
 }
+
+func TestRestoreLegacyWALAfterUpgrade(t *testing.T) {
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	copies, err := copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+	sm := &Manager{meta: m, copySegmentMeta: copies, CollectionRestorer: &rootcoord.Core{}, snapshotMeta: &SnapshotMeta{}}
+	// Once the job is durable, replay must only resume the pin release.
+	func() {
+		unpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, merr.ErrServiceUnavailable).Build()
+		defer unpin.UnPatch()
+		_, err := sm.RestoreData(ctx, 1, "snapshot", 100, 77, 7)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}()
+	sm.copySegmentMeta, err = copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+	id, err := sm.RestoreData(ctx, 1, "snapshot", 100, 77, 7)
+	require.NoError(t, err)
+	require.EqualValues(t, 77, id)
+	require.EqualValues(t, 7, sm.copySegmentMeta.GetJob(ctx, id).GetPinId())
+	for range 2 {
+		id, err = sm.RestoreExternalData(ctx, 1, "snapshot", "s3://bucket/snapshot", 200, 78, "", "")
+		require.NoError(t, err)
+		require.EqualValues(t, 78, id)
+	}
+	for _, jobID := range []int64{77, 78} {
+		job := sm.copySegmentMeta.GetJob(ctx, jobID)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, job.GetState())
+		require.Contains(t, job.GetReason(), copysegment.LegacyRestoreFailure)
+		require.Empty(t, job.GetIdMappings())
+		require.Empty(t, sm.copySegmentMeta.GetTasksByJobID(ctx, jobID))
+	}
+}

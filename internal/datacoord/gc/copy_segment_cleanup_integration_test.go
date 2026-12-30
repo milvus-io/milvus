@@ -20,11 +20,11 @@ import (
 	"context"
 	"path"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -42,31 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-type stubCopyCleanupCluster struct {
-	session.Cluster
-	queryFn func(int64, *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
-	dropFn  func(int64, *datapb.DropCopySegmentRequest) error
-}
-
-func (c *stubCopyCleanupCluster) QueryCopySegment(nodeID int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-	return c.queryFn(nodeID, req)
-}
-
-func (c *stubCopyCleanupCluster) DropCopySegmentAttempt(nodeID int64, req *datapb.DropCopySegmentRequest) error {
-	if c.dropFn != nil {
-		return c.dropFn(nodeID, req)
-	}
-	return nil
-}
-
-func (c *stubCopyCleanupCluster) DropCopySegment(nodeID int64, taskID int64) error {
-	return c.DropCopySegmentAttempt(nodeID, &datapb.DropCopySegmentRequest{TaskID: taskID})
-}
-
-func (c *stubCopyCleanupCluster) QuerySlot() map[int64]*session.WorkerSlots {
-	return map[int64]*session.WorkerSlots{}
-}
 
 func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 	for _, scenario := range []struct {
@@ -103,26 +78,15 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 			for _, prefix := range task.GetCleanupPrefixes() {
 				require.NoError(t, m.ChunkManager.Write(ctx, prefix+"artifact", []byte("completed worker output")))
 			}
-			checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: stubCollectionRestorer{}}
+			checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies}
 			checker.CheckFailedJob(copies.GetJob(ctx, 100))
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
 			require.False(t, task.GetCleanupRequired())
-			var dropCalls atomic.Int32
-			cluster := &stubCopyCleanupCluster{
-				queryFn: func(nodeID int64, _ *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-					require.EqualValues(t, 42, nodeID)
-					return &datapb.QueryCopySegmentResponse{
-						State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-						SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 2001}},
-					}, nil
-				},
-				dropFn: func(nodeID int64, req *datapb.DropCopySegmentRequest) error {
-					require.EqualValues(t, 42, nodeID)
-					require.Equal(t, task.GetTaskId(), req.GetTaskID())
-					dropCalls.Add(1)
-					return nil
-				},
-			}
+			cluster := session.NewMockCluster(t)
+			cluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(&datapb.QueryCopySegmentResponse{
+				State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+				SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 2001}},
+			}, nil)
 			if scenario.failSave {
 				var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
 				failure := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
@@ -159,12 +123,8 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 				default:
 					t.Fatal("restart must re-enqueue the failed task for cleanup admission")
 				}
-				transientCluster := &stubCopyCleanupCluster{
-					queryFn: func(nodeID int64, _ *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-						require.EqualValues(t, 42, nodeID)
-						return nil, merr.ErrServiceUnavailable
-					},
-				}
+				transientCluster := session.NewMockCluster(t)
+				transientCluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(nil, merr.ErrServiceUnavailable)
 				task.QueryTaskOnWorker(transientCluster)
 				require.Equal(t, taskcommon.InProgress, task.GetTaskState())
 				require.False(t, task.GetCleanupRequired(), "transient query failures must not authorize deletion")
@@ -174,16 +134,10 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 					datapb.CopySegmentTaskState_CopySegmentTaskPending,
 					datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
 				} {
-					runningQueries := 0
-					runningCluster := &stubCopyCleanupCluster{
-						queryFn: func(nodeID int64, _ *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-							require.EqualValues(t, 42, nodeID)
-							runningQueries++
-							return &datapb.QueryCopySegmentResponse{State: state}, nil
-						},
-					}
+					runningCluster := session.NewMockCluster(t)
+					runningCluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(
+						&datapb.QueryCopySegmentResponse{State: state}, nil).Once()
 					task.QueryTaskOnWorker(runningCluster)
-					require.Equal(t, 1, runningQueries)
 					require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
 					require.Equal(t, taskcommon.InProgress, task.GetTaskState(), "nonterminal worker response must retain cleanup polling")
 					require.EqualValues(t, 42, task.GetNodeId())
@@ -191,17 +145,8 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 				}
 			}
 			if scenario.workerLost {
-				lostDrops := 0
-				lostCluster := &stubCopyCleanupCluster{
-					queryFn: func(nodeID int64, _ *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
-						require.EqualValues(t, 42, nodeID)
-						return nil, merr.WrapErrNodeNotFound(42)
-					},
-					dropFn: func(int64, *datapb.DropCopySegmentRequest) error {
-						lostDrops++
-						return nil
-					},
-				}
+				lostCluster := session.NewMockCluster(t)
+				lostCluster.EXPECT().QueryCopySegment(int64(42), mock.Anything).Return(nil, merr.WrapErrNodeNotFound(42))
 				var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
 				failure := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
 					if metastore.Writes(actions, metastore.CopySegmentTaskType) {
@@ -218,8 +163,9 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 				task.QueryTaskOnWorker(lostCluster)
 				require.Equal(t, int64(meta.NullNodeID), task.GetNodeId())
 				task.DropTaskOnWorker(lostCluster) // No RPC after confirmed worker loss.
-				require.Zero(t, lostDrops)
 			} else if scenario.failSave || scenario.workerRunning {
+				cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{}).Maybe()
+				cluster.EXPECT().DropCopySegment(int64(42), task.GetTaskId()).Return(nil).Once()
 				scheduler := dctask.NewGlobalTaskScheduler(ctx, cluster)
 				scheduler.Enqueue(task)
 				scheduler.Start()
@@ -227,7 +173,6 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 				require.Eventually(t, func() bool { return task.GetNodeId() == meta.NullNodeID }, 10*time.Second, 10*time.Millisecond,
 					"scheduler must retry cleanup admission before releasing the completed worker task")
 				scheduler.Stop()
-				require.Equal(t, int32(1), dropCalls.Load())
 			} else {
 				task.QueryTaskOnWorker(cluster)
 			}
@@ -357,7 +302,7 @@ func TestRejectedCopyCleanupSkipsActivePublication(t *testing.T) {
 		t.Fatal("verification did not start")
 	}
 	require.True(t, task.GetCleanupRequired())
-	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: stubCollectionRestorer{}}
+	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies}
 	checker.CheckFailedJob(copysegment.NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobFailed))
 	inspector := &copysegment.Inspector{Ctx: ctx, Meta: m, CopyMeta: copies}
 	inspector.ProcessFailed(task)
