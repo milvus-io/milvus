@@ -20,6 +20,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestPackedFFIReaderPhysicalSchemaRequiresOneFile(t *testing.T) {
+	// A stream cannot infer a single type contract from unrelated files.
+	files := []Fragment{{FilePath: "a", EndRow: 1}, {FilePath: "b", EndRow: 1}}
+	columns := []string{"0", "1"}
+	for _, count := range []int{0, 2} {
+		_, err := NewFFIPackedReaderWithFragments(columns, "parquet", files[:count], nil, columns,
+			8192, nil, nil, ExternalSpecContext{})
+		require.ErrorContains(t, err, "one Parquet fragment")
+	}
+}
+
 func TestPackedFFIReader(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

@@ -88,6 +88,9 @@ func NewFFIPackedReaderWithExtfs(
 	storagePluginContext *indexcgopb.StoragePluginContext,
 	extfs ExternalSpecContext,
 ) (*FFIPackedReader, error) {
+	if schema == nil {
+		return nil, merr.WrapErrServiceInternalMsg("manifest reader requires a schema")
+	}
 	cLoonManifest, err := GetManifestHandleWithExtfs(manifestPath, storageConfig, extfs)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get manifest")
@@ -123,9 +126,9 @@ func NewFFIPackedReaderWithExtfs(
 }
 
 // NewFFIPackedReaderWithFragments opens a packed reader from explicit physical
-// fragments. It is used for StorageV3 deltalogs where the manifest already
-// provides each file's EntriesNum and the caller must preserve those row
-// boundaries when constructing column groups.
+// fragments. For one file with named columns, a nil schema requests the
+// physical types from the same open. Type inference across files is unsafe
+// because the stream has one schema for every batch.
 func NewFFIPackedReaderWithFragments(
 	columns []string,
 	format string,
@@ -137,6 +140,9 @@ func NewFFIPackedReaderWithFragments(
 	storagePluginContext *indexcgopb.StoragePluginContext,
 	extfs ExternalSpecContext,
 ) (*FFIPackedReader, error) {
+	if schema == nil && (format != "parquet" || len(fragments) != 1 || len(neededColumns) == 0) {
+		return nil, merr.WrapErrServiceInternalMsg("physical schema requires one Parquet fragment and named columns")
+	}
 	readerFragments, err := resolveFFIReaderFragments(fragments, storageConfig, extfs)
 	if err != nil {
 		return nil, err
@@ -197,10 +203,13 @@ func openFFIPackedReader(
 	extfs ExternalSpecContext,
 	open ffiReaderOpenFunc,
 ) (*FFIPackedReader, error) {
-	var cas cdata.CArrowSchema
-	cdata.ExportArrowSchema(schema, &cas)
-	cSchema := (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
-	defer cdata.ReleaseCArrowSchema(&cas)
+	var cSchema *C.struct_ArrowSchema
+	if schema != nil {
+		var cas cdata.CArrowSchema
+		cdata.ExportArrowSchema(schema, &cas)
+		cSchema = (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
+		defer cdata.ReleaseCArrowSchema(&cas)
+	}
 
 	var cPackedReader C.CFFIPackedReader
 
@@ -253,6 +262,9 @@ func openFFIPackedReader(
 		return nil, merr.WrapErrStorage(err, "failed to import record reader")
 	}
 
+	if schema == nil {
+		schema = recordReader.schema
+	}
 	return &FFIPackedReader{
 		cPackedReader: cPackedReader,
 		recordReader:  recordReader,

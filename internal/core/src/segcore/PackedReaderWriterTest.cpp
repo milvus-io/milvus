@@ -424,6 +424,30 @@ TEST_F(CPackedImportTest,
         VerifyPackedFileReadable(path, written_schema, nullptr, 3));
 }
 
+TEST(CPackedTest, RejectNonDeltalogBeforeProjection) {
+    auto path = TestLocalPath + "non_deltalog";
+    std::shared_ptr<arrow::Schema> written;
+    ASSERT_NO_FATAL_FAILURE(WriteInt64File(path, 3, &written));
+    // Field 100 matches neither 0 nor 1. A projected scan can see only EOF.
+    auto field = written->field(0);
+    auto requested =
+        arrow::schema({field->WithMetadata(arrow::key_value_metadata(
+                           {milvus_storage::ARROW_FIELD_ID_KEY}, {"0"})),
+                       field->WithMetadata(arrow::key_value_metadata(
+                           {milvus_storage::ARROW_FIELD_ID_KEY}, {"1"}))});
+    ArrowSchema schema{};
+    ASSERT_TRUE(arrow::ExportSchema(*requested, &schema).ok());
+    char* paths[] = {path.data()};
+    CPackedReader reader = nullptr;
+    ASSERT_TRUE(CheckStatus(
+        NewPackedReader(paths, 1, &schema, 1 << 20, false, &reader, nullptr)));
+    auto close_reader = folly::makeGuard([&] { CloseReader(reader); });
+    auto status = ValidatePackedDeltalog(reader);
+    EXPECT_EQ(status.error_code,
+              static_cast<int>(milvus::ErrorCode::DataFormatBroken));
+    EXPECT_FALSE(CheckStatus(status));
+}
+
 // The eager mode must return the same rows, in the same order, as the lazy
 // mode. The last mode uses a read buffer smaller than the data, so the reader
 // takes the file in more than one round.
