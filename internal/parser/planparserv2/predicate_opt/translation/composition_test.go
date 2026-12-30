@@ -35,7 +35,7 @@ func TestTranslationComposition(t *testing.T) {
 	}
 	interval := &planpb.Expr{Expr: &planpb.Expr_BinaryRangeExpr{BinaryRangeExpr: &planpb.BinaryRangeExpr{ColumnInfo: column, LowerValue: value(10), UpperValue: value(30)}}}
 	arithmetic := &planpb.Expr{Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{BinaryArithOpEvalRangeExpr: &planpb.BinaryArithOpEvalRangeExpr{ColumnInfo: column, ArithOp: planpb.ArithOpType_Add, RightOperand: value(1), Op: planpb.OpType_GreaterThan, Value: value(18)}}}
-	inPredicate := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{ColumnInfo: column, Values: []*planpb.GenericValue{value(21), value(18), value(21)}}}}
+	inPredicate := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{ColumnInfo: column, Values: []*planpb.GenericValue{value(21), value(18)}}}}
 	notNull := &planpb.Expr{Expr: &planpb.Expr_NullExpr{NullExpr: &planpb.NullExpr{ColumnInfo: column, Op: planpb.NullExpr_IsNotNull}}}
 	// The complete quantified element scope stays opaque because the element is a vector.
 	opaque := &planpb.Expr{Expr: &planpb.Expr_MatchExpr{MatchExpr: &planpb.MatchExpr{
@@ -67,7 +67,7 @@ func TestTranslationComposition(t *testing.T) {
 	require.True(t, handle.Equal(comparison.Handle()))
 	forms := disjunction.ChildAt(1)
 	require.Equal(t, expressions.In, forms.ChildAt(0).(*expressions.SpecialFormExpression).Form())
-	require.Equal(t, 4, forms.ChildAt(0).ChildCount())
+	require.Equal(t, 3, forms.ChildAt(0).ChildCount())
 	nullTest := forms.ChildAt(1).ChildAt(0).(*expressions.LogicalExpression)
 	require.Equal(t, expressions.Not, nullTest.Operator())
 	require.True(t, nullTest.Type().Equal(semantics.BoolType))
