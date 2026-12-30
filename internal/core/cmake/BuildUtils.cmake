@@ -264,6 +264,14 @@ ENDMACRO(clear_global_ccache_launchers)
 # Only choose a linker for ordinary single-config builds. A standalone probe
 # cannot verify coverage, LTO or custom linker arguments on all real targets.
 function(milvus_select_linker)
+    # The nested project(core) in src can run these hooks after this probe and enable IPO.
+    # The AWS audit also needs GNU ld's map entries for unused archives.
+    if (MILVUS_AUDIT_AWS_RUNTIME OR CMAKE_PROJECT_TOP_LEVEL_INCLUDES OR
+        CMAKE_PROJECT_INCLUDE OR CMAKE_PROJECT_INCLUDE_BEFORE OR
+        CMAKE_PROJECT_core_INCLUDE OR CMAKE_PROJECT_core_INCLUDE_BEFORE)
+        return()
+    endif()
+
     # Inherited interface libraries can also carry linker and LTO requirements.
     get_directory_property(inherited_libraries LINK_LIBRARIES)
     get_directory_property(link_options LINK_OPTIONS)
