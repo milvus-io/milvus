@@ -114,12 +114,6 @@ struct OffsetPredicate::Worker {
           root(CompileExpression(owner.predicate_, query.get(), {}, false)) {
     }
 
-    void
-    FinalizeForOffsetEval() {
-        BindOffsetInputRecursive(root.get());
-        root->MarkNullRejecting();
-    }
-
     // Compile a task-private physical root directly without RawExprCacheAdapter:
     // sequential filter-cache and batch-LIKE rewrites for a full scan do not
     // apply to arbitrary candidate row offsets.
@@ -236,6 +230,9 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
     if (worker->root == nullptr || !worker->root->SupportOffsetInput()) {
         return nullptr;
     }
+    // Inspecting the tree chooses execution paths. A leaf may already
+    // know its result if this consumer treats NULL like false.
+    worker->root->MarkNullRejecting();
     bool has_heavy_leaf = false;
     if (!InspectOffsetPredicateTree(worker->root.get(), &has_heavy_leaf)) {
         return nullptr;
@@ -243,7 +240,7 @@ OffsetPredicate::BuildValidatedWorker(bool require_heavy_scan) const {
     if (require_heavy_scan && !has_heavy_leaf) {
         return nullptr;
     }
-    worker->FinalizeForOffsetEval();
+    BindOffsetInputRecursive(worker->root.get());
     return worker;
 }
 

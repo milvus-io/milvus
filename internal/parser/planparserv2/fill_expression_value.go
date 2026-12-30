@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/roaringfilter"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/valueset"
 )
 
 // MembershipPreflightBudget carries the membership-filter preflight state that
@@ -37,6 +38,8 @@ type MembershipPreflightBudget struct {
 	// hybrid sub-requests carry independent template maps, so the same name can
 	// legitimately refer to different blobs.
 	validated map[string]validatedRoaringBitmapBlob
+	// valueSets does the same for value sets.
+	valueSets map[string]valueset.Set
 }
 
 func NewMembershipPreflightBudget() *MembershipPreflightBudget {
@@ -75,28 +78,22 @@ func FillExpressionValueWithBudget(
 	templateValues map[string]*planpb.GenericValue,
 	budget *MembershipPreflightBudget,
 ) error {
-	return fillExpressionValueWithBudgetAndSchema(expr, templateValues, budget, nil)
+	return fillExpressionValueWithOptions(expr, templateValues, nil, &ParserVisitorArgs{MembershipBudget: budget})
 }
 
-// fillExpressionValueWithBudgetAndSchema preserves the public fill API for
-// hand-assembled plans while allowing the parser path to recover a field name
-// from the schema for fill-time membership diagnostics.
-func fillExpressionValueWithBudgetAndSchema(
-	expr *planpb.Expr,
-	templateValues map[string]*planpb.GenericValue,
-	budget *MembershipPreflightBudget,
-	schema *typeutil.SchemaHelper,
-) error {
-	return fillExpressionValueWithOptions(expr, templateValues, budget, schema, false)
-}
-
+// fillExpressionValueWithOptions serves both the public fill API, which has no
+// schema, and the parser, which passes one so that membership diagnostics can
+// name the field. A nil args means the defaults.
 func fillExpressionValueWithOptions(
 	expr *planpb.Expr,
 	templateValues map[string]*planpb.GenericValue,
-	budget *MembershipPreflightBudget,
 	schema *typeutil.SchemaHelper,
-	disallowApproximateMembership bool,
+	args *ParserVisitorArgs,
 ) error {
+	if args == nil {
+		args = &ParserVisitorArgs{}
+	}
+	budget := args.MembershipBudget
 	if budget == nil {
 		budget = NewMembershipPreflightBudget()
 	}
@@ -105,7 +102,8 @@ func fillExpressionValueWithOptions(
 		return err
 	}
 	ctx.schema = schema
-	ctx.disallowApproximateMembership = disallowApproximateMembership
+	ctx.disallowApproximateMembership = args.DisallowApproximateMembership
+	ctx.valueSets = args.ValueSets
 	if err := fillExpressionValue(expr, templateValues, ctx); err != nil {
 		return err
 	}
@@ -113,9 +111,11 @@ func fillExpressionValueWithOptions(
 }
 
 type fillExpressionContext struct {
+	budget                        *MembershipPreflightBudget
 	validatedRoaringBlobs         map[string]validatedRoaringBitmapBlob
 	schema                        *typeutil.SchemaHelper
 	disallowApproximateMembership bool
+	valueSets                     map[string]valueset.Set
 }
 
 type roaringTemplateBlob struct {
@@ -165,7 +165,7 @@ func preflightMembershipFilterValues(
 	templateValues map[string]*planpb.GenericValue,
 	budget *MembershipPreflightBudget,
 ) (*fillExpressionContext, error) {
-	ctx := &fillExpressionContext{}
+	ctx := &fillExpressionContext{budget: budget}
 	if expr == nil || !expr.GetIsTemplate() {
 		return ctx, nil
 	}
@@ -207,7 +207,7 @@ func preflightMembershipFilterValues(
 		kind, _ := sniffMembershipKind(blobValue.BytesVal)
 
 		// Charge the BODY, matching the per-blob gate this early check mirrors:
-		// both MBF1 and MRB1 allow their fixed 32-byte header on top of the
+		// every format allows its fixed 32-byte header on top of the
 		// body budget, so a whole-blob charge would silently halve the usable
 		// tier for a maximum-sized filter (a 64 MiB SBBF body arrives as
 		// 64 MiB + 32 bytes). An unresolvable kind charges the full length,
@@ -221,6 +221,10 @@ func preflightMembershipFilterValues(
 		case membershipRoaring:
 			if chargeBytes > roaringfilter.HeaderSize {
 				chargeBytes -= roaringfilter.HeaderSize
+			}
+		case membershipValueSet:
+			if chargeBytes > valueset.HeaderSize {
+				chargeBytes -= valueset.HeaderSize
 			}
 		}
 		if budget.occurrenceBytes > budget.maxPlanSize || chargeBytes > budget.maxPlanSize-budget.occurrenceBytes {
@@ -296,6 +300,9 @@ func fillExpressionValue(
 
 	switch e := expr.GetExpr().(type) {
 	case *planpb.Expr_TermExpr:
+		if set, ok := ctx.valueSets[e.TermExpr.GetTemplateVariableName()]; ok {
+			return fillValueSet(expr, e.TermExpr.GetColumnInfo(), set, ctx)
+		}
 		return FillTermExpressionValue(e.TermExpr, templateValues)
 	case *planpb.Expr_UnaryExpr:
 		return fillExpressionValue(e.UnaryExpr.GetChild(), templateValues, ctx)
@@ -349,7 +356,8 @@ func fillExpressionValue(
 		// the template value is known, the client-built blob is validated and
 		// the call is materialized into its dedicated plan node here —
 		// BloomFilterExpr for the bloom kind, RoaringFilterExpr for roaring,
-		// selected by blob magic (with an optional explicit type consistency pin).
+		// ValueSetExpr for a value set, selected by blob magic (with an optional
+		// explicit type consistency pin).
 		if isMembershipFunctionName(e.CallExpr.GetFunctionName()) {
 			return fillMembershipMatchExpressionValue(expr, e.CallExpr, templateValues, ctx)
 		}

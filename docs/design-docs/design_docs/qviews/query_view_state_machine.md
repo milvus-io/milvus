@@ -76,7 +76,9 @@ a replacement when DataVersion advances, even if membership is unchanged.
 - All SN and QNs have reported Ready (automatic transition from Preparing).
 
 **Automatic Behavior:**
-1. Push Up to SN.
+1. Emit an in-memory Up command for SN. The manager may briefly defer only
+   this command in the [cohort barrier](shard_view_management.md#bounded-replica-promotion).
+   SN already Up during recovery goes directly to durable Up.
 
 **Transitions:**
 
@@ -87,7 +89,7 @@ a replacement when DataVersion advances, even if membership is unchanged.
 
 **Possible Peer States (and Coord's reaction):**
 - **SN**: Ready / Up
-  - Ready (Up push not yet delivered) → Coord re-pushes Up.
+  - Ready → Coord re-pushes Up or coalesces it within the original deadline.
   - Up → Coord transitions to Up.
 - **QN**: Ready / Unrecoverable
   - Ready → Coord does nothing; normal.
@@ -171,7 +173,11 @@ a replacement when DataVersion advances, even if membership is unchanged.
 - Manager calls `EnterUnrecoverable` from Preparing, Ready, or Up, for example
   when preempting an in-flight view or handling RequestRelease.
 
-> Note: QueryNode loss is delivered to Coord only for active QN-targeted syncs via `OnQueryNodeLost`. In Preparing it makes the view Unrecoverable; in Dropping it counts that QN cleanup as complete. SN is bound to the vchannel and never experiences "node lost" from Coord's per-view perspective; SN unavailability is handled at the channel assignment level.
+> QueryNode loss reaches active syncs via `OnQueryNodeLost`. Preparing fails
+> and Dropping counts the node as cleaned up. Balancer node publications also
+> invalidate held Ready targets after their QN syncs complete. A lost target
+> enters Unrecoverable through the manager. Channel assignment handles SN
+> unavailability independently of the per-view state machine.
 
 **Automatic Behavior:**
 1. Persist Unrecoverable to ETCD (if not already persisted).
@@ -302,7 +308,9 @@ retain their resources.
 **Entry Conditions:**
 - Preparing resource preparation succeeded (internal automatic transition).
 
-**Automatic Behavior:** None; waiting for Coord to push Up.
+The SN waits for Up before planning. An existing Phase 2 plan
+can use this exact version with a call reference and no timed lease. Dropping
+waits for these references before releasing resources.
 
 **Transitions:**
 
@@ -380,7 +388,7 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 ### 2.5 Down
 
 **Entry Conditions:**
-- Received Down while Preparing, Ready, UpRecovering or Unrecoverable. These states hold no serving lease or active query references.
+- Received Down while Preparing, Ready, UpRecovering or Unrecoverable. These states hold no timed serving lease. A Ready scope may still hold a call reference.
 - Received Down while Up and completed local lease and query-reference drain.
 
 **Automatic Behavior:**

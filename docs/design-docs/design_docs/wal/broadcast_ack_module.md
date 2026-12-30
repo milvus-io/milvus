@@ -47,6 +47,18 @@ Different lanes can make progress concurrently. A PChannel-level message such
 as FlushAll waits for all earlier tasks on the PChannel, including ordinary
 control copies. Later ordinary tasks in every lane wait for that ACK.
 
+Under `ackTaskMu`, each accepted broadcast receives a local sequence number.
+Intrusive lists track all unfinished tasks, each lane, PChannel-wide gates,
+promotions and replicated copies in sequence order. A task belongs to either a
+lane or the PChannel-wide list, including when it is a promotion. Completion
+unlinks it in constant time. Poisoned tasks keep their places.
+
+Ordinary dispatch checks only changed lane heads against the oldest gate.
+Completing the last predecessor wakes a waiting gate. Removing the oldest
+gate or activating staged replay rechecks all active lane heads. Promotion
+still scans earlier unfinished tasks for poison and snapshots the earlier
+replicated copies in WAL order.
+
 An AlterReplicateConfig with `ForcePromote=true` and `Ignore=false` is the
 exception. It still needs its own exclusive callback and cannot pass a
 previous promotion or a poisoned predecessor. The dispatcher checks the

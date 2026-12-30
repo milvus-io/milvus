@@ -162,7 +162,7 @@ class MilvusConan(ConanFile):
         self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64", force=True)
         self.requires(
             self._system_openssl_ref
-            or "openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b",
+            or "openssl/3.5.10#da9860195189fb3a5812dc3243ec7869",
             force=True,
         )
         self.requires(
@@ -172,7 +172,7 @@ class MilvusConan(ConanFile):
             "grpc/1.67.1@milvus/dev#efeaa484b59bffaa579004d5e82ec4fd", force=True
         )
         self.requires("zlib/1.3.1#8045430172a5f8d56ba001b14561b4ea", force=True)
-        self.requires("libcurl/8.10.1#a3113369c86086b0e84231844e7ed0a9", force=True)
+        self.requires("libcurl/8.24.0#75336af317af632be595d8700886c823", force=True)
         self.requires(
             "nlohmann_json/3.11.3#ffb9e9236619f1c883e36662f944345d", force=True
         )

@@ -1,10 +1,8 @@
-// Licensed to the LF AI & Data foundation under one
-// or more contributor license agreements. See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership. The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License. You may obtain a copy of the License at
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 //
@@ -31,25 +29,13 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
 
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd/internal/etcdtest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func embeddedEtcdTestConfig(t *testing.T) *embed.Config {
-	t.Helper()
-	cfg := embed.NewConfig()
-	cfg.Dir = t.TempDir()
-	cfg.LogLevel = "error"
-	cfg.ListenClientUrls = []url.URL{{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", freePort(t))}}
-	cfg.AdvertiseClientUrls = cfg.ListenClientUrls
-	cfg.ListenPeerUrls = []url.URL{{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", freePort(t))}}
-	cfg.AdvertisePeerUrls = cfg.ListenPeerUrls
-	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
-	return cfg
-}
-
 func TestStartEmbeddedEtcdReady(t *testing.T) {
-	cfg := embeddedEtcdTestConfig(t)
-	e, err := startEmbeddedEtcd(cfg, 10*time.Second)
+	cfg := etcdtest.NewConfig(t.TempDir(), 0, 0)
+	e, err := startEmbeddedEtcd(cfg, etcdtest.ReadyTimeout)
 	require.NoError(t, err)
 	t.Cleanup(e.Close)
 	select {
@@ -73,7 +59,8 @@ func TestStartEmbeddedEtcdReady(t *testing.T) {
 }
 
 func TestStartEmbeddedEtcdTimeout(t *testing.T) {
-	cfg := embeddedEtcdTestConfig(t)
+	// Use concrete ports to verify that both listeners can be rebound after timeout.
+	cfg := etcdtest.NewConfig(t.TempDir(), freePort(t), freePort(t))
 	// Only start one member of a two-member cluster: without a quorum,
 	// it cannot publish its member information and become ready.
 	cfg.InitialCluster += fmt.Sprintf(",missing=http://127.0.0.1:%d", freePort(t))
@@ -101,9 +88,9 @@ func TestStartEmbeddedEtcdTimeout(t *testing.T) {
 }
 
 func TestStartEmbeddedEtcdInvalidConfig(t *testing.T) {
-	cfg := embeddedEtcdTestConfig(t)
+	cfg := etcdtest.NewConfig(t.TempDir(), 0, 0)
 	cfg.InitialCluster = "other=http://127.0.0.1:2380"
-	e, err := startEmbeddedEtcd(cfg, 10*time.Second)
+	e, err := startEmbeddedEtcd(cfg, etcdtest.ReadyTimeout)
 	if e != nil {
 		t.Cleanup(e.Close)
 	}

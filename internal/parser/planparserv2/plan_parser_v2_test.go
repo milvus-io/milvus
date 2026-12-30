@@ -3398,6 +3398,12 @@ func Test_SegmentScorers(t *testing.T) {
 				},
 				kind: "roaring",
 			},
+			{
+				name:   "value_set",
+				filter: "membership_match(Int64Field, {ids}, type=value_set)",
+				values: idsTemplate(int64Set(t, 1, 2, 3).Blob()),
+				kind:   "value_set",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fs := &schemapb.FunctionScore{
@@ -3416,10 +3422,13 @@ func Test_SegmentScorers(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, plan.GetScorers(), 1)
 				filter := plan.GetScorers()[0].GetFilter()
-				if tc.kind == "bloom" {
+				switch tc.kind {
+				case "bloom":
 					assert.NotNil(t, filter.GetBloomFilterExpr())
-				} else {
+				case "roaring":
 					assert.NotNil(t, filter.GetRoaringFilterExpr())
+				default:
+					assert.NotNil(t, filter.GetValueSetExpr())
 				}
 			})
 		}
