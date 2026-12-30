@@ -395,7 +395,10 @@ if (MILVUS_USE_PCH AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
     target_link_libraries(milvus_unittest_pch PRIVATE
         GTest::gtest
         GTest::gmock
+        simdjson
         milvus_conan_deps)
+    # The test executables use PIE, while CMake defaults object libraries to PIC.
+    target_compile_options(milvus_unittest_pch PRIVATE ${CMAKE_CXX_COMPILE_OPTIONS_PIE})
     target_precompile_headers(milvus_unittest_pch PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch.hxx>
         $<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h>>)
@@ -404,7 +407,6 @@ if (MILVUS_USE_PCH AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
             CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
     endif()
     set(_MILVUS_UT_PCH_TARGETS
-        milvus_test_utils
         all_tests
         index_tests
         index_runtime_acceptance_test
