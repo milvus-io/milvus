@@ -472,11 +472,12 @@ DEB packages built from the standard image copy the library to
 with `scripts/prepare_kiwi.sh --library-only /opt/milvus/kiwi` and point
 the variable to `/opt/milvus/kiwi/libkiwi.so.0.26.0`.
 
-To mirror the shipped releases, configure the relevant HTTPS lists in
-`milvus.yaml`. Use the exact published archives, including their original
-compression. Each setting
-accepts a YAML list or comma-separated URLs. An empty list uses the official
-source. A nonempty list replaces it, in the order given.
+`milvus.yaml` lists the official download URLs for Sudachi, Kiwi and each
+shipped Lindera dictionary. To use a mirror, replace the corresponding
+`download_urls` value with a YAML list or comma-separated HTTPS URLs.
+RootCoord tries only those URLs, in order. A missing or empty setting keeps
+the original built-in source for older configurations. Mirrors must serve the
+exact published archives, including their original compression.
 
 ```yaml
 function:

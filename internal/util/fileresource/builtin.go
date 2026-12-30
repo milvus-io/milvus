@@ -68,10 +68,10 @@ func lookupBuiltin(selector string) (builtinArchive, error) {
 	switch a.Kind {
 	case "sudachi":
 		a.URLs = cfg.SudachiDownloadURLs.GetAsStrings()
-		official = "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/" + a.Filename
+		official = cfg.SudachiDownloadURLs.DefaultValue
 	case "kiwi":
 		a.URLs = cfg.KiwiDownloadURLs.GetAsStrings()
-		official = "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/" + a.Filename
+		official = cfg.KiwiDownloadURLs.DefaultValue
 	default:
 		kind := strings.TrimPrefix(a.Kind, "lindera:")
 		mirrors := cfg.LinderaDownloadUrls.GetValue()

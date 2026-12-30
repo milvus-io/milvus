@@ -59,6 +59,10 @@ func TestBuiltinSourceSelectors(t *testing.T) {
 		source, err := NewBuiltinSource(cm, selector)
 		require.NoError(t, err)
 		require.Equal(t, "objects/file_resource/builtin/"+file, source.Path())
+		require.NotEmpty(t, source.archive.URLs, selector)
+		for _, url := range source.archive.URLs {
+			require.True(t, strings.HasPrefix(url, "https://") && strings.HasSuffix(url, "/"+file), selector)
+		}
 		require.ErrorIs(t, source.Prepare(t.Context(), 1), merr.ErrParameterTooLarge)
 	}
 	for _, selector := range []string{
@@ -70,12 +74,18 @@ func TestBuiltinSourceSelectors(t *testing.T) {
 		_, err := NewBuiltinSource(cm, selector)
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	}
-	setting := &paramtable.Get().FunctionCfg.KiwiDownloadURLs
-	old := setting.SwapTempValue("https://first.invalid/a, https://second.invalid/b")
-	t.Cleanup(func() { setting.SwapTempValue(old) })
+	cfg := paramtable.Get()
+	setting := &cfg.FunctionCfg.KiwiDownloadURLs
+	t.Cleanup(func() { cfg.Reset(setting.Key) })
+	require.NoError(t, cfg.Save(setting.Key, "https://first.invalid/a, https://second.invalid/b"))
 	a, err := lookupBuiltin("kiwi:0.26.0")
 	require.NoError(t, err)
 	require.Equal(t, []string{"https://first.invalid/a", "https://second.invalid/b"}, a.URLs)
+
+	require.NoError(t, cfg.Save(setting.Key, ""))
+	a, err = lookupBuiltin("kiwi:0.26.0")
+	require.NoError(t, err)
+	require.Equal(t, []string{setting.DefaultValue}, a.URLs)
 }
 
 func TestConfiguredDictionaryRegistration(t *testing.T) {

@@ -383,6 +383,7 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",
 		Version:   "2.5.16",
+		Export:    true,
 		Sensitive: true,
 	}
 	p.LinderaDownloadUrls.Init(base.mgr)
@@ -390,8 +391,8 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	p.SudachiDownloadURLs = ParamItem{
 		Key:          "function.analyzer.sudachi.download_urls",
 		Version:      "3.1.0",
-		DefaultValue: "",
-		Doc:          "RootCoord tries these comma-separated HTTPS mirrors in order when registering the SudachiDict Core FileResource. Leave empty to use the official source.",
+		DefaultValue: "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/sudachidict_core-20261015-py3-none-any.whl",
+		Doc:          "HTTPS mirrors for SudachiDict Core, tried in order. Separate URLs with commas.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}
@@ -400,8 +401,8 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	p.KiwiDownloadURLs = ParamItem{
 		Key:          "function.analyzer.kiwi.download_urls",
 		Version:      "3.1.0",
-		DefaultValue: "",
-		Doc:          "RootCoord tries these comma-separated HTTPS mirrors in order when registering the Kiwi CoNGram FileResource. Leave empty to use the official source.",
+		DefaultValue: "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/kiwi_model_v0.26.0_base.tgz",
+		Doc:          "HTTPS mirrors for the Kiwi CoNGram model, tried in order. Separate URLs with commas.",
 		Export:       true,
 		Sensitivity:  Sensitive,
 	}

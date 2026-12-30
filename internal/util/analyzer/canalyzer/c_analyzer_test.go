@@ -381,10 +381,9 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	assert.Equal(t, params.TLSAllowedPath.GetValue(), options["tls_allowed_path"])
 	assert.Equal(t, localResourcePath, options[DefaultDictPathKey])
 	assert.Equal(t, pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()), options[ResourcePathKey])
-	assert.Equal(t,
-		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz", "http://b.test/ipadic.tar.gz"}},
-		options[LinderaDictURLKey],
-	)
+	urls, ok := options[LinderaDictURLKey].(map[string][]string)
+	require.True(t, ok)
+	assert.Equal(t, []string{"http://a.test/ipadic.tar.gz", "http://b.test/ipadic.tar.gz"}, urls["ipadic"])
 	assert.Equal(t,
 		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz"}},
 		buildLinderaDownloadURLs(map[string]string{".ipadic": "http://a.test/ipadic.tar.gz"}),

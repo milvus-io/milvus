@@ -202,7 +202,9 @@ func TestAnalyzerDownloadURLs(t *testing.T) {
 	var cfg functionConfig
 	cfg.init(base, defaultLocalStoragePath)
 	require.Equal(t, []string{"https://a.test/core.zip", "https://b.test/core.zip"}, cfg.SudachiDownloadURLs.GetAsStrings())
-	require.Equal(t, []string{}, cfg.KiwiDownloadURLs.GetAsStrings())
+	kiwiDefault := []string{cfg.KiwiDownloadURLs.DefaultValue}
+	require.NotEmpty(t, cfg.KiwiDownloadURLs.DefaultValue)
+	require.Equal(t, kiwiDefault, cfg.KiwiDownloadURLs.GetAsStrings())
 	for _, key := range []string{"function.analyzer.sudachi.download_urls", "function.analyzer.kiwi.download_urls"} {
 		require.True(t, base.Manager().IsSensitive(key), key)
 	}
@@ -214,7 +216,7 @@ func TestAnalyzerDownloadURLs(t *testing.T) {
 	const key = "function.analyzer.kiwi.download_urls"
 	require.NoError(t, base.Save(key, "https://a.test/model, https://b.test/model"))
 	require.NoError(t, base.Reset(key))
-	require.Equal(t, [][]string{{"https://a.test/model", "https://b.test/model"}, {}}, seen)
+	require.Equal(t, [][]string{{"https://a.test/model", "https://b.test/model"}, kiwiDefault}, seen)
 }
 
 func TestAnalyzerLocalResourcePath(t *testing.T) {
