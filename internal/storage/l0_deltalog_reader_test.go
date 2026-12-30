@@ -127,6 +127,55 @@ func TestL0DeltalogReader(t *testing.T) {
 	}
 }
 
+func TestL0DeltalogPackedReaderSelection(t *testing.T) {
+	paramtable.Init()
+	for _, pk := range []PrimaryKey{NewInt64PrimaryKey(-42), NewVarCharPrimaryKey("key-42")} {
+		t.Run(pk.Type().String(), func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
+			path := writeL0File(t, cfg, cm, l0Packed, pk)
+			for _, tc := range []struct {
+				name  string
+				count RwOption
+				ffi   bool
+			}{
+				{"trusted", WithDeltalogEntries(2), true},
+				{"path only", nil, false},
+				{"historical zero", WithDeltalogEntries(0), false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					// The caller's version alone must not select either packed API.
+					opts := []RwOption{WithVersion(StorageV3), WithStorageConfig(cfg), WithDeltalogReadAt(cm.ReadAt)}
+					if tc.count != nil {
+						opts = append(opts, tc.count)
+					}
+					reader, err := NewL0DeltalogReader(t.Context(), pk.Type(), path, opts...)
+					require.NoError(t, err)
+					defer reader.Close()
+					// A path reader also accepts WithVersion(StorageV3). Check the actual native backend.
+					inner := reader.(*l0DeltalogReader).reader
+					if tc.ffi {
+						require.IsType(t, (*ffiPackedRecordReader)(nil), inner)
+					} else {
+						require.IsType(t, (*IterativeRecordReader)(nil), inner)
+					}
+					var got DeleteData
+					err = VisitDeltalog(t.Context(), reader, pk.Type(), func(batch *DeleteBatch) error {
+						batch.AppendBatchTo(&got)
+						return nil
+					})
+					require.NoError(t, err)
+					require.Equal(t, []Timestamp{100, 120}, got.Tss)
+					require.Len(t, got.Pks, 2)
+					for _, key := range got.Pks {
+						require.Equal(t, pk.GetValue(), key.GetValue())
+					}
+				})
+			}
+		})
+	}
+}
+
 func singleFieldL0Blob(t *testing.T, values ...string) []byte {
 	t.Helper()
 	writer := newDeltalogStreamWriter(1, 2, 3)
