@@ -850,6 +850,12 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				mlog.Warn(ctx, "failed to prepare DataView flush snapshot", mlog.Err(err))
 				return merr.Status(err), nil
 			}
+			if s.meta != nil && s.meta.Ctx != nil {
+				if fenceErr := s.meta.Ctx.Err(); fenceErr != nil {
+					abortView()
+					return merr.Status(fenceErr), nil
+				}
+			}
 			// PrepareFlush holds the collection lock. Recheck after acquiring it:
 			// another flush may have committed while this RPC was waiting.
 			current := s.meta.GetSegment(ctx, req.GetSegmentID())
@@ -2272,6 +2278,17 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.AbortPartitionTasks(ctx, collectionID, partitionIDs...)
+	}
+	if len(partitionIDs) > 0 {
+		s.meta.AbortClusterSnapshotGroups(ctx, collectionID, partitionIDs...)
+	}
+	if _, err := s.meta.DeltaLedger().DropPartitionsWithCatalog(ctx, s.meta.Catalog, collectionID, partitionIDs...); err != nil {
+		mlog.Warn(ctx, "failed to delete partition cluster delta ledgers",
+			mlog.FieldCollectionID(collectionID), mlog.Int64s("partitionIDs", partitionIDs), mlog.Err(err))
+		return err
+	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
 	s.meta.RecomputeDataView(ctx, collectionID)
@@ -2294,6 +2311,24 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 			mlog.Warn(ctx, "TruncateChannelByTime failed", mlog.Err(err))
 			return err
 		}
+	}
+	unlockTrunc := s.meta.LockCollectionTruncate(collectionID)
+	defer unlockTrunc()
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.AbortCollectionTasks(ctx, collectionID)
+	}
+	s.meta.AbortClusterSnapshotGroups(ctx, collectionID)
+	if s.meta.DataViewManager != nil {
+		if err := s.meta.DataViewManager.ClearCollectionClusterStats(ctx, collectionID); err != nil {
+			mlog.Warn(ctx, "ClearCollectionClusterStats failed during DropSegmentsByTime",
+				mlog.Int64("collectionID", collectionID), mlog.Err(err))
+			return err
+		}
+	}
+	if _, err := s.meta.DeltaLedger().DropCollectionWithCatalog(ctx, s.meta.Catalog, collectionID); err != nil {
+		mlog.Warn(ctx, "failed to delete collection cluster delta ledgers during DropSegmentsByTime",
+			mlog.Int64("collectionID", collectionID), mlog.Err(err))
+		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
