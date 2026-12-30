@@ -49,7 +49,9 @@ class AsyncFileIO {
     [[nodiscard]] folly::coro::Task<int>
     Open(const char* path, int flags) const;
 
-    // One positioned write on a non-append fd. Callers handle short writes.
+    // One positioned write on a non-append fd. Split buffers larger than
+    // INT_MAX bytes and handle short writes. An oversized request or an
+    // offset outside the off_t range returns -EOVERFLOW before submission.
     [[nodiscard]] folly::coro::Task<int>
     WriteAt(int fd, size_t offset, std::span<const std::byte> data) const;
 
