@@ -229,14 +229,27 @@ func serializePrimitiveFieldData[T any](
 	}
 	// Reserve the first payload only. A reused builder must keep Arrow's
 	// amortized growth instead of copying the entire prefix on each append.
-	if strings, ok := builder.(*array.StringBuilder); ok && strings.Len() == 0 {
+	if strings, ok := builder.(*array.StringBuilder); ok {
 		var size int
 		for _, v := range any(values).([]string) {
 			size += len(v)
 		}
-		strings.ReserveData(size)
+		if err := checkArrowOffset(strings.DataLen(), size); err != nil {
+			return err
+		}
+		if strings.Len() == 0 {
+			strings.ReserveData(size)
+		}
 	}
 	batchBuilder.AppendValues(values, validData)
+	return nil
+}
+
+func appendBinaryValue(b *array.BinaryBuilder, v []byte) error {
+	if err := checkArrowOffset(b.DataLen(), len(v)); err != nil {
+		return err
+	}
+	b.Append(v)
 	return nil
 }
 
@@ -288,6 +301,13 @@ func serializeSparseFloatVectorFieldData(
 	binaryBuilder, ok := builder.(*array.BinaryBuilder)
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("expected sparse float vector binary builder, got %T", builder)
+	}
+	var size int
+	for _, value := range values {
+		size += len(value)
+	}
+	if err := checkArrowOffset(binaryBuilder.DataLen(), size); err != nil {
+		return err
 	}
 	binaryBuilder.AppendValues(values, validData)
 	return nil
@@ -445,6 +465,9 @@ func serializeDenseVectorFieldData(
 		}
 		typedBuilder.AppendValues(values, validData)
 	case *array.BinaryBuilder:
+		if err := checkArrowOffset(typedBuilder.DataLen(), len(rawData)); err != nil {
+			return err
+		}
 		if typedBuilder.Len() == 0 {
 			typedBuilder.ReserveData(len(rawData))
 		}
@@ -713,6 +736,9 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			if builder, ok := b.(*array.StringBuilder); ok {
 				if v, ok := v.(string); ok {
+					if err := checkArrowOffset(builder.DataLen(), len(v)); err != nil {
+						return err
+					}
 					builder.Append(v)
 					return nil
 				}
@@ -754,6 +780,9 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			if builder, ok := b.(*array.StringBuilder); ok {
 				if v, ok := v.(string); ok {
+					if err := checkArrowOffset(builder.DataLen(), len(v)); err != nil {
+						return err
+					}
 					builder.Append(v)
 					return nil
 				}
@@ -762,8 +791,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			if builder, ok := b.(*array.BinaryBuilder); ok {
 				switch v := v.(type) {
 				case TextLobRef:
-					builder.Append([]byte(v))
-					return nil
+					return appendBinaryValue(builder, []byte(v))
 				default:
 					return merr.WrapErrServiceInternalMsg("expected TEXT LOB reference value, got %T", v)
 				}
@@ -800,8 +828,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			if builder, ok := b.(*array.BinaryBuilder); ok {
 				if vv, ok := v.(*schemapb.ScalarField); ok {
 					if bytes, err := proto.Marshal(vv); err == nil {
-						builder.Append(bytes)
-						return nil
+						return appendBinaryValue(builder, bytes)
 					} else {
 						return merr.WrapErrSerializationFailed(err, "failed to marshal ScalarField")
 					}
@@ -839,21 +866,18 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			if builder, ok := b.(*array.BinaryBuilder); ok {
 				if vv, ok := v.([]byte); ok {
-					builder.Append(vv)
-					return nil
+					return appendBinaryValue(builder, vv)
 				}
 				if vv, ok := v.(*schemapb.ScalarField); ok {
 					if bytes, err := proto.Marshal(vv); err == nil {
-						builder.Append(bytes)
-						return nil
+						return appendBinaryValue(builder, bytes)
 					} else {
 						return merr.WrapErrSerializationFailed(err, "failed to marshal ScalarField")
 					}
 				}
 				if vv, ok := v.(*schemapb.VectorField); ok {
 					if bytes, err := proto.Marshal(vv); err == nil {
-						builder.Append(bytes)
-						return nil
+						return appendBinaryValue(builder, bytes)
 					} else {
 						return merr.WrapErrStorage(err, "failed to marshal VectorField")
 					}
@@ -918,8 +942,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 				return nil
 			}
 			if builder, ok := b.(*array.BinaryBuilder); ok {
-				builder.Append(v)
-				return nil
+				return appendBinaryValue(builder, v)
 			}
 			return merr.WrapErrServiceInternalMsg("expected []byte value, got %T", v)
 		}
@@ -1002,8 +1025,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 				return nil
 			}
 			if builder, ok := b.(*array.BinaryBuilder); ok {
-				builder.Append(bytesData)
-				return nil
+				return appendBinaryValue(builder, bytesData)
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.FixedSizeBinaryBuilder, got %T", b)
 		},
@@ -1057,7 +1079,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			case *array.FixedSizeBinaryBuilder:
 				builder.Append(bytesData)
 			case *array.BinaryBuilder:
-				builder.Append(bytesData)
+				return appendBinaryValue(builder, bytesData)
 			default:
 				return merr.WrapErrServiceInternalMsg("expected *array.FixedSizeBinaryBuilder or *array.BinaryBuilder, got %T", b)
 			}
@@ -1306,6 +1328,9 @@ func serializeNonElementNullableArrayOfVector(
 		if err != nil {
 			return err
 		}
+		if err := checkArrowOffset(valueBuilder.Len(), numVectors); err != nil {
+			return err
+		}
 		valueBuilder.Reserve(numVectors)
 		builder.Append(true)
 		for i := 0; i < numVectors; i++ {
@@ -1324,6 +1349,9 @@ func serializeNonElementNullableArrayOfVector(
 		floatsPerVector := bytesPerVector / 4
 		numVectors, err := validateVectorArrayElementCount(len(data), floatsPerVector)
 		if err != nil {
+			return err
+		}
+		if err := checkArrowOffset(valueBuilder.Len(), numVectors); err != nil {
 			return err
 		}
 		valueBuilder.Reserve(numVectors)
@@ -1395,6 +1423,12 @@ func serializeElementNullableArrayOfVector(
 
 	prepareRow := func(physicalVectors int) error {
 		if err := validateElementNullableVectorArrayValidity(elementValidData, physicalVectors); err != nil {
+			return err
+		}
+		if err := checkArrowOffset(valueBuilder.Len(), len(elementValidData)); err != nil {
+			return err
+		}
+		if err := checkArrowOffset(valueBuilder.DataLen(), physicalVectors*bytesPerVector); err != nil {
 			return err
 		}
 		valueBuilder.Reserve(len(elementValidData))
@@ -1969,7 +2003,12 @@ func appendSelectedValues[T any](builder interface {
 		for _, row := range rows {
 			size += len(data[row])
 		}
-		strings.ReserveData(size)
+		if err := checkArrowOffset(strings.DataLen(), size); err != nil {
+			return err
+		}
+		if strings.Len() == 0 {
+			strings.ReserveData(size)
+		}
 	}
 	for _, row := range rows {
 		if len(valid) > 0 && !valid[row] {

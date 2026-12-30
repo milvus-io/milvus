@@ -346,7 +346,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		rr.Close()
 		return nil, err
 	}
-	rr = newMaterializedRecordReader(rr, materializer)
+	rr = newMaterializedRecordReader(rr, materializer, uint64(writeBytes))
 	initReaderCost := time.Since(phaseStart)
 
 	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())

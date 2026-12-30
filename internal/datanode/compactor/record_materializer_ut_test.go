@@ -300,7 +300,7 @@ func TestRMBM25MaterializeBadOutputs(t *testing.T) {
 // failingFunctionMaterializer forces a Wrap-time error for failure-path tests.
 type failingFunctionMaterializer struct{}
 
-func (failingFunctionMaterializer) Materialize(storage.Record) (map[int64]arrow.Array, error) {
+func (failingFunctionMaterializer) Materialize(storage.Record) (map[int64]storage.FieldData, error) {
 	return nil, merr.WrapErrServiceInternalMsg("injected materialize failure")
 }
 
@@ -314,7 +314,7 @@ func TestRMMaterializedReaderWrapFailure(t *testing.T) {
 	ints := newInt64Array(t, []int64{1, 2})
 	defer ints.Release()
 	base := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{100: ints}}
-	reader := newMaterializedRecordReader(&stubRecordReader{records: []storage.Record{base}}, materializer)
+	reader := newMaterializedRecordReader(&stubRecordReader{records: []storage.Record{base}}, materializer, 0)
 
 	_, err := reader.Next()
 	require.Error(t, err)

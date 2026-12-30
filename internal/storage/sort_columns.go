@@ -17,7 +17,6 @@
 package storage
 
 import (
-	"math"
 	"runtime"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -66,11 +65,12 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 			}
 		}
 	}()
+	ends := sortedBatchEnds(input, rb.defaults, indices, batchSize)
 	var workers errgroup.Group
 	workers.SetLimit(runtime.GOMAXPROCS(0))
 	for i, field := range rb.fields {
 		workers.Go(func() error {
-			gathered, err := gatherSortColumn(input[i], indices, rb, i, batchSize)
+			gathered, err := gatherSortColumn(input[i], indices, rb, i, ends)
 			for _, chunk := range input[i] {
 				chunk.Release()
 			}
@@ -90,20 +90,15 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	table := array.NewTable(arrow.NewSchema(rb.arrowFields, nil), columns, int64(len(indices)))
 	defer table.Release()
 	field2Col := make(map[FieldID]int, len(columns))
-	var totalBytes uint64
 	for i, field := range rb.fields {
 		field2Col[field.GetFieldID()] = i
-		for _, chunk := range columns[i].Data().Chunks() {
-			totalBytes += calculateActualDataSize(chunk)
-		}
 	}
 	if onReady != nil {
 		onReady(table, field2Col)
 	}
 
-	// Split the table into batches near the writer's byte target.
-	rowsPerBatch := max(1, min(uint64(len(indices)), batchSize/max(1, totalBytes/uint64(len(indices)))))
-	reader := array.NewTableReader(table, int64(rowsPerBatch))
+	// TableReader stops at the aligned chunk boundaries chosen before gathering.
+	reader := array.NewTableReader(table, int64(len(indices)))
 	defer reader.Release()
 	var output RecordOutput
 	defer output.Wait()
@@ -119,16 +114,42 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	return output.Wait()
 }
 
-func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilder, colIdx int, batchSize uint64) (*arrow.Chunked, error) {
+// Plan the same row boundaries for every column, in sorted order. Averages
+// underestimate runs of large values. A single row is indivisible.
+func sortedBatchEnds(input [][]arrow.Array, defaults []appendValueDefault, indices []rowIndex, limit uint64) []int {
+	var fixed uint64
+	var variable []int
+	for field, chunks := range input {
+		if dt, ok := chunks[0].DataType().(arrow.FixedWidthDataType); ok {
+			fixed += uint64(max(dt.Bytes(), 1))
+		} else {
+			variable = append(variable, field)
+		}
+	}
+	var ends []int
+	var used uint64
+	for i, idx := range indices {
+		size := fixed
+		for _, field := range variable {
+			size += variableValueBytes(input[field][idx.ri], int(idx.i), defaults[field])
+		}
+		if i > 0 && (used >= limit || size > limit-used) {
+			ends = append(ends, i)
+			used = 0
+		}
+		used += size
+	}
+	return append(ends, len(indices))
+}
+
+func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilder, colIdx int, ends []int) (*arrow.Chunked, error) {
 	field := rb.fields[colIdx]
 	builder := rb.builders[colIdx]
 	defaults := rb.defaults[colIdx]
-	var size uint64
 	var targetCol arrow.Array
 	mixedNonNull := false
 	hasNulls := false
 	for _, col := range chunks {
-		size += calculateActualDataSize(col)
 		if col.NullN() != 0 {
 			hasNulls = true
 		}
@@ -160,59 +181,47 @@ func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilde
 			}
 		}
 	}
-	if canTake && size < math.MaxInt32 {
-		// The generic Arrow Go v17 variable-binary take kernel repeatedly grows
-		// its byte buffer. Reserve once and gather directly from the source chunks.
-		switch b := builder.(type) {
-		case *array.StringBuilder:
-			b.Reserve(len(indices))
-			b.ReserveData(selectedVariableBytes(chunks, indices))
-			gatherVariableValues[string, *array.String](chunks, indices, b.AppendValues)
-		case *array.BinaryBuilder:
-			b.Reserve(len(indices))
-			b.ReserveData(selectedVariableBytes(chunks, indices))
-			gatherVariableValues[[]byte, *array.Binary](chunks, indices, b.AppendValues)
-		default:
-			if dt, ok := builder.Type().(arrow.FixedWidthDataType); ok && dt.BitWidth() >= 8 {
-				out := gatherFixedWidth(rb.allocator, chunks, indices, dt)
-				defer out.Release()
-				return arrow.NewChunked(out.DataType(), []arrow.Array{out}), nil
-			}
-			// Booleans are bit-packed. Use the ordinary appender below.
-			goto appendRows
-		}
-		out := finishColumn(builder)
-		defer out.Release()
-		return arrow.NewChunked(out.DataType(), []arrow.Array{out}), nil
-	}
-
-	// Keep oversized and special columns in Arrow chunks. The table reader
-	// aligns their row boundaries after all columns are ready.
-appendRows:
-	var output []arrow.Array
+	output := make([]arrow.Array, 0, len(ends))
 	defer func() {
 		for _, chunk := range output {
 			chunk.Release()
 		}
 	}()
-	var written uint64
-	for _, idx := range indices {
-		chunk := chunks[idx.ri]
-		if field.GetDataType() == schemapb.DataType_Text && !arrow.TypeEqual(chunk.DataType(), builder.Type()) && chunk.IsNull(int(idx.i)) && defaults.value == nil {
-			builder.AppendNull()
-			continue
+	start := 0
+	for _, end := range ends {
+		rows := indices[start:end]
+		start = end
+		if canTake {
+			switch b := builder.(type) {
+			case *array.StringBuilder:
+				if err := gatherVariableValues[string, *array.String](chunks, rows, b); err != nil {
+					return nil, err
+				}
+				output = append(output, finishColumn(b))
+				continue
+			case *array.BinaryBuilder:
+				if err := gatherVariableValues[[]byte, *array.Binary](chunks, rows, b); err != nil {
+					return nil, err
+				}
+				output = append(output, finishColumn(b))
+				continue
+			default:
+				if dt, ok := builder.Type().(arrow.FixedWidthDataType); ok && dt.BitWidth() >= 8 {
+					output = append(output, gatherFixedWidth(rb.allocator, chunks, rows, dt))
+					continue
+				}
+			}
 		}
-		n, err := appendValueAt(builder, chunk, int(idx.i), field, defaults)
-		if err != nil {
-			return nil, err
+		for _, idx := range rows {
+			chunk := chunks[idx.ri]
+			if field.GetDataType() == schemapb.DataType_Text && !arrow.TypeEqual(chunk.DataType(), builder.Type()) && chunk.IsNull(int(idx.i)) && defaults.value == nil {
+				builder.AppendNull()
+				continue
+			}
+			if _, err := appendValueAt(builder, chunk, int(idx.i), field, defaults); err != nil {
+				return nil, err
+			}
 		}
-		written += n
-		if written >= batchSize {
-			output = append(output, finishColumn(builder))
-			written = 0
-		}
-	}
-	if builder.Len() > 0 {
 		output = append(output, finishColumn(builder))
 	}
 	return arrow.NewChunked(builder.Type(), output), nil
@@ -276,7 +285,18 @@ func selectedVariableBytes(chunks []arrow.Array, indices []rowIndex) int {
 func gatherVariableValues[T any, A interface {
 	arrow.Array
 	Value(int) T
-}](chunks []arrow.Array, indices []rowIndex, appendValues func([]T, []bool)) {
+}](chunks []arrow.Array, indices []rowIndex, builder interface {
+	Reserve(int)
+	ReserveData(int)
+	AppendValues([]T, []bool)
+},
+) error {
+	size := selectedVariableBytes(chunks, indices)
+	if err := checkArrowOffset(0, size); err != nil {
+		return err
+	}
+	builder.Reserve(len(indices))
+	builder.ReserveData(size)
 	sources := make([]A, len(chunks))
 	for i, chunk := range chunks {
 		sources[i] = chunk.(A)
@@ -298,7 +318,8 @@ func gatherVariableValues[T any, A interface {
 				values[i] = zero
 			}
 		}
-		appendValues(values[:n], valid[:n])
+		builder.AppendValues(values[:n], valid[:n])
 		indices = indices[n:]
 	}
+	return nil
 }

@@ -1217,3 +1217,17 @@ func BenchmarkRouteHashRows(b *testing.B) {
 		})
 	}
 }
+
+func TestRowBatchAccountsForEncodedArray(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int8}
+	row := &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{-1, -2}}}}
+	data := &storage.ArrayFieldData{ElementType: field.ElementType, Data: []*schemapb.ScalarField{row, row}}
+	batch := NewRowBatch(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}, &storage.InsertData{Data: map[int64]storage.FieldData{100: data}})
+	limit := int64(proto.Size(row) + 4)
+	rows, size := batch.Select([]int{0, 1}, limit)
+	require.Equal(t, []int{0}, rows)
+	require.Equal(t, int64(2), size)
+	rows, size = batch.Select([]int{0, 1}, 2*limit)
+	require.Len(t, rows, 2)
+	require.Equal(t, int64(4), size)
+}
