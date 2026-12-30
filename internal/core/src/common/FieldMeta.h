@@ -36,10 +36,6 @@ class DataType;
 }  // namespace arrow
 
 namespace milvus {
-namespace tantivy {
-struct Tokenizer;
-}
-
 using TypeParams = std::map<std::string, std::string>;
 using TokenizerParams = std::string;
 
@@ -313,19 +309,6 @@ class FieldMeta {
     TokenizerParams
     get_analyzer_params() const;
 
-    const tantivy::Tokenizer*
-    prepared_analyzer() const {
-        return data_->analyzer_.get();
-    }
-
-    FieldMeta
-    WithPreparedAnalyzer(
-        std::shared_ptr<const tantivy::Tokenizer> analyzer) const {
-        auto data = *data_;
-        data.analyzer_ = std::move(analyzer);
-        return FieldMeta(std::move(data));
-    }
-
     std::optional<knowhere::MetricType>
     get_metric_type() const {
         Assert(IsVectorDataType(data_->type_));
@@ -553,8 +536,6 @@ class FieldMeta {
         std::string local_format_ = LOCAL_FORMAT_RAW;
         std::optional<milvus::proto::schema::TypeSchema> type_schema_;
         TypeParams array_type_params_;
-        // Node-local prototype. Writers clone it before consuming any tokens.
-        std::shared_ptr<const tantivy::Tokenizer> analyzer_;
     };
 
     explicit FieldMeta(Data data)

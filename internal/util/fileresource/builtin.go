@@ -39,29 +39,18 @@ import (
 )
 
 // The request selects an exact release, never a URL, filename or digest.
-// Keep these pins in sync with the native analyzer's archive verification.
 type builtinArchive struct {
-	filename  string
-	size      int64
-	digest    string
-	urls      []string
+	dictconfig.Archive
 	allowHTTP bool // Only operator-defined dictionary_versions may use HTTP.
 }
 
 // IsBuiltinSource recognizes the reserved registration forms. Ordinary
 // FileResource paths still go through RestrictSource.
 func IsBuiltinSource(path string) bool {
-	return strings.HasPrefix(path, "builtin://") || strings.HasPrefix(path, "sudachi:") ||
-		strings.HasPrefix(path, "kiwi:") || strings.HasPrefix(path, "lindera:")
+	return strings.HasPrefix(path, "sudachi:") || strings.HasPrefix(path, "kiwi:") || strings.HasPrefix(path, "lindera:")
 }
 
 func lookupBuiltin(selector string) (builtinArchive, error) {
-	if path, ok := strings.CutPrefix(selector, "builtin://"); ok {
-		if strings.Contains(path, ":") {
-			return builtinArchive{}, merr.WrapErrParameterInvalidMsg("invalid built-in dictionary version")
-		}
-		selector = strings.ReplaceAll(path, "/", ":")
-	}
 	cfg := &paramtable.Get().FunctionCfg
 	a, shipped := dictconfig.Shipped(selector)
 	if !shipped {
@@ -73,10 +62,7 @@ func lookupBuiltin(selector string) (builtinArchive, error) {
 		if !ok {
 			return builtinArchive{}, merr.WrapErrParameterInvalidMsg("unknown built-in file resource")
 		}
-		return builtinArchive{
-			filename: configured.Filename, size: configured.Size, digest: configured.SHA256,
-			urls: configured.URLs, allowHTTP: true,
-		}, nil
+		return builtinArchive{Archive: configured, allowHTTP: true}, nil
 	}
 	var official string
 	switch a.Kind {
@@ -99,7 +85,7 @@ func lookupBuiltin(selector string) (builtinArchive, error) {
 	if len(a.URLs) == 0 {
 		a.URLs = []string{official}
 	}
-	return builtinArchive{filename: a.Filename, size: a.Size, digest: a.SHA256, urls: a.URLs}, nil
+	return builtinArchive{Archive: a}, nil
 }
 
 // BuiltinSource pins the version and destination across the unlocked download and registration,
@@ -123,7 +109,7 @@ func (a builtinArchive) bind(cm storage.ChunkManager) (*BuiltinSource, error) {
 	if _, local := cm.(*storage.LocalChunkManager); local && (!filepath.IsAbs(source.root) || filepath.Clean(source.root) != source.root) {
 		return nil, merr.WrapErrParameterInvalidMsg("built-in file resource directory must be absolute and clean")
 	}
-	dst, err := source.ResolvePath(source.root + "/builtin/" + a.filename)
+	dst, err := source.ResolvePath(source.root + "/builtin/" + a.Filename)
 	if err != nil {
 		return nil, err
 	}
@@ -148,10 +134,10 @@ var builtinFlights syncutil.FlightGroup[builtinKey, struct{}]
 
 func (b *BuiltinSource) prepare(ctx context.Context, limit int64, transport http.RoundTripper) error {
 	a := b.archive
-	if limit > 0 && a.size > limit {
+	if limit > 0 && a.Size > limit {
 		return merr.WrapErrParameterTooLarge("built-in archive", "exceeds common.fileResource.maxFileSize")
 	}
-	key := builtinKey{cm: b.source.cm, path: b.path, size: a.size, digest: a.digest}
+	key := builtinKey{cm: b.source.cm, path: b.path, size: a.Size, digest: a.SHA256}
 	_, err := builtinFlights.Do(ctx, key, func(ctx context.Context) (struct{}, error) {
 		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		defer cancel()
@@ -175,15 +161,15 @@ func (b *BuiltinSource) install(ctx context.Context, transport http.RoundTripper
 	if ok, err := b.checkStored(ctx); err != nil || ok {
 		return err
 	}
-	if len(b.archive.urls) == 0 {
-		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", b.archive.filename)
+	if len(b.archive.URLs) == 0 {
+		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", b.archive.Filename)
 	}
 	data, err := b.archive.download(ctx, transport)
 	if err != nil {
 		return err
 	}
 	if local {
-		if err := publishBuiltin(ctx, dir, b.archive.filename, data); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := publishBuiltin(ctx, dir, b.archive.Filename, data); err != nil && !errors.Is(err, unix.EEXIST) {
 			return err
 		}
 	} else {
@@ -214,7 +200,7 @@ func (b *BuiltinSource) checkStored(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if size != b.archive.size {
+	if size != b.archive.Size {
 		return false, merr.WrapErrIoFailedMsg("stored built-in archive has unexpected size")
 	}
 	r, err := b.source.Reader(ctx, b.path)
@@ -223,11 +209,11 @@ func (b *BuiltinSource) checkStored(ctx context.Context) (bool, error) {
 	}
 	defer r.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(r, b.archive.size+1))
+	n, err := io.Copy(h, io.LimitReader(r, b.archive.Size+1))
 	if err != nil {
 		return false, err
 	}
-	if n != b.archive.size || hex.EncodeToString(h.Sum(nil)) != b.archive.digest {
+	if n != b.archive.Size || hex.EncodeToString(h.Sum(nil)) != b.archive.SHA256 {
 		return false, merr.WrapErrIoFailedMsg("stored built-in archive checksum mismatch")
 	}
 	return true, ctx.Err()
@@ -284,7 +270,7 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			failure = err
 		}
 	}
-	for _, url := range a.urls {
+	for _, url := range a.URLs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -306,18 +292,18 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			resp.Body.Close()
 			continue
 		}
-		if resp.ContentLength >= 0 && resp.ContentLength != a.size {
+		if resp.ContentLength >= 0 && resp.ContentLength != a.Size {
 			recordFailure(merr.WrapErrIoFailedMsg("unexpected content length"))
 			resp.Body.Close()
 			continue
 		}
 		if buf == nil {
-			buf = make([]byte, a.size+1)
+			buf = make([]byte, a.Size+1)
 		}
-		_, err = io.ReadFull(resp.Body, buf[:a.size])
+		_, err = io.ReadFull(resp.Body, buf[:a.Size])
 		if err == nil {
 			// Accept only a clean EOF immediately after the last expected byte.
-			_, err = io.ReadFull(resp.Body, buf[a.size:])
+			_, err = io.ReadFull(resp.Body, buf[a.Size:])
 		} else {
 			resp.Body.Close()
 			recordFailure(builtinTransportError(err, "incomplete response"))
@@ -332,9 +318,9 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			recordFailure(builtinTransportError(err, "unexpected end of archive"))
 			continue
 		}
-		sum := sha256.Sum256(buf[:a.size])
-		if hex.EncodeToString(sum[:]) == a.digest {
-			return buf[:a.size], ctx.Err()
+		sum := sha256.Sum256(buf[:a.Size])
+		if hex.EncodeToString(sum[:]) == a.SHA256 {
+			return buf[:a.Size], ctx.Err()
 		}
 		recordFailure(merr.WrapErrIoFailedMsg("checksum mismatch"))
 	}
@@ -344,7 +330,7 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 	if failure == nil {
 		failure = merr.WrapErrIoFailedMsg("no valid HTTPS mirror")
 	}
-	return nil, merr.Wrapf(failure, "failed to download and verify built-in archive %s", a.filename)
+	return nil, merr.Wrapf(failure, "failed to download and verify built-in archive %s", a.Filename)
 }
 
 // Pin the destination directory across the HTTPS request. New local deployments

@@ -51,8 +51,8 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		}
 	}()
 
-	// Builtin URIs are registration inputs only. Persist the resolved storage
-	// path so replay and consumers use the ordinary FileResource flow.
+	// Resolve version selectors at registration. Replay and consumers use
+	// the stored path just like any other FileResource.
 	resourcePath := req.GetPath()
 	var builtin *fileresource.BuiltinSource
 	if fileresource.IsBuiltinSource(resourcePath) {

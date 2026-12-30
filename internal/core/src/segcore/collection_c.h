@@ -26,11 +26,6 @@ NewCollection(const void* schema_proto_blob,
               const int64_t length,
               CCollection* collection);
 
-// Bind node-local resources once, before publishing this schema.
-// The caller owns analyzer_extra_info for the duration of this call.
-CStatus
-PrepareTextAnalyzers(CCollection collection, const char* analyzer_extra_info);
-
 // Create an independent index binding over the owner's parsed Schema.
 // The caller keeps the owner alive until this synchronous call returns.
 CStatus

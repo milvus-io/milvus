@@ -44,7 +44,6 @@ type Runtime struct {
 	// Each replay owns its ordered write schema, even when partition refresh
 	// borrows a collection whose serving dispatcher has already advanced.
 	writeSchema            *schemapb.CollectionSchema
-	writeResources         *textResources
 	loadedPartitions       map[int64]struct{} // nil: unrestricted; empty: none
 	segments               map[int64]*growingSegment
 	segmentIDs             []int64
@@ -177,8 +176,6 @@ func (r *Runtime) Close() {
 		}
 		r.segments = nil
 		r.segmentIDs = nil
-		resources := r.writeResources
-		r.writeResources = nil
 		collection := r.releaseCollectionIfIdleLocked()
 		r.mu.Unlock()
 		err := viewerror.NewViewInvalidated("growing runtime is closed")
@@ -189,9 +186,6 @@ func (r *Runtime) Close() {
 		}
 		if collection != nil {
 			collection.Release()
-		}
-		if resources != nil {
-			resources.Close()
 		}
 	})
 }

@@ -13,9 +13,8 @@ analysis. Both work behind the existing analyzer ABI. There is no new RPC,
 schema field, index format, service, or automatic language selector.
 
 The same FileResource workflow also supports the five existing
-[Lindera system dictionaries](#lindera-system-dictionaries). A field can
-bind to a registered archive so a new node can recover its system data
-from Milvus storage.
+[Lindera system dictionaries](#lindera-system-dictionaries). RunAnalyzer
+and BM25 can load registered archives from Milvus storage.
 
 ## Motivation
 
@@ -56,7 +55,7 @@ client.add_file_resource(name="ja_local", path="sudachidict_core-20261015-py3-no
 
 Pass the registered name in `system_resource`. The tokenizer supplies the
 pinned archive filename. An explicit `file_name` must match that filename.
-Preview the tokens and reuse the same configuration in the schema.
+Preview the tokens and reuse the same configuration on a BM25 input field.
 
 ```python
 ja = {"tokenizer": {
@@ -76,14 +75,19 @@ schema = client.create_schema()
 schema.add_field("id", DataType.INT64, is_primary=True)
 schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=128)
 schema.add_field("title_ja", DataType.VARCHAR, max_length=4096,
-                 enable_analyzer=True, analyzer_params=ja, enable_match=True)
+                 enable_analyzer=True, analyzer_params=ja)
 schema.add_field("title_ko", DataType.VARCHAR, max_length=4096,
-                 enable_analyzer=True, analyzer_params=ko, enable_match=True)
+                 enable_analyzer=True, analyzer_params=ko)
 ```
 
-Use `enable_match=True` for text and phrase matching. For BM25, use the
-analyzed field as the input to a BM25 function with a sparse vector output.
-Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
+Use the analyzed field as the input to a BM25 function with a sparse vector
+output. Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
+
+For `enable_match=True` on live writes, use locally provisioned dictionaries.
+Growing text writers depend on the StreamingNode's global resource map.
+Validation on one node cannot guarantee another node will resolve a remote
+file. A writer initialization failure during live WAL application can panic
+the StreamingNode even with `on_error: empty`. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
 
 A field binds to the FileResource ID during schema validation. Its
 `system_resource` can coexist with an independent `user_dictionary`.
@@ -224,8 +228,8 @@ can produce 돕 tagged VV-I. An unknown POS tag is an error.
 Register the file as a Milvus file resource and supply its exact name and
 filename. Neither tokenizer accepts a local path, arbitrary URL, native binary
 dictionary or dynamic plugin setting. An analyzer references a specific resource
-ID in its schema snapshot. Both V5 and V7 text writers forward that
-snapshot to the analyzer. Ensure the resource is available before use.
+ID in its schema snapshot. Both V5 and V7 text writers forward the resource
+map supplied by their caller. Ensure the resource is available before use.
 
 ```json
 {
@@ -324,8 +328,7 @@ The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi
 
 Only `AddFileResource` interprets version selectors. The syntax is
 `sudachi:<version>`, `kiwi:<version>` or `lindera:<dict_kind>:<version>`.
-The earlier `builtin://sudachi/20261015` form and its Kiwi and Lindera
-equivalents remain supported. An unknown version fails before any download.
+An unknown version fails before any download.
 The following versions are available without extra configuration.
 
 | Registration path | Source | Filename in storage |
@@ -345,30 +348,12 @@ a failed download or restore a missing source while keeping the same ID.
 An existing invalid source must be repaired or moved aside by the operator.
 Removing a registration leaves the source archive available for reuse.
 
-The normal FileResource distribution path copies the archive to each
-consumer's ID-scoped cache. Nodes verify the archive before extracting
+RunAnalyzer and BM25 fetch the archive into an ID-scoped FileResource
+cache on demand. Nodes verify the archive before extracting
 the pinned data files and publish the verified directory by atomic rename.
 A cache miss on a replacement node requires access to Milvus storage only.
 Admission or loading fails if the resource cannot be resolved. No fallback
 to local preinstalled data occurs for an explicit reference.
-
-For growing text indexes, StreamingNode pins the files and passes the resource
-map directly to `PrepareTextAnalyzers` once per schema. Field parameters stay
-unchanged. The write schema owns a prepared analyzer per match-enabled field,
-even before the first segment exists. Recovery and partition expansion also
-prepare historical schemas and keep their files pinned.
-
-Each growing segment keeps its allocation schema. At `CreateSegment` or the
-first insert, the writer clones its field's prepared analyzer and opens its
-own index. An ALTER cannot change the analyzer of an existing field in an
-older segment. Read schemas prepare their own analyzers so an older segment
-can add a text index for a new field on first access.
-
-For a live ALTER, the runtime applies earlier events and barriers, then
-initializes the new analyzers outside the dispatcher and application locks.
-A construction failure leaves the old write schema and watermark in place.
-The channel retries preparation in WAL order until it succeeds or the runtime
-closes. The dispatcher installs the schema and its analyzers together.
 
 ### Lindera system dictionaries
 

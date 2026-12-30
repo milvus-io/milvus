@@ -150,22 +150,13 @@ type QueryRuntimeModule interface {
 The `walview.VChannelWALView` type remains an internal preparation DTO for
 runtime modules. It is not exposed by `RecoveryStorage`.
 
-Both initialization catchup and Ready live drain apply events in WAL order.
-If an ALTER requires text analyzers, the runtime applies the preceding
-events and barriers before releasing the application lock for preparation.
-The growing module loads the required files and constructs native analyzers
-for the new schema. A failure leaves the write schema and watermark unchanged.
-During live drain, preparation runs outside the dispatcher pool. The runtime
-keeps one paused batch and its bounded queue. The dispatcher resumes the paused
-batch before taking new events. Repeated preparation failures delay this
-channel until preparation succeeds or the runtime closes. Close cancels the
-wait and releases any queued binding.
-
-Once application starts, the first error stops the batch, including later
-modules, events and barrier callbacks. `Initialize` returns preparation and
-application errors so the manager can discard the unpublished runtime. Ready
-live application uses `context.Background()` and panics on an application
-error because query-visible resources may already have been partially modified.
+Both initialization catchup and Ready live drain use `ApplyLiveEvent` through
+the same ordered batch application. The first error stops the batch, including
+later modules, events and barrier callbacks. `Initialize` returns that error;
+the manager closes and discards the unpublished runtime before any preparation
+retry creates a fresh instance. Ready live drain uses `context.Background()` and
+panics on an application error, since query-visible resources may already have
+been partially modified. Modules do not decide this policy themselves.
 
 ## Current implementation references
 

@@ -1,7 +1,6 @@
 package growingruntime
 
 import (
-	"cmp"
 	"context"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
@@ -22,7 +21,11 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	if err := validateWALViewSnapshot(view); err != nil {
 		return err
 	}
-	collection, err := newCollection(view)
+	writeView := view
+	if view.WriteSchema != nil {
+		writeView.Schema = view.WriteSchema
+	}
+	collection, err := newCollection(writeView)
 	if err != nil {
 		return err
 	}
@@ -35,6 +38,7 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		return context.Canceled
 	}
 	r.collection = collection
+	r.writeSchema = writeView.Schema
 	// Retain only the recapture hooks, not the snapshot payload and WAL tail.
 	r.view = walview.VChannelWALView{
 		CaptureQueryView:            view.CaptureQueryView,
@@ -63,24 +67,7 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 }
 
 func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALView) error {
-	bindings := make(snapshotTextResources)
-	defer bindings.close()
-	schema := cmp.Or(view.WriteSchema, view.Schema)
-	resources, err := bindings.acquire(ctx, schema)
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		if resources != nil {
-			resources.Close()
-		}
-		return context.Canceled
-	}
-	r.writeSchema, r.writeResources = schema, resources
 	collection := r.collection
-	r.mu.Unlock()
 	for _, visible := range view.SegmentSnapshot.Segments {
 		if !r.partitionLoaded(visible.PartitionID) {
 			continue
@@ -90,12 +77,7 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 			return ctx.Err()
 		default:
 		}
-		visible.Schema = cmp.Or(visible.Schema, schema)
-		resources, err := bindings.acquire(ctx, visible.Schema)
-		if err != nil {
-			return err
-		}
-		segment, err := newGrowingSegmentFromVisible(ctx, collection, visible, resources)
+		segment, err := newGrowingSegmentFromVisible(ctx, collection, visible)
 		if err != nil {
 			return err
 		}
@@ -133,17 +115,16 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 }
 
 func newCollection(view walview.VChannelWALView) (*segcore.CCollection, error) {
-	schema := cmp.Or(view.WriteSchema, view.Schema)
-	if schema == nil {
+	if view.Schema == nil {
 		return nil, nil
 	}
 	req := &segcore.CreateCCollectionRequest{
 		CollectionID:  view.CollectionID,
-		Schema:        schema,
+		Schema:        view.Schema,
 		LoadFieldList: loadFieldIDs(view.RequiredFields),
 	}
 	if len(view.IndexInfos) > 0 {
-		indexMeta := segcore.ComposeCollectionIndexMeta(context.TODO(), view.IndexInfos, schema)
+		indexMeta := segcore.ComposeCollectionIndexMeta(context.TODO(), view.IndexInfos, view.Schema)
 		if len(indexMeta.GetIndexMetas()) > 0 && indexMeta.GetMaxIndexRowCount() > 0 {
 			req.IndexMeta = indexMeta
 		}

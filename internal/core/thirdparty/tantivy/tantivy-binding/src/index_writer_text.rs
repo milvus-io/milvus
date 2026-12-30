@@ -1,11 +1,11 @@
-use tantivy::tokenizer::TextAnalyzer;
-
 use crate::error::Result;
 use crate::index_writer::IndexWriterWrapper;
 use crate::{index_writer_v5, index_writer_v7, TantivyIndexVersion};
 
 impl IndexWriterWrapper {
-    #[cfg(test)]
+    // create a text writer according to `tanviy_index_version`.
+    // version 7 is the latest version and is what we should use in most cases.
+    // We may also build with version 5 for compatibility for reader nodes with older versions.
     pub(crate) fn create_text_writer(
         field_name: &str,
         path: &str,
@@ -16,39 +16,16 @@ impl IndexWriterWrapper {
         overall_memory_budget_in_bytes: usize,
         in_ram: bool,
         enable_background_merge: bool,
-        version: TantivyIndexVersion,
+        tanviy_index_version: TantivyIndexVersion,
     ) -> Result<IndexWriterWrapper> {
-        Self::create_text_writer_with_analyzer(
-            field_name,
-            path,
-            analyzer_name,
-            crate::analyzer::create_analyzer(analyzer_params, analyzer_extra_info)?,
-            num_threads,
-            overall_memory_budget_in_bytes,
-            in_ram,
-            enable_background_merge,
-            version,
-        )
-    }
-
-    pub(crate) fn create_text_writer_with_analyzer(
-        field_name: &str,
-        path: &str,
-        analyzer_name: &str,
-        analyzer: TextAnalyzer,
-        num_threads: usize,
-        overall_memory_budget_in_bytes: usize,
-        in_ram: bool,
-        enable_background_merge: bool,
-        version: TantivyIndexVersion,
-    ) -> Result<IndexWriterWrapper> {
-        match version {
+        match tanviy_index_version {
             TantivyIndexVersion::V5 => Ok(IndexWriterWrapper::V5(
                 index_writer_v5::IndexWriterWrapperImpl::create_text_writer(
                     field_name,
                     path,
                     analyzer_name,
-                    analyzer,
+                    analyzer_params,
+                    analyzer_extra_info,
                     num_threads,
                     overall_memory_budget_in_bytes,
                     in_ram,
@@ -60,7 +37,8 @@ impl IndexWriterWrapper {
                     field_name,
                     path,
                     analyzer_name,
-                    analyzer,
+                    analyzer_params,
+                    analyzer_extra_info,
                     num_threads,
                     overall_memory_budget_in_bytes,
                     in_ram,

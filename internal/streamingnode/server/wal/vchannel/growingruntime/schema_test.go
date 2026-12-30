@@ -26,7 +26,7 @@ func TestAlterSchemaPreservesSegmentEncodingAndUpdatesCollection(t *testing.T) {
 	r.writeSchema = schema
 	defer r.Close()
 	oldSegment := r.getOrCreateSegment(100, 1)
-	require.NoError(t, oldSegment.ensureCSegment(t.Context(), 50, nil))
+	require.NoError(t, oldSegment.ensureCSegment(50))
 	updated := proto.Clone(schema).(*schemapb.CollectionSchema)
 	updated.Version = 1
 	updated.Fields = append(updated.Fields, &schemapb.FieldSchema{FieldID: 200, Name: "added", DataType: schemapb.DataType_Int64, Nullable: true})
@@ -38,7 +38,7 @@ func TestAlterSchemaPreservesSegmentEncodingAndUpdatesCollection(t *testing.T) {
 	require.Equal(t, uint64(100), r.AppliedGrowingTimeTick())
 	newSegment := r.getOrCreateSegment(101, 1)
 	require.True(t, proto.Equal(updated, newSegment.encodingSchema))
-	require.NoError(t, newSegment.ensureCSegment(t.Context(), 101, nil))
+	require.NoError(t, newSegment.ensureCSegment(101))
 	require.True(t, proto.Equal(updated, newSegment.collection.Schema()))
 }
 
@@ -51,10 +51,10 @@ func TestRecoveredGrowingSegmentUsesItsOwnSchema(t *testing.T) {
 	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: latest})
 	require.NoError(t, err)
 	defer collection.Release()
-	segment, err := newGrowingSegmentFromVisible(t.Context(), collection, walview.VisibleSegment{SegmentID: 10, PartitionID: 1, Schema: original}, nil)
+	segment, err := newGrowingSegmentFromVisible(t.Context(), collection, walview.VisibleSegment{SegmentID: 10, PartitionID: 1, Schema: original})
 	require.NoError(t, err)
 	defer segment.release()
-	require.NoError(t, segment.ensureCSegment(t.Context(), 50, nil))
+	require.NoError(t, segment.ensureCSegment(50))
 	require.True(t, proto.Equal(original, segment.collection.Schema()))
 	require.NotSame(t, collection, segment.collection)
 }

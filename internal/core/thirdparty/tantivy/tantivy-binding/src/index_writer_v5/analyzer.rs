@@ -1,3 +1,4 @@
+use crate::error::Result;
 use tantivy::tokenizer::{BoxTokenStream as NewBoxTokenStream, TextAnalyzer as NewAnalyzer};
 use tantivy_5::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 
@@ -58,8 +59,7 @@ impl Tokenizer for AdapterAnalyzer {
     }
 }
 
-#[cfg(test)]
-fn create_analyzer(params: &str, extra_info: &str) -> crate::error::Result<TextAnalyzer> {
+pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     let tokenizer = crate::analyzer::create_analyzer(params, extra_info)?;
     Ok(adapt_analyzer(tokenizer))
 }

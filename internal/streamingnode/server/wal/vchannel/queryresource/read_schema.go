@@ -10,7 +10,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
-	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
@@ -141,7 +140,6 @@ type readSchema struct {
 	requiredFields  map[int64]struct{} // nil for legacy views without a load scope
 	mu              sync.Mutex
 	collection      *segcore.CCollection
-	textResources   *fileresource.Resources
 	functionKey     string
 	refs            int  // pool base reference plus native execution handles
 	owners          int  // View guards, protected by pool.mu
@@ -177,16 +175,8 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	}
 	p.mu.Unlock()
 
-	// Lazy schema changes can create new text writers on older growing segments.
-	// Keep the analyzer bindings alive for as long as this read schema is pinned.
-	resources, err := fileresource.AcquireTextMatch(ctx, view.Schema)
-	if err != nil {
-		return nil, err
-	}
-	req := &segcore.CreateCCollectionRequest{
-		CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true,
-		AnalyzerExtraInfo: resources.ExtraInfo(),
-	}
+	// Creating a collection may wait for a cipher key. Keep unrelated views moving.
+	req := &segcore.CreateCCollectionRequest{CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true}
 	if len(view.IndexInfos) > 0 {
 		index := segcore.ComposeCollectionIndexMeta(ctx, view.IndexInfos, view.Schema)
 		if len(index.GetIndexMetas()) > 0 && index.GetMaxIndexRowCount() > 0 {
@@ -195,16 +185,14 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	}
 	collection, err := segcore.CreateCCollection(req)
 	if err != nil {
-		resources.Close()
 		return nil, err
 	}
 	created := &readSchema{
-		textResources: resources,
-		collection:    collection,
-		functionKey:   fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
-		refs:          1,
-		owners:        1,
-		key:           key,
+		collection:  collection,
+		functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
+		refs:        1,
+		owners:      1,
+		key:         key,
 	}
 	if view.RequiredFields != nil {
 		created.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
@@ -214,7 +202,6 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	}
 	if err := function.GetManager().Alloc(view.CollectionID, created.functionKey, view.Schema); err != nil {
 		collection.Release()
-		resources.Close()
 		return nil, err
 	}
 
@@ -261,9 +248,6 @@ func (s *readSchema) release() {
 	if last {
 		function.GetManager().Release(s.collection.ID(), s.functionKey)
 		s.collection.Release()
-		if s.textResources != nil {
-			s.textResources.Close()
-		}
 	}
 }
 

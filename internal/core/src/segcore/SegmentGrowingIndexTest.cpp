@@ -63,13 +63,11 @@
 #include "query/Plan.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
-#include "segcore/Collection.h"
 #include "segcore/IndexConfigGenerator.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
-#include "segcore/collection_c.h"
 #include "segcore/indexing/GrowingIndexSet.h"
 #include "index/growing/GrowingBuildOptions.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
@@ -328,49 +326,6 @@ INSTANTIATE_TEST_SUITE_P(
                         knowhere::metric::COSINE,
                         knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
                         "FLOAT16")));
-
-TEST(GrowingTextIndexTest, PrepareAnalyzersBeforeCreatingWriters) {
-    GrowingIndexSet indexes;
-    const auto& config = SegcoreConfig::default_config();
-    for (const auto type : {proto::schema::DataType::VarChar,
-                            proto::schema::DataType::Text,
-                            proto::schema::DataType::Array}) {
-        SCOPED_TRACE(type);
-        proto::schema::FieldSchema field;
-        field.set_fieldid(101);
-        field.set_name("body");
-        field.set_data_type(type);
-        auto add = [&](const char* key, const char* value) {
-            auto* param = field.add_type_params();
-            param->set_key(key);
-            param->set_value(value);
-        };
-        add("max_length", "256");
-        add("enable_analyzer", "true");
-        add("enable_match", "true");
-        if (type == proto::schema::DataType::Array) {
-            field.set_name("reviews[body]");
-            field.set_element_type(proto::schema::DataType::VarChar);
-            add("__array_text_match__", "true");
-        }
-        auto schema = std::make_shared<Schema>();
-        schema->AddField(FieldMeta::ParseFrom(field));
-        Collection collection(schema);
-        const auto& meta = (*schema)[FieldId(101)];
-        auto status = PrepareTextAnalyzers(
-            &collection, R"({"resource_map":{"words":"invalid-id"}})");
-        ASSERT_NE(status.error_code, 0);
-        free(const_cast<char*>(status.error_msg));
-        EXPECT_EQ(meta.prepared_analyzer(), nullptr);
-
-        status = PrepareTextAnalyzers(&collection,
-                                      R"({"resource_map":{"words":7}})");
-        ASSERT_EQ(status.error_code, 0) << status.error_msg;
-        ASSERT_NE(meta.prepared_analyzer(), nullptr);
-        EXPECT_TRUE(
-            indexes.StageAppender(meta, nullptr, config, 1).has_value());
-    }
-}
 
 TEST(SparseInterimIndexConfigTest, OverridesAreMetricSpecificAndOptional) {
     auto& config = SegcoreConfig::default_config();

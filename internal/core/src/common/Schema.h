@@ -418,14 +418,6 @@ class Schema {
         return name_ids_.at(field_name);
     }
 
-    // Called only while constructing an unpublished schema.
-    void
-    SetTextAnalyzer(FieldId id,
-                    std::shared_ptr<const tantivy::Tokenizer> analyzer) {
-        auto& field = fields_.at(id);
-        field = field.WithPreparedAnalyzer(std::move(analyzer));
-    }
-
     const std::unordered_map<FieldId, FieldMeta>&
     get_fields() const {
         return fields_;

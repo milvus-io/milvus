@@ -24,14 +24,6 @@ type QueryRuntimeModule interface {
 	Close()
 }
 
-// A schema change can require remote resources before it can be applied.
-// Preparation must tolerate concurrent Advance and Close. The owner serializes
-// apply with other mutations and always releases the preparation afterwards.
-type schemaChangePreparer interface {
-	NeedsSchemaPreparation(walview.VChannelResourceEvent) bool
-	PrepareSchemaChange(context.Context, walview.VChannelResourceEvent) (apply func(context.Context) error, release func(), err error)
-}
-
 // QueryRuntimeWriteSchemaModule reports progress on the ordered WAL write path.
 // Read resources instead prepare each view's exact schema and load identity.
 type QueryRuntimeWriteSchemaModule interface {

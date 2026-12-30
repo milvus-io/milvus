@@ -30,7 +30,6 @@ type growingSegment struct {
 	encodingSchema         *schemapb.CollectionSchema
 	encodingIndexMeta      *segcorepb.CollectionIndexMeta
 	ownsCollection         bool
-	textResources          *textResources
 	segmentID              int64
 	partitionID            int64
 	segment                segcore.CSegment
@@ -52,15 +51,14 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 	return segment
 }
 
-func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment, resources *textResources) (*growingSegment, error) {
+func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
-	segment.textResources = resources
 	if visible.Schema != nil {
 		segment.encodingSchema = visible.Schema
 	}
 	segment.replaySkipThrough = visible.Assignment.GetCheckpointTimeTick()
 	if visible.Data.PersistedStorage != nil {
-		if err := segment.ensureCSegment(ctx, segment.replaySkipThrough, loadInfoFromVisibleSegment(visible)); err != nil {
+		if err := segment.loadPersisted(ctx, visible); err != nil {
 			segment.release()
 			return nil, err
 		}
@@ -145,69 +143,53 @@ func (s *growingSegment) isFlushed() bool {
 	return s.flushed
 }
 
-func (s *growingSegment) canWriteLocked(timetick uint64) (bool, error) {
-	if s.released {
-		return false, merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
-	}
-	if s.flushed {
-		if s.flushTimeTick > 0 && timetick <= s.flushTimeTick {
-			return false, nil
-		}
-		return false, merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
-	}
-	return s.collection != nil, nil
-}
-
-func (s *growingSegment) ensureCSegment(ctx context.Context, timetick uint64, loadInfo *querypb.SegmentLoadInfo) error {
-	if s == nil {
+func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.VisibleSegment) error {
+	if s == nil || s.collection == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ok, err := s.canWriteLocked(timetick); !ok {
-		return err
+	if s.released {
+		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
 	}
-	return s.ensureCSegmentLocked(ctx, loadInfo)
-}
-
-// A WAL ALTER can advance the write schema after this segment was allocated.
-// Open its writer with the schema and analyzer pinned at allocation.
-func (s *growingSegment) ensureCSegmentLocked(ctx context.Context, loadInfo *querypb.SegmentLoadInfo) error {
 	if s.segment != nil {
 		return nil
 	}
-	req := &segcore.CreateCCollectionRequest{
-		CollectionID: s.collection.ID(),
-		Schema:       s.encodingSchema,
-		IndexMeta:    s.encodingIndexMeta,
-	}
-	if s.textResources != nil {
-		req.PreparedSchema = s.textResources.Deref().owner
-	}
-	collection, err := segcore.CreateCCollection(req)
-	if err != nil {
+	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
-	segment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
-		Collection:  collection,
+	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
+		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
-		LoadInfo:    loadInfo,
+		LoadInfo:    loadInfoFromVisibleSegment(visible),
 	})
 	if err != nil {
-		collection.Release()
 		return err
 	}
-	if loadInfo != nil {
-		if err := segment.Load(ctx); err != nil {
-			segment.Release()
-			collection.Release()
-			return err
-		}
+	s.segment = csegment
+	return csegment.Load(ctx)
+}
+
+func (s *growingSegment) ensureCSegment(timetick uint64) error {
+	if s == nil || s.collection == nil {
+		return nil
 	}
-	s.collection, s.ownsCollection = collection, true
-	s.segment = segment
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released {
+		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
+	}
+	if s.flushed {
+		if s.shouldSkipFlushedReplayLocked(timetick) {
+			return nil
+		}
+		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
+	}
+	if s.segment != nil {
+		return nil
+	}
+	return s.ensureCSegmentLocked()
 }
 
 func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.ImmutableMessage) error {
@@ -224,14 +206,25 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		return nil
 	}
 	s.mu.Lock()
-	if !s.released && insert.TimeTick <= s.replaySkipThrough {
+	if s.released {
+		s.mu.Unlock()
+		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
+	}
+	if insert.TimeTick <= s.replaySkipThrough {
 		s.mu.Unlock()
 		return nil
 	}
-	writable, err := s.canWriteLocked(insert.TimeTick)
+	if s.flushed {
+		if s.shouldSkipFlushedReplayLocked(insert.TimeTick) {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
+	}
 	s.mu.Unlock()
-	if !writable {
-		return err
+	if s.collection == nil {
+		return nil
 	}
 	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
 	if err != nil {
@@ -258,14 +251,21 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 			mlog.Int32("schemaVersion", schema.GetVersion()),
 			mlog.Int64s("skippedFieldIDs", skippedFields))
 	}
-	// Release or flush may have raced materialization.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ok, err := s.canWriteLocked(insert.TimeTick); !ok {
-		return err
+	if s.released {
+		return merr.WrapErrServiceInternalMsg("growing segment %d released", s.segmentID)
 	}
-	if err := s.ensureCSegmentLocked(ctx, nil); err != nil {
-		return err
+	if s.flushed {
+		if s.shouldSkipFlushedReplayLocked(insert.TimeTick) {
+			return nil
+		}
+		return merr.WrapErrServiceInternalMsg("growing segment %d already flushed at timetick %d", s.segmentID, s.flushTimeTick)
+	}
+	if s.segment == nil {
+		if err := s.ensureCSegmentLocked(); err != nil {
+			return err
+		}
 	}
 	_, err = s.segment.Insert(ctx, &segcore.InsertRequest{
 		RowIDs:     request.GetRowIDs(),
@@ -286,6 +286,22 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		)
 	}
 	return err
+}
+
+func (s *growingSegment) ensureCSegmentLocked() error {
+	if err := s.prepareEncodingCollectionLocked(); err != nil {
+		return err
+	}
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+		Collection:  s.collection,
+		SegmentID:   s.segmentID,
+		SegmentType: segcore.SegmentTypeGrowing,
+	})
+	if err != nil {
+		return err
+	}
+	s.segment = segment
+	return nil
 }
 
 func (s *growingSegment) applyDelete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
@@ -355,6 +371,10 @@ func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64
 	return ready, !ready
 }
 
+func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {
+	return s.flushed && s.flushTimeTick > 0 && timetick <= s.flushTimeTick
+}
+
 func (s *growingSegment) safeToReleaseForReplayLocked(appliedGrowingTimeTick uint64) bool {
 	return s.flushTimeTick == 0 || appliedGrowingTimeTick > s.flushTimeTick
 }
@@ -382,8 +402,6 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 	}
 	segment := s.segment
 	s.segment = nil
-	resources := s.textResources
-	s.textResources = nil
 	var collection *segcore.CCollection
 	if s.ownsCollection {
 		collection, s.collection = s.collection, nil
@@ -396,10 +414,23 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 		if collection != nil {
 			collection.Release()
 		}
-		if resources != nil {
-			resources.Close()
-		}
 	}
+}
+
+// Every segment decodes with its allocation schema. A WAL ALTER advances the
+// write frontier for new allocations but cannot change old segment payloads.
+func (s *growingSegment) prepareEncodingCollectionLocked() error {
+	if s.ownsCollection {
+		return nil
+	}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: s.collection.ID(), Schema: s.encodingSchema, IndexMeta: s.encodingIndexMeta,
+	})
+	if err != nil {
+		return err
+	}
+	s.collection, s.ownsCollection = collection, true
+	return nil
 }
 
 func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.SegmentLoadInfo {

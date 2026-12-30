@@ -151,8 +151,7 @@ struct TantivyIndexWrapper {
                         uintptr_t num_threads = DEFAULT_NUM_THREADS,
                         uintptr_t overall_memory_budget_in_bytes =
                             DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
-                        bool enable_background_merge = false,
-                        const void* prepared_analyzer = nullptr)
+                        bool enable_background_merge = false)
         : path_(path) {
         auto res = RustResultWrapper(
             tantivy_create_text_writer(field_name,
@@ -164,8 +163,7 @@ struct TantivyIndexWrapper {
                                        num_threads,
                                        overall_memory_budget_in_bytes,
                                        in_ram,
-                                       enable_background_merge,
-                                       prepared_analyzer));
+                                       enable_background_merge));
         AssertTantivyOk(
             res, "failed to create text writer: {}", res.result_->error);
         writer_ = res.result_->value.ptr._0;

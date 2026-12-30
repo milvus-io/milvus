@@ -367,15 +367,11 @@ select HTTPS mirrors for the shipped versions. Operators can add a compatible
 [version in milvus.yaml](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#add-a-compatible-dictionary-version).
 Preserve each version's unique filename and digest while its schemas exist.
 An administrator can also register that filename from the FileResource
-source root. Analyzer construction and recovery
-use FileResource distribution and unpack the data under the resource ID.
-StreamingNode initializes analyzers for match-enabled fields during write
-schema preparation and snapshot recovery. Each growing segment retains its
-allocation schema and clones the prepared analyzers for its writers. A live
-ALTER prepares analyzers outside the dispatcher worker and application locks.
-Later events on the channel wait for the ALTER. Read schemas also initialize
-analyzers for lazily adding text writers to older segments. The resource map
-goes directly to `PrepareTextAnalyzers` and stays out of field parameters.
+source root. RunAnalyzer and BM25 use the existing FileResource bindings
+to load the archive from Milvus storage. Growing text writers rely on the
+node's global mapping. A missing dictionary during live writer initialization
+can panic a StreamingNode. Use preinstalled dictionaries for live text
+matching. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
 
 The Kiwi shared library is supplied by the deployment.
 Neither backend accepts paths from the analyzer JSON. Sudachi accepts a

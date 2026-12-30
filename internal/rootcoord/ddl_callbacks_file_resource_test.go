@@ -357,8 +357,8 @@ func TestFileResourceBuiltinRegistration(t *testing.T) {
 	}
 	core := newTestCore(withHealthyCode(), withMeta(meta), withStorage(cm), withTsoAllocator(tso))
 	api := mockFileResourceBroadcast(t, core)
-	const uri = "builtin://sudachi/20261015"
-	req := &milvuspb.AddFileResourceRequest{Name: "dictionary", Path: uri}
+	const selector = "sudachi:20261015"
+	req := &milvuspb.AddFileResourceRequest{Name: "dictionary", Path: selector}
 	preparations := 0
 	patch := mockey.Mock((*fileresource.BuiltinSource).Prepare).
 		To(func(source *fileresource.BuiltinSource, _ context.Context, limit int64) error {
@@ -372,17 +372,16 @@ func TestFileResourceBuiltinRegistration(t *testing.T) {
 		}).Build()
 	defer patch.UnPatch()
 
-	for _, selector := range []string{uri, "sudachi:20261015"} {
-		req.Path = selector
+	for range 2 {
 		require.NoError(t, merr.CheckRPCCall(core.AddFileResource(ctx, req)))
 		require.Equal(t, selector, req.GetPath())
 		resource := meta.FindFileResource(ctx, req.GetName())
 		require.Equal(t, int64(123), resource.GetId())
 		require.Equal(t, "dict/builtin/sudachidict_core-20261015-py3-none-any.whl", resource.GetPath())
 	}
-	err := core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: req.GetName(), Path: "builtin://kiwi/0.26.0"})
+	err := core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: req.GetName(), Path: "kiwi:0.26.0"})
 	require.ErrorContains(t, err, "already exists")
-	err = core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: "other", Path: "builtin://sudachi/latest"})
+	err = core.broadcastAddFileResource(ctx, &milvuspb.AddFileResourceRequest{Name: "other", Path: "sudachi:latest"})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Equal(t, 2, preparations)
 
@@ -405,7 +404,7 @@ func TestFileResourceBuiltinPreparationRechecksName(t *testing.T) {
 	catalog.EXPECT().SaveFileResource(mock.Anything, other, uint64(1)).Return(nil).Once()
 	core := newTestCore(withMeta(meta), withStorage(mock_storage.NewMockChunkManager(t)))
 	api := mockFileResourceBroadcast(t, core)
-	req := &milvuspb.AddFileResourceRequest{Name: other.Name, Path: "builtin://kiwi/0.26.0"}
+	req := &milvuspb.AddFileResourceRequest{Name: other.Name, Path: "kiwi:0.26.0"}
 	patch := mockey.Mock((*fileresource.BuiltinSource).Prepare).
 		To(func(source *fileresource.BuiltinSource, downloadCtx context.Context, _ int64) error {
 			require.Equal(t, "dict/builtin/kiwi_model_v0.26.0_base.tgz", source.Path())

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <memory>
-#include <string>
 
 #include "tantivy-binding.h"
 #include "tantivy-error.h"
@@ -18,10 +17,20 @@ struct Tokenizer {
  public:
     NO_COPY_OR_ASSIGN(Tokenizer);
 
-    explicit Tokenizer(const std::string& params,
-                       const std::string& extra_info = {}) {
+    explicit Tokenizer(std::string&& params) {
+        auto shared_params = std::make_shared<std::string>(params);
         auto res = RustResultWrapper(
-            tantivy_create_analyzer(params.c_str(), extra_info.c_str()));
+            tantivy_create_analyzer(shared_params->c_str(), ""));
+        AssertTantivyOk(
+            res, "Tokenizer creation failed: {}", res.result_->error);
+        ptr_ = res.result_->value.ptr._0;
+    }
+
+    explicit Tokenizer(std::string&& params, std::string&& extra_info) {
+        auto shared_params = std::make_shared<std::string>(params);
+        auto shared_extra_info = std::make_shared<std::string>(extra_info);
+        auto res = RustResultWrapper(tantivy_create_analyzer(
+            shared_params->c_str(), shared_extra_info->c_str()));
         AssertTantivyOk(
             res, "Tokenizer creation failed: {}", res.result_->error);
         ptr_ = res.result_->value.ptr._0;
@@ -39,11 +48,6 @@ struct Tokenizer {
     std::unique_ptr<TokenStream>
     CreateTokenStream(std::string&& text) {
         return std::make_unique<TokenStream>(ptr_, std::move(text));
-    }
-
-    const void*
-    NativeHandle() const {
-        return ptr_;
     }
 
     std::unique_ptr<Tokenizer>

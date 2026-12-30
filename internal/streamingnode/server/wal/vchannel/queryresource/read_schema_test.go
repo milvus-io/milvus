@@ -165,31 +165,6 @@ func TestReadSchemaFailedPreparationDoesNotRetainOwnership(t *testing.T) {
 	})
 }
 
-func TestReadSchemaPreparesTextAnalyzersBeforePublication(t *testing.T) {
-	paramtable.Init()
-	pool := &readSchemaPool{resources: make(map[collectionSchemaKey]*readSchema)}
-	view := readSchemaTestView(7884, "")
-	params := &commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: `{"tokenizer":"unknown_tokenizer"}`}
-	view.Schema.Fields = append(view.Schema.Fields, &schemapb.FieldSchema{
-		FieldID: 101, Name: "body", DataType: schemapb.DataType_VarChar, Nullable: true,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.MaxLengthKey, Value: "256"},
-			{Key: common.EnableAnalyzerKey, Value: "true"},
-			{Key: common.EnableMatchKey, Value: "true"},
-			params,
-		},
-	})
-	_, err := pool.acquire(t.Context(), view, 1)
-	require.ErrorContains(t, err, "unknown_tokenizer")
-	require.Empty(t, pool.resources)
-
-	params.Value = `{"tokenizer":"standard"}`
-	binding, err := pool.acquire(t.Context(), view, 1)
-	require.NoError(t, err)
-	pool.release(binding)
-	require.Empty(t, pool.resources)
-}
-
 func readSchemaTestView(id int64, ez string) walview.VChannelWALView {
 	schema := &schemapb.CollectionSchema{
 		Name: "read-schema", Version: 1,

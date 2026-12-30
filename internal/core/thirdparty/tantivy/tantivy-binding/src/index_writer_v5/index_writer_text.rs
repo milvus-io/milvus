@@ -2,13 +2,12 @@ use log::info;
 use std::sync::Arc;
 
 use either::Either;
-use tantivy::tokenizer::TextAnalyzer;
 use tantivy_5::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST};
 use tantivy_5::Index;
 
 use crate::error::Result;
 
-use super::analyzer::adapt_analyzer;
+use super::analyzer::create_analyzer;
 use super::IndexWriterWrapperImpl;
 
 fn build_text_schema(field_name: &str, tokenizer_name: &str) -> (Schema, Field, Field) {
@@ -28,7 +27,8 @@ impl IndexWriterWrapperImpl {
         field_name: &str,
         path: &str,
         tokenizer_name: &str,
-        analyzer: TextAnalyzer,
+        tokenizer_params: &str,
+        analyzer_extra_info: &str,
         num_threads: usize,
         overall_memory_budget_in_bytes: usize,
         in_ram: bool,
@@ -39,15 +39,15 @@ impl IndexWriterWrapperImpl {
             field_name, enable_background_merge
         );
 
+        let tokenizer = create_analyzer(tokenizer_params, analyzer_extra_info)?;
+
         let (schema, field, id_field) = build_text_schema(field_name, tokenizer_name);
         let index = if in_ram {
             Index::create_in_ram(schema)
         } else {
             Index::create_in_dir(path, schema)?
         };
-        index
-            .tokenizers()
-            .register(tokenizer_name, adapt_analyzer(analyzer));
+        index.tokenizers().register(tokenizer_name, tokenizer);
         let index_writer =
             index.writer_with_num_threads(num_threads, overall_memory_budget_in_bytes)?;
         if !enable_background_merge {

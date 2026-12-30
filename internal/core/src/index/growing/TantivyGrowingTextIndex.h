@@ -43,8 +43,7 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
                             const char* analyzer_params,
                             DataType value_type,
                             int64_t commit_interval_in_ms,
-                            Domain domain = Domain::Row,
-                            const void* prepared_analyzer = nullptr);
+                            Domain domain = Domain::Row);
 
     ~TantivyGrowingTextIndex() override = default;
 
