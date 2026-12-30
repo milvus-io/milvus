@@ -54,12 +54,12 @@ func TestPendingBroadcastLifecycle(t *testing.T) {
 	// A late local ACK after GC must not recreate the guard.
 	local := cut(1).SplitIntoMutableMessage()[0].WithTimeTick(10).
 		WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(2))
-	require.NoError(t, bm.Ack(ctx, local))
+	require.NoError(t, bm.Ack(ctx, local, nil))
 	require.False(t, bm.HasPendingBroadcast(42))
 
 	// Replicas can observe a second truncate before the first finishes.
 	for _, id := range []uint64{2, 3} {
-		require.NoError(t, bm.Ack(ctx, schemaTestAck(cut(id), "shard", id*10)))
+		require.NoError(t, bm.Ack(ctx, schemaTestAck(cut(id), "shard", id*10), nil))
 		require.True(t, bm.HasPendingBroadcast(42, truncate))
 	}
 	recovered := newBroadcastTaskManager([]*streamingpb.BroadcastTask{saved[1], saved[2], saved[3]})
@@ -81,7 +81,7 @@ func TestPendingBroadcastLifecycle(t *testing.T) {
 	require.NoError(t, last.MarkAckCallbackDone(ctx))
 	require.False(t, recovered.HasPendingBroadcast(42))
 	require.Empty(t, recovered.pending.collections)
-	require.NoError(t, recovered.Ack(ctx, schemaTestAck(cut(3), "shard", 30)))
+	require.NoError(t, recovered.Ack(ctx, schemaTestAck(cut(3), "shard", 30), nil))
 	require.False(t, recovered.HasPendingBroadcast(42))
 }
 
@@ -116,17 +116,17 @@ func TestPendingCommitImportAckTimeTick(t *testing.T) {
 	ack := msg.SplitIntoMutableMessage()[idx].WithTimeTick(210).
 		WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(2))
 	fail = true
-	require.ErrorIs(t, bm.Ack(ctx, ack), context.Canceled)
+	require.ErrorIs(t, bm.Ack(ctx, ack, nil), context.Canceled)
 	require.Zero(t, bm.PendingCommitImportAckTimeTick(42, 10, "v1"))
 	fail = false
-	require.NoError(t, bm.Ack(ctx, ack))
+	require.NoError(t, bm.Ack(ctx, ack, nil))
 	require.EqualValues(t, 210, bm.PendingCommitImportAckTimeTick(42, 10, "v1"))
 	require.Zero(t, bm.PendingCommitImportAckTimeTick(42, 10, "v2"))
 
 	// Standby ACKs create their own tasks, even before a local ImportJob exists.
-	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(2, 10), "v1", 200)))
-	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(3, 10), "v1", 230)))
-	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(4, 11), "v1", 90)))
+	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(2, 10), "v1", 200), nil))
+	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(3, 10), "v1", 230), nil))
+	require.NoError(t, bm.Ack(ctx, schemaTestAck(commit(4, 11), "v1", 90), nil))
 	require.EqualValues(t, 200, bm.PendingCommitImportAckTimeTick(42, 10, "v1"))
 	require.EqualValues(t, 90, bm.PendingCommitImportAckTimeTick(42, 11, "v1"))
 	require.Zero(t, bm.PendingCommitImportAckTimeTick(43, 10, "v1"))
@@ -168,7 +168,7 @@ func TestPendingCommitImportQueryDuringSave(t *testing.T) {
 		return nil
 	}).Build().UnPatch()
 	done := make(chan error, 1)
-	go func() { done <- bm.Ack(t.Context(), schemaTestAck(msg, "v1", 200)) }()
+	go func() { done <- bm.Ack(t.Context(), schemaTestAck(msg, "v1", 200), nil) }()
 	<-saving
 	// SaveBroadcastTask holds the task lock. Block the manager lock too.
 	bm.mu.Lock()

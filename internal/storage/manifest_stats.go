@@ -89,7 +89,11 @@ func ComputeManifestSegmentStats(ctx context.Context, input ManifestStatsInput) 
 
 	pluginContext := input.PluginContext
 	if pluginContext == nil {
-		_, pluginContext = binlogReaderEncryption(input.Schema, &rwOptions{collectionID: input.CollectionID})
+		var err error
+		pluginContext, err = packedReaderPluginContext(input.Schema, &rwOptions{collectionID: input.CollectionID})
+		if err != nil {
+			return nil, err
+		}
 	}
 	stats := &datapb.Statistics{}
 
@@ -150,10 +154,7 @@ func computeManifestInsertStats(
 
 	if len(allPresentFields) > 0 {
 		var opts []RwOption
-		// Native SegmentReader does not accept StoragePluginContext and rejects
-		// CMEK keys with ErrOperationNotSupported, so only resolve TEXT LOBs
-		// when no encryption context is active.
-		if pluginContext == nil && slices.ContainsFunc(allPresentFields, func(field *schemapb.FieldSchema) bool {
+		if slices.ContainsFunc(allPresentFields, func(field *schemapb.FieldSchema) bool {
 			return field.GetDataType() == schemapb.DataType_Text
 		}) {
 			opts = append(opts, WithResolveTextLob())

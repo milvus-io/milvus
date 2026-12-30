@@ -17,7 +17,7 @@ local consumers. A business copy fences its VChannel. A copy marked
 channel, fences every VChannel on its PChannel. An ordinary CChannel copy
 participates in ACK ordering and installs no data fence.
 
-Growing segment registration, L1 buffer flush, L1 final commit and WAL L0
+Growing segment registration, L1 buffer flush, L1 final commit and Summary L0
 materialization check every applicable fence. L1 final commit checks both its
 commit tick and its flush tick. Work through T can finish, including any
 dependencies retained by the broadcast itself. Work beyond T yields to the
@@ -39,8 +39,9 @@ Suffix flushes may proceed while CChannel-ordered AckAll waits for all
 checkpoints and retires the affected segments.
 
 Historical CommitImport business copies run their compatibility RPC before
-ACK, independently of the ordering mode. The active WAL L0 materializer checks
-the fence. Wiring the Summary L0 materializer is tracked by #56601.
+ACK, independently of the ordering mode. The L0 reader clamps both capacity probes and reads to
+the earliest applicable fence. A task blocked by a fence retries with
+`ErrDelay`, including when releasing the fence could satisfy capacity.
 
 ## Recovery and replication
 

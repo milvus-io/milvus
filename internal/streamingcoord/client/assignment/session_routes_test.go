@@ -1,3 +1,17 @@
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package assignment
 
 import (
@@ -10,22 +24,21 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
-	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	etcdutil "github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Exercise the same list/watch and projection as the WAL client, with no Coord.
 func TestSessionRoutesFollowAdvertisements(t *testing.T) {
+	etcd := etcdutil.NewTestClient(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	etcd, root := kvfactory.GetEtcdAndPath()
-	prefix := root + "/tests/wal-routes/" + funcutil.RandomString(16) + "/"
+	const prefix = "/tests/wal-routes/"
 	lease, err := etcd.Grant(ctx, 30)
 	require.NoError(t, err)
 	t.Cleanup(func() {

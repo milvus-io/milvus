@@ -46,6 +46,7 @@
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/SegcoreConfigUtils.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus::segcore {
 
@@ -395,6 +396,12 @@ class ReaderSnapshot : public SegmentReadSnapshot {
 
     std::vector<segcore::IndexRegistration>
     IndexRegistrations(FieldId field_id) const override {
+        return {};
+    }
+
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
         return {};
     }
 

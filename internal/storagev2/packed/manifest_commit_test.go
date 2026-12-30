@@ -133,6 +133,7 @@ func TestCommitManifestUpdates_RecordsManifestSize(t *testing.T) {
 	if cfg.GetStorageType() == "local" {
 		t.Skip("local storage records no manifest size")
 	}
+	EnsureTestBucket(t, cfg)
 	basePath := path.Join(cfg.GetRootPath(), fmt.Sprintf("manifest_size_record/%d", time.Now().UnixNano()))
 	statPath := path.Join(basePath, "_stats/bloom_filter.100/1")
 	require.NoError(t, WriteFile(cfg, statPath, []byte("stats")))

@@ -78,13 +78,13 @@ func (m *WriteMetrics) done(ctx context.Context, appendMetrics *AppendMetrics) {
 	if !appendMetrics.msg.IsPersisted() {
 		return
 	}
-	status := parseError(appendMetrics.err)
+	walStatus := parseError(appendMetrics.err)
 	if appendMetrics.implAppendDuration != 0 {
-		m.walimplsDuration.WithLabelValues(status).Observe(appendMetrics.implAppendDuration.Seconds())
+		m.walimplsDuration.WithLabelValues(walStatus).Observe(appendMetrics.implAppendDuration.Seconds())
 	}
-	m.bytes.WithLabelValues(status).Observe(float64(appendMetrics.msg.EstimateSize()))
-	m.total.WithLabelValues(appendMetrics.msg.MessageType().String(), status).Inc()
-	m.walDuration.WithLabelValues(status).Observe(appendMetrics.appendDuration.Seconds())
+	m.bytes.WithLabelValues(walStatus).Observe(float64(appendMetrics.msg.EstimateSize()))
+	m.total.WithLabelValues(appendMetrics.msg.MessageType().String(), walStatus).Inc()
+	m.walDuration.WithLabelValues(walStatus).Observe(appendMetrics.appendDuration.Seconds())
 	for name, ims := range appendMetrics.interceptors {
 		for _, im := range ims {
 			if im.Before != 0 {
@@ -96,6 +96,12 @@ func (m *WriteMetrics) done(ctx context.Context, appendMetrics *AppendMetrics) {
 		}
 	}
 	if appendMetrics.err != nil {
+		if status.AsStreamingError(appendMetrics.err).IsIgnoredOperation() {
+			if m.Logger().LevelEnabled(mlog.DebugLevel) {
+				m.Logger().Debug(ctx, "append message into wal ignored", appendMetrics.IntoLogFields()...)
+			}
+			return
+		}
 		m.Logger().Warn(ctx, "append message into wal failed", appendMetrics.IntoLogFields()...)
 		return
 	}
@@ -145,7 +151,7 @@ func (m *WriteMetrics) Close() {
 
 // parseError parses the error to status.
 func parseError(err error) string {
-	if err == nil {
+	if err == nil || status.AsStreamingError(err).IsIgnoredOperation() {
 		return metrics.WALStatusOK
 	}
 	if status.IsCanceled(err) {

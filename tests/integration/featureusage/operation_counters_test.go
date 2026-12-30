@@ -181,4 +181,20 @@ func (s *Suite) TestOperationCounters() {
 			requireOnlyDelta(s.T(), before, counters(s.report(ctx), typeutil.ProxyRole), tc.want)
 		})
 	}
+
+	// The batch counts once however many operations it carries. Its searches
+	// move the search counters too, so only this one counter is compared.
+	s.Run("execute dql with two searches", func() {
+		before := counters(s.report(ctx), typeutil.ProxyRole)
+		search := func() *milvuspb.DQLRequest {
+			return &milvuspb.DQLRequest{Request: &milvuspb.DQLRequest_Search{Search: s.baseSearchRequest()}}
+		}
+		resp, err := s.Cluster.MilvusClient.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+			Requests: []*milvuspb.DQLRequest{search(), search()},
+		})
+		s.Require().NoError(err, "transport error")
+		s.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode(), resp.GetStatus().GetReason())
+		after := counters(s.report(ctx), typeutil.ProxyRole)
+		s.Equal(int64(1), after["execute_dql"]-before["execute_dql"])
+	})
 }

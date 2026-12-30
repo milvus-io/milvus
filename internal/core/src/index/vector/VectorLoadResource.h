@@ -20,7 +20,7 @@
 #include <map>
 #include <string>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/resource_c.h"
 
 namespace milvus::index {

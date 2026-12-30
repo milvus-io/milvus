@@ -15,7 +15,7 @@ Runtime observability for inspecting which index executed and why fallbacks occu
 ```text
 Control Plane (DDL)
   CreateIndex / AlterIndex(visible) / DropIndex
-        |  validate canonical build key, per-target cap, VersionGate (3.1)
+        |  validate canonical build key, per-target cap, multiScalarIndex.enable
         v
     DataCoord --> builds all indexes (including visible=false)
         |  publishes visible=true indexes to active LoadConfig
@@ -128,7 +128,7 @@ Creating a second index with the same canonical build key under a different name
 
 Index names are unique across the collection. Existing single-index workflows that omit `index_name` remain supported without auto-numbering:
 
-- `CreateIndex` derives a default name from the field name (plus `json_path` for JSON) and rejects on collision, asking for an explicit `index_name`.
+- `CreateIndex` derives a default name from the field name (plus `json_path` for JSON), rejects on collision asking for an explicit `index_name`, and returns the resolved index name on success (including idempotent replays) so callers can address or wait on the exact index.
 - gRPC `DropIndex`, `GetIndexState`, and `GetIndexBuildProgress` resolve by `field_name` (including JSON/dynamic path notation) when a single index matches, and fail with `ErrIndexDuplicate` if multiple indexes match.
 - `AlterIndex` and RESTful v2 index APIs that address an existing index (drop, alter, describe) always require an explicit `index_name` (while index creation keeps `indexName` optional).
 - `DescribeIndex` returns indexes in deterministic `(field_id, index_id)` order and filters accurately by `field_name` (including exact and descendant JSON paths).
@@ -243,14 +243,14 @@ System-injected predicates (Entity TTL, `$namespace_id`) and rescore boost filte
 
 | Config | Default | Purpose |
 | --- | --- | --- |
-| `dataCoord.index.multiScalarIndex.enable` | `"auto"` | VersionGate switch enabling multi-scalar creation and snapshot restore automatically at `3.1.0` (`"auto"`, `"true"`, `"false"`). |
+| `dataCoord.index.multiScalarIndex.enable` | `false` | Manual switch enabling multi-scalar creation and snapshot restore (`false` by default). |
 | `dataCoord.index.multiScalarIndex.maxNumPerField` | `10` | Maximum distinct scalar indexes per `field_id` or `(field_id, json_path)` target. |
 
 ### Upgrade, Snapshot Restore, and Replication
 
-Multi-scalar creation and snapshot restore use the `VersionGate` `"auto"` configuration mode and activate at `3.1.0`, avoiding multi-scalar load plans on older QueryNodes during rolling upgrades. All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
+Multi-scalar creation and snapshot restore are gated by `dataCoord.index.multiScalarIndex.enable` (`false` by default). All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
 
-Snapshot restore validates restored indexes with the same creation rules and version gate locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
+Snapshot restore validates restored indexes with the same creation rules and switch locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
 
 ## Design Trade-Offs and Rejected Alternatives
 

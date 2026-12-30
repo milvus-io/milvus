@@ -60,6 +60,14 @@ class FieldData : public FieldDataImpl<Type, true> {
     }
 };
 
+// Full specialization for Json is defined in common/FieldDataJson.h to avoid
+// pulling simdjson.h into every TU that includes common/FieldData.h.
+// Forward-declaring it here turns any accidental use without FieldDataJson.h
+// into an incomplete-type compile error instead of silently instantiating the
+// primary template.
+template <>
+class FieldData<Json>;
+
 template <>
 class FieldData<std::string> : public FieldDataStringImpl {
  public:
@@ -81,30 +89,6 @@ class FieldData<std::string> : public FieldDataStringImpl {
                        bool nullable,
                        FixedVector<std::string>&& inner_data)
         : FieldDataStringImpl(data_type, nullable, std::move(inner_data)) {
-    }
-};
-
-template <>
-class FieldData<Json> : public FieldDataJsonImpl {
- public:
-    static_assert(IsScalar<std::string> || std::is_same_v<std::string, PkType>);
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       int64_t buffered_num_rows = 0)
-        : FieldDataJsonImpl(data_type, nullable, buffered_num_rows) {
-    }
-
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       int64_t num_rows,
-                       const std::optional<DefaultValueType>& default_value)
-        : FieldDataJsonImpl(data_type, nullable, num_rows, default_value) {
-    }
-
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       FixedVector<Json>&& inner_data)
-        : FieldDataJsonImpl(data_type, nullable, std::move(inner_data)) {
     }
 };
 
@@ -361,6 +345,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
  public:
     using FieldDataImpl<Type, is_type_entire_row>::FieldDataImpl;
+    using FieldDataImpl<Type, is_type_entire_row>::FillFieldData;
     using FieldDataImpl<Type, is_type_entire_row>::resize_field_data;
 
     void

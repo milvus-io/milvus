@@ -31,7 +31,8 @@ IndexInventory::Entry::Entry(IndexCapabilityEntry meta,
       resolved_(ResolvedData{std::move(meta.family),
                              meta.value_type,
                              meta.caps,
-                             std::move(index)}),
+                             std::move(index),
+                             meta.incompatible_json_projection_validity}),
       ready_(true) {
     registration_.has_raw_data = has_raw_data;
     AssertInfo(resolved_->index != nullptr,
@@ -175,20 +176,24 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
                                                    sc.family,
                                                    sc.value_type,
                                                    sc.caps,
-                                                   registration.pk_index_type});
+                                                   registration.pk_index_type,
+                                                   registration.params});
             continue;
         }
         const auto& resolved = entry->Resolve(op_ctx);
         if (resolved.index == nullptr) {
             continue;
         }
-        entries.push_back(IndexCapabilityEntry{key,
-                                               registration.json_path,
-                                               registration.json_cast_type,
-                                               resolved.family,
-                                               resolved.value_type,
-                                               resolved.caps,
-                                               registration.pk_index_type});
+        entries.push_back(IndexCapabilityEntry{
+            key,
+            registration.json_path,
+            registration.json_cast_type,
+            resolved.family,
+            resolved.value_type,
+            resolved.caps,
+            registration.pk_index_type,
+            registration.params,
+            resolved.incompatible_json_projection_validity});
     }
     return FieldIndexCapability(field_id, std::move(entries));
 }
@@ -242,6 +247,26 @@ IndexInventory::Entries(FieldId field_id) const {
         registrations.push_back(entry->registration());
     }
     return registrations;
+}
+
+std::vector<std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+IndexInventory::PeekCapabilities(FieldId field_id) const {
+    const auto field_it = entries_.find(field_id);
+    if (field_it == entries_.end()) {
+        return {};
+    }
+    const auto& field_entries = field_it->second;
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+        result;
+    result.reserve(field_entries.size());
+    for (const auto& [key, entry] : field_entries) {
+        if (entry->IsResolved() && entry->Peek() == nullptr) {
+            continue;
+        }
+        result.emplace_back(entry->registration(), entry->KnownCapability());
+    }
+    return result;
 }
 
 std::vector<std::shared_ptr<IndexInventory::Entry>>

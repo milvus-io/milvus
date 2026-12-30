@@ -156,6 +156,15 @@ func (p *ComponentParam) Init(bt *BaseTable) {
 	})
 }
 
+// NewComponentParamForConfigGeneration collects parameter definitions without
+// creating the server's storage directory or measuring the build host's disk.
+func NewComponentParamForConfigGeneration(bt *BaseTable) *ComponentParam {
+	p := &ComponentParam{}
+	p.QueryNodeCfg.skipDiskCapacityProbe = true
+	p.Init(bt)
+	return p
+}
+
 // init initialize the global param table
 
 func (p *ComponentParam) init(bt *BaseTable) {
@@ -230,7 +239,6 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
-		&p.DataCoordCfg.MultiScalarIndexEnable,
 	}
 }
 
@@ -516,8 +524,9 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	PercentileBuckets ParamItem `refreshable:"true"`
-	GroupByMaxGroups  ParamItem `refreshable:"false"`
+	PercentileBuckets  ParamItem `refreshable:"true"`
+	PercentileMaxCells ParamItem `refreshable:"true"`
+	GroupByMaxGroups   ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -1189,7 +1198,7 @@ Not settable through /management/config/alter. Watch milvus_admin_auth_total.`,
 	p.FeatureUsageEnabled = ParamItem{
 		Key:          "common.security.featureUsageEnabled",
 		Version:      "3.0.1",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc: `Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
 management port. The endpoint requires HTTP Basic Auth as root. See
 docs/design-docs/design_docs/20260902-feature-usage-reporting.md.`,
@@ -2105,6 +2114,20 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.GroupByMaxGroups.Init(base.mgr)
 	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
 	p.PercentileBuckets.Init(base.mgr)
+	p.PercentileMaxCells = ParamItem{
+		Key:          "common.percentile.maxCells",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.PercentileMaxCells.DefaultValue
+			}
+			return v
+		},
+	}
+	p.PercentileMaxCells.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -2753,6 +2776,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2774,7 +2799,7 @@ type proxyConfig struct {
 	MaxFieldNum                    ParamItem `refreshable:"true"`
 	MaxVectorFieldNum              ParamItem `refreshable:"true"`
 	MaxShardNum                    ParamItem `refreshable:"true"`
-	// Shared by the Bloom and Roaring membership_match kinds. There are no Bloom-named Go
+	// Shared by all membership_match kinds. There are no Bloom-named Go
 	// fields: the old `proxy.maxBloomFilterSize` / `proxy.maxBloomFilterPlanSize`
 	// YAML keys stay accepted through FallbackKeys in init(), which is where
 	// deployment compatibility actually matters.
@@ -2792,6 +2817,8 @@ type proxyConfig struct {
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
+	PKUpdateEnabled                   ParamItem `refreshable:"false"`
+	PKUpdateMaxPKCount                ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
@@ -2841,10 +2868,11 @@ type proxyConfig struct {
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
-	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
-	QueryNodePoolingSize   ParamItem `refreshable:"false"`
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	SlowQuerySpanInSeconds     ParamItem `refreshable:"true"`
+	QueryNodePoolingSize       ParamItem `refreshable:"false"`
+	EnableReduceStream         ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes     ParamItem `refreshable:"true"`
+	ReduceStreamPreAllocFactor ParamItem `refreshable:"true"`
 
 	HybridSearchRequeryPolicy     ParamItem `refreshable:"true"`
 	SearchPlaceholderLogRateLimit ParamItem `refreshable:"true"`
@@ -2871,6 +2899,26 @@ func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "3.1.0",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests. This affects preparation order. Segment and index loads still use HIGH.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				mlog.RatedWarn(context.TODO(), 1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: false,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "3.0.6",
@@ -3055,8 +3103,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"proxy.maxBloomFilterSize",
 			"proxy.maxRoaringFilterSize",
 		},
-		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte MBF1 or
-		// MRB1 header is allowed on top. Bloom SBBF bodies are powers of two, so
+		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte header is
+		// allowed on top. Bloom SBBF bodies are powers of two, so
 		// any value in [64 MiB, 128 MiB) admits the same Bloom filters; 64 MiB is
 		// chosen as the smallest of those values.
 		//
@@ -3070,14 +3118,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		DefaultValue: "67108864",
 		Version:      "3.0.0",
 		Doc: "The maximum byte size of one client pre-built membership_match filter body accepted " +
-			"by the proxy (the fixed 32-byte MBF1/MRB1 header is allowed " +
+			"by the proxy (the fixed 32-byte header is allowed " +
 			"on top). The blob is embedded into the query plan and fanned out to every QueryNode, " +
 			"so this bounds per-membership-filter memory/network amplification. Must not exceed the format " +
 			"cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies " +
 			"up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. " +
 			"Raising the member count past a tier boundary requires raising the fpr too, not " +
 			"only this limit. Roaring filters remain independently limited to 262144 high " +
-			"containers and a 64 MiB decoded-memory estimate per filter. Keep " +
+			"containers and a 64 MiB decoded-memory estimate per filter. A value set of 64 MiB " +
+			"holds 8.4M integers or about 1.7M strings of 36 bytes. Keep " +
 			"proxy.grpc.serverMaxRecvSize above this plus the rest of the request.",
 		Export: true,
 	}
@@ -3092,7 +3141,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"serialized size of membership-filter-bearing plans, " +
 			"and the aggregate estimated decoded size of Roaring filters. The proxy " +
 			"checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer " +
-			"filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.",
+			"filters share the applicable totals. It does not cover the memory that segcore needs for a value set, " +
+			"which can be up to ten times the size of the set. Must be positive; invalid values fall back to 128 MiB.",
 		Export:       true,
 		PanicIfEmpty: true,
 		Formatter: func(v string) string {
@@ -3140,6 +3190,26 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableByteUsageMetrics.Init(base.mgr)
+
+	p.PKUpdateEnabled = ParamItem{
+		Key:          "proxy.pkUpdate.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Requires compatible consumers and a restart to take effect.",
+		Forbidden:    true,
+		Export:       false,
+	}
+	p.PKUpdateEnabled.Init(base.mgr)
+
+	p.PKUpdateMaxPKCount = ParamItem{
+		Key:          "proxy.pkUpdate.maxPkCount",
+		Version:      "3.0.0",
+		DefaultValue: "10000",
+		Doc:          "Maximum submitted PK count per update request, including duplicates and all VChannels. Must be positive; invalid values fall back to 10000. Message byte limits apply independently.",
+		Export:       false,
+		Formatter:    positiveProxyLimitFormatter("10000"),
+	}
+	p.PKUpdateMaxPKCount.Init(base.mgr)
 
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",
@@ -3751,17 +3821,19 @@ Disabled if the value is less or equal to 0.`,
 	p.SearchPlaceholderLogMaxBytes.Init(base.mgr)
 
 	p.EnableReduceStream = ParamItem{
-		Key:          "proxy.queryView.enableReduceStream",
+		Key:          "proxy.reduceStream.enabled",
+		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
 
 	const defaultReduceStreamChunkBytes = "262144"
 	p.ReduceStreamChunkBytes = ParamItem{
-		Key:          "proxy.queryView.reduceStreamChunkBytes",
+		Key:          "proxy.reduceStream.chunkBytes",
+		FallbackKeys: []string{"proxy.queryView.reduceStreamChunkBytes"},
 		Version:      "3.1.0",
 		DefaultValue: defaultReduceStreamChunkBytes,
 		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.",
@@ -3775,6 +3847,22 @@ Disabled if the value is less or equal to 0.`,
 		},
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+
+	p.ReduceStreamPreAllocFactor = ParamItem{
+		Key:          "proxy.reduceStream.preAllocFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.",
+		Export:       true,
+		Formatter: func(value string) string {
+			factor, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(factor) || factor < 0 || factor > 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.ReduceStreamPreAllocFactor.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -4770,6 +4858,8 @@ Set to 0 to disable the penalty period.`,
 // /////////////////////////////////////////////////////////////////////////////
 // --- querynode ---
 type queryNodeConfig struct {
+	skipDiskCapacityProbe bool
+
 	MaterializeCodec           ParamItem `refreshable:"true"`
 	MaterializeZstdMinBodySize ParamItem `refreshable:"true"`
 
@@ -4859,7 +4949,7 @@ type queryNodeConfig struct {
 	MmapScalarField                     ParamItem `refreshable:"false"`
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
-	MmapWriteback                       ParamItem `refreshable:"false"`
+	MmapWriteback                       ParamItem `refreshable:"true"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -5932,7 +6022,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Key:          "queryNode.mmap.writeback",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Enable fdatasync after writing each mmap field data file with buffered I/O.",
+		Doc:          "Call fdatasync when finishing each buffered mmap field data file. Each mmap writer reads this setting once when created.",
 		Export:       false,
 	}
 	p.MmapWriteback.Init(base.mgr)
@@ -6121,6 +6211,9 @@ A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity 
 		Version: "2.2.0",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
+				if p.skipDiskCapacityProbe {
+					return ""
+				}
 				// use local storage path to check correct device
 				localStoragePath := storage.startupPath()
 				if _, err := os.Stat(localStoragePath); os.IsNotExist(err) {
@@ -7170,6 +7263,7 @@ type dataCoordConfig struct {
 	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
+	IndexTaskPendingLimit      ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
 	JSONStatsTriggerCount ParamItem `refreshable:"true"`
@@ -7956,20 +8050,10 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.MultiScalarIndexEnable = ParamItem{
 		Key:          "dataCoord.index.multiScalarIndex.enable",
 		Version:      "3.1.0",
-		DefaultValue: "auto",
+		DefaultValue: "false",
 		Export:       true,
 		PanicIfEmpty: false,
-		Doc: "Whether one scalar field may carry several indexes. " +
-			"auto: enable once all registered online components reach 3.1.0 and the stability window elapses; " +
-			"false: disable outright; " +
-			"true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).",
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto",
-			PreSwitchValue:        "false",
-			GateVersion:           "3.1.0",
-			TargetValue:           "true",
-			SwitchDelay:           time.Minute,
-		},
+		Doc:          "Whether one scalar field may carry several indexes.",
 	}
 	p.MultiScalarIndexEnable.Init(base.mgr)
 
@@ -9499,6 +9583,21 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 	}
 	p.SortCompactionTriggerCount.Init(base.mgr)
 
+	p.IndexTaskPendingLimit = ParamItem{
+		Key:          "dataCoord.indexTaskPendingLimit",
+		Version:      "3.1.0",
+		Doc:          "Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.",
+		DefaultValue: "4096",
+		Export:       true,
+		Formatter: func(value string) string {
+			if _, err := strconv.Atoi(value); err != nil {
+				return p.IndexTaskPendingLimit.DefaultValue
+			}
+			return value
+		},
+	}
+	p.IndexTaskPendingLimit.Init(base.mgr)
+
 	p.StatsTaskPendingLimit = ParamItem{
 		Key:          "dataCoord.statsTaskPendingLimit",
 		Version:      "3.0.0",
@@ -10347,13 +10446,14 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
-	PKIndexMemTableSize        ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+	PKIndexEnabled                 ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
+	PKIndexMemTableSize            ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10531,7 +10631,7 @@ If the operation exceeds this timeout, it will be canceled.`,
 	p.WALBalancerNodeLostGracePeriod = ParamItem{
 		Key:          "streaming.walBalancer.nodeLostGracePeriod",
 		Version:      "3.0.2",
-		Doc:          "Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.",
+		Doc:          "Minimum wait after losing the previous writer's session without a confirmed seal. Recovery overlaps this wait. Promotion skips it only for Pulsar exclusive or exclusiveWithFencing. Shared Pulsar, other backends and unknown targets retain the wait. Set to 0 to disable.",
 		DefaultValue: "5s",
 		Export:       true,
 	}
@@ -10789,8 +10889,8 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Key:       "streaming.pkindex.enabled",
 		Version:   "3.0.0",
 		Forbidden: true,
-		Doc: `Experimental. Whether the streaming node maintains a primary key index on the write path,
-so that a row write of an existing primary key carries an all-partitions delete effect for the old row. Off by default.`,
+		Doc: `Experimental. Whether creating new primary key indexes (index_type="KV", unique=true) is allowed.
+Existing primary key indexes keep recovering and deduplicating on streaming nodes regardless of this switch. Off by default.`,
 		DefaultValue: "false",
 		Export:       false,
 	}
@@ -10851,6 +10951,15 @@ so that a row write of an existing primary key carries an all-partitions delete 
 		Export:       true,
 	}
 	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
+	p.PKIndexManifestRefreshInterval = ParamItem{
+		Key:          "streaming.pkindex.manifestRefreshInterval",
+		Version:      "3.0.0",
+		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
+		DefaultValue: "60s",
+		Export:       false,
+	}
+	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

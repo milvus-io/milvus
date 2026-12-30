@@ -25,6 +25,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// credentialEndpointsDoc documents the credential_endpoints item of the providers
+// whose endpoint is set in the function params.
+// #nosec G101 -- documentation text, not a credential.
+const credentialEndpointsDoc = "Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it."
+
 type functionConfig struct {
 	GrepMaxArgumentBytes          ParamItem  `refreshable:"true"`
 	GrepMaxRegexBytes             ParamItem  `refreshable:"true"`
@@ -37,6 +42,7 @@ type functionConfig struct {
 	RerankModelProviders          ParamGroup `refreshable:"true"`
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
+	AnalyzerOnError               ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
@@ -190,6 +196,8 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 				return "Whether to enable TEI model service"
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "azure_openai.credential":
 				return "The name in the crendential configuration item"
 			case "azure_openai.url":
@@ -273,10 +281,14 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 			switch key {
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "tei.enable":
 				return "Whether to enable TEI rerank service"
 			case "vllm.credential":
 				return "The name in the crendential configuration item"
+			case "vllm.credential_endpoints":
+				return credentialEndpointsDoc
 			case "vllm.enable":
 				return "Whether to enable vllm rerank service"
 			case "siliconflow.credential":
@@ -345,6 +357,15 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		},
 	}
 	p.AnalyzerMaxDictSize.Init(base.mgr)
+
+	p.AnalyzerOnError = ParamItem{
+		Key:          "function.analyzer.on_error",
+		Version:      "3.1.0",
+		DefaultValue: "panic",
+		Doc:          "Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.",
+		Export:       true,
+	}
+	p.AnalyzerOnError.Init(base.mgr)
 
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",

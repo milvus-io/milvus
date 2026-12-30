@@ -64,6 +64,8 @@
 #include "test_utils/output_field_test_utils.h"
 #include "test_utils/skip_metrics_test_utils.h"
 #include "test_utils/storage_test_utils.h"
+#include "common/GroupByTypes.h"
+#include "common/TypesArrow.h"
 
 using milvus::DataType;
 using milvus::FieldId;

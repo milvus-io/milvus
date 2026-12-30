@@ -13,8 +13,8 @@ selection also determines who supplies the provider and its integrity configurat
 
 | Linux build | Native OpenSSL | FIPS provider | S3 CRT backend |
 | --- | --- | --- | --- |
-| `make install` | Conan 3.3.2 | Off | Standard s2n |
-| `make install MILVUS_FIPS_ENABLED=ON` | Conan 3.3.2 | Bundled 3.1.2 | s2n with private AWS-LC FIPS 4.0.0 |
+| `make install` | Conan 3.5.10 | Off | Standard s2n |
+| `make install MILVUS_FIPS_ENABLED=ON` | Conan 3.5.10 | Bundled 3.1.2 | s2n with private AWS-LC FIPS 4.0.0 |
 | `make install WITH_SSL=system` | System 3.x | Off | Standard s2n |
 | `make install WITH_SSL=system MILVUS_FIPS_ENABLED=ON` | System 3.x | System provider | Prebuilt s2n with private AWS-LC FIPS |
 
@@ -46,8 +46,8 @@ configuration together. Runtime images carry them into
 packages currently use different layouts and reject this build mode.
 
 The provider pin and the application-facing OpenSSL libraries have separate
-version requirements. This build uses the 3.1.2 provider with the current
-Conan libraries. An upgrade to OpenSSL 3.5 LTS can target the 3.5.9 provider
+version requirements. This build uses the 3.1.2 provider with the OpenSSL
+3.5.10 Conan libraries. A later provider upgrade can target the 3.5.9 provider
 covered by [CMVP certificate #5586](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5586).
 
 ### System OpenSSL on Linux
@@ -83,6 +83,9 @@ provider to fall back to.
 ## Startup and TLS
 
 The bundled build loads `openssl-fips.cnf` and requires version 3.1.2.
+The milvus binary first sets `OPENSSL_CONF` to that file and restarts itself,
+because libcurl draws random bytes in a static constructor, before `main`.
+The system `openssl.cnf` and a deployment's own `OPENSSL_CONF` do not apply.
 The system build loads the system configuration first and requires it to
 enable `fips=yes`. Both use the packaged `/milvus/configs/ssl/openssl-tls.cnf`
 for native TLS defaults. The Milvus profile replaces the OpenSSL

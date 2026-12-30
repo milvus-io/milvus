@@ -244,8 +244,11 @@ class FileWriter {
     static constexpr int MAX_EMPTY_LOOPS = 20;
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
-    explicit FileWriter(std::string filename,
-                        io::Priority priority = io::Priority::MIDDLE);
+    // Deferred loads can reserve a capacity before the global defaults change.
+    explicit FileWriter(
+        std::string filename,
+        io::Priority priority = io::Priority::MIDDLE,
+        std::optional<size_t> reserved_buffer_size = std::nullopt);
 
     ~FileWriter();
 
@@ -310,7 +313,7 @@ class FileWriter {
     // longer what the caller wrote, so Finish() must not report success
     bool write_failed_{false};
     // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<void()> sync_file_data_hook_for_test_;
+    std::function<int()> sync_file_data_hook_for_test_;
 
     static size_t
     NormalizeBufferSize(size_t buffer_size);

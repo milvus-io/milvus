@@ -18,7 +18,7 @@
 
 #include <string>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 
 namespace milvus {
 
@@ -31,7 +31,7 @@ enum class SystemFieldType {
 class SystemProperty {
  public:
     SystemProperty() = default;
-    ~SystemProperty() = default;
+    virtual ~SystemProperty() = default;
 
     static const SystemProperty&
     Instance();

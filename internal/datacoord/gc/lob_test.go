@@ -18,9 +18,12 @@ package gc
 
 import (
 	"context"
+	"fmt"
+	"path"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,9 +31,13 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -471,4 +478,76 @@ func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {
 	used, err = lob.collectUsedLOBFiles(ctx)
 	require.NoError(t, err)
 	require.Empty(t, used)
+}
+
+func TestLOBGCCollectionIsolation(t *testing.T) {
+	ctx := t.Context()
+	gc, seg := gcViewFixture(t)
+	for item, value := range map[*paramtable.ParamItem]string{
+		&Params.DataCoordCfg.GCLOBEnabled:      "true",
+		&Params.DataCoordCfg.GCLOBSafetyWindow: "0",
+	} {
+		old := item.GetValue()
+		require.NoError(t, Params.Save(item.Key, value))
+		t.Cleanup(func() { require.NoError(t, Params.Save(item.Key, old)) })
+	}
+	views := gc.Meta.DataViewManager
+	_, err := views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
+		CollectionID: 2, VChannels: []string{gcChannel}, TransformStarts: map[string]uint64{gcChannel: 50},
+	})
+	require.NoError(t, err)
+	lagging := pinGCView(t, gc.Meta, 3, 1)
+	defer lagging.Deref()
+	root := gc.Option.Cli.RootPath()
+	first, second := path.Join(root, "insert_log/1/2/lobs/100/_data/a.vx"), path.Join(root, "insert_log/2/2/lobs/100/_data/b.vx")
+	for _, file := range []string{first, second} {
+		require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("orphan")))
+	}
+	// Advance a loaded collection during the live manifest scan.
+	defer mockey.Mock(packed.GetManifestLobFilesAsync).To(func(_ context.Context, _ *packed.ManifestIOContext, manifest string, _ *indexpb.StorageConfig) ([]packed.LobFileInfo, error) {
+		require.Equal(t, seg.GetManifestPath(), manifest)
+		advanceGCFrontier(t, gc.Meta, 2, 60)
+		return nil, nil
+	}).Build().UnPatch()
+	gc.recycleUnusedLOBFiles(ctx)
+	assertGCFiles(t, gc, true, first)
+	assertGCFiles(t, gc, false, second)
+	latest := pinGCView(t, gc.Meta, 3, 3)
+	defer latest.Deref()
+	lagging.Deref()
+	require.NoError(t, views.GarbageCollect(ctx, 1, 1))
+	gc.recycleUnusedLOBFiles(ctx)
+	assertGCFiles(t, gc, false, first)
+	for _, file := range []string{"other/insert_log/1/2/lobs/a.vx", "root/insert_log/x/2/lobs/a.vx", "root/insert_log/1/x/lobs/a.vx"} {
+		require.EqualValues(t, -1, lobCollectionID("root", file))
+	}
+}
+
+func TestLOBGCRemovesOrphansInPerCollectionBatches(t *testing.T) {
+	ctx := t.Context()
+	gc, _ := gcViewFixture(t)
+	lobCtx := newLOBGCContext(gc)
+	if gc.Option.SnapshotMeta != nil {
+		_, gen, _ := gc.Option.SnapshotMeta.RetainedManifests()
+		lobCtx.snapshotGeneration = gen
+	}
+
+	orphans := make([]*storage.ChunkObjectInfo, 0, 10)
+	paths := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		file := path.Join(gc.Option.Cli.RootPath(), common.SegmentInsertLogPath, "1/2/lobs/100/_data", fmt.Sprintf("batch_%d.vx", i))
+		require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("orphan")))
+		orphans = append(orphans, &storage.ChunkObjectInfo{FilePath: file})
+		paths = append(paths, file)
+	}
+
+	var origin func(*GarbageCollector, context.Context, int64) bool
+	check := mockey.Mock((*GarbageCollector).dataViewHasLaggingManifest).Origin(&origin).To(func(gc *GarbageCollector, ctx context.Context, collectionID int64) bool {
+		return origin(gc, ctx, collectionID)
+	}).Build()
+	defer check.UnPatch()
+
+	lobCtx.removeOrphanLOBFiles(ctx, orphans)
+	require.Equal(t, 1, check.Times())
+	assertGCFiles(t, gc, false, paths...)
 }

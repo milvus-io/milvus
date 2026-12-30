@@ -74,7 +74,6 @@
 #include "milvus-storage/reader.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
-#include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
@@ -520,6 +519,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return registrations;
     }
 
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        std::vector<
+            std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+            result;
+        const auto capability = growing_indexes_.Capability(field_id);
+        result.reserve(capability.entries().size());
+        for (const auto& entry : capability.entries()) {
+            result.emplace_back(RegistrationFromCapability(entry),
+                                StaticIndexCapability{
+                                    .family = entry.family,
+                                    .value_type = entry.value_type,
+                                    .caps = entry.caps,
+                                });
+        }
+        return result;
+    }
+
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext*, const IndexKey&) const override {
         return {};
@@ -527,8 +545,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     index::GrowingIndexSnapshotPin
     PinGrowingIndex(milvus::OpContext* op_ctx,
-                    FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(op_ctx, field_id);
+                    FieldId field_id,
+                    int64_t required_row_end = 0) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id, required_row_end);
     }
 
     std::shared_ptr<ColumnInterface>
@@ -622,7 +641,17 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
     find_first_n(int64_t limit, const BitsetTypeView& bitset) const override {
-        return insert_record_.pk2offset_->find_first_n(limit, bitset);
+        auto result = insert_record_.pk2offset_->find_first_n(limit, bitset);
+        if (tracer::IsTraceEnabled()) {
+            auto span = tracer::GetRootSpan();
+            if (span && span->IsRecording()) {
+                span->SetAttribute("segment_id", get_segment_id());
+                span->SetAttribute("pk_lookup.path", "growing_pk2offset");
+                span->SetAttribute("pk_lookup.returned",
+                                   static_cast<int64_t>(result.first.size()));
+            }
+        }
+        return result;
     }
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>

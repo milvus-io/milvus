@@ -41,11 +41,15 @@ func newVChannelView(
 	persistedMetaTimeTick uint64,
 	dirty bool,
 ) *VChannelView {
+	var persistedM uint64
+	if persistedMetaTimeTick != 0 {
+		persistedM = meta.GetTransformMaterializedTimeTick()
+	}
 	return &VChannelView{
 		meta:                          meta,
 		persistedSegmentDataVersion:   qviews.FromProtoDataVersion(meta.GetSegmentDataVersionSummary()),
 		persistedMetaTimeTick:         persistedMetaTimeTick,
-		persistedMaterializedTimeTick: meta.GetTransformMaterializedTimeTick(),
+		persistedMaterializedTimeTick: persistedM,
 		dirty:                         dirty,
 		schemaDirty:                   dirty,
 	}
@@ -76,9 +80,11 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 					CheckpointTimeTick: msg.TimeTick(),
 				},
 			},
+			EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
 		},
-		CheckpointTimeTick:       msg.TimeTick(),
-		CreateCollectionTimeTick: msg.TimeTick(),
+		CheckpointTimeTick:            msg.TimeTick(),
+		CreateCollectionTimeTick:      msg.TimeTick(),
+		TransformMaterializedTimeTick: msg.TimeTick(),
 	}
 }
 
@@ -615,6 +621,9 @@ func (info *VChannelView) ObserveTruncateCollectionMessageV2(msg message.Immutab
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 		return false
 	}
+	// The rows before the truncate are gone. The primary key index stays
+	// enabled; the index itself is reset in place.
+	info.meta.CollectionInfo.EverWritten = streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER
 	info.meta.CheckpointTimeTick = msg.TimeTick()
 	info.dirty = true
 	return true

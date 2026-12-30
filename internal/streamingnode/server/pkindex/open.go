@@ -45,14 +45,12 @@ type OpenDeps struct {
 }
 
 // Open builds the streaming node primary key index Manager from paramtable
-// configuration when streaming.pkindex.enabled is true. It returns nil when
-// the index is off. The returned Manager owns its shared engine caches and
-// releases them in Close.
+// configuration. It always returns a non-nil Manager regardless of
+// streaming.pkindex.enabled so existing indexes keep recovering and
+// deduplicating even when new index creation is disabled. The returned Manager
+// owns its shared engine caches and releases them in Close.
 func Open(ctx context.Context, deps OpenDeps) *Manager {
 	cfg := &paramtable.Get().StreamingCfg
-	if !cfg.PKIndexEnabled.GetAsBool() {
-		return nil
-	}
 	if deps.Committer == nil {
 		panic("the primary key index manager needs a Committer")
 	}

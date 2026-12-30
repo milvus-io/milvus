@@ -39,6 +39,9 @@ PARALLEL_NUM="${PARALLEL_NUM:-6}"
 MILVUS_SERVICE_NAME=$(echo "${MILVUS_HELM_RELEASE_NAME}-milvus.${MILVUS_HELM_NAMESPACE}" | tr -d '\n')
 # MILVUS_SERVICE_HOST=$(kubectl get svc ${MILVUS_SERVICE_NAME}-milvus -n ${MILVUS_HELM_NAMESPACE} -o jsonpath='{.spec.clusterIP}')
 MILVUS_SERVICE_PORT="19530"
+if [[ "${MILVUS_CLUSTER_ENABLED}" == "true" && -z "${MILVUS_MIXCOORD_MANAGEMENT_URI:-}" ]]; then
+  export MILVUS_MIXCOORD_MANAGEMENT_URI="http://${MILVUS_SERVICE_NAME/-milvus./-milvus-mixcoord.}:9091"
+fi
 # Minio service name
 MINIO_SERVICE_NAME=$(echo "${MILVUS_HELM_RELEASE_NAME}-minio.${MILVUS_HELM_NAMESPACE}" | tr -d '\n')
 

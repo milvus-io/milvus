@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "cachinglayer/Translator.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/LoadInfo.h"
 #include "segcore/json_stats/bson_inverted.h"
 #include "storage/FileManager.h"

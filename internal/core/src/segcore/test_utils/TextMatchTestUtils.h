@@ -39,6 +39,7 @@
 #include "storage/artifact/LocalDirectory.h"
 #include "test_utils/Constants.h"
 #include "test_utils/GenExprProto.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus::segcore::text_test {
 

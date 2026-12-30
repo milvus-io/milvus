@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/config"
 )
 
 func TestFunctionConfig(t *testing.T) {
@@ -38,6 +40,7 @@ func TestFunctionConfig(t *testing.T) {
 	keys := []string{
 		"tei.enable",
 		"tei.credential",
+		"tei.credential_endpoints",
 		"azure_openai.credential",
 		"azure_openai.url",
 		"azure_openai.resource_name",
@@ -77,8 +80,10 @@ func TestFunctionConfig(t *testing.T) {
 	keys = []string{
 		"tei.enable",
 		"tei.credential",
+		"tei.credential_endpoints",
 		"vllm.enable",
 		"vllm.credential",
+		"vllm.credential_endpoints",
 		"cohere.credential",
 		"cohere.url",
 		"cohere.enable",
@@ -158,6 +163,26 @@ func TestGrepConfigValidationAndRefresh(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnalyzerOnErrorRefresh(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.Manager().Close)
+	var cfg functionConfig
+	cfg.init(base, defaultLocalStoragePath)
+	require.Equal(t, "function.analyzer.on_error", cfg.AnalyzerOnError.Key)
+	require.Equal(t, "panic", cfg.AnalyzerOnError.GetValue())
+
+	var seen []string
+	base.Manager().Dispatcher.RegisterForKeyPrefix("function.analyzer.", config.NewHandler(t.Name(), func(*config.Event) {
+		seen = append(seen, cfg.AnalyzerOnError.GetValue())
+	}))
+	// Rust validates the value before publishing a runtime policy. Pass an
+	// invalid refresh through unchanged so it cannot silently reset the policy.
+	for _, value := range []string{"empty", "invalid", "panic"} {
+		require.NoError(t, base.Save(cfg.AnalyzerOnError.Key, value))
+	}
+	require.Equal(t, []string{"empty", "invalid", "panic"}, seen)
 }
 
 func TestAnalyzerLocalResourcePath(t *testing.T) {

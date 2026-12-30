@@ -30,7 +30,8 @@
 #include "common/Exception.h"
 #include "common/Json.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "pb/plan.pb.h"
 
@@ -42,6 +43,7 @@ namespace milvus {
 // included nearly everywhere. On macOS that makes xsimd take its glibc path and
 // call ::exp10f, which the SDK does not provide.
 class RoaringMembership;
+class ValueSet;
 
 namespace expr {
 
@@ -429,6 +431,9 @@ class ValueExpr : public ITypeExpr {
                 break;
             case proto::plan::GenericValue::ValCase::kArrayVal:
                 type_ = DataType::ARRAY;
+                break;
+            case proto::plan::GenericValue::ValCase::kBytesVal:
+                type_ = DataType::NONE;
                 break;
             case proto::plan::GenericValue::ValCase::VAL_NOT_SET:
                 type_ = DataType::NONE;
@@ -1053,6 +1058,27 @@ class RoaringFilterExpr : public ITypeFilterExpr {
  public:
     const ColumnInfo column_;
     const std::shared_ptr<const RoaringMembership> membership_;
+};
+
+// ValueSetExpr selects the rows a TermExpr with the same values would, with the
+// values decoded once and shared by all segments. The set comes from a client,
+// through membership_match(type=value_set), or from the server.
+// See docs/design-docs/design_docs/20261222-membership-value-set.md.
+class ValueSetExpr : public ITypeFilterExpr {
+ public:
+    ValueSetExpr(const ColumnInfo& column,
+                 std::shared_ptr<const ValueSet> values);
+
+    std::string
+    ToString() const override;
+
+    void
+    GatherInfo(ExprInfo& info) const override;
+
+ public:
+    const ColumnInfo column_;
+    // Without the integers that the column type cannot hold.
+    const std::shared_ptr<const ValueSet> values_;
 };
 
 // BloomFilterExpr: approximate membership filter (`membership_match`, MBF1).

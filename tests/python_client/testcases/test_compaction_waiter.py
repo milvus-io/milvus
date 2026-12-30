@@ -1154,11 +1154,14 @@ class TestCompactionWorkload:
 def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
     from base.collection_wrapper import ApiCollectionWrapper
 
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     clock = FakeClock()
     calls = []
     # A pending unsorted source is replaced by a sorted one. Observe the
     # replacement twice before returning the new topology.
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", lambda collection_id, timeout: set())
+    monkeypatch.setattr(compaction_utils, "management_get", lambda *a, **kw: pytest.fail("unexpected HTTP request"))
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", lambda collection_id, timeout: {})
     snapshots = iter([[(1, True), (2, False)], [(1, True), (3, True)], [(1, True), (3, True)]])
 
     def observe(request, timeout, metadata):
@@ -1179,7 +1182,11 @@ def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
             ]
         )
 
-    handler = SimpleNamespace(_stub=SimpleNamespace(GetPersistentSegmentInfo=observe))
+    def server_version(request, timeout, metadata):
+        assert ("dbname", "review_db") in metadata
+        return SimpleNamespace(status=common_pb2.Status(), version="3.1.0")
+
+    handler = SimpleNamespace(_stub=SimpleNamespace(GetPersistentSegmentInfo=observe, GetVersion=server_version))
     wrapper = ApiCollectionWrapper()
     wrapper.collection = SimpleNamespace(
         name="review_collection", _get_connection=lambda: (handler, CallContext(db_name="review_db"))

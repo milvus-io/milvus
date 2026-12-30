@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -43,10 +45,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -74,6 +78,7 @@ type indexBuildTask struct {
 
 var (
 	_ globalTask.Task            = (*indexBuildTask)(nil)
+	_ globalTask.PublishingTask  = (*indexBuildTask)(nil)
 	_ globalTask.CoordinatorTask = (*indexBuildTask)(nil)
 )
 
@@ -297,7 +302,7 @@ func (it *indexBuildTask) publishIndexToManifest(result *workerpb.IndexTaskInfo)
 	case indexLogicalOnlyJSONFlat:
 		return false, nil
 	case indexUnknown:
-		return false, merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return false, errIndexSchemaNotVisible()
 	}
 	ctx := it.meta.Ctx
 	if result.GetState() != commonpb.IndexState_Finished {
@@ -652,6 +657,18 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		}
 	}()
 
+	failpoint.Inject("bindPKLookupDispatch", func(value failpoint.Value) {
+		cfg := &Params.DataCoordCfg
+		pklookupfixture.Bind(value, req, it.IndexID, nodeID, map[string]string{
+			cfg.EnableCompaction.Key:               cfg.EnableCompaction.GetValue(),
+			cfg.EnableAutoCompaction.Key:           cfg.EnableAutoCompaction.GetValue(),
+			cfg.EnableSortCompaction.Key:           cfg.EnableSortCompaction.GetValue(),
+			cfg.SegmentPKReadyPolicy.Key:           cfg.SegmentPKReadyPolicy.GetValue(),
+			cfg.SegmentChangeEnabled.Key:           cfg.SegmentChangeEnabled.GetValue(),
+			cfg.WriteSegmentIndexToManifest.Key:    cfg.WriteSegmentIndexToManifest.GetValue(),
+			cfg.MinSegmentNumRowsToEnableIndex.Key: cfg.MinSegmentNumRowsToEnableIndex.GetValue(),
+		})
+	})
 	// Send request to worker
 	if err = cluster.CreateIndex(nodeID, req, resource); err != nil {
 		log.Warn(ctx, "failed to send job to worker", mlog.Err(err))
@@ -845,21 +862,22 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	binlogIDs := meta.GetBinLogIDs(segment, fieldID)
 	totalRows := meta.GetTotalBinlogRows(segment, fieldID)
 
-	// Update index parameters as needed
+	// Update index parameters as needed: resolve legacy DiskANN defaults before
+	// generic Knowhere YAML defaults so common.DiskIndex.* retains precedence over knowhere.DISKANN.build.*.
 	params := indexParams
-	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && Params.KnowhereConfig.Enable.GetAsBool() {
-		var err error
-		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
-		if err != nil {
-			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
-		}
-	}
-
 	if isDiskANNIndex(meta.GetIndexType(params)) {
 		var err error
 		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "failed to append index build params")
+		}
+	}
+
+	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && Params.KnowhereConfig.Enable.GetAsBool() {
+		var err error
+		params, err = updateBuildIndexParams(meta.GetIndexType(params), params)
+		if err != nil {
+			return nil, merr.WrapErrServiceInternalErr(err, "failed to update index build params")
 		}
 	}
 
@@ -1020,7 +1038,13 @@ func (it *indexBuildTask) prepareOptionalFields(ctx context.Context, collectionI
 }
 
 func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
-	ctx := context.TODO()
+	if publish := it.QueryTaskForPublication(cluster); publish != nil {
+		publish()
+	}
+}
+
+func (it *indexBuildTask) QueryTaskForPublication(cluster session.Cluster) func() {
+	ctx := it.indexMeta.ctx
 	log := mlog.With(mlog.Int64("taskID", it.BuildID), mlog.Int64("segmentID", it.SegmentID), mlog.Int64("nodeID", it.NodeID))
 
 	// Check if task exists in meta
@@ -1028,10 +1052,10 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 	if !exist || segIndex == nil {
 		log.Info(ctx, "index task has not exist in meta table, removing task")
 		if it.tryDropTaskOnWorker(cluster) != nil {
-			return
+			return nil
 		}
 		it.SetState(indexpb.JobState_JobStateNone, "index task has not exist in meta table")
-		return
+		return nil
 	}
 
 	// The index or the segment may have been dropped while the task is in
@@ -1039,15 +1063,15 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 	if reason, dropped := it.droppedTargetReason(it.meta.GetSegment(ctx, segIndex.SegmentID), segIndex); dropped {
 		log.Info(ctx, "index task target dropped while in progress, aborting", mlog.String("reason", reason))
 		it.abortInflightTask(ctx, cluster, reason)
-		return
+		return nil
 	}
 
 	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
 	case indexLogicalOnlyJSONFlat:
 		it.retireJSONFlatTask(ctx, cluster)
-		return
+		return nil
 	case indexUnknown:
-		return
+		return nil
 	}
 
 	results, err := cluster.QueryIndex(it.NodeID, &workerpb.QueryJobsRequest{
@@ -1057,12 +1081,16 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 	if err != nil {
 		log.Warn(ctx, "query index task result from worker failed", mlog.Err(err))
 		it.dropAndResetTaskOnWorker(cluster, err.Error())
-		return
+		return nil
 	}
 
 	// indexInfos length is always one.
 	for _, info := range results.GetResults() {
 		if info.GetBuildID() == it.BuildID {
+			failpoint.Inject("inspectPKLookupResult", func(value failpoint.Value) {
+				// The poll has no request context. Stop the pause on DataCoord shutdown.
+				info = pklookupfixture.InspectResult(it.indexMeta.ctx, value, info, segIndex.IndexVersion, it.NodeID, it.SegmentID, it.IndexID)
+			})
 			switch info.GetState() {
 			case commonpb.IndexState_Finished, commonpb.IndexState_Failed:
 				log.Info(ctx, "query task index info successfully",
@@ -1072,17 +1100,23 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 					const reason = "PK lookup worker returned no artifact"
 					if segIndex.IndexVersion <= maxPKLookupEmptyResultRetries {
 						it.dropAndResetTaskOnWorker(cluster, reason)
-						return
+						return nil
 					}
 					// Use the ordinary terminal result path. If persistence fails,
 					// keep the worker result for the next poll of this attempt.
 					info = &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Failed, FailReason: reason}
 				}
-				if err := it.SetJobInfo(info); err != nil {
-					// Leave the task InProgress: the worker keeps the result
-					// until it is dropped, so the next query retries publication.
-					log.Warn(ctx, "failed to record index task result", mlog.Err(err))
-					return
+				return func() {
+					if err := it.SetJobInfo(info); err != nil {
+						// Keep the worker result for the next poll on transient failures.
+						// In particular, a recovered Retry task must not be sent back to
+						// dispatch for transient publication errors, while permanent or
+						// unrecoverable failures preserve Retry re-dispatch semantics.
+						if it.GetTaskState() == taskcommon.Retry && isTransientPublishError(err) {
+							it.SetState(taskcommon.InProgress, it.FailReason)
+						}
+						log.Warn(ctx, "failed to record index task result", mlog.Err(err))
+					}
 				}
 			case commonpb.IndexState_Retry, commonpb.IndexState_IndexStateNone:
 				log.Info(ctx, "query task index info successfully",
@@ -1091,11 +1125,28 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				it.dropAndResetTaskOnWorker(cluster, info.GetFailReason())
 			}
 			// inProgress or unissued, keep InProgress state
-			return
+			return nil
 		}
 	}
 	it.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "index is not in info response")
-	// Task not found in results will be return error
+	return nil
+}
+
+// isTransientPublishError reports whether a failed SetJobInfo should keep a
+// recovered Retry task InProgress so the next poll retries publication instead
+// of re-dispatching. Unrecoverable errors, InputError, non-retryable codes, and
+// unresolved schema visibility (indexUnknown) preserve Retry re-dispatch
+// semantics so permanent failures do not poll QueryIndex indefinitely.
+func isTransientPublishError(err error) bool {
+	if err == nil || !retry.IsRecoverable(err) || errors.Is(err, errIndexFieldSchemaUnknown) {
+		return false
+	}
+	if merr.GetErrorType(err) == merr.InputError || merr.IsNonRetryableErr(err) {
+		return false
+	}
+	return merr.IsRetryableErr(err) ||
+		etcd.IsRetriableEtcdErr(err) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 const (

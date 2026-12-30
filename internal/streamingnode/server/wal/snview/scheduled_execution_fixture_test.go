@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -51,8 +53,13 @@ func pinnedGrowingReads(t *testing.T, native *segcore.CCollection, selected []se
 
 func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	paramtable.Init()
+	initcore.InitTraceConfig(paramtable.Get())
 	initcore.InitExecExpressionFunctionFactory()
-	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
+	storagePath := &paramtable.Get().LocalStorageCfg.Path
+	previousPath := storagePath.GetValue()
+	t.Cleanup(func() { paramtable.Get().Save(storagePath.Key, previousPath) })
+	require.NoError(t, paramtable.Get().Save(storagePath.Key, t.TempDir()))
+	require.NoError(t, initcore.InitLocalChunkManager(storagePath.GetValue()))
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
 	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
 	schema := mock_segcore.GenTestCollectionSchema("sn_boost", schemapb.DataType_Int64, false)
@@ -68,6 +75,7 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	require.NoError(t, err)
 	req, err := mock_segcore.GenQueryRequest(collection, []int64{1}, 1, 5, 1)
 	require.NoError(t, err)
+	req.Req.MvccTimestamp = 100
 	scheduler := testGrowingScheduler(t)
 	search := func() (*internalpb.SearchResults, error) {
 		ts := req.Req.MvccTimestamp
@@ -82,12 +90,81 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum}
 	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
-	boosted, err := search()
+	ts := req.Req.MvccTimestamp
+	released := false
+	reads := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, ts, nil, func() { released = true })
+	shard := &viewpb.ShardID{Vchannel: "v1"}
+	version := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}
+	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: ts}
+	response, err := viewquerytest.HitReader(scheduler, reads).SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{
+		ShardId: shard, Version: version, Mvcc: mvcc, LegacyReq: req.Req,
+		ExecutionOptions: &viewpb.SearchExecutionOptions{ReturnHitLocations: true},
+	})
+	boosted := response.GetLegacyResults()
 	require.NoError(t, err)
 	baseData, boostedData := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
 	require.NoError(t, proto.Unmarshal(base.GetSlicedBlob(), baseData))
 	require.NoError(t, proto.Unmarshal(boosted.GetSlicedBlob(), boostedData))
 	require.NotEmpty(t, baseData.Scores)
+	require.Nil(t, base.HitLocations)
+	require.NotNil(t, boosted.HitLocations)
+	require.True(t, released)
+	require.Len(t, boosted.HitLocations.SegmentOffsets, len(boostedData.Scores))
+	var pks []int64
+	for _, field := range collection.Schema().GetFields() {
+		if field.IsPrimaryKey {
+			for _, values := range insert.FieldsData {
+				if values.FieldId == field.FieldID {
+					pks = values.GetScalars().GetLongData().GetData()
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, pks)
+	for i, off := range boosted.HitLocations.SegmentOffsets {
+		require.Equal(t, segment.ID(), boosted.HitLocations.SegmentIds[i])
+		require.GreaterOrEqual(t, off, int64(0))
+		require.Less(t, off, int64(len(pks)))
+		require.Equal(t, boostedData.GetIds().GetIntId().Data[i], pks[off])
+	}
+	// Read back the original offsets after the Search RPC and its scheduler handle closed.
+	// Delete after the Search snapshot. Even the last physical offset must
+	// remain readable when the number of currently visible rows drops to zero.
+	deleted := storage.NewInt64PrimaryKeys(int64(len(pks)))
+	timestamps := make([]uint64, len(pks))
+	for i, pk := range pks {
+		deleted.Append(storage.NewInt64PrimaryKey(pk))
+		timestamps[i] = ts + 1
+	}
+	_, err = segment.Delete(t.Context(), &segcore.DeleteRequest{PrimaryKeys: deleted, Timestamps: timestamps})
+	require.NoError(t, err)
+	require.Zero(t, segment.RowNum())
+	require.EqualValues(t, len(pks), segcore.PhysicalRowCount(segment))
+	fresh := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, ts, nil, nil)
+	reader := viewquerytest.HitReader(scheduler, fresh)
+	var pkID int64
+	for _, field := range schema.Fields {
+		if field.IsPrimaryKey {
+			pkID = field.FieldID
+			break
+		}
+	}
+	request := &viewpb.ReadHitsOnViewRequest{
+		ShardId: shard, Version: version, Mvcc: mvcc,
+		CollectionId: req.Req.CollectionID, SchemaVersion: req.Req.SchemaVersion, OutputFieldIds: []int64{pkID},
+		Segments: []*viewpb.SegmentHitOffsets{{SegmentId: segment.ID(), Offsets: boosted.HitLocations.SegmentOffsets}},
+	}
+	projection, err := reader.ReadHitsOnView(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, boostedData.Ids.GetIntId().Data, projection.GetLegacyResults().GetFieldsData()[0].GetScalars().GetLongData().Data)
+	for _, offset := range []int64{-1, int64(len(pks))} {
+		changed := proto.CloneOf(request)
+		changed.Segments[0].Offsets[0] = offset
+		retry := pinnedGrowingReads(t, collection, []segcore.CSegment{segment}, ts, nil, nil)
+		result, err := viewquerytest.HitReader(scheduler, retry).ReadHitsOnView(t.Context(), changed)
+		require.Nil(t, result)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
 	require.True(t, proto.Equal(baseData.GetIds(), boostedData.GetIds()))
 	require.Len(t, boostedData.Scores, len(baseData.Scores))
 	for i, score := range baseData.Scores {
@@ -139,6 +216,22 @@ func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 		require.NoError(t, err)
 		selected = append(selected, segment)
 	}
+	t.Run("read selected hit offsets", func(t *testing.T) {
+		reads := pinnedGrowingReads(t, collection, selected, 100, nil, nil)
+		defer reads.Release()
+		segs := reads.Selected()
+		req := &viewpb.ReadHitsOnViewRequest{
+			CollectionId: 1, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100},
+			OutputFieldIds: []int64{101, 100},
+			Segments:       []*viewpb.SegmentHitOffsets{{SegmentId: 2, Offsets: []int64{1, 0, 1}}, {SegmentId: 1, Offsets: []int64{1}}},
+		}
+		result, err := segments.ReadSearchHitFields(ctx, req, reads.Collection, []segments.Segment{segs[1], segs[0]})
+		require.NoError(t, err)
+		require.EqualValues(t, 4, result.AllRetrieveCount)
+		require.Len(t, result.FieldsData, 2)
+		require.Equal(t, []int64{30, 10, 30, 20}, result.FieldsData[0].GetScalars().GetLongData().Data)
+		require.Equal(t, []int64{3, 1, 3, 2}, result.FieldsData[1].GetScalars().GetLongData().Data)
+	})
 	helper, err := typeutil.CreateSchemaHelper(schema)
 	require.NoError(t, err)
 	plan, err := planparserv2.CreateRetrievePlan(helper, "id >= 0", nil)

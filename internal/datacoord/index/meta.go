@@ -160,7 +160,7 @@ func NewSegmentIndexBuildInfo() *segmentBuildInfo {
 
 func (m *segmentBuildInfo) Add(segIdx *model.SegmentIndex) {
 	m.buildID2SegmentIndex.Insert(segIdx.BuildID, segIdx)
-	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
+	m.RecordTaskStats(segIdx)
 }
 
 // AddForRecovery inserts segment index during recovery. It skips the LRU write
@@ -172,6 +172,10 @@ func (m *segmentBuildInfo) AddForRecovery(segIdx *model.SegmentIndex) {
 	if m.taskStats.Len() >= taskStatsLRUCapacity && segIdx.IndexState == commonpb.IndexState_Finished {
 		return
 	}
+	m.RecordTaskStats(segIdx)
+}
+
+func (m *segmentBuildInfo) RecordTaskStats(segIdx *model.SegmentIndex) {
 	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
 }
 
@@ -344,7 +348,8 @@ func (m *IndexMeta) updateSegmentIndex(segIdx *model.SegmentIndex) {
 		m.SegmentBuildInfo.Remove(segIdx.BuildID)
 		return
 	}
-	m.setSegmentIndexSlot(segIdx, false)
+	// A GC tombstone for an older build must not displace a newer task.
+	m.setSegmentIndexSlot(segIdx, segIdx.IsDeleted)
 	m.SegmentBuildInfo.Add(segIdx)
 	m.NotifyManifestIndexMigration(segIdx)
 }
@@ -570,7 +575,7 @@ func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.Segment
 	case indexLogicalOnlyJSONFlat:
 		return nil
 	case indexUnknown:
-		return merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return errIndexSchemaNotVisible()
 	}
 	buildID := segIndex.BuildID
 
@@ -646,6 +651,11 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 
 	if index != nil && !index.IsDeleted {
 		switch classify(index) {
+		case indexChannelLevel:
+			state.IndexName = index.IndexName
+			state.State = index.State
+			state.FailReason = index.FailReason
+			return state
 		case indexLogicalOnlyJSONFlat:
 			state.IndexName = index.IndexName
 			state.State = commonpb.IndexState_Finished
@@ -682,7 +692,20 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 	return state
 }
 
+// GetIndexedSegments requires an index definition for every explicitly requested field.
 func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, true)
+}
+
+// GetSegmentsWithReadyIndexes checks the live indexes on the selected fields.
+// Schema evolution can add a vector before CreateIndex. Resolve definitions and
+// build requirements from one snapshot so a new definition cannot be skipped
+// between a separate field-existence check and the segment check.
+func (m *IndexMeta) GetSegmentsWithReadyIndexes(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, false)
+}
+
+func (m *IndexMeta) getIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID, requireDefinition bool) []int64 {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	indexes, exists := m.Indexes[collectionID]
@@ -693,7 +716,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		}
 	}
 	m.fieldIndexLock.RUnlock()
-	if !exists {
+	if !exists && (requireDefinition || len(fieldIDs) == 0) {
 		return nil
 	}
 	fieldIDSet := typeutil.NewUniqueSet(fieldIDs...)
@@ -702,7 +725,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	logicalOnly := len(fieldIndexes) > 0
 	for _, index := range fieldIndexes {
 		kind := classify(index)
-		logicalOnly = logicalOnly && kind == indexLogicalOnlyJSONFlat
+		logicalOnly = logicalOnly && (kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel)
 		// The caller may have derived its targets from the physical view, which
 		// deliberately omits unknowns. Do not infer readiness from that omission.
 		if kind == indexUnknown {
@@ -711,18 +734,18 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		if !fieldIDSet.Contain(index.FieldID) {
 			continue
 		}
-		matchedFields.Insert(index.FieldID)
+		if requireDefinition {
+			matchedFields.Insert(index.FieldID)
+		}
 		if kind == indexPhysical {
 			targetIndices = append(targetIndices, index)
 		}
 	}
-	// A required field without any live definition is still missing an index.
-	if len(matchedFields) != len(fieldIDSet) {
+	if requireDefinition && len(matchedFields) != len(fieldIDSet) {
 		return nil
 	}
-	// Explicit logical-only targets require no segment records. For an empty
-	// target list, bypass the legacy map gate only for a confirmed flat-only
-	// collection; ordinary scalar collections retain their previous semantics.
+	// When no physical index applies, there is no segment build to wait for.
+	// Preserve the legacy segment-map check for an empty field list.
 	if len(targetIndices) == 0 && (len(fieldIDSet) > 0 || logicalOnly) {
 		return append([]int64(nil), segmentIDs...)
 	}
@@ -846,16 +869,29 @@ func (m *IndexMeta) SetCollectionSchemaGetter(getter func(UniqueID) *schemapb.Co
 // describe artifacts pinned by an older query view.
 type indexKind int
 
+// errIndexFieldSchemaUnknown marks schema-visibility errors from indexUnknown
+// so same-package callers can distinguish them from transient storage/catalog
+// ErrServiceUnavailable failures without changing the merr code.
+var errIndexFieldSchemaUnknown = errors.New("index field schema is not visible yet")
+
+func errIndexSchemaNotVisible() error {
+	return merr.Mark(merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet"), errIndexFieldSchemaUnknown)
+}
+
 const (
 	indexUnknown indexKind = iota
 	indexPhysical
 	indexLogicalOnlyJSONFlat
+	indexChannelLevel
 	indexAbsent
 )
 
 func classifyIndex(schema *schemapb.CollectionSchema, index *model.Index) indexKind {
 	if index == nil {
 		return indexAbsent
+	}
+	if !IsSegmentLevelIndex(index) {
+		return indexChannelLevel
 	}
 	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, index.IndexParams) {
 		return indexPhysical
@@ -924,6 +960,14 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		return classify(index)
 	}
+}
+
+// GetSegmentLevelIndexes returns the indexes of a collection that are not
+// deleted and that segments build, see IsSegmentLevelIndex.
+func (m *IndexMeta) GetSegmentLevelIndexes(collID UniqueID) []*model.Index {
+	return lo.Filter(m.GetIndexesForCollection(collID, ""), func(index *model.Index, _ int) bool {
+		return IsSegmentLevelIndex(index)
+	})
 }
 
 // GetPhysicalIndexesForCollection returns only confirmed physical definitions.
@@ -1063,7 +1107,7 @@ func (m *IndexMeta) GetUnIndexedSegmentIDsForIndexTask(collectionID UniqueID, se
 	}
 	activeIndexIDs := make([]UniqueID, 0, len(fieldIndexesMap))
 	for _, index := range fieldIndexesMap {
-		if !index.IsDeleted && !isFlat(index) {
+		if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 			activeIndexIDs = append(activeIndexIDs, index.IndexID)
 		}
 	}
@@ -1392,7 +1436,7 @@ func (m *IndexMeta) FinishTask(taskInfo *workerpb.IndexTaskInfo) error {
 	case indexLogicalOnlyJSONFlat:
 		return nil
 	case indexUnknown:
-		return merr.Wrap(merr.ErrServiceUnavailable, "index field schema is not visible yet")
+		return errIndexSchemaNotVisible()
 	}
 
 	updated, err := m.buildFinishedSegmentIndex(segIdx, taskInfo)
@@ -1636,6 +1680,33 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 	}
 
 	previous, ok := m.SegmentBuildInfo.Get(mut.BuildID)
+	if tombstone := mut.Tombstone; tombstone != nil {
+		if mut.Type != meta.SegmentIndexRemove || !tombstone.IsDeleted || tombstone.ManifestPublished ||
+			tombstone.BuildID != mut.BuildID || tombstone.SegmentID != mut.SegmentID {
+			return nil, merr.WrapErrServiceInternalMsg("invalid segment index tombstone for build %d", mut.BuildID)
+		}
+		if ok {
+			staged.Summary = model.SummarizeSegmentIndex(previous)
+		} else {
+			staged.Summary, _ = m.completedIndexSummary(mut.SegmentID, mut.BuildID)
+		}
+		if staged.Summary == nil || staged.Summary.IndexID != tombstone.IndexID ||
+			staged.Summary.SegmentID != tombstone.SegmentID || staged.Summary.CollectionID != tombstone.CollectionID ||
+			staged.Summary.PartitionID != tombstone.PartitionID || staged.Summary.IndexState != commonpb.IndexState_Finished {
+			return nil, merr.WrapErrServiceNotReadyMsg("index inventory changed while retracting build %d", mut.BuildID)
+		}
+		action := metastore.SaveSegmentIndex(tombstone)
+		staged.Action = &action
+		staged.Record = tombstone
+		staged.Install = func() func() {
+			if !ok {
+				m.taskCounts.adjustSummary(staged.Summary, -1)
+			}
+			m.updateSegmentIndex(tombstone)
+			return m.taskCounts.publishStoredSizes
+		}
+		return staged, nil
+	}
 	if !ok && mut.Type == meta.SegmentIndexRemove {
 		if summary, exists := m.completedIndexSummary(mut.SegmentID, mut.BuildID); exists {
 			staged.Summary = summary
@@ -1707,7 +1778,7 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		if !m.IsIndexExist(previous.CollectionID, previous.IndexID) {
 			// A dropped definition is owned by index GC. It cannot supply the
 			// identity fields a valid manifest entry requires, and publishing it
-			// here would race GC's delete-then-retract protocol.
+			// here would race GC's manifest retraction.
 			return staged, meta.ErrSegmentIndexBackfillSkipped
 		}
 		// A rebuild may replace the (segment, index) slot with a new BuildID
@@ -1755,6 +1826,10 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		finished.ManifestPublished = true
 		if replacedSummary != nil {
 			m.taskCounts.adjustSummary(replacedSummary, -1)
+		}
+		if m.UsesSegmentSummaries() {
+			// Retiring a live build still publishes its terminal task statistics.
+			m.SegmentBuildInfo.RecordTaskStats(finished)
 		}
 		m.updateSegmentIndex(finished)
 		// recordFinishedTask is observability only, and the stored-size gauge
@@ -2023,7 +2098,7 @@ func (m *IndexMeta) HasIndex(collectionID int64) bool {
 	indexes, ok := m.Indexes[collectionID]
 	if ok {
 		for _, index := range indexes {
-			if !index.IsDeleted && !isFlat(index) {
+			if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 				return true
 			}
 		}
@@ -2095,7 +2170,7 @@ func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID Uni
 	isIndexed := true
 	var SegmentIndexes []*metricsinfo.IndexedField
 	for _, index := range fieldIndexes {
-		if summary := summaries[index.IndexID]; !index.IsDeleted {
+		if summary := summaries[index.IndexID]; !index.IsDeleted && IsSegmentLevelIndex(index) {
 			buildID := int64(-1)
 			serializedSize := int64(0)
 			if summary == nil {

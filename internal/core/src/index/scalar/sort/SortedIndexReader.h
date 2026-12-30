@@ -16,18 +16,22 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 #include <variant>
 #include "cachinglayer/CacheSlot.h"
+#include "folly/Function.h"
 
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
@@ -38,6 +42,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/scalar/sort/IndexStructure.h"
+#include "index/scalar/sort/SortedMembership.h"
 #include "index/scalar/sort/SortedStringPostingList.h"
 
 // Numeric and string indexes share one public reader. Their distinct persisted
@@ -98,8 +103,14 @@ class SortedStringOffsetTable {
     Scan(const uint8_t* table, size_t count);
 
     // Returns the true section offset of entry `index` from its stored value.
+    // Defined inline: queries unwrap one offset per value they visit.
     uint64_t
-    Unwrap(size_t index, uint32_t stored) const;
+    Unwrap(size_t index, uint32_t stored) const {
+        const auto wraps = static_cast<uint64_t>(
+            std::upper_bound(wraps_.begin(), wraps_.end(), index) -
+            wraps_.begin());
+        return static_cast<uint64_t>(stored) + (wraps << 32);
+    }
 
     size_t
     WrapCount() const {
@@ -155,6 +166,35 @@ class SortedStringLayout {
 
 namespace sorted_reader_detail {
 
+// Scanning the row -> position map is one sequential pass with a fixed cost
+// per row, cheaper than a raw column scan at any selectivity. Writing matched
+// rows one at a time grows with the match: a random bit write per row, plus a
+// posting lookup per string value that costs a few row writes. These limits
+// are not a tuned crossover; they cap the per-row path at a small multiple of
+// one scan on any machine. Deciding reads O(1) entries for numeric data and
+// packed strings, the layout every loaded index uses. Scan
+// once the work of writing, in row units, exceeds count / divisor.
+inline constexpr size_t kNumericScanDivisor = 16;
+inline constexpr size_t kStringScanDivisor = 32;
+inline constexpr size_t kStringPostingWeight = 4;
+
+// IN values that are not adjacent in sorted order match several position
+// ranges, one vectorized scan each, so the budget grows with the scan count.
+// A scalar lookup per row costs about as much as writing every row, so it
+// never pays.
+inline bool
+NumericScanPays(size_t count, size_t matched, size_t scans) {
+    return scans <= kNumericScanDivisor &&
+           matched > scans * (count / kNumericScanDivisor);
+}
+
+inline bool
+StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
+    return scans <= kStringScanDivisor &&
+           postings * kStringPostingWeight + rows >
+               scans * (count / kStringScanDivisor);
+}
+
 struct SortedReaderState {
     std::shared_ptr<const TargetBitmap> valid_bitset;
     const int32_t* idx_to_offsets{nullptr};
@@ -209,6 +249,13 @@ class SortedStorageView {
                    size_t n,
                    const T* values,
                    bool match) const;
+
+    template <typename Queries, typename Visit>
+    void
+    VisitMatches(const Queries& keys, Visit visit) const {
+        detail::VisitSortedMatchRanges(
+            data_.data, data_.data + data_.size, keys, visit);
+    }
 
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
@@ -311,6 +358,24 @@ class SortedStorageView<std::string_view> {
                    const std::string_view* values,
                    bool match) const;
 
+    // `keys` is a contiguous range, strictly increasing and inside
+    // [first value, last value]; the blocked reader passes each key block
+    // the keys between its bounds. Calls visit(i, i + 1) for each unique
+    // ordinal i whose value equals a key, in increasing order.
+    template <typename Queries, typename Visit>
+    void
+    VisitMatches(const Queries& keys, Visit visit) const {
+        VisitMatchedOrdinals(
+            std::span<const std::string_view>(std::ranges::data(keys),
+                                              std::ranges::size(keys)),
+            [&](size_t i) { visit(i, i + 1); });
+    }
+
+    size_t
+    PostingRows(size_t begin, size_t end) const {
+        return layout_->PostingRows(begin, end);
+    }
+
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
     bool
@@ -374,12 +439,14 @@ class SortedStorageView<std::string_view> {
                 PatternOp op) const;
 
  private:
-    // Rows whose values have unique ordinals [begin, end).
-    TargetBitmap
-    SelectValues(size_t count,
-                 const int32_t* positions,
-                 size_t begin,
-                 size_t end) const;
+    // The search runs in SortedIndexReader.cpp, where the concrete layouts
+    // are visible, so that the probes of a packed layout are direct calls
+    // that the compiler inlines instead of a virtual Value() call per probe.
+    // The visitor is type-erased: it runs once per matched ordinal, while
+    // the probes run once per level and key.
+    void
+    VisitMatchedOrdinals(std::span<const std::string_view> keys,
+                         folly::FunctionRef<void(size_t)> visit) const;
 
     std::shared_ptr<const SortedStringLayout> layout_;
 };

@@ -215,6 +215,11 @@ shard is explicitly released. Even a delayed older Up report must not clean it
 up. Replacement registration and old-view cleanup share the manager lock and
 dirty event; persistence completes before cleanup is sent to workers. This
 retained metadata carries the version boundary without a separate watermark.
+When an optional migration fails and the serving layout remains preferred,
+Balancer registers a successor with that layout (also when optimization is
+disabled). This completes the ordinary cleanup handover without discarding
+the latest QueryVersion boundary. `ShardStats.HasUnrecoverable` records this
+pending lifecycle work independently of retained capacity-failure history.
 
 ## 4. Internal Flow
 
@@ -229,8 +234,8 @@ Every state-changing entry point follows the same pattern:
    updates `preparingView`, `upView`, and cascading Up-then-Down state.
 4. Move the accumulated effects into one immutable shard-scoped event with
    persistence, node-sync, and post-persist callback information.
-5. Call the non-blocking `DirtyViewFlushScheduler.Submit(event)` while still
-   holding `m.mu`.
+5. While holding `m.mu`, split out any Ready promotion as described below
+   and submit the remaining effects to `DirtyViewFlushScheduler` immediately.
 6. Release `m.mu`.
 
 The same pattern is used by `AddPreparing`, `RequestRelease`,
@@ -275,6 +280,41 @@ pending effects:
    arrays.
 
 No Catalog or ReliableSyncer call is performed while `m.mu` is held.
+
+#### Bounded replica promotion
+
+The registry's in-memory `CohortPromotionBarrier` can defer just the SN
+`Sync(Up)` emitted in Ready. Persistence, other syncs, post-persist callbacks
+and the shard's backoff continue on the ordinary lane. A promotion cannot
+overwrite that lane's deadline. Recovery never reconstructs a wait.
+
+The Balancer publishes the retained active ReplicaIDs and load configuration
+generation, excluding suspended replicas. At first Ready, peers are overlapping
+preparations for the same VChannel, SchemaVersion, LoadInfoVersion and
+DataVersion. Manual moves, missing peers, missing layouts and shards without
+provably healthy old Up coverage bypass the wait. Timeouts are sampled at
+preparation. `queryView.cohortPromoteTimeout` defaults to 10s.
+`queryView.nonEquivalentCohortPromoteTimeout` defaults to 30s for schema
+or load changes and old data below the effective handoff minimum. Zero
+disables the corresponding wait. The shortest participating budget bounds
+the group from first Ready. Each VChannel has at most one waiting group.
+Duplicate reports cannot renew the deadline. Late members of a released
+group bypass the wait until a new preparation is accepted.
+
+Preemption, failure, release, schema publication, manager retirement, node
+loss and membership changes cancel invalid tickets and release valid peers.
+An offline or stopping target QN invalidates its ticket synchronously. Loss
+of old coverage alone releases the replacement. The barrier serializes
+manager generation, view key and event sequence validation with enqueue.
+The lock order is manager or publication writer, barrier, then scheduler.
+Node-loss cleanup enters managers separately after invalidation.
+
+All-ready, timeout and disruption use a short scheduler batch around enqueue.
+Inflight lanes, backoff, packing and the syncer's 16-view chunks can split
+delivery across RPCs. The guarantee is bounded, best-effort release.
+`milvus_qv_cohort_barrier_wait_ms` records waits by reason (`all_ready`,
+`timeout`, `disrupted`, `bypassed`). Ready state age includes this wait.
+DDL and Refresh still require confirmed Up coverage across configured replicas.
 
 ### 4.4 Keyed Concurrent Batch Flush
 
@@ -372,6 +412,23 @@ teardown can unload them. ShardStats now publishes per-view assignments/rows and
 evidence separately from merged segment statistics. Concrete node-side sharing
 remains an injected resource-manager contract.
 
+`ShardStats.FailedResources` is derived only from explicitly reported
+`QueryViewOfQueryNode.failed_segments` with a known capacity or
+unsupported-capability reason, on QNs reporting Unrecoverable. The manager checks the Segment against that QN's View
+assignment and retains the exact loading identity and latest failed View version.
+It must not infer failure from missing readiness: other QNs and unreported
+siblings may still succeed. Generic/legacy Unrecoverable reports and unknown
+future reasons retain the lifecycle transition without creating a capacity
+penalty. Failure snapshots are copied before publication and retained across
+replacement cleanup; new loading identities or a newer successful Up clear them.
+An absent failure snapshot stays nil; publication does not allocate an empty
+failure map. The map is created only when an explicit capacity or capability
+failure fact is accepted.
+Allocation reads the failure snapshot and loading identity once per mandatory
+shard from its pinned collection. Segment/candidate loops use value lookups,
+without channel parsing or version-pointer allocations. Optional optimization
+uses the same failure evidence when evaluating new loading destinations.
+
 1. Under the manager lock, reject a released/closed manager or a DataVersion
    older than any resident view.
 2. Unlock, build the view, and acquire its exact DataView reference. Acquisition
@@ -409,8 +466,9 @@ While a preparation exists, dirty events carry the manager's publication
 `notBefore`. Pending-event merging uses the latest event's deadline, not the
 maximum deadline. Explicit Release clears it. A QueryNode-loss callback affecting
 preparation, replacement of a Preparing target with a different QN set, and
-published-schema placement recovery also clear the deadline to
-avoid delaying availability recovery, without erasing failure history.
+published-schema evacuation of a Preparing, Ready or Up view also clear the
+deadline without erasing failure history. Published-schema retries after a
+reported Unrecoverable preparation keep the deadline even when switching QNs.
 
 DirtyViewFlushScheduler keeps a future-dated shard lane pending and schedules
 one cancellable wake task for it. The wake task returns

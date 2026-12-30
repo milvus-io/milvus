@@ -66,8 +66,8 @@ func TestColumnSparseEmbedding(t *testing.T) {
 			assert.Equal(t, columnName, parsed.Name())
 			assert.Equal(t, entity.FieldTypeSparseVector, parsed.Type())
 			assert.Equal(t, columnLen, parsed.Len())
-			// dim not equal
-			// assert.EqualValues(t, v, parsed.Data())
+			assert.Equal(t, v, parsed.Data())
+			assert.Equal(t, fd.GetVectors().GetDim(), parsed.FieldData().GetVectors().GetDim())
 		}
 	})
 

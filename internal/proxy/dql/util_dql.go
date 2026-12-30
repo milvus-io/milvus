@@ -19,7 +19,7 @@ package dql
 import (
 	"context"
 	"fmt"
-	"slices"
+	"math"
 	"strings"
 	"time"
 
@@ -50,6 +50,58 @@ const (
 	strongTS  = 0
 	boundedTS = 2
 )
+
+// The requested page is an upper bound, not an estimate of how many rows match.
+func initialStreamResultRows(rows int64, factor float64) int64 {
+	if factor == 1 { // Keep the exact limit rather than rounding it through float64.
+		return rows
+	}
+	return int64(math.Ceil(float64(rows) * factor))
+}
+
+func growStreamSlice[T any](src []T, stride, rows, limit int64) []T {
+	if stride <= 0 {
+		return src
+	}
+	capRows := int64(cap(src)) / stride
+	needed := int64(len(src))/stride + rows
+	if needed <= capRows {
+		return src
+	}
+	targetRows := min(limit, max(needed, 2*capRows))
+	if targetRows <= capRows {
+		return src
+	}
+	data := make([]T, len(src), targetRows*stride)
+	copy(data, src)
+	return data
+}
+
+// Reserve once per chunk: Go's smaller growth steps repeatedly copy wide
+// vectors on dense pages. Compact nullable payloads do not have one vector per row.
+func growStreamDenseVectors(output, chunk []*schemapb.FieldData, rows, limit int64) {
+	for i := 0; i < len(output) && i < len(chunk); i++ {
+		vectors := output[i].GetVectors()
+		dim := vectors.GetDim()
+		if vectors == nil || dim <= 0 || typeutil.IsCompactNullableVectorFieldData(chunk[i]) {
+			continue
+		}
+		switch dst := vectors.GetData().(type) {
+		case *schemapb.VectorField_FloatVector:
+			if dst.FloatVector != nil {
+				dst.FloatVector.Data = growStreamSlice(dst.FloatVector.Data, dim, rows, limit)
+			}
+		case *schemapb.VectorField_Float16Vector:
+			dst.Float16Vector = growStreamSlice(dst.Float16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Bfloat16Vector:
+			dst.Bfloat16Vector = growStreamSlice(dst.Bfloat16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Int8Vector:
+			dst.Int8Vector = growStreamSlice(dst.Int8Vector, dim, rows, limit)
+		case *schemapb.VectorField_BinaryVector:
+			dst.BinaryVector = growStreamSlice(dst.BinaryVector, dim/8, rows, limit)
+		}
+	}
+}
 
 // isAlpha returns true if the byte is an ASCII letter.
 func isAlpha(c uint8) bool {
@@ -169,6 +221,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
 	aggregates := make([]agg.LogicalAggregate, 0)
+	seenAggregates := make(map[[2]string]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -205,6 +258,10 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			// A visible column can also appear in ORDER BY.
+			if userOutputFieldsMap[outputFieldName] {
+				continue
+			}
 			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
 			if err != nil {
 				return nil, nil, nil, nil, false, err
@@ -214,14 +271,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				if !ok {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
 				}
-				direct := false
-				for _, schemaField := range schema.Fields {
-					if schemaField.GetFieldID() == field.GetFieldID() {
-						direct = true
-						break
-					}
-				}
-				if !direct {
+				if !lo.Contains(schema.Fields, field) {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
 				}
 				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
@@ -234,33 +284,28 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				continue
 			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				if userOutputFieldsMap[outputFieldName] {
-					// A repeated expression reuses the aggregates planned for its first occurrence.
+				// Keep each output spelling, but plan one set of states per
+				// normalized function and case-sensitive field name.
+				userOutputFieldsMap[outputFieldName] = true
+				key := [2]string{aggregateName, aggFieldName}
+				if seenAggregates[key] {
 					continue
 				}
-				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFunc, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFunc)
-				} else if aggFieldName == "*" {
-					// only count(*) is allowed
+				seenAggregates[key] = true
+				field := allFieldNameMap[aggFieldName]
+				if aggFieldName == "*" {
 					if aggregateName != "count" {
 						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)
 					}
-					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
-						return nil, nil, nil, nil, false, err
-					}
-					aggFunc, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFunc)
-				} else {
+					field = &schemapb.FieldSchema{}
+				} else if field == nil {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
-				userOutputFieldsMap[outputFieldName] = true
+				function, err := agg.NewAggregate(aggregateName, field.GetFieldID(), outputFieldName, field.GetDataType())
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				aggregates = append(aggregates, function)
 				continue
 			}
 
@@ -483,9 +528,18 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
 	// may already include them, and aggregates can also have a zero field ID.
+	var seen typeutil.Set[string]
 	for _, field := range fieldsData {
-		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
-			outputFields = append(outputFields, field.GetFieldName())
+		if field.GetFieldId() != 0 {
+			continue
+		}
+		if seen == nil {
+			seen = typeutil.NewSet(outputFields...)
+		}
+		name := field.GetFieldName()
+		if !seen.Contain(name) {
+			outputFields = append(outputFields, name)
+			seen.Insert(name)
 		}
 	}
 	results.FieldsData = fieldsData

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
@@ -146,7 +147,7 @@ func (w *upsertDeleteWriter) Materialize(_ context.Context, request l0materializ
 	return nil
 }
 
-func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.T) {
+func TestUpsertPersistenceReplaysIndependentSnapshots(t *testing.T) {
 	for _, transaction := range []bool{false, true} {
 		for _, l0First := range []bool{false, true} {
 			name := "autocommit"
@@ -171,14 +172,16 @@ func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.
 				config := runtimeConfig{lifecycle: upsertPersistenceLifecycle{}, packWriter: insertWriter, owner: testSegmentOwner{}, runtime: moduleapi.Runtime{Scheduler: scheduler}, flushPolicy: newWriteOnlyFlushPolicy(0, 0, 0)}
 				meta := &streamingpb.SegmentAssignmentMeta{CollectionId: 1, PartitionId: 2, SegmentId: 3, Vchannel: "v1", CheckpointTimeTick: 10, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, Stat: &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5}}
 				view := newSegmentViewFromMeta(meta, crashTestSchema(), config)
-				l0 := l0materializer.NewWALMaterializer(l0materializer.WALConfig{VChannel: "v1", Runtime: config.runtime, Materializer: deleteWriter, MaterializeMaxBytes: 1})
-				observe := func(view *SegmentView, l0 *l0materializer.WALMaterializer, tracker *messageack.Tracker) {
+				summary := walsummary.NewManager(walsummary.ManagerConfig{})
+				summary.ObserveMessage(ctx, raw)
+				l0 := l0materializer.New(l0materializer.Config{Reader: summary, VChannel: "v1", Runtime: config.runtime, Materializer: deleteWriter, MaterializeMaxBytes: 1})
+				observe := func(view *SegmentView, l0 *l0materializer.L0Materializer, tracker *messageack.Tracker) {
 					owner := tracker.Track(raw)
 					retained := owner.Clone()
 					batches, err := BuildInsertBatches(raw)
 					require.NoError(t, err)
 					view.ObserveInsert(ctx, retained, batches[3])
-					l0.ObserveMessage(t.Context(), retained)
+					l0.ObserveMessage(raw)
 					retained.Release()
 					owner.Release()
 				}
@@ -186,7 +189,7 @@ func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.
 				observe(view, l0, tracker)
 				require.Zero(t, tracker.CompletedPoint().TimeTick)
 				require.True(t, view.RequestPersistThrough(through))
-				require.Len(t, scheduler.tasks, 2, "both components retain the same outer WAL owner")
+				require.Len(t, scheduler.tasks, 2, "both effects have independent persistence tasks")
 				first, second := 1, 0 // Segment persistence was scheduled after L0.
 				if l0First {
 					first, second = 0, 1
@@ -200,7 +203,11 @@ func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.
 				require.Zero(t, tracker.CompletedPoint().TimeTick, "a failed component cannot complete the compound message")
 				deleteWriter.fail, insertWriter.fail = false, false
 				require.NoError(t, scheduler.tasks[first].Execute(ctx))
-				require.Zero(t, tracker.CompletedPoint().TimeTick, "the other component must still pin completion")
+				expected := through
+				if l0First {
+					expected = 0
+				}
+				require.Equal(t, expected, tracker.CompletedPoint().TimeTick, "only L1 retains the Upsert")
 
 				// Recover only the completed component's snapshot. Replay must retain
 				// the unfinished effect, while skipping the persisted effect.
@@ -210,12 +217,12 @@ func TestUpsertPersistenceJoinsL1AndL0AndReplaysIndependentSnapshots(t *testing.
 					require.Equal(t, through, recoveryMeta.GetCheckpointTimeTick())
 				}
 				recoveredView := newSegmentViewFromMeta(recoveryMeta, crashTestSchema(), config)
-				recoveredL0 := l0materializer.NewWALMaterializer(l0materializer.WALConfig{VChannel: "v1", Runtime: config.runtime, Materializer: deleteWriter, MaterializeMaxBytes: 1, MaterializedTimeTick: l0.MaterializedTimeTick()})
+				recoveredL0 := l0materializer.New(l0materializer.Config{Reader: summary, VChannel: "v1", Runtime: config.runtime, Materializer: deleteWriter, MaterializeMaxBytes: 1, MaterializedTimeTick: l0.MaterializedTimeTick()})
 				recoveredTracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 				beforeTasks := len(scheduler.tasks)
 				observe(recoveredView, recoveredL0, recoveredTracker)
 				recoveredView.RequestPersistThrough(through)
-				require.Zero(t, recoveredTracker.CompletedPoint().TimeTick)
+				require.Equal(t, expected, recoveredTracker.CompletedPoint().TimeTick)
 				require.Len(t, scheduler.tasks, beforeTasks+1, "only the missing persistence effect needs replay")
 				require.NoError(t, scheduler.tasks[beforeTasks].Execute(ctx))
 				require.Equal(t, through, recoveredTracker.CompletedPoint().TimeTick)

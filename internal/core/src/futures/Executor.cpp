@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "Executor.h"
+#include "log/Log.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/FunctionScheduler.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"

@@ -41,6 +41,7 @@
 #include "cachinglayer/Metrics.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/ValueOp.h"
 #include "exec/expression/CacheCompressor.h"
 #include "exec/expression/DiskSlotFile.h"
@@ -49,6 +50,7 @@
 #include "exec/expression/ExprCacheHelper.h"
 #include "monitor/Monitor.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -1886,8 +1888,8 @@ TEST(ExprResCacheManagerPerfTest, EndToEndPutGet) {
         "Get: avg=%lldus p50=%lldus p99=%lldus\n"
         "Disk usage: %zu bytes\n\n",
         num_entries,
-        put_total_us,
-        put_total_us / num_entries,
+        static_cast<long long>(put_total_us),
+        static_cast<long long>(put_total_us / num_entries),
         get_avg,
         get_p50,
         get_p99,

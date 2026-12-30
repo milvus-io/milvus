@@ -34,6 +34,7 @@
 #include "common/Schema.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"

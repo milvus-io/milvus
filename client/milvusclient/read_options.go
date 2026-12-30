@@ -252,13 +252,15 @@ func any2TmplValue(val any) (*schemapb.TemplateValue, error) {
 		// base64 inflation.
 		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
 	case RoaringBitmapBlob:
-		// Same raw-bytes carriage as BloomFilterBlob. The two are distinct Go
+		// Same raw-bytes carriage as BloomFilterBlob. The blobs are distinct Go
 		// types rather than one []byte alias so the builders cannot be mixed up
 		// where a concrete type is expected. Note this does NOT catch pairing a
 		// bloom blob with membership_match(..., type=roaring): WithTemplateParam takes
 		// any and the expression is a string, so nothing ties the two together
 		// at the call site. That mismatch is rejected by the Proxy on the
 		// envelope magic.
+		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
+	case ValueSetBlob:
 		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
 	default:
 		valueType := reflect.TypeOf(val)
@@ -1054,7 +1056,10 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 
 // WithOrderByFields sorts query results by the given scalar fields.
 // Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// A grouped query can also sort by aggregate expressions such as
+// "count(*):desc", even when they are not output fields.
+// The server requires an explicit limit unless a grouped query sorts by an
+// aggregate expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)
@@ -1179,9 +1184,7 @@ func pks2Expr(ids column.Column) string {
 		expr = fmt.Sprintf("%s in %s", pkName, strings.Join(strings.Fields(fmt.Sprint(ids.FieldData().GetScalars().GetLongData().GetData())), ","))
 	case entity.FieldTypeVarChar:
 		data := ids.FieldData().GetScalars().GetData().(*schemapb.ScalarField_StringData).StringData.GetData()
-		for i := range data {
-			data[i] = fmt.Sprintf("\"%s\"", data[i])
-		}
+		data = lo.Map(data, func(id string, _ int) string { return fmt.Sprintf("%q", id) })
 		expr = fmt.Sprintf("%s in [%s]", pkName, strings.Join(data, ","))
 	}
 	return expr

@@ -21,12 +21,17 @@
 #include <memory>
 #include <string>
 
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/utils.h"
-#include "pb/segcore.pb.h"
 
 namespace milvus {
+
+namespace proto::segcore {
+class FieldIndexMeta;
+class CollectionIndexMeta;
+}  // namespace proto::segcore
+
 class FieldIndexMeta {
  public:
     //For unittest init

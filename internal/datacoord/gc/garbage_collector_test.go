@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/dataview"
 	kvmocks "github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -1405,7 +1406,7 @@ func TestGarbageCollector_recycleUnusedIndexFilesV1(t *testing.T) {
 func testRecycleUnusedIndexFiles(t *testing.T, version indexpb.IndexStorePathVersion) {
 	recycle := func(gc *GarbageCollector) {
 		if metautil.IsSegmentRooted(version) {
-			gc.recycleUnusedBinLogWithChecker(context.TODO(), "root/insert_log", metrics.InsertFileLabel,
+			gc.recycleUnusedBinLogWithChecker(context.TODO(), gc.referencedSegments(), "root/insert_log", metrics.InsertFileLabel,
 				storage.ParseSegmentIDByBinlog, func(_ *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool { return segment != nil })
 		} else {
 			gc.recycleUnusedIndexFilesV1(context.TODO())
@@ -2440,28 +2441,28 @@ func TestGarbageCollector_removeObjectPool(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(nil)
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.NoError(t, b)
 	})
 
 	t.Run("oss not found error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(merr.WrapErrIoKeyNotFound("not found"))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.NoError(t, b)
 	})
 
 	t.Run("oss server error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(merr.WrapErrIoFailed("server error", errors.New("err")))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.Error(t, b)
 	})
 
 	t.Run("other type error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(errors.New("other error"))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.Error(t, b)
 	})
 }
@@ -3968,8 +3969,9 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 
 		// Mock DropSnapshot internals for DropSnapshotsByCollection: the catalog
 		// saves and deletes of snapshot records
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
+		defer mockey.Mock((*datacoord.Catalog).DropSnapshotCAS).Return(nil).Build().UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
@@ -4027,8 +4029,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockGetPending.UnPatch()
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
-		// cleanExpiredPinsForCollection persists the reap via SaveSnapshot.
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		// cleanExpiredPinsForCollection persists the reap via SaveSnapshotCAS.
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
@@ -4060,8 +4062,9 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockGetPending.UnPatch()
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
+		defer mockey.Mock((*datacoord.Catalog).DropSnapshotCAS).Return(nil).Build().UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
@@ -4629,7 +4632,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchesSameSegmentManifestRetr
 		"the same revision must preserve manifest entries not selected by this GC batch")
 }
 
-func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t *testing.T) {
+func TestGarbageCollector_recycleUnusedSegIndexes_BatchRetainsFailedDeletion(t *testing.T) {
 	m, dm, newManifest, _ := setupV3SegIndexGC(t)
 	addV3GCFinishedIndex(t, dm.IndexMeta, 401, 4200)
 
@@ -4640,7 +4643,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t
 	defer mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).Return(false).Build().UnPatch()
 	defer mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
 		func(_ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
-			require.Equal(t, []packed.DropIndexEntry{{IndexID: 400, ExpectedBuildID: 4100}}, updates.DropIndexes)
+			require.ElementsMatch(t, []packed.DropIndexEntry{{IndexID: 400, ExpectedBuildID: 4100}, {IndexID: 401, ExpectedBuildID: 4200}}, updates.DropIndexes)
 			return meta.MockManifestUpdateResult(newManifest, updates), nil
 		}).Build().UnPatch()
 
@@ -4658,7 +4661,11 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t
 	_, firstExists := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	_, secondExists := dm.IndexMeta.SegmentBuildInfo.Get(4200)
 	assert.False(t, firstExists)
-	assert.True(t, secondExists, "a failed file deletion must leave its manifest entry and etcd record for retry")
+	require.True(t, secondExists)
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4200)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
+	require.ElementsMatch(t, []string{"manifest-file", "etcd-file"}, tombstone.IndexFileKeys)
 	assert.Equal(t, newManifest, m.GetSegment(context.TODO(), 4001).GetManifestPath())
 }
 
@@ -4705,10 +4712,13 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchKeepsSnapshotPinnedIndex(
 	gc.RecycleUnusedSegIndexes(context.TODO(), nil)
 
 	assert.Equal(t, 1, store.ReadCount, "read ownership once; commit returns its marker without a read")
-	assert.True(t, m.GetSegment(context.TODO(), 4001).GetManifestHasIndex())
+	assert.False(t, m.GetSegment(t.Context(), 4001).GetManifestHasIndex())
 	assert.Equal(t, 1, store.CommitCount)
-	require.Len(t, store.Revisions[newManifest], 1)
-	assert.Equal(t, int64(401), store.Revisions[newManifest][0].IndexID)
+	require.Empty(t, store.Revisions[newManifest])
+	require.Len(t, store.Revisions[originalManifest], 2)
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4200)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
 	_, unpinnedExists := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	_, pinnedExists := dm.IndexMeta.SegmentBuildInfo.Get(4200)
 	assert.False(t, unpinnedExists)
@@ -4845,10 +4855,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_V3DeletesFilesBeforeMeta(t *te
 	assert.Contains(t, removed, "root/index_v1/100/10/4001/4100/1/etcd-file")
 }
 
-// A deletion failure must leave BOTH the record and the manifest entry intact,
-// so the next cycle re-drives the whole step. This is the property the ordering
-// exists for: a COLLECTION_ROOTED artifact whose record was already removed is
-// unreclaimable, because recycleUnusedIndexFilesV1 is meta-driven.
+// File deletion can retry from the durable tombstone without republishing.
 func TestGarbageCollector_recycleUnusedSegIndexes_V3FileDeletionFailureRetriesFromMeta(t *testing.T) {
 	m, dm, newManifest, _ := setupV3SegIndexGC(t)
 	mockV3ManifestIndexEntry(t, newManifest)
@@ -4863,8 +4870,11 @@ func TestGarbageCollector_recycleUnusedSegIndexes_V3FileDeletionFailureRetriesFr
 
 	_, ok := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	assert.True(t, ok, "a failed delete must leave the record to re-drive the retry from")
-	assert.Equal(t, originalManifest, m.GetSegment(context.TODO(), 4001).GetManifestPath(),
-		"the manifest entry must not be retracted while its bytes are still there")
+	assert.Equal(t, newManifest, m.GetSegment(t.Context(), 4001).GetManifestPath())
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4100)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
+	require.ElementsMatch(t, []string{"manifest-file", "etcd-file"}, tombstone.IndexFileKeys)
 	assert.NotEqual(t, newManifest, originalManifest)
 }
 
@@ -7405,4 +7415,31 @@ func TestGarbageCollector_DeletingScanSkipsReusedSnapshotID(t *testing.T) {
 	require.True(t, exists)
 	require.Equal(t, current.Name, persisted.GetName())
 	require.Equal(t, current.State, persisted.GetState())
+}
+
+func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	store := metacache.NewMetaStore(catalog)
+	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, ChannelSync: meta.NewChannelSync(), DataViewManager: dataview.NewManager(catalog, nil)}
+	gc := NewGarbageCollector(m, nil, GcOption{})
+	t.Cleanup(gc.Close)
+	const channel = "cluster-id-rootcoord-dm_0_123v0"
+	pos := &msgpb.MsgPosition{ChannelName: channel, Timestamp: 7}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveChannelCheckpoint(channel, pos)))
+	store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channel: pos})
+	l0 := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 123, InsertChannel: channel, Level: datapb.SegmentLevel_L0, Compacted: true})
+	for _, state := range []etcdpb.CollectionState{etcdpb.CollectionState_CollectionRestoring, etcdpb.CollectionState_CollectionRestoreFailed, etcdpb.CollectionState_CollectionDropping} {
+		store.PutCollection(&metacache.CollectionInfo{ID: 123, State: state})
+		require.True(t, store.GcConfirm(ctx, 123, -1), "no segment is registered")
+		gc.RecycleChannelCPMeta(ctx, nil)
+		keep := state != etcdpb.CollectionState_CollectionDropping
+		require.Equal(t, keep, gc.dataViewRetainsL0(l0))
+		_, ok := store.GetChannelCheckpoints()[channel]
+		require.Equal(t, keep, ok, state.String())
+		persisted, err := metastore.ListChannelCheckpoints(ctx, catalog)
+		require.NoError(t, err)
+		_, ok = persisted[channel]
+		require.Equal(t, keep, ok, state.String())
+	}
 }

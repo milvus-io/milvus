@@ -458,7 +458,7 @@ func TestJSONFlatFilterInIndexedSegmentsWithVector(t *testing.T) {
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}}
 			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "cold schema remains pending when a vector target exists")
 			schema = warm
-			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector field must have an index definition")
+			assert.Len(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), 1, "the vector has no index to build yet")
 			im.updateCollectionIndex(&model.Index{CollectionID: 1, FieldID: 103, IndexID: 12, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}})
 			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector index must have a completed build")
 			for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_Failed, commonpb.IndexState_Finished} {
@@ -568,7 +568,7 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 				original, _ = im.GetIndexJob(1000)
 			}
 			alloc := allocator.NewMockAllocator(t)
-			scheduler := task.NewMockGlobalScheduler(t)
+			scheduler := newInspectorScheduler(t)
 			handler := meta.NewNMockHandler(t)
 			// The projection sees a cold cache. Admission sees the same local
 			// collection after it becomes visible, without sleeps or goroutines.
@@ -582,7 +582,10 @@ func TestJSONFlatInspectorDeduplicatesAcrossSchemaVisibility(t *testing.T) {
 			inspector := NewIndexInspector(context.Background(), nil, nil, im, scheduler, alloc, handler, nil, NewIndexEngineVersionManager())
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true}}
 			require.True(t, im.GetUnIndexedSegmentIDsForIndexTask(1, []int64{100}).Contain(100))
-			inspector.processIndexSegmentsForCollection(context.Background(), 1, []*meta.SegmentInfo{segment})
+			inspector.meta = meta.NewEmptyTestMeta()
+			inspector.meta.Segments.SetSegment(segment.ID, segment)
+			inspector.notifyIndexSegments(segment.ID)
+			inspector.processIndexSegments(context.Background(), false)
 			require.NotNil(t, schema, "admission must have made the cache visible")
 			// Also inspect again with a warm cache: neither round may duplicate
 			// an existing build, including the one legitimately created above.

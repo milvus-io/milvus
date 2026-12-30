@@ -58,7 +58,7 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	kv := etcdkv.NewEtcdKV(client, root)
 	defer func() { _ = kv.RemoveWithPrefix(ctx, "") }()
 	p := metaKVStore{kv: kv}
-	key := manifest.PointerKey(1, "ch_v0")
+	key := manifest.PointerKey(1, 2, "ch_v0")
 
 	_, found, err := p.Load(ctx, key)
 	require.NoError(t, err)
@@ -95,7 +95,7 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "t1", v)
 
-	values, founds, err = p.MultiLoad(ctx, []string{key, manifest.PointerKey(1, "missing_v0"), topologyKey})
+	values, founds, err = p.MultiLoad(ctx, []string{key, manifest.PointerKey(1, 2, "missing_v0"), topologyKey})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"d", "", "t1"}, values)
 	assert.Equal(t, []bool{true, false, true}, founds)
@@ -104,7 +104,7 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	txnNum := paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.Key
 	paramtable.Get().Save(txnNum, "2")
 	defer paramtable.Get().Reset(txnNum)
-	values, founds, err = p.MultiLoad(ctx, []string{manifest.PointerKey(1, "missing_v0"), key, topologyKey, manifest.PointerKey(1, "missing_v1"), key})
+	values, founds, err = p.MultiLoad(ctx, []string{manifest.PointerKey(1, 2, "missing_v0"), key, topologyKey, manifest.PointerKey(1, 2, "missing_v1"), key})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"", "d", "t1", "", "d"}, values)
 	assert.Equal(t, []bool{false, true, true, false, true}, founds)
@@ -113,9 +113,10 @@ func TestPKIndexMetaKVStore(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{key}, keys)
 	assert.Equal(t, []string{"d"}, values, "the pointer scan only returns manifest pointers")
-	collectionID, vchannel, ok := manifest.ParsePointerKey(keys[0])
+	collectionID, indexID, vchannel, ok := manifest.ParsePointerKey(keys[0])
 	assert.True(t, ok)
 	assert.Equal(t, int64(1), collectionID)
+	assert.Equal(t, int64(2), indexID)
 	assert.Equal(t, "ch_v0", vchannel)
 }
 
@@ -134,7 +135,7 @@ func TestPKIndexCommitFlushAcrossWriterReassignment(t *testing.T) {
 	s.initPKIndex(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
 	flush := func(term int64, tick uint64) *pkindexpb.CommitFlushResponse {
 		resp, err := s.pkindexService.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-			CollectionId: 1, Vchannel: "ch_1v0", PchannelTerm: term, CheckpointTimeTick: tick,
+			CollectionId: 1, IndexId: 2, Vchannel: "ch_1v0", PchannelTerm: term, CheckpointTimeTick: tick,
 		})
 		require.NoError(t, err)
 		return resp
@@ -155,7 +156,7 @@ func TestPKIndexCommitFlushAcrossWriterReassignment(t *testing.T) {
 	require.EqualValues(t, 2, resp.GetManifest().GetVersion())
 	require.EqualValues(t, 8, resp.GetManifest().GetLastFlushTerm())
 
-	key := manifest.PointerKey(1, "ch_1v0")
+	key := manifest.PointerKey(1, 2, "ch_1v0")
 	beforeClose, err := kv.Load(ctx, key)
 	require.NoError(t, err)
 	closed := &streamingpb.WALReplicaTopology{Pchannel: "ch", Revision: 3, WriterTerm: 8}
@@ -172,13 +173,13 @@ func TestPKIndexChunkManagerStore(t *testing.T) {
 	s := chunkManagerStore{cm: cm}
 	root := cm.RootPath()
 
-	_, err := s.Read(ctx, pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, "ch_v0"), 1, "n"))
+	_, err := s.Read(ctx, pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, 2, "ch_v0"), 1, "n"))
 	assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
 
 	written := []string{
-		pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, "ch_v0"), 1, "n1"),
-		pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, "ch_v0"), 2, "n2"),
-		pkindex.SSTKey(pkindex.SSTBasePath(root, 1, "ch_v0"), 7),
+		pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, 2, "ch_v0"), 1, "n1"),
+		pkindex.ManifestBodyKey(pkindex.ManifestDir(root, 1, 2, "ch_v0"), 2, "n2"),
+		pkindex.SSTKey(pkindex.SSTBasePath(root, 1, 2, "ch_v0"), 7),
 	}
 	for _, key := range written {
 		require.NoError(t, s.Write(ctx, key, []byte(key)))
@@ -188,7 +189,7 @@ func TestPKIndexChunkManagerStore(t *testing.T) {
 	assert.Equal(t, []byte(written[0]), b)
 
 	var walked []string
-	require.NoError(t, s.Walk(ctx, pkindex.ManifestDir(root, 1, "ch_v0")+"/", func(key string, _ time.Time) bool {
+	require.NoError(t, s.Walk(ctx, pkindex.ManifestDir(root, 1, 2, "ch_v0")+"/", func(key string, _ time.Time) bool {
 		walked = append(walked, key)
 		return true
 	}))
@@ -196,7 +197,7 @@ func TestPKIndexChunkManagerStore(t *testing.T) {
 	assert.Equal(t, written[:2], walked)
 
 	walked = nil
-	require.NoError(t, s.Walk(ctx, pkindex.SSTBasePath(root, 1, "ch_v0")+"/", func(key string, _ time.Time) bool {
+	require.NoError(t, s.Walk(ctx, pkindex.SSTBasePath(root, 1, 2, "ch_v0")+"/", func(key string, _ time.Time) bool {
 		walked = append(walked, key)
 		return true
 	}))
@@ -226,7 +227,7 @@ func TestInitPKIndexInvalidGCConfig(t *testing.T) {
 	require.NotNil(t, s.pkindexCompaction)
 
 	resp, err := s.pkindexService.GetRecoveryManifests(context.Background(), &pkindexpb.GetRecoveryManifestsRequest{
-		Targets: []*pkindexpb.ManifestTarget{{CollectionId: 1, Vchannel: "v"}},
+		Targets: []*pkindexpb.ManifestTarget{{CollectionId: 1, IndexId: 2, Vchannel: "v"}},
 	})
 	require.NoError(t, err)
 	assert.NotEqual(t, merr.Code(merr.ErrServiceNotReady), resp.GetStatus().GetCode())
@@ -249,7 +250,7 @@ func TestInitPKIndexGCDisabled(t *testing.T) {
 	assert.Nil(t, s.pkindexGC)
 
 	resp, err := s.pkindexService.GetRecoveryManifests(context.Background(), &pkindexpb.GetRecoveryManifestsRequest{
-		Targets: []*pkindexpb.ManifestTarget{{CollectionId: 1, Vchannel: "v"}},
+		Targets: []*pkindexpb.ManifestTarget{{CollectionId: 1, IndexId: 2, Vchannel: "v"}},
 	})
 	require.NoError(t, err)
 	assert.NotEqual(t, merr.Code(merr.ErrServiceNotReady), resp.GetStatus().GetCode())
@@ -295,17 +296,17 @@ func TestInitPKIndexWiresCompaction(t *testing.T) {
 	require.NotNil(t, s.pkindexGC)
 	require.NotNil(t, s.pkindexCompaction)
 
-	assert.False(t, s.pkindexCompaction.Known(1, vchannel))
+	assert.False(t, s.pkindexCompaction.Known(1, 2, vchannel))
 	flush, err := s.pkindexService.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-		CollectionId: 1, Vchannel: vchannel, PchannelTerm: 1, CheckpointTimeTick: 10,
+		CollectionId: 1, IndexId: 2, Vchannel: vchannel, PchannelTerm: 1, CheckpointTimeTick: 10,
 		AddSsts: []*pkindexpb.SSTRef{{Id: 1}},
 	})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(flush.GetStatus()))
 
-	assert.True(t, s.pkindexCompaction.Known(1, vchannel))
+	assert.True(t, s.pkindexCompaction.Known(1, 2, vchannel))
 	// the inspector has launched no task yet
-	ids, err := s.pkindexCompaction.InFlightOutputs(ctx, 1, vchannel)
+	ids, err := s.pkindexCompaction.InFlightOutputs(ctx, 1, 2, vchannel)
 	require.NoError(t, err)
 	assert.Zero(t, ids)
 }

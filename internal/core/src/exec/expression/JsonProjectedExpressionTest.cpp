@@ -25,6 +25,7 @@
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 
@@ -218,13 +219,17 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
         auto schema = std::make_shared<Schema>();
         const auto field = schema->AddDebugField("json", DataType::JSON, true);
         rows.push_back(R"({"a":[null,{},[]]})");
-        const std::vector<uint8_t> validity{0x7f, 0x03};
+        // Raw lookup skips the escaped key even when it precedes a literal key.
+        rows.push_back(R"({"\u0061":[false,1,"a"]})");
+        rows.push_back(R"({"\u0061":[false,1,"a"],"a":[]})");
+        const std::vector<uint8_t> validity{0x7f, 0x0f};
         auto data = test::expr_index::JsonField(rows, true, validity.data());
         test::expr_index::RawFieldFiles raw_files;
         auto raw = segcore::CreateSealedSegment(schema);
         raw->LoadFieldData(raw_files.Prepare(field, {data}));
         for (const auto& [index_type, threshold] :
-             {std::pair{index::HYBRID_INDEX_TYPE, 1},
+             {std::pair{index::INVERTED_INDEX_TYPE, 1},
+              std::pair{index::HYBRID_INDEX_TYPE, 1},
               std::pair{index::HYBRID_INDEX_TYPE, 16},
               std::pair{index::ASCENDING_SORT, 1}}) {
             const bool hybrid =
@@ -256,13 +261,15 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                                                                DataType::NONE,
                                                                false,
                                                                mmap);
+                    const bool inverted =
+                        std::string_view(index_type) ==
+                            index::INVERTED_INDEX_TYPE ||
+                        (hybrid &&
+                         engine_version < kArrayHybridStlSortMinVersion);
                     ASSERT_EQ(opened.family,
-                              threshold != 1
-                                  ? index::families::kBitmap
-                                  : (hybrid && engine_version <
-                                                   kArrayHybridStlSortMinVersion
-                                         ? index::families::kInverted
-                                         : index::families::kSort));
+                              threshold != 1 ? index::families::kBitmap
+                              : inverted     ? index::families::kInverted
+                                             : index::families::kSort);
                     test::expr_index::InstallIndex(
                         *indexed, field, DataType::JSON, std::move(opened));
                     const auto expect_equal = [&](const auto& expected,
@@ -286,11 +293,16 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                         }
                     };
                     for (const auto op :
-                         {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                         {proto::plan::JSONContainsExpr_JSONOp_Contains,
+                          proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
                           proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
-                        for (const auto& terms : std::vector<
-                                 std::vector<proto::plan::GenericValue>>{
-                                 {first, second, first}, {}}) {
+                        std::vector<std::vector<proto::plan::GenericValue>>
+                            queries{{first, second, first}, {}};
+                        if (op ==
+                            proto::plan::JSONContainsExpr_JSONOp_Contains) {
+                            queries = {{first}};
+                        }
+                        for (const auto& terms : queries) {
                             SCOPED_TRACE("query terms=" +
                                          std::to_string(terms.size()));
                             const auto expression =
@@ -336,13 +348,16 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                                 EXPECT_TRUE(indexed_not_bits[2]);
                                 EXPECT_TRUE(indexed_not_bits[9]);
                                 EXPECT_FALSE(actual_valid[7]);
+                                EXPECT_FALSE(actual_valid[10]);
+                                EXPECT_TRUE(actual_valid[11]);
+                                EXPECT_TRUE(indexed_not_bits[11]);
                                 EXPECT_TRUE(actual_bits[0]);
                                 EXPECT_TRUE(actual_bits[8]);
                                 EXPECT_EQ(
                                     actual_bits[6],
-                                    op ==
+                                    op !=
                                         proto::plan::
-                                            JSONContainsExpr_JSONOp_ContainsAny);
+                                            JSONContainsExpr_JSONOp_ContainsAll);
                             }
                         }
                     }

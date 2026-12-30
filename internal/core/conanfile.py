@@ -57,8 +57,9 @@ class MilvusConan(ConanFile):
         "simde/0.8.2#5e1edfd5cba92f25d79bf6ef4616b972",
         "xxhash/0.8.3#caa6d0af1b951c247922e38fbcebdbe6",
         "unordered_dense/4.4.0#6a855c992618cc4c63019109a2e47298",
-        # 1f912992 carries the macOS clang-23 fix (milvus-io/conanfiles#260).
-        "geos/3.12.0@milvus/dev#1f9129929d28ed7f323e5db0d160b7e3",
+        # 10ae1fba carries the macOS clang-23 fix (milvus-io/conanfiles#260) and
+        # reentrant C API thread-safety fixes (milvus-io/conanfiles#329, #331).
+        "geos/3.12.0@milvus/dev#10ae1fba79103c482a517da0504b32f1",
         "icu/74.2#cd1937b9561b8950a2ae6311284c5813",
         # ce1f01c7 carries the macOS clang-23 fix (milvus-io/conanfiles#263).
         "libavrocpp/1.12.1.1@milvus/dev#ce1f01c75fd37e4d265227499d2b2677",
@@ -161,7 +162,7 @@ class MilvusConan(ConanFile):
         self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64", force=True)
         self.requires(
             self._system_openssl_ref
-            or "openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b",
+            or "openssl/3.5.10#da9860195189fb3a5812dc3243ec7869",
             force=True,
         )
         self.requires(
@@ -171,7 +172,7 @@ class MilvusConan(ConanFile):
             "grpc/1.67.1@milvus/dev#efeaa484b59bffaa579004d5e82ec4fd", force=True
         )
         self.requires("zlib/1.3.1#8045430172a5f8d56ba001b14561b4ea", force=True)
-        self.requires("libcurl/8.10.1#a3113369c86086b0e84231844e7ed0a9", force=True)
+        self.requires("libcurl/8.24.0#75336af317af632be595d8700886c823", force=True)
         self.requires(
             "nlohmann_json/3.11.3#ffb9e9236619f1c883e36662f944345d", force=True
         )

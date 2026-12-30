@@ -45,6 +45,8 @@
 #include "common/Json.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
+#include "common/TypesSchemaPb.h"
+#include "common/TypesArrow.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "geos_c.h"

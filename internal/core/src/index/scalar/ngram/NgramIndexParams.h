@@ -28,7 +28,7 @@
 
 #include "common/EasyAssert.h"
 #include "index/ParamUtils.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "nlohmann/json.hpp"
 #include "common/Consts.h"
 #include "index/Meta.h"

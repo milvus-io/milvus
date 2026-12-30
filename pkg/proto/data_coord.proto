@@ -793,6 +793,8 @@ message GetSegmentsByStatesRequest {
 message GetSegmentsByStatesResponse {
   common.Status status = 1;
   repeated int64 segments = 2;
+  // One summary per ID in segments, in the same order.
+  repeated milvus.PersistentSegmentInfo infos = 3;
 }
 
 message GetFlushedSegmentsRequest {
@@ -1439,12 +1441,16 @@ message CopySegmentRequest {
   // Collection schema (preferring source snapshot schema) used when any source requests recompute_stats.
   schema.CollectionSchema schema = 10;
   repeated common.KeyValuePair plugin_context = 11;
+  // Monotonic per-task attempt version allocated before dispatch for attempt fencing.
+  int64 task_version = 12;
 }
 
 message QueryCopySegmentRequest {
   string clusterID = 1;
   int64 jobID = 2;
   int64 taskID = 3;
+  // Expected attempt version; zero skips version check for older callers.
+  int64 task_version = 4;
 }
 
 message QueryCopySegmentResponse {
@@ -1454,12 +1460,18 @@ message QueryCopySegmentResponse {
   string reason = 4;
   repeated CopySegmentResult segment_results = 5;  // Complete segment and index metadata
   int64 slots = 6;
+  // Execution error, separate from the Query RPC status. Absent on older workers.
+  common.Status failure_status = 7;
+  // Attempt version echoed by the worker for stale-response fencing.
+  int64 task_version = 8;
 }
 
 message DropCopySegmentRequest {
   string clusterID = 1;
   int64 jobID = 2;
   int64 taskID = 3;
+  // Expected attempt version; zero drops regardless of version for older callers.
+  int64 task_version = 4;
 }
 
 // VectorScalarIndexInfo contains metadata for copied vector/scalar indexes
@@ -1652,6 +1664,7 @@ message CopySegmentJob {
   map<string, string> channel_mapping = 25; // Source -> target channels for idempotent segment registration.
   // Stable plan identities for restore-owned L0 materialization, keyed by channel/partition.
   map<string, int64> restore_compaction_plans = 26;
+  int64 snapshot_id = 27; // Source snapshot identity, retained across asynchronous job recovery and SnapshotStateDeleting.
 }
 
 message ImportJob {
@@ -2297,6 +2310,8 @@ message SnapshotInfo {
   SnapshotStorageMode storage_mode = 14;
   int64 metakv_payload_bytes = 15; // Serialized payload size used for budget accounting.
   bool s3_materialized = 16; // Set once before writing a read-only S3 copy so DropSnapshot cleans deterministic S3 paths.
+  // True when this snapshot generation was created via a replicable WAL broadcast.
+  bool replicable = 17;
 }
 
 message SnapshotMetaKVSegmentManifest {
@@ -2384,6 +2399,11 @@ message RestoreSnapshotInfo {
   uint64 time_cost = 7; // time cost in milliseconds
   uint64 start_time = 8; // start time in milliseconds since Unix epoch
   int64 db_id = 9; // database id of the target collection
+  // Collection the snapshot was taken from, for authorizing the job against
+  // the collection its restore was authorized on. Zero for external restores,
+  // whose snapshot comes from another cluster.
+  int64 source_collection_id = 10;
+  bool external = 11; // restored from an external snapshot
 }
 
 message DescribeSnapshotRequest {
@@ -2574,6 +2594,8 @@ message ExportSnapshotJob {
   bool copy_plan_complete = 24;
   int64 copy_segment_count = 25;
   int64 copy_segments_per_task = 26;
+  // Earliest GC time in Unix milliseconds. Includes the pin TTL until release.
+  uint64 cleanup_time = 27;
 }
 
 message ExportSnapshotJobInfo {

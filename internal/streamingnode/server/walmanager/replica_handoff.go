@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -184,8 +185,13 @@ func (h *writerHandoff) call(peer context.Context, rpc func(context.Context, int
 	return err == nil && !h.sealed, err
 }
 
-func (h *writerHandoff) activate(ctx context.Context) error {
-	if deadline := h.deadline.Load(); !h.sealed && deadline != nil && time.Now().Before(*deadline) {
+// Match the Pulsar opener: unrecognized access modes default to exclusive.
+func backendEnforcesExclusiveWriter(name message.WALName) bool {
+	return name == message.WALNamePulsar && paramtable.Get().PulsarCfg.ProducerAccessMode.GetValue() != "shared"
+}
+
+func (h *writerHandoff) activate(ctx context.Context, name message.WALName) error {
+	if deadline := h.deadline.Load(); !h.sealed && deadline != nil && time.Now().Before(*deadline) && !backendEnforcesExclusiveWriter(name) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -202,7 +208,7 @@ func (h *writerHandoff) activate(ctx context.Context) error {
 func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, error) {
 	reader := current.(interface {
 		WaitThrough(context.Context, uint64) error
-		Promote(context.Context, types.PChannelInfo, func(context.Context) error) (wal.WAL, error)
+		Promote(context.Context, types.PChannelInfo, func(context.Context, message.WALName) error) (wal.WAL, error)
 	})
 	peer, stop := h.watchSource(ctx)
 	defer stop()
@@ -212,7 +218,7 @@ func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, 
 	if ctx.Err() != nil {
 		return current, ctx.Err()
 	}
-	activate := func(ctx context.Context) error {
+	activate := func(ctx context.Context, name message.WALName) error {
 		if h.drained && !h.sealed {
 			confirmed, err := h.callPhase(peer, h.control.peers.Seal)
 			h.sealed = h.sealed || confirmed
@@ -220,7 +226,7 @@ func (h *writerHandoff) promote(ctx context.Context, current wal.WAL) (wal.WAL, 
 				return err
 			}
 		}
-		return h.activate(ctx)
+		return h.activate(ctx, name)
 	}
 	writer, err := reader.Promote(ctx, h.target, activate)
 	if err != nil {

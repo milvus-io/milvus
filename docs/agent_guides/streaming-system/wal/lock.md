@@ -25,8 +25,9 @@ fixed order:
    for recovery or observe, it returns `*redo.WaitRequiredError` before
    `RowLock` is touched, releasing WAL locks so `redo` can wait outside the
    append locks via `WaitOutsideAppend`. Its deferred release callback receives
-   the final append error to resolve the intent as `Appended`, `NotAppended`, or
-   `InDoubt`.
+   the final append error to resolve the intent as `Appended` or `NotAppended`
+   (physical WAL append failures synchronously fence / mark the WAL unavailable
+   at `wal_adaptor`).
 2. `InterceptorBuildParam.RowLock` (`MessageRowLock`, installed by
    `partialupdate` when CAS is enabled) — takes per-PK row locks for partial
    update CAS.

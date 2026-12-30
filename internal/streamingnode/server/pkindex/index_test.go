@@ -60,8 +60,8 @@ func TestReopenedIndexStartsEmpty(t *testing.T) {
 func TestOpenKeepsSSTDirForInstall(t *testing.T) {
 	idx := openTestIndex(t)
 	idx.Close(context.Background())
-	require.NoError(t, os.RemoveAll(indexDir(idx.root, testVChannel)))
-	sstDir := filepath.Join(indexDir(idx.root, testVChannel), "sst")
+	require.NoError(t, os.RemoveAll(indexDir(idx.root, testVChannel, testIndexID)))
+	sstDir := filepath.Join(indexDir(idx.root, testVChannel, testIndexID), "sst")
 	require.NoError(t, os.MkdirAll(sstDir, 0o755))
 	leftover := filepath.Join(sstDir, "1001.sst.download-123")
 	require.NoError(t, os.WriteFile(leftover, []byte("partial"), 0o600))
@@ -177,7 +177,7 @@ func TestInstallIfNewerIgnoresAnOlderVersion(t *testing.T) {
 
 	older := idx.committer.version(testVChannel, 1)
 	require.NotNil(t, older)
-	require.NoError(t, idx.sstStore.installIfNewer(context.Background(), idx.eng, *older, nil))
+	require.NoError(t, idx.sstStore.installIfNewer(context.Background(), idx.eng, *older, nil, installGuard{}))
 	assert.EqualValues(t, 2, idx.sstStore.version())
 	assert.Equal(t, paths, idx.sstStore.installedPaths)
 	assert.Equal(t, tables, idx.eng.Stats().CommittedTables)

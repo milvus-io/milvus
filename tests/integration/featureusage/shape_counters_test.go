@@ -366,6 +366,19 @@ func (s *Suite) TestAggregationAndOrdering() {
 			map[string]int64{"query_aggregation=percentile": 1})
 	})
 
+	s.Run("variance and stddev count once per query", func() {
+		before := counters(s.report(ctx), typeutil.ProxyRole)
+		result, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+			CollectionName:        s.collection,
+			OutputFields:          []string{"var_pop(pk)", "var_samp(pk)", "stddev_pop(pk)", "stddev_samp(pk)"},
+			UseDefaultConsistency: true,
+		})
+		s.Require().NoError(err)
+		s.Require().NoError(merr.Error(result.GetStatus()))
+		requireOnlyDelta(s.T(), before, counters(s.report(ctx), typeutil.ProxyRole),
+			map[string]int64{"query_aggregation=variance": 1, "query_aggregation=stddev": 1})
+	})
+
 	s.Run("order_by on query", func() {
 		before := counters(s.report(ctx), typeutil.ProxyRole)
 		s.queryWith(ctx, func(r *milvuspb.QueryRequest) {

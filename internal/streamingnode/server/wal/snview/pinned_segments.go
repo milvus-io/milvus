@@ -89,6 +89,9 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 			VChannel:       channel,
 			ReadCollection: handle.Collection(),
 		}, handle.Segment())
+		if fields, ok := handle.(interface{ CanReadHitField(int64) bool }); ok {
+			selected[i].CanReadHitField = fields.CanReadHitField
+		}
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}

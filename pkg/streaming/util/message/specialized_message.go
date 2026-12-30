@@ -190,7 +190,7 @@ func (m *specializedMutableMessageImpl[H, B]) OverwriteBody(body B) {
 	if err != nil {
 		panic(fmt.Sprintf("failed to marshal specialized body, %s", err.Error()))
 	}
-	if err := m.replaceUpsertPayload(payload); err != nil {
+	if err := m.replaceBodyPayload(payload); err != nil {
 		panic(err)
 	}
 }

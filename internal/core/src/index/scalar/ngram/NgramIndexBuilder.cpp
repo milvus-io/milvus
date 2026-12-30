@@ -165,10 +165,8 @@ class NgramBuilderCore {
             size_t invalid = 0;
             if constexpr (std::is_same_v<T, JsonProjectedString>) {
                 for (size_t i = 0; i < batch.values.size(); ++i) {
-                    invalid += batch.values[i].state ==
-                                       JsonProjectedStringState::FieldNull
-                                   ? 1
-                                   : 0;
+                    invalid += batch.values[i].state !=
+                               JsonProjectedStringState::Value;
                 }
             } else if (batch.validity) {
                 for (size_t i = 0; i < batch.values.size(); ++i) {
@@ -264,9 +262,9 @@ class NgramBuilderCore {
             const auto offset = count_ + i;
             const auto state = state_at(i);
             if (state != JsonProjectedStringState::Value) {
-                if (state == JsonProjectedStringState::FieldNull) {
-                    null_offsets_.push_back(offset);
-                }
+                // LIKE is unknown for both field NULL and a missing or
+                // non-string JSON value, independent of path existence.
+                null_offsets_.push_back(offset);
                 const std::string* empty = nullptr;
                 engine_->add_array_data(empty, 0, static_cast<int64_t>(offset));
                 continue;

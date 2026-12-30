@@ -29,7 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func newRawValuesCampaign() rawDataCampaign {
+func newRawValuesCampaign() RawDataCampaign {
 	// Insert carries compact columns. Row 0 supplies no value, row 1 supplies
 	// an explicit empty value (zero for score), and row 2 has ordinary data.
 	valid := make([]bool, rawDataRows)
@@ -49,30 +49,30 @@ func newRawValuesCampaign() rawDataCampaign {
 	for _, field := range []*schemapb.FieldData{label, values, score} {
 		typeutil.SetFieldDataValidData(field, valid)
 	}
-	return rawDataCampaign{
+	return RawDataCampaign{
 		name: "values", shardsNum: 1,
-		schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-			{Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			{Name: "label", DataType: schemapb.DataType_VarChar, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
 			{Name: "numbers", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "4"}}},
 			{Name: "score", DataType: schemapb.DataType_Int64, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 73}}},
-			vectorSchema("helper", schemapb.DataType_FloatVector, rawDataDim),
+			vectorSchema("helper", schemapb.DataType_FloatVector, RawDataDim),
 		}},
-		fields:     []*schemapb.FieldData{testutils.NewInt64FieldData(fixturePrimaryKey, rawDataRows), label, values, score, deterministicFloatVectors("helper", rawDataRows, rawDataDim)},
-		loadFields: []string{fixturePrimaryKey, "label", "numbers", "score", "helper"},
-		checkRows:  (*rawDataSuite).assertRawValues,
+		fields:     []*schemapb.FieldData{testutils.NewInt64FieldData(FixturePrimaryKey, rawDataRows), label, values, score, deterministicFloatVectors("helper", rawDataRows, RawDataDim)},
+		LoadFields: []string{FixturePrimaryKey, "label", "numbers", "score", "helper"},
+		checkRows:  (*RawDataSuite).assertRawValues,
 	}
 }
 
-func (s *rawDataSuite) assertRawValues(ctx context.Context, collection string) {
+func (s *RawDataSuite) assertRawValues(ctx context.Context, collection string) {
 	result, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
-		DbName: s.dbName, CollectionName: collection, Expr: fixturePrimaryKey + " in [0, 1, 2]",
-		OutputFields:     []string{fixturePrimaryKey, "label", "numbers", "score"},
+		DbName: s.DBName, CollectionName: collection, Expr: FixturePrimaryKey + " in [0, 1, 2]",
+		OutputFields:     []string{FixturePrimaryKey, "label", "numbers", "score"},
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	s.Require().NoError(merr.CheckRPCCall(result, err))
 	fields := fieldDataByName(result.GetFieldsData())
-	s.Require().Equal([]int64{0, 1, 2}, fields[fixturePrimaryKey].GetScalars().GetLongData().GetData())
+	s.Require().Equal([]int64{0, 1, 2}, fields[FixturePrimaryKey].GetScalars().GetLongData().GetData())
 	s.Require().Equal([]int64{73, 0, 2}, fields["score"].GetScalars().GetLongData().GetData())
 	for _, name := range []string{"label", "numbers"} {
 		s.Require().Equal([]bool{false, true, true}, typeutil.GetFieldDataValidData(fields[name]), name)

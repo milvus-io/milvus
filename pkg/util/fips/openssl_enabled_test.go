@@ -44,6 +44,29 @@ func TestRequireGoFIPS(t *testing.T) {
 	require.NoError(t, requireGoFIPS(info, true))
 }
 
+// The child reports whether it runs again with the Milvus config and its arguments.
+func TestReexecWithConfig(t *testing.T) {
+	const testEnv = "MILVUS_TEST_REEXEC"
+	if os.Getenv(testEnv) != "" {
+		if os.Getenv(opensslConfigEnv) == opensslConfigPath {
+			fmt.Printf("restarted with %d args\n", len(os.Args))
+			return
+		}
+		require.NoError(t, ReexecWithConfig())
+		fmt.Println("not restarted")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$") // #nosec G204 G702 -- Re-exec this test in a fresh process.
+	cmd.Env = append(os.Environ(), testEnv+"=1", opensslConfigEnv+"=/dev/null")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	expected := "restarted with 2 args\n"
+	if requiredProviderVersion == "" {
+		expected = "not restarted\n"
+	}
+	require.Contains(t, string(out), expected)
+}
+
 // The provider set and default properties belong to the process-wide OpenSSL context.
 // Each negative case must run before any other OpenSSL initialization in its process.
 func TestOpenSSLFIPSWithInstalledConfig(t *testing.T) {

@@ -44,7 +44,10 @@ const (
 	vch = "p_1v0"
 )
 
-const testRoot = "files"
+const (
+	testRoot          = "files"
+	testIndexID int64 = 2
+)
 
 func newTestManager() (*Manager, *FakeMetaStore, *FakeObjectStore) {
 	p, s := NewFakeMetaStore(), NewFakeObjectStore()
@@ -59,7 +62,7 @@ func flush(term int64, tick uint64, ids ...int64) *pkindexpb.CommitFlushRequest 
 // flushOn returns a flush of vchannel of collection 1 with an Int64 primary key.
 func flushOn(vchannel string, term int64, tick uint64, ids ...int64) *pkindexpb.CommitFlushRequest {
 	req := &pkindexpb.CommitFlushRequest{
-		CollectionId: 1, Vchannel: vchannel, PchannelTerm: term,
+		CollectionId: 1, IndexId: testIndexID, Vchannel: vchannel, PchannelTerm: term,
 		CheckpointTimeTick: tick,
 	}
 	for _, id := range ids {
@@ -71,7 +74,7 @@ func flushOn(vchannel string, term int64, tick uint64, ids ...int64) *pkindexpb.
 // get returns the current manifest of a vchannel as m sees it, and false when
 // the vchannel has no manifest.
 func get(ctx context.Context, m *Manager, collectionID int64, vchannel string) (*pkindexpb.Manifest, bool, error) {
-	cur, err := m.load(ctx, PointerKey(collectionID, vchannel))
+	cur, err := m.load(ctx, PointerKey(collectionID, testIndexID, vchannel))
 	if err != nil || cur == nil {
 		return nil, false, err
 	}
@@ -89,7 +92,7 @@ func sstIDs(m *pkindexpb.Manifest) []int64 {
 // bodyKeys returns the manifest body keys of vch in the store.
 func bodyKeys(t *testing.T, s *FakeObjectStore) []string {
 	keys := []string{}
-	err := s.Walk(context.Background(), pkindex.ManifestDir(testRoot, 1, vch)+"/", func(k string, _ time.Time) bool {
+	err := s.Walk(context.Background(), pkindex.ManifestDir(testRoot, 1, testIndexID, vch)+"/", func(k string, _ time.Time) bool {
 		keys = append(keys, k)
 		return true
 	})
@@ -113,7 +116,7 @@ func TestCompactionBusyManifestReturnsUnavailable(t *testing.T) {
 	edit := Compaction{Inputs: []int64{2, 1}, Outputs: []*pkindexpb.SSTRef{
 		{Id: 3, SortedRunId: 7, MinKey: []byte("a"), MaxKey: []byte("z")},
 	}}
-	key := PointerKey(1, vch)
+	key := PointerKey(1, testIndexID, vch)
 	func() {
 		// A slow flush/GC owns this same lock. Compaction must return while
 		// it is still held, rather than stall the scheduler's polling round.
@@ -121,7 +124,7 @@ func TestCompactionBusyManifestReturnsUnavailable(t *testing.T) {
 		defer m.locks.Unlock(key)
 		result := make(chan error, 1)
 		go func() {
-			_, err := m.CommitCompaction(ctx, 1, vch, edit)
+			_, err := m.CommitCompaction(ctx, 1, testIndexID, vch, edit)
 			result <- err
 		}()
 		select {
@@ -133,7 +136,7 @@ func TestCompactionBusyManifestReturnsUnavailable(t *testing.T) {
 			t.Fatal("compaction waited for the held manifest lock")
 		}
 	}()
-	got, err := m.CommitCompaction(ctx, 1, vch, edit)
+	got, err := m.CommitCompaction(ctx, 1, testIndexID, vch, edit)
 	require.NoError(t, err)
 	require.Equal(t, []int64{3}, sstIDs(got))
 }
@@ -144,7 +147,7 @@ func TestFlushDoesNotWritePChannelMeta(t *testing.T) {
 	_, err := m.CommitFlush(context.Background(), flush(3, 50, 9))
 	require.NoError(t, err)
 	assert.Len(t, p.LastSave, 1)
-	assert.Contains(t, p.LastSave, PointerKey(1, vch))
+	assert.Contains(t, p.LastSave, PointerKey(1, testIndexID, vch))
 }
 
 // The first flush of a vchannel creates version 1 with the SST base path of
@@ -155,8 +158,8 @@ func TestFirstFlushCreatesVersion1(t *testing.T) {
 	got, err := m.CommitFlush(ctx, flush(3, 50, 9))
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, got.GetVersion())
-	assert.Equal(t, "files/pk_index/1/p_1v0/sst", got.GetSstBasePath())
-	assert.Equal(t, pkindex.SSTBasePath("files", 1, vch), got.GetSstBasePath())
+	assert.Equal(t, "files/pk_index/1/2/p_1v0/sst", got.GetSstBasePath())
+	assert.Equal(t, pkindex.SSTBasePath("files", 1, testIndexID, vch), got.GetSstBasePath())
 	assert.EqualValues(t, 3, got.GetLastFlushTerm())
 	assert.Equal(t, []int64{9}, sstIDs(got))
 
@@ -331,26 +334,26 @@ func TestFlushRetriesWhenPChannelMetaChangesBeforeWrite(t *testing.T) {
 func TestCommitCompaction(t *testing.T) {
 	m, p, _ := assigned(t, 1)
 	ctx := context.Background()
-	_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{1}, Outputs: runOut(5, 2)})
+	_, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{1}, Outputs: runOut(5, 2)})
 	assert.True(t, errors.Is(err, ErrNoManifest), "no manifest before the first flush")
 
 	_, err = m.CommitFlush(ctx, flush(1, 10, 3, 2, 1))
 	require.NoError(t, err)
-	got, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(6, 10)})
+	got, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(6, 10)})
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, got.GetVersion())
 	assert.Equal(t, []int64{3, 10}, sstIDs(got))
 
-	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(7, 11)})
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{2, 1}, Outputs: runOut(7, 11)})
 	assert.True(t, errors.Is(err, ErrStaleEdit))
 
 	// a compaction does not read or check the pchannel meta
 	p.AssignPChannel(pch, 9)
 	p.LoadErr, p.LoadErrKey = errors.New("must not be read"), streamingcoord.TopologyKey(pch)
-	got, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{10}, Outputs: runOut(8, 11)})
+	got, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{10}, Outputs: runOut(8, 11)})
 	require.NoError(t, err)
 	assert.Equal(t, []int64{3, 11}, sstIDs(got))
-	assert.Equal(t, []string{PointerKey(1, vch)}, slices.Collect(maps.Keys(p.LastSave)))
+	assert.Equal(t, []string{PointerKey(1, testIndexID, vch)}, slices.Collect(maps.Keys(p.LastSave)))
 	p.LoadErr, p.LoadErrKey = nil, ""
 }
 
@@ -453,7 +456,7 @@ func TestCrashBeforeSwap(t *testing.T) {
 	require.Len(t, keys, 2)
 	var orphans int
 	for _, k := range keys {
-		v, ok := pkindex.ParseManifestBodyKey(pkindex.ManifestDir(testRoot, 1, vch), k)
+		v, ok := pkindex.ParseManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), k)
 		require.True(t, ok)
 		if v == 2 {
 			orphans++
@@ -497,11 +500,11 @@ func TestLoadVersionMismatch(t *testing.T) {
 	ctx := context.Background()
 	body, err := proto.Marshal(&pkindexpb.Manifest{CollectionId: 1, Vchannel: vch, Version: 5})
 	require.NoError(t, err)
-	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, vch), 5, "x")
+	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), 5, "x")
 	require.NoError(t, s.Write(ctx, bodyKey, body))
 	ptr, err := proto.Marshal(&pkindexpb.ManifestPointer{Version: 6, BodyKey: bodyKey})
 	require.NoError(t, err)
-	p.Put(PointerKey(1, vch), string(ptr))
+	p.Put(PointerKey(1, testIndexID, vch), string(ptr))
 
 	_, _, err = get(ctx, m, 1, vch)
 	assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
@@ -534,15 +537,15 @@ func TestLoadErrors(t *testing.T) {
 		assert.Equal(t, merr.Code(merr.ErrDataIntegrity), merr.Code(pkindex.ToMerr(err)), "a missing body is not retryable")
 	})
 	t.Run("pointer undecodable", func(t *testing.T) {
-		p.Put(PointerKey(1, vch), "\xff")
+		p.Put(PointerKey(1, testIndexID, vch), "\xff")
 		_, _, err := get(ctx, New(p, s, testRoot), 1, vch)
 		assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
 	})
 	t.Run("pointer names no body", func(t *testing.T) {
-		zeroVersion, err := proto.Marshal(&pkindexpb.ManifestPointer{BodyKey: pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, vch), 1, "x")})
+		zeroVersion, err := proto.Marshal(&pkindexpb.ManifestPointer{BodyKey: pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), 1, "x")})
 		require.NoError(t, err)
 		for _, ptr := range []string{"", string(zeroVersion)} {
-			p.Put(PointerKey(1, vch), ptr)
+			p.Put(PointerKey(1, testIndexID, vch), ptr)
 			// an object store rejects an empty key as a request error, not as a missing object
 			s.ReadErr = errors.New("object name cannot be empty")
 			_, _, err := get(ctx, New(p, s, testRoot), 1, vch)
@@ -579,7 +582,7 @@ func TestConcurrentEdits(t *testing.T) {
 	// the L0 tables are compacted oldest first into one run each; the
 	// concurrent compactions then replace these runs
 	for i := 1; i <= compacts; i++ {
-		_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{int64(i)}, Outputs: runOut(int64(100+i), int64(500+i))})
+		_, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{int64(i)}, Outputs: runOut(int64(100+i), int64(500+i))})
 		require.NoError(t, err)
 	}
 
@@ -589,7 +592,7 @@ func TestConcurrentEdits(t *testing.T) {
 		go func(id int64) {
 			defer wg.Done()
 			assert.Eventually(t, func() bool {
-				_, err := m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{500 + id}, Outputs: runOut(300+id, 1000+id)})
+				_, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{500 + id}, Outputs: runOut(300+id, 1000+id)})
 				if errors.Is(err, pkindex.ErrUnavailable) {
 					return false
 				}
@@ -719,13 +722,13 @@ func TestLoadPointers(t *testing.T) {
 	targets := make([]Target, 0, n)
 	for i := 0; i < n; i++ {
 		v := fmt.Sprintf("%s_1v%d", pch, i)
-		targets = append(targets, Target{CollectionID: 1, VChannel: v})
+		targets = append(targets, Target{CollectionID: 1, IndexID: testIndexID, VChannel: v})
 		if i%3 == 0 {
 			_, err := m.CommitFlush(ctx, flushOn(v, 1, 10, int64(i+1)))
 			require.NoError(t, err)
 		}
 	}
-	p.Put(PointerKey(1, targets[1].VChannel), "\xff")
+	p.Put(PointerKey(1, testIndexID, targets[1].VChannel), "\xff")
 
 	results := m.LoadPointers(ctx, targets)
 	require.Len(t, results, n)
@@ -737,7 +740,7 @@ func TestLoadPointers(t *testing.T) {
 		case i%3 == 0:
 			require.NoError(t, r.Err, "target %d", i)
 			assert.EqualValues(t, 1, r.Pointer.GetVersion())
-			assert.Contains(t, r.Pointer.GetBodyKey(), pkindex.ManifestDir(testRoot, 1, targets[i].VChannel)+"/")
+			assert.Contains(t, r.Pointer.GetBodyKey(), pkindex.ManifestDir(testRoot, 1, testIndexID, targets[i].VChannel)+"/")
 		default:
 			require.NoError(t, r.Err, "target %d", i)
 			assert.Nil(t, r.Pointer)
@@ -753,7 +756,7 @@ func TestLoadPointersReadFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	p.MultiLoadErr = errors.New("etcd down")
-	results := m.LoadPointers(ctx, []Target{{CollectionID: 1, VChannel: vch}, {CollectionID: 1, VChannel: pch + "_1v9"}})
+	results := m.LoadPointers(ctx, []Target{{CollectionID: 1, IndexID: testIndexID, VChannel: vch}, {CollectionID: 1, IndexID: testIndexID, VChannel: pch + "_1v9"}})
 	for _, r := range results {
 		assert.True(t, errors.Is(r.Err, pkindex.ErrUnavailable))
 		assert.Nil(t, r.Pointer)
@@ -769,7 +772,7 @@ func TestLoadPointersIgnoresCache(t *testing.T) {
 	got, err := New(p, s, testRoot).CommitFlush(ctx, flush(1, 20, 2))
 	require.NoError(t, err)
 
-	results := a.LoadPointers(ctx, []Target{{CollectionID: 1, VChannel: vch}})
+	results := a.LoadPointers(ctx, []Target{{CollectionID: 1, IndexID: testIndexID, VChannel: vch}})
 	require.NoError(t, results[0].Err)
 	assert.Equal(t, got.GetVersion(), results[0].Pointer.GetVersion())
 }
@@ -778,7 +781,7 @@ func TestLoadPointersIgnoresCache(t *testing.T) {
 // primary key.
 func editFlush(term int64, tick uint64, ids ...int64) *pkindexpb.CommitFlushRequest {
 	return &pkindexpb.CommitFlushRequest{
-		CollectionId: 1, Vchannel: "v",
+		CollectionId: 1, IndexId: testIndexID, Vchannel: "v",
 		PchannelTerm: term, AddSsts: ssts(ids...), CheckpointTimeTick: tick,
 	}
 }
@@ -1060,24 +1063,28 @@ func TestFlushAndCompactCommute(t *testing.T) {
 }
 
 func TestKeys(t *testing.T) {
-	assert.Equal(t, "pkindex-meta/manifest/7/by-dev-dml_0_7v0", PointerKey(7, "by-dev-dml_0_7v0"))
-	assert.Equal(t, "files/pk_index/7/by-dev-dml_0_7v0/sst", pkindex.SSTBasePath("files", 7, "by-dev-dml_0_7v0"))
-	assert.Equal(t, "files/pk_index/7/by-dev-dml_0_7v0/sst/42.sst", pkindex.SSTKey("files/pk_index/7/by-dev-dml_0_7v0/sst", 42))
-	assert.Equal(t, "files/pk_index/7/by-dev-dml_0_7v0/manifest/3-abc.pb", pkindex.ManifestBodyKey(pkindex.ManifestDir("files", 7, "by-dev-dml_0_7v0"), 3, "abc"))
+	assert.Equal(t, "pkindex-meta/manifest/7/2/by-dev-dml_0_7v0", PointerKey(7, testIndexID, "by-dev-dml_0_7v0"))
+	assert.Equal(t, "files/pk_index/7/2/by-dev-dml_0_7v0/sst", pkindex.SSTBasePath("files", 7, testIndexID, "by-dev-dml_0_7v0"))
+	assert.Equal(t, "files/pk_index/7/2/by-dev-dml_0_7v0/sst/42.sst", pkindex.SSTKey("files/pk_index/7/2/by-dev-dml_0_7v0/sst", 42))
+	assert.Equal(t, "files/pk_index/7/2/by-dev-dml_0_7v0/manifest/3-abc.pb", pkindex.ManifestBodyKey(pkindex.ManifestDir("files", 7, testIndexID, "by-dev-dml_0_7v0"), 3, "abc"))
 }
 
 func TestParsePointerKey(t *testing.T) {
-	coll, vch, ok := ParsePointerKey("pkindex-meta/manifest/7/by-dev-dml_0_7v0")
+	coll, indexID, vch, ok := ParsePointerKey("pkindex-meta/manifest/7/2/by-dev-dml_0_7v0")
 	assert.True(t, ok)
 	assert.EqualValues(t, 7, coll)
+	assert.EqualValues(t, testIndexID, indexID)
 	assert.Equal(t, "by-dev-dml_0_7v0", vch)
 	for _, bad := range []string{
-		"pkindex-meta/manifest/x/v",
-		"pkindex-meta/manifest/7/a/b",
+		"pkindex-meta/manifest/x/2/v",
+		"pkindex-meta/manifest/7/x/v",
+		"pkindex-meta/manifest/7/2/a/b",
+		"pkindex-meta/manifest/7/2/",
+		"pkindex-meta/manifest/7/2",
 		"pkindex-meta/manifest/7/",
 		"pkindex-meta/manifest/7",
 	} {
-		_, _, ok = ParsePointerKey(bad)
+		_, _, _, ok = ParsePointerKey(bad)
 		assert.False(t, ok, bad)
 	}
 }
@@ -1094,7 +1101,7 @@ func TestParseSSTKey(t *testing.T) {
 }
 
 func TestParseManifestBodyKey(t *testing.T) {
-	dir := pkindex.ManifestDir("files", 7, "v")
+	dir := pkindex.ManifestDir("files", 7, testIndexID, "v")
 	v, ok := pkindex.ParseManifestBodyKey(dir, dir+"/12-abc.pb")
 	assert.True(t, ok)
 	assert.EqualValues(t, 12, v)
@@ -1164,11 +1171,11 @@ func TestAdvanceMaxReclaimedSSTID(t *testing.T) {
 	m, p, _ := assigned(t, 1)
 	_, err := m.CommitFlush(ctx, flush(1, 10, 3))
 	require.NoError(t, err)
-	key := PointerKey(1, vch)
+	key := PointerKey(1, testIndexID, vch)
 	read, _, err := p.Load(ctx, key)
 	require.NoError(t, err)
 
-	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, read, 7))
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, read, 7))
 	raised, _, err := p.Load(ctx, key)
 	require.NoError(t, err)
 	ptr, err := decodePointer(key, raised)
@@ -1193,7 +1200,7 @@ func TestAdvanceMaxReclaimedSSTID(t *testing.T) {
 	assert.EqualValues(t, 7, ptr.GetMaxReclaimedSstId())
 
 	// the pointer changed since the read: the raise fails and writes nothing
-	err = m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, raised, 9)
+	err = m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, raised, 9)
 	assert.True(t, errors.Is(err, pkindex.ErrUnavailable), "%v", err)
 	after, _, err := p.Load(ctx, key)
 	require.NoError(t, err)
@@ -1201,7 +1208,7 @@ func TestAdvanceMaxReclaimedSSTID(t *testing.T) {
 
 	// a value at or below the stored one writes nothing, even on a stale read
 	p.WriteErr = errors.New("must not write")
-	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, raised, 7))
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, raised, 7))
 	p.WriteErr = nil
 }
 
@@ -1211,19 +1218,19 @@ func TestAdvanceAndFlushOnTwoManagers(t *testing.T) {
 	_, err := gcMgr.CommitFlush(ctx, flush(1, 10))
 	require.NoError(t, err)
 	other := New(p, s, testRoot)
-	key := PointerKey(1, vch)
+	key := PointerKey(1, testIndexID, vch)
 	read, _, err := p.Load(ctx, key)
 	require.NoError(t, err)
 
 	// a flush on the other manager wins first: the raise fails
 	_, err = other.CommitFlush(ctx, flush(1, 20, 7))
 	require.NoError(t, err)
-	assert.Error(t, gcMgr.AdvanceMaxReclaimedSSTID(ctx, 1, vch, read, 7))
+	assert.Error(t, gcMgr.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, read, 7))
 
 	// the raise wins first: the flush on the other manager is rejected
 	read, _, err = p.Load(ctx, key)
 	require.NoError(t, err)
-	require.NoError(t, gcMgr.AdvanceMaxReclaimedSSTID(ctx, 1, vch, read, 8))
+	require.NoError(t, gcMgr.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, read, 8))
 	_, err = other.CommitFlush(ctx, flush(1, 30, 8))
 	assert.True(t, errors.Is(err, pkindex.ErrUnavailable), "stale cache: %v", err)
 	_, err = other.CommitFlush(ctx, flush(1, 30, 8))
@@ -1318,6 +1325,13 @@ func TestApplyFlushClearsRunID(t *testing.T) {
 type recordingObserver struct {
 	mu       sync.Mutex
 	versions []int64
+	dropped  []Target
+}
+
+func (o *recordingObserver) ManifestDropped(_ context.Context, target Target) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.dropped = append(o.dropped, target)
 }
 
 func (o *recordingObserver) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
@@ -1340,10 +1354,10 @@ func TestManagerObserverAndCurrent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2, 2}, obs.versions)
 
-	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	cur, err := m.Current(ctx, Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cur.GetVersion())
-	none, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch + "x"}, 0)
+	none, err := m.Current(ctx, Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch + "x"}, 0)
 	require.NoError(t, err)
 	require.Nil(t, none)
 }
@@ -1356,7 +1370,7 @@ func TestCurrentRefreshesObservedVersionAndRetriesReadFailure(t *testing.T) {
 	other := New(meta, store, testRoot)
 	newer, err := other.CommitFlush(ctx, flush(1, 20, 2))
 	require.NoError(t, err)
-	target := Target{CollectionID: 1, VChannel: vch}
+	target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
 	// A matching observed version uses the cache even if storage is down.
 	store.ReadErr = errors.New("temporarily unavailable")
 	cur, err := m.Current(ctx, target, first.GetVersion())
@@ -1411,15 +1425,15 @@ func TestStaleEditForgetsCache(t *testing.T) {
 	_, err = other.CommitFlush(ctx, flush(1, 20, 3))
 	require.NoError(t, err)
 
-	cached, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	cached, err := m.Current(ctx, Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, cached.GetVersion())
 
 	// the compaction plans SST 3, which the cached manifest does not hold
-	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{3, 2}, Outputs: runOut(7, 11)})
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{3, 2}, Outputs: runOut(7, 11)})
 	require.True(t, errors.Is(err, ErrStaleEdit))
 
-	cur, err := m.Current(ctx, Target{CollectionID: 1, VChannel: vch}, 0)
+	cur, err := m.Current(ctx, Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cur.GetVersion())
 	assert.ElementsMatch(t, []int64{1, 2, 3}, sstIDs(cur))
@@ -1430,11 +1444,11 @@ func TestCompactionPreservesReclaimedSSTID(t *testing.T) {
 	m, meta, _ := assigned(t, 1)
 	_, err := m.CommitFlush(ctx, flush(1, 10, 3))
 	require.NoError(t, err)
-	key := PointerKey(1, vch)
+	key := PointerKey(1, testIndexID, vch)
 	pointer, _, err := meta.Load(ctx, key)
 	require.NoError(t, err)
-	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 7))
-	_, err = m.CommitCompaction(ctx, 1, vch, Compaction{Inputs: []int64{3}, Outputs: []*pkindexpb.SSTRef{sstRef(9, 11, "a", "z")}})
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, pointer, 7))
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{Inputs: []int64{3}, Outputs: []*pkindexpb.SSTRef{sstRef(9, 11, "a", "z")}})
 	require.NoError(t, err)
 	pointer, _, err = meta.Load(ctx, key)
 	require.NoError(t, err)
@@ -1450,19 +1464,444 @@ func TestCompactionRejectsReclaimedOutputs(t *testing.T) {
 	m, meta, _ := assigned(t, 1)
 	_, err := m.CommitFlush(ctx, flush(1, 10, 3))
 	require.NoError(t, err)
-	key := PointerKey(1, vch)
+	key := PointerKey(1, testIndexID, vch)
 	pointer, _, err := meta.Load(ctx, key)
 	require.NoError(t, err)
-	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 7))
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, pointer, 7))
 	edit := Compaction{Inputs: []int64{3}, Outputs: []*pkindexpb.SSTRef{sstRef(6, 11, "a", "z")}}
-	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, edit)
 	require.ErrorIs(t, err, ErrSSTReclaimed)
 	edit.Outputs[0].Id = 8
-	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, edit)
 	require.NoError(t, err)
 	pointer, _, err = meta.Load(ctx, key)
 	require.NoError(t, err)
-	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, vch, pointer, 9))
-	_, err = m.CommitCompaction(ctx, 1, vch, edit)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, pointer, 9))
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, edit)
 	require.NoError(t, err, "an applied retry is safe even below the watermark")
+}
+
+func TestCommitFlushResetTimeTick(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := assigned(t, 1)
+
+	first, err := m.CommitFlush(ctx, flush(1, 10, 1, 2))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []int64{1, 2}, sstIDs(first))
+
+	// A flush carrying reset_time_tick replaces the table set with only AddSsts,
+	// even when AddSsts is empty.
+	resetReq := flush(1, 20)
+	resetReq.ResetTimeTick = 15
+	afterReset, err := m.CommitFlush(ctx, resetReq)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, afterReset.GetVersion())
+	assert.EqualValues(t, 20, afterReset.GetCheckpointTimeTick())
+	assert.Empty(t, afterReset.GetSsts())
+
+	// Retry of the same reset flush returns the committed manifest.
+	retried, err := m.CommitFlush(ctx, resetReq)
+	require.NoError(t, err)
+	assert.True(t, proto.Equal(afterReset, retried))
+
+	// Reset with new SSTs replaces previous tables and keeps only the new ones.
+	resetWithSSTs := flush(1, 30, 5)
+	resetWithSSTs.ResetTimeTick = 25
+	replaced, err := m.CommitFlush(ctx, resetWithSSTs)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, replaced.GetVersion())
+	assert.Equal(t, []int64{5}, sstIDs(replaced))
+}
+
+func TestDropIndexNotifiesObserver(t *testing.T) {
+	ctx := context.Background()
+	m, meta, _ := assigned(t, 1)
+	obs := &recordingObserver{}
+	m.SetObserver(obs)
+
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1))
+	require.NoError(t, err)
+
+	require.NoError(t, m.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	_, ok, err := meta.Load(ctx, PointerKey(1, testIndexID, vch))
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	cur, err := m.Current(ctx, Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}, 0)
+	require.NoError(t, err)
+	assert.Nil(t, cur)
+
+	assert.Equal(t, []Target{{CollectionID: 1, IndexID: testIndexID, VChannel: vch}}, obs.dropped)
+}
+
+func TestLoadPointersCached(t *testing.T) {
+	ctx := context.Background()
+	m, meta, store := assigned(t, 1)
+	target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+
+	// CommitFlush populates the pointer cache so LoadPointersCached makes 0 MultiLoad calls.
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1, 2))
+	require.NoError(t, err)
+	res := m.LoadPointersCached(ctx, []Target{target})
+	require.Len(t, res, 1)
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// CommitCompaction updates the pointer cache in place (still 0 MultiLoad calls).
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{
+		Inputs:  []int64{1, 2},
+		Outputs: []*pkindexpb.SSTRef{sstRef(10, 100, "a", "z")},
+	})
+	require.NoError(t, err)
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// AdvanceMaxReclaimedSSTID updates the cached pointer too.
+	rawPtr, found, err := meta.Load(ctx, PointerKey(1, testIndexID, vch))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, rawPtr, 5))
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 5, res[0].Pointer.GetMaxReclaimedSstId())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// Strong LoadPointers always bypasses the cache and calls MultiLoad.
+	strong := m.LoadPointers(ctx, []Target{target})
+	require.NoError(t, strong[0].Err)
+	assert.EqualValues(t, 2, strong[0].Pointer.GetVersion())
+	assert.Equal(t, 1, meta.MultiLoadCalls)
+
+	// Fresh Manager (e.g. after DataCoord restart): first LoadPointersCached misses
+	// once and warms the cache; second call hits cache with 0 extra MultiLoad calls.
+	restarted := New(meta, store, "files")
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	// DropIndex evicts the pointer cache; next cached lookup reloads and sees nil.
+	require.NoError(t, restarted.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+	assert.Equal(t, 3, meta.MultiLoadCalls)
+
+	// Concurrent DropIndex completing after MultiLoad read the pre-drop pointer
+	// must not resurrect the dropped pointer in the cache (dropEpoch guard).
+	m2 := New(meta, store, "files")
+	_, err = m2.CommitFlush(ctx, flush(1, 20, 20))
+	require.NoError(t, err)
+	cold := New(meta, store, "files")
+	meta.AfterMultiLoad = func() {
+		// DropIndex runs after MultiLoad already read the pre-drop pointer,
+		// before LoadPointersCached refills cold.pointers.
+		require.NoError(t, cold.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	}
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer, "in-flight read saw the pre-drop pointer")
+	// Cache must remain empty (dropEpoch prevented refilling stale entry).
+	cold.mu.Lock()
+	_, exists := cold.pointers[PointerKey(1, testIndexID, vch)]
+	cold.mu.Unlock()
+	assert.False(t, exists)
+	// Next cached lookup reloads from meta and observes nil.
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+
+	// Cold-start failover overlap:
+	// 1. Current(observedVersion) evicts stale m.pointers[key] even when
+	//    m.manifests[key] is nil and store.Read fails transiently.
+	// 2. load clears ghost m.pointers[key] when meta.Load observes !found.
+	m3 := New(meta, store, "files")
+	_, err = m3.CommitFlush(ctx, flush(1, 30, 30))
+	require.NoError(t, err)
+	standby := New(meta, store, "files")
+	// Warm standby.pointers[key] via LoadPointersCached while standby.manifests[key] stays nil.
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	// Another coordinator advances the manifest to v2, then store.Read fails transiently.
+	_, err = m3.CommitFlush(ctx, flush(1, 40, 40))
+	require.NoError(t, err)
+	store.ReadErr = errors.New("transient object store read error")
+	_, err = standby.Current(ctx, target, 2)
+	require.Error(t, err)
+	standby.mu.Lock()
+	_, stillCached := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, stillCached, "Current(observedVersion) must evict stale pointer cache even when manifests map is empty")
+
+	// Re-warm standby.pointers[key], then drop via m3 (simulating outgoing coordinator drop).
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	require.NoError(t, m3.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	cur, err := standby.Current(ctx, target, 0)
+	require.NoError(t, err)
+	assert.Nil(t, cur)
+	standby.mu.Lock()
+	_, ghostExists := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, ghostExists, "load(!found) must evict ghost entry from pointer cache")
+}
+
+func TestLoadPointersCachedTTL(t *testing.T) {
+	t.Run("failover overlap converges after TTL expiry", func(t *testing.T) {
+		ctx := context.Background()
+		a, meta, store := assigned(t, 1)
+		b := New(meta, store, testRoot)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+
+		// A commits V1; B caches V1 via LoadPointersCached.
+		v1, err := a.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, v1.GetVersion())
+
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// A commits V2 during failover overlap while B still holds cached V1.
+		v2, err := a.CommitFlush(ctx, flush(1, 20, 2))
+		require.NoError(t, err)
+		require.EqualValues(t, 2, v2.GetVersion())
+
+		// Before minimum jittered TTL (0.8 * pointerCacheTTL), B still serves V1 from cache.
+		now = now.Add(pointerCacheTTL*4/5 - time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Advance B's clock past maximum jittered TTL (1.2 * pointerCacheTTL).
+		// B converges to V2 automatically without calling b.Current.
+		now = now.Add(pointerCacheTTL*2/5 + 2*time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+
+		// Subsequent call hits the refreshed cache (0 extra MultiLoad calls).
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+	})
+
+	t.Run("unchanged quiet vchannel renews TTL after expiry", func(t *testing.T) {
+		ctx := context.Background()
+		m, meta, _ := assigned(t, 1)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		m.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		_, err := m.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		assert.Equal(t, 0, meta.MultiLoadCalls)
+
+		m.mu.Lock()
+		initialExpiry := m.pointers[key].expiresAt
+		m.mu.Unlock()
+		assert.False(t, initialExpiry.Before(now.Add(pointerCacheTTL*4/5)))
+		assert.True(t, initialExpiry.Before(now.Add(pointerCacheTTL*6/5)))
+
+		// Advance past 1.2 * pointerCacheTTL: entry expires, reloads once via MultiLoad and renews expiresAt.
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		res := m.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		m.mu.Lock()
+		renewedExpiry := m.pointers[key].expiresAt
+		m.mu.Unlock()
+		assert.True(t, renewedExpiry.After(initialExpiry))
+		assert.False(t, renewedExpiry.Before(now.Add(pointerCacheTTL*4/5)))
+		assert.True(t, renewedExpiry.Before(now.Add(pointerCacheTTL*6/5)))
+
+		// Next call hits the renewed cache entry with 0 extra MultiLoad calls.
+		res = m.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+	})
+
+	t.Run("outgoing coordinator drop evicts ghost entry after TTL expiry", func(t *testing.T) {
+		ctx := context.Background()
+		a, meta, store := assigned(t, 1)
+		b := New(meta, store, testRoot)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		_, err := a.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Outgoing coordinator A drops the index during failover overlap.
+		require.NoError(t, a.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		// After TTL expires, B's LoadPointersCached returns nil and evicts the ghost entry.
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer)
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+
+		b.mu.Lock()
+		_, exists := b.pointers[key]
+		b.mu.Unlock()
+		assert.False(t, exists, "expired ghost entry must be evicted when etcd reports !found")
+	})
+
+	t.Run("concurrent CommitFlush during AfterMultiLoad after TTL expiry is not regressed or evicted", func(t *testing.T) {
+		ctx := context.Background()
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		// Sub-case 1: MultiLoad reads expired V1 while B concurrently commits V2.
+		// Refill must not regress B.pointers[key] from V2 back to V1.
+		b, meta, _ := assigned(t, 1)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		_, err := b.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		meta.AfterMultiLoad = func() {
+			_, err := b.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+		}
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion(), "in-flight MultiLoad saw V1")
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Cache must hold V2 (not regressed to V1), and next call hits cache.
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Sub-case 2: MultiLoad observes !found for an expired entry while B concurrently
+		// commits a fresh manifest (or refills a newly created manifest without bumping dropEpoch).
+		// Refill must not evict the fresh write from B.pointers[key].
+		a2, meta2, store2 := assigned(t, 1)
+		b2 := New(meta2, store2, testRoot)
+		now2 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b2.now = func() time.Time { return now2 }
+
+		_, err = a2.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		require.NoError(t, a2.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		now2 = now2.Add(pointerCacheTTL*6/5 + time.Second)
+		meta2.AfterMultiLoad = func() {
+			_, err := b2.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+		}
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer, "in-flight MultiLoad observed !found before CommitFlush")
+		assert.Equal(t, 2, meta2.MultiLoadCalls)
+
+		b2.mu.Lock()
+		cached, exists := b2.pointers[key]
+		b2.mu.Unlock()
+		require.True(t, exists, "fresh CommitFlush must not be evicted by in-flight !found MultiLoad")
+		assert.EqualValues(t, 1, cached.ptr.GetVersion())
+
+		// Next call hits cache (0 extra MultiLoad calls).
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta2.MultiLoadCalls)
+
+		// Sub-case 3: Same-dropEpoch guard — MultiLoad observes !found for an expired entry,
+		// while another refill populates a fresh pointer without bumping dropEpoch.
+		// The !lookupNow.Before(cur.expiresAt) guard prevents evicting the fresher entry.
+		a3, meta3, store3 := assigned(t, 1)
+		b3 := New(meta3, store3, testRoot)
+		now3 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b3.now = func() time.Time { return now3 }
+
+		_, err = a3.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		oldBodyKey := res[0].Pointer.GetBodyKey()
+		require.NoError(t, a3.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		now3 = now3.Add(pointerCacheTTL*6/5 + time.Second)
+		meta3.AfterMultiLoad = func() {
+			_, err := a3.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+			// Concurrent LoadPointersCached reloads the new pointer into b3.pointers
+			// with a fresh expiresAt > lookupNow, keeping b3.dropEpoch unchanged.
+			refilled := b3.LoadPointersCached(ctx, []Target{target})
+			require.NoError(t, refilled[0].Err)
+			require.NotNil(t, refilled[0].Pointer)
+		}
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer)
+		assert.Equal(t, 3, meta3.MultiLoadCalls)
+
+		b3.mu.Lock()
+		cached3, exists3 := b3.pointers[key]
+		b3.mu.Unlock()
+		require.True(t, exists3, "freshly refilled entry must not be evicted by stale !found MultiLoad")
+		assert.EqualValues(t, 1, cached3.ptr.GetVersion())
+		assert.NotEqual(t, oldBodyKey, cached3.ptr.GetBodyKey())
+
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 3, meta3.MultiLoadCalls)
+	})
 }

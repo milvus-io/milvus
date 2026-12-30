@@ -68,7 +68,11 @@ func TestRetrieveUnitComputedBytes(t *testing.T) {
 		require.NoError(t, err)
 	}
 	threshold := queryChunkBytes(t, result, 2) - 1
-	chunks, err := SplitRetrieveResult(result, threshold)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, threshold, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	require.Equal(t, []int64{1, 2}, queryTestIDs(chunks[0]))

@@ -43,6 +43,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities = 2);
 
+// For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
+// Callers serialize resizes and handle disabling the pool separately.
+void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count);
+
 // Requires an executor returned by MakeLoadPriorityExecutor; default queues ignore weights.
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,

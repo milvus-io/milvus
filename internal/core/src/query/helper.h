@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #pragma once
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 
 namespace milvus::query {
 namespace dataset {
@@ -27,7 +27,7 @@ struct RawDataset {
     const size_t* raw_data_offsets = nullptr;
 };
 struct SearchDataset {
-    knowhere::MetricType metric_type;
+    milvus::MetricType metric_type;
     int64_t num_queries;
     int64_t topk;
     int64_t round_decimal;

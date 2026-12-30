@@ -155,7 +155,7 @@ func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
 		_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}})
 		require.NoError(t, err)
 		segments := []dataview.LoadableSegment{{SegmentID: 10, PartitionID: 2, VChannel: "p_1v0", RowNum: 100}}
-		mockey.Mock((*meta.Meta).LoadableProjection).To(func(_ *meta.Meta, _ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+		projection := mockey.Mock((*meta.Meta).LoadableProjection).To(func(_ *meta.Meta, _ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
 			return segments, nil
 		}).Build()
 		s := &Server{dataViewManager: manager, meta: &meta.Meta{}}
@@ -165,6 +165,20 @@ func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
 		mockey.Mock((*meta.Meta).GetCollection).Return(coll).Build()
 		_, err = source.Refresh(ctx, 1)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		coll.State = etcdpb.CollectionState_CollectionRestoring
+		_, err = source.Refresh(ctx, 1)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		for _, state := range []etcdpb.CollectionState{etcdpb.CollectionState_CollectionRestoreFailed, etcdpb.CollectionState_CollectionDropping, etcdpb.CollectionState_CollectionDropped} {
+			coll.State = state
+			initial, err := source.Refresh(ctx, 1)
+			require.NoError(t, err)
+			require.NotNil(t, initial)
+			require.EqualValues(t, 1, initial.Version().GetStreamingVersion())
+			require.Zero(t, initial.Version().GetCompactVersion())
+			require.Empty(t, initial.DataView().GetShards()[0].GetPartitions())
+			initial.Deref()
+		}
+		require.Zero(t, projection.Times(), "a failed restore must not publish partial segments while acknowledging a barrier")
 		coll.State = etcdpb.CollectionState_CollectionCreated
 		pin, err := source.Refresh(ctx, 1)
 		require.NoError(t, err)

@@ -19,7 +19,7 @@
 #include "common/QueryResult.h"
 #include "common/Tracer.h"
 #include "common/TypeTraits.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/dataset.h"
 #include "query/PlanImpl.h"
 
@@ -48,6 +48,8 @@ class ReduceHelper {
           op_ctx_(op_ctx) {
         Initialize();
     }
+
+    virtual ~ReduceHelper() = default;
 
     // PreReduce prepares per-segment SearchResults for the Go-based reduce
     // pipeline: filter invalid rows, optionally apply Global Refine

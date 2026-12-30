@@ -285,15 +285,15 @@ func TestExplicitFlushRequestsAHandoverOnceLastObservedReachesIt(t *testing.T) {
 // place: it would not move LastAcked.
 func TestTailTriggerWaitsForTheHolderInBackoff(t *testing.T) {
 	env := newTestEnv(t, syncScheduler{})
-	ch := env.channel(0)
-	a := env.add(ch, "va")
-	b := env.add(ch, "vb")
 	env.setParams(func(p *Params) {
 		p.ActiveBytes = math.MaxUint64
 		p.TailBytes = 100
 		p.BackoffBase = time.Hour
 		p.MaxBackoff = 2 * time.Hour
 	})
+	ch := env.channel(0)
+	a := env.add(ch, "va")
+	b := env.add(ch, "vb")
 	// a fails its handover and goes into backoff with the oldest commit
 	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, a, 1, 1)
@@ -485,7 +485,7 @@ func TestDriverClearsATaskThatNeverRan(t *testing.T) {
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
-	assert.True(t, idx.schedule.running.Load())
+	assert.True(t, idx.schedule.isRunning())
 	// the next step sees the finished handle and picks the Index again
 	assert.Equal(t, []*Index{idx}, picks(ch, farFuture))
 }
