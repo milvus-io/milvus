@@ -180,7 +180,8 @@ func (m *YamlMarshaller) writeYamlRecursive(data []DocContent, level int) {
 
 func (m *YamlMarshaller) writeContent(key, value, comment string, level int) {
 	trimmed := strings.TrimSpace(value)
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+	if (strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) ||
+		(strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) {
 		value = strconv.Quote(value)
 	}
 	if strings.Contains(comment, "\n") {

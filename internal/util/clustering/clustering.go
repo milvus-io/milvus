@@ -53,36 +53,64 @@ func SerializeFloatVector(fv []float32) []byte {
 }
 
 func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	if collectionSchema == nil {
+		return nil
+	}
 	var clusteringKeyField *schemapb.FieldSchema
 	var partitionKeyField *schemapb.FieldSchema
-	vectorFields := make([]*schemapb.FieldSchema, 0)
+	var denseVectorFields []*schemapb.FieldSchema
+	totalVectorFields := 0
 	for _, field := range collectionSchema.GetFields() {
-		if field.IsClusteringKey {
+		if field.IsClusteringKey && clusteringKeyField == nil {
 			clusteringKeyField = field
 		}
-		if field.IsPartitionKey {
+		if field.IsPartitionKey && partitionKeyField == nil {
 			partitionKeyField = field
 		}
-		// todo support other vector type
-		// if typeutil.IsVectorType(field.GetDataType()) {
-		if field.DataType == schemapb.DataType_FloatVector {
-			vectorFields = append(vectorFields, field)
+		if typeutil.IsVectorType(field.GetDataType()) {
+			totalVectorFields++
+			if typeutil.IsDenseFloatVectorType(field.GetDataType()) {
+				denseVectorFields = append(denseVectorFields, field)
+			}
 		}
 	}
-	// in some server mode, we regard partition key field or vector field as clustering key by default.
-	// here is the priority: clusteringKey > partitionKey > vector field(only single vector)
+	// Priority: explicit clusteringKey > partitionKey (when UsePartitionKeyAsClusteringKey) > single dense float vector (when UseVectorAsClusteringKey).
 	if clusteringKeyField != nil {
-		if typeutil.IsVectorType(clusteringKeyField.GetDataType()) &&
-			!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
+		if !typeutil.IsClusteringKeyType(clusteringKeyField.GetDataType()) {
 			return nil
 		}
 		return clusteringKeyField
-	} else if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil {
+	}
+	if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil &&
+		typeutil.IsClusteringKeyType(partitionKeyField.GetDataType()) {
 		return partitionKeyField
-	} else if paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() &&
-		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
-		len(vectorFields) == 1 {
-		return vectorFields[0]
+	}
+	if paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
+		totalVectorFields == 1 && len(denseVectorFields) == 1 {
+		return denseVectorFields[0]
 	}
 	return nil
+}
+
+// ResolveExistingClusteringKeyField resolves the clustering key field from schema using
+// the exact same deterministic precedence as GetClusteringKeyField so callers never diverge
+// on schemas containing both a partition key and a single dense float vector.
+func ResolveExistingClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	return GetClusteringKeyField(collectionSchema)
+}
+
+// ResolveExistingClusteringKeyFieldByID resolves an existing clustering key binding from a
+// persisted field ID (e.g. ClusterScope.field_id or MCLV FieldID) when positive, falling back
+// to deterministic schema resolution otherwise.
+func ResolveExistingClusteringKeyFieldByID(collectionSchema *schemapb.CollectionSchema, persistedFieldID int64) *schemapb.FieldSchema {
+	if collectionSchema == nil {
+		return nil
+	}
+	if persistedFieldID > 0 {
+		if f := typeutil.GetField(collectionSchema, persistedFieldID); f != nil && typeutil.IsClusteringKeyType(f.GetDataType()) {
+			return f
+		}
+		return nil
+	}
+	return GetClusteringKeyField(collectionSchema)
 }

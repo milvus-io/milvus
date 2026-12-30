@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -51,6 +52,12 @@ var _ CompactionPolicy = (*ClusteringCompactionPolicy)(nil)
 
 func NewClusteringCompactionPolicy(mt *meta.Meta, compactionTaskMeta *ctask.CompactionTaskMeta, partitionStatsMeta *partitionstats.PartitionStatsMeta, allocator allocator.Allocator, handler meta.Handler) *ClusteringCompactionPolicy {
 	return &ClusteringCompactionPolicy{Meta: mt, CompactionTaskMeta: compactionTaskMeta, partitionStatsMeta: partitionStatsMeta, allocator: allocator, handler: handler}
+}
+
+// isUnsupportedLegacyClusteringDataType excludes clustering key types only supported by the
+// new ClusterIndex pipeline (scalar Bool and vector clustering keys) from legacy PartitionStats clustering.
+func isUnsupportedLegacyClusteringDataType(dt schemapb.DataType) bool {
+	return dt == schemapb.DataType_Bool || clusterutil.IsVectorClusterDataType(dt)
 }
 
 func (policy *ClusteringCompactionPolicy) Enable() bool {
@@ -141,8 +148,8 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, nil
 	}
 	clusteringKeyField := clustering.GetClusteringKeyField(collection.Schema)
-	if clusteringKeyField == nil {
-		log.Info(ctx, "the collection has no clustering key, skip tigger clustering compaction")
+	if clusteringKeyField == nil || isUnsupportedLegacyClusteringDataType(clusteringKeyField.GetDataType()) {
+		log.Info(ctx, "the collection has no legacy scalar clustering key, skip trigger clustering compaction")
 		return nil, 0, nil
 	}
 

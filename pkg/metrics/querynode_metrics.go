@@ -622,6 +622,14 @@ var (
 			Help:      "the number of node which executing stopping balance",
 		}, []string{})
 
+	ClusterQueryHintSegmentsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.QueryNodeRole,
+			Name:      "cluster_query_hint_segments_total",
+			Help:      "total number of sealed vector segments evaluated with cluster search hints by mode",
+		}, []string{"mode"})
+
 	StoppingBalanceChannelNum = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -1034,6 +1042,7 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeTwoStageSearchLatency)
 	registry.MustRegister(QueryNodeTwoStageSearchFallbackCount)
 	registry.MustRegister(QueryNodeGlobalRefineCount)
+	registry.MustRegister(ClusterQueryHintSegmentsTotal)
 	// Pool metrics collector (pull model — collectFn set later via SetPoolCollectFn)
 	registry.MustRegister(&poolMetricsCollector{})
 	// Add cgo metrics

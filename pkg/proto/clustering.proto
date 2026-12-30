@@ -62,6 +62,15 @@ message AnalyzeInfo {
   // Both passes read max(sampled bytes, min_task_memory) / read_batch_count.
   int64 read_batch_count = 18;
   int64 min_task_memory = 19;
+  string metric_type = 20;
+  string cluster_type = 21;
+  map<string, string> cluster_params = 22;
+  // Fraction of input rows sampled for K-Means training (default 0.10).
+  double train_sample_ratio = 23;
+  // Target max rows per group for BuildCompactionPlan.
+  int64 compaction_max_rows = 24;
+  // Maximum normal writable groups allowed during initial grouping (normalCap).
+  int32 max_normal_groups = 25;
 }
 
 message ClusteringCentroidsStats {
@@ -71,4 +80,112 @@ message ClusteringCentroidsStats {
 message ClusteringCentroidIdMappingStats {
   repeated uint32 centroid_id_mapping = 1;
   repeated int64 num_in_centroid = 2;
+}
+
+message ClusterScope {
+  int64 collection_id = 1;
+  int64 partition_id = 2;
+  string channel = 3;
+  int64 field_id = 4;
+}
+
+message ClusterSnapshotRef {
+  ClusterScope scope = 1;
+  int64 version = 2;
+  string path = 3;
+}
+
+// Ordered non-overlapping scalar range owned by one cluster_group_id.
+// Nil lower_bound means (-inf, ...); nil upper_bound means (..., +inf).
+message ScalarGroupRange {
+  int64 group_id = 1;
+  schema.ValueField lower_bound = 2;
+  schema.ValueField upper_bound = 3;
+  bool include_lower = 4;
+  bool include_upper = 5;
+}
+
+message ScalarClusterSpec {
+  repeated ScalarGroupRange ranges = 1;
+}
+
+// Per-group lifecycle, lineage protection, row counts, and migration ratios
+// (active writable <= 384, total groups <= 400).
+message GroupState {
+  int64 group_id = 1;
+  int32 disable_version = 2;
+  repeated int64 from_group_ids = 3;
+  int64 group_total_rows = 4;
+  double cross_group_ratio = 5;
+  double cross_cluster_ratio = 6;
+  bool is_null_group = 7;
+  bool unsplittable_hotkey = 8;
+  int32 total_centroids = 9;
+  int32 disabled_centroids = 10;
+  ScalarGroupRange scalar_range = 11;
+}
+
+message VectorClusterSpec {
+  string metric_type = 1;
+  int64 dim = 2;
+  int32 num_centroids = 3;
+  string centroids_file = 4;
+  int64 centroids_file_size = 5;
+  repeated string head_index_files = 6;
+  int32 head_index_version = 7;
+  map<string, string> head_index_params = 8;
+  // Optional vector Init or Refresh sample of aligned scalar rows, stored as a zstd-compressed
+  // segcore.InsertRecord in this attempt. All three fields are absent or set together.
+  string scalar_sample_file = 9;
+  int64 scalar_sample_file_size = 10;
+  int32 scalar_sample_rows = 11;
+}
+
+// Scope-level cluster snapshot descriptor. Strictly ZERO segment_id references.
+message ClusterStatsSnapshot {
+  uint32 format_version = 1;
+  ClusterScope scope = 2;
+  int64 version = 3;
+  schema.DataType data_type = 4;
+  uint64 analyze_time = 5;
+  int64 analyze_version = 6;
+  repeated GroupState groups = 7;
+  oneof spec {
+    VectorClusterSpec vector = 8;
+    ScalarClusterSpec scalar = 9;
+  }
+}
+
+message SealedDeltaBatchProto {
+  int64 cluster_stats_version = 1;
+  int64 min_inflight_version = 2;
+  repeated int64 delta_log_ids = 3 [packed = true];
+  map<int64, int64> sealed_group_deltas = 4;
+}
+
+message ClusterDeltaLedgerProto {
+  int64 cluster_stats_version = 1;
+  repeated int64 open_delta_log_ids = 2 [packed = true];
+  int64 open_changed_rows = 3;
+  map<int64, int64> open_group_deltas = 4;
+  SealedDeltaBatchProto sealed_batch = 5;
+}
+
+// Sparse Active-Query CSR per-segment vector routing hints.
+// Omitted query slots in [0, nq) are implicitly PRUNED_EMPTY (0 bytes on wire).
+// For listed active query slot i in [0, M):
+//   - cluster_counts[i] == 0: UNCONSTRAINED_FALLBACK (full-segment search)
+//   - cluster_counts[i] > 0 : CLUSTER_LIST of cluster_counts[i] contiguous IDs in cluster_ids
+// Optional topks and search_budgets each have length 0 (default 0-byte mode) or M.
+message VectorSegmentSearchHints {
+  int64 snapshot_version = 1;
+  int64 cluster_group_id = 2;
+  int64 field_id = 3;
+  int64 num_rows = 4;
+  uint32 nq = 5;
+  repeated uint32 query_indices = 6 [packed = true];
+  repeated uint32 cluster_counts = 7 [packed = true];
+  repeated int32 cluster_ids = 8 [packed = true];
+  repeated int32 topks = 9 [packed = true];
+  repeated int32 search_budgets = 10 [packed = true];
 }

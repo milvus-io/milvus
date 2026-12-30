@@ -42,6 +42,7 @@ func TestVectorPruningUsesPartitionCandidatesAndMatchingField(t *testing.T) {
 	req := &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: placeholder(0)}
 	stats[2].SegmentStats[13] = storage.SegmentStats{NumRows: 100, FieldStats: []storage.FieldStats{{FieldID: 101, Type: schemapb.DataType_FloatVector}}}
 	candidates := map[int64][]int64{2: {10, 11, 12, 13}}
+
 	excluded, flags := Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
 	require.Equal(t, map[int64]struct{}{11: {}}, excluded) // unknown 12 and centroid-less 13 retained; stale 99 not budgeted
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), flags)
@@ -56,4 +57,19 @@ func TestVectorPruningUsesPartitionCandidatesAndMatchingField(t *testing.T) {
 	excluded, flags = Exclude(t.Context(), schema, stats, candidates, nil, &internalpb.RetrieveRequest{}, 0.5)
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
+
+	// Historical implicit clustering key collection (IsClusteringKey == false in schema)
+	// must still perform read-only PartitionStats pruning from persisted FieldStats.FieldID.
+	legacySchema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{
+			FieldID:    101,
+			Name:       "vec",
+			DataType:   schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}},
+		}},
+	}
+	legacyReq := &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: placeholder(0)}
+	excluded, flags = Exclude(t.Context(), legacySchema, stats, candidates, legacyReq, nil, 0.5)
+	require.Equal(t, map[int64]struct{}{11: {}}, excluded)
+	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), flags)
 }
