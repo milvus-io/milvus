@@ -387,6 +387,77 @@ func TestWithReportsRechecksMembershipAfterQueueing(t *testing.T) {
 	})
 }
 
+func TestWithReportsWaitsForMemberAddedWhileQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reports bool
+	}{
+		{"ready before deadline", true},
+		{"original deadline expires", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewPublisher(nil)
+				defer p.Close()
+				topology := &streamingpb.WALReplicaTopology{
+					Revision:        1,
+					WriterReplicaId: 1,
+					Members:         []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}},
+				}
+				p.SetMembers(topology, true)
+				key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "p", ReplicaID: 1}}
+				p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
+					Vchannel: key.ShardID.VChannel, ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto(),
+				}}, viewpb.QueryViewState_QueryViewStatePreparing)
+				const ready = viewpb.QueryViewState_QueryViewStateReady
+				report := &streamingpb.WALQueryViewReport{
+					View:       &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()},
+					LocalState: ready,
+				}
+				second, _, err := p.Subscribe(2)
+				require.NoError(t, err)
+				second.Report(report)
+
+				p.commitLock <- struct{}{}
+				deadline := time.Now().Add(5 * time.Second)
+				done := make(chan error, 1)
+				committed := make(chan int64, 1)
+				go func() {
+					done <- p.WithReports(t.Context(), key, ready, deadline, func(snapshot *streamingpb.WALReplicaTopology) error {
+						committed <- snapshot.Revision
+						return nil
+					})
+				}()
+				synctest.Wait()
+				time.Sleep(time.Second) // Time queued for the commit counts against the deadline.
+				next := proto.CloneOf(topology)
+				next.Revision++
+				next.Members = append(next.Members, &streamingpb.WALReplicaPlacement{WalReplicaId: 3})
+				p.SetMembers(next, true)
+				<-p.commitLock
+				synctest.Wait()
+				require.Empty(t, committed)
+				require.Empty(t, done)
+				require.Empty(t, p.commitLock)
+
+				wantCommitTime := deadline
+				if tc.reports {
+					third, _, err := p.Subscribe(3)
+					require.NoError(t, err)
+					synctest.Wait()
+					require.Empty(t, committed)
+					wantCommitTime = time.Now()
+					third.Report(report)
+				}
+				require.NoError(t, <-done)
+				require.Equal(t, wantCommitTime, time.Now())
+				require.Equal(t, next.Revision, <-committed)
+				require.Empty(t, p.commitLock)
+			})
+		})
+	}
+}
+
 func TestPublisherReportDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewPublisher(nil)

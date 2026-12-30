@@ -379,14 +379,8 @@ func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, wa
 		defer timer.Stop()
 		timeout = timer.C
 	}
-	for {
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return io.EOF
-		}
+	checkReportsLocked := func() (lagging []int64, proceed bool) {
 		expired := timeout == nil || !time.Now().Before(deadline)
-		var lagging []int64
 		for id := range p.members {
 			sub := p.subscriptions[id]
 			if sub == nil || !matchesReport(sub.reports[key], want) {
@@ -396,49 +390,62 @@ func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, wa
 				}
 			}
 		}
-		changed := p.reportChanged
 		ready := p.confirmed && len(lagging) == 0
-		proceed := ready || (expired && (commit == nil || p.confirmed))
+		return lagging, ready || (expired && (commit == nil || p.confirmed))
+	}
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return io.EOF
+		}
+		lagging, proceed := checkReportsLocked()
+		changed := p.reportChanged
 		p.mu.Unlock()
-		if proceed {
-			if err := ctx.Err(); err != nil {
-				return err
+		if !proceed {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			case <-timeout:
+				timeout = nil
 			}
-			if len(lagging) > 0 {
-				mlog.RatedWarn(ctx, 1, "WAL replica QueryView sync timed out", mlog.String("view", key.String()), mlog.String("target", want.String()), mlog.Int64s("laggingReplicaIDs", lagging))
-			}
-			if commit == nil {
-				return nil
-			}
+			continue
+		}
+
+		var topology *streamingpb.WALReplicaTopology
+		if commit != nil {
 			select {
 			case p.commitLock <- struct{}{}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			// Membership can change while an earlier transaction is in flight.
+			// A member may have joined or reconnected while this commit queued.
 			p.mu.Lock()
-			topology, confirmed, closed := p.topology, p.confirmed, p.closed
+			if p.closed {
+				p.mu.Unlock()
+				<-p.commitLock
+				return io.EOF
+			}
+			lagging, proceed = checkReportsLocked()
+			topology = p.topology
 			p.mu.Unlock()
-			if !confirmed && !closed {
+			if !proceed {
 				<-p.commitLock
 				continue
 			}
 			defer func() { <-p.commitLock }()
-			if closed {
-				return io.EOF
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return commit(topology)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
-		case <-timeout:
-			timeout = nil
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		if len(lagging) > 0 {
+			mlog.RatedWarn(ctx, 1, "WAL replica QueryView sync timed out", mlog.String("view", key.String()), mlog.String("target", want.String()), mlog.Int64s("laggingReplicaIDs", lagging))
+		}
+		if commit == nil {
+			return nil
+		}
+		return commit(topology)
 	}
 }
 

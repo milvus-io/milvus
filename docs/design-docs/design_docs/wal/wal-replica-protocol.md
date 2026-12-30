@@ -106,6 +106,15 @@ Logical coverage selects the local `ReplicaSnapshot`. Only a scalar barrier
 clips it. A missing baseline or expired RO budget returns `NotPrimary`.
 Shutdown interrupts the wait and caller cancellation is preserved.
 
+Like non-persisted RW TimeTicks, volatile confirmations bypass the WAL's
+exclusive-producer fence. During failover, an old writer that has yet to
+exit can keep advancing `confirmed_time_tick` without persisting any writes.
+Until the RO watch switches terms, `covered(target)` can therefore accept a
+target from the new term before the local scanner reads the corresponding
+writes. Closing this window would require fencing each idle confirmation
+through WAL persistence or a lease check. We accept this window to keep
+idle TimeTicks free of additional WAL writes.
+
 The RO reports local state in `view_report` and sends a separate
 `WALReplicaShardAccessReport` only for nonempty per-shard counts, checked
 once a second. The writer merges counts on its own feedback window.

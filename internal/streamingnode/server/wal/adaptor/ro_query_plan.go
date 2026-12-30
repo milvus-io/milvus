@@ -93,6 +93,8 @@ func (w *roWALAdaptorImpl) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (
 
 // Each source returns its notification under the same lock as its progress.
 // No locks overlap and a change between the two snapshots wakes the next select.
+// Like idle RW TimeTicks, volatile writerConfirmed updates bypass WAL fencing.
+// During failover we rely on the watch switching terms or the old writer closing.
 func (w *roWALAdaptorImpl) waitLogicalCovered(ctx, waitCtx context.Context, target uint64) error {
 	for {
 		if err := ctx.Err(); err != nil {
