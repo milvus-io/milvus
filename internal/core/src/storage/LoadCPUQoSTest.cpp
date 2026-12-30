@@ -34,6 +34,7 @@
 #include <string>
 #include <gtest/gtest.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
+#include "common/OpContext.h"
 #include "storage/LoadScheduling.h"
 #include "storage/ForegroundReadWindow.h"
 #include "storage/EntryStreamUtils.h"
@@ -193,9 +194,22 @@ TEST(LoadCPUQoSTest, Placement) {
         milvus::InitCpuNum(1);
         ASSERT_TRUE(InitLoadCPUQoS("cpu.weight=10"));
         ASSERT_EQ(GetQueryReadWorkerLimit(), 1);
+        // Growing field loaders submit a MIDDLE callback that joins its
+        // read before returning. A bounded wait catches same-pool deadlocks.
+        milvus::OpContext op;
+        op.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        auto coordinator = ThreadPools::GetMiddleLoadExecutor(&op);
+        auto nested = folly::via(coordinator.get(), [id = op.sequence_id] {
+            auto reader =
+                BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent, id);
+            EXPECT_EQ(GetLoadSequence(reader.get()), id);
+            return folly::via(reader.get(), &Membership)
+                .get(std::chrono::seconds(3));
+        });
+        EXPECT_EQ(std::move(nested).get(std::chrono::seconds(5)), parent);
         auto run = []() -> folly::coro::Task<void> {
             auto caller = std::this_thread::get_id();
-            auto read = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
+            auto read = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent, 1);
             auto engine = ResolveLoadExecutor(GetQuerySyncExecutor(),
                                               LoadSchedulingPriority::Urgent);
             auto worker = [] { return std::this_thread::get_id(); };
@@ -420,17 +434,19 @@ TEST(LoadCPUQoSTest, Placement) {
         };
         auto newer = submit(20);
         auto older = submit(10);
-        auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
-        auto read = folly::via(reader.get(), &Membership);
+        // The oldest read was submitted last. It must precede both reloads.
+        auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent, 5);
+        auto read =
+            folly::via(reader.get(), [order] { return order->fetch_add(1); });
         EXPECT_FALSE(read.isReady());
         release_one.set_value();
         first_done = true;
         ASSERT_TRUE(read.wait(std::chrono::seconds(3)).isReady());
-        EXPECT_EQ(std::move(read).get(), parent);
+        EXPECT_EQ(std::move(read).get(), 0);
         ASSERT_TRUE(older.wait(std::chrono::seconds(3)).isReady());
         ASSERT_TRUE(newer.wait(std::chrono::seconds(3)).isReady());
-        EXPECT_EQ(std::move(older).get(), 0);
-        EXPECT_EQ(std::move(newer).get(), 1);
+        EXPECT_EQ(std::move(older).get(), 1);
+        EXPECT_EQ(std::move(newer).get(), 2);
     }
     EXPECT_TRUE(folly::via(urgent.get(), worker_name)
                     .get()
@@ -441,7 +457,8 @@ TEST(LoadCPUQoSTest, Placement) {
     for (auto priority : {HIGH, MIDDLE, LOW}) {
         auto& pool = ThreadPools::GetExecutor(priority);
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
-        auto bound = BindLoadWorker(priority, LoadSchedulingPriority::Urgent);
+        auto bound =
+            BindLoadWorker(priority, LoadSchedulingPriority::Urgent, 12);
         EXPECT_EQ(folly::via(bound.get(), &Membership).get(), parent);
         EXPECT_TRUE(folly::via(bound.get(), worker_name)
                         .get()
@@ -454,7 +471,8 @@ TEST(LoadCPUQoSTest, Placement) {
                                           LoadSchedulingPriority::Urgent);
         EXPECT_TRUE(folly::via(routed.get(), worker_name)
                         .get()
-                        .starts_with("SEGC_QSLOAD_"));
+                        .starts_with(priority == MIDDLE ? "MIDD_SEGC_POOL"
+                                                        : "SEGC_QSLOAD_"));
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
     }
     // Check the worker after the callable returns, when per-task placement

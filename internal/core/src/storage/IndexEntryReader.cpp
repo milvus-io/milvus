@@ -173,7 +173,8 @@ IndexEntryReader::ReadOrderedEntryStream(
     }
 
     size_t concurrency = 0;
-    auto worker = BindLoadWorker(priority_, admission_priority_, &concurrency);
+    auto worker = BindLoadWorker(
+        priority_, admission_priority_, sequence_id_, &concurrency);
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto max_active_tasks =
         std::min(num_slices, std::max<size_t>(1, concurrency));
@@ -370,12 +371,14 @@ IndexEntryReader::OpenAsync(
     int64_t file_size,
     int64_t collection_id,
     std::variant<ThreadPoolPriority, LoadSchedulingPriority> priority,
-    folly::CancellationToken cancellation_token) {
+    folly::CancellationToken cancellation_token,
+    uint64_t sequence_id) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     cancellation_token =
         folly::cancellation_token_merge(cancellation_token, caller_token);
     auto reader = std::unique_ptr<IndexEntryReader>(new IndexEntryReader());
+    reader->sequence_id_ = sequence_id;
     reader->input_ = std::move(input);
     reader->file_size_ = file_size;
     reader->collection_id_ = collection_id;
@@ -397,7 +400,9 @@ IndexEntryReader::OpenAsync(
     }
     auto preparation =
         folly::via(
-            BindLoadWorker(reader->priority_, reader->admission_priority_),
+            BindLoadWorker(reader->priority_,
+                           reader->admission_priority_,
+                           reader->sequence_id_),
             [&] {
                 reader->ValidateMagic();
                 reader->ReadFooterAndDirectory();
@@ -568,12 +573,16 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
 
     if (meta.plaintext_size <= kEntryDownloadRangeSize) {
         auto read =
-            folly::via(BindLoadWorker(priority_, admission_priority_), [&] {
-                ThrowIfCancelled(cancellation_token,
-                                 "IndexEntryReader::ReadPlainEntry");
-                return input_->ReadAt(
-                    result.data.data(), pm.remote_offset, meta.plaintext_size);
-            }).semi();
+            folly::via(
+                BindLoadWorker(priority_, admission_priority_, sequence_id_),
+                [&] {
+                    ThrowIfCancelled(cancellation_token,
+                                     "IndexEntryReader::ReadPlainEntry");
+                    return input_->ReadAt(result.data.data(),
+                                          pm.remote_offset,
+                                          meta.plaintext_size);
+                })
+                .semi();
         const auto n = co_await folly::coro::co_withCancellation(
             folly::CancellationToken{}, std::move(read));
         ThrowIfCancelled(cancellation_token,
@@ -587,7 +596,7 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
     }
 
     ForegroundReadWindow window(admission_priority_);
-    auto worker = BindLoadWorker(priority_, admission_priority_);
+    auto worker = BindLoadWorker(priority_, admission_priority_, sequence_id_);
     uint8_t* dest = result.data.data();
 
     std::vector<folly::SemiFuture<folly::Unit>> futures;
@@ -661,7 +670,7 @@ IndexEntryReader::ReadEncryptedEntry(
     result.data.resize(meta.plaintext_size);
 
     ForegroundReadWindow window(admission_priority_);
-    auto worker = BindLoadWorker(priority_, admission_priority_);
+    auto worker = BindLoadWorker(priority_, admission_priority_, sequence_id_);
     uint8_t* dest = result.data.data();
 
     std::vector<folly::SemiFuture<folly::Unit>> futures;
@@ -1248,7 +1257,8 @@ IndexEntryReader::ReadEntryStreamAtAsync(
     std::vector<folly::SemiFuture<folly::Unit>> futures;
     std::exception_ptr first_error;
     try {
-        auto worker = BindLoadWorker(priority_, admission_priority_);
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
         co_await SubmitEntryStreamDownloadTasks(
             window, worker, meta, state, futures, failure);
     } catch (...) {
@@ -1301,7 +1311,8 @@ IndexEntryReader::ReadEntriesToFilesAsync(
             count += DownloadTaskCount(meta);
         }
         futures.reserve(count);
-        auto worker = BindLoadWorker(priority_, admission_priority_);
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
         for (size_t i = 0; i < name_path_pairs.size() && !window.Failed();
              ++i) {
             co_await SubmitEntryDownloadTasks(
@@ -1398,7 +1409,8 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
             count += StreamDownloadTaskCount(meta);
         }
         futures.reserve(count);
-        auto worker = BindLoadWorker(priority_, admission_priority_);
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
         for (size_t i = 0; i < name_path_pairs.size() && !window.Failed();
              ++i) {
             co_await SubmitEntryStreamDownloadTasks(

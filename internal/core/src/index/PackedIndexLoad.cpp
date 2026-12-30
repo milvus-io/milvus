@@ -38,7 +38,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                          storage::ArtifactStorageNamespace storage_namespace,
                          bool use_async_load,
                          LoadSchedulingPriority runtime_priority,
-                         folly::CancellationToken token) {
+                         folly::CancellationToken token,
+                         uint64_t sequence_id) {
     storage::ThrowIfCancelled(token, "inspect packed index metadata");
     AssertInfo(files.size() == 1 && context.Valid(),
                "Async scalar load requires one V3 file and a valid context");
@@ -60,7 +61,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
             folly::via(
                 storage::BindLoadWorker(
                     milvus::PriorityForLoad(runtime_priority),
-                    runtime_priority),
+                    runtime_priority,
+                    sequence_id),
                 [&] {
                     storage::ThrowIfCancelled(token, "open packed index");
                     auto input =
@@ -83,7 +85,8 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
             sync_size,
             context.fieldDataMeta.collection_id,
             runtime_priority,
-            token);
+            token,
+            sequence_id);
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }
@@ -109,7 +112,8 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
         storage_namespace,
         use_async,
         cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx),
-        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
+        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
+        op_ctx ? op_ctx->sequence_id : 0);
     return use_async
                ? folly::coro::blockingWait(folly::coro::co_withExecutor(
                      storage::ResolveLoadExecutor({}, op_ctx), std::move(task)))

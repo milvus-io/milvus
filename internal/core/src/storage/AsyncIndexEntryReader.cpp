@@ -572,7 +572,8 @@ TryReadContiguous(
     folly::Executor::KeepAlive<> worker;
     if (!async_priority) {
         worker = BindLoadWorker(PriorityForLoad(admission_priority),
-                                admission_priority);
+                                admission_priority,
+                                sequence_id);
     }
     for (size_t i = 0; i < pieces.size();) {
         const auto& first = pieces[i++];

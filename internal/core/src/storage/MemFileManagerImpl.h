@@ -67,7 +67,8 @@ class MemFileManagerImpl : public FileManagerImpl {
     folly::coro::Task<std::map<std::string, std::unique_ptr<DataCodec>>>
     LoadIndexToMemoryAsync(const std::vector<std::string>& remote_files,
                            LoadSchedulingPriority priority,
-                           folly::CancellationToken token = {});
+                           folly::CancellationToken token = {},
+                           uint64_t sequence_id = 0);
 
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);

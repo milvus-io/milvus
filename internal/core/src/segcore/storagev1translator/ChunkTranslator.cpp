@@ -191,8 +191,8 @@ ChunkTranslator::get_cells_async(
     }
     auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
                    .GetRemoteChunkManager();
-    auto worker = storage::BindLoadWorker(PriorityForLoad(runtime_priority),
-                                          runtime_priority);
+    auto worker = storage::BindLoadWorker(
+        PriorityForLoad(runtime_priority), runtime_priority, ctx->sequence_id);
     // Consume in CID order and bound completed but unconverted codecs as
     // well as outstanding reads. Keep the original fan-out for background I/O.
     const auto readers = runtime_priority == LoadSchedulingPriority::Urgent

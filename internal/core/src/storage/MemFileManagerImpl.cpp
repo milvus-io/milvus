@@ -149,7 +149,8 @@ folly::coro::Task<std::map<std::string, std::unique_ptr<DataCodec>>>
 MemFileManagerImpl::LoadIndexToMemoryAsync(
     const std::vector<std::string>& files,
     LoadSchedulingPriority scheduling_priority,
-    folly::CancellationToken token) {
+    folly::CancellationToken token,
+    uint64_t sequence_id) {
     const auto priority = ToIOLoadPriority(scheduling_priority);
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -167,8 +168,8 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         co_return co_await ReadLegacyIndexFileAsync(
             *rcm_, files[index], priority, token);
     };
-    auto worker = BindLoadWorker(PriorityForLoad(scheduling_priority),
-                                 scheduling_priority);
+    auto worker = BindLoadWorker(
+        PriorityForLoad(scheduling_priority), scheduling_priority, sequence_id);
     for (size_t begin = 0; begin < files.size();) {
         const auto count = std::min(parallel_degree, files.size() - begin);
         std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>> futures;

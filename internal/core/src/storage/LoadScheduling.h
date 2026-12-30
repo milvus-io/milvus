@@ -56,6 +56,7 @@ MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
 [[nodiscard]] folly::Executor::KeepAlive<>
 BindLoadWorker(ThreadPoolPriority fallback,
                LoadSchedulingPriority priority,
+               uint64_t sequence_id,
                size_t* concurrency = nullptr);
 
 // For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).

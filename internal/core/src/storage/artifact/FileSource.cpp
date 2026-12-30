@@ -418,6 +418,7 @@ class V1RemoteSource::Impl {
           scheduling_priority(
               cachinglayer::LoadAdmissionController::ResolvePriority(
                   options.op_ctx, LoadSchedulingPriority::High)),
+          sequence_id(options.op_ctx ? options.op_ctx->sequence_id : 0),
           cancellation_token(CancellationToken(options)),
           storage_namespace(storage_namespace),
           layout(layout),
@@ -474,7 +475,8 @@ class V1RemoteSource::Impl {
                 auto codecs = folly::coro::blockingWait(
                     memory_manager->LoadIndexToMemoryAsync({meta->second},
                                                            scheduling_priority,
-                                                           cancellation_token));
+                                                           cancellation_token,
+                                                           sequence_id));
                 CheckCancelled("V1/V2 slice-meta download");
                 auto codec = codecs.find(INDEX_FILE_SLICE_META);
                 if (codec == codecs.end() || codec->second == nullptr) {
@@ -703,7 +705,10 @@ class V1RemoteSource::Impl {
                 } else {
                     auto codecs =
                         co_await memory_manager->LoadIndexToMemoryAsync(
-                            paths, scheduling_priority, cancellation_token);
+                            paths,
+                            scheduling_priority,
+                            cancellation_token,
+                            sequence_id);
                     const auto found = codecs.find(INDEX_FILE_SLICE_META);
                     if (found == codecs.end() || !found->second) {
                         ThrowInfo(FileReadFailed,
@@ -845,7 +850,7 @@ class V1RemoteSource::Impl {
                                                  paths.begin() + begin + count);
             ThrowIfCancelled(token, "V1/V2 artifact download");
             auto codecs = co_await memory_manager->LoadIndexToMemoryAsync(
-                batch, scheduling_priority, token);
+                batch, scheduling_priority, token, sequence_id);
             ThrowIfCancelled(token, "V1/V2 artifact download");
             for (const auto& path : batch) {
                 const auto found = codecs.find(SourceBaseName(path));
@@ -896,7 +901,8 @@ class V1RemoteSource::Impl {
                 if (!worker) {
                     worker =
                         BindLoadWorker(PriorityForLoad(scheduling_priority),
-                                       scheduling_priority);
+                                       scheduling_priority,
+                                       sequence_id);
                 }
                 auto info = co_await folly::coro::co_withCancellation(
                     folly::CancellationToken{},
@@ -991,6 +997,7 @@ class V1RemoteSource::Impl {
     std::vector<std::string> remote_paths;
     std::vector<std::string> normalized_paths;
     LoadSchedulingPriority scheduling_priority;
+    uint64_t sequence_id;
     proto::common::LoadPriority
     IOPriority() const {
         return ToIOLoadPriority(scheduling_priority);
@@ -1006,7 +1013,9 @@ class V1RemoteSource::Impl {
 
 void
 V1RemoteSource::SetLoadContext(LoadSchedulingPriority priority,
-                               folly::CancellationToken token) {
+                               folly::CancellationToken token,
+                               uint64_t sequence_id) {
+    impl_->sequence_id = sequence_id;
     impl_->scheduling_priority = priority;
     impl_->cancellation_token = std::move(token);
 }

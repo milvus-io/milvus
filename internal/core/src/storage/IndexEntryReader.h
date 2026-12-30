@@ -67,7 +67,8 @@ class IndexEntryReader {
               int64_t collection_id = 0,
               std::variant<ThreadPoolPriority, LoadSchedulingPriority>
                   priority = LoadSchedulingPriority::High,
-              folly::CancellationToken token = {});
+              folly::CancellationToken token = {},
+              uint64_t sequence_id = 0);
 
     folly::coro::Task<Entry>
     ReadEntryAsync(const std::string& name);

@@ -288,8 +288,10 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         const auto effective =
             cachinglayer::LoadAdmissionController::ResolvePriority(
                 op_ctx, ToLoadSchedulingPriority(priority));
-        auto worker = storage::BindLoadWorker(
-            milvus::PriorityForLoad(effective), effective);
+        auto worker =
+            storage::BindLoadWorker(milvus::PriorityForLoad(effective),
+                                    effective,
+                                    op_ctx ? op_ctx->sequence_id : 0);
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
@@ -566,7 +568,7 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     // Only the worker pool is limited to two classes.
 
     auto worker = storage::BindLoadWorker(
-        milvus::PriorityForLoad(budget_priority), budget_priority);
+        milvus::PriorityForLoad(budget_priority), budget_priority, sequence_id);
     storage::ForegroundReadWindow window(budget_priority);
     const auto admission_token = window.AdmissionToken(token);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;

@@ -204,7 +204,8 @@ BsonInvertedIndexTranslator::get_cells_async(
             }
         }
         source->SetLoadContext(*load_ctx.ctx.runtime_load_priority,
-                               load_ctx.ctx.cancellation_token);
+                               load_ctx.ctx.cancellation_token,
+                               load_ctx.ctx.sequence_id);
         std::unique_ptr<index::BsonInvertedIndex> index;
         auto create = [&] {
             index = std::make_unique<index::BsonInvertedIndex>(

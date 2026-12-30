@@ -419,7 +419,8 @@ GroupChunkTranslator::get_cells_async(
     // Batch tasks share the contexts, but the translator never retains them.
 
     auto worker = storage::BindLoadWorker(PriorityForLoad(priority),
-                                          *ctx->runtime_load_priority);
+                                          *ctx->runtime_load_priority,
+                                          ctx->sequence_id);
     PreparedParquetFiles prepared_files(insert_files_.size());
     const bool foreground =
         storage::LoadCPUQoSEnabled() &&

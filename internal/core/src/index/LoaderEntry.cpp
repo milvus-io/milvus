@@ -42,7 +42,8 @@ SetSourceContext(OpenedIndexSource& source,
             remote->SetLoadContext(
                 cachinglayer::LoadAdmissionController::ResolvePriority(
                     context, LoadSchedulingPriority::High),
-                std::move(token));
+                std::move(token),
+                context ? context->sequence_id : 0);
         }
     } else {
         auto& packed = std::get<PackedIndexSource>(source);
@@ -128,7 +129,8 @@ OpenIndexSource(const IndexLoadRequest& request,
     auto open =
         folly::via(
             storage::BindLoadWorker(pool_priority,
-                                    *operation.ctx.runtime_load_priority),
+                                    *operation.ctx.runtime_load_priority,
+                                    operation.ctx.sequence_id),
             [&] {
                 storage::ThrowIfCancelled(token, "open packed index");
                 auto input =
@@ -146,7 +148,8 @@ OpenIndexSource(const IndexLoadRequest& request,
         size,
         files.context.fieldDataMeta.collection_id,
         *operation.ctx.runtime_load_priority,
-        token);
+        token,
+        operation.ctx.sequence_id);
 
     co_return OpenedIndexSource{PackedIndexSource{
         std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};

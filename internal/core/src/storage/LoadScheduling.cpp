@@ -599,12 +599,11 @@ class RetryPlacement final : public folly::ThreadPoolExecutor::TaskObserver {
     const LoadWorker role_;
 };
 
-// Identify storage queues without creating any pools or touching the registry
-// lock when rebinding an explicitly supplied executor.
-template <typename Base>
-class BackgroundExecutor final : public Base {
+// Only HIGH and LOW are leaf read queues. MIDDLE coordinators can wait
+// synchronously on those reads and must stay on their own executor.
+class StorageReadExecutor final : public folly::CPUThreadPoolExecutor {
  public:
-    using Base::Base;
+    using folly::CPUThreadPoolExecutor::CPUThreadPoolExecutor;
 };
 
 }  // namespace
@@ -612,13 +611,15 @@ class BackgroundExecutor final : public Base {
 folly::Executor::KeepAlive<>
 BindLoadWorker(ThreadPoolPriority fallback,
                LoadSchedulingPriority priority,
+               uint64_t sequence_id,
                size_t* concurrency) {
     const bool enabled = LoadCPUQoSEnabled();
     if (enabled && priority == LoadSchedulingPriority::Urgent) {
         if (concurrency) {
             *concurrency = GetQueryReadWorkerLimit();
         }
-        return ResolveLoadExecutor(GetQuerySyncExecutor(), priority);
+        return ResolveLoadExecutor(
+            GetQuerySyncExecutor(), priority, sequence_id);
     }
     auto& pool = ThreadPools::GetExecutor(fallback);
     if (concurrency) {
@@ -630,10 +631,9 @@ BindLoadWorker(ThreadPoolPriority fallback,
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
                      std::shared_ptr<folly::ThreadFactory> thread_factory) {
-    auto pool =
-        std::make_unique<BackgroundExecutor<folly::CPUThreadPoolExecutor>>(
-            threads,
-            WithLoadCPUQoS(std::move(thread_factory), LoadWorker::Background));
+    auto pool = std::make_unique<StorageReadExecutor>(
+        threads,
+        WithLoadCPUQoS(std::move(thread_factory), LoadWorker::Background));
     pool->addTaskObserver(
         std::make_unique<RetryPlacement>(LoadWorker::Background));
     return pool;
@@ -660,22 +660,12 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
     }
-    std::unique_ptr<PriorityThreadPoolExecutor> pool;
-    if (role == LoadWorker::Background) {
-        pool = std::make_unique<BackgroundExecutor<PriorityThreadPoolExecutor>>(
-            threads,
-            weights,
-            std::move(thread_factory),
-            use_sequence_queue,
-            default_num_priorities);
-    } else {
-        pool = std::make_unique<PriorityThreadPoolExecutor>(
-            threads,
-            weights,
-            std::move(thread_factory),
-            use_sequence_queue,
-            default_num_priorities);
-    }
+    auto pool =
+        std::make_unique<PriorityThreadPoolExecutor>(threads,
+                                                     weights,
+                                                     std::move(thread_factory),
+                                                     use_sequence_queue,
+                                                     default_num_priorities);
     pool->addTaskObserver(std::make_unique<RetryPlacement>(role));
     return pool;
 }
@@ -732,14 +722,11 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
     }
     executor = SelectAsyncLoadExecutor(
         std::move(executor), load_priority == LoadSchedulingPriority::Urgent);
-    // SelectAsyncLoadExecutor has already redirected ALOAD to QALOAD.
-    // Only explicit HIGH/MIDDLE/LOW destinations need a synchronous substitute.
+    // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
+    // Only redirect the leaf queues. Vector reloads select QSLOAD directly.
     if (load_priority == LoadSchedulingPriority::Urgent &&
         LoadCPUQoSEnabled() &&
-        (dynamic_cast<BackgroundExecutor<folly::CPUThreadPoolExecutor>*>(
-             executor.get()) ||
-         dynamic_cast<BackgroundExecutor<PriorityThreadPoolExecutor>*>(
-             executor.get()))) {
+        dynamic_cast<StorageReadExecutor*>(executor.get())) {
         executor = GetQuerySyncExecutor();
     }
     auto priority = ExecutorPriority(load_priority);
