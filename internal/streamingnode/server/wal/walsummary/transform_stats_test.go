@@ -18,7 +18,9 @@ package walsummary
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,6 +91,10 @@ func TestMaterializationBacklogSurvivesPersistenceAndRestart(t *testing.T) {
 	require.Empty(t, requests)
 	m.requestMaterializationBacklog(context.Background(), now, time.Minute)
 	require.Equal(t, last, requests["v1"])
+	clear(requests)
+	require.NotNil(t, m.seal())
+	m.requestMaterializationBacklog(context.Background(), now, time.Minute)
+	require.Equal(t, last, requests["v1"], "sealing preserves the outstanding backlog")
 	clear(requests)
 	require.NoError(t, persistSummary(ctx, m))
 	require.Empty(t, requests, "upload does not itself request materialization")
@@ -227,4 +233,206 @@ func TestPartialTransformSectionBoundsAndBacklogAge(t *testing.T) {
 	require.Zero(t, requested, "consumed old records must not age the remaining section")
 	m.requestMaterializationBacklog(ctx, now.Add(2*time.Minute), time.Minute)
 	require.Equal(t, recent, requested)
+}
+
+// linearTransformStats is the pre-index scan, deliberately independent of
+// durableTransforms and the sealed chunk range checks.
+func linearTransformStats(m *Manager, vc string, after, through uint64) TransformStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var stats TransformStats
+	add := func(channel string, index *streamingpb.VChannelSummaryTransformIndex) {
+		if channel == vc {
+			stats.add(index, after, min(through, m.readableThrough))
+		}
+	}
+	for _, chunk := range m.manifest.GetChunks() {
+		for _, index := range chunk.GetVchannels() {
+			if index.GetTransform() != nil {
+				add(index.GetVchannel(), index.GetTransform())
+			}
+		}
+	}
+	for _, chunk := range m.pendingSealed {
+		for channel, index := range chunk.Transforms {
+			add(channel, index)
+		}
+	}
+	for channel, index := range m.pendingTransforms {
+		add(channel, index)
+	}
+	return stats
+}
+
+func TestTransformStatsIndexLifecycle(t *testing.T) {
+	ctx := t.Context()
+	m, store := newTransformTestManagerWithStore(t)
+	check := func() {
+		t.Helper()
+		for _, vc := range []string{"v1", "v2", "dropped", "absent"} {
+			for after := uint64(0); after <= 60; after += 3 {
+				for through := after; through <= 65; through += 5 {
+					require.Equal(t, linearTransformStats(m, vc, after, through), m.TransformStats(vc, after, through),
+						"%s (%d,%d]", vc, after, through)
+				}
+			}
+		}
+	}
+
+	var sealed []*SealedChunk
+	for base := uint64(0); base < 60; base += 10 {
+		m.ObserveMessage(ctx, plainSummaryInsert(base+1))
+		m.ObserveMessage(ctx, newTestDeleteMessage(t, "v2", base+2, 1, 1))
+		if base < 30 {
+			m.ObserveMessage(ctx, newTestDeleteMessage(t, "dropped", base+3, 1, 2))
+		}
+		if base%20 == 0 {
+			m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", base+5, 1, 3))
+		}
+		m.ObserveMessage(ctx, newTestDeleteMessage(t, "v2", base+8, 1, 4, 5))
+		observeReadBarrier(m, base+10)
+		check()
+		sealed = append(sealed, m.seal())
+		check()
+	}
+	for _, i := range []int{2, 0, 4, 1, 5, 3} {
+		require.NoError(t, m.writeChunk(ctx, sealed[i]))
+		check()
+	}
+	require.NoError(t, drainSummary(ctx, m))
+	require.Len(t, m.durableTransforms["v2"], 6)
+	require.Len(t, m.durableTransforms["v1"], 3)
+
+	m = newTestManager(t, nextTermStore(store), 0)
+	require.NoError(t, m.Restore(ctx))
+	require.NoError(t, drainSummary(ctx, m))
+	check()
+	require.False(t, m.CanCleanupVChannel("dropped", 30))
+	m.AdvanceGCTimeTick("dropped", 30)
+	m.AdvanceGCTimeTick("v1", 60)
+	m.AdvanceGCTimeTick("v2", 30)
+	m.SetDataViewRetention("dropped", DroppedVChannelTimeTick)
+	m.SetDataViewRetention("v1", 60)
+	m.SetDataViewRetention("v2", 30)
+	require.NoError(t, m.GCOnce(ctx))
+	require.Len(t, m.manifest.Chunks, 3)
+	require.NotContains(t, m.durableTransforms, "dropped")
+	require.False(t, m.CanCleanupVChannel("dropped", 30), "retirement is not published yet")
+	check()
+	require.NoError(t, drainSummary(ctx, m))
+	require.True(t, m.CanCleanupVChannel("dropped", 30))
+	require.False(t, m.CanCleanupVChannel("v2", 60))
+
+	m.AdvanceGCTimeTick("v2", 60)
+	m.SetDataViewRetention("v2", 60)
+	require.NoError(t, gcSummary(ctx, m))
+	require.Empty(t, m.manifest.Chunks)
+	require.Empty(t, m.durableTransforms)
+	require.True(t, m.CanCleanupVChannel("v2", 60))
+	check()
+}
+
+// Two rounds of Deletes per chunk give each VChannel a partial-section
+// boundary and a gap before the next chunk. No payloads are read by stats.
+func newStatsManager(width int) *Manager {
+	manifest := &streamingpb.PChannelSummaryManifest{Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, Term: 1}}
+	for generation := range 128 {
+		base := manifest.Coverage.EndTimeTick
+		end := base + 2*uint64(width)
+		chunk := &streamingpb.PChannelSummaryChunkIndexEntry{
+			Term: 1, Generation: uint64(generation), StartTimeTick: base + 1, EndTimetick: end,
+		}
+		for i := range width {
+			start := base + uint64(i) + 1
+			chunk.Vchannels = append(chunk.Vchannels, &streamingpb.VChannelSummaryChunkIndex{
+				Vchannel: fmt.Sprintf("v%d", i), StartTimetick: start, EndTimetick: start + uint64(width),
+				Transform: &streamingpb.VChannelSummaryTransformIndex{
+					StartTimeTick: start, EndTimeTick: start + uint64(width), TotalSize: 100,
+				},
+			})
+		}
+		manifest.Chunks = append(manifest.Chunks, chunk)
+		manifest.Coverage.Generation = chunk.Generation
+		manifest.Coverage.EndTimeTick = end
+	}
+	m := NewManager(ManagerConfig{})
+	m.installSnapshot(&Snapshot{manifest: manifest})
+	return m
+}
+
+func TestTransformStatsSearchBoundaries(t *testing.T) {
+	m := newStatsManager(64)
+	// v31 has sections [32,96], [160,224], ... in 128-tick chunks.
+	for _, tc := range []struct {
+		after, through uint64
+		want           TransformStats
+	}{
+		{0, 31, TransformStats{}},
+		{31, 96, TransformStats{100, 100, 32, 96}},
+		{32, 95, TransformStats{0, 100, 33, 95}},
+		{96, 159, TransformStats{}},
+		{95, 288, TransformStats{100, 300, 96, 288}},
+		{16351, math.MaxUint64, TransformStats{0, 100, 16352, 16352}},
+		{16352, math.MaxUint64, TransformStats{}},
+		{16384, math.MaxUint64, TransformStats{}},
+		{96, 96, TransformStats{}},
+		{97, 96, TransformStats{}},
+		{math.MaxUint64, math.MaxUint64, TransformStats{}},
+	} {
+		require.Equal(t, tc.want, m.TransformStats("v31", tc.after, tc.through), "(%d,%d]", tc.after, tc.through)
+	}
+}
+
+func BenchmarkTransformStats(b *testing.B) {
+	for _, width := range []int{64, 256} {
+		m := newStatsManager(width)
+		end := m.readableThrough
+		for _, query := range []struct {
+			name  string
+			after uint64
+		}{
+			{"tail", end - 2*uint64(width)}, {"full", 0},
+		} {
+			b.Run(fmt.Sprintf("V%d/%s/indexed", width, query.name), func(b *testing.B) {
+				for b.Loop() {
+					m.TransformStats("v31", query.after, end)
+				}
+			})
+			b.Run(fmt.Sprintf("V%d/%s/linear", width, query.name), func(b *testing.B) {
+				for b.Loop() {
+					linearTransformStats(m, "v31", query.after, end)
+				}
+			})
+		}
+	}
+}
+
+// Each operation includes one ordered writer and a fixed number of reads.
+// Include writer time so a lock that starves observation cannot win on reads alone.
+func BenchmarkTransformStatsConcurrent(b *testing.B) {
+	for _, readers := range []int{1, 4} {
+		b.Run(fmt.Sprintf("readers%d", readers), func(b *testing.B) {
+			m := newStatsManager(64)
+			end := m.readableThrough
+			var wg sync.WaitGroup
+			b.ResetTimer()
+			for i := range readers {
+				vc := fmt.Sprintf("v%d", i)
+				wg.Go(func() {
+					for range b.N {
+						for range 8 {
+							m.TransformStats(vc, end-128, math.MaxUint64)
+						}
+					}
+				})
+			}
+			start := time.Now()
+			for i := range b.N {
+				observeReadBarrier(m, end+uint64(i)+1)
+			}
+			writerTime := time.Since(start)
+			wg.Wait()
+			b.ReportMetric(float64(writerTime.Nanoseconds())/float64(b.N), "ns/write")
+		})
+	}
 }

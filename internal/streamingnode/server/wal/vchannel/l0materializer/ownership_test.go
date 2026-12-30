@@ -2,7 +2,6 @@ package l0materializer
 
 import (
 	"context"
-	"io"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -16,10 +15,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -28,7 +27,7 @@ import (
 
 // Use the real materializer, SyncTask and MetaWriter so a writer swallowing
 // registration failures cannot be hidden by a fake Materialize result.
-func TestWALMaterializerRegistrationErrors(t *testing.T) {
+func TestL0MaterializerRegistrationErrors(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {
 		name    string
@@ -61,15 +60,20 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 			defer save.UnPatch()
 			writer := NewSyncMaterializer(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())), allocator.NewLocalAllocator(1, 10000), syncmgr.BrokerMetaWriter(b, 1, retry.Attempts(1)))
 			updates := 0
-			config := WALConfig{VChannel: "p1_1v0", MaterializeMaxBytes: 1 << 20, Materializer: writer, Runtime: moduleapi.Runtime{Scheduler: scheduler}, OnMaterialized: func(uint64) { updates++ }}
-			m := NewWALMaterializer(config)
+			summary := walsummary.NewManager(walsummary.ManagerConfig{})
+			config := Config{Reader: summary, VChannel: "p1_1v0", MaterializeMaxBytes: 1 << 20, Materializer: writer, Runtime: moduleapi.Runtime{Scheduler: scheduler}, OnMaterialized: func(uint64) { updates++ }}
+			m := New(config)
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 			var roots []message.OwnedImmutableMessage
-			for _, msg := range []message.ImmutableMessage{walDelete(100), walFlush(110), walDelete(120), walFlush(130)} {
+			for _, msg := range []message.ImmutableMessage{walDeleteOn(config.VChannel, 100), walFlush(config.VChannel, 110), walDeleteOn(config.VChannel, 120), walFlush(config.VChannel, 130)} {
 				root := tracker.Track(msg)
 				roots = append(roots, root)
 				h := root.Clone()
-				m.ObserveMessage(context.Background(), h)
+				summary.ObserveMessage(t.Context(), msg)
+				if msg.MessageType() == message.MessageTypeManualFlush {
+					m.RequestFlush(h)
+				}
+				m.ObserveMessage(msg)
 				h.Release()
 			}
 			require.Len(t, tasks, 1)
@@ -93,35 +97,11 @@ func TestWALMaterializerRegistrationErrors(t *testing.T) {
 			for _, root := range roots {
 				root.Release()
 			}
-			require.Equal(t, uint64(110), tracker.CompletedPoint().TimeTick)
+			require.Equal(t, uint64(120), tracker.CompletedPoint().TimeTick)
 			outputErr = nil
 			require.Len(t, tasks, 2)
 			require.NoError(t, tasks[1].Execute(context.Background()))
 			require.Equal(t, uint64(130), tracker.CompletedPoint().TimeTick)
 		})
 	}
-}
-
-func TestWALMaterializerUnreadableEntryPoisonsPendingHandles(t *testing.T) {
-	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
-	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-	var roots []message.OwnedImmutableMessage
-	for _, msg := range []message.ImmutableMessage{walDelete(100), walFlush(110), walDelete(120)} {
-		owner := tracker.Track(msg)
-		roots = append(roots, owner)
-		h := owner.Clone()
-		require.NoError(t, m.ObserveMessage(t.Context(), h))
-		h.Release()
-	}
-	require.Len(t, *tasks, 1)
-	defer mockey.Mock(messageutil.ReadTransformLogEntry).Return(nil, io.ErrUnexpectedEOF).Build().UnPatch()
-	task := (*tasks)[0]
-	require.ErrorIs(t, task.Execute(t.Context()), io.ErrUnexpectedEOF)
-	require.ErrorIs(t, task.Execute(t.Context()), io.ErrUnexpectedEOF)
-	for _, root := range roots {
-		require.True(t, root.IsPoisoned())
-		root.Release()
-	}
-	require.Zero(t, tracker.CompletedPoint().TimeTick)
-	require.Zero(t, m.MaterializedTimeTick())
 }

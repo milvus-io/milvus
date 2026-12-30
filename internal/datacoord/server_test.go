@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/dataview"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	mocks2 "github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -69,6 +70,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
@@ -436,6 +438,84 @@ func TestGetCollectionStatisticsSchemaVersionConsistency(t *testing.T) {
 		assert.NoError(t, err)
 		m := statsMap(resp)
 		assert.Equal(t, "1", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+	})
+
+	// DataView still serving a retired pre-backfill parent (e.g., while compacted
+	// replacement waits for index build) must keep consistent < total until DataView
+	// advances to the backfilled segment.
+	t.Run("DataView fallback parent blocks schema consistency until ready", func(t *testing.T) {
+		collectionID := int64(9008)
+		channel := "by-dev-rootcoord-dml_0_9008v0"
+		svr.meta.AddCollection(&meta.CollectionInfo{
+			ID:            collectionID,
+			Schema:        &schemapb.CollectionSchema{Version: 2},
+			VChannelNames: []string{channel},
+			Partitions:    []int64{10},
+		})
+		parent := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9500, CollectionID: collectionID, PartitionID: 10, InsertChannel: channel,
+			State: commonpb.SegmentState_Dropped, Compacted: true, SchemaVersion: 0,
+		})
+		child := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9501, CollectionID: collectionID, PartitionID: 10, InsertChannel: channel,
+			State: commonpb.SegmentState_Flushed, SchemaVersion: 2, CompactionFrom: []int64{9500},
+		})
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), parent))
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), child))
+
+		dvMgr := dataview.NewManager(svr.meta.Catalog, nil)
+		_, err := dvMgr.OnCreateCollection(svr.ctx, dataview.CreateCollectionDataViewEvent{
+			CollectionID: collectionID, SchemaVersion: 2, VChannels: []string{channel},
+		})
+		assert.NoError(t, err)
+		_, err = dvMgr.RecomputeNow(svr.ctx, collectionID, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return []dataview.LoadableSegment{{SegmentID: 9500, VChannel: channel, PartitionID: 10, SchemaVersion: 0}}, nil
+		})
+		assert.NoError(t, err)
+		prevDV := svr.meta.DataViewManager
+		svr.meta.DataViewManager = dvMgr
+		defer func() { svr.meta.DataViewManager = prevDV }()
+
+		resp, err := svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m := statsMap(resp)
+		assert.Equal(t, "0", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+
+		// Once the backfilled child finishes indexing and enters DataView, the gate reports 1/1.
+		// Dropping partitions with outdated segments must not block consistency.
+		svr.meta.AddCollection(&meta.CollectionInfo{
+			ID:                 collectionID,
+			Schema:             &schemapb.CollectionSchema{Version: 2},
+			VChannelNames:      []string{channel},
+			Partitions:         []int64{10},
+			DroppingPartitions: []int64{11},
+		})
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9502, CollectionID: collectionID, PartitionID: 11, InsertChannel: channel,
+			State: commonpb.SegmentState_Dropped, SchemaVersion: 0,
+		})))
+		_, err = dvMgr.RecomputeNow(svr.ctx, collectionID, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return []dataview.LoadableSegment{
+				{SegmentID: 9501, VChannel: channel, PartitionID: 10, SchemaVersion: 2},
+				{SegmentID: 9502, VChannel: channel, PartitionID: 11, SchemaVersion: 0},
+			}, nil
+		})
+		assert.NoError(t, err)
+		resp, err = svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m = statsMap(resp)
+		assert.Equal(t, "1", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+
+		// DataView.Latest error keeps the gate closed conservatively.
+		latestMock := mockey.Mock(mockey.GetMethod(dvMgr, "Latest")).Return(nil, errors.New("transform frontier not ready")).Build()
+		defer latestMock.UnPatch()
+		resp, err = svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m = statsMap(resp)
+		assert.Equal(t, "0", m[common.SchemaVersionConsistentSegmentsKey])
 		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
 	})
 }

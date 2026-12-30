@@ -31,6 +31,7 @@
 
 #include "test_utils/index_test_utils.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/Json.h"
 #include "common/LoadInfo.h"
 #include "index/IndexTypeAdapter.h"

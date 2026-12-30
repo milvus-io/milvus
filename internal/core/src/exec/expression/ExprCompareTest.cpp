@@ -40,6 +40,7 @@
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"

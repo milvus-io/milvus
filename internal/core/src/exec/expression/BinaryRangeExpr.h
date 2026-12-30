@@ -36,6 +36,7 @@
 #include "common/Json.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/ActiveRows.h"
@@ -297,6 +298,13 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
         EnsureExecPathDetermined();
         return expr_->column_.element_level_ &&
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
+    }
+
+    bool
+    ConsumesBitmapInput() const override {
+        return ScalarDispatchConsumesBitmapInput(
+            expr_->column_.element_level_ ? expr_->column_.element_type_
+                                          : expr_->column_.data_type_);
     }
 
     std::optional<ExprIndexRequirement>

@@ -1076,3 +1076,216 @@ fn summaries_avoid_detail_budgets_but_preserve_failures() {
         Err(Error::ResourceLimit(LimitKind::ResultBytes))
     ));
 }
+
+#[test]
+fn occurrence_offsets_context_and_matching_line_limit() {
+    let mut opts = MatchOptions {
+        only_matching: true,
+        ..Default::default()
+    };
+    for (before, after, limit, expected) in [
+        (0, 0, Some(1), vec![2, 3]),
+        (1, 0, None, vec![0, 2, 3, 5, 7, 8]),
+        (0, 2, Some(1), vec![2, 3, 5, 7, 8]),
+        (1, 1, None, vec![0, 2, 3, 5, 7, 8, 10]),
+    ] {
+        opts.before_context = before;
+        opts.after_context = after;
+        opts.max_count = limit;
+        let r = search(&["a"], opts, &["b\naa\nc\naa\nd\n"]);
+        let lines = &r.texts[0].lines;
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| l.line_start_offset)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for line in lines {
+            if matches!(line.line_number, 2 | 4) {
+                assert!(line.is_match);
+                assert_eq!(&*line.content, "a");
+                assert_eq!(&*line.spans, &[Span { start: 0, end: 1 }]);
+            } else {
+                assert!(!line.is_match && line.content.ends_with('\n') && line.spans.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn occurrence_utf8_expansion_and_omission() {
+    for cap in [0, 3, 4] {
+        let opts = MatchOptions {
+            only_matching: true,
+            max_columns: cap,
+            ..Default::default()
+        };
+        let r = search(&[r"(?-u:.)"], opts, &["🙂"]);
+        assert_eq!(r.texts[0].lines.len(), 4);
+        for (i, line) in (0..4).zip(&r.texts[0].lines) {
+            assert_eq!(line.line_start_offset, 0);
+            if cap == 3 {
+                assert!(line.content.is_empty() && line.spans.is_empty());
+            } else {
+                assert_eq!(&*line.content, "🙂");
+                assert_eq!(
+                    &*line.spans,
+                    &[Span {
+                        start: i,
+                        end: i + 1
+                    }]
+                );
+            }
+        }
+    }
+    let only = MatchOptions {
+        only_matching: true,
+        ..Default::default()
+    };
+    let cross = search(&[r"(?-u:\xA9\xE4)"], only, &["xé中"]);
+    let line = &cross.texts[0].lines[0];
+    assert_eq!(line.line_start_offset, 1);
+    assert_eq!(&*line.content, "é中");
+    assert_eq!(&*line.spans, &[Span { start: 1, end: 3 }]);
+
+    let orphan = Session::new(&plan(&["é"], only))
+        .execute_accounted(&[b"\xC3\xA9\x80"], 1024, ResultOverhead::default())
+        .unwrap();
+    let line = &orphan.texts[0].lines[0];
+    assert_eq!(line.line_start_offset, 0);
+    assert_eq!(&*line.content, "é");
+    assert_eq!(&*line.spans, &[Span { start: 0, end: 2 }]);
+
+    for (pattern, text) in [
+        (r"(?-u:\xE4)", b"\xE4\xB8".as_slice()),
+        (r"(?-u:\xC0)", b"\xC0\x80"),
+    ] {
+        let err = Session::new(&plan(&[pattern], only)).execute_accounted(
+            &[text],
+            1024,
+            ResultOverhead::default(),
+        );
+        assert!(matches!(err, Err(Error::InvalidUtf8 { .. })));
+    }
+}
+
+#[test]
+fn columns_measure_raw_bytes_per_item() {
+    let mut opts = MatchOptions {
+        max_columns: 5,
+        ..Default::default()
+    };
+    for raw in [
+        "12345", "1234\n", "123\r\n", "123456", "12345\n", "1234\r\n",
+    ] {
+        let r = search(&["123"], opts, &[raw]);
+        let line = &r.texts[0].lines[0];
+        assert_eq!(&*line.content, if raw.len() <= 5 { raw } else { "" });
+        assert_eq!(line.spans.is_empty(), raw.len() > 5);
+    }
+    opts.only_matching = true;
+    opts.before_context = 1;
+    let r = search(&["[0-9]+"], opts, &["before\n12345 123456\n"]);
+    assert_eq!(
+        rows(&r.texts[0]),
+        [("", vec![]), ("12345", vec![(0, 5)]), ("", vec![])]
+    );
+    let lines = &r.texts[0].lines;
+    assert!(!lines[0].is_match && lines[2].is_match);
+    assert_eq!(lines[2].line_start_offset, 13);
+
+    opts.before_context = 0;
+    for (cap, expected) in [(5, ""), (6, "12345\r")] {
+        opts.max_columns = cap;
+        let r = search(&[r"12345\r"], opts, &["12345\r\n"]);
+        let line = &r.texts[0].lines[0];
+        assert_eq!(&*line.content, expected);
+        assert_eq!(line.spans.is_empty(), expected.is_empty());
+    }
+}
+
+#[test]
+fn discarded_bytes_skip_validation_and_dense_lines_skip_spans() {
+    let run = |pattern: &str, only_matching, max_columns, text: &[u8]| {
+        let opts = MatchOptions {
+            only_matching,
+            max_columns,
+            ..Default::default()
+        };
+        Session::new(&plan(&[pattern], opts)).execute_accounted(
+            &[text],
+            1024,
+            ResultOverhead::default(),
+        )
+    };
+    assert!(run("a", true, 0, b"\xffa\x80").is_ok());
+    for only in [false, true] {
+        assert!(run(r"(?-u:..)", only, 1, b"a\xff").unwrap().texts[0].matched);
+        assert!(matches!(
+            run(r"(?-u:..)", only, 2, b"a\xff"),
+            Err(Error::InvalidUtf8 { .. })
+        ));
+    }
+    let dense = vec![b'a'; 4096];
+    assert!(run("aa", false, 1, &dense).is_ok());
+    assert!(matches!(
+        run("aa", true, 1, &dense),
+        Err(Error::ResourceLimit(LimitKind::ResultBytes))
+    ));
+}
+
+#[test]
+fn occurrence_counts_and_zero_width_details() {
+    use crate::ResultMode::{Count, Exists};
+    let mut opts = MatchOptions {
+        only_matching: true,
+        ..Default::default()
+    };
+    for pattern in ["", "^", "$"] {
+        let input = ["\né"];
+        let full = search(&[pattern], MatchOptions::default(), &input);
+        let expected: Vec<_> = full.texts[0]
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| l.line_start_offset + s.start))
+            .collect();
+        let r = search(&[pattern], opts, &input);
+        assert!(r.texts[0].matched);
+        assert_eq!(
+            r.texts[0]
+                .lines
+                .iter()
+                .map(|l| l.line_start_offset)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for line in &r.texts[0].lines {
+            assert!(line.content.is_empty());
+            assert_eq!(&*line.spans, &[Span { start: 0, end: 0 }]);
+        }
+        let count = search(
+            &[pattern],
+            MatchOptions {
+                result_mode: Count,
+                ..opts
+            },
+            &input,
+        );
+        assert_eq!(count.texts[0].count, expected.len() as u64);
+    }
+    opts.max_columns = 1;
+    for (mode, limit, count, complete) in [
+        (Count, None, 3, true),
+        (Count, Some(1), 2, false),
+        (Count, Some(2), 3, false),
+        (Exists, None, 1, false),
+    ] {
+        opts.result_mode = mode;
+        opts.max_count = limit;
+        let r = search(&["error"], opts, &["error error\nerror\n"]);
+        let t = &r.texts[0];
+        assert_eq!((t.count, t.complete), (count, complete));
+        assert!(t.matched && t.lines.is_empty());
+    }
+}

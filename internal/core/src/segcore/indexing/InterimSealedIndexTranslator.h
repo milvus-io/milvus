@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/config.h"
 #include "cachinglayer/Translator.h"
 #include "index/vector/KnowhereEngine.h"

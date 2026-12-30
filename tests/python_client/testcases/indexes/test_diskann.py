@@ -64,17 +64,23 @@ class TestDiskannBuildParams(TestMilvusClientV2Base):
             self.load_collection(client, collection_name)
             nq = 2
             search_vectors = cf.gen_vectors(nq, dim=dim, vector_data_type=DataType.FLOAT_VECTOR)
+            # With max_degree=1, each vertex in a native DiskANN Vamana graph has out-degree <= 1,
+            # so beam search from a single medoid follows a chain into a small cycle and cannot
+            # guarantee ct.default_limit (10) hits; limit=1 still verifies build, load, and search.
+            search_limit = (
+                1 if build_params is not None and str(build_params.get("max_degree")) == "1" else ct.default_limit
+            )
             self.search(
                 client,
                 collection_name,
                 search_vectors,
                 search_params=default_search_params,
-                limit=ct.default_limit,
+                limit=search_limit,
                 check_task=CheckTasks.check_search_results,
                 check_items={
                     "enable_milvus_client_api": True,
                     "nq": nq,
-                    "limit": ct.default_limit,
+                    "limit": search_limit,
                     "pk_name": pk_field_name,
                 },
             )

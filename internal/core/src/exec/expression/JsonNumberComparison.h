@@ -26,6 +26,7 @@
 
 #include "common/bson_view.h"
 #include "pb/plan.pb.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus::exec {
 

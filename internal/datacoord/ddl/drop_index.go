@@ -24,6 +24,12 @@ import (
 )
 
 func (c *Callbacks) dropIndexV2Callback(ctx context.Context, result message.BroadcastResultDropIndexMessageV2) error {
+	// An empty index list is the inline whole-collection drop.
+	if len(result.Message.Header().GetIndexIds()) != 0 {
+		if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+			return err
+		}
+	}
 	header := result.Message.Header()
 	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, header.GetCollectionId(), header.GetIndexIds()); err != nil {
 		return err

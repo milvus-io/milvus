@@ -26,36 +26,10 @@
 #include <fmt/core.h>
 
 #include "FieldMeta.h"
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "common/FastMem.h"
 
 namespace milvus {
-
-namespace array_detail {
-
-inline proto::plan::GenericValue::ValCase
-ExpectedLiteralValCase(DataType element_type) {
-    switch (element_type) {
-        case DataType::BOOL:
-            return proto::plan::GenericValue::ValCase::kBoolVal;
-        case DataType::INT8:
-        case DataType::INT16:
-        case DataType::INT32:
-        case DataType::INT64:
-            return proto::plan::GenericValue::ValCase::kInt64Val;
-        case DataType::FLOAT:
-        case DataType::DOUBLE:
-            return proto::plan::GenericValue::ValCase::kFloatVal;
-        case DataType::STRING:
-        case DataType::VARCHAR:
-        case DataType::GEOMETRY:
-            return proto::plan::GenericValue::ValCase::kStringVal;
-        default:
-            return proto::plan::GenericValue::ValCase::VAL_NOT_SET;
-    }
-}
-
-}  // namespace array_detail
 
 // One owning single-level scalar ARRAY row. Segments do not keep Array
 // objects: growing chunks hold one ArrayView per row into per-batch blocks and
@@ -407,103 +381,7 @@ class Array {
     }
 
     bool
-    is_same_array(const proto::plan::Array& arr2) const {
-        if (arr2.array_size() != length_) {
-            return false;
-        }
-        if (length_ == 0) {
-            return true;
-        }
-        if (!arr2.same_type()) {
-            return false;
-        }
-        if (has_invalid_element_) {
-            // TODO(SpadeA): support nullable proto::plan::Array constants.
-            return false;
-        }
-        const auto expected_val_case =
-            array_detail::ExpectedLiteralValCase(element_type_);
-        switch (element_type_) {
-            case DataType::BOOL: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<bool>(i);
-                    if (val != arr2.array(i).bool_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::INT8:
-            case DataType::INT16:
-            case DataType::INT32: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<int>(i);
-                    if (val != arr2.array(i).int64_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::INT64: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<int64_t>(i);
-                    if (val != arr2.array(i).int64_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::FLOAT: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<float>(i);
-                    if (val != static_cast<float>(arr2.array(i).float_val())) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::DOUBLE: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<double>(i);
-                    if (val != arr2.array(i).float_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::VARCHAR:
-            case DataType::STRING:
-            case DataType::GEOMETRY: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<std::string>(i);
-                    if (val != arr2.array(i).string_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            default:
-                return false;
-        }
-    }
+    is_same_array(const proto::plan::Array& arr2) const;
 
  private:
     template <typename T>
@@ -830,100 +708,7 @@ class ArrayView {
     }
 
     bool
-    is_same_array(const proto::plan::Array& arr2) const {
-        if (arr2.array_size() != length_) {
-            return false;
-        }
-        if (!arr2.same_type()) {
-            return false;
-        }
-        if (has_invalid_element_) {
-            // TODO(SpadeA): support nullable proto::plan::Array constants.
-            return false;
-        }
-        const auto expected_val_case =
-            array_detail::ExpectedLiteralValCase(element_type_);
-        switch (element_type_) {
-            case DataType::BOOL: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<bool>(i);
-                    if (val != arr2.array(i).bool_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::INT8:
-            case DataType::INT16:
-            case DataType::INT32: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<int>(i);
-                    if (val != arr2.array(i).int64_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::INT64: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<int64_t>(i);
-                    if (val != arr2.array(i).int64_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::FLOAT: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<float>(i);
-                    if (val != static_cast<float>(arr2.array(i).float_val())) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::DOUBLE: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<double>(i);
-                    if (val != arr2.array(i).float_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            case DataType::VARCHAR:
-            case DataType::STRING:
-            case DataType::GEOMETRY: {
-                for (int i = 0; i < length_; i++) {
-                    if (arr2.array(i).val_case() != expected_val_case) {
-                        return false;
-                    }
-                    auto val = get_raw_data<std::string>(i);
-                    if (val != arr2.array(i).string_val()) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            default:
-                return length_ == 0;
-        }
-    }
+    is_same_array(const proto::plan::Array& arr2) const;
 
  private:
     template <typename T>

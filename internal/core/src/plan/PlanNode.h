@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "expr/ITypeExpr.h"

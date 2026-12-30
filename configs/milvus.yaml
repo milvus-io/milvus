@@ -479,8 +479,8 @@ proxy:
   maxFieldNum: 256 # The maximum number of field can be created when creating in a collection. It is strongly DISCOURAGED to set maxFieldNum >= 256.
   maxVectorFieldNum: 10 # The maximum number of vector fields that can be specified in a collection
   maxShardNum: 16 # The maximum number of shards can be created when creating in a collection.
-  maxMembershipFilterSize: 67108864 # The maximum byte size of one client pre-built membership_match filter body accepted by the proxy (the fixed 32-byte MBF1/MRB1 header is allowed on top). The blob is embedded into the query plan and fanned out to every QueryNode, so this bounds per-membership-filter memory/network amplification. Must not exceed the format cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. Raising the member count past a tier boundary requires raising the fpr too, not only this limit. Roaring filters remain independently limited to 262144 high containers and a 64 MiB decoded-memory estimate per filter. Keep proxy.grpc.serverMaxRecvSize above this plus the rest of the request.
-  maxMembershipFilterPlanSize: 134217728 # The request-wide large-filter budget in bytes. It independently limits the aggregate serialized size of membership-filter-bearing plans, and the aggregate estimated decoded size of Roaring filters. The proxy checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.
+  maxMembershipFilterSize: 67108864 # The maximum byte size of one client pre-built membership_match filter body accepted by the proxy (the fixed 32-byte header is allowed on top). The blob is embedded into the query plan and fanned out to every QueryNode, so this bounds per-membership-filter memory/network amplification. Must not exceed the format cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. Raising the member count past a tier boundary requires raising the fpr too, not only this limit. Roaring filters remain independently limited to 262144 high containers and a 64 MiB decoded-memory estimate per filter. A value set of 64 MiB holds 8.4M integers or about 1.7M strings of 36 bytes. Keep proxy.grpc.serverMaxRecvSize above this plus the rest of the request.
+  maxMembershipFilterPlanSize: 134217728 # The request-wide large-filter budget in bytes. It independently limits the aggregate serialized size of membership-filter-bearing plans, and the aggregate estimated decoded size of Roaring filters. The proxy checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer filters share the applicable totals. It does not cover the memory that segcore needs for a value set, which can be up to ten times the size of the set. Must be positive; invalid values fall back to 128 MiB.
   maxDimension: 32768 # The maximum number of dimensions of a vector can have when creating in a collection.
   # Whether to produce gin logs.\n
   # please adjust in embedded Milvus: false
@@ -555,9 +555,10 @@ proxy:
   slowQuerySpanInSeconds: 1 # threshold for slow query detection in seconds. For Search/HybridSearch requests, the time is divided by nq for more accurate per-query measurement. Triggers slow log, WebUI display, and metrics.
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
-  queryView:
-    enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.
-    reduceStreamChunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
+  reduceStream:
+    enabled: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.
+    chunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
+    preAllocFactor: 1 # Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.
   # The minimum data ratio required to return a partial search result instead of failing. The default of
   # 1 disables partial results: a search fails when the shard distribution is not fully serviceable.
   # Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
@@ -1222,6 +1223,7 @@ dataCoord:
   # sorted requires physical ordering and uses the existing sort scheduler.
   # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
+  indexTaskPendingLimit: 4096 # Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used
@@ -1537,7 +1539,7 @@ common:
     # Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
     # management port. The endpoint requires HTTP Basic Auth as root. See
     # docs/design-docs/design_docs/20260902-feature-usage-reporting.md.
-    featureUsageEnabled: false
+    featureUsageEnabled: true
     # Configured initial Broker URLs for External Tables, including legacy Azure Brokers.
     # Redirects follow storage SDK defaults; redirect targets are not checked.
     # JSON array string, not a YAML list or comma-separated URLs.
@@ -1880,6 +1882,8 @@ streamingNode:
 
 # Any configuration related to query views.
 queryView:
+  cohortPromoteTimeout: 10s # Maximum Coord wait for equivalent replica promotions. Zero disables this wait.
+  nonEquivalentCohortPromoteTimeout: 30s # Maximum Coord wait across schema, load or minimum data version changes. Zero disables this wait.
   handoffPolicy:
     type: linear # New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
     linear:
@@ -1941,7 +1945,7 @@ streaming:
     # The timeout of wal balancer operation, 30m by default.
     # If the operation exceeds this timeout, it will be canceled.
     operationTimeout: 30m
-    nodeLostGracePeriod: 5s # Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.
+    nodeLostGracePeriod: 5s # Minimum wait after losing the previous writer's session without a confirmed seal. Recovery overlaps this wait. Promotion skips it only for Pulsar exclusive or exclusiveWithFencing. Shared Pulsar, other backends and unknown targets retain the wait. Set to 0 to disable.
     balancePolicy:
       name: vchannelFair # The multiplier of balance task trigger backoff, 2 by default
       # Whether to allow rebalance, true by default.
@@ -2188,6 +2192,7 @@ function:
   analyzer:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
+    on_error: panic # Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.
     concurrency_per_cpu_core: 8 # The concurrency per cpu core for analyzer, pipeline not included
     runner_concurrency: 8 # The concurrency for each function runner to tokenize text
   pyUDF:

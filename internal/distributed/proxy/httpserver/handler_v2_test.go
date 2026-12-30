@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,7 +49,9 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
 	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
@@ -2762,6 +2765,68 @@ func TestIndexAPIsRequireIndexName(t *testing.T) {
 	assert.Equal(t, float64(0), alterResp["code"])
 }
 
+func TestLoadCollectionPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(CollectionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items"}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadCollectionRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
+}
+
+func TestLoadPartitionsPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(PartitionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items","partitionNames":["p"]}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadPartitionsRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","partitionNames":["p"],"priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
+}
+
 func TestCollectionFieldProperties(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -5328,10 +5393,11 @@ func TestCreateImportJobPreservesRBACRoleContext(t *testing.T) {
 // newRESTV2ServerForRBACTest builds a v2 REST server whose auth middleware sets
 // the parsed username directly, without re-initializing the proxy privilege
 // cache (genAuthMiddleWare resets it, which would wipe test grants).
-func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) http.Handler {
+func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent, middleware ...gin.HandlerFunc) http.Handler {
 	t.Helper()
 	h := NewHandlersV2(pxy)
 	ginHandler := gin.Default()
+	ginHandler.Use(middleware...)
 	appV2 := ginHandler.Group("/v2/vectordb", func(c *gin.Context) {
 		username, _, ok := ParseUsernamePassword(c)
 		if !ok || username == "" {
@@ -5342,6 +5408,149 @@ func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) http.Han
 	})
 	h.RegisterRoutesToV2(appV2)
 	return DQLStreamingHTTPHandler(ginHandler)
+}
+
+func TestRESTV2EntitySchemaAuthorization(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	for _, key := range []string{params.CommonCfg.AuthorizationEnabled.Key, params.ProxyCfg.ResolveAliasForPrivilege.Key} {
+		require.NoError(t, params.Save(key, "true"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	}
+
+	const (
+		username = "entity_user"
+		role     = "entity_role"
+		row      = `"data":[{"id":8,"score":8,"emb":[8,0]}]`
+		missing  = `"data":[{"id":8}]`
+	)
+	t.Cleanup(proxy.InitEmptyMetaCacheForTest().Close)
+	policy := privilege.GetPrivilegeCache()
+	require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+		OpType: typeutil.CacheAddUserToRole,
+		OpKey:  funcutil.EncodeUserRoleCache(username, role),
+	}))
+	// The default database allows only DescribeCollection. Each other
+	// database grants exactly the operation under test on book.
+	require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+		OpType: typeutil.CacheGrantPrivilege,
+		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Global.String(), "*", commonpb.ObjectPrivilege_PrivilegeDescribeCollection.String(), DefaultDbName),
+	}))
+	schema, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "score", DataType: schemapb.DataType_Int32},
+			{FieldID: 102, Name: "emb", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}},
+		},
+	})
+	require.NoError(t, err)
+	auth := func(req *http.Request) { req.SetBasicAuth(username, "pwd") }
+	for _, tc := range []struct {
+		action         string
+		priv           commonpb.ObjectPrivilege
+		valid, invalid string
+		code           int32
+	}{
+		{InsertAction, commonpb.ObjectPrivilege_PrivilegeInsert, row, missing, merr.Code(merr.ErrInvalidInsertData)},
+		{UpsertAction, commonpb.ObjectPrivilege_PrivilegeUpsert, row, missing, merr.Code(merr.ErrInvalidInsertData)},
+		{GetAction, commonpb.ObjectPrivilege_PrivilegeQuery, `"id":[7]`, `"id":["abc"]`, merr.Code(merr.ErrCheckPrimaryKey)},
+		{QueryAction, commonpb.ObjectPrivilege_PrivilegeQuery, `"filter":"id == 7"`, "", 0},
+		{DeleteAction, commonpb.ObjectPrivilege_PrivilegeDelete, `"filter":"id == 7"`, "", 0},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			db := "db_" + tc.action
+			require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+				OpType: typeutil.CacheGrantPrivilege,
+				OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), DefaultCollectionName, tc.priv.String(), db),
+			}))
+			cache := proxy.NewMockCache(t)
+			cache.EXPECT().ResolveCollectionAlias(mock.Anything, mock.Anything, DefaultCollectionName).Return(DefaultCollectionName, nil).Maybe()
+			cache.EXPECT().GetCollectionSchema(mock.Anything, DefaultDbName, DefaultCollectionName).Return(schema, nil).Maybe()
+			var loggedDB, loggedCollection, loggedConsistency string
+			captureTarget := func(c *gin.Context) {
+				c.Next()
+				entry := info.NewRestfulInfo(c)
+				entry.InitReq()
+				loggedDB, loggedCollection = entry.DbName(), entry.CollectionName()
+				loggedConsistency = entry.ConsistencyLevel()
+			}
+			engine := newRESTV2ServerForRBACTest(t, proxyComponentWithMetaCache{ProxyComponent: mocks.NewMockProxy(t), metaCache: cache}, captureTarget)
+			path := versionalV2(EntityCategory, tc.action)
+			fields := tc.valid
+			if tc.invalid != "" {
+				fields = tc.invalid
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				fields += `,"consistencyLevel":"Eventually"`
+			}
+			body := `{"collectionName":"book",` + fields + `}`
+			for _, user := range []string{"no_grants", username} {
+				w, ret := postTo(t, engine, path, body, func(req *http.Request) { req.SetBasicAuth(user, "pwd") })
+				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+				assert.Contains(t, ret.Message, tc.priv.String())
+				assert.Equal(t, DefaultDbName, loggedDB)
+				assert.Equal(t, DefaultCollectionName, loggedCollection)
+				if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+					assert.Equal(t, "Eventually", loggedConsistency)
+				}
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				for _, level := range []struct{ input, logged string }{
+					{"invalid", info.Unknown},
+					{"Strong", "Strong"},
+					{"", "Bounded"},
+				} {
+					w, ret := postTo(t, engine, path, strings.Replace(body, "Eventually", level.input, 1), auth)
+					assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+					assert.Contains(t, ret.Message, tc.priv.String())
+					assert.Equal(t, level.logged, loggedConsistency, "consistencyLevel=%q", level.input)
+					assert.Equal(t, DefaultCollectionName, loggedCollection)
+				}
+			}
+			cache.AssertNumberOfCalls(t, "GetCollectionSchema", 0)
+
+			withDB := func(req *http.Request) {
+				auth(req)
+				req.Header.Set(HTTPHeaderDBName, db)
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				cache.EXPECT().GetCollectionSchema(mock.Anything, db, DefaultCollectionName).Return(schema, nil).Once()
+				invalid := `{"collectionName":"book","consistencyLevel":"invalid",` + tc.valid + `}`
+				w, ret := postTo(t, engine, path, invalid, withDB)
+				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, merr.Code(merr.ErrParameterInvalid), ret.Code, ret.Message)
+				assert.Equal(t, info.Unknown, loggedConsistency)
+				assert.Equal(t, db, loggedDB)
+				assert.Equal(t, DefaultCollectionName, loggedCollection)
+			}
+			if tc.invalid != "" {
+				cache.EXPECT().GetCollectionSchema(mock.Anything, db, DefaultCollectionName).Return(schema, nil).Once()
+				w, ret := postTo(t, engine, path, body, withDB)
+				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.Equal(t, tc.code, ret.Code, ret.Message)
+			}
+
+			// A cache miss still requires the separate DescribeCollection privilege.
+			cache.EXPECT().GetCollectionSchema(mock.Anything, db, DefaultCollectionName).Return(nil, merr.ErrCollectionNotFound).Once()
+			w, ret := postTo(t, engine, path, body, withDB)
+			assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			assert.Contains(t, ret.Message, commonpb.ObjectPrivilege_PrivilegeDescribeCollection.String())
+
+			// An alias can change between preparation and dispatch.
+			target := DefaultCollectionName
+			cache.EXPECT().ResolveCollectionAlias(mock.Anything, db, "current").RunAndReturn(
+				func(context.Context, string, string) (string, error) { return target, nil },
+			).Twice()
+			cache.EXPECT().GetCollectionSchema(mock.Anything, db, "current").Run(
+				func(context.Context, string, string) { target = "other_books" },
+			).Return(schema, nil).Once()
+			body = fmt.Sprintf(`{"dbName":%q,"collectionName":"current",%s}`, db, tc.valid)
+			w, ret = postTo(t, engine, path, body, auth)
+			assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			assert.Contains(t, ret.Message, tc.priv.String())
+		})
+	}
 }
 
 // TestRESTV2AliasRBAC guards the alias-resolution wiring of the REST v2
@@ -8836,5 +9045,69 @@ func TestImportJobProgressLogicalWriteBytesJSON(t *testing.T) {
 				assert.Equal(t, tc.state.String(), data["state"])
 			})
 		}
+	}
+}
+
+// A handler may tolerate the failure of an auxiliary call (ignoreErr) and still
+// answer with code 0, as describe collection does when the collection has no
+// index. The error type of that call must not reach the access log of the
+// successful request. timeoutMiddleware copies the context keys back to the
+// original context, which is the one the access log reads.
+func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
+	// The code of this error maps to system_error by default, and the error is
+	// marked as an input error. A failed request must report input_error, which
+	// only the classification of the error itself can give, not its code.
+	callErr := merr.WrapErrAsInputError(merr.ErrCollectionNotFound)
+	require.Equal(t, merr.SystemError, merr.ErrorTypeOfCode(merr.Code(callErr)))
+	failing := func(context.Context, any) (any, error) {
+		return nil, callErr
+	}
+	for _, tc := range []struct {
+		name      string
+		ignoreErr bool
+		// handlerFails: the handler ends the request with the tolerated
+		// error itself, as the import job handlers do.
+		handlerFails bool
+		wantCode     int32
+		wantType     string
+	}{
+		{"tolerated failure, request succeeds", true, false, 0, ""},
+		{"failure ends the request", false, false, merr.Code(callErr), merr.InputError.String()},
+		{"handler ends the request with the tolerated failure", true, true, merr.Code(callErr), merr.InputError.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outer *gin.Context
+			ginHandler := gin.New()
+			app := ginHandler.Group("/v2/vectordb", func(c *gin.Context) {
+				outer = c
+				c.Set(ContextUsername, util.UserRoot)
+			})
+			app.POST(CollectionCategory+DescribeAction, timeoutMiddleware(wrapperPost(
+				func() any { return &DatabaseReq{} },
+				func(ctx context.Context, c *gin.Context, req any, dbName string) (interface{}, error) {
+					_, err := (&HandlersV2{}).wrapperProxy(ctx, c, &milvuspb.DescribeIndexRequest{}, false, tc.ignoreErr, "/milvus.proto.milvus.MilvusService/DescribeIndex", failing)
+					if err != nil && !tc.ignoreErr {
+						return nil, err
+					}
+					if err != nil && tc.handlerFails {
+						writeImportJobError(c, err)
+						return nil, err
+					}
+					HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil)})
+					return merr.Success(), nil
+				},
+			)))
+
+			req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, DescribeAction), bytes.NewReader([]byte(`{}`)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			ginHandler.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			body := &ReturnErrMsg{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), body))
+			require.Equal(t, tc.wantCode, body.Code)
+			require.Equal(t, tc.wantType, info.NewRestfulInfo(outer).ErrorType())
+		})
 	}
 }

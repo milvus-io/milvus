@@ -1,3 +1,17 @@
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package balancer_test
 
 import (
@@ -37,14 +51,13 @@ func TestBalancerFreezeNodeInOtherResourceGroup(t *testing.T) {
 	// (GetAllStreamingNodes) but invisible to CollectAllStatus (because it
 	// belongs to a non-primary resource group) must NOT be silently unfrozen
 	// during the freeze cleanup in fetchStreamingNodeStatus.
-	setupBalancerConfigSource(t)
+	etcdClient := setupBalancerConfigSource(t)
 	oldRootPath := paramtable.Get().EtcdCfg.RootPath.SwapTempValue(fmt.Sprintf("freeze-other-rg-%d", time.Now().UnixNano()))
 	oldMetaSubPath := paramtable.Get().EtcdCfg.MetaSubPath.SwapTempValue("meta")
 	oldExpectedStreamingNodeNum := paramtable.Get().StreamingCfg.WALBalancerExpectedInitialStreamingNodeNum.SwapTempValue("0")
 	defer paramtable.Get().EtcdCfg.RootPath.SwapTempValue(oldRootPath)
 	defer paramtable.Get().EtcdCfg.MetaSubPath.SwapTempValue(oldMetaSubPath)
 	defer paramtable.Get().StreamingCfg.WALBalancerExpectedInitialStreamingNodeNum.SwapTempValue(oldExpectedStreamingNodeNum)
-	etcdClient, _ := kvfactory.GetEtcdAndPath()
 	channel.ResetStaticPChannelStatsManager()
 	channel.RecoverPChannelStatsManager([]string{})
 

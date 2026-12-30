@@ -38,6 +38,8 @@
 #include "common/FieldDataInterface.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "gtest/gtest.h"
 #include "index/skipindex_stats/SkipIndexStats.h"
 #include "storage/Event.h"

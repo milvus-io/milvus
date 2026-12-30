@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -60,15 +59,12 @@ func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *s
 	if job.record.GetCopyRequest() != nil {
 		return job, nil
 	}
-	info, err := m.snapshotManager.snapshotMeta.GetSnapshot(ctx, job.record.GetCollectionId(), job.record.GetSnapshotName())
+	info, err := m.snapshotManager.snapshotMeta.snapshotForPin(ctx, job.record.GetCollectionId(), job.record.GetSnapshotName(), job.record.GetPinId())
 	if err != nil {
 		return nil, err
 	}
 	if info.GetId() <= 0 || info.GetCollectionId() != job.record.GetCollectionId() {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity is incomplete")
-	}
-	if pinID := job.record.GetPinId(); pinID != 0 && !snapshotHasActivePin(info, pinID, time.Now().UnixMilli()) {
-		return nil, merr.WrapErrServiceInternalMsg("snapshot export pin %d is no longer active", pinID)
 	}
 	location, err := m.snapshotManager.MaterializeSnapshot(ctx, info)
 	if err != nil {
@@ -98,16 +94,6 @@ func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *s
 		return false, nil
 	})
 	return updated, err
-}
-
-func snapshotHasActivePin(info *datapb.SnapshotInfo, pinID int64, nowMs int64) bool {
-	if info == nil || pinID == 0 || !slices.Contains(info.GetPinIds(), pinID) {
-		return false
-	}
-	if expireAt, ok := info.GetPinExpireAtMs()[pinID]; ok && expireAt > 0 && expireAt < nowMs {
-		return false
-	}
-	return true
 }
 
 // Hydrate only an execution copy; never persist it. Retain old requests with

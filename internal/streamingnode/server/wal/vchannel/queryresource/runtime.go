@@ -94,16 +94,18 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	// segment snapshot, WAL tail and Summary reader for the runtime's lifetime.
 	withLock, prepare, syncAssignments := view.WithResourceEventLock, view.PrepareQueryView, view.SyncShardAssignments
 	view.ResourceEventBarrier = func(ctx context.Context) error {
-		return r.resourceEventBarrier(ctx, withLock, nil)
+		return r.resourceEventBarrier(ctx, withLock, nil, nil)
 	}
 	r.mu.Lock()
 	r.prepareView = func(ctx context.Context, required int64) error {
+		var covered *walview.SealedVersionCoveredEvent
 		if syncAssignments != nil {
 			if err := syncAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
 				return err
 			}
+			covered = &walview.SealedVersionCoveredEvent{StreamingVersion: required}
 		}
-		return r.resourceEventBarrier(ctx, withLock, prepare)
+		return r.resourceEventBarrier(ctx, withLock, prepare, covered)
 	}
 	r.mu.Unlock()
 	for _, module := range r.modules {
@@ -290,7 +292,7 @@ func (r *QueryRuntime) PrepareIndexMeta(ctx context.Context, meta *viewpb.QueryV
 	return nil
 }
 
-func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVersion) error {
+func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVersion, requiredStreamingVersion int64) error {
 	r.mu.Lock()
 	closed := r.state == queryRuntimeClosed
 	r.mu.Unlock()
@@ -305,7 +307,7 @@ func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVer
 	var result error
 	r.RangeModules(func(module QueryRuntimeModule) bool {
 		if module, ok := module.(QueryRuntimeReleaseModule); ok {
-			result = module.BeforeRelease(ctx, version)
+			result = module.BeforeRelease(ctx, version, requiredStreamingVersion)
 		}
 		return result == nil
 	})
@@ -314,12 +316,16 @@ func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVer
 
 // resourceEventBarrier orders the optional owner check and preceding sealed/WAL
 // events before readiness. Close also wakes waiters whose barrier was discarded.
-func (r *QueryRuntime) resourceEventBarrier(ctx context.Context, withOwnerLock func(func()), prepare func() bool) error {
+func (r *QueryRuntime) resourceEventBarrier(ctx context.Context, withOwnerLock func(func()), prepare func() bool, covered *walview.SealedVersionCoveredEvent) error {
 	done := make(chan struct{})
 	var err error
 	enqueue := func() {
 		if prepare != nil && !prepare() {
 			err = merr.WrapErrServiceNotReadyMsg("segment final commits are pending")
+			return
+		}
+		if covered != nil && !r.ObserveEvent(ctx, walview.VChannelResourceEvent{SealedVersionCovered: covered}) {
+			err = context.Canceled
 			return
 		}
 		if !r.ObserveEvent(ctx, walview.VChannelResourceEvent{Barrier: func() { close(done) }}) {

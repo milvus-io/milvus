@@ -78,6 +78,17 @@ func (c *Collection) Available() bool {
 	return c.State == pb.CollectionState_CollectionCreated
 }
 
+// IsRestoreTarget reports whether the collection is still hidden by restore.
+// Both states retain the collection's name, quota and storage until DropCollection.
+func (c *Collection) IsRestoreTarget() bool {
+	return c.State == pb.CollectionState_CollectionRestoring || c.State == pb.CollectionState_CollectionRestoreFailed
+}
+
+// ReservesName includes collections awaiting local restore publication or cleanup.
+func (c *Collection) ReservesName() bool {
+	return c.Available() || c.IsRestoreTarget()
+}
+
 func (c *Collection) ShallowClone() *Collection {
 	return &Collection{
 		TenantID:             c.TenantID,

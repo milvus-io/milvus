@@ -146,6 +146,13 @@ func TestCollectExprFeatures_HandBuiltNodes(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"element_filter", "regex_match", "struct_array_match", "timestamptz_compare"}, names)
 
+	// membership_match has no feature of its own.
+	set = FeatureSet{}
+	CollectExprFeatures(&planpb.Expr{Expr: &planpb.Expr_BloomFilterExpr{BloomFilterExpr: &planpb.BloomFilterExpr{}}}, &set)
+	CollectExprFeatures(&planpb.Expr{Expr: &planpb.Expr_RoaringFilterExpr{RoaringFilterExpr: &planpb.RoaringFilterExpr{}}}, &set)
+	CollectExprFeatures(&planpb.Expr{Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{}}}, &set)
+	assert.Empty(t, set.Features())
+
 	// Unknown GIS op and unknown null op create nothing.
 	set = FeatureSet{}
 	CollectExprFeatures(&planpb.Expr{Expr: &planpb.Expr_GisfunctionFilterExpr{GisfunctionFilterExpr: &planpb.GISFunctionFilterExpr{Op: planpb.GISFunctionFilterExpr_Invalid}}}, &set)

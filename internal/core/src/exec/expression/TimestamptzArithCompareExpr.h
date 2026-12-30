@@ -54,6 +54,15 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
+    // Eval never reads the mask, but it can throw on a row's value (the
+    // interval arithmetic can leave the representable range). The caller must
+    // keep the mask so that it still skips a batch in which an earlier clause
+    // left no row.
+    bool
+    ConsumesBitmapInput() const override {
+        return true;
+    }
+
     void
     DetermineExecPath() override;
 

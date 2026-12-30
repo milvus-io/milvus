@@ -869,6 +869,9 @@ message ChannelNodeInfo {
 }
 
 message Replica {
+    // Milvus 2.6 and 3.0 store replica load_priority at this field number.
+    reserved 9;
+
     int64 ID = 1;
     int64 collectionID = 2;
     // nodes and ro_nodes can only load sealed segment.

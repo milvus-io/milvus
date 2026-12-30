@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
@@ -130,7 +131,9 @@ func (s *S3Store) copyObjectMultipart(ctx context.Context, dst minio.CopyDestOpt
 // Retrying the same upload/part/range replaces that part safely. Permanent 4xx
 // (including a changed source ETag or a lost upload) cannot heal within this upload.
 func retryMultipartCopyError(err error) bool {
-	if merr.IsCanceledOrTimeout(err) {
+	// A transport timeout matches context.DeadlineExceeded through errors.Is
+	// but is not a termination of the caller's context.
+	if merr.IsCanceledOrTimeout(err) && !objectstorage.IsTransportTimeout(err) {
 		return false
 	}
 	response := minio.ToErrorResponse(err)

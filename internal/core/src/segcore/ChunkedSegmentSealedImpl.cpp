@@ -51,6 +51,8 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "Utils.h"
 #include "arrow/array.h"
 #include "arrow/result.h"
@@ -689,7 +691,6 @@ struct ColumnGroupMaterializationParams {
     bool use_mmap;
     bool enable_async_load;
     bool mmap_populate;
-    MmapChunkWritebackMode writeback_mode;
     std::string mmap_dir_path;
     milvus::proto::common::LoadPriority load_priority;
     std::string cache_key_suffix;
@@ -757,7 +758,6 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.fallback_bytes_per_row,
             context.insert_channel,
             std::move(column_size_estimate),
-            context.writeback_mode,
             context.enable_async_load,
             context.struct_projections);
     translator_timer.End();
@@ -3171,9 +3171,6 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .use_mmap = use_mmap,
         .enable_async_load = enable_async_load,
         .mmap_populate = policy.mmap_populate,
-        .writeback_mode =
-            (policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                   : MmapChunkWritebackMode::Disabled),
         .mmap_dir_path = policy.mmap_dir_path,
         .load_priority = segment_load_info.GetPriority(),
         .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
@@ -3252,10 +3249,11 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     if (schema_snapshot->is_external_collection()) {
         auto external_properties =
             std::make_shared<milvus_storage::api::Properties>(*properties);
-        InjectExternalSpecProperties(*external_properties,
-                                     segment_load_info.GetCollectionID(),
-                                     schema_snapshot->get_external_source(),
-                                     schema_snapshot->get_external_spec());
+        InjectExternalSpecPropertiesForReader(
+            *external_properties,
+            segment_load_info.GetCollectionID(),
+            schema_snapshot->get_external_source(),
+            schema_snapshot->get_external_spec());
         properties = std::move(external_properties);
     }
 
@@ -3752,9 +3750,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0,
                    "[StorageV2] The row count of field data is 0");
 
@@ -3829,7 +3824,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 milvus_field_ids.size(),
                 load_info.load_priority,
                 warmup_policy,
-                writeback_mode,
                 packing.force_one_row_group_per_cell,
                 std::move(packing.skip_metrics_by_field));
         auto chunked_column_group =
@@ -3869,9 +3863,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
 
     for (auto& [id, info] : load_info.field_infos) {
         const auto& policy = info.load_policy.value();
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         AssertInfo(info.row_count > 0, "The row count of field data is 0");
 
         auto field_id = FieldId(id);
@@ -3988,8 +3979,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                         policy.enable_mmap,
                         policy.mmap_populate,
                         load_info.load_priority,
-                        policy.warmup_policy,
-                        writeback_mode);
+                        policy.warmup_policy);
 
             auto data_type = field_meta.get_data_type();
             auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -6668,7 +6658,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_vector_array_impl(
 static std::vector<std::string>
 ReadTextLobBatch(
     const std::string& lob_base_path,
-    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs) {
+    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+    bool needs_key_retriever) {
     if (encoded_refs.empty()) {
         return {};
     }
@@ -6678,7 +6669,12 @@ ReadTextLobBatch(
     auto fs = milvus::segcore::GetDefaultArrowFileSystem();
 
     auto& cache = GetGlobalTextColumnCache();
-    return cache.ReadBatch(lob_base_path, fs, properties, encoded_refs);
+    return cache.ReadBatch(
+        lob_base_path,
+        fs,
+        properties,
+        encoded_refs,
+        storage::MakeManifestKeyRetriever(needs_key_retriever));
 }
 
 void
@@ -6687,7 +6683,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
     const std::shared_ptr<const RuntimeResourceState>& runtime,
     const ColumnInterface::TakeResult& take,
     google::protobuf::RepeatedPtrField<std::string>* dst,
-    bool* validity) const {
+    bool* validity,
+    bool needs_key_retriever) const {
     auto runtime_snapshot =
         runtime != nullptr ? runtime : BuildRuntimeResourceState();
     auto it = runtime_snapshot->text_lob_paths.find(field_id);
@@ -6719,7 +6716,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
         return;
     }
 
-    auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
+    auto texts =
+        ReadTextLobBatch(lob_base_path, encoded_refs, needs_key_retriever);
     AssertInfo(texts.size() == valid_indices.size(),
                "TEXT batch returned an unexpected row count");
     for (size_t i = 0; i < valid_indices.size(); ++i) {
@@ -6856,7 +6854,9 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
         GetDefaultArrowFileSystem(),
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
             .GetProperties(),
-        refs);
+        refs,
+        storage::MakeManifestKeyRetriever(
+            snapshot->fields->NeedsManifestKeyRetriever()));
     return std::move(pending).deferValue(
         [result = std::move(result),
          positions = std::move(positions),
@@ -7075,7 +7075,10 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                     if (entries.empty()) {
                         return;
                     }
-                    auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
+                    auto texts = ReadTextLobBatch(
+                        lob_base_path,
+                        encoded_refs,
+                        schema_snapshot->NeedsManifestKeyRetriever());
                     AssertInfo(texts.size() == encoded_refs.size(),
                                "TEXT field {} LOB batch read returned {} "
                                "texts for {} refs. segment_id={}",
@@ -7784,7 +7787,8 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
                 snapshot.runtime,
                 *take,
                 ret->mutable_scalars()->mutable_string_data()->mutable_data(),
-                validity);
+                validity,
+                snapshot.fields->NeedsManifestKeyRetriever());
             break;
         }
 
@@ -9471,7 +9475,6 @@ static void
 SetLoadStorageSettings(FieldLoadPolicy& policy,
                        const storage::MmapConfig& config) {
     policy.mmap_populate = config.GetMmapPopulate();
-    policy.mmap_writeback = config.GetMmapWriteback();
     policy.mmap_dir_path = storage::LocalChunkManagerSingleton::GetInstance()
                                .GetChunkManager()
                                ->GetRootPath();
@@ -9808,6 +9811,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             const auto can_skip = [&](FieldId field) {
                 if (SystemProperty::Instance().IsSystem(field) ||
                     (pk && field == *pk)) {
+                    return false;
+                }
+                // Index reads cannot refresh a resident column used by scans.
+                if (replace && !diff.field_data_to_drop.contains(field) &&
+                    (existing.stored_fields.contains(field) ||
+                     existing.raw_ready_fields.contains(field))) {
                     return false;
                 }
                 // An interim index cannot supply a replacement for its own column.
@@ -10153,10 +10162,13 @@ ChunkedSegmentSealedImpl::PrepareNativeColumnGroups(
 static VortexColumnGroup::Options
 VortexOptions(int64_t segment_id,
               int64_t index,
-              const FieldLoadPolicy& policy) {
+              const FieldLoadPolicy& policy,
+              bool needs_key_retriever) {
     VortexColumnGroup::Options vortex_options;
     vortex_options.segment_id = segment_id;
     vortex_options.column_group_index = index;
+    vortex_options.key_retriever =
+        storage::MakeManifestKeyRetriever(needs_key_retriever);
     if (policy.enable_mmap) {
         vortex_options.sparse_file_backing = SparseVortexFileBacking::Mmap;
         vortex_options.mmap_populate = policy.mmap_populate;
@@ -10234,7 +10246,11 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             if (!old.CanReproject(
                     getCacheWarmupPolicy(
                         policy.warmup_policy, false, false, eager),
-                    VortexOptions(id_, group, policy))) {
+                    VortexOptions(
+                        id_,
+                        group,
+                        policy,
+                        schema_snapshot->NeedsManifestKeyRetriever()))) {
                 return std::nullopt;
             }
             // Only native files are immutable across manifest revisions.
@@ -11089,9 +11105,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         id_);
     const bool use_mmap = policy.enable_mmap;
     const auto& mmap_dir_path = policy.mmap_dir_path;
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     int64_t size = runtime.row_count;
     AssertInfo(size > 0, "Chunked Sealed segment must have more than 0 row");
     auto field_data_info = FieldDataInfo(field_id.get(),
@@ -11130,7 +11143,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             use_mmap,
             policy.mmap_populate,
             warmup_policy,
-            writeback_mode,
             struct_offsets);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
         std::move(translator), nullptr);
@@ -11305,9 +11317,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
         const auto& policy = policies.at(field_id);
         const bool use_mmap = policy.enable_mmap;
         const auto& mmap_dir_path = policy.mmap_dir_path;
-        const auto writeback_mode =
-            policy.mmap_writeback ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                  : MmapChunkWritebackMode::Disabled;
         int64_t size = committer.runtime()->row_count;
         AssertInfo(size > 0,
                    "Chunked Sealed segment must have more than 0 row");
@@ -11349,7 +11358,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 use_mmap,
                 policy.mmap_populate,
                 warmup_policy,
-                writeback_mode,
                 struct_offsets);
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translator), nullptr);
@@ -11722,7 +11730,10 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
             getCacheWarmupPolicy(
                 policy.warmup_policy, false, false, task.eager_load),
             op_ctx,
-            VortexOptions(get_segment_id(), index, policy));
+            VortexOptions(get_segment_id(),
+                          index,
+                          policy,
+                          schema_snapshot->NeedsManifestKeyRetriever()));
     }
 
     const auto expected_num_rows = segment_load_info.GetNumOfRows();
@@ -11819,9 +11830,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
         return;
     }
 
-    const auto writeback_mode = policy.mmap_writeback
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
     if (task.action.policy.lazy_materialization) {
         const std::shared_ptr<const std::vector<std::string>>
             column_group_columns(column_group, &column_group->columns);
@@ -11890,7 +11898,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),
             /*column_size_estimate=*/std::move(column_size_estimate),
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load,
             std::move(struct_projections));
     const auto chunked_column_group =
@@ -12475,7 +12482,7 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
     const std::vector<int64_t>& result_mapping,
     int64_t size,
     const std::vector<std::string>* dynamic_field_names,
-    const std::string* text_lob_path) {
+    std::optional<TextLobReadContext> text_lob) {
     auto data_array = std::make_unique<DataArray>();
     data_array->set_type(
         static_cast<proto::schema::DataType>(field_meta.get_data_type()));
@@ -12541,7 +12548,7 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
         }
         case DataType::TEXT: {
             auto obj = data_array->mutable_scalars()->mutable_string_data();
-            if (text_lob_path != nullptr) {
+            if (text_lob.has_value() && text_lob->lob_base_path != nullptr) {
                 std::vector<milvus_storage::lob_column::EncodedRef>
                     encoded_refs;
                 encoded_refs.reserve(size);
@@ -12581,7 +12588,9 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
                     return nullptr;
                 }
 
-                auto texts = ReadTextLobBatch(*text_lob_path, encoded_refs);
+                auto texts = ReadTextLobBatch(*text_lob->lob_base_path,
+                                              encoded_refs,
+                                              text_lob->needs_key_retriever);
                 for (auto& text : texts) {
                     obj->add_data(std::move(text));
                 }
@@ -13212,7 +13221,7 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 *schema_snapshot, field_id, plan->target_dynamic_fields_)
                 ? &plan->target_dynamic_fields_
                 : nullptr;
-        const std::string* text_lob_path = nullptr;
+        std::optional<TextLobReadContext> text_lob;
         if (!is_external_collection &&
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
@@ -13229,14 +13238,16 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 results->clear_ids();
                 return false;
             }
-            text_lob_path = &path_it->second;
+            text_lob = TextLobReadContext{
+                &path_it->second,
+                snapshot->fields->NeedsManifestKeyRetriever()};
         }
         auto data_array = ArrowToDataArray(arr,
                                            field_meta,
                                            ctx.result_mapping,
                                            size,
                                            dynamic_field_names,
-                                           text_lob_path);
+                                           text_lob);
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] unsupported data type {} for field '{}', "
@@ -13465,7 +13476,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 *schema_snapshot, field_id, plan->target_dynamic_fields_)
                 ? &plan->target_dynamic_fields_
                 : nullptr;
-        const std::string* text_lob_path = nullptr;
+        std::optional<TextLobReadContext> text_lob;
         if (!is_external_collection &&
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
@@ -13481,14 +13492,16 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 results.output_fields_data_.clear();
                 return false;
             }
-            text_lob_path = &path_it->second;
+            text_lob = TextLobReadContext{
+                &path_it->second,
+                snapshot->fields->NeedsManifestKeyRetriever()};
         }
         auto data_array = ArrowToDataArray(arr,
                                            field_meta,
                                            ctx.result_mapping,
                                            size,
                                            dynamic_field_names,
-                                           text_lob_path);
+                                           text_lob);
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] search: unsupported type {} for '{}', "

@@ -56,12 +56,12 @@ TIMEOUT = 60
 FIELDS = ["id", "content", "repo", "path", "revision"]
 
 
-def _grep_chain(arguments="-F -e timeout", output="matches", export=True):
+def _grep_chain(arguments="-F -e timeout", output="matches", export=True, field="text"):
     return FunctionChain(
         FunctionChainStage.QUERY_SCAN,
         name="scan",
         output_columns=[output] if export else [],
-    ).grep("text", arguments=arguments, output=output)
+    ).grep(field, arguments=arguments, output=output)
 
 
 def _literal_details(text, pattern="timeout"):
@@ -1101,11 +1101,13 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
         rows = [self._row(1, "timeout")]
         self.insert(client, name, rows)
         cases = []
-        for field in ["missing", "revision", "metadata", "vector"]:
+        for field in ["missing", "revision", "numbers", "vector"]:
             chain = FunctionChain(FunctionChainStage.QUERY_SCAN, name="scan", output_columns=["matches"])
-            cases.append((chain.grep(field, arguments="-e timeout"), "must be a schema VarChar or Text field"))
+            cases.append(
+                (chain.grep(field, arguments="-e timeout"), "invalid grep input|must be a VarChar, Text or JSON field")
+            )
         for output in ["id", "text", "$id"]:
-            cases.append((_grep_chain(output=output), "conflicts|overwrite|invalid grep field"))
+            cases.append((_grep_chain(output=output), "conflicts|overwrite|invalid grep (field|output) name"))
         cases.append((_grep_chain().grep("text", arguments="-e timeout", output="second"), "exactly one grep"))
         unknown_export = FunctionChain(FunctionChainStage.QUERY_SCAN, name="scan", output_columns=["missing"])
         cases.append((unknown_export.grep("text", arguments="-e timeout"), "not produced"))
@@ -1214,6 +1216,174 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
         self._assert_rows(
             result, [row for row in by_partition[parts[0]] if row["revision"] >= 10], limit=4, offset=1, output="hits"
         )
+
+    def _create_json(self, client, dynamic=True):
+        name = cf.gen_unique_str("grep_json")
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=dynamic)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("revision", DataType.INT64)
+        schema.add_field("payload", DataType.JSON, nullable=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=2)
+        index = client.prepare_index_params()
+        index.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
+        self.create_collection(client, name, schema=schema, index_params=index, consistency_level="Strong")
+        return name
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("phase", ["growing", "sealed"])
+    def test_grep_json_document_and_path(self, phase):
+        client = self._client()
+        name = self._create_json(client)
+
+        def row(pk, payload, **dynamic):
+            return {"id": pk, "revision": pk, "payload": payload, "vector": [1.0, 0.0], **dynamic}
+
+        reference = {"error_code": 500, "message": "ok\nerror"}
+        rows = [
+            row(1, reference, message="ok"),
+            row(2, {"message": "ok"}, error_code=200, message="ok"),
+            row(3, None, log={"message": "meta\nerror"}, **{"0": "zero error"}),
+            row(4, {"events": [{"msg": "事件 error"}]}, events=[{"msg": "ok"}]),
+            row(5, {"a/b": {"~events": [{"msg": "escaped error"}]}, "0": "ok"}, **{"a/b": {"~events": []}}),
+            row(6, {"message": "超时 error"}, message="ok"),
+            row(7, {"message": "ok"}, matches="original value", message="ok\nerror", source="worker"),
+        ]
+        for pk, value in enumerate([123, None, True, [], {}, ""], start=8):
+            rows.append(row(pk, {"message": value}, message=value))
+        rows.extend([row(14, {"a": "hit"}), row(15, {'a"b': "hit"})])
+        rows.append(row(16, {"message": "前\né hit hit\nhit\nend"}, source="dynamic hit"))
+        self.insert(client, name, rows)
+        sealed = phase == "sealed"
+        if sealed:
+            self.flush(client, name)
+            self.release_collection(client, name)
+            self.load_collection(client, name)
+
+        def check(field, expected, arguments="-F -e error", **kwargs):
+            options = {
+                "filter": "revision >= 0",
+                "output_fields": ["id"],
+                "limit": 100,
+                "consistency_level": "Strong",
+                "ignore_growing": sealed,
+                "timeout": 120,
+                **kwargs,
+            }
+            chain = _grep_chain(arguments, field=field)
+            assert list(client.query(name, function_chains=[chain], **options)) == expected
+            assert list(client.grep(name, field, arguments, match_field="matches", **options)) == expected
+
+        def hit(pk, text):
+            return {"id": pk, "matches": {"items": _literal_details(text, "error")}}
+
+        # Literal stored documents keep the escaped newline and include key matches.
+        documents = [
+            hit(1, r'{"error_code":500,"message":"ok\nerror"}'),
+            hit(4, '{"events":[{"msg":"事件 error"}]}'),
+            hit(5, '{"a/b":{"~events":[{"msg":"escaped error"}]},"0":"ok"}'),
+            hit(6, '{"message":"超时 error"}'),
+        ]
+        check("payload", documents)
+        check("payload", [{"id": 1, "matches": {"count": 1}}], "-c -F -e error", filter="revision == 1")
+        check("payload", [{"id": 1, "matches": {}}], "-l -F -e error", filter="revision == 1")
+        messages = [hit(1, "ok\nerror"), hit(6, "超时 error")]
+        check('payload["message"]', messages)
+        check('payload["message"]', [], "-F -e error_code")
+        check('payload["message"]', [], "-e '^(123|null|true|\\[\\]|\\{\\})$'")
+        check("payload['a\":']", [], "-F -e hit")
+        check("payload['a\"b']", [{"id": 15, "matches": {"items": _literal_details("hit", "hit")}}], "-F -e hit")
+        check('payload["events"][0]["msg"]', [hit(4, "事件 error")])
+        check('payload["a/b"]["~events"][0]["msg"]', [hit(5, "escaped error")])
+
+        # Stored JSON escapes each LF. Path matches use the decoded UTF-8 byte offsets.
+        path = 'payload["message"]'
+        for field, positions in [("payload", [(1, 20), (1, 24), (1, 29)]), (path, [(2, 7), (2, 11), (3, 15)])]:
+            items = [detail("hit", line, offset, [(0, 3)]) for line, offset in positions]
+            check(
+                field,
+                [{"id": 16, "source": "dynamic hit", "matches": {"items": items}}],
+                "-o -M3 -e hit",
+                filter="id == 16",
+                output_fields=["id", "source"],
+            )
+            omitted = [detail("", line, offset, []) for line, offset in positions]
+            check(field, [{"id": 16, "matches": {"items": omitted}}], "-oM2 -e hit", filter="id == 16")
+
+        # Dynamic keys can be projected alongside matches, but cannot be Grep inputs.
+        with pytest.raises(MilvusException) as error:
+            chain = _grep_chain("-oM3 -e hit", field='$meta["source"]')
+            client.query(name, filter="id == 16", limit=1, function_chains=[chain])
+        self._assert_input_error(error.value, 1100)
+
+        check("payload", [{"id": 16, "matches": {"items": [detail("", 1, 0, [])]}}], "-M3 -e hit", filter="id == 16")
+        context = [
+            context_line("前\n", 1, 0),
+            detail("hit", 2, 7, [(0, 3)]),
+            detail("hit", 2, 11, [(0, 3)]),
+            detail("hit", 3, 15, [(0, 3)]),
+            context_line("end", 4, 19),
+        ]
+        check(path, [{"id": 16, "matches": {"items": context}}], "-o -C 1 -e hit", filter="id == 16")
+        for flags, summary in [
+            ("-c", {"count": 2}),
+            ("-co", {"count": 3}),
+            ("-co -m 1", {"count": 2}),
+            ("-co -M 1", {"count": 3}),
+            ("-l -co", {}),
+        ]:
+            check(path, [{"id": 16, "matches": summary}], f"{flags} -e hit", filter="id == 16")
+
+        check("payload", documents[2:3], filter="revision >= 4", limit=1, offset=1)
+        check('payload["message"]', [{**messages[0], "payload": reference}], limit=1, output_fields=["id", "payload"])
+        filtered, _ = self.query(
+            client,
+            name,
+            filter="revision >= 0",
+            output_fields=["id"],
+            limit=100,
+            function_chains=[_grep_chain("-F -e error", field="payload", export=False)],
+            consistency_level="Strong",
+            ignore_growing=sealed,
+        )
+        assert list(filtered) == [{"id": 1}, {"id": 4}, {"id": 5}, {"id": 6}]
+        self.delete(client, name, ids=[1])
+        check('payload["message"]', messages[1:])
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("dynamic", [False, True])
+    def test_grep_json_invalid_inputs_and_outputs(self, dynamic):
+        client = self._client()
+        name = self._create_json(client, dynamic)
+        self.insert(client, name, [{"id": 1, "revision": 1, "payload": {"message": "error"}, "vector": [1.0, 0.0]}])
+        inputs = ["$meta", '$meta["message"]', '$meta["log"]["message"]', "$meta[0]"]
+        outputs = []
+        if dynamic:
+            inputs += [
+                "other_key",
+                'events[0]["msg"]',
+                '(payload["message"])',
+                '($meta["message"])',
+                'payload[""]',
+                '$meta[""]',
+                "payload[]",
+                'payload["a"] extra',
+                "revision[0]",
+            ]
+            outputs = ["payload", 'payload["other"]', "$meta", '$meta["x"]']
+        cases = [(field, "matches") for field in inputs] + [("payload", output) for output in outputs]
+        for field, output in cases:
+            chain = _grep_chain("-F -e error", field=field, output=output)
+            with pytest.raises(MilvusException) as error:
+                client.query(
+                    name,
+                    filter="revision >= 0",
+                    output_fields=["id"],
+                    function_chains=[chain],
+                    limit=10,
+                    timeout=120,
+                    consistency_level="Strong",
+                )
+            self._assert_input_error(error.value, 1100)
 
 
 def new_client(db_name=""):
@@ -1530,8 +1700,8 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             ("--line-number -e error", 1100, 'unsupported grep option "--line-number"'),
             ("-S -e error", 1100, "unsupported grep option -S"),
             ("--smart-case -e error", 1100, 'unsupported grep option "--smart-case"'),
-            ("-o -e error", 1100, "unsupported grep option -o"),
-            ("--only-matching -e error", 1100, 'unsupported grep option "--only-matching"'),
+            ("-M-1 -e error", 1100, "grep max-columns must be an unsigned decimal integer"),
+            ("--only-matching=true -e error", 1100, "does not accept a value"),
             ("-c -m 1 -e '['", 2042, "invalid regex"),
             ("-l -m 1 -e '['", 2042, "invalid regex"),
             ("-P -e error", 1100, "unsupported grep option -P"),
@@ -1677,21 +1847,38 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
         )
         assert assert_results(result, rows, expected, fields, match_field="text_hits") == baseline
 
-        input_fields = (
-            "missing_text",
-            "id",
-            "meta",
-            "tags",
-            "vector",
-            "dynamic_text",
-            'meta["text"]',
-            "tags[0]",
-            "parts[text]",
+        options = dict(
+            collection_name=collection_name,
+            filter="",
+            output_fields=["id", "meta"],
+            limit=100,
+            consistency_level="Strong",
+            timeout=60,
         )
+        for field in ("meta", 'meta["text"]'):
+            expected_json = []
+            for row in rows:
+                meta = row["meta"]
+                text = json.dumps(meta, separators=(",", ":")) if field == "meta" else meta["text"]
+                expected_json.append(
+                    {"id": row["id"], "meta": meta, "matches": {"items": _literal_details(text, "error")}}
+                )
+            chain = grep_chain("-F -e error", text_field=field)
+            assert (
+                list(client.grep(text_field=field, args="-F -e error", match_field="matches", **options))
+                == expected_json
+            )
+            assert list(client.query(function_chains=chain, **options)) == expected_json
+
+        unsupported_type = "must be a VarChar, Text or JSON field"
         field_cases = [
-            (field, "matches", MilvusException, "must be a schema VarChar or Text field") for field in input_fields
-        ]
-        field_cases += [
+            ("missing_text", "matches", MilvusException, "invalid grep input"),
+            ("dynamic_text", "matches", MilvusException, "invalid grep input"),
+            ("id", "matches", MilvusException, unsupported_type),
+            ("tags", "matches", MilvusException, unsupported_type),
+            ("vector", "matches", MilvusException, unsupported_type),
+            ("tags[0]", "matches", MilvusException, "must be a JSON path"),
+            ("parts[text]", "matches", MilvusException, unsupported_type),
             ("content", "content", MilvusException, "must not overwrite its input field"),
             ("content", "id", MilvusException, "conflicts with a schema field"),
             ("content", "parts", MilvusException, 'grep output "parts" conflicts with a schema field'),

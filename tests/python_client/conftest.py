@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import functools
 import logging
 import os
@@ -487,6 +488,89 @@ def pytest_configure(config):
         from spark_backfill.config import ensure_serial_execution
 
         ensure_serial_execution(getattr(config.option, "numprocesses", None))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_node_collection_finished(node, ids):
+    # Only the controller sees which worker failures xdist actually delivered before -x.
+    config = node.config
+    plugins = config.pluginmanager
+    if plugins.hasplugin("running-requests-receipts"):
+        return
+    target = os.path.join(os.path.dirname(__file__), "milvus_client", "test_milvus_client_running_requests.py")
+    path = os.path.relpath(target, config.rootpath).replace(os.sep, "/")
+    if any(nodeid.startswith(path + "::") for nodeid in ids):
+        plugins.register(_RunningRequestReceipts(), "running-requests-receipts")
+
+
+class _RunningRequestReceipts:
+    def __init__(self):
+        self.received = set()
+
+    def pytest_runtest_logreport(self, report):
+        receipt = getattr(report, "running_request_cleanup_receipt", None)
+        if report.failed and receipt:
+            self.received.add(receipt)
+
+    def pytest_collectreport(self, report):
+        self.pytest_runtest_logreport(report)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session):
+        # Local xdist workers share this run's basetemp. Never replay cleanup RPCs.
+        config = session.config
+        directory = config._tmp_path_factory._basetemp
+        if directory is None:
+            return
+        missing = []
+        # Path.glob can silently suppress directory I/O errors.
+        records = []
+        for attempt in range(2):
+            try:
+                records = list(directory.iterdir())
+            except OSError as error:
+                if not attempt and error.errno == errno.EIO:
+                    continue
+                if (
+                    isinstance(error, FileNotFoundError)
+                    and session.exitstatus == pytest.ExitCode.OK
+                    and config.getini("tmp_path_retention_policy") == "failed"
+                    and config.getoption("basetemp") is None
+                ):
+                    return  # pytest already removed the successful run's temporary directory.
+                missing.append(f"Cannot enumerate cleanup records: {type(error).__name__}")
+            break
+        for record in records:
+            if not record.match("running-requests-cleanup-*.txt") or record.name in self.received:
+                continue
+            for attempt in range(2):
+                try:
+                    detail = record.read_text(encoding="utf-8")
+                    missing.append(detail or f"Empty cleanup record: {record.name}")
+                except (OSError, UnicodeError) as error:
+                    if not attempt and getattr(error, "errno", None) == errno.EIO:
+                        continue
+                    missing.append(f"Cannot read {record.name}: {type(error).__name__}")
+                break
+        if not missing:
+            return
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        config.hook.pytest_collectreport(
+            report=pytest.CollectReport(
+                nodeid="Running-request resource cleanup",
+                outcome="failed",
+                result=None,
+                longrepr="\n".join(missing),
+            )
+        )
+        # The JUnit plugin may already have written the report before xdist shut down.
+        if config.getoption("xmlpath", default=None):
+            from _pytest.junitxml import xml_key
+
+            xml = config.stash.get(xml_key, None)
+            if xml is not None:
+                xml.pytest_sessionfinish()
 
 
 def pytest_runtest_setup(item):

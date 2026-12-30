@@ -34,6 +34,7 @@
 #include "common/QueryResult.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"

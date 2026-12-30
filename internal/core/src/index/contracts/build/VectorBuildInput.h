@@ -23,7 +23,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/OpContext.h"
 #include "common/ValidityView.h"
 #include "index/contracts/build/IArtifactBuilder.h"

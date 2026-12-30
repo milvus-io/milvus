@@ -42,6 +42,7 @@ type functionConfig struct {
 	RerankModelProviders          ParamGroup `refreshable:"true"`
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
+	AnalyzerOnError               ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
@@ -356,6 +357,15 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		},
 	}
 	p.AnalyzerMaxDictSize.Init(base.mgr)
+
+	p.AnalyzerOnError = ParamItem{
+		Key:          "function.analyzer.on_error",
+		Version:      "3.1.0",
+		DefaultValue: "panic",
+		Doc:          "Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.",
+		Export:       true,
+	}
+	p.AnalyzerOnError.Init(base.mgr)
 
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",

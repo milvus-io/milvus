@@ -85,7 +85,7 @@ func (w *roWALAdaptorImpl) WaitThrough(ctx context.Context, ts uint64) error {
 
 // prepareReplicaWriter uses the live reader as the witness for physical writer
 // selection. It retains the cursor's messages for ordinary bounded recovery.
-func prepareReplicaWriter(ctx context.Context, physical *recoveryStreamBuilderImpl, cursor *replica.RecoveryCursor, buffer *replica.Buffer, checkpoint message.MessageID) (message.ImmutableMessage, error) {
+func prepareReplicaWriter(ctx context.Context, physical *recoveryStreamBuilderImpl, cursor *replica.RecoveryCursor, buffer *replica.Buffer, checkpoint message.MessageID, activate func(context.Context, message.WALName) error) (message.ImmutableMessage, error) {
 	tick, start := buffer.WriterPosition()
 	var probe message.ImmutableMessage
 	var err error
@@ -94,6 +94,12 @@ func prepareReplicaWriter(ctx context.Context, physical *recoveryStreamBuilderIm
 	}
 	for {
 		if start != nil {
+			// A late AlterWAL can lead from an exclusive writer to a backend that requires grace.
+			if activate != nil {
+				if err := activate(ctx, start.WALName()); err != nil {
+					return nil, err
+				}
+			}
 			probe, err = physical.SwitchWAL(ctx, start)
 		}
 		if err != nil {

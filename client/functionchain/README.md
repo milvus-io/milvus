@@ -45,6 +45,37 @@ booleans, signed integers, unsigned integers within int64 range, floats, strings
 `[]byte`, slices/arrays and string-keyed maps. Strings are literals; use `Col` for
 field references. Nil literals and cyclic parameter structures are rejected.
 
+## Combining numeric values
+
+`fc.NumCombine` accepts column references, signed integer literals, and finite
+floating-point literals. Include at least one column. A single column is valid
+when you set `min_value` or `max_value`. The Go helper defaults to `sum`.
+
+This L2 chain bounds a quality signal, blends it with a freshness signal,
+and uses a fallback score when neither signal is available.
+
+```go
+chain := fc.NewFunctionChain(fc.L2Rerank).
+    Map("quality", fc.NumCombine(fc.Col("raw_quality")).
+        WithParam("min_value", 0.0).WithParam("max_value", 1.0)).
+    Map("blend", fc.NumCombine(fc.Col("quality"), fc.Col("freshness")).
+        WithParam("mode", "weighted_avg").
+        WithParam("weights", []float64{3, 1}).
+        WithParam("null_policy", "skip").
+        WithParam("max_value", 0.9)).
+    Map("$score", fc.NumCombine(fc.Col("blend"), 0.5).WithParam("mode", "first")).
+    SortBy(fc.Col("$score"), true, fc.Col("$id"))
+```
+
+With `skip`, a missing signal drops out along with its weight. If only
+`freshness` is available, the blend equals that value capped at 0.9.
+If no positive weight remains, `weighted_avg` returns NULL. The final
+`first` skips NULLs by default, so it substitutes 0.5 while preserving
+a valid score of zero. Other modes default to `propagate`.
+
+See the [`num_combine` reference](../../docs/design-docs/design_docs/20260624-function-chain-api.md#num_combine)
+for all modes, weight constraints, and NULL policies.
+
 ## Hybrid search
 
 For a top-level chain, use one `L2Rerank` chain with exactly one `Merge`
@@ -98,18 +129,23 @@ The JSON column contains one result object per selected input:
 | Arguments | Result |
 |---|---|
 | Default | `{"items":[...]}` containing matching and requested context lines |
-| `-c` / `--count` | `{"count":N}` for a matching-line count |
+| `-o` / `--only-matching` | `{"items":[...]}` emitting one item per occurrence (without trailing LF) while keeping requested context lines |
+| `-M COUNT` / `--max-columns COUNT` | Omits `text` and `starts`/`ends` for detail items exceeding `COUNT` bytes (`0` disables the cap) |
+| `-c` / `--count` | `{"count":N}` for matching lines, or occurrences when combined with `-o` |
 | `-l` / `--files-with-matches` | `{}` indicating that the selected input matches |
 
-Each details item contains `type` (`match` or `context`), `text` (including its
-original line terminator), `line_number`, `absolute_offset`, and paired
-`starts`/`ends` arrays of half-open byte spans relative to `text`. Context items
-have empty span arrays. Nonmatching inputs are omitted in every mode; `{}` is a
-successful existence result, not a missing value.
+Each details item contains `type` (`match` or `context`), `text` (original line
+including its line terminator, an individual occurrence without trailing LF
+under `-o`, or `""` when omitted by `-M`), `line_number`, `absolute_offset`,
+and paired `starts`/`ends` arrays of half-open byte spans relative to `text`.
+Context and omitted items have empty span arrays. Nonmatching inputs are omitted
+in every mode; `{}` is a successful existence result, not a missing value.
 
-Count mode counts each matching line once and ignores context windows. With a
-positive `-m M`, the count is capped at M. A count equal to M does not indicate
-whether additional matching lines exist; no completeness flag is returned.
+Count mode counts each matching line once (or each occurrence when `-o` is also
+set) and ignores `-M` and context windows. With a positive `-m M`, matching
+stops after processing the Mth matching line (so `-c` is capped at M, while
+`-c -o` can exceed M). A capped count does not indicate whether additional
+matching lines exist; no completeness flag is returned.
 A final `-m 0` selects no inputs. When both
 `-c` and `-l` are present, existence mode wins regardless of argument order.
 Consumers should tolerate additional JSON keys. For element-level queries,

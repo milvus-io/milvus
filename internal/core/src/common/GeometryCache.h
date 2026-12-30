@@ -21,7 +21,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Geometry.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "geos_c.h"
 #include "log/Log.h"
 

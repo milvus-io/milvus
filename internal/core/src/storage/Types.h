@@ -22,7 +22,7 @@
 #include <unordered_map>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "fmt/core.h"
 #include "pb/schema.pb.h"
 
@@ -168,11 +168,6 @@ struct MmapConfig {
     [[nodiscard]] bool
     GetMmapPopulate() const {
         return mmap_populate;
-    }
-
-    [[nodiscard]] bool
-    GetMmapWriteback() const {
-        return mmap_writeback;
     }
 
     [[nodiscard]] bool

@@ -371,8 +371,11 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	require.NoError(t, params.SaveGroup(map[string]string{urlKey: "http://a.test/ipadic.tar.gz, http://b.test/ipadic.tar.gz"}))
 	defer params.FunctionCfg.LocalResourcePath.SwapTempValue(previousPath)
 	defer params.Reset(urlKey)
+	previousPolicy := params.FunctionCfg.AnalyzerOnError.SwapTempValue("empty")
+	defer params.FunctionCfg.AnalyzerOnError.SwapTempValue(previousPolicy)
 
 	options := BuildRuntimeOptions()
+	assert.Equal(t, "empty", options["on_error"])
 	assert.Equal(t, params.TLSAllowedPath.GetValue(), options["tls_allowed_path"])
 	assert.Equal(t, localResourcePath, options[DefaultDictPathKey])
 	assert.Equal(t, pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()), options[ResourcePathKey])

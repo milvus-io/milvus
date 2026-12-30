@@ -23,6 +23,7 @@
 #include <arrow/filesystem/mockfs.h>
 #include <arrow/record_batch.h>
 #include <arrow/type_fwd.h>
+#include <arrow/util/base64.h>
 #include <boost/filesystem/operations.hpp>
 #include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
@@ -41,12 +42,14 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -75,7 +78,10 @@
 #include "common/Span.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "common/Utils.h"
+#include "common/ValidityView.h"
 #include "common/VirtualPK.h"
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
@@ -87,7 +93,11 @@
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
+#include "index/Families.h"
+#include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
+#include "index/contracts/Registry.h"
+#include "index/contracts/build/ScalarBuildInput.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
@@ -111,11 +121,17 @@
 #include "segcore/search_result_export_c.h"
 #include "segcore/Types.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
+#include "milvus-storage/segment/segment_writer.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/KeyRetriever.h"
+#include "storage/MemFileManagerImpl.h"
+#include "storage/PluginLoader.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/artifact/Artifact.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
@@ -326,8 +342,11 @@ class BlockingMetadataReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string& predicate) const override {
-        return reader_->get_record_batch_reader(predicate);
+    get_record_batch_reader(const std::string& predicate,
+                            folly::Executor::KeepAlive<> executor,
+                            size_t parallelism) const override {
+        return reader_->get_record_batch_reader(
+            predicate, std::move(executor), parallelism);
     }
 
     OpenResult
@@ -1837,6 +1856,320 @@ TEST_P(TestLazyManifest, PreparedPlanKeepsDisabledWarmupBeforeExecution) {
     ASSERT_NE(replaced, nullptr);
     EXPECT_TRUE(replaced->IsLazy());
     EXPECT_FALSE(replaced->IsMaterialized());
+}
+
+namespace {
+
+// Serialize the index so the prepared plan loads it through the sealed loader.
+void
+AddBackfillSortIndex(proto::segcore::SegmentLoadInfo& info,
+                     FieldId field,
+                     const std::vector<int64_t>& values,
+                     ValidityView validity = {}) {
+    const index::ScalarBuildBatch<int64_t> batch{values, validity};
+    const Config params{{"field_type", DataType::INT64},
+                        {"value_type", DataType::INT64},
+                        {"nested", false},
+                        {"nullable", true},
+                        {index::SCALAR_INDEX_ENGINE_VERSION, 3}};
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(index::families::kSort, params);
+    auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+    constexpr int64_t kIndexID = 6001;
+    constexpr int64_t kBuildID = 7001;
+    constexpr int64_t kIndexVersion = 1;
+    storage::FieldDataMeta field_meta{
+        info.collectionid(), info.partitionid(), info.segmentid(), field.get()};
+    storage::IndexMeta index_meta{
+        info.segmentid(), field.get(), kBuildID, kIndexVersion};
+    storage::FileManagerContext file_ctx(
+        field_meta,
+        index_meta,
+        storage::RemoteChunkManagerSingleton::GetInstance()
+            .GetRemoteChunkManager(),
+        GetDefaultArrowFileSystem());
+    storage::MemFileManagerImpl manager(file_ctx);
+    const auto name =
+        index::PackedScalarIndexFileName(index::ScalarIndexType::STLSORT);
+    auto writer = manager.CreateIndexEntryWriterUnified(name);
+    artifact->Serialize(*writer);
+    writer->Finish();
+    const auto file = manager.GetRemoteIndexObjectPrefix() + "/" + name;
+
+    auto* idx = info.add_index_infos();
+    idx->set_fieldid(field.get());
+    idx->set_indexid(kIndexID);
+    idx->set_buildid(kBuildID);
+    idx->set_index_version(kIndexVersion);
+    idx->set_current_scalar_index_version(3);
+    idx->set_num_rows(values.size());
+    idx->set_index_size(writer->GetTotalBytesWritten());
+    idx->add_index_file_paths(file);
+    for (const auto& [key, value] : std::map<std::string, std::string>{
+             {index::INDEX_TYPE, index::ASCENDING_SORT},
+             {milvus::LOAD_PRIORITY, "HIGH"},
+             {"warmup", "sync"}}) {
+        auto* param = idx->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+}
+
+// Read the physical column directly so the index cannot mask a stale default.
+void
+ExpectBackfillColumn(ChunkedSegmentSealedImpl& sealed,
+                     FieldId field,
+                     const std::vector<int64_t>& expected,
+                     bool filled,
+                     ValidityView validity = {}) {
+    auto state = sealed.TestGetPublishedStateSnapshot();
+    EXPECT_EQ(state->load_info->IsFieldFilledWithDefault(field), filled);
+    ASSERT_TRUE(state->runtime->fields.contains(field));
+    auto take = state->runtime->fields.at(field)->Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::Range(0, expected.size()),
+            ColumnInterface::TargetType::Int64});
+    ASSERT_NE(take, nullptr);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto item = take->Get<int64_t>(i);
+        const bool valid = !validity || validity[i];
+        EXPECT_EQ(item.is_valid, valid);
+        if (valid) {
+            EXPECT_EQ(item.value, expected[i]);
+        } else {
+            EXPECT_FALSE(item.value.has_value());
+        }
+    }
+}
+
+}  // namespace
+
+TEST(ChunkedSegmentSealedStorageV2, RawIndexSkipsOnlyUnneededBinlogActions) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto field = schema->AddDebugField("added", DataType::INT64, true);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(STORAGE_V2);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(1);
+    group->add_child_fields(field.get());
+    group->add_binlogs()->set_log_path("/backfill");
+    SegmentLoadInfo target(info, schema);
+    ChunkedSegmentSealedImpl sealed(schema, nullptr, config, 3293);
+    LoadDiffInputState existing;
+    existing.ready_index_raw_data.emplace(field, true);
+    LoadDiff diff;
+    diff.binlogs_to_replace.emplace_back(std::vector<FieldId>{field}, *group);
+    auto prepare = [&] {
+        return sealed.TestPrepareLoadActions(target, diff, schema, existing);
+    };
+    EXPECT_TRUE(prepare().binlogs_to_replace.empty());
+    existing.raw_ready_fields.insert(field);
+    EXPECT_EQ(prepare().binlogs_to_replace.size(), 1u);
+    existing.raw_ready_fields.clear();
+    existing.stored_fields.insert(field);
+    EXPECT_EQ(prepare().binlogs_to_replace.size(), 1u);
+    diff.field_data_to_drop.insert(field);
+    EXPECT_TRUE(prepare().binlogs_to_replace.empty());
+    diff.field_data_to_drop.clear();
+    diff.binlogs_to_load.swap(diff.binlogs_to_replace);
+    EXPECT_TRUE(prepare().binlogs_to_load.empty());
+}
+
+TEST(ChunkedSegmentSealedStorageV2,
+     PreparedBinlogBackfillReplacesIndexedDefault) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(0);
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(1);
+    DefaultValueType default_value;
+    default_value.set_long_data(7);
+    const auto added = evolved->AddDebugFieldWithDefaultValue(
+        "added", DataType::INT64, default_value);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        evolved, LoadScope::FromLegacySchema(*evolved));
+
+    // Write the PK and timestamp separately from the nullable backfill group.
+    auto fs = GetDefaultArrowFileSystem();
+    const auto root = UniqueManifestTestPath("prepared_binlog_backfill");
+    StorageV2TempDirGuard dir_guard(fs, root);
+    ASSERT_TRUE(fs->CreateDir(root).ok());
+    std::vector<std::string> paths{root + "/1.parquet", root + "/2.parquet"};
+    std::vector<std::vector<int>> groups{{0, 1}, {2}};
+    auto storage_config = milvus_storage::StorageConfig();
+    auto arrow_schema = evolved->ConvertToArrowSchema();
+    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+                      fs, paths, arrow_schema, storage_config, groups)
+                      .ValueOrDie();
+    const std::vector<int64_t> values{31, 0, 23, 44};
+    const bool valid[] = {true, false, true, true};
+    const auto validity = ValidityView::FromExpanded(valid);
+    arrow::Int64Builder ids;
+    arrow::Int64Builder backfill;
+    ASSERT_TRUE(ids.AppendValues({1, 2, 3, 4}).ok());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto status =
+            valid[i] ? backfill.Append(values[i]) : backfill.AppendNull();
+        ASSERT_TRUE(status.ok());
+    }
+    auto rows = ids.Finish().ValueOrDie();
+    auto batch =
+        arrow::RecordBatch::Make(arrow_schema,
+                                 values.size(),
+                                 {rows, rows, backfill.Finish().ValueOrDie()});
+    ASSERT_TRUE(writer->Write(batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3292);
+    info.set_collectionid(1);
+    info.set_partitionid(1);
+    info.set_storageversion(STORAGE_V2);
+    info.set_num_of_rows(values.size());
+    auto add_group = [&](int group_id,
+                         std::initializer_list<FieldId> children) {
+        auto* group = info.add_binlog_paths();
+        group->set_fieldid(group_id);
+        for (const auto child : children) {
+            group->add_child_fields(child.get());
+        }
+        auto* log = group->add_binlogs();
+        log->set_log_path(paths[group_id]);
+        log->set_entries_num(values.size());
+        log->set_memory_size(values.size() * children.size() * sizeof(int64_t));
+    };
+    add_group(0, {pk, TimestampFieldID});
+    ChunkedSegmentSealedImpl sealed(schema, nullptr, config, info.segmentid());
+    sealed.SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed.PrepareLoadPlan(&ctx);
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed.HasFieldData(pk));
+
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    const std::vector<int64_t> defaults(values.size(), 7);
+    ExpectBackfillColumn(sealed, added, defaults, true);
+
+    AddBackfillSortIndex(info, added, values, validity);
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_TRUE(plan->diff.indexes_to_load.contains(added));
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed.IndexHasRawData(added));
+    ExpectBackfillColumn(sealed, added, defaults, true);
+
+    add_group(1, {added});
+    plan = sealed.PrepareLoadPlan(&ctx, &info, layout);
+    EXPECT_TRUE(plan->diff.binlogs_to_load.empty());
+    EXPECT_TRUE(plan->diff.field_data_to_drop.empty());
+    ASSERT_EQ(plan->diff.binlogs_to_replace.size(), 1u);
+    EXPECT_EQ(plan->diff.binlogs_to_replace.front().first,
+              std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed.ExecuteLoadPlan(&ctx, *plan));
+    EXPECT_TRUE(sealed.IndexHasRawData(added));
+    ExpectBackfillColumn(sealed, added, values, false, validity);
+}
+
+TEST_P(TestLazyManifest, PreparedBackfillReplacesDefaultAfterScalarIndex) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    const auto path = UniqueManifestTestPath("prepared_scalar_backfill");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    schema_->set_schema_version(0);
+    const std::vector<int64_t> values{31, 12, 23, 44};
+    milvus::test::V3SegmentTestData data(
+        schema_, 1, values.size(), 128, TestLocalPath, path);
+    auto info = MakeV3ManifestLoadInfo(data, 3291 + (GetParam() ? 100 : 0));
+    auto segment =
+        CreateSealedSegment(schema_, nullptr, info.segmentid(), config, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed->PrepareLoadPlan(&ctx);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+
+    auto evolved = std::make_shared<Schema>(*schema_);
+    evolved->set_schema_version(1);
+    DefaultValueType default_value;
+    default_value.set_long_data(7);
+    const auto added = evolved->AddDebugFieldWithDefaultValue(
+        "added", DataType::INT64, default_value);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        evolved, LoadScope::FromLegacySchema(*evolved));
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{added});
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    const std::vector<int64_t> defaults(values.size(), 7);
+    ExpectBackfillColumn(*sealed, added, defaults, true);
+
+    AddBackfillSortIndex(info, added, values);
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    ASSERT_TRUE(plan->diff.indexes_to_load.contains(added));
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    ASSERT_TRUE(sealed->IndexHasRawData(added));
+    ExpectBackfillColumn(*sealed, added, defaults, true);
+
+    // Commit just the new group, retaining every file from the first revision.
+    auto extra = std::make_shared<Schema>();
+    extra->AddField(
+        FieldName("added"), added, DataType::INT64, true, default_value);
+    arrow::Int64Builder builder;
+    ASSERT_TRUE(builder.AppendValues(values).ok());
+    auto batch = arrow::RecordBatch::Make(extra->ConvertToLoonArrowSchema(),
+                                          values.size(),
+                                          {builder.Finish().ValueOrDie()});
+    const auto source_path = path + "/backfill";
+    const auto source_version = milvus::test::WriteRecordBatchesToV3(
+        extra, source_path, {batch}, std::to_string(added.get()));
+    auto source = milvus_storage::api::transaction::Transaction::Open(
+                      fs, source_path, source_version)
+                      .ValueOrDie();
+    auto manifest = source->GetManifest().ValueOrDie();
+    ASSERT_EQ(manifest->columnGroups().size(), 1u);
+    auto txn = milvus_storage::api::transaction::Transaction::Open(
+                   fs, data.BasePath(), data.Version())
+                   .ValueOrDie();
+    txn->AddColumnGroup(manifest->columnGroups().front());
+    const auto version = txn->Commit().ValueOrDie();
+    ASSERT_EQ(version, data.Version() + 1);
+    info.set_manifest_path(
+        nlohmann::json({{"base_path", data.BasePath()}, {"ver", version}})
+            .dump());
+    plan = sealed->PrepareLoadPlan(&ctx, &info, layout);
+    EXPECT_TRUE(plan->diff.indexes_to_load.empty());
+    EXPECT_TRUE(plan->diff.column_groups_to_lazyload.empty());
+    EXPECT_TRUE(plan->diff.column_groups_to_load.empty());
+    EXPECT_EQ(plan->diff.column_groups_to_lazyreplace.size(), 1u);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    EXPECT_TRUE(sealed->IndexHasRawData(added));
+    ExpectBackfillColumn(*sealed, added, values, false);
 }
 
 TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
@@ -7602,4 +7935,496 @@ TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
     auto values = segment->bulk_subscript(nullptr, added, offsets, 3);
     ASSERT_EQ(values->scalars().long_data().data_size(), 3);
     EXPECT_EQ(values->scalars().long_data().data(1), 2);
+}
+
+TEST(LazyManifest, VortexColumnGroupLoadsEncryptedWithCipherPlugin) {
+    struct FixedDecryptor : storage::plugin::IDecryptor {
+        explicit FixedDecryptor(std::string key) : key_(std::move(key)) {
+        }
+        std::string
+        Decrypt(const std::string& ciphertext) const override {
+            return ciphertext;
+        }
+        std::string
+        Decrypt(std::string_view ciphertext) const override {
+            return std::string(ciphertext);
+        }
+        std::string
+        Decrypt(const void* data, size_t len) const override {
+            return std::string(static_cast<const char*>(data), len);
+        }
+        std::string
+        GetKey() const override {
+            return key_;
+        }
+        std::string key_;
+    };
+
+    struct FixedCipherPlugin : storage::plugin::ICipherPlugin {
+        FixedCipherPlugin(int64_t ez_id,
+                          int64_t collection_id,
+                          std::string edek,
+                          std::string dek)
+            : ez_id_(ez_id),
+              collection_id_(collection_id),
+              edek_(std::move(edek)),
+              dek_(std::move(dek)) {
+        }
+        std::string
+        getPluginName() const override {
+            return "CipherPlugin";
+        }
+        void
+        Update(int64_t, int64_t, const std::string&) override {
+        }
+        std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+        GetEncryptor(int64_t, int64_t) const override {
+            return {nullptr, {}};
+        }
+        std::shared_ptr<storage::plugin::IDecryptor>
+        GetDecryptor(int64_t ez_id,
+                     int64_t collection_id,
+                     const std::string& safe_key) const override {
+            if (ez_id == ez_id_ && collection_id == collection_id_ &&
+                safe_key == edek_) {
+                return std::make_shared<FixedDecryptor>(dek_);
+            }
+            return nullptr;
+        }
+        std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+        GetEncryptorForKeyset(int64_t, int64_t, const std::string&) override {
+            return {nullptr, {}};
+        }
+        std::shared_ptr<storage::plugin::IDecryptor>
+        GetDecryptorForKeyset(int64_t,
+                              int64_t,
+                              const std::string&,
+                              const std::string&) const override {
+            return nullptr;
+        }
+        int64_t ez_id_;
+        int64_t collection_id_;
+        std::string edek_;
+        std::string dek_;
+    };
+
+    constexpr int64_t kEzId = 17;
+    constexpr int64_t kCollectionId = 23;
+    const std::string kEdek = "vortex-test-edek";
+    const std::string kDek = "0123456789abcdef";
+
+    auto& loader = storage::PluginLoader::GetInstance();
+    auto prev_plugin = loader.getCipherPlugin();
+    auto restore_plugin =
+        folly::makeGuard([&loader, prev = std::move(prev_plugin)] {
+            loader.unregisterPluginForTest("CipherPlugin");
+            if (prev) {
+                loader.registerPluginForTest(prev);
+            }
+        });
+    loader.registerPluginForTest(
+        std::make_shared<FixedCipherPlugin>(kEzId, kCollectionId, kEdek, kDek));
+
+    const FieldId pk_id(100);
+    const FieldId text_id(101);
+    proto::schema::CollectionSchema schema_proto;
+    auto* zone = schema_proto.add_properties();
+    zone->set_key("cipher.ezID");
+    zone->set_value(std::to_string(kEzId));
+
+    auto* pk_field = schema_proto.add_fields();
+    pk_field->set_fieldid(pk_id.get());
+    pk_field->set_name("pk");
+    pk_field->set_data_type(proto::schema::DataType::Int64);
+    pk_field->set_is_primary_key(true);
+
+    auto* text_field = schema_proto.add_fields();
+    text_field->set_fieldid(text_id.get());
+    text_field->set_name("text");
+    text_field->set_data_type(proto::schema::DataType::VarChar);
+    auto* max_len = text_field->add_type_params();
+    max_len->set_key("max_length");
+    max_len->set_value("256");
+    auto* local_fmt = text_field->add_type_params();
+    local_fmt->set_key(LOCAL_FORMAT_KEY);
+    local_fmt->set_value(LOCAL_FORMAT_VORTEX);
+
+    const auto schema = Schema::ParseFrom(schema_proto);
+    ASSERT_TRUE(schema->has_encryption_zone());
+
+    const auto path = UniqueManifestTestPath("vortex_cmek_sealed");
+    const auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    ASSERT_TRUE(fs->CreateDir(path).ok());
+
+    auto enc_props =
+        *storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    enc_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+    enc_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(kDek);
+    enc_props[PROPERTY_WRITER_ENC_META] =
+        storage::EncodeKeyMetadata(kEzId, kCollectionId, kEdek);
+    enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string("AES_GCM_V1");
+    auto enc_props_ptr =
+        std::make_shared<const milvus_storage::api::Properties>(enc_props);
+
+    constexpr int64_t kRows = 8;
+    arrow::Int64Builder pk_builder;
+    arrow::StringBuilder text_builder;
+    for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_TRUE(pk_builder.Append(i + 100).ok());
+        ASSERT_TRUE(text_builder.Append("secret_" + std::to_string(i)).ok());
+    }
+    std::shared_ptr<arrow::Array> pk_arr, text_arr;
+    ASSERT_TRUE(pk_builder.Finish(&pk_arr).ok());
+    ASSERT_TRUE(text_builder.Finish(&text_arr).ok());
+
+    auto write_group = [&](const std::string& filename,
+                           const std::shared_ptr<arrow::RecordBatch>& batch) {
+        auto writer =
+            milvus_storage::vortex::VortexFileWriter::Open(
+                fs, batch->schema(), path + "/" + filename, enc_props_ptr)
+                .ValueOrDie();
+        EXPECT_TRUE(writer->Write(batch).ok());
+        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+        group->columns = batch->schema()->field_names();
+        group->format = LOON_FORMAT_VORTEX;
+        group->files = {writer->Close().ValueOrDie()};
+        return group;
+    };
+
+    auto pk_group = write_group(
+        "pk.vortex",
+        arrow::RecordBatch::Make(
+            arrow::schema({arrow::field(
+                std::to_string(pk_id.get()), arrow::int64(), false)}),
+            kRows,
+            {pk_arr}));
+    auto text_group = write_group(
+        "text.vortex",
+        arrow::RecordBatch::Make(
+            arrow::schema({arrow::field(
+                std::to_string(text_id.get()), arrow::utf8(), false)}),
+            kRows,
+            {text_arr}));
+
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs, path)
+                   .ValueOrDie();
+    txn->AppendFiles({pk_group, text_group});
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3201);
+    info.set_collectionid(kCollectionId);
+    info.set_num_of_rows(kRows);
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(nlohmann::json({{"base_path", path},
+                                           {"ver", txn->Commit().ValueOrDie()}})
+                               .dump());
+
+    const LoadScope scope({pk_id.get(), text_id.get()});
+    ChunkedSegmentSealedImpl segment(
+        std::make_shared<const SealedFieldLayout>(schema, scope),
+        nullptr,
+        SegcoreConfig::default_config(),
+        info.segmentid());
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    const auto state = segment.TestGetPublishedStateSnapshot();
+    ASSERT_NE(dynamic_cast<const VortexColumn*>(
+                  state->runtime->fields.at(text_id).get()),
+              nullptr);
+
+    int64_t offsets[] = {0, 3, 7};
+    auto result = segment.bulk_subscript(nullptr, text_id, offsets, 3);
+    ASSERT_EQ(result->scalars().string_data().data_size(), 3);
+    EXPECT_EQ(result->scalars().string_data().data(0), "secret_0");
+    EXPECT_EQ(result->scalars().string_data().data(1), "secret_3");
+    EXPECT_EQ(result->scalars().string_data().data(2), "secret_7");
+}
+
+TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
+    struct FixedDecryptor : storage::plugin::IDecryptor {
+        explicit FixedDecryptor(std::string key) : key_(std::move(key)) {
+        }
+        std::string
+        Decrypt(const std::string& ciphertext) const override {
+            return ciphertext;
+        }
+        std::string
+        Decrypt(std::string_view ciphertext) const override {
+            return std::string(ciphertext);
+        }
+        std::string
+        Decrypt(const void* data, size_t len) const override {
+            return std::string(static_cast<const char*>(data), len);
+        }
+        std::string
+        GetKey() const override {
+            return key_;
+        }
+        std::string key_;
+    };
+
+    struct ToggleCipherPlugin : storage::plugin::ICipherPlugin {
+        ToggleCipherPlugin(int64_t ez_id,
+                           int64_t collection_id,
+                           std::string edek,
+                           std::string dek)
+            : ez_id_(ez_id),
+              collection_id_(collection_id),
+              edek_(std::move(edek)),
+              dek_(std::move(dek)) {
+        }
+        std::string
+        getPluginName() const override {
+            return "CipherPlugin";
+        }
+        void
+        Update(int64_t, int64_t, const std::string&) override {
+        }
+        std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+        GetEncryptor(int64_t, int64_t) const override {
+            return {nullptr, {}};
+        }
+        std::shared_ptr<storage::plugin::IDecryptor>
+        GetDecryptor(int64_t ez_id,
+                     int64_t collection_id,
+                     const std::string& safe_key) const override {
+            if (fail_transient) {
+                ThrowInfo(ErrorCode::StorageTransientError,
+                          "kms transient failure");
+            }
+            if (ez_id == ez_id_ && collection_id == collection_id_ &&
+                safe_key == edek_) {
+                return std::make_shared<FixedDecryptor>(dek_);
+            }
+            return nullptr;
+        }
+        std::pair<std::shared_ptr<storage::plugin::IEncryptor>, std::string>
+        GetEncryptorForKeyset(int64_t, int64_t, const std::string&) override {
+            return {nullptr, {}};
+        }
+        std::shared_ptr<storage::plugin::IDecryptor>
+        GetDecryptorForKeyset(int64_t,
+                              int64_t,
+                              const std::string&,
+                              const std::string&) const override {
+            return nullptr;
+        }
+        int64_t ez_id_;
+        int64_t collection_id_;
+        std::string edek_;
+        std::string dek_;
+        mutable bool fail_transient = false;
+    };
+
+    constexpr int64_t kEzId = 19;
+    constexpr int64_t kCollectionId = 29;
+    const std::string kEdek = "text-lob-edek";
+    const std::string kDek = "0123456789abcdef";
+
+    auto& loader = storage::PluginLoader::GetInstance();
+    auto prev_plugin = loader.getCipherPlugin();
+    auto restore_plugin =
+        folly::makeGuard([&loader, prev = std::move(prev_plugin)] {
+            loader.unregisterPluginForTest("CipherPlugin");
+            if (prev) {
+                loader.registerPluginForTest(prev);
+            }
+            GetGlobalTextColumnCache().Clear();
+        });
+    auto cipher =
+        std::make_shared<ToggleCipherPlugin>(kEzId, kCollectionId, kEdek, kDek);
+    loader.registerPluginForTest(cipher);
+
+    const FieldId pk_id(100);
+    const FieldId text_id(101);
+    proto::schema::CollectionSchema schema_proto;
+    auto* zone = schema_proto.add_properties();
+    zone->set_key("cipher.ezID");
+    zone->set_value(std::to_string(kEzId));
+
+    auto* pk_field = schema_proto.add_fields();
+    pk_field->set_fieldid(pk_id.get());
+    pk_field->set_name("pk");
+    pk_field->set_data_type(proto::schema::DataType::Int64);
+    pk_field->set_is_primary_key(true);
+
+    auto* text_field = schema_proto.add_fields();
+    text_field->set_fieldid(text_id.get());
+    text_field->set_name("doc");
+    text_field->set_data_type(proto::schema::DataType::Text);
+    auto* enable_match = text_field->add_type_params();
+    enable_match->set_key("enable_match");
+    enable_match->set_value("true");
+    auto* enable_analyzer = text_field->add_type_params();
+    enable_analyzer->set_key("enable_analyzer");
+    enable_analyzer->set_value("true");
+
+    const auto schema = Schema::ParseFrom(schema_proto);
+    ASSERT_TRUE(schema->has_encryption_zone());
+
+    const auto partition_path = UniqueManifestTestPath("text_cmek_part");
+    const auto seg_path = partition_path + "/3202";
+    const auto lob_path =
+        partition_path + "/lobs/" + std::to_string(text_id.get());
+    const auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, partition_path);
+    ASSERT_TRUE(fs->CreateDir(partition_path).ok());
+
+    auto enc_props =
+        *storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    enc_props[PROPERTY_WRITER_POLICY] =
+        std::string(LOON_COLUMN_GROUP_POLICY_SINGLE);
+    enc_props[PROPERTY_WRITER_FORMAT] = std::string(LOON_FORMAT_PARQUET);
+    enc_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+    enc_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(kDek);
+    enc_props[PROPERTY_WRITER_ENC_META] =
+        storage::EncodeKeyMetadata(kEzId, kCollectionId, kEdek);
+    enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string("AES_GCM_V1");
+    auto enc_props_ptr =
+        std::make_shared<const milvus_storage::api::Properties>(enc_props);
+
+    const std::string unique_token = "zzcmeklobtoken937";
+    const std::vector<std::string> expected_texts = {
+        "short inline",
+        std::string(2048, 'q') + " " + unique_token,
+        "tail inline",
+    };
+    arrow::Int64Builder pk_builder;
+    arrow::StringBuilder text_builder;
+    for (size_t i = 0; i < expected_texts.size(); ++i) {
+        ASSERT_TRUE(pk_builder.Append(static_cast<int64_t>(i + 1)).ok());
+        ASSERT_TRUE(text_builder.Append(expected_texts[i]).ok());
+    }
+    auto arrow_schema = arrow::schema({
+        arrow::field(std::to_string(pk_id.get()),
+                     arrow::int64(),
+                     false,
+                     arrow::key_value_metadata({"PARQUET:field_id"},
+                                               {std::to_string(pk_id.get())})),
+        arrow::field(
+            std::to_string(text_id.get()),
+            arrow::utf8(),
+            false,
+            arrow::key_value_metadata({"PARQUET:field_id"},
+                                      {std::to_string(text_id.get())})),
+    });
+    auto batch = arrow::RecordBatch::Make(
+        arrow_schema,
+        static_cast<int64_t>(expected_texts.size()),
+        {pk_builder.Finish().ValueOrDie(), text_builder.Finish().ValueOrDie()});
+
+    milvus_storage::segment::SegmentWriterConfig writer_cfg;
+    writer_cfg.segment_path = seg_path;
+    writer_cfg.properties = enc_props_ptr;
+    milvus_storage::lob_column::LobColumnConfig lob_cfg;
+    lob_cfg.field_id = text_id.get();
+    lob_cfg.lob_base_path = lob_path;
+    lob_cfg.inline_threshold = 64;
+    lob_cfg.max_lob_file_bytes = 1 << 20;
+    lob_cfg.flush_threshold_bytes = 1 << 20;
+    writer_cfg.lob_columns[text_id.get()] = lob_cfg;
+
+    auto writer = milvus_storage::segment::SegmentWriter::Create(
+                      fs, arrow_schema, writer_cfg)
+                      .ValueOrDie();
+    ASSERT_TRUE(writer->Write(batch).ok());
+    auto write_out = writer->Close().ValueOrDie();
+    ASSERT_EQ(write_out.lob_files.size(), 1u);
+
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs, seg_path)
+                   .ValueOrDie();
+    txn->AppendFiles(*write_out.column_groups);
+    for (const auto& lob_file : write_out.lob_files) {
+        txn->AddLobFile(lob_file);
+    }
+    const auto manifest_path =
+        nlohmann::json(
+            {{"base_path", seg_path}, {"ver", txn->Commit().ValueOrDie()}})
+            .dump();
+
+    // 1. Manifest TEXT reader (index-build path in storage/Util.cpp).
+    storage::FieldDataMeta field_meta{
+        kCollectionId, 1, 3202, text_id.get(), *text_field};
+    auto manifest_texts = storage::GetTextFieldDatasFromManifest(
+        manifest_path,
+        storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties(),
+        field_meta);
+    ASSERT_EQ(manifest_texts.size(), 1u);
+    ASSERT_EQ(manifest_texts[0]->get_num_rows(),
+              static_cast<int64_t>(expected_texts.size()));
+    for (size_t i = 0; i < expected_texts.size(); ++i) {
+        EXPECT_EQ(
+            *static_cast<const std::string*>(manifest_texts[0]->RawValue(i)),
+            expected_texts[i]);
+    }
+
+    // 2. Sealed segment sync bulk_subscript + async views + CreateTextIndex.
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3202);
+    info.set_collectionid(kCollectionId);
+    info.set_num_of_rows(static_cast<int64_t>(expected_texts.size()));
+    info.set_storageversion(STORAGE_V3);
+    info.set_manifest_path(manifest_path);
+
+    const LoadScope scope({pk_id.get(), text_id.get()});
+    ChunkedSegmentSealedImpl segment(
+        std::make_shared<const SealedFieldLayout>(schema, scope),
+        nullptr,
+        SegcoreConfig::default_config(),
+        info.segmentid());
+    segment.SetLoadInfo(info);
+    tracer::TraceContext trace;
+    ASSERT_NO_THROW(segment.Load(trace, nullptr));
+
+    int64_t offsets[] = {0, 1, 2};
+    auto sync_res = segment.bulk_subscript(nullptr, text_id, offsets, 3);
+    ASSERT_EQ(sync_res->scalars().string_data().data_size(), 3);
+    for (size_t i = 0; i < expected_texts.size(); ++i) {
+        EXPECT_EQ(sync_res->scalars().string_data().data(i), expected_texts[i]);
+    }
+
+    // Async views path (used by SegmentGrep).
+    auto snapshot = segment.TestGetPublishedStateSnapshot();
+    auto async_batch = cachinglayer::SemiInlineGet(
+        segment.bulk_subscript_text_views_async_from_state(
+            snapshot, nullptr, text_id, offsets, 3, nullptr));
+    ASSERT_EQ(async_batch.payload.values.size(), 3u);
+    for (size_t i = 0; i < expected_texts.size(); ++i) {
+        EXPECT_EQ(async_batch.payload.values[i], expected_texts[i]);
+    }
+
+    // In-segment text index built during Load must have decoded the encrypted LOB.
+    const auto capability = segment.ResolveIndexCapability(nullptr, text_id);
+    std::optional<segcore::IndexKey> text_key;
+    for (const auto& entry : capability.entries()) {
+        if (entry.caps.text_match) {
+            text_key = entry.key;
+            break;
+        }
+    }
+    ASSERT_TRUE(text_key.has_value());
+    auto reader_pin = segment.CreateIndexReader(nullptr, *text_key);
+    ASSERT_TRUE(static_cast<bool>(reader_pin));
+    const auto* text_reader =
+        dynamic_cast<const index::ITextMatchReader*>(reader_pin.get());
+    ASSERT_NE(text_reader, nullptr);
+    auto hits = text_reader->MatchQuery(unique_token, 1);
+    ASSERT_EQ(hits.size(), expected_texts.size());
+    EXPECT_FALSE(hits[0]);
+    EXPECT_TRUE(hits[1]);
+    EXPECT_FALSE(hits[2]);
+
+    // 3. Transient KMS error during cold LOB read preserves StorageTransientError.
+    GetGlobalTextColumnCache().Clear();
+    cipher->fail_transient = true;
+    int64_t external_only[] = {1};
+    try {
+        (void)segment.bulk_subscript(nullptr, text_id, external_only, 1);
+        FAIL() << "expected StorageTransientError";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::StorageTransientError);
+    }
 }

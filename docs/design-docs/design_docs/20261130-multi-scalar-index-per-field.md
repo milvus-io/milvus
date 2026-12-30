@@ -128,7 +128,7 @@ Creating a second index with the same canonical build key under a different name
 
 Index names are unique across the collection. Existing single-index workflows that omit `index_name` remain supported without auto-numbering:
 
-- `CreateIndex` derives a default name from the field name (plus `json_path` for JSON) and rejects on collision, asking for an explicit `index_name`.
+- `CreateIndex` derives a default name from the field name (plus `json_path` for JSON), rejects on collision asking for an explicit `index_name`, and returns the resolved index name on success (including idempotent replays) so callers can address or wait on the exact index.
 - gRPC `DropIndex`, `GetIndexState`, and `GetIndexBuildProgress` resolve by `field_name` (including JSON/dynamic path notation) when a single index matches, and fail with `ErrIndexDuplicate` if multiple indexes match.
 - `AlterIndex` and RESTful v2 index APIs that address an existing index (drop, alter, describe) always require an explicit `index_name` (while index creation keeps `indexName` optional).
 - `DescribeIndex` returns indexes in deterministic `(field_id, index_id)` order and filters accurately by `field_name` (including exact and descendant JSON paths).

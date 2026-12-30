@@ -32,6 +32,7 @@
 #include "folly/FBVector.h"
 #include "opentelemetry/trace/span.h"
 #include "query/Relational.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace exec {

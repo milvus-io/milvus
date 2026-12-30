@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "cachinglayer/Utils.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/vector/VectorTypeUtils.h"
 #include "knowhere/comp/index_param.h"

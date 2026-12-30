@@ -29,9 +29,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -52,7 +54,7 @@ import (
 // STATE TRANSITIONS:
 // 1. Pending → Executing: Create tasks by grouping segment ID mappings
 // 2. Executing → Completed: All tasks completed, update segments to Flushed
-// 3. Executing → Failed: Any task failed or job timeout
+// 3. Executing → Failed: Permanent task failure, or legacy job timeout
 // 4. Completed/Failed → GC: Remove job and tasks after retention period
 //
 // TASK CREATION:
@@ -84,6 +86,7 @@ type CopySegmentChecker interface {
 
 type RestoreCompactionScheduler interface {
 	EnqueueCompaction(*datapb.CompactionTask) error
+	AbortRestoreCompactions(context.Context, int64) error
 	HasCompactionTask(int64) bool
 }
 type RestoreCompactionTasks interface {
@@ -98,8 +101,10 @@ type Checker struct {
 	Compactions        RestoreCompactionScheduler
 	CompactionTasks    RestoreCompactionTasks
 	SnapshotSource     SnapshotSource
+	ReleaseCopyTask    func(CopySegmentTask)
 	CollectionRestorer interface {
 		CompleteRestoreCollection(context.Context, int64) error
+		FailRestoreCollection(context.Context, int64) error
 		IsCollectionDropped(context.Context, int64) (bool, error)
 	}
 	Ctx      context.Context     // Context for lifecycle management
@@ -154,9 +159,8 @@ func NewCopySegmentChecker(
 //  2. For each job, run state-specific checks:
 //     - Pending: Create tasks by grouping segments
 //     - Executing: Monitor task completion and update progress
-//     - Failed: Mark associated tasks as failed
 //  3. Check for job timeout (applies to all states)
-//  4. Check for garbage collection (Completed/Failed jobs)
+//  4. Handle failed jobs and check for garbage collection (Completed/Failed jobs)
 //  5. Log job and task statistics with metrics
 //
 // Tick interval: Configured by CopySegmentCheckInterval parameter (default: 2 seconds)
@@ -182,8 +186,6 @@ func (c *Checker) Start() {
 					c.checkPendingJob(job)
 				case datapb.CopySegmentJobState_CopySegmentJobExecuting:
 					c.checkCopyingJob(job)
-				case datapb.CopySegmentJobState_CopySegmentJobFailed:
-					c.CheckFailedJob(job)
 				}
 				// Check timeout for all states
 				c.tryTimeoutJob(job)
@@ -294,6 +296,12 @@ func (c *Checker) checkRestoreTarget(job CopySegmentJob) bool {
 	}
 	if err := c.CopyMeta.FailJobForDroppedCollection(c.Ctx, job.GetJobId()); err != nil {
 		mlog.Warn(c.Ctx, "retrying restore termination for deleted target", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		return false
+	}
+	// This tick still holds a pre-transition job. Drain work immediately
+	// after the failure is durable. A concurrent completion is irrevocable.
+	if current := c.CopyMeta.GetJob(c.Ctx, job.GetJobId()); current != nil && current.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+		c.cleanupFailedJob(current)
 	}
 	return false
 }
@@ -358,6 +366,13 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 
 	if job.(*Job).GetCreatesCollection() && len(job.GetIdMappings()) > 0 {
 		if err := c.registerRestoreSegments(job); err != nil {
+			if IsPermanentSnapshotError(err) {
+				if saveErr := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
+					UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed), UpdateCopyJobReason(err.Error())); saveErr != nil {
+					log.Warn(c.Ctx, "failed to persist permanent restore registration failure", mlog.Err(saveErr))
+				}
+				return
+			}
 			log.Warn(c.Ctx, "retrying restored segment registration", mlog.Err(err))
 			return
 		}
@@ -629,7 +644,8 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 //   - totalRows: Total row count across all copied segments
 func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 	log := mlog.With(mlog.FieldJobID(job.GetJobId()))
-	if job.(*Job).GetCreatesCollection() {
+	createsCollection := job.(*Job).GetCreatesCollection()
+	if createsCollection {
 		ready, err := c.materializeRestoreDeletes(job)
 		if err != nil || !ready {
 			log.Warn(c.Ctx, "waiting for restored delete materialization", mlog.Err(err))
@@ -641,7 +657,8 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 	tasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
 	targetSegmentIDs := make([]int64, 0)
 	for _, task := range tasks {
-		if group := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
+		group := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), "")
+		if group != nil {
 			targetSegmentIDs = append(targetSegmentIDs, group.NewSegmentIDs...)
 			continue
 		}
@@ -651,61 +668,39 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 	}
 
 	// Step 2: Update segment states to Flushed (make them visible for query)
+	totalSegments := len(targetSegmentIDs)
 	var flushFailures int
-	if len(targetSegmentIDs) > 0 {
+	if createsCollection {
 		for _, segID := range targetSegmentIDs {
 			segment := c.Meta.GetSegment(c.Ctx, segID)
-			if job.(*Job).GetCreatesCollection() {
-				// L0 inputs have been retired by the materialization transaction.
-				// Never resurrect them while publishing the restored L1 bases.
-				if segment == nil {
-					flushFailures++
-					continue
-				}
-				if segment.GetLevel() == datapb.SegmentLevel_L0 {
-					continue // Retain the retirement proof until Job completion is durable.
-				}
-				if err := c.Meta.UpdateSegmentsInfo(c.Ctx, meta.UpdateIsImporting(segID, false)); err != nil {
-					flushFailures++
-					continue
-				}
-				if c.Meta.IndexCatalog != nil {
-					for _, summary := range c.Meta.IndexCatalog.GetAllSegmentIndexSummaries(segID) {
-						if record, ok := c.Meta.IndexCatalog.GetIndexJob(summary.BuildID); ok {
-							c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
-						}
-					}
-				}
-				meta.NotifySegmentIndexBuild(segID)
-				meta.NotifySegmentStatsBuild(segID)
+			// L0 inputs have been retired by the materialization transaction.
+			// Never resurrect them while publishing the restored L1 bases.
+			if segment == nil {
+				flushFailures++
 				continue
 			}
-			if segment != nil && !meta.IsEmptySegmentChangeOutput(segment) && segment.GetState() != commonpb.SegmentState_Flushed {
-				op := meta.UpdateStatusOperator(segID, commonpb.SegmentState_Flushed)
-				if err := c.Meta.UpdateSegmentsInfo(c.Ctx, op); err != nil {
-					log.Error(c.Ctx, "failed to update segment state to Flushed",
-						mlog.FieldSegmentID(segID),
-						mlog.Err(err))
-					flushFailures++
-				} else {
-					log.Info(c.Ctx, "updated segment state to Flushed",
-						mlog.FieldSegmentID(segID))
-					meta.NotifySegmentIndexBuild(segID)
-					meta.NotifySegmentStatsBuild(segID)
-				}
+			if segment.GetLevel() == datapb.SegmentLevel_L0 {
+				continue // Retain the retirement proof until Job completion is durable.
 			}
+			if err := c.Meta.UpdateSegmentsInfo(c.Ctx, meta.UpdateIsImporting(segID, false)); err != nil {
+				flushFailures++
+				continue
+			}
+			c.notifyCopiedSegmentPublished(segID)
 		}
+	} else {
+		totalSegments, flushFailures = c.publishLegacyCopySegments(targetSegmentIDs)
 	}
 
 	// Step 3: Fail the job if any segment flush failed (prevents silent data availability issues)
-	if flushFailures > 0 && job.(*Job).GetCreatesCollection() {
+	if flushFailures > 0 && createsCollection {
 		return // Copied data is durable; retry metadata publication.
 	}
 	if flushFailures > 0 {
-		reason := fmt.Sprintf("%d/%d segments failed to flush to Flushed state", flushFailures, len(targetSegmentIDs))
+		reason := fmt.Sprintf("%d/%d segments failed to flush to Flushed state", flushFailures, totalSegments)
 		log.Error(c.Ctx, "finishJob: failing job due to segment flush failures",
 			mlog.Int("flushFailures", flushFailures),
-			mlog.Int("totalSegments", len(targetSegmentIDs)))
+			mlog.Int("totalSegments", totalSegments))
 		if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 			UpdateCopyJobReason(reason)); err != nil {
@@ -715,6 +710,67 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 	}
 
 	c.publishRestoredCollection(job, totalRows)
+}
+
+// publishLegacyCopySegments publishes all base segments before making any L0
+// deletes visible. A failed base write leaves L0 importing.
+func (c *Checker) publishLegacyCopySegments(targetIDs []int64) (total, failures int) {
+	var bases, deletes []int64
+	for _, id := range lo.Uniq(targetIDs) {
+		segment := c.Meta.GetSegment(c.Ctx, id)
+		if !needsLegacyCopyPublication(segment) {
+			continue
+		}
+		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+			deletes = append(deletes, id)
+		} else {
+			bases = append(bases, id)
+		}
+	}
+
+	for _, phase := range [][]int64{bases, deletes} {
+		for _, id := range phase {
+			changed := false
+			err := c.Meta.UpdateSegmentsInfo(c.Ctx, func(pack *meta.UpdateSegmentPack) bool {
+				changed = needsLegacyCopyPublication(pack.Peek(id))
+				if !changed {
+					return false
+				}
+				segment := pack.Get(id)
+				meta.UpdateSegState(segment, commonpb.SegmentState_Flushed)
+				segment.IsImporting = false
+				return true
+			})
+			if err != nil {
+				mlog.Error(c.Ctx, "failed to update segment state to Flushed", mlog.FieldSegmentID(id), mlog.Err(err))
+				failures++
+				break
+			} else if changed {
+				c.notifyCopiedSegmentPublished(id)
+			}
+		}
+		if failures > 0 {
+			break
+		}
+	}
+	return len(bases) + len(deletes), failures
+}
+
+func needsLegacyCopyPublication(segment *meta.SegmentInfo) bool {
+	return meta.IsSegmentHealthy(segment) && !segment.GetCompacted() && !meta.IsEmptySegmentChangeOutput(segment) &&
+		(segment.GetState() != commonpb.SegmentState_Flushed || segment.GetIsImporting())
+}
+
+func (c *Checker) notifyCopiedSegmentPublished(id int64) {
+	if c.Meta.IndexCatalog != nil {
+		for _, summary := range c.Meta.IndexCatalog.GetAllSegmentIndexSummaries(id) {
+			if record, ok := c.Meta.IndexCatalog.GetIndexJob(summary.BuildID); ok {
+				c.Meta.IndexCatalog.NotifyManifestIndexMigration(record)
+			}
+		}
+	}
+	meta.NotifySegmentIndexBuild(id)
+	meta.NotifySegmentStatsBuild(id)
 }
 
 func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64) {
@@ -768,70 +824,97 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 // State Machine: Failed Job Handling
 // ============================================================================
 
-// checkFailedJob marks all pending/in-progress tasks as failed when job fails.
-//
-// This ensures that when a job fails (due to timeout or task failures),
-// all remaining tasks are also marked as failed. This prevents orphaned
-// tasks from continuing to execute.
-//
-// Process flow:
-//  1. Find all Pending/InProgress tasks for this job
-//  2. Mark each task as Failed with job's failure reason
-//  3. Inspector will trigger cleanup for failed tasks
-//
-// Why mark tasks as failed:
-//   - Prevents orphaned tasks from continuing execution
-//   - Enables inspector to trigger cleanup (DropCopySegment)
-//   - Maintains consistent state across job and tasks
-func (c *Checker) CheckFailedJob(job CopySegmentJob) {
-	log := mlog.With(mlog.FieldJobID(job.GetJobId()))
+// CheckFailedJob is replayed on every tick, including after recovery. Retain
+// the job until both the collection state and worker cleanup are durable.
+func (c *Checker) CheckFailedJob(job CopySegmentJob) bool {
+	restore := isForwardRetryRestore(job)
+	// A rejected transition can mean the target has already been published.
+	// Do not retire any of its data until RootCoord confirms the failure or drop.
+	if restore && !c.publishRestoreFailure(job) {
+		return false
+	}
+	return c.cleanupFailedJob(job) && (!restore || !broadcast.HasPendingBroadcast(job.GetCollectionId(), message.MessageTypeRestoreSnapshot))
+}
 
-	// Find all Pending/InProgress tasks
-	allTasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
-	if c.Meta != nil {
-		for _, t := range allTasks {
-			g := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
-			if err := c.Meta.AbortProducerChange(c.Ctx, g, "copy job failed"); err != nil {
-				log.Warn(c.Ctx, "cannot reclaim failed copy group", mlog.Err(err))
-				return
+// cleanupFailedJob runs only after observing the dropped or failed target.
+func (c *Checker) cleanupFailedJob(job CopySegmentJob) bool {
+	ready := true
+	for _, t := range c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId()) {
+		if c.Meta != nil {
+			group := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
+			if err := c.Meta.AbortProducerChange(c.Ctx, group, "copy job failed"); err != nil {
+				mlog.Warn(c.Ctx, "cannot reclaim failed copy group", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
+				ready = false
+				continue
 			}
 		}
-	}
-	tasks := lo.Filter(allTasks, func(t CopySegmentTask, _ int) bool {
-		return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending ||
-			t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
-	})
-
-	if len(tasks) == 0 {
-		return
-	}
-
-	log.Warn(c.Ctx, "copy segment job has failed, marking all tasks as failed",
-		mlog.String("reason", job.GetReason()),
-		mlog.Int("taskCount", len(tasks)))
-
-	// Mark each task as failed
-	for _, task := range tasks {
-		err := c.CopyMeta.UpdateTask(c.Ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-			UpdateCopyTaskReason(job.GetReason()))
-		if err != nil {
-			log.Warn(c.Ctx, "failed to update task state to failed",
-				WrapCopySegmentTaskLog(task, mlog.Err(err))...)
+		state := t.GetState()
+		active := state == datapb.CopySegmentTaskState_CopySegmentTaskPending || state == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+		if active {
+			if err := c.CopyMeta.UpdateTask(c.Ctx, t.GetTaskId(),
+				UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
+				UpdateCopyTaskReason(job.GetReason())); err != nil {
+				mlog.Warn(c.Ctx, "failed to terminate copy task", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
+				ready = false
+				continue
+			}
+		}
+		if c.ReleaseCopyTask != nil && (active || t.GetNodeId() != meta.NullNodeID) {
+			c.ReleaseCopyTask(t)
+		}
+		if t.GetCleanupRequired() || t.GetNodeId() != meta.NullNodeID {
+			ready = false
 		}
 	}
+	if isForwardRetryRestore(job) && !c.retireRestoreSegments(job) {
+		return false
+	}
+	return ready
+}
+
+// A job can fail before a task exists. A crash between saving the job and
+// marking its target failed must not leave DDL waiting for publication forever.
+func (c *Checker) publishRestoreFailure(job CopySegmentJob) bool {
+	dropped, err := c.CollectionRestorer.IsCollectionDropped(c.Ctx, job.GetCollectionId())
+	if err == nil && !dropped {
+		err = c.CollectionRestorer.FailRestoreCollection(c.Ctx, job.GetCollectionId())
+	}
+	if err != nil {
+		mlog.Warn(c.Ctx, "retrying restore failure publication", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		return false
+	}
+	return true
+}
+
+// Include registered placeholders with no task and completed parts of a
+// failed multi-task restore. The target is private until publication.
+func (c *Checker) retireRestoreSegments(job CopySegmentJob) bool {
+	if len(job.(*Job).GetRestoreCompactionPlans()) > 0 {
+		if err := c.Compactions.AbortRestoreCompactions(c.Ctx, job.GetJobId()); err != nil {
+			mlog.Warn(c.Ctx, "retrying restore compaction cancellation", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+			return false
+		}
+	}
+	for _, mapping := range job.GetIdMappings() {
+		id := mapping.GetTargetSegmentId()
+		segment := c.Meta.GetSegment(c.Ctx, id)
+		if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
+			continue
+		}
+		if err := c.Meta.UpdateSegmentsInfo(c.Ctx, meta.UpdateStatusOperator(id, commonpb.SegmentState_Dropped), meta.UpdateIsImporting(id, false)); err != nil {
+			mlog.Warn(c.Ctx, "retrying restore segment retirement", mlog.FieldSegmentID(id), mlog.Err(err))
+			return false
+		}
+	}
+	return true
 }
 
 // ============================================================================
 // Job Timeout and Garbage Collection
 // ============================================================================
 
-// tryTimeoutJob checks if job has exceeded timeout and marks it as failed.
-//
-// Only applies to non-terminal jobs (Pending/Executing).
-// Timeout prevents jobs from running indefinitely due to stuck tasks.
-//
-// Timeout is set when job is created based on configuration.
+// tryTimeoutJob expires legacy restore jobs in Pending/Executing states.
+// New collection-creating Restore DDL uses forward retry without a deadline.
 func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
 	job = c.CopyMeta.GetJob(c.Ctx, job.GetJobId())
 	if job == nil {
@@ -847,8 +930,10 @@ func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
 		return
 	}
 
-	if job.(*Job).GetCreatesCollection() && allRestoreSegmentsCopied(job, c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())) {
-		return // Only idempotent metadata publication remains.
+	if job.(*Job).GetCreatesCollection() {
+		// A durable Restore DDL uses forward retry, including its copy phase.
+		// Elapsed time alone does not establish an unrecoverable failure.
+		return
 	}
 	timeoutTime := tsoutil.PhysicalTime(job.GetTimeoutTs())
 	if job.GetTimeoutTs() == 0 || time.Now().Before(timeoutTime) {
@@ -893,6 +978,20 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
+	// A failed restore may still need its durable job record for replay.
+	// Keep retrying pin release and task cleanup independently.
+	shouldRemoveJob := true
+	if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+		shouldRemoveJob = c.CheckFailedJob(job)
+	} else if c.ReleaseCopyTask != nil {
+		// The scheduler forgets a terminal task after its first Drop RPC.
+		// A lost reply or a restart must not leak a worker or block GC forever.
+		for _, t := range c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId()) {
+			if t.GetNodeId() != meta.NullNodeID {
+				c.ReleaseCopyTask(t)
+			}
+		}
+	}
 	// Retry releasing any lingering snapshot pin if the initial unpin failed
 	// or DataCoord restarted after persisting the terminal state. Already-released
 	// pins fast-path out in memory without writing to catalog.
@@ -931,7 +1030,10 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			return
 		}
 	}
-	if job.(*Job).GetCreatesCollection() {
+	if !shouldRemoveJob {
+		return
+	}
+	if job.GetCreatesCollection() {
 		for _, mapping := range job.GetIdMappings() {
 			segment := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())
 			if segment != nil && segment.GetIsImporting() && segment.GetCompacted() {
@@ -951,7 +1053,6 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			mlog.Time("cleanupTime", cleanupTime), mlog.Duration("GCRetention", GCRetention))
 
 		tasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
-		shouldRemoveJob := true
 
 		for _, task := range tasks {
 			if task.GetCleanupRequired() {
@@ -976,7 +1077,7 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			}
 
 			// If task is still assigned to a node, don't remove yet
-			// (wait for inspector to unassign)
+			// (wait for the versioned Drop to be confirmed)
 			if task.GetNodeId() != meta.NullNodeID {
 				shouldRemoveJob = false
 				continue

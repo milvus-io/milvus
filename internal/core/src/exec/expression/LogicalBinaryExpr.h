@@ -116,6 +116,11 @@ class PhyLogicalBinaryExpr : public Expr {
         inputs_[1]->SetExecuteAllAtOnce();
     }
 
+    bool
+    ConsumesBitmapInput() const override {
+        return AnyInputConsumesBitmapInput();
+    }
+
  private:
     std::shared_ptr<const milvus::expr::LogicalBinaryExpr> expr_;
 };

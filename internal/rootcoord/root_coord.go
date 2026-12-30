@@ -148,8 +148,9 @@ type Core struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	idAllocator  allocator.Interface
-	tsoAllocator tso2.Allocator
+	idAllocator     allocator.Interface
+	tsoAllocator    tso2.Allocator
+	allocatorsReady chan struct{}
 
 	mixCoord       types.MixCoord
 	streamingCoord *streamingcoord.Server
@@ -191,9 +192,10 @@ func NewCore(c context.Context) (*Core, error) {
 	ctx, cancel := context.WithCancel(c)
 	rand.Seed(time.Now().UnixNano())
 	core := &Core{
-		ctx:            ctx,
-		cancel:         cancel,
-		metricsRequest: metricsinfo.NewMetricsRequest(),
+		ctx:             ctx,
+		cancel:          cancel,
+		allocatorsReady: make(chan struct{}),
+		metricsRequest:  metricsinfo.NewMetricsRequest(),
 	}
 
 	core.UpdateStateCode(commonpb.StateCode_Abnormal)
@@ -231,7 +233,7 @@ func (c *Core) IsCollectionDropped(ctx context.Context, collectionID int64) (boo
 	switch collection.State {
 	case pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
 		return true, nil
-	case pb.CollectionState_CollectionCreating, pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
+	case pb.CollectionState_CollectionCreating, pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring, pb.CollectionState_CollectionRestoreFailed:
 		return false, nil
 	default:
 		return false, merr.WrapErrDataIntegrityMsg("collection %d has unknown state %d", collectionID, collection.State)
@@ -247,7 +249,7 @@ func (c *Core) ValidateDataViewCollectionForRecovery(ctx context.Context, collec
 		return false, err
 	}
 	switch collection.State {
-	case pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
+	case pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring, pb.CollectionState_CollectionRestoreFailed:
 		return true, nil
 	case pb.CollectionState_CollectionCreating,
 		pb.CollectionState_CollectionDropping,
@@ -487,6 +489,11 @@ func (c *Core) initInternal() error {
 		return err
 	}
 
+	// Only the active MixCoord initializes the two persistent allocation
+	// windows. Keep advancing physical time while metadata is recovered.
+	c.startServerLoop()
+	close(c.allocatorsReady)
+
 	if err := c.initMetaTable(initCtx); err != nil {
 		return err
 	}
@@ -558,6 +565,12 @@ func (c *Core) Init() error {
 
 	c.initOnce.Do(func() {
 		initError = c.initInternal()
+		if initError != nil {
+			// Metadata recovery can fail after tsLoop has started.
+			c.cancel()
+			c.wg.Wait()
+			return
+		}
 		// Recover file resource refCnt for pending schema broadcast tasks before
 		// MixCoord registers DDL callbacks after coordinator recovery.
 		// See #48612.
@@ -566,8 +579,8 @@ func (c *Core) Init() error {
 			c.meta.RecoverFileResourceRefCnt(pending)
 			mlog.Info(context.TODO(), "recovered file resource refCnt from pending broadcast tasks", mlog.Int("count", len(pending)))
 		}
+		mlog.Info(context.TODO(), "RootCoord init successfully")
 	})
-	mlog.Info(context.TODO(), "RootCoord init successfully")
 	return initError
 }
 
@@ -742,7 +755,6 @@ func (c *Core) startInternal() error {
 		}
 	}()
 
-	c.startServerLoop()
 	c.UpdateStateCode(commonpb.StateCode_Healthy)
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, c.session.GetServerID())
 	mlog.Info(context.TODO(), "rootcoord startup successfully")
@@ -1745,9 +1757,30 @@ func (c *Core) GetPChannelInfo(ctx context.Context, in *rootcoordpb.GetPChannelI
 	return c.meta.GetPChannelInfo(ctx, in.GetPchannel()), nil
 }
 
+// AllocatorsReady is closed once both allocators can serve requests.
+func (c *Core) AllocatorsReady() <-chan struct{} {
+	return c.allocatorsReady
+}
+
+func (c *Core) checkAllocatorReady() error {
+	// Startup can be canceled after RootCoord is healthy but before MixCoord finishes recovery.
+	if c.ctx.Err() != nil {
+		return merr.ErrServiceNotReady
+	}
+	state := c.GetStateCode()
+	if state == commonpb.StateCode_Initializing {
+		select {
+		case <-c.allocatorsReady:
+			return nil
+		default:
+		}
+	}
+	return merr.CheckHealthy(state)
+}
+
 // AllocTimestamp alloc timestamp
 func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestampRequest) (*rootcoordpb.AllocTimestampResponse, error) {
-	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+	if err := c.checkAllocatorReady(); err != nil {
 		return &rootcoordpb.AllocTimestampResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -1762,7 +1795,11 @@ func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestam
 				mlog.Time("blockTime", blockTime),
 				mlog.Time("lastTime", lastTime),
 				mlog.Duration("delta", deltaDuration))
-			time.Sleep(deltaDuration + time.Millisecond*200)
+			select {
+			case <-c.ctx.Done():
+				return &rootcoordpb.AllocTimestampResponse{Status: merr.Status(merr.ErrServiceNotReady)}, nil
+			case <-time.After(deltaDuration + 200*time.Millisecond):
+			}
 		}
 	}
 
@@ -1789,7 +1826,7 @@ func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestam
 
 // AllocID alloc ids
 func (c *Core) AllocID(ctx context.Context, in *rootcoordpb.AllocIDRequest) (*rootcoordpb.AllocIDResponse, error) {
-	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+	if err := c.checkAllocatorReady(); err != nil {
 		return &rootcoordpb.AllocIDResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -1955,7 +1992,7 @@ func (c *Core) AlterAlias(ctx context.Context, in *milvuspb.AlterAliasRequest) (
 		return merr.Status(err), nil
 	}
 
-	metrics.RootCoordDDLReqCounter.WithLabelValues("DropAlias", metrics.TotalLabel).Inc()
+	metrics.RootCoordDDLReqCounter.WithLabelValues("AlterAlias", metrics.TotalLabel).Inc()
 	tr := timerecord.NewTimeRecorder("AlterAlias")
 	logger := mlog.With(mlog.String("role", typeutil.RootCoordRole),
 		mlog.String("dbName", in.GetDbName()),

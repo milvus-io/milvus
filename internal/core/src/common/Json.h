@@ -78,7 +78,7 @@ SimdjsonParseErrorToErrorCode(simdjson::error_code err) {
 bool
 isObjectEmpty(simdjson::ondemand::value value);
 bool
-isDocEmpty(simdjson::ondemand::document document);
+isDocEmpty(simdjson::ondemand::document& document);
 
 // Extract specific top-level keys from a JSON string using simdjson ondemand.
 // Uses raw_json() to copy value fragments directly from the source without
@@ -277,14 +277,20 @@ class Json {
         return doc;
     }
 
+    // An already-parsed document can be reused; checking existence advances its cursor.
     bool
-    exist(std::string_view pointer) const {
-        auto doc = this->doc();
+    exist(std::string_view pointer,
+          value_result<document>* parsed = nullptr) const {
+        value_result<document> local;
+        if (!parsed) {
+            local = doc();
+            parsed = &local;
+        }
         if (pointer.empty()) {
-            return doc.error() == simdjson::SUCCESS &&
-                   !isDocEmpty(std::move(doc));
+            return parsed->error() == simdjson::SUCCESS &&
+                   !isDocEmpty(parsed->value());
         } else {
-            auto res = doc.at_pointer(pointer);
+            auto res = parsed->at_pointer(pointer);
             return res.error() == simdjson::SUCCESS &&
                    !isObjectEmpty(res.value());
         }
@@ -558,7 +564,7 @@ isObjectEmpty(simdjson::ondemand::value value) {
 }
 
 inline bool
-isDocEmpty(simdjson::ondemand::document document) {
+isDocEmpty(simdjson::ondemand::document& document) {
     if (document.is_null()) {
         return true;
     }

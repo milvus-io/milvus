@@ -271,3 +271,125 @@ func TestRecoveryCursorAdvanceToCheckpoint(t *testing.T) {
 		t.Fatal("Next did not return after b.through advanced past checkpoint")
 	}
 }
+
+func TestFilteredWindowTierParity(t *testing.T) {
+	log := replayLog{
+		typedRecord(11, "v1", message.MessageTypeInsert),
+		typedRecord(12, "v2", message.MessageTypeCreateSegment),
+		typedRecord(13, "", message.MessageTypeTimeTick),
+		typedRecord(14, "v1", message.MessageTypeCreateSegment),
+		typedRecord(15, "v1", message.MessageTypeDelete),
+	}
+	for _, tier := range []string{"L1", "held", "L2", "L3"} {
+		t.Run(tier, func(t *testing.T) {
+			opts := []BufferOption{WithCheckpointID(walimplstest.NewTestMessageID(10))}
+			if tier != "L1" {
+				opts = append(opts, WithL1MaxBytes(0))
+			}
+			if tier == "L2" {
+				opts = append(opts, WithL2Config(t.TempDir(), 1<<20, 2<<20))
+			}
+			if tier == "L3" {
+				opts = append(opts, WithRangeReader(log))
+			}
+			b := NewBuffer(10, opts...)
+			defer b.Close()
+			c, _, err := b.Pin(false)
+			require.NoError(t, err)
+			defer c.Close()
+			if tier == "held" {
+				b.TruncateWithID(15, log[4].MessageID())
+			}
+			flushBatch(b, log...)
+			for _, tc := range []struct {
+				filter WindowFilter
+				want   []uint64
+			}{
+				{WindowFilter{VChannel: "v1"}, []uint64{13, 14, 15}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true}, []uint64{14, 15}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassCreateSegment}, []uint64{14}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassInsert | MessageClassDelete}, []uint64{15}},
+				{WindowFilter{VChannel: "missing", ExactVChannel: true}, nil},
+				{WindowFilter{VChannel: "missing"}, []uint64{13}},
+				{WindowFilter{Classes: MessageClassCreateSegment}, []uint64{12, 14}},
+			} {
+				got, err := c.WindowAfterWithFilter(t.Context(), 11, 15, tc.filter)
+				require.NoError(t, err)
+				var ticks []uint64
+				for _, m := range got {
+					ticks = append(ticks, m.TimeTick())
+				}
+				require.Equal(t, tc.want, ticks)
+				hot, ok, err := c.TryWindowRangeL1WithFilter(11, 15, tc.filter)
+				require.NoError(t, err)
+				require.Equal(t, tier == "L1", ok)
+				if ok {
+					require.Equal(t, got, hot)
+				}
+			}
+		})
+	}
+}
+
+func TestFilteredWindowsReuseObservedClasses(t *testing.T) {
+	upsert := message.NewUpsertMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.UpsertMessageHeader{DeleteRows: 1}).WithBody(&message.UpsertMessageBody{}).
+		MustBuildMutable().WithTimeTick(12).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(12))
+	batch := []message.ImmutableMessage{typedRecord(11, "v1", message.MessageTypeInsert), upsert, spillTxn(t)}
+	filter := WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassDelete}
+	for _, tier := range []string{"held", "L2"} {
+		t.Run(tier, func(t *testing.T) {
+			var opts []BufferOption
+			if tier == "L2" {
+				opts = append(opts, WithL2Config(t.TempDir(), 1<<20, 2<<20))
+			}
+			b := NewBuffer(10, opts...)
+			defer b.Close()
+			c, _, err := b.Pin(false)
+			require.NoError(t, err)
+			defer c.Close()
+			var original func(message.ImmutableMessage) MessageClass
+			var classifiedUnderLock bool
+			classifier := mockey.Mock(classifyMessage).Origin(&original).To(func(m message.ImmutableMessage) MessageClass {
+				// No other goroutine can be flushing during these two Observe calls.
+				if b.mu.TryLock() {
+					b.mu.Unlock()
+				} else {
+					classifiedUnderLock = true
+				}
+				return original(m)
+			}).Build()
+			defer classifier.UnPatch()
+			b.Observe(batch[:1], 11)
+			b.Observe(batch, 15) // Ignore the duplicate without shifting the classes.
+			require.Equal(t, []MessageClass{MessageClassInsert, MessageClassInsert | MessageClassDelete, MessageClassOther}, b.tailClasses)
+
+			require.False(t, classifiedUnderLock)
+			observedCalls := classifier.Times()
+			require.Positive(t, observedCalls)
+			hot, ok, err := c.TryWindowRangeL1WithFilter(11, 15, filter)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []message.ImmutableMessage{upsert}, hot)
+			got, err := c.WindowAfterWithFilter(t.Context(), 11, 15, filter)
+			require.NoError(t, err)
+			require.Equal(t, hot, got)
+
+			b.mu.Lock()
+			b.maxBytes = 0
+			b.mu.Unlock()
+			b.Truncate(15)
+			b.disk.pending.Wait()
+			require.Empty(t, b.tailClasses)
+			require.Len(t, b.disk.segments, 1)
+			require.Equal(t, tier == "L2", b.disk.segments[0].file != nil)
+			got, err = c.WindowAfterWithFilter(t.Context(), 11, 15, filter)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, upsert.TimeTick(), got[0].TimeTick())
+			require.Equal(t, observedCalls, classifier.Times())
+		})
+	}
+	// A partial index must never be applied to a different message range.
+	require.Equal(t, []message.ImmutableMessage{upsert}, filterMessagesWithClasses(batch, []MessageClass{MessageClassDelete}, 10, 15, filter))
+}

@@ -90,7 +90,7 @@ and truncation semantics.
 
 SN captures readable frontier H and registers its live observer while holding
 WALSummary's observation lock. RecoveryStorage is the single ordered producer:
-`observeModulesMessage -> Summary.ObserveMessage` publishes ordinary records;
+`observeModulesMessage -> Summary.ObserveForRecovery` publishes ordinary records;
 `observeQueryBarriers -> Summary.ObserveQueryBarrier` publishes scoped barriers.
 A Delete at or before H belongs to retained historical replay. A later Delete
 belongs to the registered suffix, then live dispatch. Registration cannot leave
@@ -128,10 +128,7 @@ WALSummary owns chunks, manifests, readable coverage, cache and GC. Its durable
 confirmation bounds the single RecoveryStorage checkpoint. Query subscriptions
 do not retain RecoveryStorage acknowledgement handles or advance that checkpoint.
 
-The active WAL L0 materializer independently retains Delete/Flush handles for
-legacy query recovery. The summary-based L0 consumer remains an alternative,
-unwired implementation; enabling QueryView subscriptions does not switch L0
-materialization to it.
+The Summary-backed L0 consumer operates independently of subscriptions.
 
 `transform_start_after_timetick` is the shard's exclusive replay frontier in
 QueryView metadata. QueryView recovers incremental history through TransformLog
@@ -148,6 +145,12 @@ retains the whole View's range, not merely its locally assigned Segments. See
 [Transform Start-After TimeTick](transform_start_after_timetick.md) for generation,
 materialization prerequisites, asynchronous publication fences, and recovery.
 
+Under [proposed non-exclusive compaction](../20261223-nonexclusive-compaction.md#coverage-and-watermarks),
+the producer also includes that version's reserved rewrite bound R in F.
+The consumer still receives a single exclusive start and applies transforms
+after each loaded base's own cursor. Neither a live job lookup nor an L0
+read is part of subscription recovery.
+
 Storage GC must protect the suffix required by the latest reloadable View and
 all still-protected older Views, together with SN local recovery requirements.
 L0 materialization alone cannot release this history. RecoveryStorage restores
@@ -157,8 +160,8 @@ versions whose catalog deletion is still pending. An omitted channel keeps its
 local retention; a failed RPC postpones retirement. GC checks each chunk's
 Transform sections against their own channel frontiers, and removes only a
 continuous prefix of whole PChannel chunks. Coord must not pre-aggregate those
-frontiers into one PChannel minimum. The active L0 materializer consumes retained
-WAL handles independently, so durable M is not an additional Summary gate.
+frontiers into one PChannel minimum. The durable L0 cursor must also
+cover each Transform section before retirement.
 
 ## Key packages
 

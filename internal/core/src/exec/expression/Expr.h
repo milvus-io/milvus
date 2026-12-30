@@ -38,6 +38,7 @@
 #include "common/Json.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/IndexPathSelection.h"
 #include "exec/expression/ValueLookupSource.h"
@@ -55,6 +56,7 @@
 #include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
 #include "mmap/ChunkedColumnFilter.h"
+#include "pb/common.pb.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentInterface.h"
@@ -489,6 +491,43 @@ class Expr : public std::enable_shared_from_this<Expr> {
         }
     }
 
+    // Whether a sequential (non-offset) Eval of this subtree depends on
+    // EvalCtx::get_bitmap_input(), the mask of rows or elements an earlier
+    // clause still needs. A caller that has to build that mask in this
+    // subtree's coordinates (PhyMatchFilterExpr projects row candidates onto
+    // elements) skips the work when this returns false. The subtree then
+    // evaluates its whole batch, including a batch in which the mask excludes
+    // every row.
+    //
+    // Returning true is always safe: it only keeps the mask coming. So the
+    // default is true, and a class returns false only for the paths where
+    // both hold:
+    //  - its own Eval ignores the mask;
+    //  - its Eval cannot fail because of a row's value. Callers use the mask
+    //    to skip a batch in which no row is left, so a row an earlier clause
+    //    excluded never reaches the expression in such a batch. An expression
+    //    that can throw on a value, like INT64_MIN / -1, would turn that row
+    //    into a query error.
+    // A class whose Eval stops meeting either condition on such a path must
+    // update its override in the same change.
+    // The answer must not change after the execution path is determined.
+    virtual bool
+    ConsumesBitmapInput() const {
+        return true;
+    }
+
+    // ConsumesBitmapInput() of a node that only hands the mask on to its
+    // inputs, possibly narrowed, and makes no other use of it.
+    bool
+    AnyInputConsumesBitmapInput() const {
+        for (const auto& input : inputs_) {
+            if (input == nullptr || input->ConsumesBitmapInput()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     virtual bool
     IsSource() const {
         return false;
@@ -639,7 +678,8 @@ class SegmentExpr : public Expr {
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
                 const query::PlanOptions& plan_options = {},
-                const segcore::SegmentReadSnapshot* snapshot = nullptr)
+                const segcore::SegmentReadSnapshot* snapshot = nullptr,
+                bool defer_scan_init = false)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           snapshot_(snapshot),
@@ -658,6 +698,9 @@ class SegmentExpr : public Expr {
             fmt::format("expr batch size should greater than zero, but now: {}",
                         batch_size_));
         InitSegmentExpr();
+        if (!defer_scan_init) {
+            InitDataScanResources();
+        }
     }
 
     virtual ~SegmentExpr();
@@ -687,6 +730,12 @@ class SegmentExpr : public Expr {
         // Index-only fallbacks must not change if a later load publishes field data.
         has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
                                             : segment_->HasFieldData(field_id_);
+    }
+
+    // Preparing a lazy column can open its manifest. An expression that may
+    // become constant can wait until DetermineExecPath knows if it needs data.
+    void
+    InitDataScanResources() {
         auto [column, view] = CaptureDataScanResources();
         skip_view_ = std::move(view);
         if (has_field_data_at_init_ && column &&
@@ -723,7 +772,7 @@ class SegmentExpr : public Expr {
             return false;
         }
         const auto path = GetExecPath();
-        if (has_data_rows_at_init_) {
+        if (path == ExprExecPath::Constant || has_data_rows_at_init_) {
             return true;
         }
         if (path != ExprExecPath::ScalarIndex || num_index_chunk_ != 1 ||
@@ -768,11 +817,13 @@ class SegmentExpr : public Expr {
     std::vector<std::pair<int64_t, int64_t>>
     GetColdSamplingChunkWindows(const int64_t* probe_offsets,
                                 int64_t probe_count) const {
-        if (!has_data_rows_at_init_ || segment_ == nullptr ||
-            !segment_->is_chunked()) {
+        if (segment_ == nullptr || !segment_->is_chunked()) {
             return {};
         }
         const auto path = GetExecPath();
+        if (path == ExprExecPath::Constant || !has_data_rows_at_init_) {
+            return {};
+        }
         const bool uses_index_value_lookup =
             path == ExprExecPath::ScalarIndex && num_index_chunk_ == 1 &&
             !selected_element_level_result_ &&
@@ -3047,7 +3098,17 @@ class SegmentExpr : public Expr {
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
-            growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
+            // A growing text index commits new rows on an interval, and text
+            // operators have no raw-data fallback: a row that waits for the
+            // commit is NULL. Only Bounded and Eventually reads accept stale
+            // data. All other reads ask for every row that they see.
+            const bool may_lag =
+                consistency_level_ ==
+                    proto::common::ConsistencyLevel::Bounded ||
+                consistency_level_ ==
+                    proto::common::ConsistencyLevel::Eventually;
+            growing_index_pin_ = segment_->PinGrowingIndex(
+                op_ctx_, field_id_, may_lag ? 0 : active_count_);
             if (!growing_index_pin_) {
                 return fail();
             }
@@ -3377,6 +3438,23 @@ class SegmentExpr : public Expr {
         execute_all_at_once_ = true;
     }
 
+    // For the ConsumesBitmapInput() override of a leaf whose sequential
+    // dispatch on a scalar value is: PkIndex -> pk index, ScalarIndex ->
+    // index reader, anything else -> raw scan. The two index branches answer
+    // from the index alone. The raw scan reads the mask, and so do the JSON
+    // and ARRAY branches of these leaves on several paths, so those count as
+    // consuming. `value_type` is the type the leaf dispatches on (the element
+    // type for an element-level column).
+    bool
+    ScalarDispatchConsumesBitmapInput(DataType value_type) const {
+        if (value_type == DataType::JSON || value_type == DataType::ARRAY) {
+            return true;
+        }
+        EnsureExecPathDetermined();
+        return exec_path_ != ExprExecPath::PkIndex &&
+               exec_path_ != ExprExecPath::ScalarIndex;
+    }
+
     // Returns true if the expression uses the ScalarIndex cursor.
     // Only ScalarIndex maintains a separate index cursor; PkIndex, TextIndex,
     // and JsonStats cache full results and slice via data cursor.
@@ -3453,6 +3531,8 @@ class SegmentExpr : public Expr {
             return;
         }
         switch (exec_path_) {
+            case ExprExecPath::Constant:
+                return;
             case ExprExecPath::ScalarIndex:
                 // An NGRAM candidate reader is selected on this path; the
                 // NGRAM hooks record it when its candidates are used.

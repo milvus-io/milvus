@@ -25,6 +25,7 @@
 #include "common/QueryResult.h"
 #include "fmt/core.h"
 #include "query/Utils.h"
+#include "common/GroupByTypes.h"
 
 namespace milvus {
 

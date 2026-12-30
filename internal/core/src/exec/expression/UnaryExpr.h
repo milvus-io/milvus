@@ -25,6 +25,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/Expr.h"
@@ -981,6 +982,9 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         return expr_->column_.element_level_ &&
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
     }
+
+    bool
+    ConsumesBitmapInput() const override;
 
     std::optional<ExprIndexRequirement>
     GetIndexRequirement() const override;

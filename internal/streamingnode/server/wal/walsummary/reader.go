@@ -73,6 +73,25 @@ func (m *Manager) notifyReadersLocked() {
 	}
 }
 
+// InitialCoverageFloor returns the replay floor before Summary's first chunk.
+// GC advances per-channel fast-forward positions but never changes this floor.
+func (m *Manager) InitialCoverageFloor() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.initialCoverageFloorLocked()
+}
+
+func (m *Manager) initialCoverageFloorLocked() uint64 {
+	coverage := m.manifest.GetCoverage()
+	if coverage == nil {
+		return m.restoredTimeTick
+	}
+	if start := coverage.GetStartTimeTick(); start > 0 {
+		return start - 1
+	}
+	return 0
+}
+
 // ReadTransform reads a complete, bounded prefix of (after, through]. The
 // snapshot includes durable chunks, sealed records and the pending tail exactly
 // once, even if a writer moves records between these states during the read.
@@ -92,14 +111,7 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		batch.TransformChanged = notifier.changed
 	}
 	terminal := m.terminalErr
-	fastForward := m.manifest.GetTransformFastForwardTimeTick()[vchannel]
-	// The initial checkpoint is a replay floor, not readable stored history.
-	// Once published, coverage preserves that lower boundary across restarts.
-	if coverage := m.manifest.GetCoverage(); coverage == nil {
-		fastForward = max(fastForward, m.restoredTimeTick)
-	} else if coverage.GetStartTimeTick() > 0 {
-		fastForward = max(fastForward, coverage.GetStartTimeTick()-1)
-	}
+	fastForward := max(m.manifest.GetTransformFastForwardTimeTick()[vchannel], m.initialCoverageFloorLocked())
 	chunks := m.chunkIndex.snapshot(after, min(through, batch.ReadableThrough))
 	// Only copy slice descriptors, never the unmaterialized payload window.
 	sealed := make([][]*stagedRecord, 0, len(m.pendingSealed))

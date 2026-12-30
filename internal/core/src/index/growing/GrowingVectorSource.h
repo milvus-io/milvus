@@ -20,7 +20,7 @@
 #include <span>
 #include <type_traits>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/sparse_utils.h"
 
 namespace milvus::index {

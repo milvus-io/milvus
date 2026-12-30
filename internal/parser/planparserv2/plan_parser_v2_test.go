@@ -1654,6 +1654,84 @@ func TestExpr_castValue(t *testing.T) {
 	assert.NotNil(t, expr.GetBinaryArithOpEvalRangeExpr().GetValue().GetFloatVal())
 }
 
+// Call each operator directly so parser recovery cannot hide a divide-by-zero panic.
+func TestArithmeticArrayOperands(t *testing.T) {
+	empty := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{}}}
+	array := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{
+		Array: []*planpb.GenericValue{NewInt(1)}, ElementType: schemapb.DataType_Int64, SameType: true,
+	}}}
+	operands := []struct {
+		name string
+		a, b *planpb.GenericValue
+	}{
+		{"0 and []", NewInt(0), empty},
+		{"1 and [1]", NewInt(1), array},
+		{"1.5 and []", NewFloat(1.5), empty},
+		{"1.5 and [1]", NewFloat(1.5), array},
+		{"[] and 1", empty, NewInt(1)},
+		{"[1] and 1", array, NewInt(1)},
+		{"[] and 1.5", empty, NewFloat(1.5)},
+		{"[1] and 1.5", array, NewFloat(1.5)},
+		{"[] and [1]", empty, array},
+		{"[] and 0", empty, NewInt(0)},
+	}
+	for _, op := range []struct {
+		name string
+		fold func(a, b *planpb.GenericValue) (*ExprWithType, error)
+	}{
+		{"add", Add},
+		{"subtract", Subtract},
+		{"multiply", Multiply},
+		{"divide", Divide},
+		{"power", Power},
+	} {
+		for _, tc := range operands {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				var result *ExprWithType
+				var err error
+				require.NotPanics(t, func() { result, err = op.fold(tc.a, tc.b) })
+				require.ErrorContains(t, err, op.name+" requires numeric operands")
+				require.ErrorIs(t, err, merr.ErrQueryPlan)
+				require.Nil(t, result)
+			})
+		}
+	}
+}
+
+// Check the failing operator's diagnostic, including when nested inside valid arithmetic.
+func TestExpr_ConstantArithmetic(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	for _, tc := range []struct {
+		input, op string
+	}{
+		{"0 / [] == 1", "divide"},
+		{"1 / [1] == 1", "divide"},
+		{"[] / 1.5 == 1", "divide"},
+		{"[] / 1 == 1", "divide"},
+		{"[] + 1 == 1", "add"},
+		{"1 - [] == 1", "subtract"},
+		{"[] * 123 == 0", "multiply"},
+		{"2 ** [] == 1", "power"},
+		{"1 / ([] + 1) == 1", "add"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			expr, err := ParseExpr(helper, tc.input, nil)
+			require.ErrorContains(t, err, tc.op+" requires numeric operands", "unexpected plan: %v", expr)
+			require.ErrorIs(t, err, merr.ErrQueryPlan)
+			require.Nil(t, expr)
+		})
+	}
+
+	_, err := ParseExpr(helper, "1 / 0 == 1", nil)
+	require.ErrorContains(t, err, "cannot divide by zero")
+	expr, err := ParseExpr(helper, "2 / 1 == 2", nil)
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetAlwaysTrueExpr())
+
+	_, err = ParseExpr(helper, "Int64Field in [1, 2]", nil)
+	require.NoError(t, err)
+}
+
 func TestExpr_BinaryArith(t *testing.T) {
 	schema := newTestSchema(true)
 	helper, err := typeutil.CreateSchemaHelper(schema)
@@ -3320,6 +3398,12 @@ func Test_SegmentScorers(t *testing.T) {
 				},
 				kind: "roaring",
 			},
+			{
+				name:   "value_set",
+				filter: "membership_match(Int64Field, {ids}, type=value_set)",
+				values: idsTemplate(int64Set(t, 1, 2, 3).Blob()),
+				kind:   "value_set",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fs := &schemapb.FunctionScore{
@@ -3338,10 +3422,13 @@ func Test_SegmentScorers(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, plan.GetScorers(), 1)
 				filter := plan.GetScorers()[0].GetFilter()
-				if tc.kind == "bloom" {
+				switch tc.kind {
+				case "bloom":
 					assert.NotNil(t, filter.GetBloomFilterExpr())
-				} else {
+				case "roaring":
 					assert.NotNil(t, filter.GetRoaringFilterExpr())
+				default:
+					assert.NotNil(t, filter.GetValueSetExpr())
 				}
 			})
 		}

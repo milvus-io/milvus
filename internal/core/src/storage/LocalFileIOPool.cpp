@@ -83,21 +83,7 @@ LocalFileIOPool::Configure(const int worker_count) {
     if (executor_to_resize != nullptr &&
         executor_to_resize->numThreads() !=
             static_cast<size_t>(effective_worker_count)) {
-        const auto old_worker_count = executor_to_resize->numThreads();
-        try {
-            executor_to_resize->setNumThreads(effective_worker_count);
-        } catch (...) {
-            const auto resize_error = std::current_exception();
-            try {
-                executor_to_resize->setNumThreads(old_worker_count);
-            } catch (const std::exception& rollback_error) {
-                LOG_ERROR(
-                    "Failed to restore local file I/O worker count to {}: {}",
-                    old_worker_count,
-                    rollback_error.what());
-            }
-            std::rethrow_exception(resize_error);
-        }
+        ResizeFixedLoadExecutor(*executor_to_resize, effective_worker_count);
     }
     if (retired_executor != nullptr) {
         retired_executor->join();

@@ -81,13 +81,14 @@ func TestTransformFrontierRecoveryIsDynamicAndVersionOrdered(t *testing.T) {
 	original := proto.Clone(views[1])
 	for _, view := range views {
 		entry := newVersionEntry(view)
-		state.versions[protoVersionToStruct(view.DataVersion)] = entry
+		state.putVersionLocked(entry)
 		state.latest = entry
 	}
 	require.NoError(t, manager.restoreTransformFrontiers(context.Background(), state))
 	for i, expected := range []uint64{50, 50, 80} {
 		entry := state.versions[protoVersionToStruct(views[i].DataVersion)]
 		require.Equal(t, expected, transformStart(entry.view.Shards[0]))
+		require.Equal(t, expected, entry.transformStarts["v1"])
 	}
 	require.True(t, proto.Equal(original, views[1]), "reconstruction must not mutate catalog snapshots")
 	require.Equal(t, uint64(200), bounds["v1"], "projection input remains owned by the producer")
@@ -113,8 +114,8 @@ func TestTransformFrontierRetriesRecoveryWithoutMutatingPublishedViews(t *testin
 	state := newCollectionState(1)
 	old := newVersionEntry(transformTestView(1, 50))
 	latest := newVersionEntry(transformTestView(2, 80))
-	state.versions[protoVersionToStruct(old.view.DataVersion)] = old
-	state.versions[protoVersionToStruct(latest.view.DataVersion)] = latest
+	state.putVersionLocked(old)
+	state.putVersionLocked(latest)
 	state.latest = latest
 	manager.states[1] = state
 	var native *api.CollectionDataView

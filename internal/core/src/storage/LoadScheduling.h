@@ -43,6 +43,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities = 2);
 
+// For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
+// Callers serialize resizes and handle disabling the pool separately.
+void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count);
+
 // Requires an executor returned by MakeLoadPriorityExecutor; default queues ignore weights.
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
@@ -53,6 +58,17 @@ SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
 // Non-positive values restore 32:8:1. Existing queues start a fresh quota round.
 void
 SetLoadSchedulingWeights(int urgent, int high, int low);
+
+// Scheduling snapshot for work handed off to an I/O thread. Sequence 0
+// follows all numbered requests within the same priority.
+struct LoadOrder {
+    LoadSchedulingPriority priority{LoadSchedulingPriority::High};
+    uint64_t sequence{0};
+};
+
+// Returns a snapshot of the scheduling weights in Urgent, High, Low order.
+[[nodiscard]] std::array<size_t, 3>
+GetLoadSchedulingWeights();
 
 // Reads the immutable sequence bound to a coroutine's current executor; 0 if absent.
 [[nodiscard]] uint64_t
