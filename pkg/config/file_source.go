@@ -18,6 +18,7 @@ package config
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -114,6 +115,20 @@ func (fs *FileSource) UpdateOptions(opts Options) {
 	fs.files = opts.FileInfo.Files
 }
 
+// FileLoadDiagnostic names the failing operation and file without disclosing
+// configuration values that can appear in the underlying parser error.
+func FileLoadDiagnostic(err error) string {
+	var pathErr *os.PathError
+	switch {
+	case errors.As(err, &pathErr):
+		return fmt.Sprintf("failed to %s %q", pathErr.Op, pathErr.Path)
+	case errors.Is(err, ErrAllConfigFilesNotExist):
+		return "configuration file not found"
+	default:
+		return "failed to load local configuration"
+	}
+}
+
 func (fs *FileSource) loadFromFile() error {
 	newConfig := make(map[string]string)
 	var configFiles []string
@@ -145,7 +160,7 @@ func (fs *FileSource) loadFromFile() error {
 		var config map[string]interface{}
 		err = yaml.Unmarshal(data, &config)
 		if err != nil {
-			return errors.Wrapf(err, "unmarshal yaml file %s failed", configFile)
+			return &os.PathError{Op: "parse YAML", Path: configFile, Err: err}
 		}
 
 		flattenAndMergeMap("", config, newConfig)

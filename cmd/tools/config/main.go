@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
@@ -47,8 +48,8 @@ func main() {
 	}
 	values, err := collect()
 	if err != nil {
-		// The parser may include configuration values in its error message.
-		mlog.Error(context.TODO(), "failed to load release configuration from milvus.yaml")
+		mlog.Error(context.TODO(), "cannot generate release configuration from milvus.yaml, check MILVUSCONF",
+			mlog.String("error", config.FileLoadDiagnostic(err)))
 		os.Exit(1)
 	}
 	var output bytes.Buffer

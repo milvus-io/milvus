@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,6 +79,44 @@ Do not edit milvus.yaml directly, instead, run "make milvus-tools && ./bin/tools
 	}
 	if codeScanner.Scan() {
 		assert.FailNow(t, msg("EMPTY", codeScanner.Text()))
+	}
+}
+
+func TestGeneratorRejectsInvalidReleaseConfig(t *testing.T) {
+	const child = "MILVUS_TEST_CONFIG_GENERATOR"
+	if mode := os.Getenv(child); mode != "" {
+		os.Args = []string{"config", mode}
+		main()
+		return
+	}
+	const canary = "secret-yaml-value"
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	for _, tc := range []struct{ mode, output, input, reason string }{
+		{generateYaml, "milvus.yaml", "", "not found"},
+		{generateCsv, "configs.csv", "secret: !!int " + canary + "\n", "parse YAML"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir, conf := t.TempDir(), t.TempDir()
+			if tc.input != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(conf, "milvus.yaml"), []byte(tc.input), 0o600))
+			}
+			dest := filepath.Join(dir, tc.output)
+			require.NoError(t, os.WriteFile(dest, []byte("original"), 0o600))
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestGeneratorRejectsInvalidReleaseConfig$") // #nosec G204 -- Re-exec this test binary with a fixed filter.
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), child+"="+tc.mode, "MILVUSCONF="+conf)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			assert.Equal(t, 1, exitErr.ExitCode())
+			assert.Contains(t, string(out), "milvus.yaml")
+			assert.Contains(t, string(out), tc.reason)
+			assert.NotContains(t, string(out), canary)
+			got, err := os.ReadFile(dest)
+			require.NoError(t, err)
+			assert.Equal(t, "original", string(got))
+		})
 	}
 }
 

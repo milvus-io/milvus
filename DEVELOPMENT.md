@@ -494,19 +494,29 @@ engine's supported range. After building the native dependencies, run it with
 go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfigVectorIndexVersion$' ./internal/querynodev2
 ```
 
-Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
-file shipped in the image. Leave it unset to test release defaults with the same image.
+**Upgrading from an earlier 3.0 build?** If your deployment relies on a local
+`_test.yaml`, set `MILVUS_ENABLE_TEST_CONFIG=true` on every Milvus process before
+startup. Only lowercase `true` enables the file. Values such as `TRUE`, `True`
+and `1` trigger a warning and leave it disabled. Leave the variable unset or
+set it to `false` to test release defaults with the same image.
+
 Milvus loads `milvus.yaml`, the enabled `_test.yaml`, `default.yaml` and `user.yaml`
 in that order. To override a shared setting, use the same parameter name in a later file.
 All four files use the same YAML loader. CI checks the repository's shared file for
 a single mapping, unique parameter names and valid feature values. Quote nested
 keys such as `"01"` when the leading zero is part of the name.
 
-If the enabled test file exists and the local configuration fails to load, startup
-fails. If the file is absent, startup continues with the other files. Deployments
-that previously loaded a local `_test.yaml` automatically must set the variable
-when upgrading. When rolling back to a binary that predates the switch, restore
-its configuration directory as well. Older binaries load any `_test.yaml` they find.
+If the enabled test file exists, a read or parse failure in any of the four files
+stops startup and identifies the affected file. If `_test.yaml` is absent,
+startup continues with the other files.
+When rolling back to a binary that predates the switch, restore its configuration
+directory as well. Older binaries load any `_test.yaml` they find.
+
+**Generating release configuration.** Both `gen-yaml` and `gen-csv` require a
+readable, valid `milvus.yaml`. Run the tool from the repository root or set
+`MILVUSCONF` to the directory containing that file. If loading fails, the tool
+exits before writing output. This preserves branch-specific defaults that
+differ from the built-in values. Generation ignores all three override files.
 
 For Helm, include the following in the CI values passed with `-f`. Set `extraEnv` on
 each enabled Milvus component. This example covers standalone and a cluster with

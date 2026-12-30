@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	etcdkv "github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -71,13 +72,23 @@ func TestBaseTable_TestConfigOverlay(t *testing.T) {
 		{"disabled", "false", "base"},
 		{"enabled", "true", "test"},
 		{"unrecognized", "tru", "base"},
+		{"uppercase", "TRUE", "base"},
+		{"mixed case", "True", "base"},
+		{"numeric", "1", "base"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.env != "" {
 				t.Setenv(toggle, tc.env)
 			}
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
 			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
 			t.Cleanup(base.mgr.Close)
+			switch tc.env {
+			case "", "true", "false":
+				assert.NotContains(t, sink.String(), toggle)
+			default:
+				assert.Contains(t, sink.String(), toggle)
+			}
 			assert.Equal(t, tc.want, base.Get("feature"))
 			assert.Equal(t, "chart-default", base.Get("chart"))
 			assert.Equal(t, "user-override", base.Get("user"))
@@ -102,17 +113,27 @@ func TestBaseTable_TestConfigOverlay(t *testing.T) {
 		assert.Equal(t, "last", base.Get("proxy.accessLog.formatters.1.format"))
 		assert.Equal(t, "quoted", base.Get("proxy.accessLog.formatters.01.format"))
 	})
-	invalid := []byte("feature: [\n")
-	require.NoError(t, os.WriteFile(testFile, invalid, 0o600))
-	assertStartupFails := func(t *testing.T) {
-		t.Helper()
-		require.PanicsWithValue(t, "failed to load local configuration including _test.yaml", func() {
-			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
-			base.mgr.Close()
+	const canary = "secret-yaml-value"
+	invalid := []byte("minio: {secretAccessKey: !!int " + canary + "}\n")
+	for _, name := range []string{"milvus.yaml", TestConfigFile, "default.yaml", "user.yaml"} {
+		t.Run("malformed "+name, func(t *testing.T) {
+			conf := t.TempDir()
+			t.Setenv("MILVUSCONF", conf)
+			require.NoError(t, os.WriteFile(filepath.Join(conf, TestConfigFile), []byte("feature: test\n"), 0o600))
+			filename := filepath.Join(conf, name)
+			require.NoError(t, os.WriteFile(filename, invalid, 0o600))
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+			require.PanicsWithValue(t, fmt.Sprintf("failed to parse YAML %q", filename), func() {
+				base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+				base.mgr.Close()
+			})
+			assert.Contains(t, sink.String(), filename)
+			assert.Contains(t, sink.String(), "parse YAML")
+			assert.NotContains(t, sink.String(), canary)
 		})
 	}
-	t.Run("malformed test file", assertStartupFails)
 
+	require.NoError(t, os.WriteFile(testFile, invalid, 0o600))
 	t.Run("disabled with malformed test file", func(t *testing.T) {
 		t.Setenv(toggle, "false")
 		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
@@ -129,12 +150,6 @@ func TestBaseTable_TestConfigOverlay(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
 	t.Cleanup(base.mgr.Close)
 	assert.Equal(t, "base", base.Get("feature"))
-
-	t.Run("malformed user file prevents applying test file", func(t *testing.T) {
-		require.NoError(t, os.WriteFile(testFile, []byte("feature: test\n"), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "user.yaml"), invalid, 0o600))
-		assertStartupFails(t)
-	})
 }
 
 func TestBaseTable_DuplicateValues(t *testing.T) {

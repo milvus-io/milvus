@@ -150,7 +150,11 @@ func LoadRequiredYAML(name string) (*BaseTable, error) {
 }
 
 func NewBaseTable(opts ...Option) *BaseTable {
-	useTestConfig := os.Getenv("MILVUS_ENABLE_TEST_CONFIG") == "true"
+	toggle := os.Getenv("MILVUS_ENABLE_TEST_CONFIG")
+	useTestConfig := toggle == "true"
+	if !useTestConfig && toggle != "" && toggle != "false" {
+		mlog.Warn(context.TODO(), "invalid MILVUS_ENABLE_TEST_CONFIG setting, skipping _test.yaml (expected lowercase true or false)")
+	}
 	defaultConfig := &baseTableConfig{
 		configDir:       initConfPath(),
 		yamlFiles:       defaultConfigFiles(useTestConfig),
@@ -225,12 +229,11 @@ func (bt *BaseTable) initConfigsFromLocal() {
 		RefreshInterval: refreshInterval,
 	}))
 	if err != nil {
-		mlog.Warn(context.TODO(), "init baseTable with file failed", mlog.Strings("configFile", bt.config.yamlFiles),
-			mlog.String("error", config.RedactedValue))
+		diagnostic := config.FileLoadDiagnostic(err)
+		mlog.Warn(context.TODO(), "init baseTable with file failed", mlog.String("error", diagnostic))
 		if bt.config.useTestConfig && slices.Contains(files, path.Join(bt.config.configDir, TestConfigFile)) {
 			// The files publish as one source. A failure in any layer drops the test overrides.
-			// Parser errors can include configuration values, so keep the startup diagnostic safe.
-			panic("failed to load local configuration including _test.yaml")
+			panic(diagnostic)
 		}
 	}
 }
