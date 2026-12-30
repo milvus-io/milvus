@@ -24,6 +24,8 @@ func TestInit(t *testing.T) {
 }
 
 func TestInitForTest(t *testing.T) {
-	InitForTest()
+	catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
+	InitForTest(OptStreamingCatalog(catalog))
+	assert.Same(t, catalog, Resource().StreamingCatalog())
 	Release()
 }

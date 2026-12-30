@@ -2,6 +2,7 @@ package growingruntime
 
 import (
 	"context"
+	"math"
 
 	"google.golang.org/protobuf/proto"
 
@@ -12,17 +13,27 @@ import (
 )
 
 type partitionRefresh struct {
-	timeTick uint64
-	version  qviews.DataVersion
-	pending  []walview.VChannelResourceEvent
-	err      error
+	timeTick            uint64
+	splitSourceTimeTick uint64
+	version             qviews.DataVersion
+	pending             []walview.VChannelResourceEvent
+	err                 error
 }
 
 func (s *partitionRefresh) includes(event walview.VChannelResourceEvent) bool {
+	if event.SplitSourceDrained != nil {
+		return true
+	}
 	if event.QueryBarrier != nil {
+		if event.FromSplitSource {
+			return event.QueryBarrier.TimeTick > s.splitSourceTimeTick
+		}
 		return event.QueryBarrier.TimeTick > s.timeTick
 	}
 	if event.Message != nil {
+		if event.FromSplitSource {
+			return event.Message.TimeTick() > s.splitSourceTimeTick
+		}
 		return event.Message.TimeTick() > s.timeTick
 	}
 	return event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version)
@@ -78,7 +89,9 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	if !base.Capture(ctx, target, func(captured walview.VChannelWALView) {
 		view = captured
 		r.eventMu.Lock()
-		stage.timeTick, stage.version = view.BaseGrowingTimeTick, view.SegmentSnapshot.DataVersion
+		stage.timeTick = view.BaseGrowingTimeTick
+		stage.splitSourceTimeTick = view.BaseSplitSourceTimeTick
+		stage.version = view.SegmentSnapshot.DataVersion
 		r.refresh = stage
 		r.eventMu.Unlock()
 	}) {
@@ -107,6 +120,11 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	// and has no transform entry. Do not wait for a nonexistent transform at T.
 	if err := r.WaitMVCCVisible(ctx, view.BaseGrowingTimeTick, 0); err != nil {
 		return err
+	}
+	if view.BaseSplitSourceTimeTick > 0 && view.BaseSplitSourceTimeTick < math.MaxUint64-1 {
+		if err := r.WaitSplitSourceVisible(ctx, view.BaseSplitSourceTimeTick); err != nil {
+			return err
+		}
 	}
 	for {
 		r.eventMu.Lock()

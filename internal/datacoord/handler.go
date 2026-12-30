@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -141,6 +142,18 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 
 	// cannot use GetSegmentsByChannel since dropped segments are needed here
 	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
+	// During shard split Draining, inherited segments still carry InsertChannel == S
+	// and SplitTargetVchannel == T_i until FinishShardSplitDrain rewrites ownership.
+	if active, err := h.s.meta.ActiveShardSplit(h.s.ctx, channel.GetCollectionID()); err == nil &&
+		active != nil &&
+		active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
+		slices.Contains(active.GetTargetVchannels(), channel.GetName()) {
+		for _, seg := range h.s.meta.GetRealSegmentsForChannel(active.GetSourceVchannel()) {
+			if seg.GetSplitTargetVchannel() == channel.GetName() {
+				segments = append(segments, seg)
+			}
+		}
+	}
 
 	// R10: staged (invisible) members of uncommitted groups are excluded from the
 	// query view by construction. They must not fall into growingIDs — a staged
@@ -725,14 +738,30 @@ func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
 	})
 
+	numShards := int64(collInfo.ShardsNum)
+	var shardRouting *datapb.SnapshotShardRouting
+	if collInfo.ShardModulus != 0 {
+		numShards = int64(len(collInfo.PublishedReadVChannels()))
+		shardRouting = &datapb.SnapshotShardRouting{ShardModulus: collInfo.ShardModulus}
+		for i, name := range collInfo.VChannelNames {
+			shard := collInfo.ShardInfos[i]
+			if shard.GetState() == etcdpb.ShardState_ShardNormal {
+				shardRouting.Shards = append(shardRouting.Shards, &datapb.ShardResidues{
+					Vchannel: name,
+					Residues: slices.Clone(shard.GetResidues()),
+				})
+			}
+		}
+	}
 	data.Collection = &datapb.CollectionDescription{
 		Schema:              schema,
-		NumShards:           int64(collInfo.ShardsNum),
+		NumShards:           numShards,
+		ShardRouting:        shardRouting,
 		NumPartitions:       int64(len(partitionIDs)),
 		ConsistencyLevel:    collInfo.ConsistencyLevel,
 		Properties:          slices.DeleteFunc(common.CloneKeyValuePairs(collInfo.Properties), isTruncatingFlag),
 		Partitions:          partitionMapping,
-		VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
+		VirtualChannelNames: slices.Clone(collInfo.PublishedReadVChannels()),
 	}
 	data.Indexes = indexInfos
 }

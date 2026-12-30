@@ -38,11 +38,6 @@ func commitTombstones(ctx context.Context, guarded kv.TxnKV, channel string, s *
 	for _, id := range s.RemovedSegmentIDs {
 		batch.Remove(buildSegmentAssignmentKey(channel, id))
 	}
-	for vc, ticks := range s.RemovedVChannelSchemas {
-		for _, tick := range ticks {
-			batch.Remove(buildVChannelSchemaKey(channel, vc, tick))
-		}
-	}
 	for vc, schemas := range s.MarkedSchemas {
 		for _, schema := range schemas {
 			data, err := proto.Marshal(schema)
@@ -58,6 +53,13 @@ func commitTombstones(ctx context.Context, guarded kv.TxnKV, channel string, s *
 			return err
 		}
 		batch.Save(buildVChannelKey(channel, vc), data)
+	}
+	// Remove retired schemas after saving VChannelBaseMetas so a chunked-fallback
+	// interruption never leaves an uncompacted base record with zero schemas.
+	for vc, ticks := range s.RemovedVChannelSchemas {
+		for _, tick := range ticks {
+			batch.Remove(buildVChannelSchemaKey(channel, vc, tick))
+		}
 	}
 	if err := txn.Commit(ctx, guarded, batch); err != nil {
 		return err

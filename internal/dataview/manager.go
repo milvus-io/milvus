@@ -106,6 +106,7 @@ func WithRecoveryConcurrency(workers int) Option {
 }
 
 type Manager interface {
+	BeginSplitViewUpdate(ctx context.Context, collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), quarantine func(), err error)
 	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
@@ -175,6 +176,9 @@ type LoadableSegment struct {
 	// Size is the insert_binlog_size statistic in bytes. A nonempty
 	// segment with no positive size uses the row-based estimate instead.
 	Size int64
+	// SplitTargetVchannel names the split child owning this segment while it
+	// was written on a splitting source shard.
+	SplitTargetVchannel string
 }
 
 type CreateCollectionDataViewEvent struct {
@@ -235,12 +239,13 @@ type versionRefCounter struct {
 }
 
 type collectionState struct {
-	mu       sync.Mutex
-	changed  *syncutil.VersionedNotifier
-	id       int64
-	latest   *versionEntry
-	oldest   *versionEntry
-	versions map[qviews.DataVersion]*versionEntry
+	mu              sync.Mutex
+	changed         *syncutil.VersionedNotifier
+	id              int64
+	latest          *versionEntry
+	oldest          *versionEntry
+	versions        map[qviews.DataVersion]*versionEntry
+	needCatalogSync bool
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
 	native         *api.CollectionDataView
@@ -719,6 +724,9 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 	defer unlock()
 
 	defer state.changed.NotifyAll()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, nil, err
+	}
 	base := latestView(state)
 	if base == nil && m.frontierProjector != nil {
 		// Only Create/Bootstrap may install the complete initial shard skeleton.
@@ -807,6 +815,9 @@ func (m *dataViewManager) Latest(ctx context.Context, collectionID int64) (DataV
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
 	return m.acquireReadyRefLocked(ctx, state, state.latest)
 }
 
@@ -820,6 +831,9 @@ func (m *dataViewManager) Get(ctx context.Context, collectionID int64, version *
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
 	return m.acquireReadyRefLocked(ctx, state, state.versions[protoVersionToStruct(version)])
 }
 
@@ -969,6 +983,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 		nativeShard := &api.ShardDataView{
 			VChannel:                             shard.GetVchannel(),
 			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
+			SplitSource:                          proto.CloneOf(shard.GetSplitSource()),
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
@@ -1101,14 +1116,18 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
 	}
-
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
 	base := latestView(state)
 	next := canonicalDataViewClone(base)
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
 	version := nextDataVersion(base, dataViewAdvanceStreaming)
-	if err := addSegments(next, event.Segments, version.StreamingVersion); err != nil {
+	segments := remapDrainingSplitFlush(next, event)
+	if err := addSegments(next, segments, version.StreamingVersion); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}

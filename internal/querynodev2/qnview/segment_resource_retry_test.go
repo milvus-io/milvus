@@ -121,7 +121,7 @@ func TestSegmentResourceRetrySatisfiedReadBypassesDelay(t *testing.T) {
 		require.True(t, time.Now().Before(b.retryAfter))
 		f.r.reads = append(f.r.reads, &preparedSegmentRead{
 			schema: 1, load: 1, manifest: 1,
-			base: &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, caughtUp: true},
+			base: &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, vchannel: testVChannel, caughtUp: true, registration: instantTransformRegistration{}},
 			read: &resourceTestRead{},
 		})
 		f.wake()

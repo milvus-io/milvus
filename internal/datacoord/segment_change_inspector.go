@@ -209,9 +209,9 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 		if meta.IsEmptySegmentChangeOutput(seg) {
 			continue
 		}
-		// Only mix outputs are owned here. Import and clustering jobs have
-		// their own recovery and publication fences.
-		if g.Source == model.SegmentChangeSourceMixCompaction && !g.AwaitCommitFence {
+		// Only mix/hash-split outputs are owned here. Import and clustering jobs
+		// have their own recovery and publication fences.
+		if (g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceHashSplit) && !g.AwaitCommitFence {
 			if reason, failed := readiness.PKLookupFailure(seg); failed {
 				i.failGroup(ctx, g, fmt.Sprintf("member %d PK lookup failed: %s", id, reason))
 				return
@@ -380,6 +380,10 @@ func (i *segmentChangeInspector) stagingTimedOut(g *model.SegmentChangeGroup) bo
 	switch g.Source {
 	case model.SegmentChangeSourceClustering, model.SegmentChangeSourceCopySegment, model.SegmentChangeSourceExternalRefresh:
 		return false
+	case model.SegmentChangeSourceHashSplit:
+		if active, err := i.mt.ActiveShardSplit(i.ctx, g.CollectionID); err != nil || active != nil {
+			return false
+		}
 	}
 	if g.CreateTS <= 0 {
 		return false

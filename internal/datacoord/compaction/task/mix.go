@@ -212,6 +212,16 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		UpdateCompactionSegmentSizeMetrics(result.GetSegments())
+		if t.GetTaskProto().GetType() == datapb.CompactionType_HashSplitCompaction {
+			var totalRows, totalBytes int64
+			for _, seg := range result.GetSegments() {
+				totalRows += seg.GetNumOfRows()
+				totalBytes += getCompactedSegmentSize(seg)
+			}
+			nodeID := paramtable.GetStringNodeID()
+			metrics.DataCoordShardSplitCompactionRowsTotal.WithLabelValues(nodeID).Add(float64(totalRows))
+			metrics.DataCoordShardSplitCompactionBytesTotal.WithLabelValues(nodeID).Add(float64(totalBytes))
+		}
 		t.processMetaSaved()
 	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
 		return
@@ -495,6 +505,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
 		Type:                      taskProto.GetType(),
+		SplitRouting:              taskProto.GetSplitRouting(),
 		Channel:                   taskProto.GetChannel(),
 		CollectionTtl:             taskProto.GetCollectionTtl(),
 		TotalRows:                 taskProto.GetTotalRows(),
@@ -520,7 +531,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 
 	// Both SortCompaction and MixCompaction build text indexes inline and need the analyzer resources in ref mode.
 	if fileresource.IsRefMode(paramtable.Get().CommonCfg.DNFileResourceMode.GetValue()) &&
-		(taskProto.GetType() == datapb.CompactionType_SortCompaction || taskProto.GetType() == datapb.CompactionType_MixCompaction) &&
+		(taskProto.GetType() == datapb.CompactionType_SortCompaction || taskProto.GetType() == datapb.CompactionType_MixCompaction || taskProto.GetType() == datapb.CompactionType_HashSplitCompaction) &&
 		len(taskSchema.GetFileResourceIds()) > 0 {
 		resources, err := t.Meta.GetFileResources(context.Background(), taskSchema.GetFileResourceIds()...)
 		if err != nil {
@@ -546,6 +557,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			PartitionID:         segInfo.GetPartitionID(),
 			Level:               segInfo.GetLevel(),
 			InsertChannel:       segInfo.GetInsertChannel(),
+			SplitTargetVchannel: segInfo.GetSplitTargetVchannel(),
 			FieldBinlogs:        segInfo.GetBinlogs(),
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),

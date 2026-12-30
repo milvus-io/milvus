@@ -120,6 +120,15 @@ func (m *messageImpl) WithBarrierTimeTick(tt uint64) MutableMessage {
 	return m
 }
 
+// OverwriteBarrierTimeTick sets or overwrites the barrier time tick of current message.
+func (m *messageImpl) OverwriteBarrierTimeTick(tt uint64) MutableMessage {
+	if tt == 0 {
+		panic("barrier time tick cannot be zero")
+	}
+	m.properties.Set(messageBarrierTimeTick, EncodeUint64(tt))
+	return m
+}
+
 // WithWALTerm sets the wal term of current message.
 func (m *messageImpl) WithWALTerm(term int64) MutableMessage {
 	m.properties.Set(messageWALTerm, EncodeInt64(term))

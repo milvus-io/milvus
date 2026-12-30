@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/service/discover"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -22,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
@@ -93,7 +95,7 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 
 	// check if the configuration is same.
 	// so even if current cluster is not primary, we can still make a idempotent success result.
-	if _, err := s.validateReplicateConfiguration(ctx, config); err != nil {
+	if _, _, err := s.validateReplicateConfiguration(ctx, config); err != nil {
 		if errors.Is(err, errReplicateConfigurationSame) {
 			mlog.Info(ctx, "configuration is same, ignored")
 			return &streamingpb.UpdateReplicateConfigurationResponse{}, nil
@@ -116,13 +118,22 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 	}
 	defer broadcaster.Close()
 
-	msg, err := s.validateReplicateConfiguration(ctx, config)
+	msg, currentConfig, err := s.validateReplicateConfiguration(ctx, config)
 	if err != nil {
 		if errors.Is(err, errReplicateConfigurationSame) {
 			mlog.Info(ctx, "configuration is same after cluster resource key is acquired, ignored")
 			return &streamingpb.UpdateReplicateConfigurationResponse{}, nil
 		}
 		return nil, err
+	}
+	if addsNewReplicationMember(currentConfig, config) {
+		hasActive, err := resource.Resource().StreamingCatalog().HasActiveShardSplit(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if hasActive {
+			return nil, merr.WrapErrServiceNotReadyMsg("cannot add new replication target cluster while a shard split is active")
+		}
 	}
 	_, err = broadcaster.Broadcast(ctx, msg)
 	if err != nil {
@@ -165,22 +176,47 @@ func (s *assignmentServiceImpl) waitUntilPrimaryChangeOrConfigurationSame(ctx co
 	return err
 }
 
-// validateReplicateConfiguration validates the replicate configuration.
-func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Context, config *commonpb.ReplicateConfiguration) (message.BroadcastMutableMessage, error) {
+// addsNewReplicationMember reports whether incomingConfig introduces any topology
+// edge referencing a SourceClusterId or TargetClusterId not already present in
+// any edge of currentConfig. This catches AddNewMember and standalone->replicated
+// transitions while allowing SwitchOver, FailOver, and RemoveMember.
+func addsNewReplicationMember(currentConfig, incomingConfig *commonpb.ReplicateConfiguration) bool {
+	existing := make(map[string]struct{}, len(currentConfig.GetCrossClusterTopology())*2)
+	for _, edge := range currentConfig.GetCrossClusterTopology() {
+		if src := edge.GetSourceClusterId(); src != "" {
+			existing[src] = struct{}{}
+		}
+		if dst := edge.GetTargetClusterId(); dst != "" {
+			existing[dst] = struct{}{}
+		}
+	}
+	for _, edge := range incomingConfig.GetCrossClusterTopology() {
+		if _, ok := existing[edge.GetSourceClusterId()]; !ok {
+			return true
+		}
+		if _, ok := existing[edge.GetTargetClusterId()]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// validateReplicateConfiguration validates the replicate configuration and returns the current stored configuration.
+func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Context, config *commonpb.ReplicateConfiguration) (message.BroadcastMutableMessage, *commonpb.ReplicateConfiguration, error) {
 	balancer, err := balance.GetWithContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// get all pchannels
 	latestAssignment, err := balancer.GetLatestChannelAssignment()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// double check if the configuration is same after resource key is acquired.
 	if proto.Equal(config, latestAssignment.ReplicateConfiguration) {
-		return nil, errReplicateConfigurationSame
+		return nil, latestAssignment.ReplicateConfiguration, errReplicateConfigurationSame
 	}
 
 	cc := channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication())
@@ -192,12 +228,12 @@ func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Conte
 	validator := replicateutil.NewReplicateConfigValidator(incomingConfig, currentConfig, currentClusterID, cc.Channels)
 	if err := validator.Validate(); err != nil {
 		mlog.Warn(ctx, "UpdateReplicateConfiguration fail", mlog.Err(err))
-		return nil, err
+		return nil, nil, err
 	}
 
 	// TODO: validate the incoming configuration is compatible with the current config.
 	if _, err := replicateutil.NewConfigHelper(paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), config); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	b := message.NewAlterReplicateConfigMessageBuilderV2().
 		WithHeader(&message.AlterReplicateConfigMessageHeader{
@@ -207,7 +243,7 @@ func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Conte
 		WithBody(&message.AlterReplicateConfigMessageBody{}).
 		WithClusterLevelBroadcast(cc).
 		MustBuildBroadcast()
-	return b, nil
+	return b, currentConfig, nil
 }
 
 // validateForcePromoteConfiguration validates that the force promote configuration is safe.

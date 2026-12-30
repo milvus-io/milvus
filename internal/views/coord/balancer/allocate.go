@@ -65,12 +65,27 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		}
 		ctx.capacity = newCapacityPlacement(p, shardID, ctx.segments, entry.Stats().FailedResources)
 	}
+	var parentOriginal map[int64]int64
+	if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
+		parentID := qviews.ShardID{ReplicaID: shardID.ReplicaID, VChannel: parentVC}
+		if current := currentSegmentNodes(p, parentID); current != nil {
+			parentOriginal = current
+		} else if stats := p.GetShardStats(parentID); stats != nil && stats.UpPlacement != nil {
+			parentOriginal = stats.UpPlacement.Assignments
+		}
+	}
 	eligible := make(map[int64]bool, len(ctx.nodes))
 	for _, node := range ctx.nodes {
 		eligible[node] = true
 	}
 	for _, segment := range entries {
-		if node, exists := original[segment.SegmentID]; exists && eligible[node] {
+		node, exists := original[segment.SegmentID]
+		if !exists || !eligible[node] {
+			if parentNode, ok := parentOriginal[segment.SegmentID]; ok {
+				node, exists = parentNode, true
+			}
+		}
+		if exists && eligible[node] {
 			if !optional && ctx.capacity != nil {
 				if blocked, selfFailed, _, _ := ctx.capacity.state(segment.SegmentID, node); blocked && selfFailed {
 					continue
@@ -208,6 +223,7 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
 		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
+		SplitSource:                 r.shard.SplitSource,
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
 		SegmentRowCounts:            rows,
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
@@ -262,6 +278,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 	protoShard := &viewpb.DataViewOfShard{
 		Vchannel:                             shard.VChannel,
 		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
+		SplitSource:                          shard.SplitSource,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
 		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
 		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),

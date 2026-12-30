@@ -50,19 +50,19 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	view := walview.VChannelWALView{CollectionID: 88001, Schema: schema, RequiredFields: testRequiredFields(schema)}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := newOracleRuntime(canceled, nil, view, nil, true)
+	_, err := newOracleRuntimeWithSplitState(canceled, nil, view, nil, true, oracleInitialSplitState{})
 	require.ErrorIs(t, err, context.Canceled)
 	_, registered, err := function.GetManager().TryMaterialize(t.Context(), view.CollectionID, schema.GetVersion(), &msgpb.InsertRequest{})
 	require.NoError(t, err)
 	require.False(t, registered, "failed preparation must release its schema registration")
 	require.Zero(t, fetches.Load())
 
-	first, err := newOracleRuntime(t.Context(), nil, view, nil, true)
+	first, err := newOracleRuntimeWithSplitState(t.Context(), nil, view, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer first.Close()
 	require.Same(t, schema, first.schema)
 	require.Positive(t, fetches.Load(), "prepare resources even before the first insert")
-	second, err := newOracleRuntime(t.Context(), nil, view, nil, true)
+	second, err := newOracleRuntimeWithSplitState(t.Context(), nil, view, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer second.Close()
 	first.Close()
@@ -87,7 +87,7 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	second.Close()
 
 	view.SegmentSnapshot.Segments = []walview.VisibleSegment{{SegmentID: 20, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{raw}}}}
-	recovered, err := newOracleRuntime(t.Context(), &Provider{}, view, nil, true)
+	recovered, err := newOracleRuntimeWithSplitState(t.Context(), &Provider{}, view, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer recovered.Close()
 	require.EqualValues(t, 1, recovered.growingStore.segments[20].stats[102].NumRow())

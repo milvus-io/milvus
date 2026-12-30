@@ -72,7 +72,7 @@ type fakeTransformRegistration struct {
 	appliedTimeTick atomic.Uint64
 	waitCh          chan struct{}
 	waitErr         error
-	unregistered    bool
+	unregistered    atomic.Bool
 	onFailure       func(error)
 }
 
@@ -92,7 +92,7 @@ func (r *fakeTransformRegistration) WaitCatchup(ctx context.Context) error {
 func (r *fakeTransformRegistration) AppliedTimeTick() uint64 { return r.appliedTimeTick.Load() }
 
 func (r *fakeTransformRegistration) Unregister() {
-	r.unregistered = true
+	r.unregistered.Store(true)
 }
 
 type fakeTransformLogBuffer struct {
@@ -125,7 +125,7 @@ func (b *fakeTransformLogBuffer) Bind(view *qviews.QueryViewAtQueryNode) (Transf
 	return b.guard, nil
 }
 
-func (b *fakeTransformLogBuffer) RegisterSegment(_ context.Context, segment TransformSegment) (TransformRegistration, error) {
+func (b *fakeTransformLogBuffer) RegisterSegment(_ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.registerErr != nil {
@@ -287,10 +287,10 @@ func (b *interleavingTransformLogBuffer) Acquire(_ context.Context, _ *qviews.Qu
 	return instantTransformGuard{}, nil
 }
 
-func (b *interleavingTransformLogBuffer) RegisterSegment(_ context.Context, segment TransformSegment) (TransformRegistration, error) {
+func (b *interleavingTransformLogBuffer) RegisterSegment(_ context.Context, vchannel string, segment TransformSegment) (TransformRegistration, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.registeredChannel[segment.ID()] = segment.VChannel()
+	b.registeredChannel[segment.ID()] = vchannel
 	return instantTransformRegistration{}, nil
 }
 

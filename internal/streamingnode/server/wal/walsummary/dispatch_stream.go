@@ -136,6 +136,9 @@ func (s *DispatchStream) Subscribe(ctx context.Context, opt wal.TransformLogSubs
 		return nil, err
 	}
 	sub.through = max(s.manager.readableThrough, s.manager.queryBarriers[opt.VChannel])
+	if capTick := s.manager.splitSwitchCap[opt.VChannel]; capTick > 0 && sub.through > capTick {
+		sub.through = capTick
+	}
 	sub.replayThrough = sub.through
 	sub.replayAfter = opt.StartAfterTimeTick
 	if s.manager.transformSubscribers == nil {
@@ -399,6 +402,9 @@ func (s *dispatchSubscription) catchupPage() (bool, error) {
 			s.live = true
 			s.needsSyncUp = true
 			stream.mu.Unlock()
+			if ensure := stream.manager.cfg.EnsureFutureTransformCursor; ensure != nil {
+				return true, ensure(s.ctx, s.opt.VChannel, s.opt.StartAfterTimeTick)
+			}
 			return true, nil
 		} else {
 			delivery := s.delivery(nil, s.through)
@@ -423,6 +429,14 @@ func (s *dispatchSubscription) catchupPage() (bool, error) {
 // Called only by ordered PChannel observation while Manager.mu is held. This
 // path does not wait for storage, callbacks, gRPC, or a slow subscription.
 func (m *Manager) dispatchTransformLocked(vchannel string, entry *streamingpb.TransformLogEntry, tick uint64) {
+	if capTick := m.splitSwitchCap[vchannel]; capTick > 0 {
+		if entry != nil && tick > capTick {
+			return
+		}
+		if tick > capTick {
+			tick = capTick
+		}
+	}
 	size := 32 + proto.Size(entry)
 	for sub := range m.transformSubscribers[vchannel] {
 		stream := sub.stream

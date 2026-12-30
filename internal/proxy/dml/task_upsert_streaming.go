@@ -75,7 +75,8 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 	}
 	ut.requestSize = proto.Size(ut.req)
 	ut.mutationSize = ut.upsertMsg.InsertMsg.Size() + ut.upsertMsg.DeleteMsg.Size()
-	r := newSplitRouteRetry(ut.routeUpdateTS)
+	r := newSplitRouteRetry(splitWriteOpUpsert, ut.routeUpdateTS)
+	defer r.finish()
 	ut.routeRetry = &r
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -205,7 +206,8 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	}
 	routeRetry := ut.routeRetry
 	if routeRetry == nil {
-		r := newSplitRouteRetry(ut.routeUpdateTS)
+		r := newSplitRouteRetry(splitWriteOpUpsert, ut.routeUpdateTS)
+		defer r.finish()
 		routeRetry = &r
 	}
 	for {

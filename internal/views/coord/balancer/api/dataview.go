@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // CollectionDataView is the native (non-proto) DataView of one collection.
@@ -22,6 +23,7 @@ type CollectionDataView struct {
 
 // ShardDataView is one vchannel's DataView within a collection.
 type ShardDataView struct {
+	SplitSource                          *viewpb.SplitSource
 	VChannel                             string
 	RequiredStreamingVersion             int64
 	GrowingTransformStartAfterTimetick   uint64

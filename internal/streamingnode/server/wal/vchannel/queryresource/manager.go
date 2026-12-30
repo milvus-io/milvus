@@ -104,6 +104,12 @@ func (m *Manager) AcquireLocked(req snview.AcquireResource, build ViewBuilder) {
 // retained runtime cannot admit this version. A follower can reconsider it
 // after the conflicting references have been released.
 func (m *Manager) TryAcquireLocked(req snview.AcquireResource, build ViewBuilder) bool {
+	return m.TryAcquireWithHookLocked(req, build, nil)
+}
+
+// TryAcquireWithHookLocked invokes onAdmit strictly after admission succeeds
+// and before any build or readiness task is scheduled.
+func (m *Manager) TryAcquireWithHookLocked(req snview.AcquireResource, build ViewBuilder, onAdmit func()) bool {
 	if req.Meta == nil || req.Meta.GetVersion() == nil || req.Meta.GetVersion().GetDataVersion() == nil {
 		panic("query view meta version is nil")
 	}
@@ -130,6 +136,9 @@ func (m *Manager) TryAcquireLocked(req snview.AcquireResource, build ViewBuilder
 			ref.checkAssignments = m.newAssignmentCheck(req.Meta)
 		}
 		ref.statsResources = m.acquirePartitionStatsLocked(snviewAcquireStats{req.Meta.GetCollectionId(), req.Meta.GetVchannel(), req.PartitionStats})
+	}
+	if onAdmit != nil {
+		onAdmit()
 	}
 	if !exists || req.Retry {
 		// Each attempt owns a distinct metadata pointer so an old readiness
@@ -353,6 +362,25 @@ func (m *Manager) ObserveEvent(ctx context.Context, event walview.VChannelResour
 		// persistence Ack handle, so query consumption cannot delay completion.
 		runtime.ObserveEvent(ctx, event)
 	}
+}
+
+// CurrentObserver returns an event callback bound to the currently installed
+// QueryRuntime, or (nil, false) if no runtime is installed. Binding directly to
+// the runtime instance prevents events from a stale follower on a failed build
+// attempt from leaking into a replacement runtime on retry.
+func (m *Manager) CurrentObserver() (func(context.Context, walview.VChannelResourceEvent) bool, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	runtime := m.runtime
+	m.mu.Unlock()
+	if runtime == nil {
+		return nil, false
+	}
+	return func(ctx context.Context, event walview.VChannelResourceEvent) bool {
+		return runtime.ObserveEvent(ctx, event)
+	}, true
 }
 
 func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder) bool {
@@ -598,7 +626,9 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			}
 		}
 		var prepareErr error
-		if ref.meta.RequiredStreamingVersion > 0 {
+		if runtime.HasSplitSource() {
+			prepareErr = runtime.PrepareSplitQueryView(ctx, qviews.FromProtoDataVersion(ref.meta.GetVersion().GetDataVersion()), ref.meta.RequiredStreamingVersion)
+		} else if ref.meta.RequiredStreamingVersion > 0 {
 			prepareErr = runtime.PrepareQueryViewForVersion(ctx, ref.meta.RequiredStreamingVersion)
 		} else {
 			prepareErr = runtime.PrepareQueryView(ctx)

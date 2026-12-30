@@ -20,25 +20,46 @@ import (
 )
 
 type schemaRefresh struct {
-	capturing            bool
-	sealCoverageKnown    bool
-	appliedSealedVersion int64
-	timeTick             uint64
-	version              qviews.DataVersion
-	pending              []walview.VChannelResourceEvent
-	err                  error
+	capturing                 bool
+	sealCoverageKnown         bool
+	appliedSealedVersion      int64
+	splitSealCoverageKnown    bool
+	appliedSplitSealedVersion qviews.DataVersion
+	timeTick                  uint64
+	splitSourceTimeTick       uint64
+	version                   qviews.DataVersion
+	pending                   []walview.VChannelResourceEvent
+	err                       error
 }
 
 func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if s.capturing {
 		// The snapshot includes WAL messages through installation. Seal sync
-		// can advance independently after the segment baseline was read.
-		return event.SealedVersionCovered != nil || event.SegmentSealed != nil
+		// and split-source drain can advance independently after the segment baseline was read.
+		return event.SealedVersionCovered != nil || event.SplitSourceCovered != nil || event.SegmentSealed != nil || event.SplitSourceDrained != nil
+	}
+	if event.SplitSourceDrained != nil || event.SplitSourceCovered != nil {
+		return true
+	}
+	if event.QueryBarrier != nil {
+		if event.FromSplitSource {
+			return event.QueryBarrier.TimeTick > s.splitSourceTimeTick
+		}
+		return false
 	}
 	if event.Message != nil {
+		if event.FromSplitSource {
+			return event.Message.TimeTick() > s.splitSourceTimeTick
+		}
 		return event.Message.TimeTick() > s.timeTick
 	}
-	return event.SealedVersionCovered != nil || (event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version))
+	if event.SealedVersionCovered != nil {
+		return true
+	}
+	if event.SegmentSealed != nil {
+		return event.FromSplitSource || event.SegmentSealed.FromSplitSource || event.SegmentSealed.SealedAtDataVersion.GT(s.version)
+	}
+	return false
 }
 
 // VChannel is implicit in the owning Runtime. Schema/load versions identify
@@ -100,6 +121,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	r.mu.RLock()
 	base, closed, floor := r.view, r.closed, r.minDataVersion
 	floorRequired, sealCoverageKnown, appliedSealedVersion := r.minRequiredStreamingVersion, r.sealCoverageKnown, r.appliedSealedVersion
+	splitSealKnown, appliedSplitVersion, hasSplitDrained := r.splitSealCoverageKnown, r.appliedSplitSealedVersion, r.hasSplitSourceDrained
 	r.mu.RUnlock()
 	if closed {
 		return context.Canceled
@@ -118,6 +140,9 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	}
 	// Release can raise the floor before the remaining View has synced its seals.
 	if sealCoverageKnown && appliedSealedVersion < targetRequired {
+		return nodescheduler.ErrDelay
+	}
+	if splitSealKnown && !hasSplitDrained && targetVersion.GT(appliedSplitVersion) {
 		return nodescheduler.ErrDelay
 	}
 	key := bindingKey{schemaVersion: b.meta.GetSchemaVersion(), loadInfoVersion: b.meta.GetLoadInfoVersion()}
@@ -184,10 +209,15 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		r.mu.Unlock()
 		return context.Canceled
 	}
+	if r.hasSplitSourceDrained && !r.splitSourceDrainedVersion.GT(targetVersion) {
+		target.SplitSource = nil
+	}
 	stage := &schemaRefresh{
-		capturing:            true,
-		sealCoverageKnown:    r.sealCoverageKnown,
-		appliedSealedVersion: r.appliedSealedVersion,
+		capturing:                 true,
+		sealCoverageKnown:         r.sealCoverageKnown,
+		appliedSealedVersion:      r.appliedSealedVersion,
+		splitSealCoverageKnown:    r.splitSealCoverageKnown,
+		appliedSplitSealedVersion: r.appliedSplitSealedVersion,
 	}
 	r.refresh = stage
 	r.mu.Unlock()
@@ -195,11 +225,18 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); stage.err = ctx.Err(); r.cond.Broadcast(); r.mu.Unlock() })
 	defer stop()
 	var view walview.VChannelWALView
+	var initialSplit oracleInitialSplitState
 	if !base.Capture(ctx, target, func(v walview.VChannelWALView) {
 		view = v
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
+		stage.splitSourceTimeTick = v.BaseSplitSourceTimeTick
 		stage.version = v.SegmentSnapshot.DataVersion
+		initialSplit = oracleInitialSplitState{
+			hasDrained:     r.hasSplitSourceDrained,
+			drainedVersion: r.splitSourceDrainedVersion,
+			growingTick:    r.splitSourceGrowingTimeTick,
+		}
 		stage.capturing = false
 		r.mu.Unlock()
 	}) {
@@ -279,12 +316,14 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		fieldView := view
 		fieldView.RequiredStreamingVersion = targetRequired
 		fieldView.RequiredFields = []*viewpb.LoadFieldConfig{{FieldId: field.key.fieldID}}
-		oracle, err := provider.buildOracle(ctx, fieldView, paramtable.Get().QueryViewCfg.IDFLazyLoadSealedStats.GetAsBool())
+		oracle, err := provider.buildOracleWithSplitState(ctx, fieldView, paramtable.Get().QueryViewCfg.IDFLazyLoadSealedStats.GetAsBool(), initialSplit)
 		if err != nil {
 			return err
 		}
 		oracle.sealCoverageKnown = stage.sealCoverageKnown
 		oracle.appliedSealedVersion = stage.appliedSealedVersion
+		oracle.splitSealCoverageKnown = stage.splitSealCoverageKnown
+		oracle.appliedSplitSealedVersion = stage.appliedSplitSealedVersion
 		next[field] = oracle
 	}
 	for {
@@ -298,8 +337,18 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		r.cond.Broadcast()
 		if len(batch) == 0 {
 			for field, oracle := range next {
+				if r.hasSplitSourceDrained {
+					oracle.applySplitSourceDrained(r.splitSourceDrainedVersion)
+				}
+				if r.splitSourceGrowingTimeTick > 0 {
+					oracle.advanceSplitSourceTimeTick(r.splitSourceGrowingTimeTick)
+				}
 				field.oracle = oracle
-				field.coverage = schemaRefresh{timeTick: stage.timeTick, version: stage.version}
+				field.coverage = schemaRefresh{
+					timeTick:            stage.timeTick,
+					splitSourceTimeTick: stage.splitSourceTimeTick,
+					version:             stage.version,
+				}
 			}
 			r.refresh = nil
 			published = true

@@ -34,6 +34,8 @@ func TestSplitTargetEnvelopeProperty(t *testing.T) {
 				WithBody(&msgpb.DeleteRequest{}).WithVChannel("source").WithSplitTarget(target).MustBuildMutable(),
 			message.NewCreateSegmentMessageBuilderV2().WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1}).
 				WithBody(&message.CreateSegmentMessageBody{}).WithVChannel("source").WithSplitTarget(target).MustBuildMutable(),
+			message.NewFlushMessageBuilderV2().WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 2, SegmentId: 3}).
+				WithBody(&message.FlushMessageBody{}).WithVChannel("source").WithSplitTarget(target).MustBuildMutable(),
 		}
 		for _, msg := range msgs {
 			require.Equal(t, "source", msg.VChannel())
@@ -104,6 +106,33 @@ func TestSplitControlMessageSemantics(t *testing.T) {
 		CollectionId: 5, SplitTaskId: 7, SourceVchannel: source,
 	}).WithBody(&message.RetireSplitSourceMessageBody{}).WithVChannel(source).MustBuildMutable()
 	require.True(t, retire.IsUnreplicable())
+}
+
+func TestOverwriteBarrierTimeTick(t *testing.T) {
+	msg := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel("target-a").
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    5,
+			SplitTaskId:     7,
+			SourceVchannel:  "source",
+			TargetVchannels: []string{"target-a", "target-b"},
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable()
+
+	require.Zero(t, msg.BarrierTimeTick())
+	require.Same(t, msg, msg.OverwriteBarrierTimeTick(40))
+	require.EqualValues(t, 40, msg.BarrierTimeTick())
+
+	// Overwriting an already-populated _btt must succeed without panicking.
+	require.Same(t, msg, msg.OverwriteBarrierTimeTick(95))
+	require.EqualValues(t, 95, msg.BarrierTimeTick())
+	require.Same(t, msg, msg.OverwriteBarrierTimeTick(60))
+	require.EqualValues(t, 60, msg.BarrierTimeTick())
+
+	require.Panics(t, func() {
+		msg.OverwriteBarrierTimeTick(0)
+	})
 }
 
 func TestSplitProtoRoundTrips(t *testing.T) {

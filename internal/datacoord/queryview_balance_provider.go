@@ -74,5 +74,8 @@ func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int6
 	if !coll.IsCreated() {
 		return nil, merr.WrapErrServiceNotReadyMsg("waiting for collection %d publication before pinning DataView", collectionID)
 	}
+	if err := s.CheckShardSplitOperation(ctx, collectionID, "CreateSnapshot"); err != nil {
+		return nil, err
+	}
 	return s.refreshImportDataView(ctx, collectionID)
 }

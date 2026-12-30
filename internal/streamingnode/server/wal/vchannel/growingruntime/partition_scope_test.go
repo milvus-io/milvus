@@ -132,10 +132,10 @@ func TestApplyInsertSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T)
 	// Unloaded partition must be skipped from header alone without decoding or decrypting payload.
 	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: makeCorruptInsertV2(999, 20, 10)}))
 	require.Nil(t, r.segments[20])
-	require.NoError(t, r.applyInsertMessage(ctx, makeCorruptUpsert(999, 21, 11)))
+	require.NoError(t, r.applyInsertMessageWithSource(ctx, makeCorruptUpsert(999, 21, 11), false))
 	require.Nil(t, r.segments[21])
 
 	// Loaded partition still decodes and surfaces the corrupt payload error.
 	require.Error(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: makeCorruptInsertV2(10, 22, 12)}))
-	require.Error(t, r.applyInsertMessage(ctx, makeCorruptUpsert(10, 23, 13)))
+	require.Error(t, r.applyInsertMessageWithSource(ctx, makeCorruptUpsert(10, 23, 13), false))
 }

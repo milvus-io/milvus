@@ -60,3 +60,7 @@ func (p *staticVChannelProvider) GetCollectionVChannels(_ context.Context, colle
 	}
 	return append([]string(nil), p.vchannels[collectionID]...), nil
 }
+
+func (p *staticVChannelProvider) RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return p.GetCollectionVChannels(ctx, collectionID)
+}

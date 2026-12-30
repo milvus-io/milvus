@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -562,8 +563,8 @@ func TestPartialUpdateInterceptorRecoveredReplicatedCASUsesVChannelFence(t *test
 		WithReplicateHeader(newChainTestReplicateHeader(2, 130))
 	_, err = interceptor.DoAppend(context.Background(), commit, appendOK)
 	require.NoError(t, err)
-	requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v1", 129))
-	require.NoError(t, interceptor.state.incompleteTxnFences.Verify("v1", 130))
+	requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v1", 129))
+	require.NoError(t, interceptor.state.vchannelFences.Verify("v1", 130))
 }
 
 // A BeginTxn that reuses a TxnID with a new session, as when CDC replays a
@@ -730,8 +731,8 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 		interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
 		interceptor.state.pkVersions.UpdateAll("v1", []any{int64(10)}, 110)
 		interceptor.state.pkVersions.UpdateAll("v2", []any{int64(20)}, 110)
-		interceptor.state.incompleteTxnFences.Update("v1", 110)
-		interceptor.state.incompleteTxnFences.Update("v2", 110)
+		interceptor.state.vchannelFences.Update("v1", 110)
+		interceptor.state.vchannelFences.Update("v2", 110)
 		interceptor.state.fences.Update("v1", 10, 110)
 		interceptor.state.fences.Update("v2", 20, 110)
 		_, err := interceptor.DoAppend(context.Background(), newDropCollectionMessage(10).WithTimeTick(120), appendOK)
@@ -743,8 +744,8 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 		require.True(t, loaded)
 		require.Equal(t, versionIndexBudgetForEntries(1), interceptor.state.pkVersions.budget.used.Load())
 		requirePartialUpdateRetryable(t, interceptor.state.pkVersions.VerifyTyped("v2", primarykey.Keys{Kind: primarykey.KindInt64, Int64Values: []int64{20}}, 109, 121))
-		require.NoError(t, interceptor.state.incompleteTxnFences.Verify("v1", 109))
-		requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v2", 109))
+		require.NoError(t, interceptor.state.vchannelFences.Verify("v1", 109))
+		requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v2", 109))
 		require.NoError(t, interceptor.state.fences.Verify("v1", 10, 109))
 		requirePartialUpdateRetryable(t, interceptor.state.fences.Verify("v2", 20, 109))
 	})
@@ -753,7 +754,7 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 func TestPartialUpdateInterceptorKeepsStateWhenDropCollectionAppendFails(t *testing.T) {
 	interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
 	interceptor.state.pkVersions.UpdateAll("v1", []any{int64(10)}, 110)
-	interceptor.state.incompleteTxnFences.Update("v1", 110)
+	interceptor.state.vchannelFences.Update("v1", 110)
 	interceptor.state.fences.Update("v1", 10, 110)
 	expectedErr := errors.New("append failed")
 
@@ -766,7 +767,7 @@ func TestPartialUpdateInterceptorKeepsStateWhenDropCollectionAppendFails(t *test
 	require.True(t, loaded)
 	require.Equal(t, versionIndexBudgetForEntries(1), interceptor.state.pkVersions.budget.used.Load())
 	requirePartialUpdateRetryable(t, interceptor.state.pkVersions.VerifyTyped("v1", primarykey.Keys{Kind: primarykey.KindInt64, Int64Values: []int64{10}}, 109, 121))
-	requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v1", 109))
+	requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v1", 109))
 	requirePartialUpdateRetryable(t, interceptor.state.fences.Verify("v1", 10, 109))
 }
 
@@ -926,6 +927,7 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 			old := gate.SwapTempValue(strconv.FormatBool(enable))
 			defer gate.SwapTempValue(old)
 			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().SplitState("p1_10v0").Return(splitstate.State{}).Maybe()
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Maybe()
 			env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager { return manager }, true)
 			require.Equal(t, enable, env.partial.enableCAS)
@@ -995,6 +997,7 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 func TestUpdateBodyDecodedOncePerAppend(t *testing.T) {
 	const channel = "p1_10v0"
 	manager := mock_shards.NewMockShardManager(t)
+	manager.EXPECT().SplitState(channel).Return(splitstate.State{}).Maybe()
 	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
 		CollectionId: 10, SchemaVersion: proto.Int32(7),
 	}).Return(int32(7), nil).Times(3)
@@ -1369,6 +1372,13 @@ type partialUpdateSchemaManagerTarget struct {
 	primaryKeyDescriptorGetter
 }
 
+func (t *partialUpdateSchemaManagerTarget) SplitState(vc string) splitstate.State {
+	if t != nil && t.ShardManager != nil {
+		return t.ShardManager.SplitState(vc)
+	}
+	return splitstate.State{}
+}
+
 func withRawPartialUpdateCAS(msg message.MutableMessage, raw string) message.MutableMessage {
 	insertMsg := message.MustAsMutableInsertMessageV1(msg)
 	body := insertMsg.MustBody()
@@ -1471,4 +1481,49 @@ func TestPartialUpdateDisabledChainAllowsStaleCASCommits(t *testing.T) {
 		t.Fatal("disabled CAS commits were serialized")
 	}
 	require.Empty(t, env.partial.state.txns)
+}
+
+func TestSwitchShardSplitRecordsTargetHistoryStartOnlyForTargets(t *testing.T) {
+	interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+	defer interceptor.Close()
+
+	const (
+		src   = "p0_10v0"
+		t1    = "p1_10v1"
+		t2    = "p2_10v2"
+		cchan = "p1_vcchan"
+	)
+
+	buildSwitch := func(vc string, tt uint64) message.MutableMessage {
+		return message.NewSwitchShardSplitMessageBuilderV2().
+			WithVChannel(vc).
+			WithHeader(&message.SwitchShardSplitMessageHeader{
+				CollectionId:    10,
+				SplitTaskId:     42,
+				SourceVchannel:  src,
+				TargetVchannels: []string{t1, t2},
+				SwitchTimeTick:  100,
+			}).
+			WithBody(&message.SwitchShardSplitMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(tt)
+	}
+	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(1), nil
+	}
+
+	// SourceVchannel and CChannel must NOT record vchannelFences.
+	_, err := interceptor.DoAppend(t.Context(), buildSwitch(src, 100), appendOK)
+	require.NoError(t, err)
+	require.NoError(t, interceptor.state.vchannelFences.Verify(src, 50))
+
+	_, err = interceptor.DoAppend(t.Context(), buildSwitch(cchan, 105), appendOK)
+	require.NoError(t, err)
+	require.NoError(t, interceptor.state.vchannelFences.Verify(cchan, 50))
+
+	// TargetVchannel MUST record vchannelFences at msg.TimeTick() (110).
+	_, err = interceptor.DoAppend(t.Context(), buildSwitch(t1, 110), appendOK)
+	require.NoError(t, err)
+	require.Error(t, interceptor.state.vchannelFences.Verify(t1, 109))
+	require.NoError(t, interceptor.state.vchannelFences.Verify(t1, 110))
 }

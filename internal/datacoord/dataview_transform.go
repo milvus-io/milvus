@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -53,9 +54,19 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d metadata is not ready", collectionID)
 	}
 	bounds := make(map[string]uint64, len(collection.VChannelNames))
-	for _, channel := range collection.VChannelNames {
+	for i, channel := range collection.VChannelNames {
+		var state etcdpb.ShardState
+		if i < len(collection.ShardInfos) {
+			state = collection.ShardInfos[i].GetState()
+		}
+		if state == etcdpb.ShardState_ShardRetired {
+			continue
+		}
 		checkpoint := metadata.GetChannelCheckpoint(channel)
 		if checkpoint == nil || checkpoint.GetTimestamp() == 0 || funcutil.IsDroppedChannelCheckpoint(checkpoint) {
+			if state == etcdpb.ShardState_ShardSplitTargetPreparing {
+				continue
+			}
 			return nil, merr.WrapErrServiceNotReadyMsg("Transform checkpoint for %s is not ready", channel)
 		}
 		bounds[channel] = checkpoint.GetTimestamp()
@@ -69,7 +80,9 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 				if start == 0 {
 					return nil, merr.WrapErrServiceNotReadyMsg("import job %d Transform fence for %s is not ready", job.GetJobID(), channel)
 				}
-				bounds[channel] = min(bounds[channel], start)
+				if cur, ok := bounds[channel]; ok {
+					bounds[channel] = min(cur, start)
+				}
 			}
 		}
 	}
@@ -96,7 +109,9 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 			return nil, merr.WrapErrServiceNotReadyMsg("Segment %d Transform coverage is not ready", segment.GetID())
 		}
 		channel := segment.GetInsertChannel()
-		bounds[channel] = min(bounds[channel], start)
+		if cur, ok := bounds[channel]; ok {
+			bounds[channel] = min(cur, start)
+		}
 	}
 	return bounds, nil
 }
@@ -120,6 +135,17 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 		if old, ok := bounds[channel]; !ok || start < old {
 			bounds[channel] = start
 		}
+	}
+	pinSegment := func(segment *meta.SegmentInfo, start uint64) {
+		ch := segment.GetInsertChannel()
+		if _, inView := previousW[ch]; !inView {
+			if target := segment.GetSplitTargetVchannel(); target != "" {
+				if _, targetInView := previousW[target]; targetInView {
+					ch = target
+				}
+			}
+		}
+		pin(ch, start)
 	}
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
@@ -179,7 +205,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			if start == 0 {
 				return nil, merr.WrapErrServiceNotReadyMsg("import group member %d has no Transform fence", segment.GetID())
 			}
-			pin(segment.GetInsertChannel(), start)
+			pinSegment(segment, start)
 			continue
 		}
 		if segment.GetIsImporting() {
@@ -197,7 +223,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			}
 			return nil, merr.WrapErrServiceNotReadyMsg("Segment %d Transform coverage is not ready", segment.GetID())
 		}
-		pin(segment.GetInsertChannel(), start)
+		pinSegment(segment, start)
 	}
 	return bounds, nil
 }

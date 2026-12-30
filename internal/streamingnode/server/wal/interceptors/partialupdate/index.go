@@ -458,9 +458,11 @@ func (idx *collectionFenceIndex) Verify(vchannel string, collectionID int64, rea
 	return nil
 }
 
-// vchannelFenceIndex records commits whose complete transaction write set was
-// not observed in the current WAL lifecycle. It conservatively invalidates all
-// earlier CAS reads on that vchannel without changing transaction recovery.
+// vchannelFenceIndex records per-vchannel CAS invalidation floors (e.g.,
+// replicated commits whose write set was not fully observed in the current WAL
+// lifecycle, or newly switched shard-split targets whose prior history lived on
+// the source shard). It conservatively invalidates all earlier CAS reads on
+// that vchannel.
 type vchannelFenceIndex struct {
 	mu     sync.RWMutex
 	fences map[string]uint64
@@ -491,7 +493,7 @@ func (idx *vchannelFenceIndex) Verify(vchannel string, readTS uint64) error {
 	fenceTS := idx.fences[vchannel]
 	if fenceTS > readTS {
 		return status.NewPartialUpdateRetryable(
-			"partial update read ts %d is older than incomplete transaction fence ts %d",
+			"partial update read ts %d is older than vchannel fence ts %d",
 			readTS,
 			fenceTS,
 		)

@@ -35,6 +35,9 @@ type TransformBatch struct {
 	Entries         []*streamingpb.TransformLogEntry
 	CoveredThrough  uint64
 	ReadableThrough uint64
+	// SplitSwitchCap is the VChannel's split-source T_switch ceiling captured
+	// atomically with ReadableThrough under Manager.mu (0 if uncapped).
+	SplitSwitchCap uint64
 	// FastForwardTimeTick explicitly identifies retired history skipped by this read.
 	FastForwardTimeTick uint64
 	Changed             <-chan struct{}
@@ -54,6 +57,19 @@ type TransformReader interface {
 type TransformChangeWatcher interface {
 	// WatchTransform retains notification state until the returned release is called.
 	WatchTransform(vchannel string) (release func())
+}
+
+// SplitSwitchCapReader optionally reports a split-source VChannel's T_switch
+// ceiling so unbounded TransformLog subscriptions never emit SyncUp past T_switch.
+type SplitSwitchCapReader interface {
+	SplitSwitchCap(vchannel string) uint64
+}
+
+// SplitSwitchCap returns the split-source switch ceiling for vchannel, or 0 if uncapped.
+func (m *Manager) SplitSwitchCap(vchannel string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.splitSwitchCap[vchannel]
 }
 
 func (m *Manager) advanceReadableLocked(tt uint64) {
@@ -103,7 +119,13 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 	if m.readableChanged == nil {
 		m.readableChanged = make(chan struct{})
 	}
-	batch := TransformBatch{CoveredThrough: after, ReadableThrough: max(m.readableThrough, m.queryBarriers[vchannel]), Changed: m.readableChanged}
+	readableThrough := max(m.readableThrough, m.queryBarriers[vchannel])
+	batch := TransformBatch{
+		CoveredThrough:  after,
+		ReadableThrough: readableThrough,
+		SplitSwitchCap:  m.splitSwitchCap[vchannel],
+		Changed:         m.readableChanged,
+	}
 	if notifier := m.transformNotifiers[vchannel]; notifier != nil {
 		if notifier.changed == nil {
 			notifier.changed = make(chan struct{})

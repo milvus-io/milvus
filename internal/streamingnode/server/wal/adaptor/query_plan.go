@@ -59,6 +59,9 @@ func (w *walAdaptorImpl) admitQuery(ctx context.Context) (context.Context, func(
 
 func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel string) (*viewpb.QueryPlanMVCC, error) {
 	manager := w.param.MVCCManager.QueryMVCC()
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
+	}
 	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
 	if !ready {
@@ -71,6 +74,9 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 			}
 			return nil, err
 		}
+	}
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
 	}
 	if currentMVCC.GrowingTimetick == 0 && currentMVCC.TransformingTimetick == 0 {
 		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
@@ -143,6 +149,9 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	}
 
 	shardID := qviews.FromProtoShardID(req.GetShardId())
+	if w.param != nil && w.param.MVCCManager != nil && w.param.MVCCManager.QueryMVCC().ReadsFenced(shardID.VChannel) {
+		return nil, viewerror.NewSplitReadFenced(shardID.VChannel)
+	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
@@ -403,6 +412,9 @@ func (w *walAdaptorImpl) GetMVCCTimestamp(ctx context.Context, req *viewpb.GetMV
 }
 
 func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vchannel string) (*viewpb.QueryPlanMVCC, error) {
+	if w.param != nil && w.param.MVCCManager != nil && w.param.MVCCManager.QueryMVCC().ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
+	}
 	switch mvcc := req.GetMvcc().(type) {
 	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
 		return w.resolveBarrierMVCC(ctx, vchannel, mvcc.BarrierMvcc)
@@ -425,15 +437,25 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 	if barrier == 0 {
 		return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
 	}
-	current, ready := w.param.MVCCManager.QueryMVCC().SnapshotAt(vchannel, barrier)
-	if ready {
+	manager := w.param.MVCCManager.QueryMVCC()
+	trySnapshot := func() (*viewpb.QueryPlanMVCC, bool, error) {
+		current, ready := manager.SnapshotAt(vchannel, barrier)
+		if !ready {
+			return nil, false, nil
+		}
+		if manager.ReadsFenced(vchannel) {
+			return nil, true, viewerror.NewSplitReadFenced(vchannel)
+		}
 		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
-			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
+			return nil, true, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
 		}
 		return &viewpb.QueryPlanMVCC{
 			GrowingTimetick:      current.GrowingTimetick,
 			TransformingTimetick: current.TransformingTimetick,
-		}, nil
+		}, true, nil
+	}
+	if plan, ok, err := trySnapshot(); ok {
+		return plan, err
 	}
 	// Wait for the allocator before registering shared sync work. An
 	// unallocated future timestamp must only hold this request, not the
@@ -447,6 +469,12 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 			return nil, viewerror.NewOnShutdownError("query barrier WAL is unavailable")
 		}
 		return nil, err
+	}
+	if plan, ok, err := trySnapshot(); ok {
+		return plan, err
+	}
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
 	}
 	return &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: barrier}, nil
 }

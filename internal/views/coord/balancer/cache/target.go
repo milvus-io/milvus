@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"maps"
 
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
@@ -153,6 +154,9 @@ func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *c
 	if target == nil {
 		return nil
 	}
+	if entry.data != nil && entry.data.Shard(id.VChannel) == nil && hasSplitChildWithParent(entry.data, id.VChannel) {
+		return target
+	}
 	for partition, byNode := range target.PartitionSizes {
 		if !entry.LoadsPartition(partition) {
 			continue
@@ -173,6 +177,15 @@ func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *c
 		}
 	}
 	return target
+}
+
+func hasSplitChildWithParent(data *api.CollectionDataView, parentVC string) bool {
+	for _, shard := range data.Shards {
+		if shard != nil && shard.SplitSource.GetParentVchannel() == parentVC {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Cache) refreshTargets(entry *CollectionEntry, fallback map[int64]int64) {

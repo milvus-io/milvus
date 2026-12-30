@@ -16,10 +16,60 @@
 
 package metautil
 
-import "fmt"
+import (
+	"fmt"
 
-const ShardSplitTaskPrefix = "datacoord-meta/shard-split-task/"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+)
+
+const (
+	ShardSplitTaskPrefix   = "datacoord-meta/shard-split-task/"
+	ShardSplitActivePrefix = "datacoord-meta/shard-split-active/"
+)
 
 func ShardSplitTaskKey(collectionID, taskID int64) string {
 	return fmt.Sprintf("%s%d/%d", ShardSplitTaskPrefix, collectionID, taskID)
+}
+
+// IsRetiredSplitSource recognizes a terminal shard, including the interval in which
+// its sealed segment and historical schema references are still draining.
+func IsRetiredSplitSource(meta *streamingpb.VChannelMeta) bool {
+	s := meta.GetSplit()
+	return meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED && s.GetSourceVchannel() == meta.GetVchannel() && s.GetSwitchTimeTick() > 0
+}
+
+func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
+	return IsRetiredSplitSource(meta) && meta.GetSplit().GetSplitTaskId() > 0 && meta.GetCollectionInfo().GetCollectionId() > 0 &&
+		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
+}
+
+// IndexShardResidues indexes an ordered ShardResidues slice by vchannel,
+// returning false if any entry has an empty or duplicate vchannel.
+func IndexShardResidues(shards []*datapb.ShardResidues) (map[string][]uint32, bool) {
+	byChannel := make(map[string][]uint32, len(shards))
+	for _, entry := range shards {
+		vc := entry.GetVchannel()
+		if vc == "" {
+			return nil, false
+		}
+		if _, dup := byChannel[vc]; dup {
+			return nil, false
+		}
+		byChannel[vc] = entry.GetResidues()
+	}
+	return byChannel, true
+}
+
+// CanCommitSplitL0 pins a draining L0 bake to the precise switch receipt that authorized it.
+func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionTask) bool {
+	issued := job.GetSplitRouting()
+	tick := job.GetPos().GetTimestamp()
+	if tick == 0 || active.GetCollectionDropping() || active.GetTaskId() != issued.GetTaskId() {
+		return false
+	}
+	if active.GetState() != datapb.ShardSplitTaskState_ShardSplitDraining {
+		return false
+	}
+	return tick == active.GetSwitchTimeTick() && tick == job.GetSplitSwitchTimeTick()
 }

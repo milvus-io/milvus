@@ -1194,3 +1194,56 @@ func newFullSNViewWithState(version int64, state viewpb.QueryViewState, qnNodeID
 	}
 	return qviews.NewFullQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{}, queryNodes)
 }
+
+func TestSNHandler_SealedSegmentIDsOnlyWhenSplitSourcePresent(t *testing.T) {
+	cat := newMockCatalog()
+	mgr := newMockResourceManager()
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, mgr, nil)
+
+	buildSplitOrPostDrainView := func(streamingVer int64, state viewpb.QueryViewState, splitSource *viewpb.SplitSource, segIDs ...int64) qviews.QueryViewAtWorkNode {
+		meta := buildHandlerTestMeta(streamingVer)
+		meta.State = state
+		meta.SplitSource = splitSource
+		return qviews.NewFullQueryViewAtStreamingNode(
+			meta,
+			&viewpb.QueryViewOfStreamingNode{},
+			[]*viewpb.QueryViewOfQueryNode{{
+				NodeId:     1,
+				Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: segIDs}},
+			}},
+		)
+	}
+
+	preDrainView := buildSplitOrPostDrainView(1, viewpb.QueryViewState_QueryViewStatePreparing,
+		&viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 10, SwitchTimetick: 50}, 101, 102)
+	postDrainView := buildSplitOrPostDrainView(2, viewpb.QueryViewState_QueryViewStatePreparing, nil, 101, 102, 201)
+
+	rc := &reportCollector{}
+	h.ApplyViews([]handler.ApplyView{
+		{View: preDrainView, OnReport: rc.onReport},
+		{View: postDrainView, OnReport: rc.onReport},
+	})
+
+	req1, ok := mgr.getAcquired(preDrainView.QueryViewKey())
+	require.True(t, ok)
+	require.Equal(t, []int64{101, 102}, req1.SealedSegmentIDs)
+
+	req2, ok := mgr.getAcquired(postDrainView.QueryViewKey())
+	require.True(t, ok)
+	require.Empty(t, req2.SealedSegmentIDs, "post-drain view without SplitSource must not populate SealedSegmentIDs")
+
+	// Also verify recovery path when both a pre-drain Up view and a post-drain Up view recover on the same shard.
+	mgrRecover := newMockResourceManager()
+	preRecover := buildSplitOrPostDrainView(1, viewpb.QueryViewState_QueryViewStateUp,
+		&viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 10, SwitchTimetick: 50}, 101, 102).IntoProto()
+	postRecover := buildSplitOrPostDrainView(2, viewpb.QueryViewState_QueryViewStateUp, nil, 101, 102, 201).IntoProto()
+	_ = recoverSNQueryViewHandler(t.Context(), testPChannel, cat, mgrRecover, []*viewpb.QueryViewOfShard{preRecover, postRecover})
+
+	rec1, ok := mgrRecover.getAcquired(preDrainView.QueryViewKey())
+	require.True(t, ok)
+	require.Equal(t, []int64{101, 102}, rec1.SealedSegmentIDs)
+
+	rec2, ok := mgrRecover.getAcquired(postDrainView.QueryViewKey())
+	require.True(t, ok)
+	require.Empty(t, rec2.SealedSegmentIDs, "recovered post-drain view must not inherit SealedSegmentIDs from sibling pre-drain view")
+}

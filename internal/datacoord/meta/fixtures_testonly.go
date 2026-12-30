@@ -166,6 +166,7 @@ func (m *MockBroadcastAPIImpl) Close() {
 // to Broadcast so a test can assert its broadcast target vchannels.
 type CaptureBroadcastAPI struct {
 	Captured message.BroadcastMutableMessage
+	Closed   bool
 }
 
 func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
@@ -173,7 +174,9 @@ func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.Broadcast
 	return &types.BroadcastAppendResult{BroadcastID: 1}, nil
 }
 
-func (c *CaptureBroadcastAPI) Close() {}
+func (c *CaptureBroadcastAPI) Close() {
+	c.Closed = true
+}
 
 // withSegmentIndexManifestWrites flips
 // dataCoord.index.writeSegmentIndexToManifest for one test and restores it

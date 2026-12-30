@@ -279,7 +279,10 @@ func TestRestoreChannelMappingByShard(t *testing.T) {
 		expected[src[i]] = name
 	}
 	data.Collection.VirtualChannelNames = append([]string(nil), src...)
-	sm := &Manager{getChannelsByCollectionID: func(context.Context, int64) ([]meta.RWChannel, error) { return dst, nil }}
+	sm := &Manager{
+		meta:                      meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+		getChannelsByCollectionID: func(context.Context, int64) ([]meta.RWChannel, error) { return dst, nil },
+	}
 	mapping, err := sm.buildChannelMapping(t.Context(), data, 100)
 	require.NoError(t, err)
 	require.Equal(t, expected, mapping)

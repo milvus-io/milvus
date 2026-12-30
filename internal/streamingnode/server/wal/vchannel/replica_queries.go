@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -44,17 +46,53 @@ type ReplicaQueries struct {
 	recovery      *PChannelRecoveryManager // bound while this replica has writer recovery
 	// events serializes snapshot installation, live delivery and readiness barriers.
 	// Releasing a view must remain possible while delivery waits for queue space.
-	events  sync.Mutex
+	events  eventLock
 	through uint64
 	changed chan struct{}
 
-	growingCaptures  captureQueue
-	metadataCaptures captureQueue
+	growingCaptures    captureQueue
+	metadataCaptures   captureQueue
+	splitSourceScanner splitSourceScannerFunc
 }
+
+type eventLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *eventLock) token() chan struct{} {
+	l.once.Do(func() { l.ch = make(chan struct{}, 1) })
+	return l.ch
+}
+
+func (l *eventLock) Lock() {
+	l.token() <- struct{}{}
+}
+
+func (l *eventLock) LockContext(ctx context.Context) bool {
+	select {
+	case l.token() <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (l *eventLock) Unlock() {
+	select {
+	case <-l.token():
+	default:
+		panic("unlock of unlocked eventLock")
+	}
+}
+
 type queryChannel struct {
 	resources *queryresource.Manager
 	// A non-nil request is waiting for an admissible DataVersion.
 	refs map[qviews.QueryViewKey]*snview.AcquireResource
+
+	// SplitSource cross-PChannel shadow growing state.
+	split splitChannelState
 }
 
 func NewReplicaQueries(ctx context.Context, channel string, b *replica.Buffer, through uint64) *ReplicaQueries {
@@ -97,18 +135,48 @@ func (q *ReplicaQueries) OldestDataVersion(vchannel string) (qviews.DataVersion,
 	return qviews.DataVersion{}, false
 }
 
+type splitPostActions struct {
+	callbacks []func()
+	followers []*splitSourceFollower
+}
+
+func (a *splitPostActions) addCallback(fn func()) {
+	if fn != nil {
+		a.callbacks = append(a.callbacks, fn)
+	}
+}
+
+func (a *splitPostActions) addFollower(f *splitSourceFollower) {
+	if f != nil {
+		a.followers = append(a.followers, f)
+	}
+}
+
+func (a *splitPostActions) run() {
+	for _, f := range a.followers {
+		f.Close()
+	}
+	for _, fn := range a.callbacks {
+		fn()
+	}
+}
+
 // SetWriter changes failure ownership without interrupting a running build.
 func (q *ReplicaQueries) SetWriter(writer bool) {
+	var actions splitPostActions
+	defer actions.run()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.writer.Store(writer)
 	q.active.Range(func(_ string, ch *queryChannel) bool {
-		q.retryAdmissionLocked(ch)
+		q.retryAdmissionLocked(ch, &actions)
 		return true
 	})
 }
 
 func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
+	var actions splitPostActions
+	defer actions.run()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	vc := req.Key.ShardID.VChannel
@@ -140,23 +208,40 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 		}
 		q.active.Insert(vc, ch)
 	}
-	q.admitLocked(ch, &req)
+	q.admitLocked(ch, &req, &actions)
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
 }
 
-func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResource) {
-	if !q.tryAcquireLocked(ch, req) {
+func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResource, actions *splitPostActions) bool {
+	onAdmit := func() {
+		actions.addCallback(q.updateSplitSourceDeferred(ch, req))
+		ch.split.mu.Lock()
+		if req.Meta.GetSplitSource() != nil {
+			if ch.split.refs == nil {
+				ch.split.refs = make(map[qviews.QueryViewKey]struct{})
+			}
+			ch.split.refs[req.Key] = struct{}{}
+		} else {
+			delete(ch.split.refs, req.Key)
+		}
+		ch.split.mu.Unlock()
+	}
+	if !q.tryAcquireWithHookLocked(ch, req, onAdmit) {
 		if !q.writer.Load() {
 			ch.refs[req.Key] = req
-			return
+			return true
 		}
 		ch.resources.Reject(*req)
+		ch.refs[req.Key] = nil
+		return false
 	}
 	ch.refs[req.Key] = nil
+	return true
 }
 
 // Both a new reference and a cleanup decision are made under module.mu. The
 // writer checks the in-memory floor, including a pending catalog write.
-func (q *ReplicaQueries) tryAcquireLocked(ch *queryChannel, req *snview.AcquireResource) bool {
+func (q *ReplicaQueries) tryAcquireWithHookLocked(ch *queryChannel, req *snview.AcquireResource, onAdmit func()) bool {
 	if q.recovery != nil {
 		module := q.recovery.Module(req.Key.ShardID.VChannel)
 		if module == nil {
@@ -168,10 +253,10 @@ func (q *ReplicaQueries) tryAcquireLocked(ch *queryChannel, req *snview.AcquireR
 			return false
 		}
 	}
-	return ch.resources.TryAcquireLocked(*req, nil)
+	return ch.resources.TryAcquireWithHookLocked(*req, nil, onAdmit)
 }
 
-func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel) {
+func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel, actions *splitPostActions) {
 	var pending []*snview.AcquireResource
 	for _, req := range ch.refs {
 		if req != nil {
@@ -184,11 +269,13 @@ func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel) {
 		return pending[j].Key.QueryViewVersion.GT(pending[i].Key.QueryViewVersion)
 	})
 	for _, req := range pending {
-		q.admitLocked(ch, req)
+		q.admitLocked(ch, req, actions)
 	}
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
 }
 
 func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
+	var actions splitPostActions
 	q.mu.Lock()
 	ch, _ := q.active.Get(req.Key.ShardID.VChannel)
 	if ch == nil {
@@ -199,13 +286,26 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 		return
 	}
 	delete(ch.refs, req.Key)
+	ch.split.mu.Lock()
+	delete(ch.split.refs, req.Key)
+	ch.split.mu.Unlock()
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
 	onDropped := req.OnDropped
 	req.OnDropped = func() {
+		var closeFollower *splitSourceFollower
 		q.mu.Lock()
 		if current, _ := q.active.Get(req.Key.ShardID.VChannel); current == ch && len(ch.refs) == 0 {
+			ch.split.mu.Lock()
+			closeFollower = ch.split.follower
+			ch.split.follower = nil
+			ch.split.clearHistoryLocked()
+			ch.split.mu.Unlock()
 			q.active.Remove(req.Key.ShardID.VChannel)
 		}
 		q.mu.Unlock()
+		if closeFollower != nil {
+			closeFollower.Close()
+		}
 		if onDropped != nil {
 			onDropped()
 		}
@@ -214,8 +314,9 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 	// and the callback outside the manager lock.
 	ch.resources.Release(req)
 	q.notifySegmentCleanupLocked(req.Key.ShardID.VChannel)
-	q.retryAdmissionLocked(ch)
+	q.retryAdmissionLocked(ch, &actions)
 	q.mu.Unlock()
+	actions.run()
 }
 
 func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
@@ -239,6 +340,14 @@ func (q *ReplicaQueries) Close() {
 	})
 	q.mu.Unlock()
 	for _, ch := range active {
+		ch.split.mu.Lock()
+		closeFollower := ch.split.follower
+		ch.split.follower = nil
+		ch.split.clearHistoryLocked()
+		ch.split.mu.Unlock()
+		if closeFollower != nil {
+			closeFollower.Close()
+		}
 		ch.resources.Close()
 	}
 	q.dispatch.Close()
@@ -293,17 +402,21 @@ const (
 )
 
 func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
-	return q.captureView(ctx, meta, captureGrowing, install)
+	return q.captureViewWithMode(ctx, meta, captureGrowing, true, install)
+}
+
+func (q *ReplicaQueries) captureRecapture(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
+	return q.captureViewWithMode(ctx, meta, scope, false, install)
 }
 
 func (q *ReplicaQueries) captureReadSchema(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
 	ctx, cancel := contextutil.MergeContext(ctx, q.ctx)
 	defer cancel()
-	return q.captureView(ctx, meta, captureSchema, install)
+	return q.captureViewWithMode(ctx, meta, captureSchema, false, install)
 }
 
-func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
-	if handled, err := q.tryCaptureFromWriter(ctx, meta, scope, install); handled {
+func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, install func(walview.VChannelWALView)) error {
+	if handled, err := q.tryCaptureFromWriterWithMode(ctx, meta, scope, startFollower, install); handled {
 		return err
 	}
 	// Each caller protects its own WAL suffix before joining a catalog read.
@@ -336,39 +449,164 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 		vc = NewVChannelViewFromMeta(base.meta)
 	}
 	var segments map[int64]*streamingpb.SegmentAssignmentMeta
+	var splitParentSummary *splitParentCapture
 	if scope != captureSchema {
 		segments = make(map[int64]*streamingpb.SegmentAssignmentMeta, len(base.segments))
 		for _, s := range base.segments {
 			segments[s.SegmentId] = proto.CloneOf(s)
 		}
+		if meta.GetSplitSource() != nil {
+			splitParentSummary, err = q.captureSplitParentForMode(ctx, meta, scope, startFollower, segments)
+			if err != nil {
+				return err
+			}
+		}
 	}
+	var splitTap *splitSourceTap
+	var snapSplitThrough uint64
+	var boundedParentTail []message.ImmutableMessage
+	var historyCovered bool
 	q.events.Lock()
 	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
 		q.events.Unlock()
 		return err
 	}
 	target := q.through
+	if splitParentSummary != nil && splitParentSummary.needLiveParentTail {
+		if ch, ok := q.active.Get(meta.Vchannel); ok {
+			boundedParentTail, historyCovered, snapSplitThrough, splitTap = q.installSplitTapWithHistoryLocked(
+				ch,
+				splitParentSummary.tailStart,
+				splitParentSummary.dataStartAfter,
+				splitParentSummary.switchTick,
+			)
+		}
+	}
 	q.events.Unlock()
+	if splitTap != nil {
+		defer q.removeSplitTap(meta.Vchannel, splitTap)
+	}
 	// Run potentially slow L2 disk or L3 durable WAL reads outside q.events so
 	// concurrent Observe delivery for other VChannels on this PChannel never stalls.
 	tail, err := readCaptureTail(ctx, cursor, meta, scope, base, segments, floor, target)
 	if err != nil {
 		return err
 	}
+	if splitParentSummary != nil && splitParentSummary.needLiveParentTail && !historyCovered && snapSplitThrough > splitParentSummary.tailStart {
+		boundedParentTail, err = q.readSplitParentTailWithAnchor(
+			ctx,
+			splitParentSummary.parentPC,
+			splitParentSummary.parentVC,
+			meta.Vchannel,
+			splitParentSummary.startFrom,
+			splitParentSummary.tailStart,
+			snapSplitThrough,
+			splitParentSummary.trackedSegments,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	if scope == captureGrowing && splitParentSummary != nil && splitParentSummary.needLiveParentTail &&
+		(splitParentSummary.hasUnsealedParent || hasCreateSegmentMessage(boundedParentTail)) {
+		parentSummary, parentEnd, sumErr := q.readParentSummary(
+			ctx,
+			splitParentSummary.parentPC,
+			splitParentSummary.parentVC,
+			splitParentSummary.switchTick,
+			max(snapSplitThrough, splitParentSummary.checkpointTick),
+		)
+		if sumErr != nil {
+			return sumErr
+		}
+		splitParentSummary.summary = parentSummary
+		splitParentSummary.parentEnd = parentEnd
+	}
 	q.events.Lock()
-	tail, err = q.catchUpDeltaLocked(ctx, cursor, target, scopeFilter(scope, meta.Vchannel), tail)
-	if err != nil {
-		return err
+	for {
+		tail, err = q.catchUpDeltaLocked(ctx, cursor, target, scopeFilter(scope, meta.Vchannel), tail)
+		if err != nil {
+			return err
+		}
+		target = q.through
+		if scope == captureGrowing && splitParentSummary != nil && splitParentSummary.needLiveParentTail &&
+			splitParentSummary.summary == nil && resource.Resource().ChunkManager() != nil &&
+			q.tapHasCreateSegmentLocked(meta.Vchannel, splitTap) {
+			q.events.Unlock()
+			parentSummary, parentEnd, sumErr := q.readParentSummary(
+				ctx,
+				splitParentSummary.parentPC,
+				splitParentSummary.parentVC,
+				splitParentSummary.switchTick,
+				max(snapSplitThrough, splitParentSummary.checkpointTick),
+			)
+			if sumErr != nil {
+				return sumErr
+			}
+			splitParentSummary.summary = parentSummary
+			splitParentSummary.parentEnd = parentEnd
+			q.events.Lock()
+			continue
+		}
+		break
 	}
 	defer q.events.Unlock()
+	var liveSplitThrough uint64
+	if ch, ok := q.active.Get(meta.Vchannel); ok {
+		liveSplitThrough = q.currentSplitThroughLocked(ch)
+	}
+	if splitParentSummary != nil && splitParentSummary.needLiveParentTail {
+		var tapped []message.ImmutableMessage
+		if splitTap != nil {
+			tapped, liveSplitThrough = q.drainSplitTapLocked(meta.Vchannel, splitTap)
+		}
+		if err := splitParentSummary.finalizeLiveParentTail(meta, segments, boundedParentTail, tapped, snapSplitThrough, liveSplitThrough); err != nil {
+			return err
+		}
+	}
 	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {
 		return err
 	}
+	var parentTailThrough uint64
+	if scope != captureSchema && splitParentSummary != nil {
+		if err := splitParentSummary.applyParentTailToView(ctx, &view); err != nil {
+			return err
+		}
+		parentTailThrough = splitParentSummary.parentTailThrough
+	}
+	if scope != captureSchema {
+		if ss := meta.GetSplitSource(); ss != nil && ss.GetParentVchannel() != "" {
+			switchTick := ss.GetSwitchTimetick()
+			if splitParentSummary != nil && splitParentSummary.switchTick > switchTick {
+				switchTick = splitParentSummary.switchTick
+			}
+			if scope == captureGrowing {
+				if switchTick == 0 {
+					view.SkipTargetTransformReplay = true
+				} else {
+					view.SplitSwitchTimeTick = switchTick
+				}
+			}
+			if !startFollower && scope == captureGrowing &&
+				((splitParentSummary != nil && splitParentSummary.needLiveParentTail) || (liveSplitThrough > 0 && liveSplitThrough <= switchTick)) {
+				view.BaseSplitSourceTimeTick = liveSplitThrough
+			} else if switchTick > 0 && (parentTailThrough >= switchTick || ss.GetGrowingStartAfterTimetick() >= switchTick) {
+				view.BaseSplitSourceTimeTick = switchTick + 1
+			} else if !startFollower {
+				view.BaseSplitSourceTimeTick = liveSplitThrough
+			} else if startFollower && scope == captureGrowing && switchTick == 0 && parentTailThrough > 0 {
+				view.BaseSplitSourceTimeTick = parentTailThrough
+			}
+		} else if !startFollower && q.channelHadSplitHistoryLocked(meta.Vchannel) {
+			view.BaseSplitSourceTimeTick = math.MaxUint64 - 1
+		}
+	}
 	if scope == captureGrowing {
+		view.ParentTransformReplay = splitParentSummary.parentTransformReplay(ctx)
 		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
 	}
-	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, parentTailThrough, splitParentSummary, install)
 }
 
 func scopeFilter(scope captureScope, vc string) replica.WindowFilter {
@@ -485,7 +723,16 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 	return tail, nil
 }
 
-func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
+func (q *ReplicaQueries) installReplicaViewWithSplitParentLocked(
+	ctx context.Context,
+	meta *viewpb.QueryViewMeta,
+	scope captureScope,
+	startFollower bool,
+	view walview.VChannelWALView,
+	parentTailThrough uint64,
+	splitParentSummary *splitParentCapture,
+	install func(walview.VChannelWALView),
+) error {
 	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
@@ -504,17 +751,60 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
 		return q.syncAssignments(ctx, vchannel, &covered, required, enqueue)
 	}
+	parentVC := meta.GetSplitSource().GetParentVchannel()
+	if parentVC == "" {
+		if ch, ok := q.active.Get(vchannel); ok {
+			ch.split.mu.Lock()
+			if p := ch.split.source.GetParentVchannel(); p != "" {
+				parentVC = p
+			} else {
+				parentVC = ch.split.lastParentVC
+			}
+			ch.split.mu.Unlock()
+		}
+	}
+	if parentVC != "" {
+		var splitSyncMu sync.Mutex
+		emitted := make(map[int64]qviews.DataVersion)
+		for _, seg := range view.SegmentSnapshot.Segments {
+			if seg.FromSplitSource && seg.SealedAtDataVersion != nil {
+				emitted[seg.SegmentID] = qviews.FromProtoDataVersion(seg.SealedAtDataVersion)
+			}
+		}
+		for _, seg := range view.SegmentSnapshot.FlushedSegments {
+			if seg.FromSplitSource {
+				emitted[seg.SegmentID] = seg.SealedAtDataVersion
+			}
+		}
+		view.SyncSplitSource = func(ctx context.Context, target qviews.DataVersion, enqueue func(walview.VChannelResourceEvent) bool) error {
+			return q.syncSplitSource(ctx, vchannel, parentVC, target, &splitSyncMu, emitted, enqueue)
+		}
+	}
 	view.WithResourceEventLock = func(work func()) { q.events.Lock(); defer q.events.Unlock(); work() }
 	view.CaptureQueryViewWithContext = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
-		return q.capture(ctx, m, cb) == nil
+		return q.captureRecapture(ctx, m, captureGrowing, cb) == nil
 	}
 	view.CaptureQueryMetadata = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
-		return q.captureView(ctx, m, captureMetadata, cb) == nil
+		return q.captureRecapture(ctx, m, captureMetadata, cb) == nil
 	}
 	view.CaptureReadSchema = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
 		return q.captureReadSchema(ctx, m, cb) == nil
 	}
+	if startFollower && scope == captureGrowing {
+		q.resetRuntimeSplitTrackingLocked(vchannel, max(view.BaseSplitSourceTimeTick, parentTailThrough))
+	}
 	install(view)
+	if startFollower && scope == captureGrowing {
+		var seededHistory []message.ImmutableMessage
+		var seededHistoryStart uint64
+		var hasSeededStart bool
+		if splitParentSummary != nil {
+			seededHistory = splitParentSummary.parentTail
+			seededHistoryStart = splitParentSummary.dataStartAfter
+			hasSeededStart = true
+		}
+		q.startSplitSourceFollowerInternal(meta, parentTailThrough, collectSplitSourceSegmentsFromView(view), seededHistory, seededHistoryStart, hasSeededStart, true)
+	}
 	return nil
 }
 
@@ -549,7 +839,12 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 	for _, s := range assignments {
 		version := s.GetSealedAtDataVersion().GetStreamingVersion()
 		if s.Vchannel == vc && version > after && version <= required {
-			if !enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: s.SegmentId, VChannel: s.Vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion)}}) {
+			if !enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+				SegmentID:           s.SegmentId,
+				VChannel:            s.Vchannel,
+				SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion),
+				FlushTimeTick:       s.GetCheckpointTimeTick(),
+			}}) {
 				return context.Canceled
 			}
 		}
@@ -736,6 +1031,14 @@ func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChanne
 			continue
 		}
 		switch msg.MessageType() {
+		case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
+			control := splitstate.Immutable(msg)
+			if vc == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() {
+				vc = NewVChannelViewFromCreateCollectionMessage(splitstate.TargetGenesis(msg))
+			}
+			if vc != nil {
+				vc.observeSplit(msg, control)
+			}
 		case message.MessageTypeRestoreSnapshot:
 			msg = messageutil.RestoreCollectionMessage(msg)
 			if msg == nil {
@@ -814,14 +1117,15 @@ func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChanne
 		if !partitions.Contain(s.PartitionId) {
 			continue
 		}
+		fromSplitSource := s.GetSplitTargetVchannel() != ""
 		if s.SealedAtDataVersion != nil && !qviews.FromProtoDataVersion(s.SealedAtDataVersion).GT(version) {
-			snapshot.FlushedSegments = append(snapshot.FlushedSegments, walview.FlushedSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, FlushTimeTick: s.CheckpointTimeTick, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion)})
+			snapshot.FlushedSegments = append(snapshot.FlushedSegments, walview.FlushedSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, FlushTimeTick: s.CheckpointTimeTick, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion), FromSplitSource: fromSplitSource})
 			continue
 		}
 		if s.State == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED && s.SealedAtDataVersion == nil {
 			continue
 		}
-		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: inserts[s.SegmentId]}})
+		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, FromSplitSource: fromSplitSource, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: inserts[s.SegmentId]}})
 	}
 	after := max(deleteReplayStartAfter(snapshot), meta.TransformStartAfterTimetick)
 	if len(snapshot.Segments) == 0 {

@@ -62,7 +62,8 @@ func classifyMessage(msg message.ImmutableMessage) MessageClass {
 	switch msg.MessageType() {
 	case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot,
 		message.MessageTypeAlterCollection, message.MessageTypeSchemaChange,
-		message.MessageTypeDropCollection, message.MessageTypeCreatePartition, message.MessageTypeDropPartition:
+		message.MessageTypeDropCollection, message.MessageTypeCreatePartition, message.MessageTypeDropPartition,
+		message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
 		return MessageClassVChannelDDL
 	case message.MessageTypeCreateSegment:
 		return MessageClassCreateSegment

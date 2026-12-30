@@ -152,7 +152,7 @@ func (node *DataNode) Register() error {
 }
 
 func (node *DataNode) initSession() error {
-	node.session = sessionutil.NewSession(node.ctx)
+	node.session = sessionutil.NewSession(node.ctx, sessionutil.WithShardSplitCapable())
 	if node.session == nil {
 		return merr.WrapErrServiceInternalMsg("failed to initialize session")
 	}

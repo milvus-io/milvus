@@ -146,6 +146,10 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 		return complete
 	}
 	selected, _ := RetrieveSegment(valid, flushed, dropped, isReady, canFallback)
+	liveShards := make(map[string]struct{}, len(previous.GetShards()))
+	for _, shard := range previous.GetShards() {
+		liveShards[shard.GetVchannel()] = struct{}{}
+	}
 	result := make([]dataview.LoadableSegment, 0, len(selected))
 	for id := range selected {
 		if !isReady(id) {
@@ -156,6 +160,13 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 		segment, err := loadableSegmentOf(valid[id])
 		if err != nil {
 			return nil, err
+		}
+		if dst := valid[id].GetSplitTargetVchannel(); dst != "" {
+			if _, srcLive := liveShards[segment.VChannel]; !srcLive {
+				if _, dstLive := liveShards[dst]; dstLive {
+					segment.VChannel = dst
+				}
+			}
 		}
 		result = append(result, segment)
 	}

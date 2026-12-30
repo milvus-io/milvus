@@ -18,6 +18,7 @@ package datanode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
@@ -897,6 +898,47 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 			Payload: payload,
 		}
 		status, err := s.node.CreateTask(s.ctx, req)
+		s.NoError(merr.CheckRPCCall(status, err))
+	})
+
+	s.Run("create hash split compaction", func() {
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+			FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+		}}}
+		params := compaction.GenParams()
+		params.StorageConfig = &indexpb.StorageConfig{StorageType: "local", RootPath: s.T().TempDir()}
+		encoded, err := json.Marshal(params)
+		s.Require().NoError(err)
+		plan := &datapb.CompactionPlan{
+			PlanID:                 9051,
+			Type:                   datapb.CompactionType_HashSplitCompaction,
+			Channel:                "source",
+			Schema:                 schema,
+			JsonParams:             string(encoded),
+			BeginLogID:             300,
+			PreAllocatedLogIDs:     &datapb.IDRange{Begin: 300, End: 400},
+			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 400, End: 410},
+			MaxSize:                1 << 20,
+			SplitRouting: &datapb.HashSplitRouting{
+				TaskId:          1,
+				SourceVchannel:  "source",
+				NewShardModulus: 2,
+				Targets: []*datapb.ShardResidues{
+					{Vchannel: "left", Residues: []uint32{0}},
+					{Vchannel: "right", Residues: []uint32{1}},
+				},
+			},
+		}
+		status, err := s.node.CompactionV2(s.ctx, plan)
+		s.Require().NoError(err)
+		s.ErrorContains(merr.Error(status), "has no inputs")
+		plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{{CollectionID: 1, SegmentID: 11, Level: datapb.SegmentLevel_L1, InsertChannel: "source"}}
+		payload, err := proto.Marshal(plan)
+		s.Require().NoError(err)
+		status, err = s.node.CreateTask(s.ctx, &workerpb.CreateTaskRequest{
+			Properties: map[string]string{taskcommon.ClusterIDKey: "cluster-0", taskcommon.TypeKey: taskcommon.Compaction},
+			Payload:    payload,
+		})
 		s.NoError(merr.CheckRPCCall(status, err))
 	})
 

@@ -134,3 +134,51 @@ func TestPhysicalLoadPreservesManifestThroughFinalization(t *testing.T) {
 	require.Empty(t, input.GetTextStatsLogs())
 	require.Empty(t, input.GetStatslogs())
 }
+
+func TestPrepareLoadWithSharedColumnsUsesPrepareBaseFromRead(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collection := segments.NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{100})
+	runtime := &queryViewCollectionRuntimeGuard{collection: collection, collectionID: 1, schema: schema}
+	input := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100, InsertChannel: "source", TransformStartAfterTimetick: 50}
+	local := &segments.LocalSegment{}
+	shared := &struct{ segments.ReadState }{}
+	produced := &struct{ segments.ReadState }{}
+
+	newSeg := mockey.Mock(segments.NewSegment).Return(local, nil).Build()
+	defer newSeg.UnPatch()
+	prepShared := mockey.Mock((*segmentload.Loader).PrepareBaseFromRead).To(func(_ *segmentload.Loader, _ context.Context, seg *segments.LocalSegment, reuse segments.ReadState, _ *querypb.SegmentLoadInfo) (*segmentload.Plan, error) {
+		require.Same(t, local, seg)
+		require.Same(t, shared, reuse)
+		return &segmentload.Plan{}, nil
+	}).Build()
+	defer prepShared.UnPatch()
+	prepBase := mockey.Mock((*segmentload.Loader).PrepareBase).Return(&segmentload.Plan{}, nil).Build()
+	defer prepBase.UnPatch()
+	exec := mockey.Mock((*segmentload.Plan).Execute).Return(nil).Build()
+	defer exec.UnPatch()
+	take := mockey.Mock((*segmentload.Plan).TakeReadState).Return(produced, nil).Build()
+	defer take.UnPatch()
+	fin := mockey.Mock((*segments.LocalSegment).FinalizeLoad).Return(nil).Build()
+	defer fin.UnPatch()
+	adopt := mockey.Mock((*segments.LocalSegment).AdoptReadState).To(func(seg *segments.LocalSegment, r segments.ReadState) error {
+		require.Same(t, local, seg)
+		require.Same(t, produced, r)
+		return nil
+	}).Build()
+	defer adopt.UnPatch()
+
+	var result qnview.LoadResult
+	task, err := physicalSegmentLoader{}.PrepareLoad(t.Context(), qnview.LoadRequest{
+		Collection: runtime, LoadInfo: input, Reuse: shared,
+	}, &result)
+	require.NoError(t, err)
+	require.Zero(t, prepBase.Times())
+	require.Equal(t, 1, prepShared.Times())
+	require.NoError(t, task.Execute(t.Context()))
+	require.NotNil(t, result.Base)
+	require.Same(t, produced, result.Read)
+	require.Equal(t, 1, adopt.Times())
+	task.Close()
+}

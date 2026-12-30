@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 const (
@@ -499,4 +500,25 @@ func TestCatalog_ReplicationCatalog(t *testing.T) {
 			},
 		})
 	assert.NoError(t, err)
+}
+
+func TestCatalog_HasActiveShardSplit(t *testing.T) {
+	catalog, _, kv := newTestCatalog(t)
+	ctx := context.Background()
+
+	kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(true, nil).Once()
+	has, err := catalog.HasActiveShardSplit(ctx)
+	require.NoError(t, err)
+	assert.True(t, has)
+
+	kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, nil).Once()
+	has, err = catalog.HasActiveShardSplit(ctx)
+	require.NoError(t, err)
+	assert.False(t, has)
+
+	wantErr := errors.New("etcd unavailable")
+	kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, wantErr).Once()
+	has, err = catalog.HasActiveShardSplit(ctx)
+	assert.ErrorIs(t, err, wantErr)
+	assert.False(t, has)
 }

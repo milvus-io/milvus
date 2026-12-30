@@ -164,7 +164,7 @@ func TestValidateCommitRejectsTermAndReadConflicts(t *testing.T) {
 
 func TestValidateCommitRejectsIncompleteTransactionFence(t *testing.T) {
 	state := newTestAdmissionState(types.PChannelInfo{Name: "p1", Term: 1})
-	state.incompleteTxnFences.Update("v1", 150)
+	state.vchannelFences.Update("v1", 150)
 	state.recordTxnBegin(1)
 	require.NoError(t, state.recordTxnCAS(1, validCASMeta(100, 1), validCASScope()))
 	state.recordTxnWrites(1, []any{int64(10)})
@@ -211,7 +211,7 @@ func TestValidateCommitReplicatedCASWithoutRuntimeStateUsesFence(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, txnState)
 	state.publishCommit(commit, txnState)
-	requirePartialUpdateRetryable(t, state.incompleteTxnFences.Verify("v1", 159))
+	requirePartialUpdateRetryable(t, state.vchannelFences.Verify("v1", 159))
 }
 
 func TestValidateCommitReplicatedCASRequiresCompleteWriteSet(t *testing.T) {

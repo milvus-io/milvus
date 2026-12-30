@@ -24,6 +24,9 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -39,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -573,11 +577,49 @@ func TestSplitRouteRefreshSkipsEvictionWhenCacheAlreadyAdvanced(t *testing.T) {
 		advanced := &collectionInfo{CollID: 77, UpdateTimestamp: 200, VChannels: []string{"a", "b"}}
 		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(77)).Return(advanced, nil).Once()
 
-		retry := newSplitRouteRetry(100)
+		retry := newSplitRouteRetry(splitWriteOpInsert, 100)
+		defer retry.finish()
 		got, err := retry.refresh(t.Context(), cache, 77)
 		require.NoError(t, err)
 		require.Same(t, advanced, got)
 		require.Equal(t, uint64(200), retry.inner.KnownUpdateTS())
+	})
+
+	t.Run("splitRouteRetry records write retry counter and unavailable latency", func(t *testing.T) {
+		histCount := func(op string) uint64 {
+			obs, err := metrics.ProxyShardSplitWriteUnavailableLatency.GetMetricWithLabelValues(paramtable.GetStringNodeID(), op)
+			require.NoError(t, err)
+			var out dto.Metric
+			require.NoError(t, obs.(prometheus.Metric).Write(&out))
+			return out.GetHistogram().GetSampleCount()
+		}
+		nodeID := paramtable.GetStringNodeID()
+
+		// Zero refusals -> finish() is a no-op.
+		delCountBefore := histCount(splitWriteOpDelete)
+		unused := newSplitRouteRetry(splitWriteOpDelete, 100)
+		unused.finish()
+		require.Equal(t, delCountBefore, histCount(splitWriteOpDelete))
+
+		// Two refreshes -> counter +2, single unavailable latency observation on finish().
+		cache := NewMockCache(t)
+		advanced := &collectionInfo{CollID: 78, UpdateTimestamp: 200, VChannels: []string{"a", "b"}}
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(78)).Return(advanced, nil).Times(3)
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(78)).Return(nil).Once()
+
+		retryBefore := testutil.ToFloat64(metrics.ProxyShardSplitWriteRetryTotal.WithLabelValues(nodeID, splitWriteOpUpsert))
+		latBefore := histCount(splitWriteOpUpsert)
+
+		r := newSplitRouteRetry(splitWriteOpUpsert, 100)
+		_, err := r.refresh(t.Context(), cache, 78)
+		require.NoError(t, err)
+		_, err = r.refresh(t.Context(), cache, 78)
+		require.NoError(t, err)
+		r.finish()
+		r.finish() // idempotent
+
+		require.Equal(t, retryBefore+2, testutil.ToFloat64(metrics.ProxyShardSplitWriteRetryTotal.WithLabelValues(nodeID, splitWriteOpUpsert)))
+		require.Equal(t, latBefore+1, histCount(splitWriteOpUpsert))
 	})
 
 	t.Run("resolveWriteSchemaWithSplitRefresh reuses already-advanced cache without RemoveCollectionsByID", func(t *testing.T) {

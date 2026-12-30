@@ -3,6 +3,7 @@ package growingruntime
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -38,6 +39,8 @@ type growingSegment struct {
 	flushTimeTick          uint64
 	sealedAtDataVersion    qviews.DataVersion
 	hasSealedAtDataVersion bool
+	sealedByDrain          bool
+	fromSplitSource        bool
 	released               bool
 	refs                   int
 }
@@ -51,8 +54,14 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 	return segment
 }
 
-func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
+func newGrowingSegmentFromVisibleWithSplitBase(
+	ctx context.Context,
+	collection *segcore.CCollection,
+	visible walview.VisibleSegment,
+	baseSplitSourceTimeTick uint64,
+) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
+	segment.fromSplitSource = visible.FromSplitSource
 	if visible.Schema != nil {
 		segment.encodingSchema = visible.Schema
 	}
@@ -69,8 +78,14 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 			return nil, err
 		}
 	}
+	if visible.FromSplitSource && baseSplitSourceTimeTick > segment.replaySkipThrough && baseSplitSourceTimeTick < math.MaxUint64-1 {
+		segment.replaySkipThrough = baseSplitSourceTimeTick
+	}
+	if visible.Flushed || visible.FlushTimeTick > 0 {
+		segment.markFlushed(visible.FlushTimeTick)
+	}
 	if visible.SealedAtDataVersion != nil {
-		segment.markFlushed(visible.Assignment.GetCheckpointTimeTick())
+		segment.markFlushed(max(visible.Assignment.GetCheckpointTimeTick(), visible.FlushTimeTick))
 		segment.markSealed(qviews.FromProtoDataVersion(visible.SealedAtDataVersion))
 	}
 	return segment, nil
@@ -78,9 +93,22 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 
 func newGrowingSegmentFromFlushed(collection *segcore.CCollection, flushed walview.FlushedSegment) *growingSegment {
 	segment := newGrowingSegment(collection, flushed.SegmentID, flushed.PartitionID)
+	segment.fromSplitSource = flushed.FromSplitSource
 	segment.markFlushed(flushed.FlushTimeTick)
 	segment.markSealed(flushed.SealedAtDataVersion)
 	return segment
+}
+
+func (s *growingSegment) isFromSplitSource() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fromSplitSource
+}
+
+func (s *growingSegment) markFromSplitSource() {
+	s.mu.Lock()
+	s.fromSplitSource = true
+	s.mu.Unlock()
 }
 
 func (s *growingSegment) id() int64 {
@@ -352,11 +380,26 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hasSealedAtDataVersion && !s.sealedAtDataVersion.EQ(sealedAt) {
+	if s.hasSealedAtDataVersion && !s.sealedByDrain && !s.sealedAtDataVersion.EQ(sealedAt) {
 		panic("conflicting sealed data version for growing segment")
+	}
+	if s.hasSealedAtDataVersion && s.sealedByDrain && sealedAt.GT(s.sealedAtDataVersion) {
+		return
 	}
 	s.sealedAtDataVersion = sealedAt
 	s.hasSealedAtDataVersion = true
+	s.sealedByDrain = false
+}
+
+func (s *growingSegment) markSplitSourceDrained(drainedAt qviews.DataVersion) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushed = true
+	if !s.hasSealedAtDataVersion || s.sealedAtDataVersion.GT(drainedAt) {
+		s.sealedAtDataVersion = drainedAt
+		s.hasSealedAtDataVersion = true
+		s.sealedByDrain = true
+	}
 }
 
 // releaseAt distinguishes segments waiting only for replay from segments
@@ -372,7 +415,7 @@ func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64
 }
 
 func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {
-	return s.flushed && s.flushTimeTick > 0 && timetick <= s.flushTimeTick
+	return s.flushed && ((s.flushTimeTick > 0 && timetick <= s.flushTimeTick) || (s.hasSealedAtDataVersion && s.fromSplitSource))
 }
 
 func (s *growingSegment) safeToReleaseForReplayLocked(appliedGrowingTimeTick uint64) bool {

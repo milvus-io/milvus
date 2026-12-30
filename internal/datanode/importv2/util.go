@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -59,7 +60,16 @@ func NewSyncTask(allocator allocator.Interface,
 	storageConfig *indexpb.StorageConfig,
 	importTarget *indexcgopb.StoragePluginContext,
 ) (*syncmgr.SyncTask, error) {
-	segmentID, vchannel := segment.GetSegmentID(), segment.GetVchannel()
+	return NewSyncTaskForChannel(allocator, metaCaches, segment, segment.GetVchannel(), collectionID, syncPack, storageConfig, importTarget)
+}
+
+func NewSyncTaskForChannel(allocator allocator.Interface,
+	metaCaches map[string]metacache.MetaCache,
+	segment *datapb.ImportRequestSegment, vchannel string, collectionID int64, syncPack *syncmgr.SyncPack,
+	storageConfig *indexpb.StorageConfig,
+	importTarget *indexcgopb.StoragePluginContext,
+) (*syncmgr.SyncTask, error) {
+	segmentID := segment.GetSegmentID()
 	metaCache := metaCaches[vchannel]
 	if metaCache == nil {
 		return nil, merr.WrapErrServiceInternalMsg("missing import channel %s", vchannel)
@@ -759,7 +769,7 @@ func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bo
 	metaCaches := make(map[string]metacache.MetaCache)
 	schema := typeutil.AppendSystemFields(req.GetSchema())
 	newPKStats := func(*datapb.SegmentInfo) pkoracle.PkStat { return pkoracle.NewBloomFilterSet() }
-	for _, channel := range req.GetVchannels() {
+	for _, channel := range routing.ImportWALChannels(req.GetShardRouting(), req.GetVchannels()) {
 		info := &datapb.ChannelWatchInfo{
 			Vchan: &datapb.VchannelInfo{
 				CollectionID: req.GetCollectionID(),
@@ -771,7 +781,12 @@ func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bo
 	}
 	// Files may share an output segment. Publish its initial state once, before any file can sync.
 	for _, output := range req.GetRequestSegments() {
-		cache := metaCaches[output.GetVchannel()]
+		route, err := routing.ImportSegmentRoute(req.GetShardRouting(), output.GetVchannel())
+		if err != nil {
+			continue
+		}
+		physical := route.PhysicalWriteVChannel
+		cache := metaCaches[physical]
 		if cache == nil {
 			continue
 		}
@@ -780,7 +795,7 @@ func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bo
 			State:          commonpb.SegmentState_Importing,
 			CollectionID:   req.GetCollectionID(),
 			PartitionID:    output.GetPartitionID(),
-			InsertChannel:  output.GetVchannel(),
+			InsertChannel:  physical,
 			StorageVersion: storageVersion,
 		}
 		if useLoonFFI {

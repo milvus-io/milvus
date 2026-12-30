@@ -21,7 +21,7 @@ func (m *VChannelRecoveryModule) GetSchemaVersion(collectionID int64, version in
 func (info *VChannelView) GetSchemaVersion(collectionID int64, version int32) (*streamingpb.CollectionSchemaOfVChannel, error) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if info.meta.GetCollectionInfo().GetCollectionId() != collectionID || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.closingLocked(0) {
+	if info.meta.GetCollectionInfo().GetCollectionId() != collectionID || !isVChannelOpen(info.meta.GetState()) || info.closingLocked(0) {
 		return nil, status.NewUnrecoverableError("collection %d is not active on vchannel %s", collectionID, info.meta.GetVchannel())
 	}
 	schemas := info.meta.GetCollectionInfo().GetSchemas()

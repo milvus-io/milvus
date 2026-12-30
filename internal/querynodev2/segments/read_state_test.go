@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -456,4 +457,108 @@ func (suite *SegmentSuite) TestViewReadStatePreparesWhileDeletesContinue() {
 	}
 	suite.Equal(int64(50), old.RowNum())
 	suite.Equal(old.RowNum(), local.RowNum())
+}
+
+func (suite *SegmentSuite) TestSplitLoadReadStateIsolatesOldRowDelete() {
+	ctx := suite.T().Context()
+	source := suite.sealed.(*LocalSegment)
+	old, err := suite.prepareReadState(source)
+	suite.Require().NoError(err)
+	defer old.ReleaseReadState()
+
+	info := proto.Clone(source.LoadInfo()).(*querypb.SegmentLoadInfo)
+	target, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, info)
+	suite.Require().NoError(err)
+	defer target.Release(ctx)
+	moved := target
+	suite.Require().NoError(moved.LoadReadState(old))
+	next, err := suite.prepareReadState(moved)
+	suite.Require().NoError(err)
+	defer next.ReleaseReadState()
+
+	before := old.RowNum()
+	suite.Require().Equal(before, next.RowNum())
+	pks := storage.NewInt64PrimaryKeys(1)
+	pks.AppendRaw(0)
+	suite.Require().NoError(moved.Delete(ctx, pks, []uint64{1000}))
+	suite.Equal(before-1, next.RowNum())
+	suite.Equal(before, old.RowNum())
+	pks = storage.NewInt64PrimaryKeys(2)
+	pks.AppendRaw(1, 2)
+	suite.Require().NoError(source.Delete(ctx, pks, []uint64{1000, 1000}))
+	suite.Equal(before-2, old.RowNum())
+	suite.Equal(before-1, next.RowNum())
+}
+
+func (suite *SegmentSuite) TestLoadReadStateRefcountedBinlogAccountAndFieldIndexes() {
+	ctx := suite.T().Context()
+	baseInfo := proto.Clone(suite.sealed.LoadInfo()).(*querypb.SegmentLoadInfo)
+	if len(baseInfo.GetBinlogPaths()) == 0 {
+		baseInfo.BinlogPaths = []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogSize: 256, MemorySize: 4096}},
+		}}
+	} else {
+		baseInfo.BinlogPaths[0].Binlogs[0].MemorySize = 4096
+	}
+	expectedBinlogSize := calculateSegmentMemorySize(baseInfo)
+	suite.Require().Greater(expectedBinlogSize, int64(0))
+
+	srcInfo := proto.Clone(baseInfo).(*querypb.SegmentLoadInfo)
+	srcInfo.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 5001, BuildID: 6001}}
+	src, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, srcInfo)
+	suite.Require().NoError(err)
+
+	baselineUsed := suite.manager.Segment.GetLoadedBinlogSize()
+	readFromSealed, err := suite.prepareReadState(suite.sealed.(*LocalSegment))
+	suite.Require().NoError(err)
+	defer readFromSealed.ReleaseReadState()
+
+	// Initialize src as a freshly accounted physical base (simulating initial load accounting).
+	srcGuard, err := src.StartLoadData()
+	suite.Require().NoError(err)
+	suite.Require().NoError(segcore.AdoptSealedReadState(src.csegment, readFromSealed.(*sealedReadState).native))
+	recordLoadedSegmentSize(src)
+	srcGuard.Done(nil)
+	suite.Require().Equal(baselineUsed+expectedBinlogSize, suite.manager.Segment.GetLoadedBinlogSize())
+
+	srcRead, err := suite.prepareReadState(src)
+	suite.Require().NoError(err)
+
+	// Targets carry their own resolved IndexInfos and share src's binlogAccount (1x total accounting).
+	t1Info := proto.Clone(baseInfo).(*querypb.SegmentLoadInfo)
+	t1Info.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 101, IndexID: 7001, BuildID: 8001}}
+	t1, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, t1Info)
+	suite.Require().NoError(err)
+	suite.Require().NoError(t1.LoadReadState(srcRead))
+
+	t2Info := proto.Clone(baseInfo).(*querypb.SegmentLoadInfo)
+	t2Info.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 101, IndexID: 7002, BuildID: 8002}}
+	t2, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, t2Info)
+	suite.Require().NoError(err)
+	suite.Require().NoError(t2.LoadReadState(srcRead))
+	srcRead.ReleaseReadState()
+
+	// Binlog size was added only ONCE across src + t1 + t2.
+	suite.Equal(baselineUsed+expectedBinlogSize, suite.manager.Segment.GetLoadedBinlogSize())
+	suite.Same(src.binlogAccount, t1.binlogAccount)
+	suite.Same(src.binlogAccount, t2.binlogAccount)
+
+	// LoadReadState populates fieldIndexes from each target's own LoadInfo().GetIndexInfos(), not src.fieldIndexes.
+	suite.NotNil(t1.GetIndexByID(7001))
+	suite.True(t1.GetIndexByID(7001).IsLoaded)
+	suite.Nil(t1.GetIndexByID(5001))
+	suite.NotNil(t2.GetIndexByID(7002))
+	suite.True(t2.GetIndexByID(7002).IsLoaded)
+	suite.Nil(t2.GetIndexByID(5001))
+
+	// Releasing src and t1 keeps binlog size accounted while t2 still holds the shared columns.
+	src.Release(ctx)
+	suite.Equal(baselineUsed+expectedBinlogSize, suite.manager.Segment.GetLoadedBinlogSize())
+	t1.Release(ctx)
+	suite.Equal(baselineUsed+expectedBinlogSize, suite.manager.Segment.GetLoadedBinlogSize())
+
+	// Final sharer release refunds binlog size back to baseline.
+	t2.Release(ctx)
+	suite.Equal(baselineUsed, suite.manager.Segment.GetLoadedBinlogSize())
 }

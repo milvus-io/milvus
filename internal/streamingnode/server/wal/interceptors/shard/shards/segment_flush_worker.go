@@ -126,14 +126,18 @@ func (w *segmentFlushWorker) doOnce() error {
 	// Build a fresh message each time to avoid reusing a contaminated message.
 	// After a failed WAL append, the message may have internal state set (e.g., WAL term)
 	// that would cause a panic if reused.
-	msg := message.NewFlushMessageBuilderV2().
+	builder := message.NewFlushMessageBuilderV2().
 		WithVChannel(w.vchannel).
 		WithHeader(&message.FlushMessageHeader{
 			CollectionId: w.segment.GetCollectionID(),
 			PartitionId:  w.segment.GetPartitionID(),
 			SegmentId:    w.segment.GetSegmentID(),
 		}).
-		WithBody(&message.FlushMessageBody{}).MustBuildMutable()
+		WithBody(&message.FlushMessageBody{})
+	if target := w.segment.GetSplitTargetVchannel(); target != "" {
+		builder = builder.WithSplitTarget(&message.SplitTarget{Vchannel: target})
+	}
+	msg := builder.MustBuildMutable()
 
 	result, err := w.wal.Append(w.ctx, msg)
 	if err != nil {

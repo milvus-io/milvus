@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -1203,4 +1205,62 @@ func TestClusterPrivilegePathsAgree(t *testing.T) {
 				"the two cluster-privilege paths disagree on this input")
 		})
 	}
+}
+
+type auditReportSpyExtension struct {
+	hookutil.DefaultExtension
+	reports int
+}
+
+func (s *auditReportSpyExtension) ReportAction(_ context.Context, _, _ interface{}, _ error, _ string, _ string) error {
+	s.reports++
+	return nil
+}
+
+func TestCheckAnyClusterPrivilegeReportsAuditOnceOnTrueDenial(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(Params.CommonCfg.AuthorizationEnabled.Key, "true")
+	paramtable.Get().Save(Params.CommonCfg.RootShouldBindRole.Key, "false")
+	defer paramtable.Get().Reset(Params.CommonCfg.AuthorizationEnabled.Key)
+	defer paramtable.Get().Reset(Params.CommonCfg.RootShouldBindRole.Key)
+
+	client := &MockMixCoordClientInterface{}
+	client.listPolicy = func(ctx context.Context, in *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+		return &internalpb.ListPolicyResponse{
+			Status: merr.Success(),
+			PolicyInfos: []string{
+				funcutil.PolicyForPrivilege("role_admin_diag", commonpb.ObjectType_Global.String(), "*",
+					commonpb.ObjectPrivilege_PrivilegeManageOwnership.String(), util.AnyWord),
+				funcutil.PolicyForPrivilege("role_cdc", commonpb.ObjectType_Global.String(), "*",
+					commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String(), util.AnyWord),
+			},
+			UserRoles: []string{
+				funcutil.EncodeUserRoleCache("diag_user", "role_admin_diag"),
+				funcutil.EncodeUserRoleCache("cdc_user", "role_cdc"),
+			},
+		}, nil
+	}
+	mustInitMetaCacheForTest(context.Background(), client)
+
+	spy := &auditReportSpyExtension{}
+	patch := mockey.Mock(hookutil.GetExtension).Return(spy).Build()
+	defer patch.UnPatch()
+
+	// 1. User holding ONLY the second candidate privilege succeeds with ZERO false audit denials.
+	err := authorizeShardSplitPrecondition(GetContext(context.Background(), "cdc_user:123456"),
+		&milvuspb.GetMetricsRequest{}, milvuspb.MilvusService_GetMetrics_FullMethodName)
+	require.NoError(t, err)
+	require.Zero(t, spy.reports)
+
+	// 2. User holding ONLY the first candidate privilege succeeds with ZERO audit denials.
+	err = authorizeShardSplitPrecondition(GetContext(context.Background(), "diag_user:123456"),
+		&milvuspb.GetMetricsRequest{}, milvuspb.MilvusService_GetMetrics_FullMethodName)
+	require.NoError(t, err)
+	require.Zero(t, spy.reports)
+
+	// 3. Unprivileged user is denied and fires ReportAction EXACTLY ONCE across both candidates.
+	err = authorizeShardSplitPrecondition(GetContext(context.Background(), "alice:123456"),
+		&milvuspb.GetMetricsRequest{}, milvuspb.MilvusService_GetMetrics_FullMethodName)
+	require.ErrorIs(t, err, merr.ErrPrivilegeNotPermitted)
+	require.Equal(t, 1, spy.reports)
 }

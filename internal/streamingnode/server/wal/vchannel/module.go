@@ -5,10 +5,13 @@ import (
 	"math"
 	"sync"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -21,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -244,6 +248,20 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	}
 	var seq, upper uint64
 	switch msg.MessageType() {
+	case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
+		control := splitstate.Immutable(msg)
+		if m.vchannelView == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() {
+			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
+		}
+		if m.vchannelView != nil {
+			if m.vchannelView.observeSplit(msg, control) {
+				m.pendingDrops = append(m.pendingDrops, retained.Clone())
+				m.flushAllSegmentsCreatedBefore(ctx, retained)
+			}
+			if msg.VChannel() == control.GetSourceVchannel() && (msg.MessageType() == message.MessageTypePrepareShardSplit || msg.MessageType() == message.MessageTypeSwitchShardSplit) {
+				m.flushAllSegmentsCreatedBefore(ctx, retained)
+			}
+		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
 	case message.MessageTypeRestoreSnapshot:
@@ -308,7 +326,8 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
 func isL0FlushMessage(t message.MessageType) bool {
 	switch t {
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
+	case message.MessageTypeRetireSplitSource, message.MessageTypeSwitchShardSplit,
+		message.MessageTypeManualFlush, message.MessageTypeFlushAll,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
 		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		return true
@@ -782,7 +801,10 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		m.mu.Unlock()
 		return nil
 	}
-	vchannelChanged := m.vchannelView != nil && m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick)
+	vchannelChanged := false
+	if m.vchannelView != nil {
+		vchannelChanged = m.vchannelView.TryFinalizeTombstone(cleanup.PhysicalTimeTick)
+	}
 	// Existing cleanup checks require physical > tombstone. A buffer at
 	// exactly the tombstone already excludes it from every replay window.
 	physical := cleanup.PhysicalTimeTick
@@ -833,11 +855,22 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 		} else if dropReady &&
 			cleanup.SummaryRetired != nil && cleanup.SummaryRetired(m.vchannel, dropSnapshot.GetCheckpointTimeTick()) {
 			checkpointTimeTick := dropSnapshot.GetCheckpointTimeTick()
+			op := moduleapi.SnapshotOpDelete
+			if metautil.IsRetiredSplitSource(dropSnapshot) {
+				if len(dropSnapshot.CollectionInfo.Schemas) > 0 {
+					snapshots = append(snapshots, newDirtySnapshot(moduleapi.ModuleNameVChannel,
+						moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel}, moduleapi.SnapshotOpDeleteSchemas,
+						proto.CloneOf(dropSnapshot), func() {}))
+				}
+				dropSnapshot.CollectionInfo.Schemas = nil
+				dropSnapshot.CollectionInfo.Partitions = nil
+				op = moduleapi.SnapshotOpUpsertBase
+			}
 			snapshots = append(snapshots,
 				newDirtySnapshot(
 					moduleapi.ModuleNameVChannel,
 					moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel},
-					moduleapi.SnapshotOpDelete,
+					op,
 					dropSnapshot,
 					func() { m.completeVChannelCleanup(checkpointTimeTick) },
 				),
@@ -895,6 +928,9 @@ func (m *VChannelRecoveryModule) completeVChannelCleanup(checkpointTimeTick uint
 
 func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, physical uint64) bool {
 	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
+		return false
+	}
+	if view.HasSplitTarget() && m.vchannelView.RetainsSplitTargetSegments() {
 		return false
 	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion

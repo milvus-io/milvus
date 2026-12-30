@@ -76,7 +76,7 @@ func startScopedCapture(ctx context.Context, q *ReplicaQueries, vc string, versi
 	done := make(chan replicaCaptureResult, 1)
 	go func() {
 		var result replicaCaptureResult
-		result.err = q.captureView(ctx, replicaCaptureMeta(vc, version), scope, func(v walview.VChannelWALView) { result.view = v })
+		result.err = q.captureViewWithMode(ctx, replicaCaptureMeta(vc, version), scope, scope == captureGrowing, func(v walview.VChannelWALView) { result.view = v })
 		done <- result
 	}()
 	return done

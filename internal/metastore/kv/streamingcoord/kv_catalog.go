@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -271,6 +272,10 @@ func (c *catalog) GetReplicateConfiguration(ctx context.Context) (*streamingpb.R
 		return nil, errors.Wrapf(err, "unmarshal replicate configuration failed")
 	}
 	return config, nil
+}
+
+func (c *catalog) HasActiveShardSplit(ctx context.Context) (bool, error) {
+	return c.metaKV.HasPrefix(ctx, metautil.ShardSplitActivePrefix)
 }
 
 func BuildReplicatePChannelMetaKey(meta *streamingpb.ReplicatePChannelMeta) string {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -134,6 +135,13 @@ func prepareRunner(ctx context.Context, preparation *function.PreparationRequire
 // waitUntilGrowingSegmentReady waits for the target of a row-bearing write.
 func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context, msg message.MutableMessage) error {
 	var collectionID int64
+	st := message.SplitTargetOf(msg)
+	splitTarget := st.GetVchannel()
+	if msg.ReplicateHeader() != nil && st != nil && r.shardManager != nil {
+		if local, err := splitstate.Target(r.shardManager.SplitState(msg.VChannel()), msg.VChannel(), st, true); err == nil {
+			splitTarget = local
+		}
+	}
 	var partitions []*message.PartitionSegmentAssignment
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -158,7 +166,7 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 		return nil
 	}
 	for _, partition := range partitions {
-		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId}
+		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId, SplitTargetVchannel: splitTarget}
 		ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
 		if err != nil {
 			if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {

@@ -178,6 +178,10 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 
 	// create collection message will set the vchannel in its body, so we need to overwrite it.
 	switch msg.MessageType() {
+	case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeImport:
+		if err := s.overwriteSplitMessage(sourceCluster, msg); err != nil {
+			return nil, err
+		}
 	case message.MessageTypeCreateCollection:
 		if err := s.overwriteCreateCollectionMessage(sourceCluster, msg); err != nil {
 			return nil, err
@@ -235,6 +239,13 @@ func (s replicateService) overwriteRestoreSnapshotMessage(sourceCluster *replica
 	}
 	if err := s.overwriteCollectionChannels(sourceCluster, body.GetCollection()); err != nil {
 		return err
+	}
+	for _, shard := range body.GetShardRouting().GetShards() {
+		mapped, err := s.getTargetVChannel(sourceCluster, shard.GetVchannel())
+		if err != nil {
+			return err
+		}
+		shard.Vchannel = mapped
 	}
 	restore.OverwriteBody(body)
 	return nil

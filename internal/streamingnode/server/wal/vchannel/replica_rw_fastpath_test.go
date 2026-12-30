@@ -563,6 +563,19 @@ func TestReplicaWriterSummaryIsolation(t *testing.T) {
 	require.ErrorIs(t, view.TransformLogStream.Error(), merr.ErrIoPermissionDenied)
 }
 
+type notifyingTransformStream struct {
+	wal.TransformLogStream
+	onSubscribe func()
+}
+
+func (s *notifyingTransformStream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
+	sub, err := s.TransformLogStream.Subscribe(ctx, opt)
+	if err == nil && s.onSubscribe != nil {
+		s.onSubscribe()
+	}
+	return sub, err
+}
+
 func TestReplicaWriterDemotion(t *testing.T) {
 	vc := replicaGrowingMeta("v1")
 	checkReads := mockReplicaCatalog(t, vc)
@@ -573,17 +586,16 @@ func TestReplicaWriterDemotion(t *testing.T) {
 	detach := q.BindWriter(writer)
 	q.SetWriter(true)
 	mgr := registerReplicaGrowingManager(q, "v1")
+	stream := writer.SummaryStream()
 	reading := make(chan struct{}, 1)
-	var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
-	patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(m *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
-		batch, err := read(m, ctx, vc, after, through, limits)
-		if m == summary {
+	patch := mockey.Mock((*PChannelRecoveryManager).SummaryStream).Return(&notifyingTransformStream{
+		TransformLogStream: stream,
+		onSubscribe: func() {
 			select {
 			case reading <- struct{}{}:
 			default:
 			}
-		}
-		return batch, err
+		},
 	}).Build()
 	defer patch.UnPatch()
 	meta := replicaTestMeta(1)
@@ -595,7 +607,7 @@ func TestReplicaWriterDemotion(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("writer did not start bounded replay")
 	}
-	stream := writer.SummaryStream()
+	patch.UnPatch()
 	events := make(writerReplayEvents, 1)
 	opt := wal.TransformLogSubscriptionOption{VChannel: "v1", EndTimeTick: 30, Handler: events}
 	sub, err := stream.Subscribe(t.Context(), opt)
@@ -761,7 +773,7 @@ func TestReplicaWriterCaptureScopes(t *testing.T) {
 
 	meta := replicaTestMeta(1)
 	var base walview.VChannelWALView
-	require.NoError(t, q.captureView(ctx, meta, captureMetadata, func(v walview.VChannelWALView) { base = v }))
+	require.NoError(t, q.captureViewWithMode(ctx, meta, captureMetadata, false, func(v walview.VChannelWALView) { base = v }))
 	require.Nil(t, base.TransformLogStream)
 	require.Len(t, base.SegmentSnapshot.Segments, 1)
 	require.NotNil(t, base.SyncShardAssignments)
@@ -819,7 +831,7 @@ func TestReplicaWriterCanceledBeforeInstall(t *testing.T) {
 		return walview.VChannelWALView{}, nil
 	}).Build().UnPatch()
 	install := func(walview.VChannelWALView) { t.Fatal("installed a canceled capture") }
-	require.ErrorIs(t, q.captureView(ctx, replicaTestMeta(1), captureSchema, install), context.Canceled)
+	require.ErrorIs(t, q.captureViewWithMode(ctx, replicaTestMeta(1), captureSchema, false, install), context.Canceled)
 	stop = q.cancel
-	require.ErrorIs(t, q.captureView(t.Context(), replicaTestMeta(1), captureMetadata, install), context.Canceled)
+	require.ErrorIs(t, q.captureViewWithMode(t.Context(), replicaTestMeta(1), captureMetadata, false, install), context.Canceled)
 }

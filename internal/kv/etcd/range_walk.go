@@ -24,6 +24,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -31,6 +32,13 @@ var (
 	_ kv.RangeWalker = (*etcdKV)(nil)
 	_ kv.RangeWalker = (*EmbedEtcdKV)(nil)
 )
+
+func (kv *EmbedEtcdKV) MultiSaveAndRemoveKeysAndPrefixes(ctx context.Context, saves map[string]string, removals []string,
+	prefixRemovals []string, preds ...predicates.Predicate,
+) error {
+	writer := NewEtcdKV(kv.client, kv.rootPath, WithRequestTimeout(kv.requestTimeout))
+	return writer.MultiSaveAndRemoveKeysAndPrefixes(ctx, saves, removals, prefixRemovals, preds...)
+}
 
 func (kv *EmbedEtcdKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bounds []string, paginationSize int, fn func(int, []byte, []byte) error) error {
 	reader := NewEtcdKV(kv.client, kv.rootPath, WithRequestTimeout(kv.requestTimeout))

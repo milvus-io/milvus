@@ -1,6 +1,7 @@
 package growingruntime
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -30,6 +31,12 @@ type Builder interface {
 	NewRuntime() (*Runtime, error)
 }
 
+type pendingSeal struct {
+	sealedAt        qviews.DataVersion
+	flushTimeTick   uint64
+	fromSplitSource bool
+}
+
 // Runtime is the csegment-backed growing side prepared for one DataVersion.
 type Runtime struct {
 	prepareMu sync.Mutex
@@ -43,22 +50,30 @@ type Runtime struct {
 	collection *segcore.CCollection
 	// Each replay owns its ordered write schema, even when partition refresh
 	// borrows a collection whose serving dispatcher has already advanced.
-	writeSchema            *schemapb.CollectionSchema
-	loadedPartitions       map[int64]struct{} // nil: unrestricted; empty: none
-	segments               map[int64]*growingSegment
-	segmentIDs             []int64
-	truncateDataVersion    qviews.DataVersion
-	hasTruncateDataVersion bool
-	closeOnce              sync.Once
-	queryRefs              int
-	growingWatermark       syncutil.WatermarkNotifier
-	transformWatermark     syncutil.WatermarkNotifier
-	hasPendingRelease      atomic.Bool
+	writeSchema                  *schemapb.CollectionSchema
+	loadedPartitions             map[int64]struct{} // nil: unrestricted; empty: none
+	segments                     map[int64]*growingSegment
+	pendingSeals                 map[int64]pendingSeal
+	segmentIDs                   []int64
+	truncateDataVersion          qviews.DataVersion
+	hasTruncateDataVersion       bool
+	closeOnce                    sync.Once
+	queryRefs                    int
+	growingWatermark             syncutil.WatermarkNotifier
+	transformWatermark           syncutil.WatermarkNotifier
+	splitSourceGrowingWatermark  syncutil.WatermarkNotifier
+	splitSourceGrowingTimeTick   atomic.Uint64
+	splitSourceTransformTimeTick atomic.Uint64
+	hasPendingRelease            atomic.Bool
+	hasSplitSource               atomic.Bool
+	splitSourceDrainedVersion    qviews.DataVersion
+	hasSplitSourceDrained        bool
 }
 
 func newRuntime() *Runtime {
 	runtime := &Runtime{
-		segments: make(map[int64]*growingSegment),
+		segments:     make(map[int64]*growingSegment),
+		pendingSeals: make(map[int64]pendingSeal),
 	}
 	runtime.eventCond = sync.NewCond(&runtime.eventMu)
 	return runtime
@@ -140,6 +155,16 @@ func (r *Runtime) removeSegmentMetadataLocked(segmentID int64) {
 	}
 }
 
+func (r *Runtime) pendingSealsPrunableLocked(appliedGrowingTimeTick, appliedSplitGrowingTimeTick uint64) bool {
+	if appliedGrowingTimeTick == 0 {
+		return false
+	}
+	if r.hasSplitSource.Load() || appliedSplitGrowingTimeTick > 0 {
+		return appliedSplitGrowingTimeTick >= math.MaxUint64-1
+	}
+	return true
+}
+
 func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 	if !r.hasTruncateDataVersion {
 		return nil
@@ -149,13 +174,28 @@ func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 	// either enters collection or is observed by this scan.
 	r.hasPendingRelease.Store(true)
 	appliedGrowingTimeTick := r.growingWatermark.Current()
+	appliedSplitGrowingTimeTick := r.splitSourceGrowingTimeTick.Load()
 	pending := false
 	for segmentID, segment := range r.segments {
-		release, wait := segment.releaseAt(r.truncateDataVersion, appliedGrowingTimeTick)
+		frontier := appliedGrowingTimeTick
+		if segment.isFromSplitSource() {
+			frontier = appliedSplitGrowingTimeTick
+		}
+		release, wait := segment.releaseAt(r.truncateDataVersion, frontier)
 		pending = pending || wait
 		if release {
 			segmentsToRelease = append(segmentsToRelease, segment)
 			r.removeSegmentMetadataLocked(segmentID)
+		}
+	}
+	prunable := r.pendingSealsPrunableLocked(appliedGrowingTimeTick, appliedSplitGrowingTimeTick)
+	for id, ps := range r.pendingSeals {
+		if !ps.sealedAt.GT(r.truncateDataVersion) {
+			if prunable {
+				delete(r.pendingSeals, id)
+			} else {
+				pending = true
+			}
 		}
 	}
 	r.hasPendingRelease.Store(pending)
@@ -181,6 +221,7 @@ func (r *Runtime) Close() {
 		err := viewerror.NewViewInvalidated("growing runtime is closed")
 		r.growingWatermark.Close(err)
 		r.transformWatermark.Close(err)
+		r.splitSourceGrowingWatermark.Close(err)
 		for _, segment := range segments {
 			segment.release()
 		}

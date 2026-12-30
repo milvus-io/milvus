@@ -58,6 +58,11 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 		// Topology changes will revisit this desired replica when it has a target.
 		return actionNone
 	}
+	// A removed source remains a published read obligation until explicit release.
+	coll := snap.GetCollection(desired.CollectionID)
+	if stats != nil && stats.PublishedSchema != nil && coll.DataView() != nil && coll.DataView().Shard(shardID.VChannel) == nil {
+		return actionNone
+	}
 	hasUpView := stats != nil && stats.UpVersion != nil
 	hasPreparing := stats != nil && stats.PreparingVersion != nil
 	// Supersede an in-flight view after DataView certifies a newer schema. This
@@ -119,6 +124,12 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 	}
 
 	// 7. Steady-state — candidate for balance optimization.
+	if shard := snap.DataViewForShard(shardID); shard != nil {
+		if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" &&
+			coll.GetShard(qviews.ShardID{ReplicaID: shardID.ReplicaID, VChannel: parentVC}) != nil {
+			return actionNone
+		}
+	}
 	return actionMayOptimize
 }
 

@@ -40,7 +40,7 @@ func TestCASAutocommitAdmissionAndPublication(t *testing.T) {
 		{name: "insert PK conflict", prepare: func(s *partialUpdateState) { s.pkVersions.UpdateAll("v1", []any{int64(20)}, 110) }, rejected: true},
 		{name: "delete PK conflict", prepare: func(s *partialUpdateState) { s.pkVersions.UpdateAll("v1", []any{int64(30)}, 110) }, rejected: true},
 		{name: "collection fence", prepare: func(s *partialUpdateState) { s.fences.Update("v1", 10, 110) }, rejected: true},
-		{name: "incomplete replicated transaction", prepare: func(s *partialUpdateState) { s.incompleteTxnFences.Update("v1", 110) }, rejected: true},
+		{name: "incomplete replicated transaction", prepare: func(s *partialUpdateState) { s.vchannelFences.Update("v1", 110) }, rejected: true},
 		{name: "forgotten write", prepare: func(s *partialUpdateState) { s.pkVersions.channel("v1").forgottenWriteTS = 110 }, rejected: true},
 		{name: "read includes forgotten write", prepare: func(s *partialUpdateState) { s.pkVersions.channel("v1").forgottenWriteTS = 100 }},
 	} {

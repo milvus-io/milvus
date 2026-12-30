@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 func TestPublishedCollectionIndexesAndSummaries(t *testing.T) {
@@ -48,4 +49,48 @@ func TestShardSegmentsBySizeAcrossPartitions(t *testing.T) {
 	require.Same(t, b, shard.SegmentsBySize[0])
 	require.Equal(t, []*SegmentDataView{a, nil, b}, shard.Partitions[0].Segments)
 	require.Equal(t, len(shard.SegmentsBySize), shard.SegmentCount)
+}
+
+func TestPrepareCollectionDataViewGrowingOnlySplitPrewarm(t *testing.T) {
+	prewarm := PrepareCollectionDataView(&CollectionDataView{
+		CollectionID: 1,
+		Shards: []*ShardDataView{
+			{
+				VChannel:    "t1",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 0},
+			},
+			{
+				VChannel:   "s",
+				Partitions: []*PartitionDataView{{PartitionID: 10, Segments: []*SegmentDataView{{SegmentID: 100, RowNum: 40, LogicalSize: 100}}}},
+			},
+			{
+				VChannel:    "t2",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 0},
+			},
+		},
+	})
+	require.Equal(t, int64(40), prewarm.TotalRows)
+	require.Equal(t, int64(100), prewarm.LogicalSize)
+	require.Zero(t, prewarm.Shard("t1").TotalRows)
+	require.Zero(t, prewarm.Shard("t1").LogicalSize)
+	require.Zero(t, prewarm.Shard("t1").SegmentCount)
+	require.Equal(t, "s", prewarm.Shard("t1").SplitSource.GetParentVchannel())
+
+	cutover := PrepareCollectionDataView(&CollectionDataView{
+		CollectionID: 1,
+		Shards: []*ShardDataView{
+			{
+				VChannel:    "t1",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 50},
+				Partitions:  []*PartitionDataView{{PartitionID: 10, Segments: []*SegmentDataView{{SegmentID: 101, RowNum: 20, LogicalSize: 50}}}},
+			},
+			{
+				VChannel:    "t2",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 50},
+				Partitions:  []*PartitionDataView{{PartitionID: 10, Segments: []*SegmentDataView{{SegmentID: 102, RowNum: 20, LogicalSize: 50}}}},
+			},
+		},
+	})
+	require.Equal(t, int64(40), cutover.TotalRows)
+	require.Equal(t, int64(100), cutover.LogicalSize)
 }

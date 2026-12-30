@@ -34,12 +34,15 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // RestoreCollectionManager is wired directly to RootCoord inside Coordinator.
@@ -169,6 +172,17 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, b broadcaster
 			cleanup()
 		}
 	}()
+	if src := snapshot.Collection.GetShardRouting(); src != nil {
+		mapping, err := snapshotChannelMapping(snapshot.Collection.GetVirtualChannelNames(), body.GetCollection().GetVirtualChannelNames())
+		if err != nil {
+			return 0, err
+		}
+		restored, err := remapSnapshotRouting(src, mapping, body.GetCollection().GetVirtualChannelNames())
+		if err != nil {
+			return 0, err
+		}
+		body.ShardRouting = restored
+	}
 	collectionID := body.GetCollectionHeader().GetCollectionId()
 	if err := validateRestoreTargetChannels(snapshot.Collection.GetVirtualChannelNames(), body.GetCollection().GetVirtualChannelNames(), collectionID); err != nil {
 		return 0, err
@@ -312,4 +326,33 @@ func validateRestoreTargetChannels(source, target []string, collectionID int64) 
 		}
 	}
 	return nil
+}
+
+func remapSnapshotRouting(src *datapb.SnapshotShardRouting, mapping map[string]string, targets []string) (*datapb.SnapshotShardRouting, error) {
+	byChannel, ok := metautil.IndexShardResidues(src.GetShards())
+	if !ok || src.GetShardModulus() == 0 || len(byChannel) != len(mapping) {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot shard routing does not cover the restored channel set")
+	}
+	byTarget := make(map[string][]uint32, len(mapping))
+	for from, to := range mapping {
+		residues := byChannel[from]
+		if len(residues) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot channel %s has no residues", from)
+		}
+		byTarget[to] = slices.Clone(residues)
+	}
+	restored := &datapb.SnapshotShardRouting{
+		ShardModulus: src.GetShardModulus(),
+		Shards:       make([]*datapb.ShardResidues, len(targets)),
+	}
+	infos := make([]*etcdpb.CollectionShardInfo, len(targets))
+	for i, target := range targets {
+		residues := byTarget[target]
+		restored.Shards[i] = &datapb.ShardResidues{Vchannel: target, Residues: residues}
+		infos[i] = &etcdpb.CollectionShardInfo{Residues: residues}
+	}
+	if _, err := routing.Compile(targets, infos, restored.ShardModulus); err != nil {
+		return nil, err
+	}
+	return restored, nil
 }

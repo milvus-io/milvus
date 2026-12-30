@@ -7,11 +7,34 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
+// While a split target carries a SplitSource anchor, its parent source VChannel
+// is retained on the parent's PChannel at min(A_T1, A_T2, growing_start) so
+// QN TransformLog replay and SN shadow growing recovery remain covered until
+// draining clears SplitSource. Prewarm standby targets do not retain their own
+// target PChannels before cutover.
 func populateVersionIndexes(entry *versionEntry) {
 	entry.transformStarts = make(map[string]uint64, len(entry.view.GetShards()))
 	entry.manifestVersions = make(map[int64]int64)
+	recordStart := func(vc string, ts uint64) {
+		if vc == "" {
+			return
+		}
+		if cur, exists := entry.transformStarts[vc]; !exists || ts < cur {
+			entry.transformStarts[vc] = ts
+		}
+	}
 	for _, shard := range entry.view.GetShards() {
-		entry.transformStarts[shard.GetVchannel()] = transformStart(shard)
+		ts := transformStart(shard)
+		if !isStandbySplitShard(shard) {
+			recordStart(shard.GetVchannel(), ts)
+		}
+		if ss := shard.GetSplitSource(); ss != nil && ss.GetParentVchannel() != "" {
+			parentFloor := ts
+			if gs := ss.GetGrowingStartAfterTimetick(); gs != 0 && (parentFloor == 0 || gs < parentFloor) {
+				parentFloor = gs
+			}
+			recordStart(ss.GetParentVchannel(), parentFloor)
+		}
 		for _, partition := range shard.GetPartitions() {
 			versions := partition.GetSegmentManifestVersions()
 			for i, id := range partition.GetSegmentIds() {
@@ -177,7 +200,9 @@ func (m *dataViewManager) DataViewRetention(pchannel string) map[string]uint64 {
 		if state.oldest != nil {
 			for channel, start := range state.oldest.transformStarts {
 				if funcutil.ToPhysicalChannel(channel) == pchannel {
-					frontiers[channel] = start
+					if cur, exists := frontiers[channel]; !exists || start < cur {
+						frontiers[channel] = start
+					}
 				}
 			}
 		}

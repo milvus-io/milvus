@@ -288,13 +288,17 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		case qviews.QueryViewStateUnrecoverable:
 			stats.HasUnrecoverable = true
 		case qviews.QueryViewStateUp:
-			schema := sm.View().GetMeta().GetSchemaVersion()
-			if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {
-				stats.UpBySchema[schema] = SchemaUpView{Version: version, LoadInfoVersion: sm.View().GetMeta().GetLoadInfoVersion()}
+			prewarm := qviews.IsStandbySplitViewMeta(sm.View().GetMeta())
+			if !prewarm {
+				schema := sm.View().GetMeta().GetSchemaVersion()
+				if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {
+					stats.UpBySchema[schema] = SchemaUpView{Version: version, LoadInfoVersion: sm.View().GetMeta().GetLoadInfoVersion()}
+				}
 			}
 			if stats.UpVersion == nil || version.GT(*stats.UpVersion) {
 				stats.UpVersion = &version
 				stats.UpLoadInfoVersion = sm.View().GetMeta().GetLoadInfoVersion()
+				stats.UpSplitPrewarm = prewarm
 				stats.UpSchemaVersion = sm.View().GetMeta().GetSchemaVersion()
 				stats.UpNodes = viewNodeIDs(sm.View())
 				stats.UpPlacement = viewPlacement(sm)

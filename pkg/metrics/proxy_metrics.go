@@ -590,6 +590,40 @@ var (
 			Name:      "scanned_total_mb",
 			Help:      "the scanned total megabytes",
 		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, collectionName})
+
+	ProxyShardSplitWriteRetryTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "shard_split_write_retry_total",
+			Help:      "Total number of proxy write route refreshes triggered by shard split fencing",
+		}, []string{nodeIDLabelName, "type"})
+
+	ProxyShardSplitWriteUnavailableLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "shard_split_write_unavailable_latency",
+			Help:      "Per-request write unavailable duration across shard split fencing retries in milliseconds",
+			Buckets:   buckets,
+		}, []string{nodeIDLabelName, "type"})
+
+	ProxyShardSplitReadRetryTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "shard_split_read_retry_total",
+			Help:      "Total number of proxy read replans triggered by shard split topology change",
+		}, []string{nodeIDLabelName, "type"})
+
+	ProxyShardSplitReadUnavailableLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "shard_split_read_unavailable_latency",
+			Help:      "Per-request read unavailable duration across shard split topology cutover retries in milliseconds",
+			Buckets:   buckets,
+		}, []string{nodeIDLabelName, "type"})
 )
 
 // RegisterProxy registers Proxy metrics
@@ -673,6 +707,10 @@ func RegisterProxy(registry *prometheus.Registry) {
 
 	registry.MustRegister(ProxyScannedRemoteMB)
 	registry.MustRegister(ProxyScannedTotalMB)
+	registry.MustRegister(ProxyShardSplitWriteRetryTotal)
+	registry.MustRegister(ProxyShardSplitWriteUnavailableLatency)
+	registry.MustRegister(ProxyShardSplitReadRetryTotal)
+	registry.MustRegister(ProxyShardSplitReadUnavailableLatency)
 	RegisterStreamingServiceClient(registry)
 	RegisterLoggingMetrics(registry)
 }

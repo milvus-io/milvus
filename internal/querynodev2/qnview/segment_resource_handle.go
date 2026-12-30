@@ -88,7 +88,7 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 		r.operations.Add(1)
 		read.base.operationRefs++
 		v.operationRefs++
-		segment := &viewSchemaSegment{TransformSegment: read.base.segment, collection: v.collection.Collection(), read: read.read}
+		segment := &viewSchemaSegment{TransformSegment: read.base.segment, vchannel: v.req.Meta.GetVchannel(), collection: v.collection.Collection(), read: read.read}
 		handle := &resourceSegmentHandle{
 			readID:       SegmentReadIdentity{read: read, Collection: segment.collection},
 			segment:      segment,

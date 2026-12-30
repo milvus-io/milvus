@@ -4456,22 +4456,27 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 			Status: merr.Status(err),
 		}, nil
 	}
-	if err := authorizeClusterDiagnostics(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
+	ret := gjson.Parse(req.GetRequest())
+	metricType, parseErr := metricsinfo.ParseMetricRequestType(ret)
+	if parseErr == nil && metricType == metricsinfo.ShardSplitPrecondition {
+		if err := authorizeShardSplitPrecondition(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
+			return &milvuspb.GetMetricsResponse{
+				Status: merr.Status(err),
+			}, nil
+		}
+	} else if err := authorizeClusterDiagnostics(ctx, req, milvuspb.MilvusService_GetMetrics_FullMethodName); err != nil {
 		return &milvuspb.GetMetricsResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
-
-	ret := gjson.Parse(req.GetRequest())
-	metricType, err := metricsinfo.ParseMetricRequestType(ret)
-	if err != nil {
+	if parseErr != nil {
 		mlog.Warn(context.TODO(), "Proxy.GetMetrics failed to parse metric type",
 			mlog.Int64("nodeID", paramtable.GetNodeID()),
 			mlog.String("req", req.Request),
-			mlog.Err(err))
+			mlog.Err(parseErr))
 
 		return &milvuspb.GetMetricsResponse{
-			Status: merr.Status(err),
+			Status: merr.Status(parseErr),
 		}, nil
 	}
 
@@ -4479,6 +4484,22 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 		commonpbutil.WithMsgType(commonpb.MsgType_SystemInfo),
 		commonpbutil.WithSourceID(paramtable.GetNodeID()),
 	)
+	if metricType == metricsinfo.ShardSplitPrecondition {
+		inRole, roleErr := metricsinfo.ParseMetricProcessInRole(ret)
+		if roleErr != nil || inRole != typeutil.DataCoordRole {
+			return &milvuspb.GetMetricsResponse{
+				Status: merr.Status(merr.WrapErrParameterInvalidMsg("invalid %s %q for %s, expected %s",
+					metricsinfo.MetricRequestProcessInRoleKey, inRole, metricsinfo.ShardSplitPrecondition, typeutil.DataCoordRole)),
+			}, nil
+		}
+		resp, err := node.mixCoord.GetMetrics(ctx, req)
+		if err != nil {
+			return &milvuspb.GetMetricsResponse{
+				Status: merr.Status(err),
+			}, nil
+		}
+		return resp, nil
+	}
 	if metricType == metricsinfo.SystemInfoMetrics {
 		metrics, err := node.metricsCacheManager.GetSystemInfoMetrics()
 		if err != nil {

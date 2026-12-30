@@ -83,6 +83,7 @@ func (s *Stream) Subscribe(ctx context.Context, opt wal.TransformLogSubscription
 
 func (s *Stream) read(ctx context.Context, opt wal.TransformLogSubscriptionOption) error {
 	scopedNotifications := false
+	capReader, _ := s.reader.(SplitSwitchCapReader)
 	if opt.EndTimeTick == 0 {
 		if watcher, ok := s.reader.(TransformChangeWatcher); ok {
 			release := watcher.WatchTransform(opt.VChannel)
@@ -96,11 +97,28 @@ func (s *Stream) read(ctx context.Context, opt wal.TransformLogSubscriptionOptio
 	}
 	after := opt.StartAfterTimeTick
 	for {
-		batch, err := s.reader.ReadTransform(ctx, opt.VChannel, after, through, ReadLimits{MaxRows: 4096, MaxBytes: 4 << 20})
+		effectiveThrough := through
+		var capTick uint64
+		if opt.EndTimeTick == 0 && capReader != nil {
+			capTick = capReader.SplitSwitchCap(opt.VChannel)
+			if capTick > 0 && effectiveThrough > capTick {
+				effectiveThrough = capTick
+			}
+		}
+		batch, err := s.reader.ReadTransform(ctx, opt.VChannel, after, effectiveThrough, ReadLimits{MaxRows: 4096, MaxBytes: 4 << 20})
 		if err != nil {
 			return err
 		}
+		if opt.EndTimeTick == 0 && batch.SplitSwitchCap > 0 && (capTick == 0 || batch.SplitSwitchCap < capTick) {
+			capTick = batch.SplitSwitchCap
+			if effectiveThrough > capTick {
+				effectiveThrough = capTick
+			}
+		}
 		for _, entry := range batch.Entries {
+			if capTick > 0 && entry.GetTimeTick() > capTick {
+				break
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -111,13 +129,28 @@ func (s *Stream) read(ctx context.Context, opt wal.TransformLogSubscriptionOptio
 		// TODO(#55573): Retention must prevent GC of Deletes still required by
 		// query bases, including reload and recovery. Fast-forward and SyncUp
 		// cannot repair premature deletion or prove the skipped history was empty.
-		after = max(batch.CoveredThrough, min(batch.FastForwardTimeTick, through))
-		if after >= through || after >= batch.ReadableThrough {
+		coveredThrough := batch.CoveredThrough
+		if capTick > 0 && coveredThrough > capTick {
+			coveredThrough = capTick
+		}
+		after = max(coveredThrough, min(batch.FastForwardTimeTick, effectiveThrough))
+		if capTick > 0 && after > capTick {
+			after = capTick
+		}
+		readableThrough := batch.ReadableThrough
+		if capTick > 0 && readableThrough > capTick {
+			readableThrough = capTick
+		}
+		if after >= through || after >= readableThrough {
 			if opt.EndTimeTick == 0 || after >= through {
 				opt.Handler.Handle(wal.TransformLogStreamEvent{SubscriptionID: opt.SubscriptionID, VChannel: opt.VChannel, SyncUp: &wal.TransformLogSyncUp{TimeTick: after}})
 			}
 			if after >= through {
 				return nil
+			}
+			if capTick > 0 && after >= capTick {
+				<-ctx.Done()
+				return ctx.Err()
 			}
 			changed := batch.Changed
 			if scopedNotifications {

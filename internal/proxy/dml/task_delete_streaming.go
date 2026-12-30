@@ -35,7 +35,8 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
 	rows := &splitWriteRows{}
-	routeRetry := newSplitRouteRetry(dt.routeUpdateTS)
+	routeRetry := newSplitRouteRetry(splitWriteOpDelete, dt.routeUpdateTS)
+	defer routeRetry.finish()
 	var maxTS uint64
 	var committedRows int64
 	committedAny := false

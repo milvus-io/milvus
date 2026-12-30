@@ -9,10 +9,50 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+type loadedBinlogAccount struct {
+	refs atomic.Int32
+	size int64
+	mgr  SegmentManager
+}
+
+func newLoadedBinlogAccount(mgr SegmentManager, size int64) *loadedBinlogAccount {
+	acc := &loadedBinlogAccount{size: size, mgr: mgr}
+	acc.refs.Store(1)
+	if mgr != nil {
+		mgr.AddLoadedBinlogSize(size)
+	}
+	return acc
+}
+
+func (a *loadedBinlogAccount) retain() *loadedBinlogAccount {
+	if a == nil {
+		return nil
+	}
+	for {
+		cur := a.refs.Load()
+		if cur <= 0 {
+			return nil
+		}
+		if a.refs.CompareAndSwap(cur, cur+1) {
+			return a
+		}
+	}
+}
+
+func (a *loadedBinlogAccount) release() {
+	if a == nil {
+		return
+	}
+	if a.refs.Add(-1) == 0 && a.size > 0 && a.mgr != nil {
+		a.mgr.SubLoadedBinlogSize(a.size)
+	}
+}
 
 // ReadState owns one immutable set of sealed columns/indexes and shares the
 // physical segment's continuously applied deletes. A view owns the initial
@@ -152,4 +192,39 @@ func (s *LocalSegment) AdoptReadState(state ReadState) error {
 		return merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 	}
 	return segcore.AdoptSealedReadState(s.csegment, read.native)
+}
+
+// LoadReadState initializes a newly constructed sealed segment from a compatible
+// segment in another vchannel. Native columns and indexes stay shared. The new
+// segment starts with its own empty delete record for delta and stream replay.
+func (s *LocalSegment) LoadReadState(state ReadState) error {
+	guard, err := s.StartLoadData()
+	if err != nil {
+		return err
+	}
+	read := state.(*sealedReadState)
+	err = segcore.AdoptSealedReadState(s.csegment, read.native)
+	if err == nil {
+		for _, indexInfo := range s.LoadInfo().GetIndexInfos() {
+			s.fieldIndexes.Insert(indexInfo.GetIndexID(), &IndexedFieldInfo{
+				FieldBinlog: &datapb.FieldBinlog{
+					FieldID: indexInfo.GetFieldID(),
+				},
+				IndexInfo: indexInfo,
+				IsLoaded:  true,
+			})
+		}
+		s.relatedDataSize.Store(calculateSegmentLogSize(s.LoadInfo()))
+		if read.parent != nil && read.parent.binlogAccount != nil {
+			if retained := read.parent.binlogAccount.retain(); retained != nil {
+				s.binlogAccount = retained
+				s.binlogSize.Store(retained.size)
+			}
+		}
+		if s.binlogAccount == nil {
+			recordLoadedSegmentSize(s)
+		}
+	}
+	guard.Done(err)
+	return err
 }

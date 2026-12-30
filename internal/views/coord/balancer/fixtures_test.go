@@ -25,7 +25,7 @@ func publishTestNodes(c *balancercache.Cache, nodes ...*NodeInfo) {
 func publishTestData(c *balancercache.Cache, collection int64, version qviews.DataVersion, segments map[int64]*SegmentDataView, shards ...*viewpb.DataViewOfShard) {
 	data := &CollectionDataView{CollectionID: collection, DataVersion: version}
 	for _, shard := range shards {
-		native := &ShardDataView{VChannel: shard.GetVchannel()}
+		native := &ShardDataView{VChannel: shard.GetVchannel(), SplitSource: shard.GetSplitSource()}
 		for _, partition := range shard.GetPartitions() {
 			part := &PartitionDataView{PartitionID: partition.GetPartitionId()}
 			for _, id := range partition.GetSegmentIds() {

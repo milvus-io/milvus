@@ -19,14 +19,23 @@ package dml
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+const (
+	splitWriteOpInsert = metrics.InsertLabel
+	splitWriteOpUpsert = metrics.UpsertLabel
+	splitWriteOpDelete = metrics.DeleteLabel
 )
 
 // A WAL append commits all messages for one physical vchannel together.
@@ -209,15 +218,30 @@ func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) 
 }
 
 type splitRouteRetry struct {
-	inner metacache.SplitRefusalRetry
+	op           string
+	inner        metacache.SplitRefusalRetry
+	firstRefusal time.Time
 }
 
-func newSplitRouteRetry(knownUpdateTS uint64) splitRouteRetry {
-	return splitRouteRetry{inner: metacache.NewSplitRefusalRetry(knownUpdateTS)}
+func newSplitRouteRetry(op string, knownUpdateTS uint64) splitRouteRetry {
+	return splitRouteRetry{op: op, inner: metacache.NewSplitRefusalRetry(knownUpdateTS)}
 }
 
 func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID int64) (*collectionInfo, error) {
+	if r.firstRefusal.IsZero() {
+		r.firstRefusal = time.Now()
+	}
+	metrics.ProxyShardSplitWriteRetryTotal.WithLabelValues(paramtable.GetStringNodeID(), r.op).Inc()
 	return r.inner.RefreshCollection(ctx, cache, "", collectionID)
+}
+
+func (r *splitRouteRetry) finish() {
+	if r.firstRefusal.IsZero() {
+		return
+	}
+	elapsed := float64(time.Since(r.firstRefusal).Microseconds()) / 1000.0
+	metrics.ProxyShardSplitWriteUnavailableLatency.WithLabelValues(paramtable.GetStringNodeID(), r.op).Observe(elapsed)
+	r.firstRefusal = time.Time{}
 }
 
 func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int, knownTS uint64) (*collectionInfo, error) {

@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
@@ -74,7 +75,13 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 	return snap
 }
 
-func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) (bool, error) {
+func (q *ReplicaQueries) tryCaptureFromWriterWithMode(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, install func(walview.VChannelWALView)) (bool, error) {
+	// While a split target still anchors a parent SplitSource, growing/metadata
+	// capture must merge parent segments and parent TransformLog ranges via the
+	// catalog path instead of reading only the local writer.
+	if meta.GetSplitSource() != nil && scope != captureSchema {
+		return false, nil
+	}
 	cursor, floor, err := q.buffer.Pin(false)
 	if err != nil {
 		return true, err
@@ -122,8 +129,11 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 			seg.Data.InsertMessages = append(pending, seg.Data.InsertMessages...)
 		}
 	}
+	if scope != captureSchema && !startFollower && q.channelHadSplitHistoryLocked(meta.Vchannel) {
+		view.BaseSplitSourceTimeTick = math.MaxUint64 - 1
+	}
 	view.TransformLogStream = stream
-	return true, q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return true, q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, 0, nil, install)
 }
 
 func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) (bool, error) {
@@ -166,7 +176,12 @@ func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc st
 		if seal.SealedAtDataVersion.StreamingVersion <= after {
 			continue
 		}
-		event := &walview.SegmentSealedEvent{SegmentID: seal.SegmentID, VChannel: vc, SealedAtDataVersion: seal.SealedAtDataVersion}
+		event := &walview.SegmentSealedEvent{
+			SegmentID:           seal.SegmentID,
+			VChannel:            vc,
+			SealedAtDataVersion: seal.SealedAtDataVersion,
+			FlushTimeTick:       seal.FlushTimeTick,
+		}
 		if !enqueue(walview.VChannelResourceEvent{SegmentSealed: event}) {
 			return true, context.Canceled
 		}

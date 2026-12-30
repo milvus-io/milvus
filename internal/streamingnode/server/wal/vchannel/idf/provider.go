@@ -2,6 +2,7 @@ package idf
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -116,7 +117,12 @@ type Runtime struct {
 	minRequiredStreamingVersion int64
 	sealCoverageKnown           bool
 	appliedSealedVersion        int64
+	splitSealCoverageKnown      bool
+	appliedSplitSealedVersion   qviews.DataVersion
 	view                        walview.VChannelWALView
+	hasSplitSourceDrained       bool
+	splitSourceDrainedVersion   qviews.DataVersion
+	splitSourceGrowingTimeTick  uint64
 	closed                      bool
 }
 
@@ -145,6 +151,11 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	r.minRequiredStreamingVersion = view.RequiredStreamingVersion
 	r.sealCoverageKnown = view.SyncShardAssignments != nil
 	r.appliedSealedVersion = view.RequiredStreamingVersion
+	r.splitSealCoverageKnown = false
+	r.appliedSplitSealedVersion = qviews.DataVersion{}
+	r.hasSplitSourceDrained = false
+	r.splitSourceDrainedVersion = qviews.DataVersion{}
+	r.splitSourceGrowingTimeTick = view.BaseSplitSourceTimeTick
 	r.fields = make(map[fieldKey]*fieldResource)
 	r.bindings = make(map[bindingKey]*resolvedBinding)
 	return nil
@@ -171,23 +182,24 @@ func (r *Runtime) resolveProvider(ctx context.Context) (*Provider, error) {
 	}, nil
 }
 
-func (p *Provider) buildOracle(
+func (p *Provider) buildOracleWithSplitState(
 	ctx context.Context,
 	walView walview.VChannelWALView,
 	lazyLoadSealedStats bool,
+	splitState oracleInitialSplitState,
 ) (*oracleRuntime, error) {
 	if p.client == nil {
 		return nil, merr.WrapErrServiceInternalMsg("querycoord client is nil")
 	}
 
 	if lazyLoadSealedStats {
-		return newOracleRuntime(ctx, p, walView, nil, true)
+		return newOracleRuntimeWithSplitState(ctx, p, walView, nil, true, splitState)
 	}
 	resources, err := p.getSealedBM25Resources(ctx, walView.CollectionID, walView.VChannel, walView.SegmentSnapshot.DataVersion, walView.PartitionIDs, walView.LoadInfoVersion)
 	if err != nil {
 		return nil, err
 	}
-	return newOracleRuntime(ctx, p, walView, resources, false)
+	return newOracleRuntimeWithSplitState(ctx, p, walView, resources, false, splitState)
 }
 
 func loadFieldIDs(fields []*viewpb.LoadFieldConfig) []int64 {
@@ -257,6 +269,32 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	if covered := event.SealedVersionCovered; covered != nil {
 		r.sealCoverageKnown = true
 		r.appliedSealedVersion = max(r.appliedSealedVersion, covered.StreamingVersion)
+	}
+	if sc := event.SplitSourceCovered; sc != nil {
+		if !r.splitSealCoverageKnown || sc.DataVersion.GT(r.appliedSplitSealedVersion) {
+			r.splitSealCoverageKnown = true
+			r.appliedSplitSealedVersion = sc.DataVersion
+		}
+	}
+	if event.SplitSourceDrained != nil {
+		drainedAt := event.SplitSourceDrained.DataVersion
+		if !r.hasSplitSourceDrained || r.splitSourceDrainedVersion.GT(drainedAt) {
+			r.hasSplitSourceDrained = true
+			r.splitSourceDrainedVersion = drainedAt
+		}
+		if math.MaxUint64-1 > r.splitSourceGrowingTimeTick {
+			r.splitSourceGrowingTimeTick = math.MaxUint64 - 1
+		}
+	} else if event.FromSplitSource {
+		var tick uint64
+		if event.Message != nil {
+			tick = event.Message.TimeTick()
+		} else if event.QueryBarrier != nil {
+			tick = event.QueryBarrier.TimeTick
+		}
+		if tick > r.splitSourceGrowingTimeTick {
+			r.splitSourceGrowingTimeTick = tick
+		}
 	}
 	if stage := r.refresh; stage != nil && stage.err == nil && stage.includes(event) {
 		stage.pending = append(stage.pending, event)

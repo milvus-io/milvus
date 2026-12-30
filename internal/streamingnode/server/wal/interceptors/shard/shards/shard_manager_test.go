@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -200,7 +201,7 @@ func TestShardManager(t *testing.T) {
 		WithTimeTick(600).
 		WithLastConfirmedUseMessageID().
 		IntoImmutableMessage(rmq.NewRmqID(3))
-	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating = make(chan struct{})
+	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating[""] = make(chan struct{})
 	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
 	assert.NoError(t, err)
 	select {
@@ -277,7 +278,7 @@ func TestShardManager(t *testing.T) {
 	assert.False(t, m.partitionManagers[PartitionUniqueKey{CollectionID: 4, PartitionID: 5}].GetSegmentManager(1013).IsFlushed())
 
 	// Surviving partitions can accept later Inserts through a new segment.
-	surviving.onAllocating = make(chan struct{})
+	surviving.onAllocating[""] = make(chan struct{})
 	m.CreateSegment(message.MustAsImmutableCreateSegmentMessageV2(
 		message.NewCreateSegmentMessageBuilderV2().
 			WithVChannel("v1").
@@ -1085,4 +1086,115 @@ func TestCollectionInfoSchemaVersion(t *testing.T) {
 		Schema: &schemapb.CollectionSchema{Name: "x", Version: 3},
 	}
 	assert.Equal(t, int32(3), ci.SchemaVersion())
+}
+
+func TestDropCollectionSplitStateTransition(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+
+	buildDrop := func(vc string, collID int64) message.ImmutableDropCollectionMessageV1 {
+		raw := message.NewDropCollectionMessageBuilderV1().
+			WithVChannel(vc).
+			WithHeader(&message.DropCollectionMessageHeader{CollectionId: collID}).
+			WithBody(&message.DropCollectionRequest{}).
+			MustBuildMutable().
+			WithTimeTick(200).
+			WithLastConfirmedUseMessageID().
+			IntoImmutableMessage(rmq.NewRmqID(20))
+		return message.MustAsImmutableDropCollectionMessageV1(raw)
+	}
+
+	newMgr := func(t *testing.T, vc string, collID int64, st splitstate.State) *shardManagerImpl {
+		t.Helper()
+		w := mock_wal.NewMockWAL(t)
+		w.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		f := syncutil.NewFuture[wal.WAL]()
+		f.Set(w)
+		mgr := RecoverShardManager(&ShardManagerRecoverParam{
+			ChannelInfo: types.PChannelInfo{Name: "p0", Term: 1},
+			WAL:         f,
+			InitialRecoverSnapshot: &recovery.RecoverySnapshot{
+				Checkpoint: &recovery.WALCheckpoint{TimeTick: 100},
+				WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
+					VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+						vc: {
+							VChannel:     vc,
+							CollectionID: collID,
+							PartitionIDs: []int64{20},
+							State:        st.VChannelState,
+							Split:        st.Split,
+						},
+					},
+					GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{},
+				},
+			},
+			TxnManager: &mockedTxnManager{},
+		}).(*shardManagerImpl)
+		t.Cleanup(mgr.Close)
+		return mgr
+	}
+
+	t.Run("switched_source_transitions_to_splitted", func(t *testing.T) {
+		split := &streamingpb.VChannelSplitState{
+			SplitTaskId:     55,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  150,
+		}
+		mgr := newMgr(t, src, 10, splitstate.State{
+			VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+			Split:         split,
+		})
+		mgr.DropCollection(buildDrop(src, 10))
+		got := mgr.SplitState(src)
+		assert.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, got.VChannelState)
+		assert.True(t, proto.Equal(split, got.Split))
+	})
+
+	t.Run("unswitched_source_deletes_split_entry", func(t *testing.T) {
+		mgr := newMgr(t, src, 10, splitstate.State{
+			VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:     55,
+				SourceVchannel:  src,
+				TargetVchannels: []string{t1, t2},
+			},
+		})
+		mgr.DropCollection(buildDrop(src, 10))
+		assert.Empty(t, mgr.SplitState(src))
+	})
+
+	t.Run("preparing_and_switched_targets_delete_split_entry", func(t *testing.T) {
+		for _, tc := range []splitstate.State{
+			{
+				VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+				Split: &streamingpb.VChannelSplitState{
+					SplitTaskId:     55,
+					SourceVchannel:  src,
+					TargetVchannels: []string{t1, t2},
+				},
+			},
+			{
+				VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+				Split: &streamingpb.VChannelSplitState{
+					SplitTaskId:     55,
+					SourceVchannel:  src,
+					TargetVchannels: []string{t1, t2},
+					SwitchTimeTick:  150,
+				},
+			},
+		} {
+			t.Run(tc.VChannelState.String(), func(t *testing.T) {
+				mgr := newMgr(t, t1, 10, tc)
+				mgr.DropCollection(buildDrop(t1, 10))
+				assert.Empty(t, mgr.SplitState(t1))
+			})
+		}
+	})
 }

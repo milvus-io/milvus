@@ -2,6 +2,7 @@ package growingruntime
 
 import (
 	"context"
+	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -33,12 +34,30 @@ func (r *Runtime) addSegment(segment *growingSegment) bool {
 }
 
 func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
+	if ps, ok := r.pendingSeals[segment.id()]; ok {
+		delete(r.pendingSeals, segment.id())
+		if ps.fromSplitSource {
+			segment.markFromSplitSource()
+		}
+		segment.markFlushed(ps.flushTimeTick)
+		segment.markSealed(ps.sealedAt)
+	}
+	if segment.isFromSplitSource() {
+		r.hasSplitSource.Store(true)
+		if r.hasSplitSourceDrained {
+			segment.markSplitSourceDrained(r.splitSourceDrainedVersion)
+		}
+	}
 	r.segments[segment.id()] = segment
 	r.segmentIDs = append(r.segmentIDs, segment.id())
 	if r.hasTruncateDataVersion {
 		// An attached marker may already be releasable or still waiting for
 		// replay. Either one needs collection on the next growing advance.
-		ready, pending := segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending := segment.releaseAt(r.truncateDataVersion, frontier)
 		if ready || pending {
 			r.hasPendingRelease.Store(true)
 		}
@@ -57,15 +76,37 @@ func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growin
 	if segment := r.segments[segmentID]; segment != nil {
 		return segment
 	}
-	// Seal notifications identify an existing segment without a partition ID.
-	// Only new allocations need to validate the message's partition scope.
+	// Only new allocations validate the message's partition scope; early seal
+	// notifications are buffered in pendingSeals until CreateSegment arrives.
 	if !r.partitionLoaded(partitionID) {
 		return nil
 	}
 	segment := newGrowingSegment(r.collection, segmentID, partitionID)
 	segment.encodingSchema = r.writeSchema
+	if ps, ok := r.pendingSeals[segmentID]; ok {
+		delete(r.pendingSeals, segmentID)
+		if ps.fromSplitSource {
+			segment.markFromSplitSource()
+			r.hasSplitSource.Store(true)
+			if r.hasSplitSourceDrained {
+				segment.markSplitSourceDrained(r.splitSourceDrainedVersion)
+			}
+		}
+		segment.markFlushed(ps.flushTimeTick)
+		segment.markSealed(ps.sealedAt)
+	}
 	r.segments[segmentID] = segment
 	r.segmentIDs = append(r.segmentIDs, segmentID)
+	if r.hasTruncateDataVersion {
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending := segment.releaseAt(r.truncateDataVersion, frontier)
+		if ready || pending {
+			r.hasPendingRelease.Store(true)
+		}
+	}
 	return segment
 }
 
@@ -83,6 +124,10 @@ func (r *Runtime) segmentsSnapshot() []*growingSegment {
 }
 
 func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMessage, applyGrowing, applyTransform bool) error {
+	return r.dispatchMessageWithSource(ctx, msg, applyGrowing, applyTransform, false)
+}
+
+func (r *Runtime) dispatchMessageWithSource(ctx context.Context, msg message.ImmutableMessage, applyGrowing, applyTransform, fromSplitSource bool) error {
 	if r == nil || msg == nil {
 		return nil
 	}
@@ -116,15 +161,18 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 		if segment == nil {
 			return nil
 		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
+		}
 		return segment.ensureCSegment(msg.TimeTick())
 	case message.MessageTypeInsert:
 		if !applyGrowing {
 			return nil
 		}
-		return r.applyInsertMessage(ctx, msg)
+		return r.applyInsertMessageWithSource(ctx, msg, fromSplitSource)
 	case message.MessageTypeUpsert, message.MessageTypeTxn:
 		if applyGrowing {
-			if err := r.applyInsertMessage(ctx, msg); err != nil {
+			if err := r.applyInsertMessageWithSource(ctx, msg, fromSplitSource); err != nil {
 				return err
 			}
 		}
@@ -146,6 +194,9 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 		if segment == nil {
 			return nil
 		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
+		}
 		segment.markFlushed(msg.TimeTick())
 		return nil
 	default:
@@ -155,7 +206,7 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 
 func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmentAssignment) bool {
 	if assignment == nil || assignment.GetSegmentAssignment() == nil {
-		// Preserve the nil-assignment error check inside applyInsertMessage.
+		// Preserve the nil-assignment error check inside applyInsertMessageWithSource.
 		return true
 	}
 	segmentID := assignment.GetSegmentAssignment().GetSegmentId()
@@ -170,7 +221,7 @@ func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmen
 	return r.segments[segmentID] != nil || r.partitionLoaded(assignment.GetPartitionId())
 }
 
-func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
+func (r *Runtime) applyInsertMessageWithSource(ctx context.Context, raw message.ImmutableMessage, fromSplitSource bool) error {
 	return walview.ForEachInsertMessageMatching(ctx, raw, r.matchesInsertAssignment, func(insert walview.SegmentInsertMessage) error {
 		assignment := insert.Assignment
 		if assignment == nil || assignment.GetSegmentAssignment() == nil {
@@ -180,6 +231,9 @@ func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableM
 		segment := r.getOrCreateSegment(segmentID, assignment.GetPartitionId())
 		if segment == nil {
 			return nil
+		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
 		}
 		return segment.applyInsert(ctx, insert)
 	})
@@ -247,12 +301,59 @@ func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, pri
 	return nil
 }
 
-func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion) {
-	segment := r.getOrCreateSegment(segmentID, 0)
-	if segment == nil {
+func (r *Runtime) markSegmentSealedWithMeta(segmentID int64, sealedAt qviews.DataVersion, flushTimeTick uint64, fromSplitSource bool) {
+	if r == nil || segmentID == 0 {
 		return
 	}
-	segment.markFlushed(0)
+	if fromSplitSource {
+		r.hasSplitSource.Store(true)
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	segment := r.segments[segmentID]
+	if segment == nil {
+		// Buffer early seal notifications by segmentID instead of fabricating a
+		// placeholder segment with partitionID 0 (which fails partitionLoaded(0)
+		// when partition-scoped loads are active).
+		if r.hasTruncateDataVersion && !sealedAt.GT(r.truncateDataVersion) &&
+			r.pendingSealsPrunableLocked(r.growingWatermark.Current(), r.splitSourceGrowingTimeTick.Load()) {
+			delete(r.pendingSeals, segmentID)
+			r.mu.Unlock()
+			return
+		}
+		if r.pendingSeals == nil {
+			r.pendingSeals = make(map[int64]pendingSeal)
+		}
+		entry, ok := r.pendingSeals[segmentID]
+		if !ok {
+			entry = pendingSeal{sealedAt: sealedAt, flushTimeTick: flushTimeTick, fromSplitSource: fromSplitSource}
+		} else {
+			if entry.sealedAt.GT(sealedAt) {
+				entry.sealedAt = sealedAt
+			}
+			if flushTimeTick > entry.flushTimeTick {
+				entry.flushTimeTick = flushTimeTick
+			}
+			if fromSplitSource {
+				entry.fromSplitSource = true
+			}
+		}
+		r.pendingSeals[segmentID] = entry
+		if r.hasTruncateDataVersion && !entry.sealedAt.GT(r.truncateDataVersion) {
+			r.hasPendingRelease.Store(true)
+		}
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	if fromSplitSource {
+		segment.markFromSplitSource()
+	}
+	segment.markFlushed(flushTimeTick)
 	segment.markSealed(sealedAt)
 
 	r.mu.Lock()
@@ -261,7 +362,11 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 		// Register interest before sampling the watermark, as in Truncate.
 		wasPending := r.hasPendingRelease.Swap(true)
 		var pending bool
-		ready, pending = segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending = segment.releaseAt(r.truncateDataVersion, frontier)
 		r.hasPendingRelease.Store(wasPending || pending)
 		if ready {
 			r.removeSegmentMetadataLocked(segmentID)
@@ -269,6 +374,37 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 	}
 	r.mu.Unlock()
 	if ready {
+		segment.release()
+	}
+}
+
+func (r *Runtime) markSplitSourceDrained(drainedAt qviews.DataVersion) {
+	if r == nil {
+		return
+	}
+	r.hasSplitSource.Store(true)
+	advanceAtomicMax(&r.splitSourceTransformTimeTick, math.MaxUint64-1)
+	advanceAtomicMax(&r.splitSourceGrowingTimeTick, math.MaxUint64-1)
+	r.splitSourceGrowingWatermark.Advance(math.MaxUint64 - 1)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if !r.hasSplitSourceDrained || r.splitSourceDrainedVersion.GT(drainedAt) {
+		r.splitSourceDrainedVersion = drainedAt
+		r.hasSplitSourceDrained = true
+	}
+	effective := r.splitSourceDrainedVersion
+	for _, segment := range r.segments {
+		if segment.isFromSplitSource() {
+			segment.markSplitSourceDrained(effective)
+		}
+	}
+	segmentsToRelease := r.collectSegmentsToReleaseLocked()
+	r.mu.Unlock()
+	for _, segment := range segmentsToRelease {
 		segment.release()
 	}
 }

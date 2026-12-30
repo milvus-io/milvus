@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -316,7 +317,7 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs) error {
 	schema := typeutil.AppendSystemFields(t.GetSchema())
 	src := NewRowBatch(schema, data)
-	return RouteHashRows(schema, t.GetVchannels(), t.GetPartitionIDs(), data, nil, func(c, p int, rows []int) error {
+	return RouteHashRowsWithRouting(schema, t.GetVchannels(), t.GetPartitionIDs(), data, t.req.GetShardRouting(), nil, func(c, p int, rows []int) error {
 		for len(rows) > 0 {
 			if err := outputs.ctx.Err(); err != nil {
 				return err
@@ -355,5 +356,9 @@ func (t *ImportTask) insertTask(segment *datapb.ImportRequestSegment, batch stor
 		bm25Stats[id] = stats
 	}
 	pack.WithBM25Stats(bm25Stats)
-	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	route, err := routing.ImportSegmentRoute(t.req.GetShardRouting(), segment.GetVchannel())
+	if err != nil {
+		return nil, err
+	}
+	return NewSyncTaskForChannel(t.allocator, t.metaCaches, segment, route.PhysicalWriteVChannel, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

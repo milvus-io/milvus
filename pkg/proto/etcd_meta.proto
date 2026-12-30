@@ -95,15 +95,6 @@ message CollectionShardInfo {
   repeated uint32 residues = 3;
 }
 
-// Only routing fields belong in the image. Other collection properties can change
-// while a split is running. The three shard arrays are parallel in channel order.
-message ShardRoutingImage {
-  uint32 shard_modulus = 1;
-  repeated string virtual_channel_names = 2;
-  repeated string physical_channel_names = 3;
-  repeated CollectionShardInfo shard_infos = 4;
-}
-
 message PartitionInfo {
   int64 partitionID = 1;
   string partitionName = 2;

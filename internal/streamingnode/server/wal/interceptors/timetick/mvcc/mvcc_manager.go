@@ -64,7 +64,6 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	tt := msg.TimeTick()
 	msgType := msg.MessageType()
 	vchannel := msg.VChannel()
-	isTxn := msg.TxnContext() != nil
 
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -76,36 +75,40 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 	}
 
 	// Only the commit makes a transaction visible, including bodies recovered
-	// from before this WAL's opening fence.
-	if isTxn && msgType != message.MessageTypeCommitTxn {
+	// from before this WAL's opening fence. Segment maintenance does not
+	// advance visible write MVCC.
+	switch msgType {
+	case message.MessageTypeTxn, message.MessageTypeCommitTxn:
+	case message.MessageTypeCreateSegment, message.MessageTypeFlush:
 		return
+	default:
+		if msg.TxnContext() != nil {
+			return
+		}
 	}
 	// PChannel/control operations do not change this VChannel's visible data.
 	// Query-plan transform barriers are handled independently by cm.query above.
 	if vchannel == "" || msg.IsPChannelLevel() || funcutil.IsControlChannel(vchannel) {
 		return
 	}
+	prev, live := cm.vchannelMVCCTimestamps[vchannel]
 	switch msgType {
-	case message.MessageTypeCreateSegment, message.MessageTypeFlush:
-		// These storage operations do not change query-visible data and are not
-		// delivered to the delegator. Tracking them would require another tick
-		// to advance tSafe. The query-plan frontier is handled independently above.
-		return
+	case message.MessageTypeSwitchShardSplit:
+		if msg.VChannel() == message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel {
+			return
+		}
 	case message.MessageTypeCreateCollection:
-		cm.vchannelMVCCTimestamps[vchannel] = max(cm.vchannelMVCCTimestamps[vchannel], tt)
-	case message.MessageTypeDropCollection:
-		// The outer VChannel exclusive append lock covers this callback. Earlier
-		// appends have finished publishing their targets, and the shard has stopped
-		// accepting DML. Collection IDs in VChannel names are never reused.
-		cm.retiredTimeTick = max(cm.retiredTimeTick, cm.vchannelMVCCTimestamps[vchannel], tt)
+	case message.MessageTypeDropCollection, message.MessageTypeRetireSplitSource:
+		cm.retiredTimeTick = max(cm.retiredTimeTick, prev, tt)
 		delete(cm.vchannelMVCCTimestamps, vchannel)
+		return
 	default:
-		// Only recovery and CreateCollection register a live shard. In particular,
-		// late internal/control messages after Drop must not resurrect its entry.
-		if previous, live := cm.vchannelMVCCTimestamps[vchannel]; live {
-			cm.vchannelMVCCTimestamps[vchannel] = max(previous, tt)
+		// Late internal messages cannot resurrect a dropped shard.
+		if !live {
+			return
 		}
 	}
+	cm.vchannelMVCCTimestamps[vchannel] = max(prev, tt)
 }
 
 // VChannelMVCC is a mvcc of one vchannel

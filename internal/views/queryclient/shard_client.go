@@ -484,6 +484,9 @@ func (s *shardViewQueryClient) SearchStreams(
 			}
 			next, cancels, nextPlan, err := open(ctx, nil)
 			if err != nil {
+				if errors.Is(err, errReadTopologyChanged) {
+					return nil, nil, nil, viewerror.NewViewInvalidated("read topology changed during streaming search")
+				}
 				return nil, nil, nil, err
 			}
 			return next[0], cancels[0], nextPlan, nil
@@ -688,7 +691,14 @@ func (s *shardViewQueryClient) QueryStream(
 			if err := retry.prepareStreamRetry(err); err != nil {
 				return nil, nil, nil, err
 			}
-			return open(ctx, nil)
+			next, nextCancel, nextPlan, err := open(ctx, nil)
+			if err != nil {
+				if errors.Is(err, errReadTopologyChanged) {
+					return nil, nil, nil, viewerror.NewViewInvalidated("read topology changed during streaming query")
+				}
+				return nil, nil, nil, err
+			}
+			return next, nextCancel, nextPlan, nil
 		},
 	}, plan, nil
 }
@@ -1209,6 +1219,18 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 	}
 	var source *types.PChannelInfoAssigned
 	resp, err := s.queryPlanClient.GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &source), targetShardID, planReq)
+	if err != nil {
+		viewErr := viewerror.AsViewError(err)
+		if viewErr.IsSplitReadFenced() {
+			if changed := waitReadTopologyChange(ctx); changed != nil {
+				return nil, nil, changed
+			}
+		} else if viewErr.IsViewInvalidated() || viewErr.IsViewNotFound() {
+			if changed := refreshReadTopology(ctx); changed != nil {
+				return nil, nil, changed
+			}
+		}
+	}
 	return resp, source, err
 }
 

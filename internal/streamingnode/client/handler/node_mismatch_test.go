@@ -312,3 +312,7 @@ type retryShardResolver struct{ vchannel string }
 func (r *retryShardResolver) ResolveVChannels(context.Context, int64) ([]string, error) {
 	return []string{r.vchannel}, nil
 }
+
+func (r *retryShardResolver) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return r.ResolveVChannels(ctx, collectionID)
+}

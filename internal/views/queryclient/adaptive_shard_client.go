@@ -145,127 +145,151 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
-		launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
-			tried[candidate] = false
-			attempts++
-			var observation *replicaObservation
-			if cfg.LatencyWeighted && multiReplica {
-				observation = s.selection.begin(key, candidate.ReplicaID, cfg)
-			}
-			params := newAttempt(observation)
-			params.tryClaimExtra = tryClaimExtra
-			knownDead := maps.Clone(deadNodes)
-			attemptStarted := time.Now()
-			go func() {
-				branch, blocked := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
-				err := branch.err
-				var failure *workNodeFailure
-				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
-				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
-				results <- adaptiveReplicaResult{candidate: candidate, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
-			}()
-			return observation
-		}
-		primaryObservation := launch(primary, retryRound)
-		pending := 1
-		var terminalErr error
-		roundRefused := false
-		hedgeSent := false
-		var hedgeTimer *time.Timer
-		var hedgeReady <-chan time.Time
-		if cfg.HedgeEnabled && !extraUsed.Load() && route.hasAlternative(primary.ReplicaID, tried) {
-			hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
-			hedgeReady = hedgeTimer.C
-		}
-		stopTimer := func() {
-			if hedgeTimer != nil {
-				hedgeTimer.Stop()
-			}
-		}
-		recordCompleted := func(latency time.Duration, success, hedgeWon bool) {
-			if multiReplica || hedgeSent {
-				s.selection.completed(key, latency, success, hedgeSent, hedgeWon)
-			}
-		}
-		for pending > 0 {
-			select {
-			case <-ctx.Done():
-				stopTimer()
-				recordCompleted(time.Since(started), false, false)
-				return nil, ctx.Err()
-			case <-hedgeReady:
-				hedgeReady = nil
-				if extraUsed.Load() {
-					continue
+		plan, done, roundRefused, roundOverloadErr, err := func() (*ShardPlan, bool, bool, error, error) {
+			roundCtx, cancelRound := context.WithCancel(ctx)
+			var liveAttempts atomic.Int32
+			liveAttempts.Store(1)
+			releaseRound := func() {
+				if liveAttempts.Add(-1) == 0 {
+					cancelRound()
 				}
-				if !s.selection.allowHedge(key) {
-					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_low_win_rate").Inc()
-					continue
+			}
+			defer releaseRound()
+			launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
+				tried[candidate] = false
+				attempts++
+				var observation *replicaObservation
+				if cfg.LatencyWeighted && multiReplica {
+					observation = s.selection.begin(key, candidate.ReplicaID, cfg)
 				}
-				if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
-					if !tryClaimExtra() {
+				params := newAttempt(observation)
+				params.tryClaimExtra = tryClaimExtra
+				knownDead := maps.Clone(deadNodes)
+				attemptStarted := time.Now()
+				liveAttempts.Add(1)
+				go func() {
+					defer releaseRound()
+					branch, blocked := s.executeReplica(roundCtx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
+					err := branch.err
+					var failure *workNodeFailure
+					qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
+					observation.finish(roundCtx, err, qnFailure, err == nil && !blocked)
+					results <- adaptiveReplicaResult{candidate: candidate, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
+				}()
+				return observation
+			}
+			primaryObservation := launch(primary, retryRound)
+			pending := 1
+			var terminalErr error
+			roundRefused := false
+			var roundOverloadErr error
+			hedgeSent := false
+			var hedgeTimer *time.Timer
+			var hedgeReady <-chan time.Time
+			if cfg.HedgeEnabled && !extraUsed.Load() && route.hasAlternative(primary.ReplicaID, tried) {
+				hedgeTimer = time.NewTimer(s.selection.hedgeDelay(key, cfg))
+				hedgeReady = hedgeTimer.C
+			}
+			stopTimer := func() {
+				if hedgeTimer != nil {
+					hedgeTimer.Stop()
+				}
+			}
+			defer stopTimer()
+			recordCompleted := func(latency time.Duration, success, hedgeWon bool) {
+				if multiReplica || hedgeSent {
+					s.selection.completed(key, latency, success, hedgeSent, hedgeWon)
+				}
+			}
+			for pending > 0 {
+				select {
+				case <-ctx.Done():
+					recordCompleted(time.Since(started), false, false)
+					return nil, true, false, nil, ctx.Err()
+				case <-hedgeReady:
+					hedgeReady = nil
+					if extraUsed.Load() {
 						continue
 					}
-					launch(candidate, retryRound)
-					pending++
-					hedgeSent = true
-					retry.overloadExtraUsed = true
-					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "sent").Inc()
-				} else {
-					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica").Inc()
-				}
-			case result := <-results:
-				pending--
-				if result.blocked {
-					plannedMaximum := qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
-					tried[result.candidate] = tried[result.candidate] || plannedMaximum
-					continue
-				}
-				if result.err == nil {
-					stopTimer()
-					if err := commit(result.branchResult); err != nil {
+					if !s.selection.allowHedge(key) {
+						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_low_win_rate").Inc()
+						continue
+					}
+					if candidate, ok := route.alternative(primary.ReplicaID, tried, choose); ok {
+						if !tryClaimExtra() {
+							continue
+						}
+						launch(candidate, retryRound)
+						pending++
+						hedgeSent = true
+						retry.overloadExtraUsed = true
+						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "sent").Inc()
+					} else {
+						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica").Inc()
+					}
+				case result := <-results:
+					pending--
+					if result.blocked {
+						plannedMaximum := qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
+						tried[result.candidate] = tried[result.candidate] || plannedMaximum
+						continue
+					}
+					if result.err == nil {
+						if err := commit(result.branchResult); err != nil {
+							recordCompleted(time.Since(started), false, false)
+							return nil, true, false, nil, err
+						}
+						hedgeWon := result.candidate.ReplicaID != primary.ReplicaID
+						if hedgeWon {
+							metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "won").Inc()
+							primaryObservation.overtaken(ctx)
+						}
+						recordCompleted(result.latency, true, hedgeWon)
+						return result.plan, true, false, nil, nil
+					}
+					if errors.Is(result.err, errReadTopologyChanged) {
+						cancelRound()
 						recordCompleted(time.Since(started), false, false)
-						return nil, err
+						return nil, true, false, nil, result.err
 					}
-					hedgeWon := result.candidate.ReplicaID != primary.ReplicaID
-					if hedgeWon {
-						metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "won").Inc()
-						primaryObservation.overtaken(ctx)
+					retry.lastErr = result.err
+					if isOverloadErr(result.err) {
+						tried[result.candidate] = true
+						roundOverloadErr = result.err
+						retry.lastReplica = result.candidate.ReplicaID
+						roundRefused = true
+						continue
 					}
-					recordCompleted(result.latency, true, hedgeWon)
-					return result.plan, nil
-				}
-				retry.lastErr = result.err
-				if isOverloadErr(result.err) {
-					tried[result.candidate] = true
-					overloadErr = result.err
-					retry.lastReplica = result.candidate.ReplicaID
-					roundRefused = true
-					continue
-				}
-				if merr.GetErrorType(ToMilvusError(result.err)) == merr.InputError {
-					// Stop retrying, but allow an already dispatched sibling to succeed.
-					terminalErr = result.err
-					continue
-				}
-				if !retryableQueryError(result.err) {
-					// This error prevents another retry round, but an already
-					// dispatched sibling can still succeed. Preserve it even if
-					// the sibling subsequently returns a retryable error.
-					if terminalErr == nil {
+					if merr.GetErrorType(ToMilvusError(result.err)) == merr.InputError {
+						// Stop retrying, but allow an already dispatched sibling to succeed.
 						terminalErr = result.err
+						continue
 					}
-					continue
+					if !retryableQueryError(result.err) {
+						// This error prevents another retry round, but an already
+						// dispatched sibling can still succeed. Preserve it even if
+						// the sibling subsequently returns a retryable error.
+						if terminalErr == nil {
+							terminalErr = result.err
+						}
+						continue
+					}
+					retry.recordBranchFailure(result.candidate, result.branchResult)
 				}
-				retry.recordBranchFailure(result.candidate, result.branchResult)
 			}
+			recordCompleted(time.Since(started), false, false)
+			if terminalErr != nil {
+				return nil, true, false, nil, terminalErr
+			}
+			return nil, false, roundRefused, roundOverloadErr, nil
+		}()
+		if done {
+			return plan, err
 		}
-		stopTimer()
-		recordCompleted(time.Since(started), false, false)
+		if roundOverloadErr != nil {
+			overloadErr = roundOverloadErr
+		}
 		retryRound = true
-		if terminalErr != nil {
-			return nil, terminalErr
-		}
 		if roundRefused {
 			if !retry.overloadExtraUsed {
 				retry.overloadExtraUsed = true

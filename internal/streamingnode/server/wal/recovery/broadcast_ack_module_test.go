@@ -871,3 +871,156 @@ func TestForcePromoteRechecksPredecessorsPoisonedBeforeConsumingAck(t *testing.T
 		})
 	}
 }
+
+func TestSourceSwitchShardSplitRetainsOwnerUntilSourceSwitchPersisted(t *testing.T) {
+	module := newBroadcastAckModule(moduleapi.Runtime{})
+	module.retryDelay = time.Millisecond
+	t.Cleanup(module.Close)
+	var acked atomic.Int32
+	module.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+		acked.Add(1)
+		return nil
+	}
+	var prepared atomic.Int32
+	firstAttempt := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	module.prepareSwitch = func(context.Context, message.ImmutableMessage) error {
+		if prepared.Add(1) == 1 {
+			close(firstAttempt)
+			<-releaseFirst
+			return nodescheduler.ErrDelay
+		}
+		return nil
+	}
+	id := walimplstest.NewTestMessageID(3)
+	copies := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 4}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
+		WithBroadcastID(7).SplitIntoMutableMessage()
+	var sourceCopy message.MutableMessage
+	for _, copy := range copies {
+		if copy.VChannel() == "s" {
+			sourceCopy = copy
+			break
+		}
+	}
+	require.NotNil(t, sourceCopy)
+	raw := sourceCopy.WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	tracked := tracker.Track(raw)
+	residualL0 := tracked.Clone()
+	module.Accept(tracked, nil)
+	<-firstAttempt
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.Zero(t, acked.Load())
+	close(releaseFirst)
+	require.Eventually(t, func() bool { return acked.Load() == 1 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 2, prepared.Load())
+	// ACK succeeds without waiting for residual L0/L1 handle release, while WAL
+	// checkpoint stays pinned until residualL0 finishes.
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	residualL0.Release()
+	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 4 }, time.Second, time.Millisecond)
+}
+
+func TestSourceSwitchShardSplitPoisonedAcceptClearsPayloadAndRaceFree(t *testing.T) {
+	module := newBroadcastAckModule(moduleapi.Runtime{})
+	module.retryDelay = time.Millisecond
+	t.Cleanup(module.Close)
+	var acked atomic.Int32
+	module.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+		acked.Add(1)
+		return nil
+	}
+	module.prepareSwitch = func(context.Context, message.ImmutableMessage) error {
+		return nil
+	}
+
+	buildSourceSwitch := func(tick uint64) message.ImmutableMessage {
+		id := walimplstest.NewTestMessageID(int64(tick))
+		copies := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+			WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: tick}).
+			WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
+			WithBroadcastID(tick).SplitIntoMutableMessage()
+		for _, cp := range copies {
+			if cp.VChannel() == "s" {
+				return cp.WithTimeTick(tick).WithLastConfirmed(id).IntoImmutableMessage(id)
+			}
+		}
+		t.Fatal("source copy not found")
+		return nil
+	}
+
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	// First trigger background dispatch on another vchannel to race with Accept.
+	module.Accept(tracker.Track(ackLaneMessage(t, "other", 1)), nil)
+	require.Eventually(t, func() bool { return acked.Load() == 1 }, time.Second, time.Millisecond)
+
+	poisonedOwner := tracker.Track(buildSourceSwitch(10))
+	clone := poisonedOwner.Clone()
+	clone.PoisonedRelease()
+	module.Accept(poisonedOwner, nil)
+	// A subsequent message on the same shard must stay blocked behind the poisoned entry.
+	module.Accept(tracker.Track(ackLaneMessage(t, "s", 11)), nil)
+	// Another shard continues unhindered.
+	module.Accept(tracker.Track(ackLaneMessage(t, "other2", 12)), nil)
+	require.Eventually(t, func() bool { return acked.Load() == 2 }, time.Second, time.Millisecond)
+
+	module.ackTaskMu.Lock()
+	var foundPoisoned bool
+	for _, task := range module.ackTasks {
+		if task.vchannel == "s" && task.poisoned {
+			foundPoisoned = true
+			require.Nil(t, task.msg, "poisoned source switch task must release message payload")
+		}
+	}
+	module.ackTaskMu.Unlock()
+	require.True(t, foundPoisoned)
+	require.EqualValues(t, 2, acked.Load())
+}
+
+func TestSourceSwitchShardSplitLatePoisonSkipsAck(t *testing.T) {
+	module := newBroadcastAckModule(moduleapi.Runtime{})
+	module.retryDelay = time.Millisecond
+	t.Cleanup(module.Close)
+
+	var acked atomic.Int32
+	module.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+		acked.Add(1)
+		return nil
+	}
+	inPrepare := make(chan struct{})
+	releasePrepare := make(chan struct{})
+	module.prepareSwitch = func(context.Context, message.ImmutableMessage) error {
+		close(inPrepare)
+		<-releasePrepare
+		return nil
+	}
+
+	id := walimplstest.NewTestMessageID(20)
+	copies := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 20}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
+		WithBroadcastID(20).SplitIntoMutableMessage()
+	var srcCopy message.MutableMessage
+	for _, cp := range copies {
+		if cp.VChannel() == "s" {
+			srcCopy = cp
+			break
+		}
+	}
+	require.NotNil(t, srcCopy)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	owner := tracker.Track(srcCopy.WithTimeTick(20).WithLastConfirmed(id).IntoImmutableMessage(id))
+	clone := owner.Clone()
+	module.Accept(owner, nil)
+
+	<-inPrepare
+	clone.PoisonedRelease()
+	close(releasePrepare)
+
+	// Confirm the execute goroutine finishes without calling module.ack.
+	module.Close()
+	require.Zero(t, acked.Load())
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+}

@@ -1177,3 +1177,7 @@ func TestSearchPostExecuteViewRetry(t *testing.T) {
 		})
 	}
 }
+
+func (c *dqlRetryClient) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return c.ResolveVChannels(ctx, collectionID)
+}

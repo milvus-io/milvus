@@ -171,6 +171,13 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 	}
 	minCreateTimeTick := uint64(0)
 	for _, segment := range snapshot.Segments {
+		if segment.FromSplitSource {
+			// Inherited split-source segments carry P_source creation timestamps
+			// and may require every post-switch P_target delete; clamp to 0 here
+			// so drainDeleteReplay starts P_target replay at SplitSwitchTimeTick
+			// (or meta.TransformStartAfterTimetick when newer).
+			return 0
+		}
 		createTimeTick := segment.Assignment.GetStat().GetCreateSegmentTimeTick()
 		if createTimeTick == 0 {
 			// Legacy metadata may not carry a creation timestamp. No later
@@ -213,7 +220,12 @@ func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {
 		return
 	}
 	m.querySealed[id] = true
-	m.observeQueryResourceEvent(context.TODO(), walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: id, VChannel: m.vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion())}})
+	m.observeQueryResourceEvent(context.TODO(), walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+		SegmentID:           id,
+		VChannel:            m.vchannel,
+		SealedAtDataVersion: qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion()),
+		FlushTimeTick:       meta.GetCheckpointTimeTick(),
+	}})
 }
 
 // ObserveQueryBarrier publishes scoped progress behind the ordered WAL prefix.

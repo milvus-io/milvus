@@ -84,12 +84,13 @@ const (
 	SegmentChangeSourceCopySegment
 	SegmentChangeSourceExternalRefresh
 	SegmentChangeSourceCDCReplicated
+	SegmentChangeSourceHashSplit
 )
 
 // PreservesLogicalData reports whether publication only replaces the physical layout.
 func (s SegmentChangeSource) PreservesLogicalData() bool {
 	switch s {
-	case SegmentChangeSourceSortCompaction, SegmentChangeSourceMixCompaction, SegmentChangeSourceClustering, SegmentChangeSourceForceMerge, SegmentChangeSourceStorageVersion:
+	case SegmentChangeSourceSortCompaction, SegmentChangeSourceMixCompaction, SegmentChangeSourceClustering, SegmentChangeSourceForceMerge, SegmentChangeSourceStorageVersion, SegmentChangeSourceHashSplit:
 		return true
 	default:
 		return false
@@ -118,6 +119,8 @@ func (s SegmentChangeSource) String() string {
 		return "ExternalRefresh"
 	case SegmentChangeSourceCDCReplicated:
 		return "CDCReplicated"
+	case SegmentChangeSourceHashSplit:
+		return "HashSplit"
 	default:
 		return fmt.Sprintf("SegmentChangeSource(%d)", int32(s))
 	}

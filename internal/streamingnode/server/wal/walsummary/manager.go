@@ -57,6 +57,7 @@ const DroppedVChannelTimeTick = math.MaxUint64
 type Manager struct {
 	chunkIndex        *chunkIndex
 	dataViewRetention map[string]uint64 // per-VChannel exclusive starts; unknown channels stay at zero
+	splitSwitchCap    map[string]uint64 // per-VChannel split source T_switch ceiling for TransformLog SyncUp
 
 	mu sync.Mutex
 	// Orphan scans require a globally drained reader snapshot. Prefix truncation
@@ -101,6 +102,9 @@ type Manager struct {
 
 // ManagerConfig carries the wiring of one pchannel's summary manager.
 type ManagerConfig struct {
+	// EnsureFutureTransformCursor can request an ordered owner barrier for a
+	// quiet target. Only observation of that barrier can satisfy its subscriber.
+	EnsureFutureTransformCursor func(context.Context, string, uint64) error
 	// FetchDataViewRetention pulls the oldest retained DataView frontier before
 	// each GC round. An unavailable frontier must not authorize retirement.
 	FetchDataViewRetention func(context.Context) (map[string]uint64, error)
@@ -210,6 +214,16 @@ func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessa
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
 	if stage && (idempotency != nil || entry != nil) {
 		m.stageRecordLocked(msg, idempotency, insert, entry)
+	}
+	if msg.MessageType() == message.MessageTypeSwitchShardSplit {
+		if sw, err := message.AsImmutableSwitchShardSplitMessageV2(msg); err == nil && msg.VChannel() == sw.Header().GetSourceVchannel() {
+			if m.splitSwitchCap == nil {
+				m.splitSwitchCap = make(map[string]uint64)
+			}
+			if prev := m.splitSwitchCap[msg.VChannel()]; prev == 0 || msg.TimeTick() < prev {
+				m.splitSwitchCap[msg.VChannel()] = msg.TimeTick()
+			}
+		}
 	}
 	if dispatch {
 		m.advanceReadableLocked(msg.TimeTick())
@@ -823,6 +837,7 @@ func (m *Manager) AdvanceGCTimeTick(vchannel string, timetick uint64) {
 		delete(m.dataViewRetention, vchannel)
 		delete(m.gcFrontiers, vchannel)
 		delete(m.materializedFrontiers, vchannel)
+		delete(m.splitSwitchCap, vchannel)
 		return
 	}
 	m.gcFrontiers[vchannel] = max(m.gcFrontiers[vchannel], timetick)

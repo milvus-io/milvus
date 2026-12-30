@@ -309,3 +309,69 @@ func TestCanceledInitializationLeavesRuntimeUnprepared(t *testing.T) {
 	require.ErrorIs(t, runtime.Initialize(ctx, walview.VChannelWALView{}), context.Canceled)
 	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 10), context.Canceled)
 }
+
+func TestPrepareSplitQueryViewEmitsSealedVersionCoveredAfterSplitSourceSync(t *testing.T) {
+	runtime := NewQueryRuntime(&recordingModule{})
+	defer runtime.Close()
+	require.NoError(t, (*QueryRuntime)(nil).PrepareSplitQueryView(t.Context(), qviews.DataVersion{StreamingVersion: 5}, 2))
+	require.ErrorIs(t, runtime.PrepareSplitQueryView(t.Context(), qviews.DataVersion{StreamingVersion: 5}, 2), context.Canceled)
+
+	var events []walview.VChannelResourceEvent
+	var observe func(*QueryRuntime, context.Context, walview.VChannelResourceEvent) bool
+	locked := false
+	patch := mockey.Mock((*QueryRuntime).ObserveEvent).Origin(&observe).To(func(r *QueryRuntime, ctx context.Context, e walview.VChannelResourceEvent) bool {
+		if e.SealedVersionCovered != nil || e.Barrier != nil {
+			require.True(t, locked)
+		}
+		events = append(events, e)
+		return observe(r, ctx, e)
+	}).Build()
+	defer patch.UnPatch()
+
+	view := testWALView(1, "t1", qviews.DataVersion{StreamingVersion: 5})
+	view.WithResourceEventLock = func(fn func()) {
+		locked = true
+		fn()
+		locked = false
+	}
+	view.SyncSplitSource = func(_ context.Context, target qviews.DataVersion, enqueue func(walview.VChannelResourceEvent) bool) error {
+		if target.StreamingVersion == 99 {
+			return context.DeadlineExceeded
+		}
+		require.True(t, enqueue(walview.VChannelResourceEvent{
+			SegmentSealed: &walview.SegmentSealedEvent{
+				SegmentID:           505,
+				SealedAtDataVersion: target,
+				FromSplitSource:     true,
+			},
+			FromSplitSource: true,
+		}))
+		return nil
+	}
+	view.SyncShardAssignments = func(_ context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
+		if required == 88 {
+			return context.DeadlineExceeded
+		}
+		require.True(t, enqueue(walview.VChannelResourceEvent{
+			SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 600 + required},
+		}))
+		return nil
+	}
+
+	require.NoError(t, runtime.Initialize(t.Context(), view))
+	require.True(t, runtime.HasSplitSource())
+
+	target := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
+	require.NoError(t, runtime.PrepareSplitQueryView(t.Context(), target, 3))
+	require.Len(t, events, 5)
+	require.EqualValues(t, 505, events[0].SegmentSealed.SegmentID)
+	require.True(t, events[0].FromSplitSource)
+	require.NotNil(t, events[1].SplitSourceCovered)
+	require.Equal(t, target, events[1].SplitSourceCovered.DataVersion)
+	require.EqualValues(t, 603, events[2].SegmentSealed.SegmentID)
+	require.EqualValues(t, 3, events[3].SealedVersionCovered.StreamingVersion)
+	require.NotNil(t, events[4].Barrier)
+
+	require.ErrorIs(t, runtime.PrepareSplitQueryView(t.Context(), qviews.DataVersion{StreamingVersion: 99}, 3), context.DeadlineExceeded)
+	require.ErrorIs(t, runtime.PrepareSplitQueryView(t.Context(), target, 88), context.DeadlineExceeded)
+}

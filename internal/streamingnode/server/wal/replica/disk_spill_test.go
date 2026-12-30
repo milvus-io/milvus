@@ -600,6 +600,44 @@ func TestFilteredSpillSkipsCorruption(t *testing.T) {
 	}
 }
 
+func TestClassifyShardSplitControlMessagesAsVChannelDDL(t *testing.T) {
+	splitTypes := []message.MessageType{
+		message.MessageTypePrepareShardSplit,
+		message.MessageTypeSwitchShardSplit,
+		message.MessageTypeRetireSplitSource,
+	}
+	for _, mt := range splitTypes {
+		require.Equal(t, MessageClassVChannelDDL, classifyMessage(typedRecord(1, "v1", mt)), mt.String())
+	}
+
+	// Verify both L1 and L2 filtered windows retain all three shard split DDL records.
+	for _, l1Bytes := range []int64{1 << 20, 0} {
+		buf := NewBuffer(0, WithL1MaxBytes(l1Bytes), WithL2Config(t.TempDir(), 1<<20, 4<<20))
+		flushBatch(
+			buf,
+			typedRecord(10, "v1", message.MessageTypePrepareShardSplit),
+			typedRecord(11, "v1", message.MessageTypeInsert),
+			typedRecord(12, "v1", message.MessageTypeSwitchShardSplit),
+			typedRecord(13, "v1", message.MessageTypeRetireSplitSource),
+		)
+		c, _, err := buf.Pin(false)
+		require.NoError(t, err)
+		filter := WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassVChannelDDL}
+		if l1Bytes > 0 {
+			l1Msgs, ok, l1Err := c.TryWindowRangeL1WithFilter(0, 13, filter)
+			require.NoError(t, l1Err)
+			require.True(t, ok)
+			require.Len(t, l1Msgs, 3)
+		}
+		got, err := c.WindowAfterWithFilter(t.Context(), 0, 13, filter)
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+		require.Equal(t, []uint64{10, 12, 13}, []uint64{got[0].TimeTick(), got[1].TimeTick(), got[2].TimeTick()})
+		c.Close()
+		buf.Close()
+	}
+}
+
 func BenchmarkReplicaFilteredL2(b *testing.B) {
 	buf := NewBuffer(0, WithL1MaxBytes(0), WithL2Config(b.TempDir(), 64<<20, 128<<20))
 	defer buf.Close()

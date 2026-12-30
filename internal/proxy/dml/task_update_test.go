@@ -32,8 +32,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -306,4 +308,79 @@ func TestPKUpdateDeduplication(t *testing.T) {
 			require.True(t, proto.Equal(before, tc.submitted))
 		})
 	}
+}
+
+func TestPKUpdateRejectsSplitCollections(t *testing.T) {
+	paramtable.Init()
+	req := &milvuspb.UpdateRequest{
+		DbName:         "default",
+		CollectionName: "people",
+		PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		Assignments:    []*milvuspb.UpdateAssignment{{FieldName: "age", Literal: updateScalar(&schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 35}})}},
+	}
+
+	t.Run("PreExecute rejects cached split WriteRoute", func(t *testing.T) {
+		schema := mustNewSchemaInfo(updateTestSchema(&schemapb.FieldSchema{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32}))
+		table, err := routing.Compile(
+			[]string{"p_10v1", "p_10v2"},
+			[]*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}},
+			2,
+		)
+		require.NoError(t, err)
+		route := routing.NewWriteRoute(table)
+		info := &metacache.CollectionInfo{CollID: 10, Schema: schema, VChannels: []string{"p_10v1", "p_10v2"}, WriteRoute: route}
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(t.Context(), "default", "people", int64(0)).Return(info, nil).Once()
+		task := NewUpdateTask(t.Context(), cache, req)
+		err = task.PreExecute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "PK-update does not support split collections")
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+	})
+
+	t.Run("PreExecute invalidates cache and rejects on GetWriteSchema split refusal", func(t *testing.T) {
+		schema := mustNewSchemaInfo(updateTestSchema(&schemapb.FieldSchema{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32}))
+		info := &metacache.CollectionInfo{CollID: 10, Schema: schema, VChannels: []string{"p_10v0"}}
+		splitErr := status.NewShardFenced("p_10v0")
+		require.True(t, isSplitRefusal(splitErr))
+		defer mockey.Mock((*metacache.CollectionInfo).GetWriteSchema).Return(nil, splitErr).Build().UnPatch()
+
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(t.Context(), "default", "people", int64(0)).Return(info, nil).Once()
+		cache.EXPECT().RemoveCollectionsByID(t.Context(), int64(10)).Return(nil).Once()
+		task := NewUpdateTask(t.Context(), cache, req)
+		err := task.PreExecute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "PK-update does not support split collections")
+	})
+
+	t.Run("Execute invalidates cache and returns ErrParameterInvalid on WAL split refusal", func(t *testing.T) {
+		splitErr := status.NewShardFenced("p_10v0")
+		require.True(t, isSplitRefusal(splitErr))
+		w := newPartialUpdateCASTestWAL(t, 1)
+		w.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			require.Len(t, msgs, 1)
+			return streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: splitErr}}}
+		}
+		old := streaming.WAL()
+		streaming.SetWALForTest(w)
+		t.Cleanup(func() { streaming.SetWALForTest(old) })
+
+		cache := NewMockCache(t)
+		cache.EXPECT().RemoveCollectionsByID(t.Context(), int64(10)).Return(nil).Once()
+		task := NewUpdateTask(t.Context(), cache, req)
+		task.info = &collectionInfo{CollID: 10}
+		task.msgs = []message.MutableMessage{
+			message.NewUpdateMessageBuilderV2().
+				WithVChannel("p_10v0").
+				WithHeader(&message.UpdateMessageHeader{CollectionId: 10, PartitionId: -1}).
+				WithBody(&message.UpdateMessageBody{}).
+				MustBuildMutable(),
+		}
+		err := task.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "PK-update does not support split collections")
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.Nil(t, task.Result())
+	})
 }

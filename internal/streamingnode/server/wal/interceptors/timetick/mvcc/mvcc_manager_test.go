@@ -126,6 +126,44 @@ func TestRetainedMVCCLifecycle(t *testing.T) {
 	require.Len(t, cm.vchannelMVCCTimestamps, 2)
 }
 
+func TestRetainedMVCCRetireSplitSourceFreesVChannelEntry(t *testing.T) {
+	cm := NewMVCCManager(100)
+	cm.ApplyRecoveryBarrier("src", 100)
+	cm.UpdateMVCC(createQueryTestMessage(t, 140, "src", message.MessageTypeInsert, false, true))
+	require.EqualValues(t, 140, cm.GetMVCCOfVChannel("src").Timetick)
+
+	sw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel("src").
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    1,
+			SplitTaskId:     7,
+			SourceVchannel:  "src",
+			TargetVchannels: []string{"t1", "t2"},
+			SwitchTimeTick:  150,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable().WithTimeTick(150)
+	cm.UpdateMVCC(sw)
+	require.True(t, cm.QueryMVCC().ReadsFenced("src"))
+
+	retire := message.NewRetireSplitSourceMessageBuilderV2().
+		WithVChannel("src").
+		WithHeader(&message.RetireSplitSourceMessageHeader{
+			CollectionId:   1,
+			SplitTaskId:    7,
+			SourceVchannel: "src",
+		}).
+		WithBody(&message.RetireSplitSourceMessageBody{}).
+		MustBuildMutable().WithTimeTick(180)
+	cm.UpdateMVCC(retire)
+	require.Empty(t, cm.vchannelMVCCTimestamps, "RetireSplitSource must delete vchannelMVCCTimestamps entry")
+	require.Equal(t, VChannelMVCC{Timetick: 180}, cm.GetMVCCOfVChannel("src"))
+
+	// Late internal/DML callbacks after retirement must not resurrect the entry.
+	cm.UpdateMVCC(createQueryTestMessage(t, 190, "src", message.MessageTypeInsert, false, true))
+	require.Empty(t, cm.vchannelMVCCTimestamps)
+}
+
 func TestRetainedMVCCConcurrentConfirmation(t *testing.T) {
 	cm := NewMVCCManager(100)
 	cm.ApplyRecoveryBarrier("a", 100)

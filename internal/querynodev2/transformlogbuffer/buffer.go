@@ -30,6 +30,7 @@ type Buffer struct {
 	mu                sync.Mutex
 	streamsByPChannel map[string]*streamState
 	channels          map[string]*vchannelBuffer
+	splitParents      map[splitParentKey]*vchannelBuffer
 
 	drainMu          sync.Mutex
 	drainReady       *sync.Cond
@@ -48,6 +49,7 @@ func New(streams wal.TransformLogStreamManager, drainConcurrency int) *Buffer {
 		streams:           streams,
 		streamsByPChannel: make(map[string]*streamState),
 		channels:          make(map[string]*vchannelBuffer),
+		splitParents:      make(map[splitParentKey]*vchannelBuffer),
 	}
 	b.drainReady = sync.NewCond(&b.drainMu)
 	b.drainMu.Lock()
@@ -118,6 +120,9 @@ func (b *Buffer) Bind(view *qviews.QueryViewAtQueryNode) (qnview.TransformLogGua
 	if channel == "" {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
+	if ss := meta.GetSplitSource(); ss != nil && (ss.GetParentVchannel() != "" || ss.GetSwitchTimetick() != 0) {
+		return b.bindSplitSource(channel, start, ss)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	buf := b.channels[channel]
@@ -143,16 +148,20 @@ func (b *Buffer) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode)
 	return g, nil
 }
 
-func (b *Buffer) RegisterSegment(ctx context.Context, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
-	if segment == nil || segment.VChannel() == "" {
+func (b *Buffer) RegisterSegment(ctx context.Context, vchannel string, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
+	if segment == nil || vchannel == "" {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
 	b.mu.Lock()
-	buf := b.channels[segment.VChannel()]
-	b.mu.Unlock()
+	buf := b.channels[vchannel]
 	if buf == nil {
-		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", segment.VChannel())
+		b.mu.Unlock()
+		return nil, merr.WrapErrServiceInternalMsg("transform log buffer for vchannel %q is not acquired", vchannel)
 	}
+	if buf.splitParent != nil && segment.TransformStartAfterTimeTick() < buf.splitSwitchTick {
+		return b.registerSplitSegmentLocked(ctx, buf.splitParent, buf, buf.splitSwitchTick, segment)
+	}
+	b.mu.Unlock()
 	return buf.registerSegment(ctx, segment)
 }
 
@@ -243,18 +252,22 @@ func (b *Buffer) getOrCreateStreamLocked(ctx context.Context, pchannel string) (
 	state := &streamState{
 		pchannel: pchannel,
 		stream:   stream,
-		refs:     make(map[string]*vchannelBuffer),
+		refs:     make(map[*vchannelBuffer]struct{}),
 	}
 	b.streamsByPChannel[pchannel] = state
 	return state, nil
 }
 
-func (b *Buffer) removeLocked(vchannel string, buf *vchannelBuffer) wal.TransformLogStream {
-	if b.channels[vchannel] == buf {
-		delete(b.channels, vchannel)
+func (b *Buffer) removeLocked(buf *vchannelBuffer) wal.TransformLogStream {
+	if buf.splitKey != (splitParentKey{}) {
+		if b.splitParents[buf.splitKey] == buf {
+			delete(b.splitParents, buf.splitKey)
+		}
+	} else if b.channels[buf.vchannel] == buf {
+		delete(b.channels, buf.vchannel)
 	}
 	if state := b.streamsByPChannel[buf.pchannel]; state != nil {
-		delete(state.refs, vchannel)
+		delete(state.refs, buf)
 		if len(state.refs) == 0 {
 			delete(b.streamsByPChannel, buf.pchannel)
 			return state.stream
@@ -266,7 +279,7 @@ func (b *Buffer) removeLocked(vchannel string, buf *vchannelBuffer) wal.Transfor
 type streamState struct {
 	pchannel string
 	stream   wal.TransformLogStream
-	refs     map[string]*vchannelBuffer
+	refs     map[*vchannelBuffer]struct{}
 }
 
 type bufEventHandler struct {
@@ -311,12 +324,22 @@ type guard struct {
 }
 
 func (g *guard) Prepare(ctx context.Context) (bool, error) {
+	if g.buffer.endTimeTick > 0 && g.buffer.retentionStart.Load() >= g.buffer.endTimeTick {
+		g.buffer.mu.Lock()
+		err := g.buffer.err
+		g.buffer.mu.Unlock()
+		if err != nil {
+			return false, err
+		}
+		g.buffer.onSyncUp(g.buffer.endTimeTick)
+		return false, nil
+	}
 	b := g.buffer.owner
 	b.streamMu.Lock()
 	b.mu.Lock()
 	stream, err := b.getOrCreateStreamLocked(ctx, g.buffer.pchannel)
 	if err == nil {
-		stream.refs[g.buffer.vchannel] = g.buffer
+		stream.refs[g.buffer] = struct{}{}
 	}
 	b.mu.Unlock()
 	b.streamMu.Unlock()
@@ -354,10 +377,17 @@ func (g *guard) WaitTransformVisible(ctx context.Context, timetick uint64) error
 }
 
 type vchannelBuffer struct {
-	owner    *Buffer
-	pchannel string
-	vchannel string
-	sub      wal.TransformLogSubscription
+	owner       *Buffer
+	pchannel    string
+	vchannel    string
+	endTimeTick uint64
+	splitKey    splitParentKey
+	sub         wal.TransformLogSubscription
+
+	// Active split-parent linkage on a target buffer; protected by owner.mu.
+	splitParent     *vchannelBuffer
+	splitSwitchTick uint64
+	splitRefs       int
 
 	subscribeAttempt *subscribeAttempt
 
@@ -396,7 +426,7 @@ type subscribeAttempt struct {
 
 func (b *vchannelBuffer) ensureSubscribed(ctx context.Context, stream wal.TransformLogStream) error {
 	b.mu.Lock()
-	if b.sub != nil {
+	if b.sub != nil || (b.endTimeTick > 0 && b.syncUp.Load()) {
 		b.mu.Unlock()
 		return nil
 	}
@@ -435,6 +465,7 @@ func (b *vchannelBuffer) subscribe(ctx context.Context, stream wal.TransformLogS
 	sub, err := stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
 		VChannel:           b.vchannel,
 		StartAfterTimeTick: startAfter,
+		EndTimeTick:        b.endTimeTick,
 		Handler:            bufEventHandler{buffer: b, stream: stream},
 	})
 	if streamErr := stream.Error(); streamErr != nil {
@@ -476,6 +507,7 @@ func (b *vchannelBuffer) subscribe(ctx context.Context, stream wal.TransformLogS
 		mlog.FieldPChannel(b.pchannel),
 		mlog.FieldVChannel(b.vchannel),
 		mlog.Uint64("startAfterTimeTick", startAfter),
+		mlog.Uint64("endTimeTick", b.endTimeTick),
 		mlog.Int64("subscriptionID", sub.ID()),
 	)
 }
@@ -572,7 +604,9 @@ func (b *vchannelBuffer) drainRegistration(ctx context.Context, reg *registratio
 			return false, false, nil
 		}
 		delete(b.pending, reg)
-		b.live[reg] = reg
+		if b.endTimeTick == 0 {
+			b.live[reg] = reg
+		}
 		b.trimLocked()
 		reg.publishProgress(frontier)
 		b.mu.Unlock()
@@ -649,7 +683,7 @@ func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
 	if len(b.guards) == 0 {
 		sub := b.sub
 		attempt := b.subscribeAttempt
-		stream := b.owner.removeLocked(b.vchannel, b)
+		stream := b.owner.removeLocked(b)
 		b.mu.Unlock()
 		b.owner.mu.Unlock()
 		if attempt != nil {
@@ -701,6 +735,9 @@ func (b *vchannelBuffer) trimLocked() {
 }
 
 func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
+	if b.endTimeTick > 0 && entry.GetTimeTick() > b.endTimeTick {
+		return
+	}
 	b.mu.Lock()
 	if entry.GetTimeTick() > b.retentionStart.Load() {
 		b.entries = append(b.entries, entry)
@@ -743,10 +780,16 @@ func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 
 func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 	b.mu.Lock()
+	reachEnd := b.endTimeTick == 0 || timeTick >= b.endTimeTick
+	if b.endTimeTick > 0 && timeTick > b.endTimeTick {
+		timeTick = b.endTimeTick
+	}
 	if timeTick > b.visibleTimeTick.Load() {
 		b.visibleTimeTick.Store(timeTick)
 	}
-	b.syncUp.Store(true)
+	if reachEnd {
+		b.syncUp.Store(true)
+	}
 	mlog.Debug(context.TODO(), "querynode transform log buffer marked sync-up",
 		mlog.FieldPChannel(b.pchannel),
 		mlog.FieldVChannel(b.vchannel),
@@ -764,7 +807,7 @@ func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 
 func (b *vchannelBuffer) fail(err error) {
 	b.mu.Lock()
-	if b.err != nil {
+	if b.err != nil || (b.endTimeTick > 0 && b.syncUp.Load()) {
 		b.mu.Unlock()
 		return
 	}

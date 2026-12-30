@@ -14,12 +14,13 @@ import (
 // physicalLoadPlan owns a new segment until Execute transfers it to result.
 // For a read on an existing base the manager retains the segment throughout.
 type physicalLoadPlan struct {
-	newSegment *segments.LocalSegment
-	info       *querypb.SegmentLoadInfo
-	plan       *segmentload.Plan
-	manifest   *packed.LoadManifest
-	result     *qnview.LoadResult
-	cleanupCtx context.Context
+	newSegment    *segments.LocalSegment
+	sharedColumns bool
+	info          *querypb.SegmentLoadInfo
+	plan          *segmentload.Plan
+	manifest      *packed.LoadManifest
+	result        *qnview.LoadResult
+	cleanupCtx    context.Context
 }
 
 func (p *physicalLoadPlan) Admit(ctx context.Context) (scheduler.Admission, bool, error) {
@@ -46,6 +47,12 @@ func (p *physicalLoadPlan) Execute(ctx context.Context) error {
 	result.Read, err = p.plan.TakeReadState(ctx)
 	if err != nil {
 		return err
+	}
+	if p.newSegment != nil && p.sharedColumns {
+		if err := p.newSegment.AdoptReadState(result.Read); err != nil {
+			result.Read.ReleaseReadState()
+			return err
+		}
 	}
 	*p.result = result
 	p.newSegment = nil

@@ -1001,6 +1001,13 @@ dataCoord:
       # exceeds this threshold, the earliest growing segments will be sealed.
       blockingL0SizeInMB: 64
   manifestCommitConcurrency: 16 # Maximum concurrent DataCoord manifest commits across L0 compaction, index and stats publication, schema materialization, and GC. Values are clamped to [1, 256]. Workers start on demand. Read once during metadata initialization; changes require restart.
+  shardSplit:
+    enable: false # Enable automatic online shard splitting. All cluster components (Proxy, RootCoord, DataCoord, DataNode, QueryCoord, QueryNode, StreamingCoord, StreamingNode) must be upgraded before enabling. Each split consumes 2 distinct unused PChannels (at most floor((dmlChannelNum - initialShards) / 2) splits per collection until retired PChannel reuse is implemented).
+    checkInterval: 10 # Seconds between checks for new shard splits.
+    maxShardSize: 107374182400 # Source shard byte threshold for starting an automatic split (<= 0 disables byte-based triggering).
+    maxShardRows: 1000000000 # Source shard row threshold for starting an automatic split (<= 0 disables row-based triggering).
+    maxPartitions: 1024 # Maximum collection partitions admitted to a shard split.
+    maxConcurrentTasks: 4 # Maximum concurrent active automatic shard split tasks across the cluster (<= 0 disables automatic scheduling). Each split consumes 2 distinct unused DML PChannels, bounding a collection to at most floor((dmlChannelNum - initialShards) / 2) lifetime splits until retired PChannel reuse is implemented.
   # Switch value to control if to enable segment compaction.
   # Compaction merges small-size segments into a large segment, and clears the entities deleted beyond the rentention duration of Time Travel.
   enableCompaction: true

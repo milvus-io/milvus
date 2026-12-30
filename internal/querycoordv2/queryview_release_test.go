@@ -10,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/internal/views/coord/readiness"
@@ -275,4 +276,160 @@ func TestQueryViewReleaseIsolatesCollectionErrors(t *testing.T) {
 	require.NoError(t, s.waitQueryViewsReleased(t.Context(), 200))
 	require.True(t, registry.HasCollectionShards(100))
 	require.False(t, registry.HasCollectionShards(200))
+}
+
+func TestSplitShardReleaseOnlyRetiresRequestedChannel(t *testing.T) {
+	server := newReleaseTestServer(t)
+	reg := server.qviewsRuntime.shardViewRegistry
+	for _, replica := range []int64{1, 2} {
+		reg.Ensure(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v0"})
+		reg.Ensure(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v1"})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, server.ReleaseSplitShard(ctx, 100, "p_100v0"))
+	require.NoError(t, server.ReleaseSplitShard(ctx, 100, "p_100v0"))
+	for _, replica := range []int64{1, 2} {
+		require.Nil(t, reg.Get(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v0"}))
+		require.NotNil(t, reg.Get(qviews.ShardID{ReplicaID: replica, VChannel: "p_100v1"}))
+	}
+}
+
+func TestSplitShardReleaseWaitsForLastSourceReplica(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	source := qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"}
+	source2 := qviews.ShardID{ReplicaID: 2, VChannel: source.VChannel}
+	other := qviews.ShardID{ReplicaID: 1, VChannel: "p_200v1"}
+	views := []*viewpb.QueryViewOfShard{
+		testPersistedQueryView(100, source),
+		testPersistedQueryView(100, source2),
+		testPersistedQueryView(200, other),
+	}
+	for _, v := range views {
+		v.QueryNode = []*viewpb.QueryViewOfQueryNode{{NodeId: 7}}
+		v.StreamingNode = &viewpb.QueryViewOfStreamingNode{}
+	}
+	pending := make(releaseWorkerSync, 16)
+	registry, err := coordview.RecoverShardViewRegistry(ctx, &fakeQueryViewCatalog{views: views}, pending)
+	require.NoError(t, err)
+	defer registry.Close()
+	server := &Server{qviewsRuntime: &qviewsRuntime{shardViewRegistry: registry}}
+	second := registry.Get(source2)
+	require.NotNil(t, second)
+
+	// Hold the source replicas' QN teardown ACKs until each reader drains.
+	done := make(chan error, 1)
+	go func() { done <- server.ReleaseSplitShard(ctx, 100, source.VChannel) }()
+	qnByShard := make(map[qviews.ShardID]syncer.SyncView)
+	for len(qnByShard) < 2 {
+		select {
+		case op := <-pending:
+			if op.View.State() == qviews.QueryViewStateDown {
+				op.OnSyncResponse(op.View)
+				continue
+			}
+			if _, ok := op.View.(*qviews.QueryViewAtQueryNode); ok {
+				qnByShard[op.View.ShardID()] = op
+			} else {
+				op.OnSyncResponse(op.View)
+			}
+		case <-ctx.Done():
+			t.Fatal("release was not requested on both source replicas")
+		}
+	}
+
+	// Releasing an unrelated collection completes independently while source replicas remain held.
+	otherDone := make(chan error, 1)
+	go func() { otherDone <- server.ReleaseSplitShard(ctx, 200, other.VChannel) }()
+	for {
+		select {
+		case op := <-pending:
+			op.OnSyncResponse(op.View)
+		case err := <-otherDone:
+			require.NoError(t, err)
+			goto otherReleased
+		case <-ctx.Done():
+			t.Fatal("other collection release did not finish")
+		}
+	}
+otherReleased:
+	require.Nil(t, registry.Get(other))
+
+	qnByShard[source].OnSyncResponse(qnByShard[source].View)
+	assertReadinessBlocked(t, done)
+	require.Same(t, second, registry.Get(source2))
+
+	qnByShard[source2].OnSyncResponse(qnByShard[source2].View)
+	require.NoError(t, <-done)
+	require.Nil(t, registry.Get(source))
+	require.Nil(t, registry.Get(source2))
+}
+
+type releaseWorkerSync chan syncer.SyncView
+
+func (pending releaseWorkerSync) SyncViews(_ context.Context, group syncer.SyncGroup) error {
+	for _, views := range group.ViewsByNode {
+		for _, view := range views {
+			pending <- view
+		}
+	}
+	return nil
+}
+
+func (releaseWorkerSync) Close() error { return nil }
+
+func TestSplitReleaseResumesAfterCancellationWithOutstandingWorker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	source := qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"}
+	old := testPersistedQueryView(100, source)
+	old.QueryNode = []*viewpb.QueryViewOfQueryNode{{NodeId: 7}}
+	old.StreamingNode = &viewpb.QueryViewOfStreamingNode{}
+	pending := make(releaseWorkerSync, 8)
+	registry, err := coordview.RecoverShardViewRegistry(ctx, &fakeQueryViewCatalog{views: []*viewpb.QueryViewOfShard{old}}, pending)
+	require.NoError(t, err)
+	defer registry.Close()
+	server := &Server{qviewsRuntime: &qviewsRuntime{shardViewRegistry: registry}}
+	next := func() syncer.SyncView {
+		t.Helper()
+		select {
+		case op := <-pending:
+			return op
+		case <-ctx.Done():
+			t.Fatal("source teardown did not reach worker")
+			return syncer.SyncView{}
+		}
+	}
+	result := make(chan error, 1)
+	first, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	go func() { result <- server.ReleaseSplitShard(first, 100, source.VChannel) }()
+	down := next()
+	require.Equal(t, qviews.QueryViewStateDown, down.View.State())
+	down.OnSyncResponse(down.View)
+	var worker syncer.SyncView
+	for i := 0; i < 2; i++ {
+		op := next()
+		require.Equal(t, qviews.QueryViewStateDropped, op.View.State())
+		if _, ok := op.View.(*qviews.QueryViewAtQueryNode); ok {
+			worker = op
+		} else {
+			op.OnSyncResponse(op.View)
+		}
+	}
+	require.NotNil(t, worker.View)
+	stop(merr.ErrServiceNotReady)
+	require.ErrorIs(t, <-result, merr.ErrServiceNotReady)
+	require.NotNil(t, registry.Get(source))
+	go func() { result <- server.ReleaseSplitShard(ctx, 100, source.VChannel) }()
+	assertReadinessBlocked(t, result)
+	worker.OnSyncResponse(worker.View)
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("last worker ACK did not release the source")
+	}
+	require.Nil(t, registry.Get(source))
 }
