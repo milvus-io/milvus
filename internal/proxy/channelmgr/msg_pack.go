@@ -84,9 +84,8 @@ func GenInsertMsgsByPartition(ctx context.Context,
 	insertMsg *msgstream.InsertMsg,
 	walName message.WALName,
 ) ([]msgstream.TsMsg, error) {
-	// Preserve the backend-specific single-row limit. Field estimates can
-	// exceed the encoded size, so enforce the smaller Pulsar budget on
-	// the serialized message after packing.
+	// Field estimates can exceed the encoded size. Keep the backend's single-row
+	// limit here and check the reduced Pulsar budget on the packed estimate.
 	splitThreshold, _ := GetDMLMessageSizeLimit(walName)
 	singleRowLimit, hasSingleRowLimit := getMaxSingleRowSize(walName)
 

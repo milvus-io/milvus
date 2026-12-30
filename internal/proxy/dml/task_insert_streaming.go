@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"go.opentelemetry.io/otel"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -304,9 +303,9 @@ func repackInsertDataByPartitionForStreamingService(
 			return nil, err
 		}
 
-		// Row estimates omit timestamps, row IDs and protobuf framing. Check
-		// the packed message before append, including the ciphertext if enabled.
-		if !checkSize || insertMessageSize(msg, reserved) <= maxMessageSize {
+		// The packed estimate includes row IDs, timestamps and message properties.
+		// The Pulsar reserve must cover framing and any encryption overhead.
+		if !checkSize || msg.EstimateSize() <= maxMessageSize {
 			messages = append(messages, msg)
 			continue
 		}
@@ -322,13 +321,6 @@ func repackInsertDataByPartitionForStreamingService(
 		pending = append(split, pending...)
 	}
 	return messages, nil
-}
-
-func insertMessageSize(msg message.MutableMessage, reserved bool) int {
-	if reserved {
-		return proto.Size(msg.IntoMessageProto())
-	}
-	return msg.EstimateSize()
 }
 
 func buildInsertMessageForStreamingService(

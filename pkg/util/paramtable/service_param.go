@@ -1522,6 +1522,7 @@ Default value applies when Pulsar is running on the same network with Milvus.`,
 		DefaultValue: strconv.Itoa(DefaultPulsarMessageReserveSize),
 		Doc: `Proxy subtracts this many bytes from maxMessageSize when packing DML for a compressed Pulsar WAL.
 Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+For encrypted writes, also allow for encryption overhead because Proxy estimates the plaintext size.
 ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
 2 MiB limit  | LZ4 16432 | ZSTD 16384
 5 MiB limit  | LZ4 28768 | ZSTD 28672

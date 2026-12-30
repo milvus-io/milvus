@@ -334,6 +334,7 @@ pulsar:
   maxMessageSize: 2097152 # Proxy packing threshold in bytes. The Pulsar broker and any Pulsar proxy must allow at least this message size.
   # Proxy subtracts this many bytes from maxMessageSize when packing DML for a compressed Pulsar WAL.
   # Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+  # For encrypted writes, also allow for encryption overhead because Proxy estimates the plaintext size.
   # ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
   # 2 MiB limit  | LZ4 16432 | ZSTD 16384
   # 5 MiB limit  | LZ4 28768 | ZSTD 28672

@@ -326,7 +326,7 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 		return merr.WrapErrServiceInternalMsg("partial update CAS metadata snapshot is empty")
 	}
 
-	maxMessageSize, reserved := channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
+	maxMessageSize, _ := channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
 	attached := make(map[string]struct{}, len(groups))
 	for _, msg := range messages {
 		if msg.MessageType() != message.MessageTypeInsert {
@@ -340,7 +340,7 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 		if !message.HasPartialUpdateCAS(msg) {
 			return merr.WrapErrServiceInternalMsg("partial update insert is missing CAS metadata for vchannel %s", vchannel)
 		}
-		messageSize := insertMessageSize(msg, reserved)
+		messageSize := msg.EstimateSize()
 		if messageSize > maxMessageSize {
 			return merr.WrapErrServiceInternalMsg(
 				"partial update insert packer emitted oversized message for vchannel %s: size=%d, max=%d",

@@ -1297,15 +1297,12 @@ func TestRepackInsertDataByPartitionForStreamingServicePropagatesPackingError(t 
 }
 
 func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.T) {
-	const budget = 32 << 10
+	const limit = 256 << 10
 	p := &paramtable.Get().PulsarCfg
-	defer p.MaxMessageSize.SwapTempValue(p.MaxMessageSize.SwapTempValue(strconv.Itoa(256 << 10)))
-	defer p.MessageReserveSize.SwapTempValue(p.MessageReserveSize.SwapTempValue(strconv.Itoa((256 << 10) - budget)))
-	defer p.ProducerCompressionType.SwapTempValue(p.ProducerCompressionType.SwapTempValue("zstd"))
+	defer p.MaxMessageSize.SwapTempValue(p.MaxMessageSize.SwapTempValue(strconv.Itoa(limit)))
+	defer p.ProducerCompressionType.SwapTempValue(p.ProducerCompressionType.SwapTempValue("none"))
 
-	// Field sizes fit the initial pack. Row IDs, timestamps and framing put
-	// the serialized message over budget even without partial update CAS.
-	row := strings.Repeat("a", budget/2-10)
+	row := strings.Repeat("a", 16<<10)
 	insert := &msgstream.InsertMsg{
 		BaseMsg: msgstream.BaseMsg{HashValues: []uint32{0, 0}},
 		InsertRequest: &msgpb.InsertRequest{
@@ -1319,9 +1316,24 @@ func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.
 	}
 	msgs, err := pack(0, 1)
 	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	// The packed estimate includes row IDs and timestamps that the field
+	// estimate leaves out. Accept the exact estimate and split one byte over.
+	size := msgs[0].EstimateSize()
+	p.ProducerCompressionType.SwapTempValue("zstd")
+	defer p.MessageReserveSize.SwapTempValue(p.MessageReserveSize.SwapTempValue(strconv.Itoa(limit - size)))
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	budget := size - 1
+	p.MessageReserveSize.SwapTempValue(strconv.Itoa(limit - budget))
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
 	require.Len(t, msgs, 2)
 	for i, msg := range msgs {
-		require.LessOrEqual(t, proto.Size(msg.IntoMessageProto()), budget)
+		require.LessOrEqual(t, msg.EstimateSize(), budget)
 		body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
 		require.Equal(t, []int64{insert.RowIDs[i]}, body.RowIDs)
 	}
@@ -1329,7 +1341,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.
 	msgs, err = pack(0, 1)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
-	require.Greater(t, proto.Size(msgs[0].IntoMessageProto()), budget)
+	require.Greater(t, msgs[0].EstimateSize(), budget)
 
 	p.ProducerCompressionType.SwapTempValue("lz4")
 	insert.FieldsData[0].GetScalars().GetStringData().Data[0] = strings.Repeat("x", budget-1)
@@ -1338,16 +1350,16 @@ func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.
 	require.Nil(t, msgs)
 
 	// An int64 array can be much smaller on the wire than its estimated
-	// 8 bytes per element. Let the serialized check decide if the row fits.
+	// 8 bytes per element. Use the packed estimate to check the row.
 	array := testutils.NewArrayFieldDataWithValue("values", []*schemapb.ScalarField{{
-		Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: make([]int64, budget/8)}},
+		Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: make([]int64, budget/8+1)}},
 	}})
 	array.GetScalars().GetArrayData().ElementType = schemapb.DataType_Int64
 	insert.FieldsData = []*schemapb.FieldData{array}
 	msgs, err = pack(0)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
-	require.Less(t, proto.Size(msgs[0].IntoMessageProto()), budget)
+	require.Less(t, msgs[0].EstimateSize(), budget)
 }
 
 func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrder(t *testing.T) {

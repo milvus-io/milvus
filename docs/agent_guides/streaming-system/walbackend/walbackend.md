@@ -29,7 +29,9 @@ added by StreamingNode and Pulsar and must also leave room for compression
 expansion. See `configs/milvus.yaml` for examples at different limits.
 The client includes per-record metadata
 in the compressed batch and copies the first record's properties to the
-outer metadata. Proxy also checks the serialized insert after packing rows.
+outer metadata. After packing rows, Proxy checks the insert with `EstimateSize()`.
+This counts the body before encryption and the raw property keys and values.
+Allow space in the reserve for framing and any expansion from encryption.
 Delete packing uses a per-key estimate. Other WALs and `none` keep their
 previous thresholds. The 16 KiB minimum payload takes precedence at very small
 limits, which can leave less than the requested headroom.
