@@ -97,16 +97,25 @@ echo "libs2n.so.1 => ${MOCK_S2N_PATH:-$PWD/lib/libs2n.so.1} (0x1234)"
 echo "$MOCK_OPENSSL_ERROR"
 SH
 printf '#!/bin/sh\necho "$1" >> "$OPENSSL_TEST_LOG"\n[ "$1" != info ] || echo "/usr/lib/ossl-modules"\n' >fake-bin/openssl
-chmod +x fake-bin/{ldd,openssl}
+cat >bin/bundled-openssl <<'SH'
+#!/bin/sh
+echo "$1 $2" >> "$OPENSSL_TEST_LOG"
+SH
+chmod +x fake-bin/{ldd,openssl} bin/bundled-openssl
 export PATH="$scratch/fake-bin:$PATH" OPENSSL_TEST_LOG="$scratch/openssl.log"
 export GOPATH="$scratch/gopath" LIBRARY_PATH="$scratch/lib"
 
 test_image_install() {
-    local expected=$1 expected_status=${2:-0} image command status root="$scratch/"
+    local expected_status=${2:-0} image command status expected root="$scratch/"
     for image in ubuntu22.04 gpu/ubuntu22.04 amazonlinux2023 rockylinux9; do
+        expected=$1
+        if [[ "$1" == fipsinstall && ( "$image" == amazonlinux2023 || "$image" == rockylinux9 ) ]]; then
+            expected=$'fipsinstall -out\nfipsinstall -verify'
+        fi
         # Execute the actual Docker RUN command against the staged fixture.
         command=$(awk '/^RUN / {
             cmd=substr($0, 5)
+            sub(/^--mount=[^ ]+ /, "", cmd)
             while (sub(/\\$/, "", cmd) && getline) cmd=cmd $0
             if (index(cmd, "openssl fipsinstall")) print cmd
         }' "$repo/build/docker/milvus/$image/Dockerfile")

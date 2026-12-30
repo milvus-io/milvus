@@ -1992,7 +1992,7 @@ func (c *Core) AlterAlias(ctx context.Context, in *milvuspb.AlterAliasRequest) (
 		return merr.Status(err), nil
 	}
 
-	metrics.RootCoordDDLReqCounter.WithLabelValues("DropAlias", metrics.TotalLabel).Inc()
+	metrics.RootCoordDDLReqCounter.WithLabelValues("AlterAlias", metrics.TotalLabel).Inc()
 	tr := timerecord.NewTimeRecorder("AlterAlias")
 	logger := mlog.With(mlog.String("role", typeutil.RootCoordRole),
 		mlog.String("dbName", in.GetDbName()),
