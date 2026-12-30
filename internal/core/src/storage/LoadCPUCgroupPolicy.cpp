@@ -19,6 +19,7 @@
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -324,16 +325,43 @@ Prepare(Groups& groups,
     if (gate) {
         gate(detail::SetupStage::StartingProbe);
     }
+    // A delegated cpuset can change a thread's CPU mask on either move.
+    // Check the disposable probe before publishing the policy to workers.
+    const bool check_affinity = fs::exists(load / "cpuset.cpus.effective");
     bool moved = false;
+    bool affinity_ok = true;
     std::thread probe([&] {
+        cpu_set_t original{};
+        if (check_affinity &&
+            sched_getaffinity(0, sizeof(original), &original) != 0) {
+            affinity_ok = false;
+            return;
+        }
+        auto same_affinity = [&] {
+            cpu_set_t current_mask{};
+            return sched_getaffinity(0, sizeof(current_mask), &current_mask) ==
+                       0 &&
+                   CPU_EQUAL(&original, &current_mask);
+        };
         if (!finished.test() && Move(groups.load_threads)) {
             if (gate) {
                 gate(detail::SetupStage::InChild);
             }
+            affinity_ok = !check_affinity || same_affinity();
             moved = Move(groups.parent_threads);
+            if (moved && check_affinity && !same_affinity()) {
+                affinity_ok = false;
+            }
         }
     });
     probe.join();
+    if (!affinity_ok) {
+        LOG_WARN(
+            "Cannot verify unchanged CPU affinity during migration to {} and "
+            "back. Skipping the load CPU cgroup policy.",
+            load.c_str());
+        return false;
+    }
     if (!moved || finished.test() || !InitializeQueryLoadExecutors([&] {
             return !finished.test_and_set() && policy.Apply(load);
         })) {
