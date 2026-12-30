@@ -9813,6 +9813,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                     (pk && field == *pk)) {
                     return false;
                 }
+                // Index reads cannot refresh a resident column used by scans.
+                if (replace && !diff.field_data_to_drop.contains(field) &&
+                    (existing.stored_fields.contains(field) ||
+                     existing.raw_ready_fields.contains(field))) {
+                    return false;
+                }
                 // An interim index cannot supply a replacement for its own column.
                 const auto index = target_index(field);
                 if (index.ready) {

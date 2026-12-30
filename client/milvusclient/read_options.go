@@ -252,13 +252,15 @@ func any2TmplValue(val any) (*schemapb.TemplateValue, error) {
 		// base64 inflation.
 		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
 	case RoaringBitmapBlob:
-		// Same raw-bytes carriage as BloomFilterBlob. The two are distinct Go
+		// Same raw-bytes carriage as BloomFilterBlob. The blobs are distinct Go
 		// types rather than one []byte alias so the builders cannot be mixed up
 		// where a concrete type is expected. Note this does NOT catch pairing a
 		// bloom blob with membership_match(..., type=roaring): WithTemplateParam takes
 		// any and the expression is a string, so nothing ties the two together
 		// at the call site. That mismatch is rejected by the Proxy on the
 		// envelope magic.
+		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
+	case ValueSetBlob:
 		result.Val = &schemapb.TemplateValue_BytesVal{BytesVal: v}
 	default:
 		valueType := reflect.TypeOf(val)

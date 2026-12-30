@@ -751,6 +751,39 @@ func TestFlushReordersMergedEffectsAndPreservesAge(t *testing.T) {
 	}
 }
 
+func TestFlushTerminalPersistDiscardsOnlyStaleSyncs(t *testing.T) {
+	for _, state := range []qviews.QueryViewState{qviews.QueryViewStateUnrecoverable, qviews.QueryViewStateDown, qviews.QueryViewStateDropped} {
+		t.Run(state.String(), func(t *testing.T) {
+			s := newMockSyncer()
+			scheduler := newTestDirtyViewFlushScheduler(t, newMockCatalog(), s, 8)
+			batch := scheduler.Begin()
+			event := scoredFlushEvent(1, 1, 0, state)
+			view := event.persists[0]
+			other := dirtyPersistEvent(testShardID, 2).persists[0]
+			scheduler.Submit(dirtyViewEvent{shardID: testShardID, syncs: []syncer.SyncView{
+				{View: snReport(view, qviews.QueryViewStateUp)},
+				{View: qnReport(view, 1, qviews.QueryViewStatePreparing)},
+				{View: snReport(other, qviews.QueryViewStatePreparing)},
+			}})
+			if state == qviews.QueryViewStateUnrecoverable {
+				event.syncs = []syncer.SyncView{{View: qnReport(view, 1, qviews.QueryViewStateDropped)}}
+			}
+			scheduler.Submit(event)
+			batch.Commit()
+			require.NoError(t, scheduler.Flush(t.Context()))
+			var states []qviews.QueryViewState
+			for _, sv := range s.syncedViews {
+				states = append(states, sv.View.State())
+			}
+			want := []qviews.QueryViewState{qviews.QueryViewStatePreparing}
+			if state == qviews.QueryViewStateUnrecoverable {
+				want = append(want, qviews.QueryViewStateDropped)
+			}
+			require.ElementsMatch(t, want, states)
+		})
+	}
+}
+
 func TestFlushSyncOnlyPriorityAndDeadline(t *testing.T) {
 	s := newDirtyViewFlushScheduler(newMockCatalog(), newMockSyncer(), 1, &capturedDirtyViewTaskScheduler{})
 	t.Cleanup(s.Close)

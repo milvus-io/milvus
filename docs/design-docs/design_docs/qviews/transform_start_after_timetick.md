@@ -17,6 +17,12 @@ W (`growing_transform_start_after_timetick`) and selected-base coverage A
 F = min(W, A), derived at runtime and not persisted. Channel checkpoint reports
 neither generate DataViews nor participate in native frontier calculation.
 
+> **Proposed extension for non-exclusive compaction.** The implemented W/A
+> rules below describe the baseline. [Protected Mix compaction](../20261223-nonexclusive-compaction.md#coverage-and-watermarks)
+> adds a version-bound rewrite constraint R and derives `F = min(W, A, R)`.
+> R here denotes the minimum reserved rewrite cursor. It is independent of
+> the restore or refresh event timestamps used in later sections.
+
 ## 1. Two levels of coverage
 
 ### Segment cursor
@@ -41,7 +47,8 @@ pair when resolving metadata.
 | Ordinary WAL-flushed L1 | Earliest effective Insert TimeTick, available as the first data StartPosition |
 | Import | CommitImport TimeTick for this business VChannel |
 | External-table refresh | RefreshExternalCollection TimeTick for the target business VChannel; unchanged Segments keep their cursor; legacy control-only jobs retain the CreateCollection origin |
-| Non-L0 compaction | Minimum C of the actual input data versions |
+| Non-L0 compaction without extra facts | Minimum C of the actual input data versions |
+| Proposed Mix compaction with a complete DeltaFact pull through T | Minimum of `max(C_i, T)` over frozen inputs. Never use later parent cursors. |
 | Split or exact data copy within the same collection | Inherit the source data version's C |
 | RestoreSnapshot into a new collection | Target business VChannel RestoreSnapshot TimeTick; source snapshot changes must be included in the restored base |
 | L0 compaction into Segment deltalogs | Advance to T only after complete coverage of the required interval through T is durable |
@@ -215,6 +222,16 @@ partition/Segment completion does not prove a shard-wide coverage advance.
 
 ### L0 compaction publication
 
+The following task-based retirement rules apply to the exclusive path.
+Under [proposed planning for L0 compaction and Mix compaction](../20261223-nonexclusive-compaction.md#planning-a-complete-interval),
+each target checks the entire missing interval in its partition and the
+all-partitions scope. Files already covered by that base can remain live.
+An uncovered file held by another reader must still be included or constrain T.
+L0 compaction publishes each target's deltalogs and C together, including cursor-only
+no-match decisions. Ordinary task completion leaves L0 retirement to
+`G = min(M, F_latest)` and the independent reader checks. The dedicated
+RestoreSnapshot task keeps its existing retirement contract.
+
 For each ordinary L0 completion, DataCoord reads the VChannel's durable
 `transform_materialized_time_tick` M from the StreamingNode catalog, once,
 before inspecting SegmentMeta. M certifies that every physical L0 group through
@@ -349,6 +366,11 @@ Related contracts: [DataView](data_view.md),
 [Checkpoint persistence](../wal/checkpoint-persistence.md).
 
 ### DataView wire representation
+
+For the [proposed extension](../20261223-nonexclusive-compaction.md#coverage-and-watermarks),
+preserve the existing W and A fields and add versioned reservation coverage
+with an explicit empty state. Derive F from that version's inputs on both
+projection and recovery. Legacy W/A snapshots retain the representation below.
 
 This feature is unreleased. Remove the former derived
 `DataViewOfShard.transform_start_after_timetick` field and reuse tag 3 for

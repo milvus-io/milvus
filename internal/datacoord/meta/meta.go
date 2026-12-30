@@ -328,9 +328,9 @@ func (m *Meta) segmentLoadNormalizer() metacache.SegmentNormalizer {
 				normalized.NumOfRows = corrected
 			}
 		}
-		// An older DataCoord can preserve unknown proto fields while replacing
-		// the manifest. A matching row count cannot authenticate those fields.
-		if sizes := normalized.GetStats().GetFieldLogicalSizes(); sizes.GetVersion() == storage.FieldLogicalSizeVersion && (m.GetCollection(normalized.GetCollectionID()).IsExternal() || SegmentFieldLogicalSizes(normalized) == nil) {
+		// Clear deprecated per-field logical sizes on reload (defense in depth
+		// alongside SegmentType.Unmarshal).
+		if normalized.GetStats().GetFieldLogicalSizes() != nil || normalized.GetFieldLogicalSizesManifest() != "" { //nolint:staticcheck // clear deprecated fields on load
 			clone()
 			ClearFieldLogicalSizes(normalized)
 		}
@@ -624,14 +624,16 @@ func (m *Meta) AddSegment(ctx context.Context, segment *SegmentInfo) error {
 	if err := m.validateSegmentChangeVisibility(map[int64]*SegmentInfo{segment.GetID(): segment}); err != nil {
 		return err
 	}
-	if err := m.Catalog.Update(ctx, metastore.AddSegment(segment.SegmentInfo)...); err != nil {
+	cloned := segment.Clone()
+	ClearFieldLogicalSizes(cloned.SegmentInfo)
+	if err := m.Catalog.Update(ctx, metastore.AddSegment(cloned.SegmentInfo)...); err != nil {
 		mlog.Error(ctx, "meta update: adding segment failed",
-			mlog.Int64("segmentID", segment.GetID()),
+			mlog.Int64("segmentID", cloned.GetID()),
 			mlog.Err(err))
 		return err
 	}
-	m.Segments.SetSegment(segment.GetID(), segment)
-	mlog.Info(ctx, "meta update: adding segment - complete", mlog.Int64("segmentID", segment.GetID()))
+	m.Segments.SetSegment(cloned.GetID(), cloned)
+	mlog.Info(ctx, "meta update: adding segment - complete", mlog.Int64("segmentID", cloned.GetID()))
 	return nil
 }
 
@@ -1125,7 +1127,7 @@ func AddBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25logs
 		// to a transient array-derived value for reads, but the persisted
 		// proto stays nil until a future write reaches UpdateSegmentStats.
 		segment.Stats = nil
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 			UpdateMask: metastore.BinlogsUpdateMask{
@@ -1425,7 +1427,7 @@ func UpdateBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25l
 		// writer-reported V3 stats override, and the segment is being
 		// (re)initialized with the supplied arrays.
 		segment.Stats = storage.BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs)
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1454,7 +1456,7 @@ func UpdateSegmentStats(segmentID int64, requestStats *datapb.Statistics) Update
 			}
 		} else {
 			segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), segment.GetStatslogs(), segment.GetBm25Statslogs(), segment.GetDeltalogs())
-			segment.FieldLogicalSizesManifest = ""
+			segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		}
 		return true
 	}
@@ -1477,7 +1479,7 @@ func UpdateBinlogsFromSaveBinlogPathsOperator(segmentID int64, binlogs, statslog
 		// Stats invalidated; UpdateSegmentStats is chained next under the
 		// same write lock to repopulate from the replaced arrays.
 		segment.Stats = nil
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1618,8 +1620,8 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 			segment.SchemaVersion = newSchemaVersion
 		}
 
-		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result, schema)
-		bindFieldLogicalSizes(segment.SegmentInfo)
+		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result)
+		ClearFieldLogicalSizes(segment.SegmentInfo)
 
 		// Bump DataVersion so querynodes with the segment loaded Reopen and pick
 		// up the new column group. Materialization always changes Binlogs, so this
@@ -2728,9 +2730,6 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			if cmp > 0 {
 				return nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
 			}
-			if err := checkCompactionFieldSizeReplay(existing.SegmentInfo, seg); err != nil {
-				return nil, err
-			}
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
 		}
@@ -3058,9 +3057,6 @@ func (m *Meta) appliedCompactionResultLocked(
 				resultSegment.GetSegmentID(),
 			)
 		}
-		if err := checkCompactionFieldSizeReplay(segment.SegmentInfo, resultSegment); err != nil {
-			return nil, true, err
-		}
 		compactTo = append(compactTo, segment)
 	}
 	return compactTo, true, nil
@@ -3345,9 +3341,6 @@ func (m *Meta) CompleteSortCompactionMutation(
 		compactTo, _ := m.Segments.GetCompactionTo(compactFromSegID)
 		for _, segment := range compactTo {
 			if segment.GetID() == resultSegmentID {
-				if err := checkCompactionFieldSizeReplay(segment.SegmentInfo, result.GetSegments()[0]); err != nil {
-					return nil, err
-				}
 				return []*SegmentInfo{segment}, nil
 			}
 		}
@@ -3538,11 +3531,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump result missing base manifest")
 	}
 	replay := packed.SameManifestPath(resultManifest, currentManifest)
-	if replay {
-		if err := CheckMaterializationFieldSizeReplay(oldSegment.SegmentInfo, resultSegment); err != nil {
-			return nil, err
-		}
-	} else {
+	if !replay {
 		if !packed.SameManifestPath(baseManifest, currentManifest) {
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("schema bump result base manifest %s no longer matches current %s", baseManifest, currentManifest)
 		}
@@ -3600,11 +3589,9 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if !replay {
-		// Validate retained columns against the original revision before
-		// binding the new projection to the adopted revision.
-		cloned.Stats = addStatsDelta(m.Ctx, cloned, resultSegment, t.GetSchema())
+		cloned.Stats = addStatsDelta(m.Ctx, cloned, resultSegment)
 		cloned.ManifestPath = resultManifest
-		bindFieldLogicalSizes(cloned.SegmentInfo)
+		ClearFieldLogicalSizes(cloned.SegmentInfo)
 		if delta := resultSegment.GetStats(); delta != nil {
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),

@@ -1993,6 +1993,24 @@ func Test_compactionTrigger_new(t *testing.T) {
 
 func TestCompactionTriggerKeepsMixedSchemaVersionSegments(t *testing.T) {
 	paramtable.Init()
+	flag := &Params.DataCoordCfg.IndexBasedCompaction
+	defer flag.SwapTempValue(flag.SwapTempValue("true"))
+	t.Run("manual without indexes", func(t *testing.T) {
+		checkMixedSchemaCompactionPlan(t, true, false)
+	})
+	t.Run("manual with unindexed added vector", func(t *testing.T) {
+		checkMixedSchemaCompactionPlan(t, true, true)
+	})
+	t.Run("automatic with unindexed added vector", func(t *testing.T) {
+		cfg := &Params.DataCoordCfg
+		defer cfg.TwoTierCompaction.SwapTempValue(cfg.TwoTierCompaction.SwapTempValue("false"))
+		defer cfg.MinSegmentToMerge.SwapTempValue(cfg.MinSegmentToMerge.SwapTempValue("3"))
+		checkMixedSchemaCompactionPlan(t, false, true)
+	})
+}
+
+func checkMixedSchemaCompactionPlan(t *testing.T, manual, addedVector bool) {
+	t.Helper()
 
 	collectionID := int64(1)
 	partitionID := int64(10)
@@ -2001,6 +2019,14 @@ func TestCompactionTriggerKeepsMixedSchemaVersionSegments(t *testing.T) {
 	schema.Version = 5
 	store := metacache.NewMetaStore(nil)
 	im := index.NewSegmentIndexMeta(nil)
+	if addedVector {
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID: 3, Name: "added", DataType: schemapb.DataType_FloatVector, Nullable: true,
+		})
+		im.Indexes[collectionID] = map[int64]*model.Index{
+			10: {CollectionID: collectionID, FieldID: 2, IndexID: 10},
+		}
+	}
 	mt := &meta.Meta{
 		Segments:  meta.NewSegmentsInfo(store),
 		MetaStore: store,
@@ -2016,6 +2042,12 @@ func TestCompactionTriggerKeepsMixedSchemaVersionSegments(t *testing.T) {
 		{id: 102, schemaVersion: 5},
 		{id: 103, schemaVersion: 4},
 	} {
+		if addedVector {
+			im.UpdateSegmentIndex(&model.SegmentIndex{
+				CollectionID: collectionID, SegmentID: item.id, IndexID: 10,
+				BuildID: item.id, IndexState: commonpb.IndexState_Finished,
+			})
+		}
 		mt.Segments.SetSegment(item.id, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            item.id,
 			CollectionID:  collectionID,
@@ -2038,12 +2070,15 @@ func TestCompactionTriggerKeepsMixedSchemaVersionSegments(t *testing.T) {
 		CollectionID: collectionID,
 		partitionID:  partitionID,
 		channel:      channel,
-		IsForce:      true,
+		IsForce:      manual,
 	})
 	assert.NoError(t, err)
 
 	select {
 	case plan := <-inspector.spyChan:
+		if addedVector {
+			require.NotNil(t, typeutil.GetFieldByID(plan.GetSchema(), 3))
+		}
 		var got []int64
 		for _, segment := range plan.GetSegmentBinlogs() {
 			got = append(got, segment.GetSegmentID())
