@@ -658,12 +658,11 @@ func TestFenceCommittedUpViewsAndNonEquivalentReplacement(t *testing.T) {
 	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v2View)}})
 	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{v1Up, v2View, {}})
 
-	shard := h.shards[v1Key.ShardID]
-	lease, wait, err := shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
+	cand, err := h.InspectCandidate(ctx, v1Key.ShardID, candidate.RouteRequest{})
 	require.NoError(t, err)
-	require.Nil(t, lease)
-	require.NotNil(t, wait)
-	require.True(t, wait.recovering)
+	require.Nil(t, cand.Target)
+	require.NotNil(t, cand.Changed)
+	require.True(t, cand.Recovering)
 
 	// Exact-version snapshot acquisition on a Preparing view still fails immediately
 	// without blocking callers (only UpRecovering blocks exact-version acquisition).
@@ -674,9 +673,11 @@ func TestFenceCommittedUpViewsAndNonEquivalentReplacement(t *testing.T) {
 	acq2, ok := resources.getAcquired(v2Key)
 	require.True(t, ok)
 	acq2.OnUnrecoverable()
-	lease, wait, err = shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
-	require.Nil(t, lease)
-	require.Nil(t, wait)
+	cand, err = h.InspectCandidate(ctx, v1Key.ShardID, candidate.RouteRequest{})
+	require.NoError(t, err)
+	require.Nil(t, cand.Target)
+	require.False(t, cand.Recovering)
+	_, err = h.AcquireLatestUpView(ctx, v1Key.ShardID)
 	require.Error(t, err)
 }
 
@@ -975,15 +976,19 @@ func TestCommittedFenceSurvivesLocalTeardown(t *testing.T) {
 			}
 			check := func() {
 				t.Helper()
-				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), &meta.SchemaVersion, PlanningOptions{})
+				cand, err := h.InspectCandidate(t.Context(), key.ShardID, candidate.RouteRequest{SchemaVersion: &meta.SchemaVersion})
 				require.NoError(t, err)
 				if tc.allowOld {
+					require.NotNil(t, cand.Target)
+					require.Equal(t, old.View.Version(), *cand.Target)
+					lease, err := h.AcquireUpViewAtSchema(t.Context(), key.ShardID, meta.SchemaVersion)
+					require.NoError(t, err)
 					require.Equal(t, old.View.Version(), lease.Version)
 					lease.Release()
 				} else {
-					require.Nil(t, lease)
-					require.NotNil(t, wait)
-					require.True(t, wait.recovering)
+					require.Nil(t, cand.Target)
+					require.NotNil(t, cand.Changed)
+					require.True(t, cand.Recovering)
 				}
 			}
 			apply(viewpb.QueryViewState_QueryViewStateDown)
@@ -1015,21 +1020,21 @@ func TestCommittedFenceOnlyShard(t *testing.T) {
 	key := view.QueryViewKey()
 	fence := []*viewpb.QueryViewOfShard{view.IntoProto()}
 	h.FenceCommittedUpViews(fence)
-	shard := h.shards[key.ShardID]
-	candidate := newPreparingSNView(2).IntoProto()
-	require.True(t, h.IsNonEquivalentReplacement(candidate))
-	_, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
+	nextView := newPreparingSNView(2).IntoProto()
+	require.True(t, h.IsNonEquivalentReplacement(nextView))
+	cand, err := h.InspectCandidate(t.Context(), key.ShardID, candidate.RouteRequest{})
 	require.NoError(t, err)
-	require.True(t, wait.recovering)
+	require.Nil(t, cand.Target)
+	require.True(t, cand.Recovering)
 	h.ClearCommittedUpFence(key)
 	require.Empty(t, h.shards)
 	select {
-	case <-wait.changed:
+	case <-cand.Changed:
 	default:
 		t.Fatal("clear did not wake planning")
 	}
 	h.FenceCommittedUpViews(fence)
-	shard = h.shards[key.ShardID]
+	shard := h.shards[key.ShardID]
 	h.CloseForHandoff()
 	require.Empty(t, shard.committedUpFences)
 	require.Empty(t, h.shards)
