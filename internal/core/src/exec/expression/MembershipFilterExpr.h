@@ -221,7 +221,8 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     // treats any non-RawData path as "execute all at once", which would size
     // the batch to the whole segment and materialize an active_count-wide
     // OffsetVector (~400MiB for 100M rows) in a single pass. Force batched
-    // execution so the reverse-lookup path stays bounded to batch_size.
+    // execution so the reverse-lookup path stays bounded to batch_size, like
+    // MatchExpr.
     bool
     CanExecuteAllAtOnce() const override {
         return false;

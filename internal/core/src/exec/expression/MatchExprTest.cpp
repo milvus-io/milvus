@@ -4151,14 +4151,6 @@ class BitmapInputSpyExpr : public exec::Expr {
         return inputs_[0]->CanUseOffsetsForSequentialBatch();
     }
     bool
-    CanExecuteAllAtOnce() const override {
-        return inputs_[0]->CanExecuteAllAtOnce();
-    }
-    void
-    SetExecuteAllAtOnce() override {
-        inputs_[0]->SetExecuteAllAtOnce();
-    }
-    bool
     ConsumesBitmapInput() const override {
         return inputs_[0]->ConsumesBitmapInput();
     }
@@ -4266,13 +4258,12 @@ TEST_F(SealedMatchExprTest, NoCandidatesSkipRealNestedIndexThenResume) {
     EXPECT_EQ(guard->calls, 1);
 }
 
-TEST_F(SealedMatchExprTest,
-       IndexedChildSkipsBitmapProjectionAndAllowsAllAtOnce) {
+TEST_F(SealedMatchExprTest, IndexedChildSkipsBitmapProjectionAndStaysBatched) {
     ScopedSchemaHandle handle(*schema_);
 
     // 1. Exact scalar-indexed child skips element candidate expansion for
-    //    partial candidates, still short-circuits candidates.none() batches,
-    //    and allows CanExecuteAllAtOnce().
+    //    partial candidates and still short-circuits candidates.none()
+    //    batches. The expression stays batched, so that skip is kept.
     {
         const auto bytes = handle.Parse(
             "match_any(struct_array, $[sub_str] == \"aaa\" && $[sub_int] > "
@@ -4291,7 +4282,8 @@ TEST_F(SealedMatchExprTest,
             std::make_shared<BitmapInputSpyExpr>(match->GetInputsRef()[0]);
         match->GetInputsRef()[0] = spy;
 
-        EXPECT_TRUE(match->CanExecuteAllAtOnce());
+        EXPECT_FALSE(match->CanExecuteAllAtOnce());
+        EXPECT_FALSE(exprs.CanExecuteAllAtOnce());
         exec::EvalCtx ctx(&exec);
         for (size_t start = 0; start < N_; start += 100) {
             TargetBitmap parent(100, false);
@@ -4322,7 +4314,8 @@ TEST_F(SealedMatchExprTest,
         }
     }
 
-    // 2. Single-pass all-at-once execution when EXEC_EVAL_EXPR_BATCH_SIZE < N_.
+    // 2. A conjunction with an indexed MATCH stays batched, although its
+    //    other input can run all at once.
     {
         const auto bytes = handle.Parse(
             "match_any(struct_array, $[sub_str] == \"aaa\" && $[sub_int] > "
@@ -4333,7 +4326,7 @@ TEST_F(SealedMatchExprTest,
             plan->plan_node_->plannodes_->sources().front());
         ASSERT_NE(filter, nullptr);
         exec::QueryContext query(
-            "indexed_all_at_once", seg_.get(), N_, MAX_TIMESTAMP);
+            "indexed_conjunct_batched", seg_.get(), N_, MAX_TIMESTAMP);
         exec::ExecContext exec(&query);
         exec::ExprSet exprs({filter->filter()}, &exec, /*null_rejecting=*/true);
         auto match = exprs.expr(0);
@@ -4341,7 +4334,6 @@ TEST_F(SealedMatchExprTest,
             std::make_shared<BitmapInputSpyExpr>(match->GetInputsRef()[0]);
         match->GetInputsRef()[0] = spy;
 
-        // Also confirm parent PhyConjunctFilterExpr inherits CanExecuteAllAtOnce.
         auto always_true = std::make_shared<expr::AlwaysTrueExpr>();
         exec::PhyConjunctFilterExpr conj(
             {std::make_shared<exec::PhyAlwaysTrueExpr>(
@@ -4356,24 +4348,27 @@ TEST_F(SealedMatchExprTest,
             /*is_and=*/true,
             nullptr);
         conj.MarkNullRejecting();
-        ASSERT_TRUE(conj.CanExecuteAllAtOnce());
-        conj.SetExecuteAllAtOnce();
+        ASSERT_TRUE(conj.GetInputsRef()[0]->CanExecuteAllAtOnce());
+        ASSERT_FALSE(conj.CanExecuteAllAtOnce());
 
         exec::EvalCtx ctx(&exec);
-        VectorPtr result;
-        conj.Eval(ctx, result);
-        auto col = std::dynamic_pointer_cast<ColumnVector>(result);
-        ASSERT_NE(col, nullptr);
-        EXPECT_EQ(col->size(), N_);
-        EXPECT_EQ(spy->calls, 1);
-        TargetBitmapView bits(col->GetRawData(), col->size());
-        for (size_t i = 0; i < N_; ++i) {
-            EXPECT_EQ(bool(bits[i]), CountMatchingElements(i, "aaa", 100) > 0);
+        for (size_t start = 0; start < N_; start += 100) {
+            VectorPtr result;
+            conj.Eval(ctx, result);
+            auto col = std::dynamic_pointer_cast<ColumnVector>(result);
+            ASSERT_NE(col, nullptr);
+            ASSERT_EQ(col->size(), 100);
+            TargetBitmapView bits(col->GetRawData(), col->size());
+            for (size_t i = 0; i < 100; ++i) {
+                EXPECT_EQ(bool(bits[i]),
+                          CountMatchingElements(start + i, "aaa", 100) > 0);
+            }
         }
+        EXPECT_EQ(spy->calls, static_cast<int>(N_ / 100));
     }
 
-    // 3. Pattern-match subtrees still consume bitmap_input and keep
-    //    CanExecuteAllAtOnce() == false even with a scalar index loaded.
+    // 3. Pattern-match subtrees still consume bitmap_input, even with a
+    //    scalar index loaded.
     {
         const auto bytes =
             handle.Parse("match_any(struct_array, $[sub_str] like \"aa%\")");
@@ -4391,7 +4386,6 @@ TEST_F(SealedMatchExprTest,
             std::make_shared<BitmapInputSpyExpr>(match->GetInputsRef()[0]);
         match->GetInputsRef()[0] = spy;
 
-        EXPECT_FALSE(match->CanExecuteAllAtOnce());
         exec::EvalCtx ctx(&exec);
         TargetBitmap parent(100, false);
         for (size_t i = 0; i < 100; i += 2) {
@@ -4615,8 +4609,7 @@ TEST_F(SealedMatchExprTestNoIndex, MatchExactNoIndex) {
         });
 }
 
-TEST_F(SealedMatchExprTestNoIndex,
-       RawDataChildKeepsBitmapInputAndDisablesAllAtOnce) {
+TEST_F(SealedMatchExprTestNoIndex, RawDataChildKeepsBitmapInput) {
     ScopedSchemaHandle handle(*schema_);
     const auto bytes = handle.Parse(
         "match_any(struct_array, $[sub_str] == \"aaa\" && $[sub_int] > 100)");
@@ -4631,7 +4624,6 @@ TEST_F(SealedMatchExprTestNoIndex,
     auto spy = std::make_shared<BitmapInputSpyExpr>(match->GetInputsRef()[0]);
     match->GetInputsRef()[0] = spy;
 
-    EXPECT_FALSE(match->CanExecuteAllAtOnce());
     exec::EvalCtx ctx(&exec);
     TargetBitmap parent(100, false);
     for (size_t i = 0; i < 100; i += 2) {
