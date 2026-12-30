@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -543,25 +544,8 @@ func (m *L0Materializer) materialize(ctx context.Context, task *materializeTask)
 	return nil
 }
 
-// checkAdmission shares one bounded probe between capacity and idle. Only
-// complete below-target reads may populate the exact prefix cache.
-func (m *L0Materializer) checkAdmission(ctx context.Context, after, target uint64, stats walsummary.TransformStats, p Policy, idle bool) (bool, uint64, uint64, error) {
-	if p.admits(stats.Bytes, stats.Rows, idle) {
-		return true, 0, 0, nil
-	}
-	limits := walsummary.ReadLimits{MaxRows: p.MaxRows, MaxBytes: p.MaxBytes}
-	if idle {
-		limits.MaxRows, limits.MaxBytes = max(p.MinRowNumFromIdle, 1), 0
-	}
-	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, limits)
-	if err != nil {
-		return false, 0, 0, classifySummaryReadError(err)
-	}
-	if batch.FastForwardTimeTick > after {
-		return false, 0, 0, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
-	}
-	var rows uint64
-	for _, entry := range batch.Entries {
+func countTransformRows(entries []*streamingpb.TransformLogEntry) (rows uint64) {
+	for _, entry := range entries {
 		for _, block := range entry.GetDelete().GetBlocks() {
 			rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
 		}
@@ -569,13 +553,67 @@ func (m *L0Materializer) checkAdmission(ctx context.Context, after, target uint6
 			rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
 		}
 	}
-	size := batch.Bytes
+	return rows
+}
+
+// checkAdmission shares one bounded probe between capacity and idle. Only
+// complete below-target reads may populate the exact prefix cache.
+func (m *L0Materializer) checkAdmission(ctx context.Context, after, target uint64, stats walsummary.TransformStats, p Policy, idle bool) (bool, uint64, uint64, error) {
+	if p.admits(stats.Bytes, stats.Rows, idle) {
+		return true, 0, 0, nil
+	}
+	if idle {
+		return m.probeIdle(ctx, after, target, p)
+	}
+	limits := walsummary.ReadLimits{MaxRows: p.MaxRows, MaxBytes: p.MaxBytes}
+	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, limits)
+	if err != nil {
+		return false, 0, 0, classifySummaryReadError(err)
+	}
+	if batch.FastForwardTimeTick > after {
+		return false, 0, 0, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
+	}
+	size, rows := batch.Bytes, countTransformRows(batch.Entries)
 	// A complete next entry that did not fit also proves capacity.
-	if p.admits(size, rows, idle) || batch.CoveredThrough < min(target, batch.ReadableThrough) {
+	if p.admits(size, rows, false) || batch.CoveredThrough < min(target, batch.ReadableThrough) {
 		return true, size, rows, nil
 	}
 	if batch.CoveredThrough < target {
 		return false, 0, 0, nodescheduler.ErrDelay
 	}
 	return false, size, rows, nil
+}
+
+// probeIdle counts Delete rows across (after, target] under a per-page byte
+// safety bound so disabling capacity limits cannot trigger an unbounded read.
+func (m *L0Materializer) probeIdle(ctx context.Context, after, target uint64, p Policy) (bool, uint64, uint64, error) {
+	minRows := max(p.MinRowNumFromIdle, 1)
+	maxBytes := p.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = defaultMaterializeMaxBytes
+	}
+	var size, rows uint64
+	for cursor := after; ; {
+		limits := walsummary.ReadLimits{MaxRows: minRows - rows, MaxBytes: maxBytes}
+		batch, err := m.reader.ReadTransform(ctx, m.vchannel, cursor, target, limits)
+		if err != nil {
+			return false, 0, 0, classifySummaryReadError(err)
+		}
+		if batch.FastForwardTimeTick > cursor {
+			return false, 0, 0, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
+		}
+		size += batch.Bytes
+		rows += countTransformRows(batch.Entries)
+		if p.admits(size, rows, true) {
+			return true, size, rows, nil
+		}
+		if batch.CoveredThrough < min(target, batch.ReadableThrough) && batch.CoveredThrough > cursor {
+			cursor = batch.CoveredThrough
+			continue
+		}
+		if batch.CoveredThrough < target {
+			return false, 0, 0, nodescheduler.ErrDelay
+		}
+		return false, size, rows, nil
+	}
 }

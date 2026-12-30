@@ -1085,11 +1085,10 @@ the prefix slices to the sealed chunk. They leave the pending queue with
 the uploaded chunk once the durable prefix advances.
 
 Full durable sections supply totals. Partial sections contribute upper
-bounds. A bounded L0 probe ending inside a section can reuse the decoded
-records to index that boundary, avoiding repeated reads when L advances
-inside the same section. Only one temporary boundary index is kept per
-VChannel, released on replacement, consumption through its end or channel
-removal. Neither prefix index is persisted. See [L0 admission](summary_l0_materializer.md#51-reasons-to-materialize).
+bounds. When a complete below-target L0 probe finishes, the L0 consumer
+caches the exact bytes and rows through its captured boundary and adds
+only suffix bounds as `safe` advances, clearing the proof when `M`
+advances. The staged prefix slices are not persisted. See [L0 admission](summary_l0_materializer.md#51-reasons-to-materialize).
 
 Remote/QN subscription retention and cross-owner GC fencing remain separate
 follow-up work.

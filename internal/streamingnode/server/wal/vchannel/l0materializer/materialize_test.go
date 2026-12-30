@@ -968,11 +968,7 @@ func TestDurablePrefixProbeReusedByCapacityAndIdle(t *testing.T) {
 			patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
 				if through == 101 {
 					require.EqualValues(t, 100, limits.MaxRows)
-					if idle {
-						require.Zero(t, limits.MaxBytes)
-					} else {
-						require.Equal(t, p.MaxBytes, limits.MaxBytes)
-					}
+					require.Equal(t, p.MaxBytes, limits.MaxBytes)
 				}
 				return read(manager, ctx, vc, after, through, limits)
 			}).Build()
@@ -1078,4 +1074,78 @@ func TestPartialProbeRequiresCoverageAndCountsWholeEntries(t *testing.T) {
 	ready, _, _, err = m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 3}, Policy{MaxRows: 3}, false)
 	require.ErrorIs(t, err, nodescheduler.ErrDelay)
 	require.False(t, ready)
+}
+
+func TestIdleProbeByteBoundedPaging(t *testing.T) {
+	t.Run("default_byte_bound_when_capacity_disabled", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		observeDelete(t, m, 100)
+		var seen []walsummary.ReadLimits
+		var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+		patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+			seen = append(seen, limits)
+			return read(manager, ctx, vc, after, through, limits)
+		}).Build()
+		defer patch.UnPatch()
+
+		ready, size, rows, err := m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.EqualValues(t, 1, rows)
+		require.Positive(t, size)
+		require.Equal(t, []walsummary.ReadLimits{{MaxRows: 2, MaxBytes: defaultMaterializeMaxBytes}}, seen)
+	})
+
+	t.Run("pages_under_byte_limit_until_admitted_or_covered", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		observeDelete(t, m, 100)
+		observeDelete(t, m, 200)
+		observeDelete(t, m, 300)
+		var seen []walsummary.ReadLimits
+		var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+		patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+			seen = append(seen, limits)
+			return read(manager, ctx, vc, after, through, limits)
+		}).Build()
+		defer patch.UnPatch()
+
+		// Each entry fits individually under 25 bytes, so 3 entries require 3 pages.
+		ready, size, rows, err := m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 3}, Policy{MaxBytes: 25, MinRowNumFromIdle: 3}, true)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.EqualValues(t, 3, rows)
+		require.Positive(t, size)
+		require.Equal(t, []walsummary.ReadLimits{
+			{MaxRows: 3, MaxBytes: 25},
+			{MaxRows: 2, MaxBytes: 25},
+			{MaxRows: 1, MaxBytes: 25},
+		}, seen)
+
+		// Below-threshold prefix still accumulates exact counts across all pages.
+		seen = nil
+		ready, exactSize, exactRows, err := m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 4}, Policy{MaxBytes: 25, MinRowNumFromIdle: 4}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.EqualValues(t, 3, exactRows)
+		require.Equal(t, size, exactSize)
+		require.Len(t, seen, 3)
+
+		// Unreadable suffix delays rather than caching an incomplete prefix.
+		ready, _, _, err = m.checkAdmission(t.Context(), 0, 400, walsummary.TransformStats{UpperRows: 4}, Policy{MaxBytes: 25, MinRowNumFromIdle: 4}, true)
+		require.ErrorIs(t, err, nodescheduler.ErrDelay)
+		require.False(t, ready)
+	})
+
+	t.Run("propagates_read_and_fast_forward_errors", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		patchErr := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{}, io.ErrUnexpectedEOF).Build()
+		_, _, _, err := m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		patchErr.UnPatch()
+		require.True(t, isTerminalMaterializeError(err))
+
+		patchFF := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{FastForwardTimeTick: 50}, nil).Build()
+		_, _, _, err = m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		patchFF.UnPatch()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
 }

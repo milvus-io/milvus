@@ -168,8 +168,10 @@ Only an upper bound reaching the applicable target can schedule a probe.
 A complete below-target probe caches the exact bytes and rows through its
 captured boundary. Reuse both counts for capacity and idle and add only
 the suffix bounds when safe advances. Clear the proof when M advances.
-A fence-clamped inconclusive probe retries without caching. An entry that
-would overflow a bounded read also proves the threshold was reached.
+A fence-clamped inconclusive probe retries without caching. For capacity,
+an entry that would overflow a bounded read also proves the threshold was
+reached; idle probes page under the byte bound until the row minimum is
+met or `target` is covered.
 
 ManualFlush, FlushAll and lifecycle operations whose completion/cleanup needs
 L0 output create explicit requests through the VChannel owner. Ordinary
