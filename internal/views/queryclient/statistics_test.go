@@ -95,6 +95,33 @@ func TestStatisticsRejectsMissingSNResult(t *testing.T) {
 	require.ErrorContains(t, err, "misses growing result")
 }
 
+// Wire validation normally rejects these cases in Phase 1. Inject a bad
+// local projection to exercise the dispatch boundary independently.
+func TestStatisticsRejectsInvalidPreparedPlan(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		resp := statisticsResponse(1, 42, 11)
+		projected := &executionPlan{QueryPlanGroup: statisticsResponse(1, 42).Groups[0]}
+		want := "non-QueryNode worker"
+		if missing {
+			projected.GrowingInlineResponse = nil
+			want = "misses growing result"
+		} else {
+			projected.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}}}
+		}
+		t.Run(want, func(t *testing.T) {
+			defer mockey.Mock((*fakeQueryPlanClient).getPlan).Return(resp, nil).Build().UnPatch()
+			prepare := mockey.Mock(prepareRoute).Return(&plannedShard{plan: &ShardPlan{}, response: projected}).Build()
+			defer prepare.UnPatch()
+			client := newTestShard(2, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
+			defer client.Close()
+			rows, err := client.statistics(t.Context(), "p_1v0", 1, &viewpb.StatisticsRequest{}, 99)
+			require.ErrorContains(t, err, want)
+			require.Zero(t, rows)
+			require.Equal(t, 1, prepare.Times())
+		})
+	}
+}
+
 func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 	mockey.PatchConvey("collection statistics combine one result per shard and return no partial count", t, func() {
 		var shardErr error

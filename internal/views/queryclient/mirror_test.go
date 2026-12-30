@@ -619,7 +619,7 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		client := &shardExecutor{}
 		primary := mirrorTestShard(resp)
 		primary.opts = dispatchOptions{observation: &dispatchObservation{collectionID: 1}, scope: qnScope{1, time.Second}}
-		result := raceMirror(ctx, nil, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+		result := raceMirror(ctx, client, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 			if !branch.opts.clonePayload || branch.opts.scope != primary.opts.scope {
 				t.Error("both branches must clone payloads and retain the QN scope")
 			}
@@ -735,7 +735,7 @@ func TestMirrorDetachedWarmupStopsOnClientClose(t *testing.T) {
 		resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
 		resp.Groups[0].Routes[1].Dispatch.WarmupTimeoutMs = 10000
 		started, stopped := make(chan struct{}), make(chan struct{})
-		result := raceMirror(t.Context(), clientCtx, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+		result := raceMirror(t.Context(), &shardExecutor{ctx: clientCtx}, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 			if branch.plan.Version.QueryVersion == 2 {
 				close(started)
 				<-ctx.Done()

@@ -370,40 +370,6 @@ func TestStreamHedgeTTFB(t *testing.T) {
 	}
 }
 
-func TestStreamHedgeGate(t *testing.T) {
-	for _, live := range []bool{false, true} {
-		gate := &breakerGate{}
-		r := NewQueryRetryContext()
-		b := NewCircuitBreaker(CircuitBreakerConfig{})
-		key := logicalShard{100, "p_100v0"}
-		a := &dispatchObservation{collectionID: 100, hasDifferentReplica: true}
-		ctx := WithQueryRetryContext(t.Context(), r)
-		failure := &workNodeFailure{node: qviews.NewQueryNode(11), nodeID: 11, shardID: qviews.ShardID{VChannel: key.vchannel, ReplicaID: 1}, err: merr.ErrServiceUnavailable}
-		gate.record(ctx, a, failure, b)
-		require.False(t, r.WorkerAttributedFailure())
-		if live {
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			for range 16 {
-				wg.Go(func() { <-start; gate.record(ctx, a, failure, b) })
-			}
-			wg.Go(func() { <-start; gate.activate(b) })
-			close(start)
-			wg.Wait()
-			gate.record(ctx, a, failure, b)
-			require.Len(t, r.shards[key].transient.avoid, 18)
-		} else {
-			gate.freezeAndReplay(b)
-			gate.freezeAndReplay(b)
-			gate.record(ctx, a, failure, b)
-			require.Len(t, r.shards[key].transient.avoid, 1)
-		}
-		require.Contains(t, a.takeFailedWorkers(), int64(11))
-		require.Nil(t, a.takeFailedWorkers())
-		require.Empty(t, gate.buffered)
-	}
-}
-
 func TestStreamHedgePendingStages(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tracker := &pendingQNTracker{}
@@ -544,7 +510,7 @@ func TestStreamHedgeLateOpenOrQueued(t *testing.T) {
 								}
 							}
 							group := &workerGroup[*internalpb.SearchResults]{
-								arbitratedStream: &arbitratedStream[*internalpb.SearchResults]{ReduceStream: child, ctx: ctx, failures: &workerFailures{}},
+								arbitratedStream: &arbitratedStream[*internalpb.SearchResults]{ReduceStream: child, ctx: ctx, failures: &reducerFailures{}},
 								cancel:           func() {},
 							}
 							return []*workerGroup[*internalpb.SearchResults]{group}, nil
@@ -594,6 +560,36 @@ func TestStreamHedgeLateOpenOrQueued(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStreamHedgeCanceledBeforeClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setup, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// The coordinator has selected the alternate but has not handed out
+		// its primed stream. Setup cancellation must release both branches.
+		defer mockey.Mock((*shardExecutor).recordOvertaken).To(func(*shardExecutor, context.Context, int64, *pendingQNTracker, time.Time, time.Duration) {
+			cancel()
+		}).Build().UnPatch()
+		req := newTestSearchRequest(1)
+		primary := &closeOnlyStream{entered: make(chan struct{}), closed: make(chan struct{})}
+		winner := &fakeSearchStream{}
+		s := hedgeTestClient(t, streamPlan(req, "p_100v0", true), &legacyServiceClient{
+			searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+				if node == qviews.NewQueryNode(11) {
+					return primary, nil
+				}
+				return winner, nil
+			},
+		})
+		streams, plan, err := s.SearchStreams(t.Context(), &ShardSearchRequest{Req: req, VChannel: "p_100v0", setupCtx: setup}, 128)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, streams)
+		require.Nil(t, plan)
+		synctest.Wait()
+		require.EqualValues(t, 1, primary.closes.Load())
+		require.Equal(t, 1, winner.closeCount())
+	})
 }
 
 func TestStreamHedgeSetupCanceledDuringPrime(t *testing.T) {

@@ -118,7 +118,6 @@ type shardExecParams struct {
 	barrierMVCC      uint64                    // Optional consistency barrier, exclusive with mvcc.
 	wholeRetry       bool                      // Legacy whole-Proxy retries bypass handoff.
 
-	round        *hybridReceiveRound
 	buildPlanReq func(string) *viewpb.GetQueryPlanRequest
 }
 

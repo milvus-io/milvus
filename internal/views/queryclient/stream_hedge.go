@@ -20,7 +20,8 @@ type streamBranch[T any] struct {
 	discarded, published     bool
 	streams                  []*workerGroup[T]
 	planCancel, streamCancel context.CancelFunc
-	gate                     breakerGate
+	gate                     failureGate
+	observation              *dispatchObservation
 }
 
 // claim follows a successful prime. Only the foreground can discard the
@@ -87,19 +88,17 @@ func (b *streamBranch[T]) prime(execCtx, planCtx, streamCtx context.Context, sha
 	return first, err
 }
 
-func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor, params *shardExecParams, r *shardRetryState,
+func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor, cfg SelectionConfig, r *shardRetryState,
 	primary *plannedShard, open streamOpener[T],
-) attemptResult[streamResult[T]] {
-	cfg := params.selection
-
+) attemptResult[openedStream[T]] {
 	var branches [2]*streamBranch[T]
 	discard := func(i int) {
 		b := branches[i]
-		b.gate.freezeAndReplay(s.breaker)
+		b.gate.freezeAndReplay(execCtx, b.observation, s.breaker)
 		b.discard()
 	}
 	first, shard, winner, sent, err := raceQN(execCtx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() ([]firstChunk[T], error) {
-		b := &streamBranch[T]{}
+		b := &streamBranch[T]{observation: shard.opts.observation}
 		branches[i] = b
 		shard.opts.gate = &b.gate
 		var plan, stream context.Context
@@ -108,7 +107,7 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor,
 
 		return func() ([]firstChunk[T], error) { return b.prime(execCtx, plan, stream, shard, open) }
 	}, discard)
-	result := attemptResult[streamResult[T]]{plan: shard.plan, err: err}
+	result := attemptResult[openedStream[T]]{plan: shard.plan, err: err}
 	if err != nil {
 		return result
 	}
@@ -119,8 +118,10 @@ func runStreamHedge[T any](execCtx, streamCtx context.Context, s *shardExecutor,
 		result.err = err
 		return result
 	}
-	b.gate.activate(s.breaker)
-	result.value = streamResult[T]{streamCancel: b.streamCancel, replicaID: result.plan.ShardID.ReplicaID, hedgeSent: sent, hasAlternative: shard.hasDifferentReplica}
-	result.value.publish(streams, first, params, r, result.plan)
+	b.gate.activate(execCtx, b.observation, s.breaker)
+	result.value = openedStream[T]{
+		groups: streams, first: first, streamCancel: b.streamCancel,
+		hedgeSent: sent, hasAlternative: shard.hasDifferentReplica,
+	}
 	return result
 }

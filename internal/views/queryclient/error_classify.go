@@ -100,11 +100,6 @@ func classifyQueryError(err error) queryErrorClass {
 	}
 }
 
-func isOverloadErr(err error) bool {
-	class := classifyQueryError(err)
-	return class == queryQNOverload || class == queryWALOverload
-}
-
 func canRestartStream(err error) bool {
 	switch classifyQueryError(err) {
 	case queryViewFailure, queryNodeFailure, queryTransient, queryQNOverload:

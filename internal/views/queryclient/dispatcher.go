@@ -49,8 +49,8 @@ func (s workerDispatcher) fanOutToWorkNodes(
 type dispatchOptions struct {
 	observation    *dispatchObservation
 	scope          qnScope
-	failures       *workerFailures
-	gate           *breakerGate
+	failures       *reducerFailures
+	gate           *failureGate
 	pending        *pendingQNTracker
 	clonePayload   bool
 	mirrorDeadline *atomic.Pointer[time.Time]
@@ -73,35 +73,37 @@ const (
 	gateFrozen
 )
 
-type gatedFailure struct {
-	ctx         context.Context
-	observation *dispatchObservation
-	failure     *workNodeFailure
-}
-
-type breakerGate struct {
+// A branch defers observations until the foreground freezes it or hands
+// a winning stream to the caller. Only live streams observe subsequent RPCs.
+type failureGate struct {
 	mu       sync.Mutex
 	state    gateState
-	buffered []gatedFailure
+	buffered []*workNodeFailure
 }
 
-func (g *breakerGate) record(ctx context.Context, observation *dispatchObservation, failure *workNodeFailure, breaker *CircuitBreaker) {
+func (g *failureGate) record(ctx context.Context, observation *dispatchObservation, failure *workNodeFailure, b *CircuitBreaker) {
 	g.mu.Lock()
 	state := g.state
 	if state == gateDeferred {
-		g.buffered = append(g.buffered, gatedFailure{ctx, observation, failure})
+		g.buffered = append(g.buffered, failure)
 	}
 	g.mu.Unlock()
 	if state == gateLive {
-		failure.observe(ctx, observation, breaker)
+		failure.observe(ctx, observation, b)
 	}
 }
 
-func (g *breakerGate) activate(b *CircuitBreaker) { g.replay(gateLive, b) }
+func (g *failureGate) activate(ctx context.Context, observation *dispatchObservation, b *CircuitBreaker) {
+	g.replay(ctx, gateLive, observation, b)
+}
 
-func (g *breakerGate) freezeAndReplay(b *CircuitBreaker) { g.replay(gateFrozen, b) }
+func (g *failureGate) freezeAndReplay(ctx context.Context, observation *dispatchObservation, b *CircuitBreaker) {
+	g.replay(ctx, gateFrozen, observation, b)
+}
 
-func (g *breakerGate) replay(state gateState, b *CircuitBreaker) {
+// The foreground supplies attribution. In particular, detached mirror RPCs
+// carry no retry context, but their foreground failures belong to the primary.
+func (g *failureGate) replay(ctx context.Context, state gateState, observation *dispatchObservation, b *CircuitBreaker) {
 	g.mu.Lock()
 	if g.state != gateDeferred {
 		g.mu.Unlock()
@@ -111,21 +113,25 @@ func (g *breakerGate) replay(state gateState, b *CircuitBreaker) {
 	buffered := g.buffered
 	g.buffered = nil
 	g.mu.Unlock()
-	for _, f := range buffered {
-		f.failure.observe(f.ctx, f.observation, b)
+	for _, failure := range buffered {
+		failure.observe(ctx, observation, b)
 	}
 }
 
-// A reducer can report just one error after joining its children. Keep all
-// independent RPC failures for arbitration. Mirror warmup also uses a private
-// buffer so its foreground owner controls when observations stop.
-type workerFailures struct {
+// A reducer reports one error after joining its children. Keep independent
+// RPC failures for arbitration, separate from routing observations.
+type reducerFailures struct {
 	mu       sync.Mutex
-	deferred bool
 	failures []*workNodeFailure
 }
 
-func (f *workerFailures) take() []*workNodeFailure {
+func (f *reducerFailures) add(failure *workNodeFailure) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = append(f.failures, failure)
+}
+
+func (f *reducerFailures) take() []*workNodeFailure {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	failures := f.failures
@@ -162,12 +168,7 @@ func (c workerDispatcher) workerError(ctx context.Context, node qviews.WorkNode,
 		}
 	}
 	if group := c.opts.failures; group != nil {
-		group.mu.Lock()
-		group.failures = append(group.failures, failure)
-		group.mu.Unlock()
-		if group.deferred {
-			return failure
-		}
+		group.add(failure)
 	}
 	if gate := c.opts.gate; gate != nil {
 		gate.record(ctx, c.opts.observation, failure, c.owner.breaker)

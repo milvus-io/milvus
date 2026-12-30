@@ -8,7 +8,7 @@ import (
 
 // raceMirror publishes the first successful branch. Only the optional target
 // may outlive the foreground request, bounded by the timeout supplied by SN.
-func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
+func raceMirror[T any](ctx context.Context, s *shardExecutor, source *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
 	target := prepareRoute(source.mirror, dispatchOptions{scope: source.opts.scope, clonePayload: true})
@@ -17,10 +17,10 @@ func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 	source.opts.clonePayload = true
 	primaryCtx, cancelPrimary := context.WithCancel(ctx)
 	defer cancelPrimary()
-	mirrorCtx, cancelMirror := context.WithCancel(context.WithoutCancel(ctx))
+	mirrorCtx, cancelMirror := context.WithCancel(WithQueryRetryContext(context.WithoutCancel(ctx), nil))
 	var stopClientCancel func() bool
-	if clientCtx != nil {
-		stopClientCancel = context.AfterFunc(clientCtx, cancelMirror)
+	if s.ctx != nil {
+		stopClientCancel = context.AfterFunc(s.ctx, cancelMirror)
 	}
 	cleanup := func() {
 		if stopClientCancel != nil {
@@ -28,12 +28,6 @@ func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 		}
 		cancelMirror()
 	}
-	detached := false
-	defer func() {
-		if !detached {
-			cleanup()
-		}
-	}()
 	// A filter RPC can still be in flight when the source wins. Subsequent
 	// fanouts then run as background work without the old admission budget.
 	var foreground atomic.Pointer[time.Time]
@@ -55,9 +49,29 @@ func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 		}()
 		return responses
 	}
+	detach := false
+	var gates [2]failureGate
+	source.opts.gate, target.opts.gate = &gates[0], &gates[1]
+	defer func() {
+		for i := range gates {
+			gates[i].freezeAndReplay(ctx, source.opts.observation, s.breaker)
+		}
+		if !detach {
+			cleanup()
+			return
+		}
+		// Drop the foreground deadline only after both gates have closed.
+		foreground.Store(nil)
+		deadline := time.AfterFunc(timeout, cancelMirror)
+		go func() {
+			<-done
+			deadline.Stop()
+			cleanup()
+		}()
+	}()
 	launch(primaryCtx, source, false)
 	buffer := launch(mirrorCtx, target, true)
-	var primary, mirrorRes attemptResult[*batchResponses[T]]
+	var primaryErr, mirrorErr error
 	for remaining := 2; remaining > 0; remaining-- {
 		select {
 		case <-ctx.Done():
@@ -67,33 +81,28 @@ func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 				completed.result.err = err
 				return completed.result
 			}
-			if completed.mirror {
-				mirrorRes = completed.result
-			} else {
-				primary = completed.result
-			}
 			if completed.result.err != nil {
+				if completed.mirror {
+					mirrorErr = completed.result.err
+				} else {
+					primaryErr = completed.result.err
+				}
 				continue
 			}
 			if completed.mirror {
 				return completed.result
 			}
 			buffer.discard()
-			if remaining == 2 && timeout > 0 {
-				detached = true
-				foreground.Store(nil)
-				deadline := time.AfterFunc(timeout, cancelMirror)
-				go func() {
-					<-done
-					deadline.Stop()
-					cleanup()
-				}()
-			}
+			detach = remaining == 2 && timeout > 0
 			return completed.result
 		}
 	}
-	if isOverloadErr(primary.err) && !isOverloadErr(mirrorRes.err) && retryableQueryError(mirrorRes.err) {
-		return mirrorRes
+	// Only dual failure reaches this point. A mixed failure cannot authorize
+	// the one overload switch, even when QN overload wins arbitration.
+	err := selectFailure(ctx, []error{primaryErr, mirrorErr})
+	if classifyQueryError(err) == queryQNOverload &&
+		(classifyQueryError(primaryErr) != queryQNOverload || classifyQueryError(mirrorErr) != queryQNOverload) {
+		source.hasDifferentReplica = false
 	}
-	return primary
+	return attemptResult[*batchResponses[T]]{plan: source.plan, err: err}
 }

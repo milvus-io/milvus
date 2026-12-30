@@ -10,6 +10,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
 	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -17,6 +18,33 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func (o openedStream[T]) single() reduce.ReduceStream[T] {
+	if o.first == nil {
+		return o.groups[0]
+	}
+	first := o.first[0]
+	return ha.NewPrimedReduceStream[T](o.groups[0], first.value, first.err, nil)
+}
+
+func (o openedStream[T]) publishSingle(ctx context.Context, cancel context.CancelFunc, plan *ShardPlan,
+	retry *shardRetryState, setup func(context.Context) attemptResult[openedStream[T]],
+) *shardReduceStream[T] {
+	published := *plan
+	return &shardReduceStream[T]{
+		stream: o.single(), ctx: ctx, cancel: cancel, workerCancel: o.streamCancel, plan: &published,
+		restart: func(err error) (reduce.ReduceStream[T], context.CancelFunc, *ShardPlan, error) {
+			if err := retry.prepareRetry(ctx, err); err != nil {
+				return nil, nil, nil, err
+			}
+			next := setup(ctx)
+			if next.err != nil {
+				return nil, nil, nil, next.err
+			}
+			return next.value.single(), next.value.streamCancel, next.plan, nil
+		},
+	}
+}
 
 // shardReduceStream can replace a failed vchannel attempt only before returning
 // its first Chunk. After that boundary, the parent must discard its own state too.
@@ -111,7 +139,7 @@ func (s *shardExecutor) QueryStream(ctx context.Context, req *ShardQueryRequest,
 	reducerReq := shallowcopy.Message(request.Req)
 	reducerReq.SerializedExprPlan = nil
 	reducerReq = proto.CloneOf(reducerReq)
-	streams, plan, err := streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(_ context.Context, ctx context.Context, a *plannedShard, _ func(context.CancelFunc)) (streams []*workerGroup[*internalpb.RetrieveResults], err error) {
+	streams, plan, err := streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, nil, func(_ context.Context, ctx context.Context, a *plannedShard, _ func(context.CancelFunc)) (streams []*workerGroup[*internalpb.RetrieveResults], err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
 		plan := a.response

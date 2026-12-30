@@ -171,7 +171,7 @@ func TestHybridMirrorWarmupKeepsIndependentRequests(t *testing.T) {
 	primary := prepareRoute(pick.Primary, dispatchOptions{})
 	primary.mirror, primary.warmupTimeoutMs = pick.Mirror, 5000
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	result := raceMirror(t.Context(), client.ctx, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+	result := raceMirror(t.Context(), client, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 		err := client.dispatch(branch.opts).prepareSearchOptimization(ctx, branch.response, branch.plan.ShardID, 1, &searchOptimization{}, nil)
 		branch.response.GetLegacySearchRequest().SubReqs[0].Topk = branch.response.Version.QueryVersion
 		if branch == primary {

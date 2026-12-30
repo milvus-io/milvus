@@ -38,7 +38,7 @@ func openWorkerStreams[T any](ctx context.Context, s *shardExecutor, a *plannedS
 	workerCtxs := make([]context.Context, count)
 	cancels := make([]context.CancelFunc, count)
 	children := make([][]reduce.ReduceStream[T], count)
-	failures := make([]workerFailures, count)
+	failures := make([]reducerFailures, count)
 	hybrid := a.response.GetLegacySearchRequest().GetIsAdvanced()
 	for i := range count {
 		if hybrid {
@@ -108,7 +108,7 @@ func openWorkerStreams[T any](ctx context.Context, s *shardExecutor, a *plannedS
 type arbitratedStream[T any] struct {
 	reduce.ReduceStream[T]
 	ctx       context.Context
-	failures  *workerFailures
+	failures  *reducerFailures
 	gated     bool
 	onFirst   func()
 	onFailure func(error)

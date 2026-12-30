@@ -14,7 +14,6 @@ func (req *ShardSearchRequest) params(cfg SelectionConfig, mode shardExecMode) *
 	return &shardExecParams{
 		selection:        cfg,
 		mode:             mode,
-		round:            req.round,
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
@@ -75,42 +74,6 @@ func (b *batchResponses[T]) discard() {
 	b.values = nil
 }
 
-// raceMirror owns first-success publication and warmup lifetime. The target
-// runs without foreground routing state from the outset. Only observations
-// available at foreground completion can affect this request.
-func runMirror[T any](ctx context.Context, s *shardExecutor, primary *plannedShard,
-	run func(context.Context, *plannedShard, *batchResponses[T]) error,
-) attemptResult[*batchResponses[T]] {
-	// Either loser may finish an RPC after the winner returns. Buffer both
-	// branches and publish only the evidence available at that boundary.
-	failures := &workerFailures{deferred: true}
-	var branches [2]error
-	result := raceMirror(ctx, s.ctx, primary, func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) error {
-		index := 0
-		if a != primary {
-			index = 1
-			ctx = WithQueryRetryContext(ctx, nil)
-		}
-		a.opts.failures = failures
-		err := run(ctx, a, responses)
-		branches[index] = err
-		return err
-	})
-	for _, failure := range failures.take() {
-		failure.observe(ctx, primary.opts.observation, s.breaker)
-	}
-	if result.err != nil && ctx.Err() == nil {
-		// Both branches have joined. A mixed failure must not unlock the
-		// one permitted overload switch.
-		result.err = selectFailure(ctx, branches[:])
-		if classifyQueryError(result.err) == queryQNOverload &&
-			(classifyQueryError(branches[0]) != queryQNOverload || classifyQueryError(branches[1]) != queryQNOverload) {
-			primary.hasDifferentReplica = false
-		}
-	}
-	return result
-}
-
 func batch[T any](s *shardExecutor, params *shardExecParams, r *shardRetryState,
 	prepare func(context.Context, *plannedShard, *searchOptimization) error,
 	dispatch func(context.Context, workerDispatcher, qviews.WorkNode, *executionPlan, qviews.ShardID, *searchOptimization) (*T, error),
@@ -138,7 +101,7 @@ func batch[T any](s *shardExecutor, params *shardExecParams, r *shardRetryState,
 	return func(ctx context.Context, primary *plannedShard, _ time.Time) attemptResult[*batchResponses[T]] {
 		var result attemptResult[*batchResponses[T]]
 		if primary.mirror != nil {
-			result = runMirror(ctx, s, primary, run)
+			result = raceMirror(ctx, s, primary, run)
 		} else if params.selection.HedgeEnabled && primary.hasDifferentReplica &&
 			r.overload == nil && r.retry.CanClaimExecHedge(r.key) {
 			result = runHedge(ctx, s, r, params.selection, primary, run)

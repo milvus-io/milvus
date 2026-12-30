@@ -175,3 +175,8 @@ func TestStreamingOverloadAfterOutputIsTerminal(t *testing.T) {
 	require.True(t, isOverloadErr(err))
 	require.NoError(t, stream.Close())
 }
+
+func isOverloadErr(err error) bool {
+	class := classifyQueryError(err)
+	return class == queryQNOverload || class == queryWALOverload
+}

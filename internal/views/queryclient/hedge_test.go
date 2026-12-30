@@ -89,7 +89,8 @@ func TestHedgeDispatchOptions(t *testing.T) {
 				opts := shard.opts
 				assert.Equal(t, shard == primary, opts.pending != nil)
 				assert.True(t, opts.clonePayload)
-				assert.True(t, opts.failures.deferred)
+				assert.Nil(t, opts.failures)
+				assert.NotNil(t, opts.gate)
 				assert.EqualValues(t, 1, opts.observation.collectionID)
 				assert.True(t, opts.observation.hasDifferentReplica)
 				assert.Equal(t, qnScope{1, params.selection.Decay}, opts.scope)
@@ -481,4 +482,87 @@ func TestOvertakenRPCsCountOncePerNode(t *testing.T) {
 	require.Zero(t, s.qnStats.Estimate(key, now, time.Second).Penalty)
 	s.qnStats.RecordFailure(t.Context(), key, now, now, time.Second)
 	require.Positive(t, s.qnStats.Estimate(key, now, time.Second).Penalty)
+}
+
+func TestFailureGateConcurrentRecord(t *testing.T) {
+	for _, transition := range []string{"freeze", "activate"} {
+		t.Run(transition, func(t *testing.T) {
+			var gate failureGate
+			r := NewQueryRetryContext()
+			ctx := WithQueryRetryContext(t.Context(), r)
+			b := NewCircuitBreaker(CircuitBreakerConfig{})
+			key := logicalShard{100, "p_100v0"}
+			a := &dispatchObservation{collectionID: key.collectionID, hasDifferentReplica: true}
+			record := func(id int64, err error) {
+				gate.record(ctx, a, &workNodeFailure{
+					node: qviews.NewQueryNode(id), nodeID: id, started: time.Now(),
+					shardID: qviews.ShardID{VChannel: key.vchannel, ReplicaID: id}, err: err,
+				}, b)
+			}
+			const workers = 32
+			var ready, done sync.WaitGroup
+			start, transitioned := make(chan struct{}), make(chan struct{})
+			ready.Add(workers)
+			for i := range workers {
+				id := int64(i + 1)
+				done.Go(func() {
+					record(id, merr.ErrServiceUnavailable)
+					ready.Done()
+					<-start
+					record(id+workers, merr.ErrServiceUnavailable)
+					<-transitioned
+					record(id+2*workers, merr.ErrServiceUnavailable)
+				})
+			}
+			ready.Wait()
+			require.False(t, r.WorkerAttributedFailure())
+			require.Nil(t, a.takeFailedWorkers())
+			record(101, viewerror.NewViewInvalidated("foreground"))
+			require.Empty(t, b.Snapshot(key.vchannel).ExcludedViews)
+			commit := gate.freezeAndReplay
+			if transition == "activate" {
+				commit = gate.activate
+			}
+			done.Go(func() {
+				<-start
+				commit(ctx, a, b)
+				close(transitioned)
+			})
+			close(start)
+			done.Wait()
+			commit(ctx, a, b)
+			record(102, viewerror.NewViewInvalidated("late"))
+			require.Nil(t, gate.buffered)
+
+			// Unlike sets of excluded views, transient avoidance retains duplicates.
+			// Racing records may fall on either side of a freeze, never both.
+			counts := make(map[int64]int)
+			for _, id := range r.takeTransient(key).avoid {
+				counts[id]++
+			}
+			for id := int64(1); id <= 3*workers; id++ {
+				switch {
+				case id <= workers || transition == "activate":
+					require.Equal(t, 1, counts[id], "node %d", id)
+				case id <= 2*workers:
+					require.LessOrEqual(t, counts[id], 1, "node %d", id)
+				default:
+					require.Zero(t, counts[id], "late node %d", id)
+				}
+			}
+			failed := a.takeFailedWorkers()
+			require.Contains(t, failed, int64(101))
+			views := b.Snapshot(key.vchannel).ExcludedViews
+			if transition == "freeze" {
+				require.NotContains(t, failed, int64(102))
+				require.Len(t, views, 1)
+				require.EqualValues(t, 101, views[0].ShardID.ReplicaID)
+				require.Len(t, r.failedViews, 1)
+			} else {
+				require.Contains(t, failed, int64(102))
+				require.Len(t, views, 2)
+				require.Len(t, r.failedViews, 2)
+			}
+		})
+	}
 }

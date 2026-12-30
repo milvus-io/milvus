@@ -165,21 +165,18 @@ func runHedge[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, 
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
 	var responses [2]*batchResponses[T]
-	var failures [2]workerFailures
-	// Replay into the foreground attempt only up to the publication boundary.
-	defer func() {
-		for i := range failures {
-			for _, failure := range failures[i].take() {
-				failure.observe(ctx, primary.opts.observation, s.breaker)
-			}
-		}
-	}()
-	value, shard, _, _, err := raceQN(ctx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() (*batchResponses[T], error) {
+	var gates [2]failureGate
+	value, shard, winner, _, err := raceQN(ctx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() (*batchResponses[T], error) {
 		buffer := &batchResponses[T]{values: make([]*T, 0, len(shard.plan.WorkNodes))}
 		responses[i] = buffer
-		failures[i].deferred = true
-		shard.opts.failures = &failures[i]
+		shard.opts.gate = &gates[i]
 		return func() (*batchResponses[T], error) { return buffer, run(branch, shard, buffer) }
-	}, func(i int) { responses[i].discard() })
+	}, func(i int) {
+		gates[i].freezeAndReplay(ctx, primary.opts.observation, s.breaker)
+		responses[i].discard()
+	})
+	if winner >= 0 {
+		gates[winner].freezeAndReplay(ctx, primary.opts.observation, s.breaker)
+	}
 	return attemptResult[*batchResponses[T]]{plan: shard.plan, value: value, err: err}
 }

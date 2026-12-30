@@ -4,11 +4,14 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
 	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -37,6 +40,47 @@ func (round *hybridReceiveRound) record(f shardReceiveFailure) {
 	round.mu.Lock()
 	defer round.mu.Unlock()
 	round.failures = append(round.failures, f)
+}
+
+// Hybrid sub-searches share the winning plan. Only failures after setup
+// participate in whole-round arbitration, and no sub-search restarts alone.
+func (o openedStream[T]) publishHybrid(plan *ShardPlan, round *hybridReceiveRound, retry *shardRetryState) []reduce.ReduceStream[T] {
+	streams := make([]reduce.ReduceStream[T], len(o.groups))
+	var onClose func()
+	if o.first != nil {
+		// Each primed stream invokes onClose once. Keep siblings alive until
+		// the last one releases the shared hedge parent.
+		var remaining atomic.Int32
+		remaining.Store(int32(len(o.groups)))
+		cancel := o.streamCancel
+		onClose = func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		}
+	}
+	var onFailure func(error)
+	if round != nil {
+		observation := shardReceiveFailure{
+			key: retry.key, replicaID: plan.ShardID.ReplicaID,
+			hedgeSent: o.hedgeSent, hasAlternative: o.hasAlternative,
+			wasOverloadSwitch: retry.overload != nil,
+		}
+		onFailure = func(err error) {
+			failure := observation
+			failure.err = err
+			round.record(failure)
+		}
+	}
+	for i, group := range o.groups {
+		group.onFailure = onFailure
+		var stream reduce.ReduceStream[T] = group
+		if o.first != nil {
+			stream = ha.NewPrimedReduceStream[T](group, o.first[i].value, o.first[i].err, onClose)
+		}
+		streams[i] = &shardReduceStream[T]{stream: stream, ctx: group.ctx, cancel: group.cancel, plan: plan}
+	}
+	return streams
 }
 
 // SearchStreams opens one reducer for ordinary Search or one per hybrid sub-search.
@@ -68,7 +112,7 @@ func (s *shardExecutor) SearchStreams(ctx context.Context, req *ShardSearchReque
 		requests = []*internalpb.SearchRequest{reducerReq}
 	}
 	params := request.params(s.selectionConfig(), mode)
-	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(planCtx, streamCtx context.Context, a *plannedShard, register func(context.CancelFunc)) (streams []*workerGroup[*internalpb.SearchResults], err error) {
+	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, req.round, func(planCtx, streamCtx context.Context, a *plannedShard, register func(context.CancelFunc)) (streams []*workerGroup[*internalpb.SearchResults], err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
 		plan := a.response
