@@ -235,6 +235,15 @@ ReadNext(CPackedReader c_packed_reader,
             // end of file
             return milvus::SuccessCStatus();
         }
+        // Packed reading projects the requested schema onto physical arrays.
+        // Validate the arrays before exporting that schema across the C ABI;
+        // otherwise an incompatible on-disk type can be reinterpreted by Go.
+        // Validate() checks layout and types without scanning every value.
+        auto validation_status = record_batch->Validate();
+        if (!validation_status.ok()) {
+            auto error = milvus_storage::ToSegcoreError(validation_status);
+            return milvus::FailureCStatus(&error);
+        }
         auto export_status =
             arrow::ExportRecordBatch(*record_batch, out_array, out_schema);
         if (!export_status.ok()) {
