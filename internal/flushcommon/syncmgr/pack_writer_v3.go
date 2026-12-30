@@ -632,11 +632,6 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 			entry.Files = existing.Paths
 			existingMemorySize, _ = strconv.ParseInt(existing.Metadata["memory_size"], 10, 64)
 			entry.FileSize, entry.MemorySize = existing.FileSize, existing.MemorySize
-			// Older manifests recorded the raw batch bytes in metadata, except
-			// when the resolver selected a compound file.
-			if entry.FileSize == 0 && entry.MemorySize == 0 && len(priorBloomPaths) == len(existing.Paths) {
-				entry.FileSize, entry.MemorySize = existingMemorySize, existingMemorySize
-			}
 		}
 	}
 
@@ -713,7 +708,13 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 		return nil, err
 	}
 
-	fieldMap := make(map[int64]*packed.StatEntry)
+	// Legacy metadata accumulates independently of the typed manifest
+	// totals, which stay unknown until every retained file is measured.
+	type fieldStats struct {
+		packed.StatEntry
+		metadataSize int64
+	}
+	fieldMap := make(map[int64]*fieldStats)
 
 	// newBlobBytes is only the BM25 blob bytes WRITTEN this sync across all
 	// fields (NOT the preserved existing footprint). The collector accumulates
@@ -738,11 +739,10 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 				continue
 			}
 			priorBM25Paths[fieldID] = perBatchStatPaths(existing.Paths)
-			fs := &packed.StatEntry{Files: existing.Paths, FileSize: existing.FileSize, MemorySize: existing.MemorySize}
-			if fs.FileSize == 0 && fs.MemorySize == 0 {
-				fs.MemorySize, _ = strconv.ParseInt(existing.Metadata["memory_size"], 10, 64)
-				fs.FileSize = fs.MemorySize
-			}
+			fs := &fieldStats{}
+			fs.Files = existing.Paths
+			fs.FileSize, fs.MemorySize = existing.FileSize, existing.MemorySize
+			fs.metadataSize, _ = strconv.ParseInt(existing.Metadata["memory_size"], 10, 64)
 			fieldMap[fieldID] = fs
 		}
 	}
@@ -759,6 +759,7 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 		for fieldID, fs := range fieldMap {
 			fs.Files = priorBM25Paths[fieldID]
 			fs.FileSize, fs.MemorySize = priorBytes[fieldID], priorBytes[fieldID]
+			fs.metadataSize = priorBytes[fieldID]
 		}
 	}
 
@@ -777,11 +778,13 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 
 		fs := fieldMap[fieldID]
 		if fs == nil {
-			fs = &packed.StatEntry{}
+			fs = &fieldStats{}
 			fieldMap[fieldID] = fs
 		}
-		appendRawStatBlob(fs, fullPath, int64(len(blob.Value)))
-		newBlobBytes += int64(len(blob.Value))
+		size := int64(len(blob.Value))
+		appendRawStatBlob(&fs.StatEntry, fullPath, size)
+		fs.metadataSize += size
+		newBlobBytes += size
 	}
 
 	if combined != nil {
@@ -800,19 +803,21 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 
 			fs := fieldMap[fieldID]
 			if fs == nil {
-				fs = &packed.StatEntry{}
+				fs = &fieldStats{}
 				fieldMap[fieldID] = fs
 			}
-			appendRawStatBlob(fs, mergedFullPath, int64(len(blob.Value)))
-			newBlobBytes += int64(len(blob.Value))
+			size := int64(len(blob.Value))
+			appendRawStatBlob(&fs.StatEntry, mergedFullPath, size)
+			fs.metadataSize += size
+			newBlobBytes += size
 		}
 	}
 
 	entries := make([]packed.StatEntry, 0, len(fieldMap))
 	for fieldID, fs := range fieldMap {
 		fs.Key = fmt.Sprintf("bm25.%d", fieldID)
-		fs.Metadata = map[string]string{"memory_size": strconv.FormatInt(fs.MemorySize, 10)}
-		entries = append(entries, *fs)
+		fs.Metadata = map[string]string{"memory_size": strconv.FormatInt(fs.metadataSize, 10)}
+		entries = append(entries, fs.StatEntry)
 	}
 
 	// Only newly written blobs contribute to this sync's delta.

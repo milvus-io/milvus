@@ -832,23 +832,50 @@ func (s *PackWriterV3Suite) TestMultiBatchBM25StatsAccumulation() {
 	s.NotEmpty(stats2[bm25Key].Metadata["memory_size"], "memory_size metadata should be set")
 	s.assertRawStatSizes(stats2[bm25Key])
 
-	// Repeated flushes replace the same compound file. Each manifest must
-	// cover all per-batch files and just one compound for each stat key.
+	// Simulate a legacy manifest without typed sizes. Only BM25 has a
+	// metadata total. Bloom starts accumulating metadata on the next write.
+	const bloomKey = "bloom_filter.100"
+	manifest, err := packed.AddStatsToManifest(manifest2, s.storageConfig, []packed.StatEntry{
+		{Key: bloomKey, Files: stats2[bloomKey].Paths},
+		{Key: bm25Key, Files: stats2[bm25Key].Paths, Metadata: stats2[bm25Key].Metadata},
+	})
+	s.Require().NoError(err)
+	metadataSizes := map[string]int64{bm25Key: stats2[bm25Key].MemorySize}
+
+	// Two appends must keep both totals unknown across commits. Subsequent
+	// flushes measure all batches and count the current compound file once.
 	s.schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{bm25FieldID}}}
-	manifest := manifest2
-	for batch := 2; batch < 4; batch++ {
+	for batch := 2; batch < 6; batch++ {
 		pack := new(SyncPack).WithCollectionID(collectionID).WithPartitionID(partitionID).
 			WithSegmentID(segmentID).WithChannelName(channelName).
 			WithInsertData(genInsertDataWithPKOffset(batchRows, batchRows*batch, s.schema)).
-			WithBatchRows(int64(batchRows)).WithBM25Stats(makeBM25Stats()).WithFlush()
+			WithBatchRows(int64(batchRows)).WithBM25Stats(makeBM25Stats())
+		flush := batch >= 4
+		if flush {
+			pack.WithFlush()
+		}
 		bw := NewBulkPackWriterV3(mc, s.schema, s.cm, s.logIDAlloc, packed.DefaultWriteBufferSize, 0, s.storageConfig, currentSplit, manifest)
 		_, _, _, _, manifest, _, _, err = bw.Write(s.ctx, pack)
 		s.Require().NoError(err)
 		stats, err := packed.GetManifestStats(manifest, s.storageConfig)
 		s.Require().NoError(err)
-		for _, key := range []string{bm25Key, "bloom_filter.100"} {
-			s.Require().Len(stats[key].Paths, batch+2)
-			s.assertRawStatSizes(stats[key])
+		for _, key := range []string{bm25Key, bloomKey} {
+			stat := stats[key]
+			if flush {
+				s.Require().Len(stat.Paths, batch+2)
+				s.assertRawStatSizes(stat)
+				if key == bm25Key {
+					s.Equal(strconv.FormatInt(stat.MemorySize, 10), stat.Metadata["memory_size"])
+				}
+				continue
+			}
+			s.Require().Len(stat.Paths, batch+1)
+			s.Zero(stat.FileSize, key)
+			s.Zero(stat.MemorySize, key)
+			blob, err := packed.ReadFile(s.storageConfig, stat.Paths[batch])
+			s.Require().NoError(err)
+			metadataSizes[key] += int64(len(blob))
+			s.Equal(strconv.FormatInt(metadataSizes[key], 10), stat.Metadata["memory_size"], key)
 		}
 	}
 }
