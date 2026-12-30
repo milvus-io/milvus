@@ -45,9 +45,8 @@ type SegmentIndexCatalog interface {
 	HasIndex(collectionID int64) bool
 	// GetPhysicalIndexesForCollection excludes logical-only index definitions.
 	GetPhysicalIndexesForCollection(collID UniqueID) []*model.Index
-	// GetIndexedSegments returns the segments in segmentIDs whose indexes on
-	// fieldIDs are all finished.
-	GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
+	// GetSegmentsWithReadyIndexes waits only for live indexes on the selected fields.
+	GetSegmentsWithReadyIndexes(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
 }
 
 // CompactionProtection answers whether a snapshot pins a segment or a
