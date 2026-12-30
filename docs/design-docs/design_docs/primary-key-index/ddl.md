@@ -106,10 +106,11 @@ the primary key index first.
     the index again later.
 - Transition window. It occurs only in a race: the precheck passes, and a
   concurrent write reaches a vchannel before the CreateIndex. Between the
-  create and the end of the cleanup (usually seconds), some vchannels may
-  deduplicate. A duplicate key that one of them overwrote in that window stays
-  overwritten. PostgreSQL documents the same kind of window for an INVALID
-  index.
+  create and the end of the cleanup (usually seconds), some empty vchannels may
+  briefly enforce the unique primary key index (rejecting duplicate inserts
+  with `ErrDuplicatePrimaryKey` and pruning upsert delete effects) until
+  compensation drops the failed index. Any write already rejected or pruned in
+  that window is not replayed.
 - A user can drop the primary key index via `drop_index` by `index_name` (or
   drop-all), as with all other Milvus indexes. `alter_index` on a `KV` index is
   rejected (`ParameterInvalid`), and `unique` is not a configurable index
@@ -479,8 +480,9 @@ different states. See [Not done](#not-done).
 - **Backfill on a non-empty collection.** The create fails with "collection is
   not empty". A later phase adds a backfill. Then "not empty" stops being a
   failure reason.
-- **DropPartition and TTL.** They remove rows but leave their keys in the
-  index. See [lifecycle.md](lifecycle.md#allowed-and-not-handled).
+- **DropPartition and TTL.** Native cleanup is deferred to a follow-up phase
+  (TTL is mutually excluded with `KV(unique=true)` in the meantime). See
+  [lifecycle.md](lifecycle.md#follow-up-cleanup-scope).
 
 ## Test plan
 

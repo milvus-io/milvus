@@ -161,10 +161,15 @@ func (s *WriteDedupSuite) TestDedupSurvivesStreamingNodeRestart() {
 	}
 	s.Cluster.AddStreamingNode()
 
-	// Insert of existing keys from both the handed over part and the WAL part must fail with ErrDuplicatePrimaryKey.
-	dupResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0, handedOver}, 9)
+	// Insert of an existing key from the handed-over manifest part must fail with ErrDuplicatePrimaryKey.
+	dupManifestResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0}, 9)
 	s.Require().NoError(err)
-	s.ErrorIs(merr.Error(dupResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+	s.ErrorIs(merr.Error(dupManifestResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
+
+	// Insert of an existing key from the WAL tail must independently fail with ErrDuplicatePrimaryKey.
+	dupWALResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{handedOver}, 9)
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(dupWALResp.GetStatus()), merr.ErrDuplicatePrimaryKey)
 
 	// Upsert of the same keys overwrites them cleanly across both the handed over part and the WAL part.
 	s.upsert(ctx, collectionName, "", 0, handedOver+inWAL, 2)

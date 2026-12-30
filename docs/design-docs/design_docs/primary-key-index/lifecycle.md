@@ -244,8 +244,9 @@ produces a false `ErrDuplicatePrimaryKey`.
 
 ## Not done
 
-- **The truncate reset and the GC by index ID have unit tests only.** The
-  integration suite does not run them (see [ddl.md](ddl.md#not-done)).
+- **GC by index ID has unit tests only.** The truncate reset is covered by the
+  integration suite (`tests/integration/pkindex/write_dedup_test.go`), while
+  the GC by index ID is not yet run there (see [ddl.md](ddl.md#not-done)).
 - **DropPartition and TTL.** Their stale keys stay in the index.
 - **Delete time of an index.** `FieldIndex` has no delete time, so the GC uses
   the newest object time for both tolerances.

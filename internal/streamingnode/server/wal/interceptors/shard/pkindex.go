@@ -158,6 +158,12 @@ func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.
 		}
 		return ctx, nil, err
 	}
+	if msg.MessageType() == message.MessageTypeUpsert && !deleteEffectsWithinInsertedPKs(projection, target.PKDataType) {
+		return ctx, nil, status.NewUnrecoverableError(
+			"upsert delete effects outside inserted primary keys are not supported when primary key index is enabled on vchannel %s",
+			msg.VChannel(),
+		)
+	}
 
 	start := time.Now()
 	intent, err := target.Decider.Decide(ctx, dedup.DecideRequest{
@@ -429,15 +435,14 @@ func (a *pkIndexAdapter) filterDeleteMessage(ctx context.Context, msg message.Mu
 // effects using the primary key index decision, leaving msg untouched:
 //   - MessageTypeInsert never reaches here with companionDeletePKs (Insert
 //     always rejects duplicate PKs in Acquire), so it passes through untouched.
-//   - MessageTypeUpsert: when all existing delete effects target only keys in
-//     rows.PrimaryKeys, replace them with ONLY an AllPartitions delete effect
-//     for companionDeletePKs (or empty DeleteEffects when none exist), pruning
-//     redundant delete effects for absent PKs and partition-scoped duplicates.
-//     If existing delete effects already match AllPartitions(companionDeletePKs)
-//     exactly (or both are empty), pass through zero-copy.
-//   - If an Upsert V2 carries any delete key outside rows.PrimaryKeys (which
-//     Decider did not probe), conservatively preserve existing delete effects
-//     and append AllPartitions only for uncovered companionDeletePKs.
+//   - MessageTypeUpsert: Acquire has already verified that all existing delete
+//     effects target only keys in rows.PrimaryKeys (rejecting foreign keys or
+//     unrecognized scopes before Decider.Decide). Replace them with ONLY an
+//     AllPartitions delete effect for companionDeletePKs (or empty DeleteEffects
+//     when none exist), pruning redundant delete effects for absent PKs and
+//     partition-scoped duplicates. If existing delete effects already match
+//     AllPartitions(companionDeletePKs) exactly (or both are empty), pass
+//     through zero-copy.
 func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	ctx context.Context,
 	msg message.MutableMessage,
@@ -460,46 +465,24 @@ func (a *pkIndexAdapter) buildUpsertWithCompanionDeletes(
 	}
 	existing := proj.GetDeleteEffects()
 
-	if deleteEffectsWithinInsertedPKs(proj, attempt.pkDataType) {
-		if len(attempt.companionDeletePKs) == 0 {
-			if len(existing) == 0 {
-				return nil, 0, nil
-			}
-			upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, nil)
-			if err != nil {
-				return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
-			}
-			return upsertedMsg, delBytes, nil
-		}
-		if exactAllPartitionsEffectsMatch(proj, attempt.pkDataType, attempt.companionDeletePKs) {
+	if len(attempt.companionDeletePKs) == 0 {
+		if len(existing) == 0 {
 			return nil, 0, nil
 		}
-		missing := uncoveredCompanionPKs(proj, attempt.pkDataType, attempt.companionDeletePKs)
-		effects := []*messagespb.UpsertDeleteEffect{{
-			Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
-			KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, attempt.companionDeletePKs)},
-		}}
-		upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, effects)
+		upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, nil)
 		if err != nil {
 			return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)
 		}
-		attempt.addedDeleteKeys = len(missing)
 		return upsertedMsg, delBytes, nil
 	}
-
-	if len(attempt.companionDeletePKs) == 0 {
+	if exactAllPartitionsEffectsMatch(proj, attempt.pkDataType, attempt.companionDeletePKs) {
 		return nil, 0, nil
 	}
 	missing := uncoveredCompanionPKs(proj, attempt.pkDataType, attempt.companionDeletePKs)
-	if len(missing) == 0 {
-		return nil, 0, nil
-	}
-	effects := make([]*messagespb.UpsertDeleteEffect, 0, len(existing)+1)
-	effects = append(effects, existing...)
-	effects = append(effects, &messagespb.UpsertDeleteEffect{
+	effects := []*messagespb.UpsertDeleteEffect{{
 		Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
-		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, missing)},
-	})
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: pksToProtoIDs(attempt.pkDataType, attempt.companionDeletePKs)},
+	}}
 	upsertedMsg, delBytes, err := message.WithUpsertDeleteEffects(ctx, msg, effects)
 	if err != nil {
 		return nil, 0, insertOrUpsertBodyDecodeError(ctx, err)

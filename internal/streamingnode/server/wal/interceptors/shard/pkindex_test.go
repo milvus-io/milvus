@@ -709,28 +709,71 @@ func TestPKIndexUpsertV2PruningAndEdgeCases(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Case F: Foreign delete key [777] outside rows.PrimaryKeys -> conservative fallback preserves [777]
-	// and appends AllPartitions for uncovered companion key [1].
+	// Case F: Foreign delete key [777] outside rows.PrimaryKeys (partition-scoped or AllPartitions)
+	// and unrecognized delete-effect scopes are explicitly rejected as unrecoverable without
+	// leaking key locks or inflightSet entries; subsequent writes on [1] and [94] must succeed.
+	target, ok, err := lookup.Lookup(vch)
+	require.NoError(t, err)
+	require.True(t, ok)
+	inflightBeforeF := dedup.InflightLenForTest(target.Decider)
+
 	foreignPart := &messagespb.UpsertDeleteEffect{
 		Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: 10},
 		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{777}}}}},
 	}
 	msgF := newPKTestUpsertV2(vch, 1, 10, []int64{1, 94}, []*messagespb.UpsertDeleteEffect{foreignPart}, nil)
-	_, err = runPKWrite(ctx, impl, msgF, 55, func(c context.Context, m message.MutableMessage) (message.MessageID, error) {
-		upsert := message.MustAsMutableUpsertMessageV2(m)
-		assert.Equal(t, uint64(2), upsert.Header().GetDeleteRows())
-		body, err := upsert.Body(c)
-		require.NoError(t, err)
-		require.Len(t, body.GetDeleteEffects(), 2)
-		assert.Equal(t, int64(10), body.GetDeleteEffects()[0].GetPartitionId())
-		assert.Equal(t, []int64{777}, body.GetDeleteEffects()[0].GetPrimaryKeys().GetIntId().GetData())
-		assert.NotNil(t, body.GetDeleteEffects()[1].GetAllPartitions())
-		assert.Equal(t, []int64{1}, body.GetDeleteEffects()[1].GetPrimaryKeys().GetIntId().GetData())
+	_, err = runPKWrite(ctx, impl, msgF, 55, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("appendOp must not be called for Upsert V2 with foreign delete key")
+		return nil, nil
+	})
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	assert.NotContains(t, err.Error(), "777")
+
+	foreignAll := &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 777}}}}},
+	}
+	msgFAll := newPKTestUpsertV2(vch, 1, 10, []int64{1, 94}, []*messagespb.UpsertDeleteEffect{foreignAll}, nil)
+	_, err = runPKWrite(ctx, impl, msgFAll, 56, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("appendOp must not be called for Upsert V2 with AllPartitions foreign delete key")
+		return nil, nil
+	})
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+
+	unknownScope := &messagespb.UpsertDeleteEffect{
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}},
+	}
+	msgFScope := newPKTestUpsertV2(vch, 1, 10, []int64{1, 94}, []*messagespb.UpsertDeleteEffect{unknownScope}, nil)
+	_, err = runPKWrite(ctx, impl, msgFScope, 57, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("appendOp must not be called for Upsert V2 with unrecognized delete-effect scope")
+		return nil, nil
+	})
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+
+	assert.Equal(t, inflightBeforeF, dedup.InflightLenForTest(target.Decider), "rejected foreign-delete Upserts must not leak inflightSet entries")
+
+	// Verify key locks and inflightSet remain clean: Insert [94] and Upsert [1] both succeed.
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 10, []int64{94}, nil), 58, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		assert.Equal(t, message.MessageTypeInsert, m.MessageType())
 		return walimplstest.NewTestMessageID(7), nil
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "Insert of key 94 after rejected foreign-delete Upsert must succeed")
 
-	// Case G: VarChar PK Upsert pruning (absent -> empty, mixed -> AllPartitions subset, exact -> zero-copy).
+	_, err = runPKWrite(ctx, impl, newPKTestUpsertV2(vch, 1, 10, []int64{1}, nil, nil), 59, func(c context.Context, m message.MutableMessage) (message.MessageID, error) {
+		upsert := message.MustAsMutableUpsertMessageV2(m)
+		assert.Equal(t, uint64(1), upsert.Header().GetDeleteRows())
+		body, err := upsert.Body(c)
+		require.NoError(t, err)
+		require.Len(t, body.GetDeleteEffects(), 1)
+		assert.Equal(t, []int64{1}, body.GetDeleteEffects()[0].GetPrimaryKeys().GetIntId().GetData())
+		return walimplstest.NewTestMessageID(8), nil
+	})
+	require.NoError(t, err, "Upsert of key 1 after rejected foreign-delete Upsert must succeed")
+
+	// Case G: VarChar PK Upsert pruning (absent -> empty, mixed -> AllPartitions subset, exact -> zero-copy, foreign -> rejected).
 	const vchStr = "p_upsert_str_v0"
 	lookup.add(vchStr, schemapb.DataType_VarChar, dedup.Config{})
 	strSchema := pkTestSchema(schemapb.DataType_VarChar)
@@ -741,7 +784,7 @@ func TestPKIndexUpsertV2PruningAndEdgeCases(t *testing.T) {
 	impl.shardManager = smStr
 
 	_, err = runPKWrite(ctx, impl, newPKTestVarCharInsertV2(vchStr, 2, 10, []string{"a"}), 60, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		return walimplstest.NewTestMessageID(8), nil
+		return walimplstest.NewTestMessageID(9), nil
 	})
 	require.NoError(t, err)
 
@@ -757,7 +800,7 @@ func TestPKIndexUpsertV2PruningAndEdgeCases(t *testing.T) {
 		require.Len(t, body.GetDeleteEffects(), 1)
 		assert.NotNil(t, body.GetDeleteEffects()[0].GetAllPartitions())
 		assert.Equal(t, []string{"a"}, body.GetDeleteEffects()[0].GetPrimaryKeys().GetStrId().GetData())
-		return walimplstest.NewTestMessageID(9), nil
+		return walimplstest.NewTestMessageID(10), nil
 	})
 	require.NoError(t, err)
 
@@ -768,9 +811,21 @@ func TestPKIndexUpsertV2PruningAndEdgeCases(t *testing.T) {
 	strExactMsg := newPKTestVarCharUpsertV2(vchStr, 2, 10, []string{"a", "b"}, []*messagespb.UpsertDeleteEffect{strExactEffect})
 	_, err = runPKWrite(ctx, impl, strExactMsg, 70, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
 		assert.Same(t, strExactMsg, m, "exact VarChar AllPartitions Upsert V2 must pass zero-copy")
-		return walimplstest.NewTestMessageID(10), nil
+		return walimplstest.NewTestMessageID(11), nil
 	})
 	require.NoError(t, err)
+
+	strForeignEffect := &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: 10},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"foreign"}}}}},
+	}
+	_, err = runPKWrite(ctx, impl, newPKTestVarCharUpsertV2(vchStr, 2, 10, []string{"a", "c"}, []*messagespb.UpsertDeleteEffect{strForeignEffect}), 75, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("appendOp must not be called for VarChar Upsert V2 with foreign delete key")
+		return nil, nil
+	})
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	assert.NotContains(t, err.Error(), "foreign")
 }
 
 func TestPKIndexDerivedMessageUntouchedOnErrors(t *testing.T) {

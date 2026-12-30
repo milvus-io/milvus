@@ -286,25 +286,61 @@ func pkChainUpsertV2(vchannel string, colID, partID int64, pks, vals []int64, id
 	return builder.MustBuildMutable()
 }
 
-func readWALMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string, want int) []message.ImmutableMessage {
+// readWALMessagesUntilTail scans the WAL from the beginning through a freshly
+// persisted TimeTick sentinel >= tailTT so callers asserting exact message
+// counts catch any unexpected trailing persisted record (such as an un-ignored
+// 0-match Delete or leaked duplicate Insert).
+func readWALMessagesUntilTail(
+	t *testing.T,
+	ctx context.Context,
+	w wal.WAL,
+	vchannel string,
+	includeDelete bool,
+) []message.ImmutableMessage {
 	t.Helper()
+	tailTT, err := resource.Resource().TSOAllocator().Allocate(ctx)
+	require.NoError(t, err)
+
+	inspector := resource.Resource().TimeTickInspector()
 	var msgs []message.ImmutableMessage
 	done := make(chan struct{})
+	syncDone := make(chan struct{})
+	syncExited := make(chan struct{})
+	go func() {
+		defer close(syncExited)
+		inspector.TriggerSync(w.Channel(), true)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-syncDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				inspector.TriggerSync(w.Channel(), true)
+			}
+		}
+	}()
 	scanner, err := w.Read(ctx, wal.ReadOption{
 		VChannel:      vchannel,
 		DeliverPolicy: options.DeliverPolicyAll(),
-		MessageFilter: []options.DeliverFilter{options.DeliverFilterMessageType(message.MessageTypeInsert, message.MessageTypeUpsert)},
 		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
-			ch := make(chan message.ImmutableMessage, 32)
+			ch := make(chan message.ImmutableMessage, 64)
 			go func() {
 				defer close(done)
 				for m := range ch {
-					if m.MessageType() != message.MessageTypeInsert && m.MessageType() != message.MessageTypeUpsert {
-						continue
-					}
-					msgs = append(msgs, m)
-					if len(msgs) >= want {
-						return
+					switch m.MessageType() {
+					case message.MessageTypeInsert, message.MessageTypeUpsert:
+						msgs = append(msgs, m)
+					case message.MessageTypeDelete:
+						if includeDelete {
+							msgs = append(msgs, m)
+						}
+					case message.MessageTypeTimeTick:
+						if m.IsPersisted() && m.TimeTick() >= tailTT {
+							return
+						}
 					}
 				}
 			}()
@@ -314,13 +350,22 @@ func readWALMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel stri
 	require.NoError(t, err)
 	select {
 	case <-done:
+		close(syncDone)
+		<-syncExited
 		scanner.Close()
 	case <-ctx.Done():
+		close(syncDone)
+		<-syncExited
 		scanner.Close()
 		<-done
-		t.Fatalf("timed out waiting for %d messages, got %d", want, len(msgs))
+		t.Fatalf("timed out waiting for WAL scan to reach TimeTick >= %d, got %d messages", tailTT, len(msgs))
 	}
 	return msgs
+}
+
+func readWALMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string) []message.ImmutableMessage {
+	t.Helper()
+	return readWALMessagesUntilTail(t, ctx, w, vchannel, false)
 }
 
 func TestPKIndexChainInsertPromotionUpsertMergeAndQueryMVCC(t *testing.T) {
@@ -423,7 +468,7 @@ func TestPKIndexChainInsertPromotionUpsertMergeAndQueryMVCC(t *testing.T) {
 	assert.Greater(t, res4.TimeTick, res3a.TimeTick)
 
 	// Verify exact messages persisted in the WAL/WAB.
-	persisted := readWALMessages(t, ctx, w, vchannel, 5)
+	persisted := readWALMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 5)
 
 	// Msg 0: Insert V2 (no duplicates).
@@ -520,7 +565,7 @@ func TestPKIndexChainConcurrentSamePKAndFlush(t *testing.T) {
 	}
 
 	// Exactly 1 message (the earliest) pruned its DeleteEffects to 0; the remaining writers-1 kept DeleteRows=1.
-	persisted := readWALMessages(t, ctx, w, vchannel, writers)
+	persisted := readWALMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, writers)
 	zeroDeleteCount := 0
 	oneDeleteCount := 0
@@ -720,7 +765,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{500}))
 	require.NoError(t, err)
 
-	persisted := readWALMessages(t, ctx, w2, vchannel, 6)
+	persisted := readWALMessages(t, ctx, w2, vchannel)
 	require.Len(t, persisted, 6)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "term 1 first pk=10")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "term 1 second pk=10 upsert")
@@ -1039,7 +1084,7 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 
 	// WAL contains: Term 1 Insert(10), Term 1 Insert(11), Term 1 Insert(20),
 	// Term 2 Upsert(10, DeleteRows=1), Term 2 Upsert(20, DeleteRows=1), Term 2 Upsert(99, DeleteRows=0).
-	persisted := readWALMessages(t, ctx, w2, vchannel, 6)
+	persisted := readWALMessages(t, ctx, w2, vchannel)
 	require.Len(t, persisted, 6)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "term 1 pk=10")
 	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType(), "term 1 pk=11")
@@ -1204,7 +1249,7 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
 	require.NoError(t, err, "source WAL must stay writable until Seal")
 
-	persisted := readWALMessages(t, ctx, w, vchannel, 4)
+	persisted := readWALMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 4)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "first pk=10")
 	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType(), "pk=11")
@@ -1522,41 +1567,9 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	}
 }
 
-func readWALAllDMLMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string, want int) []message.ImmutableMessage {
+func readWALAllDMLMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string) []message.ImmutableMessage {
 	t.Helper()
-	var msgs []message.ImmutableMessage
-	done := make(chan struct{})
-	scanner, err := w.Read(ctx, wal.ReadOption{
-		VChannel:      vchannel,
-		DeliverPolicy: options.DeliverPolicyAll(),
-		MessageFilter: []options.DeliverFilter{options.DeliverFilterMessageType(message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete)},
-		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
-			ch := make(chan message.ImmutableMessage, 32)
-			go func() {
-				defer close(done)
-				for m := range ch {
-					switch m.MessageType() {
-					case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
-						msgs = append(msgs, m)
-						if len(msgs) >= want {
-							return
-						}
-					}
-				}
-			}()
-			return ch
-		}()),
-	})
-	require.NoError(t, err)
-	select {
-	case <-done:
-		scanner.Close()
-	case <-ctx.Done():
-		scanner.Close()
-		<-done
-		t.Fatalf("timed out waiting for %d DML messages, got %d", want, len(msgs))
-	}
-	return msgs
+	return readWALMessagesUntilTail(t, ctx, w, vchannel, true)
 }
 
 // TestPKIndexChainSinglePartitionDeleteEndToEnd exercises D14 across the full
@@ -1609,7 +1622,7 @@ func TestPKIndexChainSinglePartitionDeleteEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 
 	// 6. Verify exact 5 persisted DML messages in WAL (0-match Delete is absent!).
-	persisted := readWALAllDMLMessages(t, ctx, w, vchannel, 5)
+	persisted := readWALAllDMLMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 5)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType()) // [1,2] in part1
 	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType()) // [3] in part2
@@ -1698,7 +1711,7 @@ func TestPKIndexChainDuplicateErrorModeIdempotencyAndConcurrency(t *testing.T) {
 	assert.Equal(t, int32(writers-1), dupRejected.Load())
 
 	// Total persisted DML messages: [1,2], [99], and the single winning [42] = 3.
-	persisted := readWALMessages(t, ctx, w, vchannel, 3)
+	persisted := readWALMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 3)
 	for _, m := range persisted {
 		assert.Equal(t, message.MessageTypeInsert, m.MessageType())
@@ -1771,7 +1784,7 @@ func TestPKIndexChainAllPartitionsDeleteImmediateReinsert(t *testing.T) {
 	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
 
 	// Verify exact 7 persisted DML messages in WAL (rejected duplicate Insert and 0-match Delete are absent).
-	persisted := readWALAllDMLMessages(t, ctx, w, vchannel, 7)
+	persisted := readWALAllDMLMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 7)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType()) // pk=10 in P1
 	assert.Equal(t, message.MessageTypeDelete, persisted[1].MessageType()) // AllPartitions [10]

@@ -227,7 +227,7 @@ var (
 
 	StreamingNodePKIndexDeleteFilteredKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_delete_filtered_keys_total",
-		Help: "Primary keys filtered out of single-partition delete messages by the primary key index",
+		Help: "Primary keys filtered out of single-partition and all-partitions delete messages by the primary key index",
 	})
 
 	StreamingNodePKIndexDuplicateRejectedTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
