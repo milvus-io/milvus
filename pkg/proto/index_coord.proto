@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/indexpb";
 
 import "common.proto";
+import "clustering.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -332,6 +333,13 @@ message AnalyzeTask {
     string fail_reason = 11;
     int64 dim = 12;
     string centroids_file = 13;
+    clustering.ClusterScope scope = 14;
+    clustering.ClusterSnapshotRef candidate_snapshot = 15;
+    clustering.ClusterSnapshotRef published_snapshot = 16;
+    uint64 analyze_time = 17;
+    int64 cluster_group_id_begin = 18;
+    bool is_manual = 19;
+    bool reconciled = 20;
 }
 
 message SegmentStats {

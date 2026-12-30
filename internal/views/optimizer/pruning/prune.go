@@ -23,13 +23,47 @@ import (
 // NoPruningFlags indicates that no candidates were excluded by statistics.
 const NoPruningFlags uint32 = 0
 
+func resolveLegacyPartitionStatsField(schema *schemapb.CollectionSchema, stats map[int64]*storage.PartitionStatsSnapshot) *schemapb.FieldSchema {
+	if schema == nil || len(stats) == 0 {
+		return nil
+	}
+	var resolved *schemapb.FieldSchema
+	for _, source := range stats {
+		if source == nil {
+			continue
+		}
+		for _, entry := range source.SegmentStats {
+			for _, fs := range entry.FieldStats {
+				if fs.FieldID <= 0 {
+					continue
+				}
+				f := typeutil.GetFieldByID(schema, fs.FieldID)
+				if f == nil || f.GetDataType() != fs.Type || !typeutil.IsClusteringKeyType(f.GetDataType()) {
+					continue
+				}
+				if resolved != nil && resolved.GetFieldID() != f.GetFieldID() {
+					return nil
+				}
+				resolved = f
+			}
+		}
+	}
+	return resolved
+}
+
 // Exclude returns only exclusions from this View's actual candidates. Unknown
 // statistics/expressions retain candidates. Statistics are immutable and borrowed.
 // The returned flags describe actual exclusions using the already-resolved field.
 func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[int64]*storage.PartitionStatsSnapshot, candidates map[int64][]int64, search *internalpb.SearchRequest, retrieve *internalpb.RetrieveRequest, ratio float64) (map[int64]struct{}, uint32) {
 	excluded := make(map[int64]struct{})
+	if len(stats) == 0 {
+		return excluded, NoPruningFlags
+	}
 	field := clustering.GetClusteringKeyField(schema)
-	if field == nil || len(stats) == 0 {
+	if field == nil {
+		field = resolveLegacyPartitionStatsField(schema, stats)
+	}
+	if field == nil {
 		return excluded, NoPruningFlags
 	}
 	vector := typeutil.IsVectorType(field.GetDataType())

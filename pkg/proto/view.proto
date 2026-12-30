@@ -2,6 +2,7 @@ syntax = "proto3";
 package milvus.proto.view;
 
 import "common.proto";
+import "clustering.proto";
 import "internal.proto";
 
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/viewpb";
@@ -119,6 +120,17 @@ message DataViewOfPartition {
     repeated uint64 segment_transform_start_after_timeticks = 4 [packed = true];
     // Immutable object version; zero means no clustering statistics.
     int64 partition_stats_version = 5;
+    repeated PartitionClusterStats cluster_stats = 6;
+}
+
+// PartitionClusterStats identifies an immutable ClusterStatsSnapshot scoped by
+// the enclosing DataViewOfCollection.collection_id, DataViewOfShard.vchannel,
+// and DataViewOfPartition.partition_id.
+message PartitionClusterStats {
+    int64 field_id = 1;
+    int64 analyze_version = 2;
+    int64 version = 3;
+    string attempt_id = 4;
 }
 
 // QueryViewState represents the distributed lifecycle of a QueryView.
@@ -319,6 +331,8 @@ message QueryPlanWorkNode {
     SegmentSelection segment_selection = 3;
     // Positional, parallel to hybrid subrequests. Each entry is explicit.
     repeated SegmentSelection sub_selections = 4;
+    // Segment ID -> positional cluster hints for query vectors [0, nq) (Vector Cluster Index only).
+    map<int64, clustering.VectorSegmentSearchHints> vector_cluster_hints = 5;
 }
 
 // Selection is relative to the existing View/request scope. All and None carry
@@ -540,6 +554,8 @@ message SearchOnViewRequest {
     int64 stream_chunk_bytes = 8;
     // Positional overrides parallel to legacy_req.sub_reqs for hybrid ANN.
     repeated SearchExecutionOptions sub_execution_options = 9;
+    // Segment ID -> positional cluster hints for query vectors [0, nq) (Vector Cluster Index only).
+    map<int64, clustering.VectorSegmentSearchHints> vector_cluster_hints = 10;
 }
 
 message SearchOnViewResponse {

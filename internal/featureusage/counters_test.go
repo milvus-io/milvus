@@ -88,6 +88,7 @@ func TestRolesAndDataNodeMappings(t *testing.T) {
 	assert.Equal(t, FeatureCompactionL0Delete, CompactionTypeFeature(datapb.CompactionType_RestoreLevel0DeleteCompaction))
 	assert.Equal(t, FeatureCompactionMix, CompactionTypeFeature(datapb.CompactionType_MixCompaction))
 	assert.Equal(t, FeatureCompactionClustering, CompactionTypeFeature(datapb.CompactionType_ClusteringCompaction))
+	assert.Equal(t, FeatureCompactionClustering, CompactionTypeFeature(datapb.CompactionType_ClusterShuffleCompaction))
 	assert.Equal(t, FeatureCompactionOther, CompactionTypeFeature(datapb.CompactionType_UndefinedCompaction))
 	assert.Equal(t, FeatureCompactionOther, CompactionTypeFeature(datapb.CompactionType(999)))
 
