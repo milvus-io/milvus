@@ -76,12 +76,12 @@ func TestTranslationComposition(t *testing.T) {
 	require.Equal(t, expressions.OpaqueKind, preserved.Kind())
 	require.True(t, preserved.Type().Equal(semantics.BoolTypeNullable))
 	opaqueSnapshot := proto.Clone(opaque)
-	// Range expansion and IN predicate sorting normalize the native shape without changing typed structure.
+	// Range expansion and IN predicate sorting and deduplication normalize the native shape without changing typed structure.
 	exportedRoot, err := result.ToExpr()
 	require.NoError(t, err)
 	require.NotNil(t, exportedRoot.GetBinaryExpr().Left.GetBinaryExpr())
 	exportedForms := exportedRoot.GetBinaryExpr().Right.GetBinaryExpr().Right.GetBinaryExpr()
-	for i, expected := range []int64{18, 21, 21} {
+	for i, expected := range []int64{18, 21} {
 		require.Equal(t, expected, exportedForms.Left.GetTermExpr().Values[i].GetInt64Val())
 	}
 	require.True(t, proto.Equal(opaqueSnapshot, exportedForms.Right.GetBinaryExpr().Right))
