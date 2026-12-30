@@ -151,8 +151,9 @@ func (s *WriteDedupSuite) TestDropPartitionCleanupAndRecovery() {
 
 // TestCollectionTTLSecondsExpiry verifies collection.ttl.seconds=2 on a
 // KV(unique=true) collection: duplicate Insert is rejected before expiry,
-// succeeds after expiry on an idle channel, and Upsert of expired keys emits
-// zero WAL delete rows.
+// Insert of expired keys succeeds on an idle channel with companion WAL delete
+// rows, Upsert/Delete of expired keys preserve their WAL delete rows, and
+// Insert of absent keys emits zero WAL delete rows.
 func (s *WriteDedupSuite) TestCollectionTTLSecondsExpiry() {
 	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
 	defer cancel()
@@ -206,11 +207,15 @@ func (s *WriteDedupSuite) TestCollectionTTLSecondsExpiry() {
 		resp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{0, 1}, 2)
 		return err == nil && merr.Ok(resp.GetStatus())
 	}, 20*time.Second, 250*time.Millisecond, "expired keys must become re-insertable on an idle channel")
+	// Query immediately after re-insert before /metrics scrapes and subsequent DML
+	// so slow/-race workers cannot expire PKs [0, 1] inside the 2s TTL window.
+	s.Equal(map[int64]int64{0: 2, 1: 2}, s.queryTags(ctx, collectionName, []int64{0, 1}))
 	s.Equal(delBeforeInsert+2, s.totalWALDeleteRows(), "Insert of expired PKs [0, 1] must emit 2 companion WAL delete rows")
 
 	// Upsert of expired keys [2, 3] is TTL-agnostic and preserves its 2 WAL delete rows.
 	delBeforeUpsert := s.totalWALDeleteRows()
 	s.upsertPKs(ctx, collectionName, "", []int64{2, 3}, 3)
+	s.Equal(map[int64]int64{2: 3, 3: 3}, s.queryTags(ctx, collectionName, []int64{2, 3}))
 	s.Equal(delBeforeUpsert+2, s.totalWALDeleteRows(), "Upsert of expired PKs [2, 3] must preserve 2 WAL delete rows")
 
 	// Explicit Delete of expired key [4] is TTL-agnostic and emits 1 WAL delete row (not skipped).
@@ -223,9 +228,8 @@ func (s *WriteDedupSuite) TestCollectionTTLSecondsExpiry() {
 	absResp, err := s.rawInsertPKs(ctx, collectionName, "", []int64{99}, 99)
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(absResp.GetStatus()), absResp.GetStatus().GetReason())
+	s.Equal(map[int64]int64{99: 99}, s.queryTags(ctx, collectionName, []int64{4, 99}))
 	s.Equal(delBeforeAbsent, s.totalWALDeleteRows(), "Insert of absent PK [99] must emit zero WAL delete rows")
-
-	s.Equal(map[int64]int64{0: 2, 1: 2, 2: 3, 3: 3, 99: 99}, s.queryTags(ctx, collectionName, []int64{0, 1, 2, 3, 4, 99}))
 }
 
 // TestTTLFieldExpiryAndPartialUpdate verifies per-row TIMESTAMPTZ ttl_field

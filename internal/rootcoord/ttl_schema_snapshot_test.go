@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -45,7 +46,7 @@ func TestTTLPropertiesVersionImmutableSnapshot(t *testing.T) {
 		{name: "field delete", old: map[string]string{common.CollectionTTLFieldKey: "ttl"}, deletes: []string{common.CollectionTTLFieldKey}, changed: true},
 		{name: "field unchanged", old: map[string]string{common.CollectionTTLFieldKey: "ttl"}, updates: map[string]string{common.CollectionTTLFieldKey: "ttl"}, ignored: true},
 		{name: "absent field delete", deletes: []string{common.CollectionTTLFieldKey}, ignored: true},
-		{name: "both change once", updates: map[string]string{common.CollectionTTLFieldKey: "ttl", common.CollectionTTLConfigKey: "60"}, changed: true},
+		{name: "both change once", old: map[string]string{common.CollectionTTLConfigKey: "30"}, updates: map[string]string{common.CollectionTTLFieldKey: "ttl", common.CollectionTTLConfigKey: "0"}, changed: true},
 		{name: "metadata only", old: map[string]string{common.CollectionTTLConfigKey: "30"}, updates: map[string]string{common.TimezoneKey: "Asia/Shanghai"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,7 +54,10 @@ func TestTTLPropertiesVersionImmutableSnapshot(t *testing.T) {
 				CollectionID: 1, Name: "test", DBName: "default", SchemaVersion: 7,
 				VirtualChannelNames: []string{"p_1v0"}, Properties: common.NewKeyValuePairs(tc.old),
 				ExternalSource: "s3://bucket/path", ExternalSpec: "external-spec",
-				Fields: []*model.Field{{FieldID: 100, Name: "ttl"}, {FieldID: 101, Name: "next"}},
+				Fields: []*model.Field{
+					{FieldID: 100, Name: "ttl", DataType: schemapb.DataType_Timestamptz},
+					{FieldID: 101, Name: "next", DataType: schemapb.DataType_Timestamptz},
+				},
 			}
 			original := proto.Clone(coll.ToCollectionSchemaPB())
 			api := &ttlSchemaBroadcast{}

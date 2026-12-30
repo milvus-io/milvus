@@ -294,37 +294,44 @@ func (t *CreateCollectionTask) validateClusteringKey(ctx context.Context) error 
 }
 
 func validateCollectionTTL(props []*commonpb.KeyValuePair) (bool, error) {
+	found := false
 	for _, pair := range props {
-		if pair.Key == common.CollectionTTLConfigKey {
-			val, err := strconv.Atoi(pair.Value)
+		if pair.GetKey() == common.CollectionTTLConfigKey {
+			found = true
+			val, err := strconv.Atoi(pair.GetValue())
 			if err != nil {
 				return true, merr.WrapErrParameterInvalidMsg("collection TTL is not a valid positive integer")
 			}
 			if val < -1 || val > common.MaxTTLSeconds {
 				return true, merr.WrapErrParameterInvalidMsg("collection TTL is out of range, expect [-1, 3155760000], got %d", val)
 			}
-			return true, nil
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
 func validateTTLField(props []*commonpb.KeyValuePair, fields []*schemapb.FieldSchema) (bool, error) {
+	found := false
 	for _, pair := range props {
-		if pair.Key == common.CollectionTTLFieldKey {
-			fieldName := pair.Value
+		if pair.GetKey() == common.CollectionTTLFieldKey {
+			found = true
+			fieldName := pair.GetValue()
+			matched := false
 			for _, field := range fields {
 				if field.Name == fieldName {
 					if field.DataType != schemapb.DataType_Timestamptz {
 						return true, merr.WrapErrParameterInvalidMsg("ttl field must be timestamptz, field name = %s", fieldName)
 					}
-					return true, nil
+					matched = true
+					break
 				}
 			}
-			return true, merr.WrapErrParameterInvalidMsg("ttl field name %s not found in schema", fieldName)
+			if !matched {
+				return true, merr.WrapErrParameterInvalidMsg("ttl field name %s not found in schema", fieldName)
+			}
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
 func (t *CreateCollectionTask) validateTTL() error {
