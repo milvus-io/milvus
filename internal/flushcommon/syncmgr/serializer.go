@@ -47,6 +47,7 @@ type SyncPack struct {
 	insertRecords insertRecords
 	deltaBatch    storage.OutputBatch
 	deltaData     *storage.DeleteData
+	streamingL0   *streamingL0Output
 	bm25Stats     map[int64]*storage.BM25Stats
 
 	// statistics

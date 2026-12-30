@@ -88,9 +88,21 @@ to the same NodeID.
 On `ChannelMisrouted`, L0 and L1 return `nodescheduler.ErrDelay`. The scheduler
 retries the pending batch with backoff while ownership converges. Demotion
 cancels the writer context. Only a successful registration or confirmed
-lifecycle retirement releases covered explicit handles. Partial output may
-repeat after retry or crash. The recovery metadata writer makes one registration
-attempt per task execution.
+lifecycle retirement releases covered explicit handles. The recovery metadata
+writer makes one registration attempt per output per task execution.
+
+An in-memory task remembers DELETE output IDs and selected formats by partition
+and complete TimeTick interval. It drops the row buffers after each attempt.
+A retry skips acknowledged DELETE groups. UPDATE groups have independent
+registration and retry behavior even when they span the same interval. After a lost
+registration reply the object may be unregistered, or its segment may have
+already been registered and retired by compaction. Reuse the closed file
+only during the first half of the shorter of `dataCoord.gc.missingTolerance`
+and `dataCoord.gc.dropTolerance`, measured from the start of the write.
+This assumes consistent retention settings across the cluster and leaves
+time for registration. A later attempt stops before publishing a reference
+that GC could have removed. Recovery restarts from the durable frontier
+and may repeat physical output. See [standalone L0 deltalogs](../20261229-packed-l0-deltalogs.md).
 
 ## Runtime Closing And Tombstone Publication
 

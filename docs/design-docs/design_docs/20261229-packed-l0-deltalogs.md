@@ -19,7 +19,7 @@ Use the existing standalone packed writer for the first write once all readers a
 
 ## Public Interfaces
 
-Existing APIs, protobufs, SDKs and snapshot inventories stay compatible. No new deltalog version, `FieldBinlog.format` value or L0 manifest is needed. The writer control is internal. The reader exposes file counts and probe duration for rollout monitoring. The writer will report files and bytes after DataCoord acknowledgement.
+Existing APIs, protobufs, SDKs and snapshot inventories stay compatible. No new deltalog version, `FieldBinlog.format` value or L0 manifest is needed. The writer control is internal. The reader exposes file counts and probe duration for rollout monitoring. The writer reports files and bytes after DataCoord acknowledgement.
 
 ## Design Details
 
@@ -53,11 +53,13 @@ Use the complete key and the source credentials already selected and validated b
 
 ### Writing an explicit file
 
-The proposed `common.storage.enablePackedL0Deltalog` is a refreshable internal boolean with default `false` and `Export: false`. Distribute it through existing internal configuration channels. Omit it from default, generated release and example YAML files. The export flag controls visibility in generated files and provides no access control.
+`common.storage.enablePackedL0Deltalog` is a refreshable internal boolean with default `false` and `Export: false`. Distribute it through existing internal configuration channels. Omit it from default, generated release and example YAML files. The export flag controls visibility in generated files and provides no access control.
 
 Select the format once when constructing the sync pack for ordinary Delete and the delete effects of Upsert. Use standalone packed only when both `common.storage.useLoonFFI` and the internal control are enabled. Otherwise `dataNode.storage.deltalog` selects the Legacy layout (`json` or `parquet`). Both existing settings retain their defaults, YAML visibility and behavior. No reader depends on these choices.
 
 Use the standalone writer's `StorageV2` API with the existing storage configuration. Keep the L0 segment attributes unchanged. Before writing, require `RowCount`, PK count and timestamp count to agree. After a successful close, register that exact record count as `EntriesNum`, including repeated PKs. Record the actual file size as `LogSize`, preserve timestamp bounds and retain the logical `DeleteData.Size()` estimate for scheduling via `MemorySize`. Rebuild failed writers and their counters on retry. Keep the format fixed, reuse the closed file and count on registration retries, and register only the successful result. Unregistered objects remain subject to the existing orphan cleanup rules.
+
+Typed PK updates have their own schema, writer and retry behavior. The materializer groups them separately. Acknowledging a delete file cannot complete an update group with the same partition and TimeTick range.
 
 ## Compatibility, Deprecation, and Migration Plan
 
@@ -70,7 +72,7 @@ Use the standalone writer's `StorageV2` API with the existing storage configurat
 
 Use real writers for both PK types, multiple file orders and mixed lists. Verify that positive counts reach the FFI fragment reader and that path-only and historical zero counts use V2. Compare registered counts with a full physical scan, including repeated keys. Check every PK and TS, delete and reinsert the same PK, compact and reload. Exercise short headers, malformed events, mismatched types, null values, denied access, cancellation and failures after a successful batch. Verify no failed scan changes reader or replays a delivered batch. Test snapshot import across restart, external refresh and load, rolling upgrades and physical restore into a cluster with the writer disabled.
 
-Track explicit reads with `milvus_storage_l0_deltalog_read_files_total` by decoder and outcome. A successful read reaches EOF and closes cleanly. Failed opens before layout selection use `unknown` or `legacy`. Measure header acquisition with `milvus_storage_l0_deltalog_probe_duration_seconds`. Count writes and bytes only after registration. Keep object keys and collection identifiers out of metric labels.
+Track explicit reads with `milvus_storage_l0_deltalog_read_files_total` by decoder and outcome. A successful read reaches EOF and closes cleanly. Failed opens before layout selection use `unknown` or `legacy`. Measure header acquisition with `milvus_storage_l0_deltalog_probe_duration_seconds`. Track acknowledged objects and physical bytes with `milvus_storage_l0_deltalog_registered_files_total` and `milvus_storage_l0_deltalog_registered_bytes_total`, labeled `legacy` or `packed`. Measure each streaming writer attempt with `milvus_storage_l0_deltalog_write_duration_seconds` by format, stage (`write` or `close`) and outcome. Cleanup after a failed write and metadata registration retries do not count as successful closes. Keep object keys and collection identifiers out of metric labels.
 
 Measure actual object requests and bytes, first-batch latency, resource usage and tail latency on equal workloads. Compare baseline Legacy, the new reader over the same files, packed writes, and mixed files after disabling new packed writes. Read identical packed files with an explicitly selected reader to isolate detection cost. Include many small files, few large files, cold and warm reads, compaction backlog and import time. Evaluate rollout with the writer off and adoption of packed writes separately.
 

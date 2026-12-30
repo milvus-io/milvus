@@ -341,7 +341,7 @@ func poisonFlushHandles(ctx context.Context, vchannel string, handles []message.
 		mlog.FieldVChannel(vchannel), mlog.Err(err))
 }
 
-func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool) error {
+func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool, outputs batchOutputs) error {
 	m.mu.Lock()
 	after := m.materializedTimeTick
 	safe := min(target, m.requestedThrough, m.materializeUpperBound)
@@ -391,7 +391,8 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 		}
 		if err := m.materializer.Materialize(ctx, MaterializeRequest{
 			VChannel: m.vchannel, TargetTimeTick: batch.CoveredThrough, Entries: batch.Entries,
-			MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes, SchemaAt: m.schemaAt,
+			MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes,
+			SchemaAt: m.schemaAt, outputs: outputs,
 		}); err != nil {
 			return err
 		}

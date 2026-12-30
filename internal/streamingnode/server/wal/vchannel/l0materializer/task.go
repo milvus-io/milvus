@@ -31,6 +31,7 @@ type materializeTask struct {
 	materializer *L0Materializer
 	target       uint64
 	capacity     bool
+	outputs      batchOutputs // protected by materializeMu, scoped to this bounded task
 	done         atomic.Bool
 }
 
@@ -41,7 +42,10 @@ func (t *materializeTask) Execute(ctx context.Context) error {
 		m.materializeMu.Unlock()
 		return nil
 	}
-	if err := m.materialize(ctx, t.target, t.capacity); err != nil {
+	if t.outputs == nil {
+		t.outputs = make(batchOutputs)
+	}
+	if err := m.materialize(ctx, t.target, t.capacity, t.outputs); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			m.materializeMu.Unlock()
 			return ctxErr

@@ -53,7 +53,11 @@ func testMutationDelta(rows int) *storage.MutationDelta {
 
 func TestMutationDeltaWriterStats(t *testing.T) {
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
-	bw := &BulkPackWriterV2{BulkPackWriter: &BulkPackWriter{allocator: allocator.NewLocalAllocator(42, 50), chunkManager: storage.NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))}, storageConfig: cfg}
+	bw := &BulkPackWriterV2{BulkPackWriter: &BulkPackWriter{
+		allocator:     allocator.NewLocalAllocator(42, 50),
+		chunkManager:  storage.NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath)),
+		storageConfig: cfg,
+	}}
 	d := testMutationDelta(257)
 	pack := (&SyncPack{}).WithCollectionID(1).WithPartitionID(10).WithSegmentID(99).WithTimeRange(1, 257).WithMutationDelta(d).WithPluginContext(&indexcgopb.StoragePluginContext{})
 	writer := &packed.PackedWriter{}
@@ -148,7 +152,8 @@ func TestMutationDeltaRetry(t *testing.T) {
 		allocator:      allocator.NewLocalAllocator(42, 50),
 		chunkManager:   storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
 		writeRetryOpts: []retry.Option{retry.Attempts(3), retry.Sleep(0)},
-	}, storageConfig: cfg}
+		storageConfig:  cfg,
+	}}
 	pack := (&SyncPack{}).WithCollectionID(1).WithPartitionID(10).WithSegmentID(99).
 		WithMutationDelta(testMutationDelta(1)).WithTimeRange(1, 1)
 	plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 17}
@@ -213,7 +218,8 @@ func TestMutationDeltaMissingCipher(t *testing.T) {
 		schema:         &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}},
 		allocator:      allocator.NewLocalAllocator(42, 50),
 		writeRetryOpts: []retry.Option{retry.Attempts(1)},
-	}, storageConfig: &indexpb.StorageConfig{RootPath: "configured"}}
+		storageConfig:  &indexpb.StorageConfig{RootPath: "configured"},
+	}}
 	pack := (&SyncPack{}).WithCollectionID(1).WithPartitionID(10).WithSegmentID(99).WithMutationDelta(testMutationDelta(1))
 	log, err := bw.writeMutationDelta(t.Context(), pack)
 	require.Zero(t, open.Times(), "opened writer without a cipher")

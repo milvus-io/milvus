@@ -66,6 +66,21 @@ type MaterializeRequest struct {
 	DeletePositions map[uint64]*msgpb.MsgPosition
 	MaxRows         uint64
 	MaxBytes        uint64
+	outputs         batchOutputs
+}
+
+// DELETEs for one partition and TimeTick stay together. A nil value in
+// batchOutputs marks a delete interval whose registration was acknowledged.
+type groupInterval struct {
+	partition int64
+	from, to  uint64
+}
+
+type batchOutputs map[groupInterval]*groupOutput
+
+type groupOutput struct {
+	id   int64
+	pack *syncmgr.SyncPack
 }
 
 func (req MaterializeRequest) updateSchemaAt(tt uint64) (*schemapb.CollectionSchema, error) {
@@ -117,8 +132,37 @@ func (m *SyncMaterializer) Materialize(ctx context.Context, req MaterializeReque
 		return err
 	}
 	for _, group := range groups {
-		if err := m.materializeGroup(ctx, req, collectionID, group); err != nil {
+		// An UPDATE can cover the exact same partition and ticks as a DELETE.
+		// Only deletes participate in file reuse across scheduler retries.
+		var outputs batchOutputs
+		if group.operation == deltacodec.Delete {
+			outputs = req.outputs
+		}
+		key := groupInterval{group.delta.Layout.PartitionID, group.fromTimeTick, group.toTimeTick}
+		out, exists := outputs[key]
+		if exists && out == nil {
+			continue
+		}
+		if !exists {
+			id, err := m.allocator.AllocOne()
+			if err != nil {
+				return err
+			}
+			out = &groupOutput{id: id, pack: new(syncmgr.SyncPack)}
+			if group.operation == deltacodec.Delete {
+				out.pack.WithStreamingL0()
+			} else {
+				out.pack.WithLevel(datapb.SegmentLevel_L0).WithDataSource(metrics.StreamingDataSourceLabel)
+			}
+			if outputs != nil {
+				outputs[key] = out
+			}
+		}
+		if err := m.materializeGroup(ctx, req, collectionID, group, out); err != nil {
 			return err
+		}
+		if outputs != nil {
+			outputs[key] = nil
 		}
 	}
 	return nil
@@ -129,11 +173,9 @@ func (m *SyncMaterializer) materializeGroup(
 	req MaterializeRequest,
 	collectionID int64,
 	group materializeGroup,
+	out *groupOutput,
 ) error {
-	segmentID, err := m.allocator.AllocOne()
-	if err != nil {
-		return err
-	}
+	segmentID := out.id
 	vchannel := req.VChannel
 	startPosition := &msgpb.MsgPosition{ChannelName: vchannel, Timestamp: group.fromTimeTick}
 	if pos := req.DeletePositions[group.fromTimeTick]; pos != nil {
@@ -165,7 +207,7 @@ func (m *SyncMaterializer) materializeGroup(
 		return pkoracle.NewBloomFilterSet()
 	}, metacache.NoneBm25StatsFactory, metacache.SetStartPosRecorded(false))
 
-	pack := (&syncmgr.SyncPack{}).
+	pack := out.pack.
 		WithCollectionID(collectionID).
 		WithPartitionID(group.delta.Layout.PartitionID).
 		WithChannelName(vchannel).
@@ -173,8 +215,6 @@ func (m *SyncMaterializer) materializeGroup(
 		WithStartPosition(startPosition).
 		WithCheckpoint(checkpoint).
 		WithTimeRange(group.fromTimeTick, group.toTimeTick).
-		WithLevel(datapb.SegmentLevel_L0).
-		WithDataSource(metrics.StreamingDataSourceLabel).
 		WithBatchRows(0).
 		WithFlush()
 	if group.operation == deltacodec.Delete {
@@ -194,6 +234,9 @@ func (m *SyncMaterializer) materializeGroup(
 	} else {
 		pack.WithMutationDelta(&group.delta)
 	}
+	// A delayed task keeps only file metadata. Summary still owns and
+	// supplies the rows if the next execution needs to rebuild a writer.
+	defer pack.ReleaseData()
 
 	task := syncmgr.NewSyncTask().
 		WithAllocator(m.allocator).

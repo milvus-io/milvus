@@ -149,7 +149,11 @@ func (b *brokerMetaWriter) UpdateSync(ctx context.Context, pack *SyncTask) error
 		if err != nil {
 			return !merr.IsCanceledOrTimeout(err), err
 		}
-
+		// A retired channel is a successful no-op above. Only the actual
+		// registration acknowledgement counts as a published file.
+		if out := pack.pack.streamingL0; out != nil {
+			out.acknowledge()
+		}
 		return false, nil
 	}, b.opts...)
 	if err != nil {
