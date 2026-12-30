@@ -76,14 +76,14 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	// Standalone and QueryNode share this setup with dedicated StreamingNodes.
 	policy := paramtable.Get().QueryNodeCfg.LoadCPUCgroupPolicy.GetValue()
-	if policy != "off" && useQueryNodeLoadCPUQoS(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
+	if policy != "off" && useQueryNodeLoadCPUCgroupPolicy(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
 		cPolicy := C.CString(policy)
-		enabled := C.InitLoadCPUQoS(cPolicy)
+		enabled := C.InitLoadCPUCgroupPolicy(cPolicy)
 		C.free(unsafe.Pointer(cPolicy))
 		if enabled {
-			mlog.Info(ctx, "enabled load CPU QoS", mlog.String("policy", policy))
+			mlog.Info(ctx, "enabled load CPU cgroup policy", mlog.String("policy", policy))
 		} else {
-			mlog.Warn(ctx, "load CPU QoS unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
+			mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
 		}
 	}
 

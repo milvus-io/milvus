@@ -14,7 +14,7 @@
 //
 
 #include "ThreadPools.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 #include <math.h>
 #include <atomic>

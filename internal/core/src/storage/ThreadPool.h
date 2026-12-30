@@ -35,7 +35,7 @@
 #include <prometheus/histogram.h>
 
 #include "log/Log.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus {
 namespace storage {

@@ -99,8 +99,8 @@ ThreadPool::ThreadPool(float thread_core_coefficient,
     executor_ = order_loads_by_sequence
                     ? storage::MakeLoadPriorityExecutor(
                           threads,
-                          storage::WithLoadCPUQoS(std::move(factory),
-                                                  storage::LoadWorker::Shared))
+                          storage::WithLoadCPUCgroupPolicy(
+                              std::move(factory), storage::LoadWorker::Shared))
                     : std::make_unique<folly::CPUThreadPoolExecutor>(
                           threads, std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used

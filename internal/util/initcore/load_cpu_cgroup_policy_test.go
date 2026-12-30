@@ -22,11 +22,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestLoadCPUQoSRole(t *testing.T) {
+func TestLoadCPUCgroupPolicyRole(t *testing.T) {
 	label := labels.NewServerLabel(typeutil.QueryNodeRole, labels.LabelStreamingNodeEmbeddedQueryNode)
 	t.Setenv(label, "1")
-	if useQueryNodeLoadCPUQoS(typeutil.MixtureRole, true) {
-		t.Fatal("embedded QueryNode should skip CPU QoS")
+	if useQueryNodeLoadCPUCgroupPolicy(typeutil.MixtureRole, true) {
+		t.Fatal("embedded QueryNode should skip CPU cgroup policy")
 	}
 	t.Setenv(label, "")
 	for _, tc := range []struct {
@@ -40,7 +40,7 @@ func TestLoadCPUQoSRole(t *testing.T) {
 		{typeutil.QueryNodeRole, true, true},
 		{typeutil.StandaloneRole, true, true},
 	} {
-		if got := useQueryNodeLoadCPUQoS(tc.role, tc.local); got != tc.want {
+		if got := useQueryNodeLoadCPUCgroupPolicy(tc.role, tc.local); got != tc.want {
 			t.Errorf("role %s local QueryNode %v got %v, want %v", tc.role, tc.local, got, tc.want)
 		}
 	}

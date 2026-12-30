@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/storage_c.h"
 #ifdef __linux__
 #include <fcntl.h>
@@ -40,20 +40,20 @@
 
 namespace milvus::storage {
 namespace {
-TEST(LoadCPUQoSTest, DisabledPreservesWorkerNames) {
-    auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
+TEST(LoadCPUCgroupPolicyTest, DisabledPreservesWorkerNames) {
+    auto factory = std::make_shared<folly::NamedThreadFactory>("cgroup");
     for (auto role : {LoadWorker::Shared, LoadWorker::Foreground}) {
-        auto wrapped = WithLoadCPUQoS(factory, role);
+        auto wrapped = WithLoadCPUCgroupPolicy(factory, role);
         EXPECT_EQ(wrapped->getNamePrefix(), factory->getNamePrefix());
         auto thread = wrapped->newThread([] {
             ScopedLoadTask task;
-            EXPECT_FALSE(LoadCPUQoSEnabled());
+            EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         });
         thread.join();
     }
 }
 
-TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
+TEST(LoadCPUCgroupPolicyTest, RejectsInvalidPolicies) {
     for (const auto* policy : {"off",
                                "cpu.idle=0",
                                "cpu.weight=0",
@@ -62,7 +62,7 @@ TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
                                "cpu.weight.nice=20",
                                "cpu.weight=1,cpu.weight.nice=10",
                                "../cpu.weight=1"}) {
-        EXPECT_FALSE(InitLoadCPUQoS(policy));
+        EXPECT_FALSE(InitLoadCPUCgroupPolicy(policy));
     }
 }
 
@@ -80,8 +80,8 @@ Membership() {
 }
 
 // Run this test alone in a disposable cgroup. Startup policy is process-wide.
-TEST(LoadCPUQoSTest, Placement) {
-    const char* mode = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+TEST(LoadCPUCgroupPolicyTest, Placement) {
+    const char* mode = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!mode) {
         GTEST_SKIP();
     }
@@ -129,7 +129,7 @@ TEST(LoadCPUQoSTest, Placement) {
                 }
             }));
         EXPECT_EQ(last->load(), static_cast<int>(stop));
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
         EXPECT_EQ(errno, EWOULDBLOCK);
         if (early) {
@@ -175,22 +175,22 @@ TEST(LoadCPUQoSTest, Placement) {
             EXPECT_EQ(read_weight(), previous);
         }
         EXPECT_EQ(controllers(), before);
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         return;
     }
     if (std::string(mode) == "fallback") {
-        EXPECT_FALSE(InitLoadCPUQoS("cpu.weight=10"));
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         EXPECT_EQ(Membership(), parent);
         return;
     }
     const std::string requested(mode);
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
-    ThreadPool pool(1, "qos", true);
+    ThreadPool pool(1, "cgroup", true);
     EXPECT_EQ(pool.Submit(Membership).get(), parent);
-    ASSERT_TRUE(InitLoadCPUQoS(mode));
-    ASSERT_TRUE(LoadCPUQoSEnabled());
+    ASSERT_TRUE(InitLoadCPUCgroupPolicy(mode));
+    ASSERT_TRUE(LoadCPUCgroupPolicyEnabled());
     EXPECT_EQ(Membership(), parent);
     const auto child =
         parent + (parent.ends_with("/") ? "" : "/") + "milvus-load";
@@ -205,9 +205,9 @@ TEST(LoadCPUQoSTest, Placement) {
 
     // This opt-in test runs in an isolated process. Fail one migration
     // with EMFILE and check the same worker retries after recovery.
-    auto factory =
-        WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>("qos_retry"),
-                       LoadWorker::Shared);
+    auto factory = WithLoadCPUCgroupPolicy(
+        std::make_shared<folly::NamedThreadFactory>("cgroup_retry"),
+        LoadWorker::Shared);
     auto worker = factory->newThread([&] {
         struct rlimit limit {};
         ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);

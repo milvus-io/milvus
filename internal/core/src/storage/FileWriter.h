@@ -39,7 +39,7 @@
 #include "log/Log.h"
 #include "pb/common.pb.h"
 #include "storage/LoadScheduling.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus::storage {
 
@@ -391,9 +391,10 @@ class FileWriteWorkerPool {
         } else if (!executor_) {
             auto next = MakeLoadPriorityExecutor(
                 {threads, threads},
-                WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>(
-                                   "MILVUS_FL_WR_"),
-                               LoadWorker::Foreground));
+                WithLoadCPUCgroupPolicy(
+                    std::make_shared<folly::NamedThreadFactory>(
+                        "MILVUS_FL_WR_"),
+                    LoadWorker::Foreground));
             std::lock_guard lock(executor_mutex_);
             executor_ = std::move(next);
         } else {
