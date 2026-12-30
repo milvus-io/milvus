@@ -3,7 +3,7 @@ Test Query Aggregation (GROUP BY + Aggregation Functions)
 
 This module tests the Query Aggregation feature which supports:
 - GROUP BY on scalar fields (single or multiple columns)
-- Aggregation functions: COUNT, SUM, MIN, MAX, AVG, VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP
+- Aggregation functions: COUNT, APPROX_COUNT_DISTINCT, SUM, MIN, MAX, AVG, VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP
 - Supported data types: Int8/16/32/64, Float, Double, VarChar, Timestamptz
 - Not supported: JSON, Array, Vector fields
 
@@ -201,6 +201,48 @@ class TestQueryAggregationSharedV2(TestMilvusClientV2Base):
             )
 
         log.info(f"test_basic_group_by_count_no_filter_no_limit passed: {len(results)} groups verified")
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_approx_count_distinct_scalar_types(self):
+        """Check all supported types against a small filtered sample in the sparse sketch range."""
+        fields = [
+            self.c7_field_name,
+            self.c2_field_name,
+            self.c3_field_name,
+            self.c8_field_name,
+            self.c9_field_name,
+            self.c4_field_name,
+            self.c10_field_name,
+        ]
+        sample = self.datas.iloc[:32]
+        expected = {f"approx_count_distinct({field})": sample[field].nunique() for field in fields}
+        results, _ = self.query(
+            self._client(),
+            self.collection_name,
+            filter=f"pk in {sample[self.pk_field_name].tolist()}",
+            output_fields=list(expected),
+        )
+        assert results == [expected]
+        assert all(isinstance(value, int) for value in results[0].values())
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "field, message",
+        [
+            ("*", "only count(*) is allowed"),
+            ("c5", "approx_count_distinct does not support data type FloatVector"),
+            ("missing", "target field missing for aggregation:approx_count_distinct does not exist"),
+        ],
+    )
+    def test_approx_count_distinct_invalid_field(self, field, message):
+        """Reject wildcards, vector fields and unknown fields."""
+        self.query(
+            self._client(),
+            self.collection_name,
+            output_fields=[f"approx_count_distinct({field})"],
+            check_task=CheckTasks.err_res,
+            check_items={ct.err_code: 1100, ct.err_msg: message},
+        )
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_single_column_group_by_count_sum(self):
@@ -1528,6 +1570,87 @@ class TestQueryAggregationIndependentV2(TestMilvusClientV2Base):
 
     Note: Nullable field aggregation is now covered by the shared collection tests.
     """
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_approx_count_distinct(self):
+        """Check HLL union across shards, flushed rows and a growing segment."""
+        client = self._client()
+        name = cf.gen_unique_str(prefix)
+        schema = self.create_schema(client, enable_dynamic_field=False)[0]
+        schema.add_field("pk", DataType.INT64, is_primary=True)
+        schema.add_field("bucket", DataType.INT64)
+        schema.add_field("v", DataType.INT64, nullable=True)
+        schema.add_field("price", DataType.DOUBLE, nullable=True)
+        schema.add_field("tag", DataType.VARCHAR, max_length=50, nullable=True)
+        schema.add_field("vec", DataType.FLOAT_VECTOR, dim=8)
+        self.create_collection(client, name, schema=schema, num_shards=2)
+        index = self.prepare_index_params(client)[0]
+        index.add_index(field_name="vec", metric_type="L2", index_type="FLAT", params={})
+        self.create_index(client, name, index_params=index)
+
+        rows = []
+        for i in range(12000):
+            bucket = i % 4
+            v = (i // 4) % [1, 5, 20, 2000][bucket] if bucket else None
+            # Bucket 3 has [0, 2000) in sealed data and [1500, 2500) in growing data.
+            if bucket == 3 and i >= 8000:
+                v += 1500
+            rows.append(
+                {
+                    "pk": i,
+                    "bucket": bucket,
+                    "v": v,
+                    "price": None if v is None else (v // 2) * 0.25,
+                    "tag": None if v is None else ("" if v == 0 else f"key{v % 13}"),
+                    "vec": [0.1] * 8,
+                }
+            )
+        self.insert(client, name, data=rows[:8000])
+        self.flush(client, name)
+        self.load_collection(client, name)
+        self.insert(client, name, data=rows[8000:])
+
+        def query(fields, **kwargs):
+            return self.query(client, name, output_fields=fields, consistency_level="Strong", **kwargs)[0]
+
+        metric = "approx_count_distinct(v)"
+        metrics = [metric, "approx_count_distinct(price)", "approx_count_distinct(tag)"]
+
+        def check_estimates(result, selected):
+            for field, column in zip(metrics, ["v", "price", "tag"]):
+                exact = len({r[column] for r in selected if r[column] is not None})
+                assert abs(result[field] - exact) <= 0.08 * exact, (field, result[field], exact)
+
+        for lower in [0, 137, 7001]:
+            selected = [r for r in rows if r["pk"] >= lower]
+            result = query(metrics + ["count(v)", "count(*)"], filter=f"pk >= {lower}")[0]
+            assert result["count(*)"] == len(selected)
+            assert result["count(v)"] == sum(r["v"] is not None for r in selected)
+            check_estimates(result, selected)
+
+        groups = query(["bucket", *metrics, "sum(v)"], group_by_fields=["bucket"])
+        assert len(groups) == 4
+        assert {group["bucket"] for group in groups} == {0, 1, 2, 3}
+        for group in groups:
+            selected = [r for r in rows if r["bucket"] == group["bucket"]]
+            check_estimates(group, selected)
+            values = [r["v"] for r in selected if r["v"] is not None]
+            assert group["sum(v)"] == (sum(values) if values else None)
+
+        page = query(
+            ["bucket"],
+            group_by_fields=["bucket"],
+            order_by_fields=[{"field": metric, "order": "desc"}],
+            limit=2,
+            offset=1,
+        )
+        assert [r["bucket"] for r in page] == [2, 1]
+        assert all(metric not in r for r in page)
+        pairs = query(["bucket", "v", metric], group_by_fields=["bucket", "v"], filter="bucket == 1")
+        assert len(pairs) == 5
+        assert all(pair[metric] == 1 for pair in pairs)
+        assert query([metric], filter="pk < 0")[0][metric] == 0
+        assert not query(["bucket", metric], group_by_fields=["bucket"], filter="pk < 0")
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_variance_null_and_small_groups(self):

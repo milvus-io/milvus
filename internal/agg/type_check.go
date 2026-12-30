@@ -3,10 +3,13 @@ package agg
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func isSupportedAggFieldType(aggregateName string, dt schemapb.DataType) bool {
 	switch aggregateName {
+	case kApproxCountDistinct:
+		return dt == schemapb.DataType_VarChar || typeutil.IsArithmetic(dt)
 	case kCount:
 		// count(*) uses DataType_None; count(field) can work for any type since it
 		// doesn't depend on the field's scalar representation in reducer.

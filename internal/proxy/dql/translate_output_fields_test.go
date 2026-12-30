@@ -1067,3 +1067,23 @@ func TestResolveTimezone(t *testing.T) {
 		assert.Equal(t, common.DefaultTimezone, tz)
 	})
 }
+
+func TestApproxCountDistinctProjection(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{Name: "id", FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{Name: "tag", FieldID: 101, DataType: schemapb.DataType_VarChar},
+		{Name: "flag", FieldID: 102, DataType: schemapb.DataType_Bool},
+	}})
+	fields := []string{"APPROX_COUNT_DISTINCT( tag )", "approx_count_distinct(tag)", "count(tag)"}
+	_, names, _, aggs, _, err := translateOutputFields(fields, schema, false)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, fields, names)
+	assert.Len(t, aggs, 2)
+	order, err := planGroupedAggregateOrder([]string{"approx_count_distinct(tag):desc"}, []string{"id"}, []string{"id"}, []int64{100}, schema)
+	assert.NoError(t, err)
+	assert.NotNil(t, order)
+	for _, arg := range []string{"*", "", "flag", "id,tag", "missing"} {
+		_, _, _, _, _, err := translateOutputFields([]string{"approx_count_distinct(" + arg + ")"}, schema, false)
+		assert.Error(t, err, arg)
+	}
+}

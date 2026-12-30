@@ -16,6 +16,8 @@ const (
 	kMin   = "min"
 	kMax   = "max"
 
+	kApproxCountDistinct = "approx_count_distinct"
+
 	kVarPop     = "var_pop"
 	kVarSamp    = "var_samp"
 	kStddevPop  = "stddev_pop"
@@ -27,7 +29,7 @@ const (
 var (
 	// Define the regular expression pattern once to avoid repeated concatenation.
 	aggregationTypes = kSum + `|` + kCount + `|` + kAvg + `|` + kMin + `|` + kMax + `|` +
-		kVarPop + `|` + kVarSamp + `|` + kStddevPop + `|` + kStddevSamp
+		kVarPop + `|` + kVarSamp + `|` + kStddevPop + `|` + kStddevSamp + `|` + kApproxCountDistinct
 	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*([\w\*]*)\s*\)$`)
 )
 
@@ -78,7 +80,7 @@ type physicalOperator struct {
 
 func isSupportedAggregateName(aggregateName string) bool {
 	switch aggregateName {
-	case kCount, kSum, kAvg, kMin, kMax, kVarPop, kVarSamp, kStddevPop, kStddevSamp:
+	case kApproxCountDistinct, kCount, kSum, kAvg, kMin, kMax, kVarPop, kVarSamp, kStddevPop, kStddevSamp:
 		return true
 	default:
 		return false
@@ -95,6 +97,11 @@ func NewAggregate(aggregateName string, aggFieldID int64, originalName string, f
 	}
 
 	switch aggregateName {
+	case kApproxCountDistinct:
+		if aggFieldID <= 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("approx_count_distinct requires a field")
+		}
+		return &ApproxCountDistinctAggregate{fieldID: aggFieldID, originalName: originalName, inputType: fieldType}, nil
 	case kCount:
 		return &CountAggregate{fieldID: aggFieldID, originalName: originalName}, nil
 	case kSum:

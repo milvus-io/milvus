@@ -452,6 +452,45 @@ class TestQueryAggregation(TestBase):
         assert rows == [{"category": f"category_{i}"} for i in expected_categories]
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "expr, total, non_null, distinct_values, categories",
+        [
+            ("id in [0, 4, 8, 1, 32, 63, 2, 33]", 8, 4, 2, 5),
+            ("id in [0, 4, 8]", 3, 0, 0, 3),
+            ("id < 0", 0, 0, 0, 0),
+        ],
+    )
+    def test_query_global_approx_count_distinct(self, expr, total, non_null, distinct_values, categories):
+        """Small sketches distinguish repeated values, NULLs and an empty result."""
+        expected = {
+            "count(*)": total,
+            "count(nullable_value)": non_null,
+            "approx_count_distinct(nullable_value)": distinct_values,
+            "approx_count_distinct(category)": categories,
+        }
+        rows = self._query({"collectionName": self.collection_name, "filter": expr, "outputFields": list(expected)})
+        assert rows == [expected]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_query_group_by_order_by_approx_count_distinct(self):
+        """The group with most rows has the fewest distinct prices."""
+        metric = "approx_count_distinct(price)"
+        payload = {
+            "collectionName": self.collection_name,
+            "filter": "id in [0, 50, 100, 150, 1, 6, 51, 2, 7, 12]",
+            "groupByFields": ["category"],
+            "orderByFields": [f"{metric}:desc"],
+            "outputFields": ["category", "count(*)", metric],
+        }
+        assert self._query(payload) == [
+            {"category": "category_2", "count(*)": 3, metric: 3},
+            {"category": "category_1", "count(*)": 3, metric: 2},
+            {"category": "category_0", "count(*)": 4, metric: 1},
+        ]
+        page = self._query({**payload, "outputFields": ["category"], "offset": 1, "limit": 2})
+        assert page == [{"category": "category_1"}, {"category": "category_0"}]
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_query_order_by_unsupported_count_distinct(self):
         rsp = self.vector_client.vector_query(
             {

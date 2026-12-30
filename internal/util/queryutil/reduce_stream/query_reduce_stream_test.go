@@ -18,6 +18,7 @@ package reducestream
 
 import (
 	"context"
+	"encoding/hex"
 	"io"
 	"sync"
 	"testing"
@@ -1440,4 +1441,57 @@ func TestSplitRetrieveResultValidatesBoundsAndCompactNullableCursor(t *testing.T
 		require.Equal(t, []string{"pk-2"}, chunks[2].GetIds().GetStrId().GetData())
 		require.Equal(t, []string{"gamma"}, chunks[2].GetFieldsData()[0].GetScalars().GetStringData().GetData())
 	})
+}
+
+func TestHLLStreamUnion(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "key", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int16},
+	}}
+	op, err := agg.NewAggregate("approx_count_distinct", 101, "estimate", schemapb.DataType_Int16)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{op})
+	require.NoError(t, err)
+	m, err := plan.FieldMap([]string{"estimate"}, nil)
+	require.NoError(t, err)
+	// Native FieldData containing the three keys {-1, 4, 42}.
+	data, err := hex.DecodeString("08161a25421f0a1b1a190a171482829ce0b080c2810881f9f6b2a083afe805d9c99d5f10058a010101")
+	require.NoError(t, err)
+	for _, grouped := range []bool{false, true} {
+		req := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
+		if grouped {
+			req.GroupByFieldIds = []int64{100}
+		}
+		var shards []ReduceStream
+		for range 2 {
+			worker := &queryTestStream{}
+			for range 3 {
+				col := new(schemapb.FieldData)
+				require.NoError(t, proto.Unmarshal(data, col))
+				chunk := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{col}}
+				if grouped {
+					key := newGroupQueryTestChunk([]int64{7}, []int64{1}).FieldsData[0]
+					chunk.FieldsData = []*schemapb.FieldData{key, col}
+				}
+				require.NoError(t, SplitRetrieveResult(chunk, 1, func(part *internalpb.RetrieveResults) error {
+					worker.recv = append(worker.recv, queryTestRecv{chunk: part})
+					return nil
+				}))
+			}
+			shard, err := NewReduceStream(t.Context(), req, schema, []ReduceStream{worker}, 1)
+			require.NoError(t, err)
+			shards = append(shards, shard)
+		}
+		root, err := NewReduceStream(t.Context(), req, schema, shards, 1)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, root.Close()) })
+		result, err := root.Recv()
+		require.NoError(t, err)
+		cols := result.GetFieldsData()
+		values, err := m.Finalize(cols[len(cols)-1:])
+		require.NoError(t, err)
+		require.Equal(t, []int64{3}, values[0].GetScalars().GetLongData().Data)
+		_, err = root.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	}
 }

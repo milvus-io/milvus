@@ -23,6 +23,7 @@
 #include "exec/expression/function/impl/StringFunctions.h"
 #include "exec/operator/query-agg/CountAggregateBase.h"
 #include "exec/operator/query-agg/M2Aggregate.h"
+#include "exec/operator/query-agg/HllAggregate.h"
 #include "exec/operator/query-agg/Percentile.h"
 #include "exec/operator/query-agg/MaxAggregateBase.h"
 #include "exec/operator/query-agg/MinAggregateBase.h"
@@ -88,6 +89,7 @@ FunctionFactory::RegisterAggregateFunction() {
     milvus::exec::registerSumAggregate();
     milvus::exec::registerM2Aggregate();
     milvus::exec::registerPercentileAggregate();
+    milvus::exec::registerHllAggregate();
 }
 
 const FilterFunctionPtr

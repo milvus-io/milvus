@@ -97,7 +97,7 @@ func TestSearchTaskStreamingConfigRefresh(t *testing.T) {
 }
 
 func TestQueryTaskStreamingConfigRefresh(t *testing.T) {
-	for _, shape := range []string{"plain", "iterator", "grouped", "grouped_order_by", "global_count", "global_sum", "percentile"} {
+	for _, shape := range []string{"plain", "iterator", "grouped", "grouped_order_by", "global_count", "global_sum", "global_hll", "percentile"} {
 		t.Run(shape, func(t *testing.T) {
 			params := paramtable.Get()
 			cfg := &params.ProxyCfg
@@ -123,6 +123,9 @@ func TestQueryTaskStreamingConfigRefresh(t *testing.T) {
 				task := newQueryViewQueryTask(t, legacy, 1)
 				if shape == "percentile" {
 					task.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101}}
+				}
+				if shape == "global_hll" {
+					task.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_hll, FieldId: 101, InputType: schemapb.DataType_Int64}}
 				}
 				task.IsIterator = shape == "iterator"
 				if shape == "grouped" || shape == "grouped_order_by" {
@@ -333,7 +336,7 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 				"Review new fields for streaming compatibility and classify them as reduction-related or independent; update parity tests where needed")
 		})
 	}
-	require.Equal(t, map[int32]string{0: "sum", 1: "count", 2: "avg", 3: "min", 4: "max", 5: "m2", 6: "mean", 7: "percentile"}, planpb.AggregateOp_name)
+	require.Equal(t, map[int32]string{0: "sum", 1: "count", 2: "avg", 3: "min", 4: "max", 5: "m2", 6: "mean", 7: "percentile", 9: "hll"}, planpb.AggregateOp_name)
 	require.Equal(t, map[int32]string{0: "DEFAULT", 1: "PURE_ANN_SEARCH_NO_FILTER", 2: "PURE_ANN_SEARCH_WITH_FILTER"}, internalpb.SearchType_name)
 	require.Equal(t, map[int32]string{
 		0: "FunctionChainStageUnspecified", 1: "FunctionChainStageIngestion", 2: "FunctionChainStagePreProcess",

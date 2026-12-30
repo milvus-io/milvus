@@ -1004,7 +1004,7 @@ for which of them were also exercised end to end.
 | `partition_names` | non-empty | no — broadly used, no information |
 | `limit` (search) | — | yes, as a distribution; see "Search shape" below |
 | `offset` / `round_decimal` | — | no — basic paging |
-| `query_aggregation=count` / `sum` / `min` / `max` / `avg` / `percentile` / `variance` / `stddev` | the aggregation operators a query's output fields resolve to, once each | yes — `avg` reaches the Proxy as a sum and a count sharing the name `avg(x)`, so the operator is read back from that name and an `avg` does not also count as `sum` and `count` |
+| `query_aggregation=count` / `sum` / `min` / `max` / `avg` / `percentile` / `variance` / `stddev` / `approx_count_distinct` | each logical aggregation operator in the output or a hidden ordering field, once per query | yes — the Proxy uses the logical aggregate name, so `approx_count_distinct` has its own counter and `avg` only increments `avg` |
 | `order_by` (query) | `order_by_fields` key present in the query params | yes |
 | `order_by_fields` (search) | `order_by_fields` key present in the search params | yes |
 | `search_aggregation` | `SearchRequest.search_aggregation` set | yes |
