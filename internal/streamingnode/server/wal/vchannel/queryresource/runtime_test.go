@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestQueryRuntimeAdvanceRejectsNonMonotonicWatermark(t *testing.T) {
@@ -308,4 +309,10 @@ func TestCanceledInitializationLeavesRuntimeUnprepared(t *testing.T) {
 	defer runtime.Close()
 	require.ErrorIs(t, runtime.Initialize(ctx, walview.VChannelWALView{}), context.Canceled)
 	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 10), context.Canceled)
+}
+
+func TestQueryRuntimeMVCCProbeWithoutGrowingModule(t *testing.T) {
+	runtime := NewQueryRuntime()
+	defer runtime.Close()
+	require.ErrorIs(t, runtime.WaitMVCCVisibleUntil(t.Context(), time.Now(), 0, 0), merr.ErrServiceInternal)
 }

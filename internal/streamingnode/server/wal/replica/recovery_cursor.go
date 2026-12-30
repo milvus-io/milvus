@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -344,6 +345,22 @@ func (b *Buffer) Progress() (through uint64, changed <-chan struct{}, closed boo
 
 // WaitThrough requires physical scanner coverage for query floors and writer handoff.
 func (b *Buffer) WaitThrough(ctx context.Context, through uint64) error {
+	return b.WaitThroughUntil(ctx, time.Time{}, through)
+}
+
+// WaitThroughUntil bounds the wait for scanner coverage. A zero deadline follows ctx.
+func (b *Buffer) WaitThroughUntil(ctx context.Context, waitDeadline time.Time, through uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.closedAtomic.Load() {
+		return io.EOF
+	}
+	if b.throughAtomic.Load() >= through {
+		return nil
+	}
+
+	var timeout <-chan time.Time
 	for {
 		current, changed, closed := b.Progress()
 		if closed {
@@ -352,9 +369,23 @@ func (b *Buffer) WaitThrough(ctx context.Context, through uint64) error {
 		if current >= through {
 			return nil
 		}
+		if timeout == nil && !waitDeadline.IsZero() {
+			remaining := time.Until(waitDeadline)
+			if remaining <= 0 {
+				return context.DeadlineExceeded
+			}
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			timeout = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-timeout:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
 		case <-changed:
 		}
 	}

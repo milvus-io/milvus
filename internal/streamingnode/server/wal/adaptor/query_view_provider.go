@@ -47,7 +47,7 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 	if w.readSide != nil {
 		r := w.readSide
 		return r.withReadLifetime(ctx, r.availableCtx, func(scopeCtx context.Context) (*viewquery.OpenedReadScope, error) {
-			return r.openViewScope(scopeCtx, scopeCtx, r.readViews, scope)
+			return r.openViewScope(scopeCtx, r.readViews, scope)
 		})
 	}
 	h, err := w.queryViewTaskHandler(scope.ShardID)
@@ -67,11 +67,11 @@ func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadSc
 	return roQuery{w}.openScope(ctx, scope)
 }
 
-func (w *roWALAdaptorImpl) openViewScope(ctx, waitCtx context.Context, h *snview.SNQueryViewHandler, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+func (w *roWALAdaptorImpl) openViewScope(ctx context.Context, h *snview.SNQueryViewHandler, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	if err := w.validateViewScope(h, scope); err != nil {
 		return nil, err
 	}
-	return h.OpenScopeWithWaitContext(ctx, waitCtx, scope)
+	return h.OpenScope(ctx, scope)
 }
 
 func (w *roWALAdaptorImpl) validateViewScope(h *snview.SNQueryViewHandler, scope viewquery.ReadScope) error {

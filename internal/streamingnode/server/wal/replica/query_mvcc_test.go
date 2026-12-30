@@ -2,6 +2,7 @@ package replica
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -146,4 +147,42 @@ func TestReplicaMembershipAndControlFiltering(t *testing.T) {
 	pair, ok := cm.QuerySnapshot("new", 0)
 	require.True(t, ok)
 	require.EqualValues(t, 9, pair.GrowingTimetick)
+}
+
+func TestReplicaQuerySnapshotDuringSpill(t *testing.T) {
+	b := NewBuffer(0, WithL1MaxBytes(0), WithL2Config(t.TempDir(), 1<<20, 2<<20))
+	defer b.Close()
+	var c WriterClock
+	const count = 200
+	var readers sync.WaitGroup
+	deadline := time.Now().Add(10 * time.Second)
+	for range 8 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for tick := uint64(1); tick <= count; tick++ {
+				if err := b.WaitThroughUntil(t.Context(), deadline, tick); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := c.WaitCovered(t.Context(), deadline, b, tick+count); err != nil {
+					t.Error(err)
+					return
+				}
+				through := b.Through()
+				pair, ok := b.QuerySnapshot("v", through)
+				if !ok || pair.GrowingTimetick != through || pair.TransformingTimetick != through {
+					t.Errorf("scanner at %d, snapshot %+v (ok=%v)", through, pair, ok)
+					return
+				}
+			}
+		}()
+	}
+	for tick := uint64(1); tick <= count; tick++ {
+		b.Observe([]message.ImmutableMessage{typedRecord(tick, "", message.MessageTypeRecoveryBarrier)}, tick)
+		c.Observe(1, tick, tick+count)
+	}
+	readers.Wait()
+	b.disk.pending.Wait()
+	require.NotEmpty(t, b.disk.segments)
 }

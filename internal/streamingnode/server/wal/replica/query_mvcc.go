@@ -1,6 +1,7 @@
 package replica
 
 import (
+	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/querymvcc"
@@ -17,6 +18,8 @@ const (
 // The scanner may start after Create. A persisted RecoveryBarrier covers
 // every historical channel, including those absent from the local suffix.
 type queryMVCC struct {
+	mu                  sync.RWMutex
+	through             uint64
 	frontiers           map[string]querymvcc.Frontier
 	created             map[string]uint64
 	dropped             map[string]time.Time
@@ -24,16 +27,19 @@ type queryMVCC struct {
 	recovery, transform uint64
 }
 
-func newQueryMVCC() queryMVCC {
+func newQueryMVCC(recoveredThrough uint64) queryMVCC {
 	return queryMVCC{
+		through:   recoveredThrough,
 		frontiers: make(map[string]querymvcc.Frontier),
 		created:   make(map[string]uint64),
 		dropped:   make(map[string]time.Time),
 	}
 }
 
-// Buffer.mu protects the scanner baseline and the prefix that makes it visible.
-func (r *queryMVCC) observeLocked(batch []message.ImmutableMessage, previousThrough uint64) {
+func (r *queryMVCC) observe(batch []message.ImmutableMessage, previousThrough, through uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.through = max(r.through, through)
 	now := time.Now()
 	for _, msg := range batch {
 		tick := msg.TimeTick()
@@ -98,13 +104,13 @@ func (r *queryMVCC) observeLocked(batch []message.ImmutableMessage, previousThro
 // QuerySnapshot returns execution frontiers, not collection membership. After a
 // drop tombstone expires, QueryView admission still excludes retired collections.
 func (b *Buffer) QuerySnapshot(vc string, barrier uint64) (querymvcc.Frontier, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	r := &b.queryMVCC
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if !r.dropped[vc].IsZero() || (r.created[vc] == 0 && r.recovery == 0) {
 		return querymvcc.Frontier{}, false
 	}
-	limit := b.through
+	limit := r.through
 	if barrier > 0 {
 		limit = min(limit, barrier)
 	}

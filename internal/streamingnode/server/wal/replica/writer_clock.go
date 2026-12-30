@@ -4,11 +4,12 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 )
 
 // WriterClock tracks one watch connection. Reset never changes the scanner prefix.
 type WriterClock struct {
-	mu                   sync.Mutex
+	mu                   sync.RWMutex
 	term                 int64
 	persisted, confirmed uint64
 	changed              chan struct{}
@@ -43,10 +44,44 @@ func (c *WriterClock) setLocked(term int64, persisted, confirmed uint64) {
 	}
 }
 
+func (c *WriterClock) covers(through, target uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.confirmed >= target && through >= c.persisted
+}
+
 // WaitCovered samples progress and its wakeup together under each lock, never
 // nesting them. Volatile confirmations bypass WAL fencing, so an old writer
 // can cover a new term's target until the watch disconnects or switches terms.
-func (c *WriterClock) WaitCovered(ctx, waitCtx context.Context, b *Buffer, target uint64) error {
+func (c *WriterClock) WaitCovered(ctx context.Context, waitDeadline time.Time, b *Buffer, target uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.closedAtomic.Load() {
+		return io.EOF
+	}
+	through := b.throughAtomic.Load()
+	if through >= target || c.covers(through, target) {
+		return nil
+	}
+
+	var timeout <-chan time.Time
+	if !waitDeadline.IsZero() {
+		remaining := time.Until(waitDeadline)
+		if remaining <= 0 {
+			through, _, closed := b.Progress()
+			if closed {
+				return io.EOF
+			}
+			if through >= target || c.covers(through, target) {
+				return nil
+			}
+			return context.DeadlineExceeded
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -71,11 +106,11 @@ func (c *WriterClock) WaitCovered(ctx, waitCtx context.Context, b *Buffer, targe
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-waitCtx.Done():
+		case <-timeout:
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return waitCtx.Err()
+			return context.DeadlineExceeded
 		case <-bufferChanged:
 		case <-clockChanged:
 		}

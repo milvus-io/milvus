@@ -46,15 +46,13 @@ func (q roQuery) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (res
 		if w.readQueries == nil {
 			return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
 		}
-		waitCtx, cancel := context.WithDeadlineCause(planCtx, deadline, errLocalReadWaitTimeout)
-		defer cancel()
 		planner := queryPlanner{
 			views: w.readViews, resources: w.readQueries,
 			resolve: func(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string) (*viewpb.QueryPlanMVCC, error) {
-				return q.resolve(ctx, waitCtx, req, vc, target, barrier)
+				return q.resolve(ctx, deadline, req, vc, target, barrier)
 			},
 		}
-		resp, err := planner.plan(planCtx, planWait{ready: waitCtx, progress: waitCtx}, req)
+		resp, err := planner.plan(planCtx, planWait{ready: deadline, progress: deadline}, req)
 		if err = q.mapPlanError(ctx, err); err != nil {
 			return nil, err
 		}
@@ -69,18 +67,16 @@ func (q roQuery) openScope(ctx context.Context, scope viewquery.ReadScope) (*vie
 		if err := w.validateViewScope(w.readViews, scope); err != nil {
 			return nil, q.mapScopeError(ctx, err)
 		}
-		waitCtx, cancel := context.WithDeadlineCause(scopeCtx, deadline, errLocalReadWaitTimeout)
-		defer cancel()
 		var opened *viewquery.OpenedReadScope
 		var err error
 		// A just-committed Strong plan may be ahead of the writer heartbeat.
 		if floor := max(scope.MVCC.GetGrowingTimetick(), scope.MVCC.GetTransformingTimetick()); !scope.SkipGrowing && floor > 0 {
-			err = q.waitThrough(waitCtx, floor)
+			err = q.waitThrough(scopeCtx, deadline, floor)
 		}
 		if err == nil {
-			opened, err = w.readViews.OpenScopeWithWaitContext(scopeCtx, waitCtx, scope)
+			opened, err = w.readViews.OpenScopeWithWaitDeadline(scopeCtx, deadline, scope)
 		}
-		if err = q.mapScopeError(ctx, readWaitError(scopeCtx, waitCtx, err)); err != nil {
+		if err = q.mapScopeError(ctx, readWaitError(scopeCtx, deadline, err)); err != nil {
 			if opened != nil {
 				opened.Release()
 			}
@@ -122,8 +118,8 @@ func (q roQuery) mapReadError(ctx context.Context, err error) error {
 	return err
 }
 
-func (q roQuery) waitThrough(ctx context.Context, target uint64) error {
-	err := q.reader.replicaBuffer.WaitThrough(ctx, target)
+func (q roQuery) waitThrough(ctx context.Context, deadline time.Time, target uint64) error {
+	err := q.reader.replicaBuffer.WaitThroughUntil(ctx, deadline, target)
 	if errors.Is(err, io.EOF) {
 		return viewerror.NewOnShutdownError("query replica WAL is unavailable")
 	}
@@ -164,19 +160,19 @@ func (q roQuery) parseQueryPlanMVCC(req *viewpb.GetQueryPlanRequest) (target, ba
 	return target, barrier, nil
 }
 
-func (q roQuery) resolve(ctx, waitCtx context.Context, req *viewpb.GetQueryPlanRequest, vc string, target, barrier uint64) (*viewpb.QueryPlanMVCC, error) {
+func (q roQuery) resolve(ctx context.Context, deadline time.Time, req *viewpb.GetQueryPlanRequest, vc string, target, barrier uint64) (*viewpb.QueryPlanMVCC, error) {
 	w := q.reader
 	if source, physical := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc); physical {
-		if err := q.waitThrough(waitCtx, target); err != nil {
-			return nil, readWaitError(ctx, waitCtx, err)
+		if err := q.waitThrough(ctx, deadline, target); err != nil {
+			return nil, readWaitError(ctx, deadline, err)
 		}
 		return source.QueryPlanMvcc, nil
 	}
-	if err := w.writerClock.WaitCovered(ctx, waitCtx, w.replicaBuffer, target); err != nil {
+	if err := w.writerClock.WaitCovered(ctx, deadline, w.replicaBuffer, target); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
 		}
-		return nil, readWaitError(ctx, waitCtx, err)
+		return nil, readWaitError(ctx, deadline, err)
 	}
 	current, ok := w.replicaBuffer.QuerySnapshot(vc, barrier)
 	if !ok {

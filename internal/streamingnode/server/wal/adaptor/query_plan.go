@@ -167,9 +167,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	} else if w.viewResourceManager != nil {
 		planner.resources = w.viewResourceManager
 	}
-	readyCtx, cancel := context.WithDeadlineCause(ctx, readyWaitDeadline, errLocalReadWaitTimeout)
-	defer cancel()
-	response, err = planner.plan(ctx, planWait{ready: readyCtx, progress: ctx}, req)
+	response, err = planner.plan(ctx, planWait{ready: readyWaitDeadline}, req)
 	if err == errLocalReadWaitTimeout {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -182,11 +180,11 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 var errLocalReadWaitTimeout = errors.New("local query readiness deadline expired")
 
 // Mark only the bounded waits. Later optimizer or partition errors retain their own identity.
-func readWaitError(ctx, waitCtx context.Context, err error) error {
+func readWaitError(ctx context.Context, deadline time.Time, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if errors.Is(err, context.DeadlineExceeded) && context.Cause(waitCtx) == errLocalReadWaitTimeout {
+	if !deadline.IsZero() && errors.Is(err, context.DeadlineExceeded) {
 		return errLocalReadWaitTimeout
 	}
 	return err
@@ -203,7 +201,7 @@ type queryPlanner struct {
 }
 
 type planWait struct {
-	ready, progress context.Context
+	ready, progress time.Time
 }
 
 func (p queryPlanner) plan(ctx context.Context, wait planWait, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
@@ -295,7 +293,7 @@ func (p queryPlanner) plan(ctx context.Context, wait planWait, req *viewpb.GetQu
 	return response, nil
 }
 
-func (p queryPlanner) buildPlannedQueryForLease(ctx, progressCtx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
+func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, progressDeadline time.Time, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
 	var err error
 	var readRuntime *queryresource.ReadRuntime
 	key := qviews.QueryViewKey{ShardID: viewShardID, QueryViewVersion: lease.Version}
@@ -308,8 +306,8 @@ func (p queryPlanner) buildPlannedQueryForLease(ctx, progressCtx context.Context
 	runtime := readRuntime.QueryRuntime
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
-	if err := runtime.WaitMVCCVisibleUntil(ctx, progressCtx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
-		return nil, readWaitError(ctx, progressCtx, err)
+	if err := runtime.WaitMVCCVisibleUntil(ctx, progressDeadline, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+		return nil, readWaitError(ctx, progressDeadline, err)
 	}
 	plan := &viewpb.QueryPlan{
 		Version: lease.Version.IntoProto(),

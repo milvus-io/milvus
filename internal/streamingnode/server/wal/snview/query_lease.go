@@ -21,12 +21,12 @@ const (
 )
 
 func (h *SNQueryViewHandler) AcquireUpView(ctx context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion) (*QueryViewLease, error) {
-	return h.acquireView(ctx, ctx, shardID, version, snapshotLease)
+	return h.acquireView(ctx, time.Time{}, shardID, version, snapshotLease)
 }
 
 // A Phase 2 scope binds a known version and needs only the prepared metadata.
 // Public snapshot acquisition still requires a published Up topology.
-func (h *SNQueryViewHandler) acquireView(ctx, waitCtx context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
+func (h *SNQueryViewHandler) acquireView(ctx context.Context, waitDeadline time.Time, shardID qviews.ShardID, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -42,7 +42,7 @@ func (h *SNQueryViewHandler) acquireView(ctx, waitCtx context.Context, shardID q
 	if shard == nil {
 		return nil, viewerror.NewViewNotFound("query view %s is not found", shardID.String())
 	}
-	return shard.acquireView(ctx, waitCtx, version, purpose)
+	return shard.acquireView(ctx, waitDeadline, version, purpose)
 }
 
 // StopQueryAcquisition wakes recovery waiters without releasing resources used
@@ -66,7 +66,7 @@ func (h *SNQueryViewHandler) StopQueryAcquisition() {
 	}
 }
 
-func (s *snShardView) acquireView(ctx, waitCtx context.Context, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
+func (s *snShardView) acquireView(ctx context.Context, waitDeadline time.Time, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -85,10 +85,8 @@ func (s *snShardView) acquireView(ctx, waitCtx context.Context, version qviews.Q
 		if entry.sm.IsRecovering() {
 			changed := s.recoveryChangedLocked()
 			s.mu.Unlock()
-			select {
-			case <-waitCtx.Done():
-				return nil, waitCtx.Err()
-			case <-changed:
+			if err := waitForRecovery(ctx, waitDeadline, changed); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -100,6 +98,30 @@ func (s *snShardView) acquireView(ctx, waitCtx context.Context, version qviews.Q
 		lease := s.newQueryViewLeaseLocked(version, entry, purpose)
 		s.mu.Unlock()
 		return lease, nil
+	}
+}
+
+func waitForRecovery(ctx context.Context, deadline time.Time, changed <-chan struct{}) error {
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.DeadlineExceeded
+	case <-changed:
+		return nil
 	}
 }
 

@@ -47,7 +47,7 @@ func TestQueryViewWaitForRecovery(t *testing.T) {
 					case "any-replica":
 						lease, err = h.AcquireUpViewAtSchema(ctx, qviews.ShardID{VChannel: id.VChannel}, 7)
 					case "execution":
-						lease, err = h.acquireView(ctx, ctx, id, version, executionLease)
+						lease, err = h.acquireView(ctx, time.Time{}, id, version, executionLease)
 					}
 					if lease != nil {
 						lease.Release()

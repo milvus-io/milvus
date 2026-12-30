@@ -161,11 +161,11 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, context.Context, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
+		var orig func(*snview.SNQueryViewHandler, context.Context, time.Time, time.Time, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx, readyCtx, recoveryCtx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+			func(h *snview.SNQueryViewHandler, ctx context.Context, readyDeadline, recoveryDeadline time.Time, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				lease, err := orig(h, ctx, readyCtx, recoveryCtx, shardID, schema, opts)
+				lease, err := orig(h, ctx, readyDeadline, recoveryDeadline, shardID, schema, opts)
 				acquireExited.Store(true)
 				return lease, err
 			},
@@ -256,11 +256,11 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, context.Context, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
+		var orig func(*snview.SNQueryViewHandler, context.Context, time.Time, time.Time, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx, readyCtx, recoveryCtx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+			func(h *snview.SNQueryViewHandler, ctx context.Context, readyDeadline, recoveryDeadline time.Time, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				return orig(h, ctx, readyCtx, recoveryCtx, shardID, schema, opts)
+				return orig(h, ctx, readyDeadline, recoveryDeadline, shardID, schema, opts)
 			},
 		).Build()
 

@@ -126,6 +126,10 @@ func TestSNHandler_RecoveryWaitExits(t *testing.T) {
 					require.ErrorIs(t, got.err, context.DeadlineExceeded)
 				case "shutdown":
 					require.True(t, viewerror.AsViewError(got.err).IsOnShutdown(), "%v", got.err)
+					// A new zero-budget probe must still see the shutdown.
+					lease, err := h.acquireView(ctx, time.Now(), view.ShardID(), view.Version(), executionLease)
+					require.Nil(t, lease)
+					require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 				default:
 					viewErr := viewerror.AsViewError(got.err)
 					require.True(t, viewErr.IsRetryable(), "%v", got.err)
@@ -314,11 +318,10 @@ func TestPlanningReadyWait(t *testing.T) {
 					schema++
 				}
 				start := time.Now()
-				readyCtx, stop := context.WithTimeout(ctx, time.Second)
-				defer stop()
+				readyDeadline := time.Now().Add(time.Second)
 				result := make(chan queryLeaseResult, 1)
 				go func() {
-					lease, err := h.AcquireUpViewForPlanning(ctx, readyCtx, ctx, key.ShardID, &schema, PlanningOptions{WaitForReady: true})
+					lease, err := h.AcquireUpViewForPlanning(ctx, readyDeadline, time.Time{}, key.ShardID, &schema, PlanningOptions{WaitForReady: true})
 					result <- queryLeaseResult{lease, err}
 				}()
 				synctest.Wait()
@@ -394,12 +397,11 @@ func TestPlanningUnknownReplicaWakeup(t *testing.T) {
 				}
 
 				id := qviews.ShardID{VChannel: testVChannel, ReplicaID: qviews.UnknownReplicaID}
-				wait, cancel := context.WithTimeout(ctx, time.Second)
-				defer cancel()
+				deadline := time.Now().Add(time.Second)
 				result := make(chan queryLeaseResult, 1)
 				start := time.Now()
 				go func() {
-					lease, err := h.AcquireUpViewForPlanning(ctx, wait, ctx, id, nil, PlanningOptions{WaitForReady: true})
+					lease, err := h.AcquireUpViewForPlanning(ctx, deadline, time.Time{}, id, nil, PlanningOptions{WaitForReady: true})
 					result <- queryLeaseResult{lease, err}
 				}()
 				synctest.Wait()

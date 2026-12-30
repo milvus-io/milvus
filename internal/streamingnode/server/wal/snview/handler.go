@@ -271,13 +271,13 @@ type QueryViewLease struct {
 }
 
 func (h *SNQueryViewHandler) AcquireLatestUpView(ctx context.Context, shardID qviews.ShardID) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, ctx, ctx, shardID, nil, PlanningOptions{})
+	return h.AcquireUpViewForPlanning(ctx, time.Time{}, time.Time{}, shardID, nil, PlanningOptions{})
 }
 
 // AcquireUpViewAtSchema selects the newest Up view of one exact read schema.
 // Version zero is an exact version, not a latest selector.
 func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID qviews.ShardID, schema int32) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, ctx, ctx, shardID, &schema, PlanningOptions{})
+	return h.AcquireUpViewForPlanning(ctx, time.Time{}, time.Time{}, shardID, &schema, PlanningOptions{})
 }
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
@@ -288,7 +288,7 @@ type PlanningOptions struct {
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
-func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx, readyCtx, recoveryCtx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
+func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, readyDeadline, recoveryDeadline time.Time, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -317,7 +317,7 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx, readyCtx, recoveryCtx
 		// Check every replica before waiting: a recovering replica must not
 		// hide an already servable one. Never nest shard locks under h.mu.
 		hasWait, recovering := false, false
-		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
+		var changes []<-chan struct{}
 		for _, candidate := range candidates {
 			// Subscribe before scanning so a Preparing sibling cannot reach
 			// Up between the failed lookup and notification registration.
@@ -337,30 +337,51 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx, readyCtx, recoveryCtx
 				return nil, err
 			}
 			if changed != nil {
-				waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+				changes = append(changes, changed)
 			}
 		}
 		if !hasWait {
 			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
 		}
-		if shardsChanged != nil {
-			waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(shardsChanged)})
-		}
-		// An eligible recovery takes precedence over Ready, including for
-		// requests that can use any logical replica of the VChannel.
-		waitCtx := readyCtx
+		// An eligible recovery takes precedence over Ready across replicas.
+		deadline := readyDeadline
 		if recovering {
-			waitCtx = recoveryCtx
+			deadline = recoveryDeadline
 		}
-		waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(waitCtx.Done())})
-		chosen, _, _ := reflect.Select(waits)
-		if chosen == len(waits)-1 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return nil, waitCtx.Err()
+		if shardsChanged != nil {
+			changes = append(changes, shardsChanged)
+		}
+		if err := waitForPlanningChange(ctx, deadline, changes); err != nil {
+			return nil, err
 		}
 	}
+}
+
+func waitForPlanningChange(ctx context.Context, deadline time.Time, changes []<-chan struct{}) error {
+	waits := make([]reflect.SelectCase, 0, len(changes)+2)
+	waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())})
+	for _, changed := range changes {
+		waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(changed)})
+	}
+	if deadline.IsZero() {
+		reflect.Select(waits)
+		return ctx.Err()
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	timer := time.NewTimer(remaining)
+	waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+	chosen, _, _ := reflect.Select(waits)
+	timer.Stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if chosen == len(waits)-1 {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // AcquireReplicaWatchStream observes local eligibility without a View lease.

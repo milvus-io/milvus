@@ -62,7 +62,7 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).Return(.99).Build()
 	defer patch.UnPatch()
 	for _, bypass := range []bool{false, true, false} {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
 		require.NoError(t, err)
 		want := old.View.QueryViewKey().QueryViewVersion
 		if bypass {
@@ -73,12 +73,12 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 		require.NotNil(t, target.handoff, "retry must not change the policy for other requests")
 	}
 	addHandoffView(t, h, 3, schema+1, load)
-	lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
+	lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, lease.Version.QueryVersion, "retry preserves exact schema")
 	lease.Release()
 	addHandoffView(t, h, 4, schema, load+1)
-	lease, err = h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
+	lease, err = h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, lease.Version.QueryVersion, "retry respects the greatest Up LoadInfoVersion")
 	lease.Release()
@@ -478,7 +478,7 @@ func checkHandoffDataVisibility(t *testing.T) {
 			patch := mockey.Mock(rand.Float64).Return(.99).Build()
 			defer patch.UnPatch()
 			for _, bypass := range []bool{false, true} {
-				lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard, nil, PlanningOptions{BypassHandoff: bypass})
+				lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard, nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				want := current
 				if tc.eligible && !bypass {
@@ -601,12 +601,12 @@ func TestMirroringLinearPlanning(t *testing.T) {
 	defer patch.UnPatch()
 	acquire := func(opts PlanningOptions) *QueryViewLease {
 		t.Helper()
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, &schema, opts)
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, opts)
 		require.NoError(t, err)
 		return lease
 	}
 	t.Run("primary only", func(t *testing.T) {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
 		require.NoError(t, err)
 		defer lease.Release()
 		require.EqualValues(t, 1, lease.Version.QueryVersion)

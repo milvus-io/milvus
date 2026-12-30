@@ -38,7 +38,8 @@ func TestRuntimeWaitMVCCVisibleBlocksUntilBothFrontiersReachTarget(t *testing.T)
 
 func TestRuntimeWaitMVCCVisibleLocalDeadline(t *testing.T) {
 	r := newRuntime()
-	expired, cancel := context.WithDeadline(t.Context(), time.Now())
+	expired := time.Now()
+	expiredCaller, cancel := context.WithDeadline(t.Context(), expired)
 	defer cancel()
 	r.markTimeTicks(20, 9)
 	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10), context.DeadlineExceeded)
@@ -47,14 +48,28 @@ func TestRuntimeWaitMVCCVisibleLocalDeadline(t *testing.T) {
 	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 21, 10), context.DeadlineExceeded)
 
 	caller, stop := context.WithCancel(t.Context())
-	wait, release := context.WithDeadline(caller, time.Now().Add(time.Minute))
-	defer release()
+	wait := time.Now().Add(time.Minute)
 	stop()
 	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, wait, 20, 10), context.Canceled)
 	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, expired, 20, 10), context.Canceled)
-	require.ErrorIs(t, r.WaitMVCCVisible(expired, 20, 10), context.DeadlineExceeded)
+	require.ErrorIs(t, r.WaitMVCCVisible(expiredCaller, 20, 10), context.DeadlineExceeded)
 	r.Close()
 	require.True(t, viewerror.AsViewError(r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10)).IsViewInvalidated())
+}
+
+func TestRuntimeWaitMVCCVisibleProbeAllocations(t *testing.T) {
+	r := newRuntime()
+	defer r.Close()
+	r.markTimeTicks(20, 10)
+	ctx := t.Context()
+	for _, deadline := range []time.Time{{}, time.Now(), time.Now().Add(time.Minute)} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := r.WaitMVCCVisibleUntil(ctx, deadline, 20, 10); err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Zero(t, allocs)
+	}
 }
 
 func TestRuntimeWaitMVCCVisibleLocalDeadlineRace(t *testing.T) {
@@ -70,8 +85,7 @@ func TestRuntimeWaitMVCCVisibleLocalDeadlineRace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := newRuntime()
-				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(time.Second))
-				defer cancel()
+				deadline := time.Now().Add(time.Second)
 				// Arrange both possible select outcomes when progress and the
 				// local deadline arrive together, after the initial context check.
 				defer mockey.Mock((*syncutil.WatermarkNotifier).Wait).To(func(ctx context.Context, target uint64) (uint64, error) {
@@ -83,8 +97,8 @@ func TestRuntimeWaitMVCCVisibleLocalDeadlineRace(t *testing.T) {
 					r.markGrowingTimeTick(target)
 					return target, nil
 				}).Build().UnPatch()
-				require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), ctx, 20, 10))
-				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), deadline, 20, 10))
+				require.Equal(t, deadline, time.Now())
 			})
 		})
 	}
