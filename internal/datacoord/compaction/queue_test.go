@@ -17,13 +17,16 @@
 package compaction
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestCompactionQueue(t *testing.T) {
@@ -326,5 +329,216 @@ func TestCompactionQueue_SyncPrioritizer(t *testing.T) {
 			}
 		}()
 		wg.Wait()
+	})
+}
+
+func newTestQueueMixTask(planID int64, channel string) ctask.CompactionTask {
+	tk := &ctask.MixCompactionTask{}
+	tk.SetTask(&datapb.CompactionTask{
+		PlanID:  planID,
+		Type:    datapb.CompactionType_MixCompaction,
+		Channel: channel,
+		NodeID:  1,
+	})
+	return tk
+}
+
+func assertQueueInvariants(t *testing.T, cq *CompactionQueue) {
+	t.Helper()
+	cq.lock.RLock()
+	defer cq.lock.RUnlock()
+
+	indexedTotal := 0
+	for ch, items := range cq.itemsByChannel {
+		require.NotEmpty(t, items, "channel %s must not keep an empty bucket", ch)
+		indexedTotal += len(items)
+	}
+	require.Equal(t, len(cq.pq), indexedTotal, "itemsByChannel count must match heap size")
+
+	for i, item := range cq.pq {
+		require.Equal(t, i, item.index, "heap item index mismatch at %d", i)
+		ch := item.value.GetTaskProto().GetChannel()
+		_, ok := cq.itemsByChannel[ch][item]
+		require.True(t, ok, "item %d missing from itemsByChannel[%s]", i, ch)
+		if left := 2*i + 1; left < len(cq.pq) {
+			require.LessOrEqual(t, item.priority, cq.pq[left].priority)
+		}
+		if right := 2*i + 2; right < len(cq.pq) {
+			require.LessOrEqual(t, item.priority, cq.pq[right].priority)
+		}
+	}
+}
+
+func TestCompactionQueue_RemoveByChannel(t *testing.T) {
+	t.Run("zero-hit sparse and batch removal preserve heap and channel index", func(t *testing.T) {
+		cq := NewCompactionQueue(0, DefaultPrioritizer)
+		for i := 1; i <= 20; i++ {
+			ch := fmt.Sprintf("ch-%d", i%5)
+			require.NoError(t, cq.Enqueue(newTestQueueMixTask(int64(i), ch)))
+		}
+		assertQueueInvariants(t, cq)
+
+		// Zero-hit returns nil without mutating the queue.
+		require.Nil(t, cq.removeByChannel("ch-missing"))
+		require.Equal(t, 20, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// Sparse removal (4 out of 20 < 25%): uses heap.Remove.
+		removed := cq.removeByChannel("ch-0")
+		require.Len(t, removed, 4)
+		require.Equal(t, 16, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// Bulk removal (add 10 items on ch-bulk so >= 25%): uses compactLocked.
+		for i := 100; i < 110; i++ {
+			require.NoError(t, cq.Enqueue(newTestQueueMixTask(int64(i), "ch-bulk")))
+		}
+		removedBulk := cq.removeByChannel("ch-bulk")
+		require.Len(t, removedBulk, 10)
+		require.Equal(t, 16, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// RemoveAll keeps itemsByChannel consistent with compactLocked.
+		cq.RemoveAll(func(tk ctask.CompactionTask) bool {
+			return tk.GetTaskProto().GetChannel() == "ch-1"
+		})
+		require.Equal(t, 12, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// peekByChannels + containsItem + removeItem preserve heap and channel index.
+		peeked := cq.peekByChannels(typeutil.NewSet("ch-3"), nil)
+		require.Len(t, peeked, 4)
+		require.Equal(t, 12, cq.Len(), "peekByChannels must not remove items")
+		for _, item := range peeked {
+			require.True(t, cq.containsItem(item))
+			require.True(t, cq.removeItem(item))
+			require.False(t, cq.containsItem(item))
+			require.False(t, cq.removeItem(item))
+		}
+		require.Equal(t, 8, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// selectForSchedule keeps excluded tasks in place without losing channel index entries.
+		var published []ctask.CompactionTask
+		selected := cq.selectForSchedule(
+			func(tk ctask.CompactionTask) bool {
+				return tk.GetTaskProto().GetChannel() == "ch-2"
+			},
+			func(popped []ctask.CompactionTask) {
+				published = append([]ctask.CompactionTask(nil), popped...)
+			},
+		)
+		require.Len(t, selected, 4)
+		require.Equal(t, selected, published)
+		require.Equal(t, 4, cq.Len())
+		assertQueueInvariants(t, cq)
+
+		// Remaining tasks dequeue in strict priority order.
+		var prev int64
+		for cq.Len() > 0 {
+			tk, err := cq.Dequeue()
+			require.NoError(t, err)
+			require.Greater(t, tk.GetTaskProto().GetPlanID(), prev)
+			prev = tk.GetTaskProto().GetPlanID()
+		}
+		assertQueueInvariants(t, cq)
+	})
+
+	t.Run("concurrent operations remain race-free and consistent", func(t *testing.T) {
+		cq := NewCompactionQueue(0, LevelPrioritizer)
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				_ = cq.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-%d", i%8)))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 150; i++ {
+				cq.removeByChannel(fmt.Sprintf("ch-%d", i%8))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				cq.selectForSchedule(func(tk ctask.CompactionTask) bool {
+					return tk.GetTaskProto().GetPlanID()%3 == 0
+				}, nil)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				cq.RemoveAll(func(tk ctask.CompactionTask) bool {
+					return tk.GetTaskProto().GetPlanID()%11 == 0
+				})
+				_, _ = cq.Dequeue()
+			}
+		}()
+		wg.Wait()
+		assertQueueInvariants(t, cq)
+	})
+}
+
+func BenchmarkCompactionQueue_RemoveByChannel(b *testing.B) {
+	b.Run("ZeroHit_10k", func(b *testing.B) {
+		cq := NewCompactionQueue(0, LevelPrioritizer)
+		for i := 0; i < 10000; i++ {
+			_ = cq.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-%d", i%1000)))
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if removed := cq.removeByChannel("ch-missing"); len(removed) != 0 {
+				b.Fatalf("expected 0 removed, got %d", len(removed))
+			}
+		}
+	})
+
+	b.Run("Sparse_10k", func(b *testing.B) {
+		cq := NewCompactionQueue(0, LevelPrioritizer)
+		for i := 0; i < 10000; i++ {
+			_ = cq.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-%d", i%1000)))
+		}
+		reinsert := make([]ctask.CompactionTask, 10)
+		for i := range reinsert {
+			reinsert[i] = newTestQueueMixTask(int64(100000+i), "ch-0")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if removed := cq.removeByChannel("ch-0"); len(removed) != 10 {
+				b.Fatalf("expected 10 removed, got %d", len(removed))
+			}
+			b.StopTimer()
+			for _, tk := range reinsert {
+				_ = cq.Enqueue(tk)
+			}
+			b.StartTimer()
+		}
+	})
+
+	b.Run("Batch_10k", func(b *testing.B) {
+		cq := NewCompactionQueue(0, LevelPrioritizer)
+		batch := make([]ctask.CompactionTask, 5000)
+		for i := 0; i < 5000; i++ {
+			_ = cq.Enqueue(newTestQueueMixTask(int64(i+1), fmt.Sprintf("ch-other-%d", i%500)))
+			batch[i] = newTestQueueMixTask(int64(10000+i), "ch-target")
+			_ = cq.Enqueue(batch[i])
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if removed := cq.removeByChannel("ch-target"); len(removed) != 5000 {
+				b.Fatalf("expected 5000 removed, got %d", len(removed))
+			}
+			b.StopTimer()
+			for _, tk := range batch {
+				_ = cq.Enqueue(tk)
+			}
+			b.StartTimer()
+		}
 	})
 }

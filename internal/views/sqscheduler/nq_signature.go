@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"hash/maphash"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -15,6 +16,7 @@ var signatureSeed = maphash.MakeSeed()
 
 type nqScanFields struct {
 	filterOnly, exprCache                      bool
+	consistencyLevel                           commonpb.ConsistencyLevel // a growing text index may lag at some levels
 	mvcc, collectionTTLCutoff, entityTTLTimeUs uint64
 }
 
@@ -30,6 +32,7 @@ func makeNQSignature(req *querypb.SearchRequest, schema *schemapb.CollectionSche
 	fields := nqScanFields{
 		filterOnly:          req.GetFilterOnly(),
 		exprCache:           req.GetEnableExprCache(),
+		consistencyLevel:    q.GetConsistencyLevel(),
 		mvcc:                q.GetMvccTimestamp(),
 		collectionTTLCutoff: q.GetCollectionTtlTimestamps(),
 	}

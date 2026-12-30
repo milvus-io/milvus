@@ -84,8 +84,9 @@ type SyncTask struct {
 	// here) the handler falls back to computing from FieldBinlog arrays.
 	stats *datapb.Statistics
 
-	writeBufferSize int64
-	writeRetryOpts  []retry.Option
+	writeBufferSize          int64
+	writeRetryOpts           []retry.Option
+	collectLogicalWriteBytes bool
 
 	failureCallback func(err error)
 
@@ -170,7 +171,8 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 			// the writer and its accounting for every attempt; only a complete
 			// attempt may publish the batch in the manifest.
 			writer = NewBulkPackWriterV3(t.metacache, t.schema, t.chunkManager, t.allocator, t.writeBufferSize,
-				packed.DefaultMultiPartUploadSize, t.storageConfig, columnGroups, segmentInfo.ManifestPath(), t.writeRetryOpts...)
+				packed.DefaultMultiPartUploadSize, t.storageConfig, columnGroups, segmentInfo.ManifestPath(), t.writeRetryOpts...).
+				WithCollectLogicalWriteBytes(t.collectLogicalWriteBytes)
 			t.insertBinlogs, t.deltaBinlog, t.statsBinlogs, t.bm25Binlogs, t.manifestPath, flushedSize, t.stats, err = writer.Write(ctx, t.pack)
 			return err
 		}

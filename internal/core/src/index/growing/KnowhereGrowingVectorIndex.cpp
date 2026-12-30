@@ -743,7 +743,7 @@ KnowhereGrowingVectorIndex<T>::PublishAccepted() {
 
 template <typename T>
 void
-KnowhereGrowingVectorIndex<T>::CommitIfNeeded() {
+KnowhereGrowingVectorIndex<T>::CommitIfNeeded(int64_t) {
     // Append/Flush publish before the Segment advances its visibility ACK.
     // A query can pin the previous published prefix while Build/Add is in
     // flight. Only an already published terminal failure must be observed.
