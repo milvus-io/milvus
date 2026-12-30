@@ -28,16 +28,19 @@ type walProducer struct {
 // newWALProducer creates the producer of topic on a new client from newClient with backoff retry,
 // until the creation succeeds, ctx is done or pulsar.producerCreateTimeout elapses.
 func newWALProducer(ctx context.Context, newClient clientFactory, topic string, logger *mlog.Logger) (*walProducer, error) {
-	if timeout := paramtable.Get().PulsarCfg.ProducerCreateTimeout.GetAsDurationByParse(); timeout > 0 {
+	config := &paramtable.Get().PulsarCfg
+	if timeout := config.ProducerCreateTimeout.GetAsDurationByParse(); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	accessModeValue := paramtable.Get().PulsarCfg.ProducerAccessMode.GetValue()
+	accessModeValue := config.ProducerAccessMode.GetValue()
 	accessMode, ok := producerAccessModeFromConfig(accessModeValue)
 	if !ok {
 		logger.Warn(ctx, "unknown pulsar producer access mode, use exclusive", mlog.String("producerAccessMode", accessModeValue))
 	}
+
+	compressionType, compressionLevel, compression := producerCompressionFromConfig(ctx, config, logger)
 
 	client, err := newClient()
 	if err != nil {
@@ -54,9 +57,13 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 			// The go pulsar client does not support ProducerAccessModeExclusiveWithFencing.
 			// In ProducerAccessModeExclusive, the creation fails while another producer is connected to the topic.
 			ProducerAccessMode: accessMode,
+			CompressionType:    compressionType,
+			CompressionLevel:   compressionLevel,
 		})
 		if err == nil {
-			logger.Info(ctx, "pulsar create producer done", mlog.String("producerAccessMode", accessModeValue))
+			logger.Info(ctx, "pulsar create producer done",
+				mlog.String("producerAccessMode", accessModeValue),
+				mlog.String("producerCompression", compression))
 			return &walProducer{client: client, producer: producer}, nil
 		}
 		logger.RatedWarn(ctx, rate.Every(10*time.Second), "create producer failed", mlog.String("producerAccessMode", accessModeValue), mlog.Err(err))
@@ -67,6 +74,31 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 			return nil, errors.Wrap(ctx.Err(), "create pulsar producer")
 		}
 	}
+}
+
+// producerCompressionFromConfig returns the SDK options and the effective setting for logging.
+// Only ZSTD uses a level. The CGO client maps pulsar.Default to ZSTD level 5.
+func producerCompressionFromConfig(ctx context.Context, config *paramtable.PulsarConfig, logger *mlog.Logger) (pulsar.CompressionType, pulsar.CompressionLevel, string) {
+	switch codec := config.ProducerCompressionType.GetValue(); codec {
+	case "none":
+		return pulsar.NoCompression, pulsar.Default, codec
+	case "lz4":
+		return pulsar.LZ4, pulsar.Default, codec
+	case "zstd":
+	default:
+		logger.Warn(ctx, "unknown pulsar producer compression type, using zstd", mlog.String("producerCompressionType", codec))
+	}
+
+	switch level := config.ProducerCompressionLevel.GetValue(); level {
+	case "faster":
+		return pulsar.ZSTD, pulsar.Faster, "zstd/faster"
+	case "better":
+		return pulsar.ZSTD, pulsar.Better, "zstd/better"
+	case "default":
+	default:
+		logger.Warn(ctx, "unknown pulsar producer compression level, using default", mlog.String("producerCompressionLevel", level))
+	}
+	return pulsar.ZSTD, pulsar.Default, "zstd/default"
 }
 
 // Send sends msg, and marks the error walimpls.ErrFenced if the producer can never write again.

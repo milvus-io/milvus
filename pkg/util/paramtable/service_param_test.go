@@ -633,6 +633,23 @@ func TestRuntimConfig(t *testing.T) {
 	assert.True(t, IsLocalComponentEnabled(typeutil.QueryCoordRole))
 }
 
+func TestPulsarProducerCompression(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var params PulsarConfig
+	params.Init(base)
+
+	// Older milvus.yaml files omit both keys.
+	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
+	assert.Equal(t, "default", params.ProducerCompressionLevel.GetValue())
+
+	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "faster"))
+	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
+	assert.Equal(t, "faster", params.ProducerCompressionLevel.GetValue())
+	require.NoError(t, base.Save("pulsar.producerCompressionType", "none"))
+	assert.Equal(t, "none", params.ProducerCompressionType.GetValue())
+}
+
 func TestTLSAllowedPath(t *testing.T) {
 	for _, tc := range []struct{ name, storageRoot, configured, want string }{
 		{"default", "/var/lib/milvus/data", "", "/var/lib/milvus/data/tls"},
