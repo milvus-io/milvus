@@ -268,6 +268,11 @@ add_executable(index_tests
         $<TARGET_OBJECTS:milvus_test_shared_utils>
         )
 
+# This test defines NOT_COMPILE_FOR_SWIG before including any Knowhere headers.
+set_source_files_properties(
+        ${CMAKE_HOME_DIRECTORY}/src/index/growing/KnowhereGrowingVectorIndexTest.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
 # The serialization test constructs an IndexNode subclass in Milvus.
 set_source_files_properties(
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp

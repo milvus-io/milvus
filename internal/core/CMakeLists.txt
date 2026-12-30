@@ -210,16 +210,18 @@ include( AwsRuntime )
 
 # Server coverage needs GNU ld's --dynamic-list-data.
 function(milvus_select_linker)
-    if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE)
+    # A plain link probe cannot verify the compiler's LTO plugin.
+    if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE OR CMAKE_INTERPROCEDURAL_OPTIMIZATION)
         return()
     endif()
     foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
-        if ("${${flags}}" MATCHES "-fuse-ld=")
+        if ("${${flags}}" MATCHES "-fuse-ld=|-flto")
             return()
         endif()
         foreach(config IN ITEMS ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
             string(TOUPPER "${config}" config)
-            if ("${${flags}_${config}}" MATCHES "-fuse-ld=")
+            if (CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config} OR
+                "${${flags}_${config}}" MATCHES "-fuse-ld=|-flto")
                 return()
             endif()
         endforeach()
