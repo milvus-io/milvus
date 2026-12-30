@@ -414,7 +414,7 @@ def scalar_index_version_probe(request, initialize_env):
         client = MilvusClient(
             uri=uri,
             token=request.config.getoption("--token"),
-            secure=request.config.getoption("--secure") or uri.lower().startswith("https://"),
+            secure=uri.lower().startswith("https://") or request.config.getoption("--secure"),
             dedicated=True,
         )
         try:

@@ -56,10 +56,19 @@ def test_scalar_index_version_retries_failed_probe_and_reuses_success(pytester, 
 
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_inprocess("-p", "pytest_rerunfailures", "-p", "no:plugin.log_filter", "--reruns", "1")
+    result = pytester.runpytest_inprocess(
+        "-p",
+        "pytest_rerunfailures",
+        "-p",
+        "no:plugin.log_filter",
+        "--reruns=1",
+        "--uri=https://127.0.0.1:19530",
+        "--secure=True",
+    )
     result.assert_outcomes(passed=1, skipped=1)
     assert result.parseoutcomes()["rerun"] == 1
     assert create_client.call_count == 2
+    assert create_client.call_args.kwargs["secure"] is True
     clients = [first, second] if failure == "metrics" else [second]
     assert read_metrics.call_args_list == [call(client=client) for client in clients]
     for client in clients:
