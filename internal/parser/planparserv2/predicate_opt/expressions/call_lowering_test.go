@@ -99,6 +99,19 @@ func TestArithmeticCallExport(t *testing.T) {
 	require.Equal(t, int64(2), value.Value().Integer())
 }
 
+// Promoted floating-point arithmetic cannot execute at integer column width.
+func TestIntegerArithmeticPromotionRefusal(t *testing.T) {
+	field := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64}, semantics.Int64Type, "field")
+	operand := NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 1.1))
+	bound := NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 2.1))
+	arithmetic := loweringCall(t, functionutils.Add, "", semantics.Float64Type, field, operand)
+	native, err := loweringCall(t, functionutils.Equal, "", semantics.BoolType, arithmetic, bound).ToExpr()
+	require.Nil(t, native)
+	var failure *ExpressionError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, UnsupportedExpression, failure.Category())
+}
+
 // Only dedicated calls retain single precision in a native field comparison.
 func TestFloat32ArithmeticComparisonExport(t *testing.T) {
 	ctx := runtime.SharedFunctionContext()

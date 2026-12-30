@@ -10,6 +10,7 @@ import (
 	functionutils "github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions/utils"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Chooses inline comparison carriers without changing semantic operand order.
@@ -117,6 +118,19 @@ func exportReferenceLiteralComparison(reference *ReferenceExpression, literal *L
 // Reports a valid call outside the native encoding subset.
 func unsupportedCall(reason string) error {
 	return &ExpressionError{category: UnsupportedExpression, cause: merr.Wrap(merr.ErrServiceUnimplemented, "predicate_opt: "+reason)}
+}
+
+// checkArithmeticComparisonSupported returns a refusal when a field arithmetic
+// comparison cannot be encoded natively for the column; nil means supported.
+// Add per-domain rules here as the type system grows.
+func checkArithmeticComparisonSupported(columnType schemapb.DataType, hasOperator bool, resultType schemapb.DataType) error {
+	if columnType == schemapb.DataType_Float && hasOperator {
+		return unsupportedCall("promoted arithmetic cannot execute at FLOAT precision")
+	}
+	if hasOperator && typeutil.IsIntegerType(columnType) && resultType == schemapb.DataType_Double {
+		return unsupportedCall("promoted arithmetic cannot execute at integer precision")
+	}
+	return nil
 }
 
 // Maps binary arithmetic while preserving numeric promotion and rejecting unsupported domains.
@@ -243,8 +257,8 @@ func (e *CallExpression) exportArithmeticComparison(comparison planpb.OpType, li
 	if len(column.NestedPath) != 0 || column.IsElementLevel {
 		return nil, unsupportedCall("scoped arithmetic comparison is unsupported")
 	}
-	if column.DataType == schemapb.DataType_Float && hasOperator {
-		return nil, unsupportedCall("promoted arithmetic cannot execute at FLOAT precision")
+	if err := checkArithmeticComparisonSupported(column.DataType, hasOperator, e.typ.Kind()); err != nil {
+		return nil, err
 	}
 	value := operand.Value().GetGenericValue()
 	if _, integer := operand.Type().IntegerWidth(); integer && e.typ.Kind() == schemapb.DataType_Double {
