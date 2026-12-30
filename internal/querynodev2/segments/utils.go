@@ -1,9 +1,12 @@
 package segments
 
 import (
+	"math"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/metricsutil"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -44,11 +47,19 @@ func getSegmentMetricLabel(segment Segment) metricsutil.SegmentLabel {
 
 func GetSegmentRelatedDataSize(segment Segment) int64 {
 	if segment.Type() == SegmentTypeSealed {
-		if localSegment, ok := segment.(*LocalSegment); ok {
-			if localSegment.relatedDataSize != nil {
-				if relatedDataSize := localSegment.relatedDataSize.Load(); relatedDataSize >= 0 {
-					return relatedDataSize
-				}
+		var localSegment *LocalSegment
+		switch seg := segment.(type) {
+		case *LocalSegment:
+			localSegment = seg
+		case *sealedReadState:
+			if seg.hasRelatedDataSize {
+				return seg.relatedDataSize
+			}
+			localSegment = seg.parent
+		}
+		if localSegment != nil && localSegment.relatedDataSize != nil {
+			if relatedDataSize := localSegment.relatedDataSize.Load(); relatedDataSize >= 0 {
+				return relatedDataSize
 			}
 		}
 		return calculateSegmentLogSize(segment.LoadInfo())
@@ -57,41 +68,80 @@ func GetSegmentRelatedDataSize(segment Segment) int64 {
 }
 
 func calculateSegmentLogSize(segmentLoadInfo *querypb.SegmentLoadInfo) int64 {
+	return calculateSegmentLogSizeWithManifest(segmentLoadInfo, nil)
+}
+
+func calculateSegmentLogSizeWithManifest(segmentLoadInfo *querypb.SegmentLoadInfo, manifest *packed.LoadManifest) int64 {
+	if segmentLoadInfo == nil {
+		return 0
+	}
 	segmentSize := int64(0)
 
-	for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
-		segmentSize += getFieldSizeFromFieldBinlog(fieldBinlog)
+	if len(segmentLoadInfo.BinlogPaths) > 0 {
+		for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
+			segmentSize = addSaturatedInt64(segmentSize, getFieldSizeFromFieldBinlog(fieldBinlog))
+		}
+	} else if manifestPath := segmentLoadInfo.GetManifestPath(); manifestPath != "" && manifest.Matches(manifestPath) {
+		segmentSize = addSaturatedInt64(segmentSize, manifest.PhysicalFileSize())
 	}
 
 	// Get size of state data
 	for _, fieldBinlog := range segmentLoadInfo.Statslogs {
-		segmentSize += getFieldSizeFromFieldBinlog(fieldBinlog)
+		segmentSize = addSaturatedInt64(segmentSize, getFieldSizeFromFieldBinlog(fieldBinlog))
 	}
 
 	// Get size of delete data
 	for _, fieldBinlog := range segmentLoadInfo.Deltalogs {
-		segmentSize += getFieldSizeFromFieldBinlog(fieldBinlog)
+		segmentSize = addSaturatedInt64(segmentSize, getFieldSizeFromFieldBinlog(fieldBinlog))
 	}
 
 	return segmentSize
 }
 
 func calculateSegmentMemorySize(segmentLoadInfo *querypb.SegmentLoadInfo) int64 {
+	if segmentLoadInfo == nil {
+		return 0
+	}
+	hasManifest := segmentLoadInfo.GetManifestPath() != ""
+	stats := segmentLoadInfo.GetStats()
 	segmentSize := int64(0)
 
-	for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+	if len(segmentLoadInfo.BinlogPaths) > 0 {
+		for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
+			segmentSize = addSaturatedInt64(segmentSize, getBinlogDataMemorySize(fieldBinlog))
+		}
+	} else if hasManifest && stats != nil && stats.GetInsertBinlogSize() > 0 {
+		segmentSize = addSaturatedInt64(segmentSize, stats.GetInsertBinlogSize())
 	}
 
-	for _, fieldBinlog := range segmentLoadInfo.Statslogs {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+	if len(segmentLoadInfo.Statslogs) > 0 {
+		for _, fieldBinlog := range segmentLoadInfo.Statslogs {
+			segmentSize = addSaturatedInt64(segmentSize, getBinlogDataMemorySize(fieldBinlog))
+		}
+	} else if hasManifest && stats != nil && stats.GetStatsBinlogSize() > 0 {
+		segmentSize = addSaturatedInt64(segmentSize, stats.GetStatsBinlogSize())
 	}
 
+	deltaSize := int64(0)
 	for _, fieldBinlog := range segmentLoadInfo.Deltalogs {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+		deltaSize = addSaturatedInt64(deltaSize, getBinlogDataMemorySize(fieldBinlog))
 	}
+	if hasManifest && stats != nil && stats.GetDeltaBinlogSize() > deltaSize {
+		deltaSize = stats.GetDeltaBinlogSize()
+	}
+	segmentSize = addSaturatedInt64(segmentSize, deltaSize)
 
 	return segmentSize
+}
+
+func addSaturatedInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func getFieldSizeFromFieldBinlog(fieldBinlog *datapb.FieldBinlog) int64 {

@@ -1,16 +1,28 @@
 package segments
 
 import (
+	"math"
+	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -476,5 +488,504 @@ func TestIsExternalCollectionLazyLoad(t *testing.T) {
 			},
 		}
 		assert.True(t, isExternalCollectionLazyLoad(schema))
+	})
+}
+
+func commitV3TestManifest(t *testing.T, dir string, groups []packed.ColumnGroupEntry) (*packed.LoadManifest, string) {
+	t.Helper()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	pointer, err := packed.CommitManifestUpdates(
+		packed.MarshalManifestPath(dir, packed.ManifestEarliest),
+		config,
+		&packed.ManifestUpdates{ColumnGroups: groups},
+	)
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	t.Cleanup(manifest.Close)
+	return manifest, pointer
+}
+
+func TestRecordLoadedSegmentSizeV3ManifestAndStats(t *testing.T) {
+	t.Run("V3 empty binlogs uses manifest physical file_size for relatedDataSize and Stats for binlogSize", func(t *testing.T) {
+		dir := t.TempDir()
+		sharedFile := filepath.Join(dir, "_data", "shared.vx")
+		colFile := filepath.Join(dir, "_data", "col101.parquet")
+		manifest, pointer := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{
+			{
+				Columns: []string{"100"},
+				Format:  "vortex",
+				Files: []packed.ColumnGroupFileEntry{
+					{Path: sharedFile, StartIndex: 0, EndIndex: 5, Properties: map[string]string{"file_size": "1200"}},
+					{Path: sharedFile, StartIndex: 5, EndIndex: 10, Properties: map[string]string{"file_size": "4800"}},
+				},
+			},
+			{
+				Columns: []string{"101"},
+				Format:  "parquet",
+				Files: []packed.ColumnGroupFileEntry{
+					{Path: colFile, StartIndex: 0, EndIndex: 10, Properties: map[string]string{"file_size": "3200"}},
+				},
+			},
+		})
+
+		loadInfo := &querypb.SegmentLoadInfo{
+			SegmentID:      42,
+			CollectionID:   1,
+			PartitionID:    2,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   pointer,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 300, MemorySize: 900}},
+			}},
+			Stats: &datapb.Statistics{
+				// Uncompressed insert size deliberately differs from compressed file_size (8000).
+				InsertBinlogSize: 500000,
+				StatsBinlogSize:  2000,
+			},
+		}
+
+		mgr := NewSegmentManager()
+		local := &LocalSegment{
+			baseSegment: baseSegment{
+				segmentType: SegmentTypeSealed,
+				loadInfo:    atomic.NewPointer(loadInfo),
+			},
+			manager:         mgr,
+			ptrLock:         state.NewLoadStateLock(state.LoadStateDataLoaded),
+			binlogSize:      atomic.NewInt64(0),
+			relatedDataSize: atomic.NewInt64(-1),
+			insertCount:     atomic.NewInt64(0),
+		}
+
+		ctx := packed.WithLoadManifest(t.Context(), manifest)
+		attempts := packed.HoldManifestFFIForTest(t)
+		recordLoadedSegmentSize(ctx, local)
+		require.Zero(t, attempts(), "must reuse already-open LoadManifest without extra FFI/object-storage reads")
+
+		wantRelated := int64(4800 + 3200 + 300)
+		wantBinlog := int64(500000 + 2000 + 900)
+		require.Equal(t, wantRelated, GetSegmentRelatedDataSize(local))
+		require.NotEqual(t, loadInfo.GetStats().GetInsertBinlogSize(), GetSegmentRelatedDataSize(local))
+		require.Equal(t, wantBinlog, local.binlogSize.Load())
+		require.Equal(t, wantBinlog, mgr.GetLoadedBinlogSize())
+
+		// Calling recordLoadedSegmentSize again must remain symmetric without double-counting.
+		recordLoadedSegmentSize(ctx, local)
+		require.Equal(t, wantBinlog, mgr.GetLoadedBinlogSize())
+
+		// ReadState wrapping LocalSegment and post-FinalizeLoad compacted LoadInfo must keep relatedDataSize.
+		readState := &sealedReadState{Segment: local, parent: local}
+		local.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, nil))
+		require.Equal(t, wantRelated, GetSegmentRelatedDataSize(local))
+		require.Equal(t, wantRelated, GetSegmentRelatedDataSize(readState))
+
+		// Releasing the segment must subtract the exact recorded binlogSize back to zero.
+		local.Release(t.Context())
+		require.Zero(t, local.binlogSize.Load())
+		require.Zero(t, mgr.GetLoadedBinlogSize())
+	})
+
+	t.Run("V3 post-restart empty or partial deltalogs falls back to Stats DeltaBinlogSize for binlogSize", func(t *testing.T) {
+		infoEmptyDelta := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 10000,
+				StatsBinlogSize:  500,
+				DeltaBinlogSize:  1200,
+			},
+		}
+		require.EqualValues(t, 11700, calculateSegmentMemorySize(infoEmptyDelta))
+
+		infoPartialDelta := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{MemorySize: 400}},
+			}},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 10000,
+				StatsBinlogSize:  500,
+				DeltaBinlogSize:  1200,
+			},
+		}
+		require.EqualValues(t, 11700, calculateSegmentMemorySize(infoPartialDelta))
+	})
+
+	t.Run("non-empty BinlogPaths keeps legacy binlog calculation over Stats and manifest", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest, pointer := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "parquet",
+			Files: []packed.ColumnGroupFileEntry{
+				{Path: filepath.Join(dir, "_data", "f.parquet"), StartIndex: 0, EndIndex: 5, Properties: map[string]string{"file_size": "99999"}},
+			},
+		}})
+		loadInfo := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   pointer,
+			BinlogPaths: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 111, MemorySize: 222}},
+			}},
+			Statslogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 33, MemorySize: 44}},
+			}},
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 5, MemorySize: 6}},
+			}},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 88888,
+				StatsBinlogSize:  77777,
+			},
+		}
+		require.EqualValues(t, 111+33+5, calculateSegmentLogSizeWithManifest(loadInfo, manifest))
+		require.EqualValues(t, 222+44+6, calculateSegmentMemorySize(loadInfo))
+	})
+
+	t.Run("missing or mismatched LoadManifest in ctx degrades safely without panic", func(t *testing.T) {
+		dir := t.TempDir()
+		otherManifest, _ := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "parquet",
+			Files: []packed.ColumnGroupFileEntry{
+				{Path: filepath.Join(dir, "_data", "other.parquet"), StartIndex: 0, EndIndex: 5, Properties: map[string]string{"file_size": "7777"}},
+			},
+		}})
+		loadInfo := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(filepath.Join(dir, "different"), 1),
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 150, MemorySize: 450}},
+			}},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 4000,
+				StatsBinlogSize:  500,
+			},
+		}
+		mgr := NewSegmentManager()
+		local := &LocalSegment{
+			baseSegment: baseSegment{
+				segmentType: SegmentTypeSealed,
+				loadInfo:    atomic.NewPointer(loadInfo),
+			},
+			manager:         mgr,
+			binlogSize:      atomic.NewInt64(0),
+			relatedDataSize: atomic.NewInt64(-1),
+		}
+
+		// No manifest in ctx
+		recordLoadedSegmentSize(t.Context(), local)
+		require.EqualValues(t, 150, GetSegmentRelatedDataSize(local))
+		require.EqualValues(t, 4950, mgr.GetLoadedBinlogSize())
+
+		// Mismatched manifest in ctx must be ignored
+		recordLoadedSegmentSize(packed.WithLoadManifest(t.Context(), otherManifest), local)
+		require.EqualValues(t, 150, GetSegmentRelatedDataSize(local))
+		require.EqualValues(t, 4950, mgr.GetLoadedBinlogSize())
+	})
+
+	t.Run("sealedReadState validateLoad caches manifest relatedDataSize for reopened revision", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest, pointer := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "vortex",
+			Files: []packed.ColumnGroupFileEntry{
+				{Path: filepath.Join(dir, "_data", "reopen.vx"), StartIndex: 0, EndIndex: 10, Properties: map[string]string{"file_size": "6400"}},
+			},
+		}})
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+		}}
+		collection := NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{101})
+		info := &querypb.SegmentLoadInfo{
+			SegmentID:      99,
+			CollectionID:   1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   pointer,
+			NumOfRows:      10,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 200}},
+			}},
+		}
+		parent := &LocalSegment{
+			baseSegment: baseSegment{
+				segmentType: SegmentTypeSealed,
+				loadInfo:    atomic.NewPointer(compactSegmentLoadInfoForRuntime(info, schema)),
+			},
+			relatedDataSize: atomic.NewInt64(1000),
+		}
+		read := &sealedReadState{
+			Segment: parent,
+			parent:  parent,
+			native:  &readinessNativeSegment{hasFieldData: true},
+		}
+		require.NoError(t, read.validateLoad(packed.WithLoadManifest(t.Context(), manifest), info, collection))
+		require.EqualValues(t, 6400+200, GetSegmentRelatedDataSize(read))
+	})
+
+	t.Run("relatedDataSize saturates on int64 overflow instead of wrapping negative", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest, pointer := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{{
+			Columns: []string{"100"},
+			Format:  "vortex",
+			Files: []packed.ColumnGroupFileEntry{
+				{Path: filepath.Join(dir, "_data", "huge.vx"), StartIndex: 0, EndIndex: 1, Properties: map[string]string{"file_size": strconv.FormatInt(math.MaxInt64, 10)}},
+			},
+		}})
+		info := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   pointer,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: 100}},
+			}},
+		}
+		require.EqualValues(t, math.MaxInt64, calculateSegmentLogSizeWithManifest(info, manifest))
+	})
+}
+
+func TestAdoptReadStateUpdatesLoadedBinlogSize(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64, IsFunctionOutput: true},
+	}}
+	makeV3Info := func(t *testing.T, segID int64, fileSize, insertMemSize, statsMemSize, deltaLogSize, deltaMemSize int64) (*packed.LoadManifest, *querypb.SegmentLoadInfo) {
+		t.Helper()
+		dir := t.TempDir()
+		manifest, pointer := commitV3TestManifest(t, dir, []packed.ColumnGroupEntry{{
+			Columns: []string{"100", "101"},
+			Format:  "vortex",
+			Files: []packed.ColumnGroupFileEntry{
+				{
+					Path:       filepath.Join(dir, "_data", "cg.vx"),
+					StartIndex: 0,
+					EndIndex:   10,
+					Properties: map[string]string{"file_size": strconv.FormatInt(fileSize, 10)},
+				},
+			},
+		}})
+		info := &querypb.SegmentLoadInfo{
+			SegmentID:      segID,
+			CollectionID:   1,
+			PartitionID:    2,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   pointer,
+			NumOfRows:      10,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogSize: deltaLogSize, MemorySize: deltaMemSize}},
+			}},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: insertMemSize,
+				StatsBinlogSize:  statsMemSize,
+			},
+		}
+		return manifest, info
+	}
+
+	t.Run("shrink and grow reopen match cold load and stay symmetric with coexisting reads", func(t *testing.T) {
+		defer mockey.Mock(segcore.AdoptSealedReadState).Return(nil).Build().UnPatch()
+		collection := NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{101})
+
+		cases := []struct {
+			name                                   string
+			oldFile, oldInsert, newFile, newInsert int64
+		}{
+			{name: "shrink columns 55.3MB to 5.3MB", oldFile: 12000000, oldInsert: 55300000, newFile: 1200000, newInsert: 5300000},
+			{name: "grow columns 1MiB to 2MiB", oldFile: 400000, oldInsert: 1 << 20, newFile: 900000, newInsert: 2 << 20},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				oldManifest, oldInfo := makeV3Info(t, 50, tc.oldFile, tc.oldInsert, 1000, 200, 500)
+				newManifest, newInfo := makeV3Info(t, 50, tc.newFile, tc.newInsert, 1000, 200, 500)
+
+				mgr := NewSegmentManager()
+				base := &LocalSegment{
+					baseSegment: baseSegment{
+						segmentType: SegmentTypeSealed,
+						loadInfo:    atomic.NewPointer(oldInfo),
+					},
+					manager:         mgr,
+					ptrLock:         state.NewLoadStateLock(state.LoadStateDataLoaded),
+					csegment:        &readinessNativeSegment{hasFieldData: true},
+					binlogSize:      atomic.NewInt64(0),
+					relatedDataSize: atomic.NewInt64(-1),
+					insertCount:     atomic.NewInt64(0),
+				}
+
+				oldCtx := packed.WithLoadManifest(t.Context(), oldManifest)
+				recordLoadedSegmentSize(oldCtx, base)
+				wantOldBinlog := calculateSegmentMemorySize(oldInfo)
+				wantOldRelated := tc.oldFile + 200
+				require.Equal(t, wantOldBinlog, mgr.GetLoadedBinlogSize())
+				require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(base))
+
+				// Pin initial old read and simulate FinalizeLoad compacting base.loadInfo.
+				require.NoError(t, base.PinIfNotReleased())
+				oldRead := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: true}}
+				oldRead.refs.Store(1)
+				require.NoError(t, oldRead.validateLoad(oldCtx, oldInfo, collection))
+				base.loadInfo.Store(compactSegmentLoadInfoForRuntime(oldInfo, schema))
+
+				// Reopen onto a private fork for the new manifest; before AdoptReadState, base ledger stays unchanged.
+				require.NoError(t, base.PinIfNotReleased())
+				newRead := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: true}}
+				newRead.refs.Store(1)
+				newCtx := packed.WithLoadManifest(t.Context(), newManifest)
+				require.NoError(t, newRead.validateLoad(newCtx, newInfo, collection))
+				require.Equal(t, wantOldBinlog, mgr.GetLoadedBinlogSize(), "unadopted private fork must not mutate LoadedBinlogSize")
+
+				// Adopt new read while old read is still pinned.
+				require.NoError(t, base.AdoptReadState(newRead))
+				wantNewBinlog := calculateSegmentMemorySize(newInfo)
+				wantNewRelated := tc.newFile + 200
+				require.Equal(t, wantNewBinlog, mgr.GetLoadedBinlogSize(), "adopted reopen must match cold-load LoadedBinlogSize")
+				require.Equal(t, wantNewBinlog, base.binlogSize.Load())
+				require.Equal(t, wantNewRelated, GetSegmentRelatedDataSize(newRead))
+				require.Equal(t, wantNewRelated, GetSegmentRelatedDataSize(base))
+				require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(oldRead), "pinned old read must keep its own relatedDataSize")
+
+				// Releasing the old read and then the new read must not prematurely clear base accounting.
+				oldRead.ReleaseReadState()
+				require.Equal(t, wantNewBinlog, mgr.GetLoadedBinlogSize())
+				newRead.ReleaseReadState()
+				require.Equal(t, wantNewBinlog, mgr.GetLoadedBinlogSize())
+
+				// Releasing base must drop LoadedBinlogSize strictly to zero.
+				base.Release(t.Context())
+				require.Zero(t, base.binlogSize.Load())
+				require.Zero(t, mgr.GetLoadedBinlogSize())
+			})
+		}
+	})
+
+	t.Run("failed validateLoad, unadopted fork, and failed AdoptSealedReadState do not mutate base ledger", func(t *testing.T) {
+		collection := NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{101})
+		oldManifest, oldInfo := makeV3Info(t, 60, 5000, 100000, 1000, 100, 300)
+		newManifest, newInfo := makeV3Info(t, 60, 1000, 20000, 1000, 100, 300)
+
+		mgr := NewSegmentManager()
+		base := &LocalSegment{
+			baseSegment: baseSegment{
+				segmentType: SegmentTypeSealed,
+				loadInfo:    atomic.NewPointer(oldInfo),
+			},
+			manager:         mgr,
+			ptrLock:         state.NewLoadStateLock(state.LoadStateDataLoaded),
+			csegment:        &readinessNativeSegment{hasFieldData: true},
+			binlogSize:      atomic.NewInt64(0),
+			relatedDataSize: atomic.NewInt64(-1),
+			insertCount:     atomic.NewInt64(0),
+		}
+		oldCtx := packed.WithLoadManifest(t.Context(), oldManifest)
+		recordLoadedSegmentSize(oldCtx, base)
+		wantOldBinlog := calculateSegmentMemorySize(oldInfo)
+		wantOldRelated := int64(5100)
+
+		oldRead := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: true}}
+		require.NoError(t, oldRead.validateLoad(oldCtx, oldInfo, collection))
+		base.loadInfo.Store(compactSegmentLoadInfoForRuntime(oldInfo, schema))
+
+		// 1. Failed validateLoad (missing required field 101).
+		newCtx := packed.WithLoadManifest(t.Context(), newManifest)
+		failedRead := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: false}}
+		require.Error(t, failedRead.validateLoad(newCtx, newInfo, collection))
+		require.False(t, failedRead.hasBinlogSize)
+		require.Equal(t, wantOldBinlog, mgr.GetLoadedBinlogSize())
+		require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(oldRead))
+
+		// 2. Validated but unadopted fork released directly.
+		require.NoError(t, base.PinIfNotReleased())
+		unadopted := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: true}}
+		unadopted.refs.Store(1)
+		require.NoError(t, unadopted.validateLoad(newCtx, newInfo, collection))
+		unadopted.ReleaseReadState()
+		require.Equal(t, wantOldBinlog, mgr.GetLoadedBinlogSize())
+		require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(oldRead))
+
+		// 3. AdoptReadState fails at segcore boundary.
+		injected := merr.WrapErrServiceUnavailableMsg("adopt rejected")
+		adoptPatch := mockey.Mock(segcore.AdoptSealedReadState).Return(injected).Build()
+		defer adoptPatch.UnPatch()
+		candidate := &sealedReadState{Segment: base, parent: base, native: &readinessNativeSegment{hasFieldData: true}}
+		require.NoError(t, candidate.validateLoad(newCtx, newInfo, collection))
+		require.ErrorIs(t, base.AdoptReadState(candidate), injected)
+		require.Equal(t, wantOldBinlog, mgr.GetLoadedBinlogSize())
+		require.Equal(t, wantOldBinlog, base.binlogSize.Load())
+		require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(base))
+		require.Equal(t, wantOldRelated, GetSegmentRelatedDataSize(oldRead))
+
+		base.Release(t.Context())
+		require.Zero(t, mgr.GetLoadedBinlogSize())
+	})
+
+	t.Run("concurrent AdoptReadState and Release never race, leak, or underflow", func(t *testing.T) {
+		defer mockey.Mock(segcore.AdoptSealedReadState).Return(nil).Build().UnPatch()
+		for iter := 0; iter < 50; iter++ {
+			mgr := NewSegmentManager()
+			initInfo := &querypb.SegmentLoadInfo{
+				SegmentID:      int64(1000 + iter),
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   packed.MarshalManifestPath("/tmp/race", 1),
+				Stats:          &datapb.Statistics{InsertBinlogSize: 55300000},
+			}
+			base := &LocalSegment{
+				baseSegment: baseSegment{
+					segmentType: SegmentTypeSealed,
+					loadInfo:    atomic.NewPointer(initInfo),
+				},
+				manager:         mgr,
+				ptrLock:         state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:        &readinessNativeSegment{hasFieldData: true},
+				binlogSize:      atomic.NewInt64(0),
+				relatedDataSize: atomic.NewInt64(-1),
+				insertCount:     atomic.NewInt64(0),
+			}
+			recordLoadedSegmentSize(t.Context(), base)
+			require.EqualValues(t, 55300000, mgr.GetLoadedBinlogSize())
+
+			shrinkRead := &sealedReadState{
+				Segment:            base,
+				parent:             base,
+				native:             &readinessNativeSegment{hasFieldData: true},
+				binlogSize:         5300000,
+				hasBinlogSize:      true,
+				relatedDataSize:    1200000,
+				hasRelatedDataSize: true,
+			}
+			growRead := &sealedReadState{
+				Segment:            base,
+				parent:             base,
+				native:             &readinessNativeSegment{hasFieldData: true},
+				binlogSize:         80000000,
+				hasBinlogSize:      true,
+				relatedDataSize:    20000000,
+				hasRelatedDataSize: true,
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = base.AdoptReadState(shrinkRead)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = base.AdoptReadState(growRead)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				base.Release(t.Context())
+			}()
+			close(start)
+			wg.Wait()
+
+			require.Zero(t, base.binlogSize.Load())
+			require.Zero(t, mgr.GetLoadedBinlogSize())
+		}
 	})
 }
