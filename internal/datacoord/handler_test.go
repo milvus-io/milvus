@@ -2685,7 +2685,7 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 
 func TestGenSnapshotDependencyErrors(t *testing.T) {
 	type snapshotBroker struct{ broker.Broker }
-	for _, stage := range []string{"collection_missing", "empty_positions", "empty_channel", "decompress", "compact_delta", "index_files", "success"} {
+	for _, stage := range []string{"collection_missing", "empty_positions", "empty_channel", "decompress", "compact_delta", "manifest_delta", "index_files", "success"} {
 		t.Run(stage, func(t *testing.T) {
 			wantErr := merr.ErrServiceNotReady
 			if stage == "collection_missing" {
@@ -2727,7 +2727,11 @@ func TestGenSnapshotDependencyErrors(t *testing.T) {
 			defer current.UnPatch()
 			decompress := mockey.Mock(binlog.DecompressMultiBinLogs).Return(errFor("decompress")).Build()
 			defer decompress.UnPatch()
-			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), errFor("compact_delta")).Build()
+			deltaErr := errFor("compact_delta")
+			if stage == "manifest_delta" {
+				deltaErr = &snapshotManifestDeltaError{err: wantErr}
+			}
+			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), deltaErr).Build()
 			defer deltas.UnPatch()
 			indexFiles := mockey.Mock(collectSnapshotIndexSummaries).Return([]*indexpb.IndexFilePathInfo(nil), []int64(nil), errFor("index_files")).Build()
 			defer indexFiles.UnPatch()
@@ -3366,4 +3370,34 @@ func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
 			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
 		})
 	}
+}
+
+func TestSnapshotChildDeletesPinnedManifest(t *testing.T) {
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
+	base := cfg.RootPath + "/insert_log/1/10/100"
+	pinned, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		DeltaLogs: []packed.DeltaLogEntry{{Path: base + "/_delta/marker"}, {Path: base + "/_delta/41", NumEntries: 12}},
+	})
+	require.NoError(t, err)
+	_, err = packed.CommitManifestUpdates(pinned, cfg, &packed.ManifestUpdates{
+		DeltaLogs: []packed.DeltaLogEntry{{Path: base + "/_delta/42", NumEntries: 5}},
+	})
+	require.NoError(t, err)
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 100, StorageVersion: storage.StorageV3, ManifestPath: pinned,
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 77, EntriesNum: 1}}}},
+	})
+	got, err := snapshotChildDeletes(seg)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].GetBinlogs(), 1)
+	require.Equal(t, base+"/_delta/41", got[0].GetBinlogs()[0].GetLogPath())
+	require.EqualValues(t, 12, got[0].GetBinlogs()[0].GetEntriesNum())
+	read := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return([]*datapb.FieldBinlog(nil), merr.ErrServiceNotReady).Build()
+	defer read.UnPatch()
+	got, err = snapshotChildDeletes(seg)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, got)
+	require.EqualValues(t, 77, seg.Deltalogs[0].Binlogs[0].LogID)
 }

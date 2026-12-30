@@ -20,8 +20,10 @@ import "C"
 
 import (
 	"context"
+	"slices"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -69,6 +71,9 @@ type ManifestUpdates struct {
 	ColumnGroups []ColumnGroupEntry
 	// DeltaLogs is the list of delta-log entries to register.
 	DeltaLogs []DeltaLogEntry
+	// DeduplicateDeltaLogs appends only the first occurrence of each full
+	// delta path absent from the pinned revision. Used for L0 result replay.
+	DeduplicateDeltaLogs bool
 	// Stats is the list of stat entries (bloom filter, bm25, etc.) to
 	// register. Each entry's Files / Metadata replace any existing entry
 	// with the same Key (loon overwrite semantics).
@@ -97,21 +102,21 @@ type ManifestUpdates struct {
 // commit with zero staged ops and the loon side would return
 // "Cannot commit: no updates recorded").
 func (u *ManifestUpdates) isEmpty() bool {
-	if u == nil {
-		return true
-	}
-	if u.NewFiles != nil {
-		return false
-	}
-	return len(u.ColumnGroups) == 0 && len(u.DeltaLogs) == 0 && len(u.Stats) == 0 &&
-		len(u.Indexes) == 0 && len(u.DropIndexes) == 0 && len(u.DropColumns) == 0
+	return u == nil || u.emptyWithIndexDrops(len(u.DropIndexes))
+}
+
+// A conditional drop that did not match and an already applied delta log
+// leave no work for the native transaction.
+func (u *ManifestUpdates) emptyWithIndexDrops(drops int) bool {
+	return u.NewFiles == nil && len(u.ColumnGroups) == 0 && len(u.DeltaLogs) == 0 &&
+		len(u.Stats) == 0 && len(u.Indexes) == 0 && drops == 0 && len(u.DropColumns) == 0
 }
 
 // CommitManifestUpdates opens a loon transaction at the revision named by
 // baseManifestPath, applies every change in updates, commits, and returns the
-// new manifest path. With no effective changes it returns baseManifestPath
-// itself without opening a transaction: a pointer that did not move keeps its
-// exact text, so callers comparing pointers never see a phantom change.
+// new manifest path. Empty requests avoid opening a transaction. If replay
+// detection finds nothing to add, the original baseManifestPath is returned
+// verbatim without committing a new revision.
 //
 // The caller retains ownership of any WriterOutput referenced by updates
 // and is responsible for calling Destroy on it after CommitManifestUpdates
@@ -134,9 +139,7 @@ func CommitManifestUpdates(baseManifestPath string,
 	if err != nil {
 		return "", err
 	}
-	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
-		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(dropIndexIDs) == 0 &&
-		len(updates.DropColumns) == 0 {
+	if updates.emptyWithIndexDrops(len(dropIndexIDs)) {
 		return baseManifestPath, nil
 	}
 
@@ -160,6 +163,13 @@ func CommitManifestUpdates(baseManifestPath string,
 	}
 	defer C.loon_transaction_destroy(handle)
 
+	updates, _, err = filterDeltaLogReplays(context.TODO(), handle, baseManifestPath, updates)
+	if err != nil {
+		return "", err
+	}
+	if updates.emptyWithIndexDrops(len(dropIndexIDs)) {
+		return baseManifestPath, nil
+	}
 	if err := applyManifestUpdates(handle, updates, dropIndexIDs); err != nil {
 		return "", err
 	}
@@ -169,6 +179,84 @@ func CommitManifestUpdates(baseManifestPath string,
 		return "", merr.WrapErrStorage(err, "commit manifest commit")
 	}
 	return manifestPath, nil
+}
+
+// DeltaLogReplay records which requested paths were already present, plus
+// the two cumulative counters a manifest can recover for an older segment.
+// Entries with zero rows are replay markers without a physical delete file.
+type DeltaLogReplay struct {
+	BaseFiles int64
+	BaseRows  int64
+	Skipped   []bool // in request order, nil if every delta was added
+}
+
+// filterDeltaLogReplays compares against the already open transaction, never
+// the latest object in storage. A failed catalog publication can leave a newer
+// unreferenced revision that must not suppress a retry on the published base.
+// The returned mask is indexed by the original DeltaLogs for stats accounting.
+func filterDeltaLogReplays(ctx context.Context, txn C.LoonTransactionHandle, path string, updates *ManifestUpdates) (*ManifestUpdates, *DeltaLogReplay, error) {
+	if !updates.DeduplicateDeltaLogs || len(updates.DeltaLogs) == 0 {
+		return updates, nil, nil
+	}
+	manifest, err := transactionManifest(txn)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer C.loon_manifest_destroy(manifest)
+
+	// Bound the lookup table by this batch, independent of the segment's age.
+	first := make(map[string]int, len(updates.DeltaLogs))
+	skipped := make([]bool, len(updates.DeltaLogs))
+	for i, entry := range updates.DeltaLogs {
+		if entry.Path == "" || entry.NumEntries < 0 {
+			return nil, nil, merr.WrapErrServiceInternalMsg("invalid delta log %q with %d entries", entry.Path, entry.NumEntries)
+		}
+		if prev, ok := first[entry.Path]; ok {
+			if firstCount := updates.DeltaLogs[prev].NumEntries; firstCount != entry.NumEntries {
+				err := merr.WrapErrDataIntegrityMsg("conflicting entry counts for delta log %q in batch (first=%d, incoming=%d)", entry.Path, firstCount, entry.NumEntries)
+				mlog.RatedError(ctx, 1, "L0 delta log entry count mismatch within batch",
+					mlog.String("manifestPath", path), mlog.String("deltaLogPath", entry.Path),
+					mlog.Int64("firstEntries", firstCount), mlog.Int64("incomingEntries", entry.NumEntries), mlog.Err(err))
+				return nil, nil, err
+			}
+			skipped[i] = true
+			continue
+		}
+		first[entry.Path] = i
+	}
+	replay := &DeltaLogReplay{}
+	err = visitManifestDeltaLogs(manifest, path, func(existing string, count int64) error {
+		if count > 0 {
+			replay.BaseFiles++
+			replay.BaseRows += count
+		}
+		if i, ok := first[existing]; ok {
+			if incoming := updates.DeltaLogs[i].NumEntries; incoming != count {
+				err := merr.WrapErrDataIntegrityMsg("conflicting entry count for delta log %q in manifest %s (committed=%d, incoming=%d)", existing, path, count, incoming)
+				mlog.RatedError(ctx, 1, "L0 delta log entry count mismatch with committed manifest",
+					mlog.String("manifestPath", path), mlog.String("deltaLogPath", existing),
+					mlog.Int64("committedEntries", count), mlog.Int64("incomingEntries", incoming), mlog.Err(err))
+				return err
+			}
+			skipped[i] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if !slices.Contains(skipped, true) {
+		return updates, replay, nil
+	}
+	replay.Skipped = skipped
+	filtered := *updates
+	filtered.DeltaLogs = make([]DeltaLogEntry, 0, len(first))
+	for i, entry := range updates.DeltaLogs {
+		if !skipped[i] {
+			filtered.DeltaLogs = append(filtered.DeltaLogs, entry)
+		}
+	}
+	return &filtered, replay, nil
 }
 
 // applyManifestUpdates stages every operation in updates onto the loon

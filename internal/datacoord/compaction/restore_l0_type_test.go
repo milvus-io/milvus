@@ -20,11 +20,11 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -38,7 +38,7 @@ import (
 )
 
 func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
-	mockey.PatchConvey("restored task keeps its mode and derives targets from the restored job", t, func() {
+	t.Run("restored task keeps its mode and derives targets from the restored job", func(t *testing.T) {
 		paramtable.Init()
 		ctx := t.Context()
 		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
@@ -72,7 +72,9 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 		require.NoError(t, err)
 		loaded := tasks.GetCompactionTasksByTriggerID(100)[0]
 		require.Equal(t, datapb.CompactionTaskState_executing, loaded.GetState(), "L0 reload does not require preallocated segment IDs")
-		inspector := NewCompactionInspector(m, tasks, nil, nil, nil, nil, nil, nil, nil, dctask.NewGlobalTaskScheduler(ctx, nil), nil, nil)
+		alloc := allocator.NewMockAllocator(t)
+		alloc.EXPECT().AllocN(int64(1)).Return(int64(1000), int64(1001), nil).Once()
+		inspector := NewCompactionInspector(m, tasks, nil, nil, nil, nil, nil, alloc, nil, dctask.NewGlobalTaskScheduler(ctx, nil), nil, nil)
 		inspector.LookupRestoreJob = func(_ context.Context, id int64) *datapb.CopySegmentJob {
 			require.EqualValues(t, 100, id)
 			require.Len(t, jobs, 1)
@@ -85,11 +87,12 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 		require.Equal(t, 1, LevelPrioritizer(compaction))
 		require.Equal(t, 10, MixFirstPrioritizer(compaction))
 		require.Equal(t, maxCompactionTaskExecutionDuration[datapb.CompactionType_Level0DeleteCompaction], maxCompactionTaskExecutionDuration[plan.GetType()])
-		mockey.Mock(ctask.PreAllocateBinlogIDs).Return(&datapb.IDRange{Begin: 1000, End: 1100}, nil).Build()
 		request, err := compaction.BuildCompactionRequest()
 		require.NoError(t, err)
 		require.Equal(t, datapb.CompactionType_Level0DeleteCompaction, request.GetType())
 		require.Equal(t, datapb.CompactionType_RestoreLevel0DeleteCompaction, compaction.GetTaskProto().GetType())
+		require.EqualValues(t, 1000, request.GetPreAllocatedLogIDs().GetBegin())
+		require.EqualValues(t, 1001, request.GetPreAllocatedLogIDs().GetEnd())
 		require.Len(t, request.GetSegmentBinlogs(), 2)
 		require.EqualValues(t, 1, request.GetSegmentBinlogs()[0].GetSegmentID())
 		require.EqualValues(t, 2, request.GetSegmentBinlogs()[1].GetSegmentID())

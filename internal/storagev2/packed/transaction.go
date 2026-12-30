@@ -268,39 +268,17 @@ func getDeltaLogsFromManifest(
 	if numDeltaLogs == 0 {
 		return nil, nil
 	}
-
-	// The C loon library resolves relative paths to absolute via ToAbsolute
-	// (prepending basePath/_delta/ and normalizing). The returned paths are
-	// already absolute and can be used directly.
-	if cManifest.delta_logs.delta_log_paths == nil || cManifest.delta_logs.delta_log_num_entries == nil {
-		return nil, merr.WrapErrDataIntegrityMsg("manifest %s has malformed delta log metadata", manifestPath)
-	}
-	cPaths := unsafe.Slice(cManifest.delta_logs.delta_log_paths, numDeltaLogs)
-	cNumEntries := unsafe.Slice(cManifest.delta_logs.delta_log_num_entries, numDeltaLogs)
 	binlogs := make([]*datapb.Binlog, 0, numDeltaLogs)
 	pathsForLog := make([]string, 0, numDeltaLogs)
-	for i, cPath := range cPaths {
-		entriesNum := int64(cNumEntries[i])
-		path := ""
-		if cPath != nil {
-			path = C.GoString(cPath)
-		}
-		if err := validateDeltaLogMetadata(manifestPath, path, entriesNum); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(path) == "" {
-			// Only a zero-entry marker may reach this branch. It has no file
-			// identity to preserve and no deltalog that a caller can open.
-			continue
-		}
+	err = visitManifestDeltaLogs(cManifest, manifestPath, func(path string, entriesNum int64) error {
 		if extfs.Source != "" {
 			var err error
 			path, err = externalFilesystemFilePath(path, cProperties, extfs)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if err := validateDeltaLogMetadata(manifestPath, path, entriesNum); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		pathsForLog = append(pathsForLog, path)
@@ -308,6 +286,10 @@ func getDeltaLogsFromManifest(
 			LogPath:    path,
 			EntriesNum: entriesNum,
 		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	mlog.Debug(context.TODO(), "GetDeltaLogPathsFromManifest",
@@ -316,6 +298,43 @@ func getDeltaLogsFromManifest(
 		mlog.Strings("paths", pathsForLog))
 
 	return []*datapb.FieldBinlog{{Binlogs: binlogs}}, nil
+}
+
+// visitManifestDeltaLogs uses the resolved paths of this exact revision. A log
+// ID or basename alone is not unique across copied and imported segments.
+func visitManifestDeltaLogs(cManifest *C.LoonManifest, manifestPath string, visit func(string, int64) error) error {
+	numDeltaLogs := int(cManifest.delta_logs.num_delta_logs)
+	if numDeltaLogs == 0 {
+		return nil
+	}
+
+	// The C loon library resolves relative paths to absolute via ToAbsolute
+	// (prepending basePath/_delta/ and normalizing). The returned paths are
+	// already absolute and can be used directly.
+	if cManifest.delta_logs.delta_log_paths == nil || cManifest.delta_logs.delta_log_num_entries == nil {
+		return merr.WrapErrDataIntegrityMsg("manifest %s has malformed delta log metadata", manifestPath)
+	}
+	cPaths := unsafe.Slice(cManifest.delta_logs.delta_log_paths, numDeltaLogs)
+	cNumEntries := unsafe.Slice(cManifest.delta_logs.delta_log_num_entries, numDeltaLogs)
+	for i, cPath := range cPaths {
+		entriesNum := int64(cNumEntries[i])
+		path := ""
+		if cPath != nil {
+			path = C.GoString(cPath)
+		}
+		if err := validateDeltaLogMetadata(manifestPath, path, entriesNum); err != nil {
+			return err
+		}
+		if strings.TrimSpace(path) == "" {
+			// Only a zero-entry marker may reach this branch. It has no file
+			// identity to preserve and no deltalog that a caller can open.
+			continue
+		}
+		if err := visit(path, entriesNum); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StatEntry represents a stat entry to be added to the manifest.

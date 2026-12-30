@@ -525,12 +525,14 @@ func transactionManifest(txn C.LoonTransactionHandle) (*C.LoonManifest, error) {
 	return manifest, nil
 }
 
-// ManifestUpdateResult carries the committed path and the index-marker change.
+// ManifestUpdateResult carries the committed path and its catalog projections.
 // A nil HasIndexes means the mutation preserves the caller's existing marker.
 // Marker changes are delivered only after a successful commit (or a proven no-op).
 type ManifestUpdateResult struct {
 	ManifestPath string
 	HasIndexes   *bool
+	// DeltaReplay is present when delta replay detection was requested.
+	DeltaReplay *DeltaLogReplay
 }
 
 // SubmitManifestUpdates waits only for admission, then chains native open and
@@ -570,13 +572,18 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 			finish(ManifestUpdateResult{}, result.err)
 			return
 		}
-		changed, hasIndexes, err := applyAsyncManifestUpdates(result.transaction, baseManifestPath, updates)
+		filtered, replay, err := filterDeltaLogReplays(ctx, result.transaction, baseManifestPath, updates)
+		if err != nil {
+			finish(ManifestUpdateResult{}, err)
+			return
+		}
+		changed, hasIndexes, err := applyAsyncManifestUpdates(result.transaction, baseManifestPath, filtered)
 		if err != nil {
 			finish(ManifestUpdateResult{}, err)
 			return
 		}
 		if !changed {
-			finish(ManifestUpdateResult{baseManifestPath, hasIndexes}, nil)
+			finish(ManifestUpdateResult{ManifestPath: baseManifestPath, HasIndexes: hasIndexes, DeltaReplay: replay}, nil)
 			return
 		}
 		// Keep the original admission slot and transaction until commit completes.
@@ -588,7 +595,7 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 				return
 			}
 			manifestPath := CommittedManifestPath(baseManifest.BasePath, committed, size, config.GetStorageType())
-			finish(ManifestUpdateResult{manifestPath, hasIndexes}, nil)
+			finish(ManifestUpdateResult{ManifestPath: manifestPath, HasIndexes: hasIndexes, DeltaReplay: replay}, nil)
 		})
 		if err != nil {
 			finish(ManifestUpdateResult{}, err)
@@ -639,9 +646,7 @@ func applyAsyncManifestUpdates(txn C.LoonTransactionHandle, manifestPath string,
 		return false, nil, err
 	}
 	hasIndexes := manifestIndexesAfterUpdates(indexes, updates, drops, columns)
-	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
-		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(drops) == 0 &&
-		len(updates.DropColumns) == 0 {
+	if updates.emptyWithIndexDrops(len(drops)) {
 		return false, hasIndexes, nil
 	}
 	return true, hasIndexes, applyManifestUpdates(txn, updates, drops)

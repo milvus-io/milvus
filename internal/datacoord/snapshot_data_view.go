@@ -270,7 +270,7 @@ func retiredByTruncate(seg *datapb.SegmentInfo, tick uint64) bool {
 // retained Transform frontier still protects its metadata and delta files.
 func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, covered, truncated uint64) error {
 	segments := h.s.meta.SelectSegments(ctx, meta.WithCollection(data.SnapshotInfo.CollectionId), meta.WithChannel(cut.ChannelName), meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-		if seg.GetLevel() != datapb.SegmentLevel_L0 || len(seg.GetDeltalogs()) == 0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
+		if seg.GetLevel() != datapb.SegmentLevel_L0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
 			return false
 		}
 		if retiredByTruncate(seg.SegmentInfo, truncated) {
@@ -289,6 +289,17 @@ func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstor
 	}))
 	slices.SortFunc(segments, func(a, b *meta.SegmentInfo) int { return cmp.Compare(a.ID, b.ID) })
 	for _, seg := range segments {
+		// Recovered V3 L0s can carry only the pinned manifest. A version-zero
+		// allocation placeholder has no deletes to preserve.
+		if len(seg.GetDeltalogs()) == 0 {
+			committed, err := meta.HasCommittedManifest(seg)
+			if err != nil {
+				return err
+			}
+			if !committed {
+				continue
+			}
+		}
 		info := seg.Clone().SegmentInfo
 		if meta.SegmentEffectiveDmlTs(info) > cut.Timestamp {
 			return merr.WrapErrDataIntegrityMsg("L0 segment %d spans snapshot cut %d", info.ID, cut.Timestamp)

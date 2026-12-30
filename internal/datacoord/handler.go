@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -641,6 +643,12 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
+			// A known committed manifest is authoritative. Falling back to an
+			// empty/partial cache here would resurrect deleted rows on restore.
+			var readErr *snapshotManifestDeltaError
+			if errors.As(err, &readErr) {
+				return nil, readErr.err
+			}
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
 				mlog.FieldCollectionID(collectionID),
 				mlog.Uint64("snapshotTs", snapshotTs),
@@ -787,7 +795,42 @@ func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStat
 	return uncompressedJSONStats
 }
 
+// Distinguish a required manifest read from a best-effort historical
+// compact-to lookup (a descendant can already have been garbage collected).
+type snapshotManifestDeltaError struct{ err error }
+
+func (e *snapshotManifestDeltaError) Error() string { return e.err.Error() }
+func (e *snapshotManifestDeltaError) Unwrap() error { return e.err }
+
+func snapshotChildDeletes(child *meta.SegmentInfo) ([]*datapb.FieldBinlog, error) {
+	committed, err := meta.HasCommittedManifest(child)
+	if err != nil {
+		return nil, &snapshotManifestDeltaError{err}
+	}
+	if committed {
+		logs, err := packed.GetDeltaLogsFromManifestWithExtfs(child.GetManifestPath(), meta.CreateStorageConfig(), packed.ExternalSpecContext{})
+		if err != nil {
+			return nil, &snapshotManifestDeltaError{merr.Wrapf(err, "read snapshot deletes for compacted segment %d", child.GetID())}
+		}
+		// Zero-row markers identify a replay but have no object to copy.
+		for _, field := range logs {
+			field.Binlogs = slices.DeleteFunc(field.GetBinlogs(), func(log *datapb.Binlog) bool {
+				return log.GetEntriesNum() == 0
+			})
+		}
+		return slices.DeleteFunc(logs, func(field *datapb.FieldBinlog) bool {
+			return len(field.GetBinlogs()) == 0
+		}), nil
+	}
+	cloned := child.Clone()
+	if err := binlog.DecompressBinLog(storage.DeleteBinlog, cloned.GetCollectionID(), cloned.GetPartitionID(), cloned.GetID(), cloned.GetDeltalogs()); err != nil {
+		return nil, err
+	}
+	return cloned.GetDeltalogs(), nil
+}
+
 func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID UniqueID) ([]*datapb.FieldBinlog, error) {
+	visited := typeutil.NewUniqueSet(segmentID)
 	var getChildrenDelta func(id UniqueID) ([]*datapb.FieldBinlog, error)
 	getChildrenDelta = func(id UniqueID) ([]*datapb.FieldBinlog, error) {
 		children, ok := h.s.meta.GetCompactionTo(id)
@@ -799,13 +842,16 @@ func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID 
 		}
 		allDeltaLogs := make([]*datapb.FieldBinlog, 0)
 		for _, child := range children {
-			clonedChild := child.Clone()
-			// child segment should decompress binlog path
-			if err := binlog.DecompressBinLog(storage.DeleteBinlog, clonedChild.GetCollectionID(), clonedChild.GetPartitionID(), clonedChild.GetID(), clonedChild.GetDeltalogs()); err != nil {
-				mlog.Warn(ctx, "failed to decompress delta binlog", mlog.FieldSegmentID(clonedChild.GetID()), mlog.Err(err))
+			// M:N compactions can converge on the same descendant.
+			if visited.Contain(child.GetID()) {
+				continue
+			}
+			visited.Insert(child.GetID())
+			logs, err := snapshotChildDeletes(child)
+			if err != nil {
 				return nil, err
 			}
-			allDeltaLogs = append(allDeltaLogs, clonedChild.GetDeltalogs()...)
+			allDeltaLogs = append(allDeltaLogs, logs...)
 			allChildrenDeltas, err := getChildrenDelta(child.GetID())
 			if err != nil {
 				return nil, err

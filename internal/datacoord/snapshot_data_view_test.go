@@ -835,6 +835,38 @@ func TestSnapshotLateImportRetirement(t *testing.T) {
 	}
 }
 
+func TestSnapshotL0IncludesCommittedManifestWithoutDeltalogs(t *testing.T) {
+	h, cut := anchorFixture(t)
+	m := h.s.meta
+	manifest := packed.MarshalManifestPath("files/insert_log/1/1/2", 7)
+	makeSegment := func(id int64, descriptor string) *meta.SegmentInfo {
+		seg := anchorL0(id, 60, 80)
+		seg.Deltalogs = nil
+		seg.StorageVersion, seg.ManifestPath = storage.StorageV3, descriptor
+		return seg
+	}
+	base := makeSegment(4, packed.MarshalManifestPath("files/insert_log/1/1/4", 3))
+	base.Level = datapb.SegmentLevel_L1
+	m.Segments.PublishSegments([]*meta.SegmentInfo{
+		anchorL0(1, 60, 80), makeSegment(2, manifest),
+		makeSegment(3, packed.MarshalManifestPath("files/insert_log/1/1/3", 0)), base,
+	})
+	admissionRetire(m, 2)
+	shard := &viewpb.DataViewOfShard{Vchannel: cut.ChannelName, GrowingTransformStartAfterTimetick: 50, CompactedTransformStartAfterTimetick: 95}
+	view := &viewpb.DataViewOfCollection{CollectionId: 1, Shards: []*viewpb.DataViewOfShard{shard}}
+	acks := map[string]*message.AppendResult{cut.ChannelName: {DataView: func() *viewpb.DataViewOfCollection { return view }}}
+	data, err := h.GenSnapshotFromDataViews(t.Context(), 1, []*msgpb.MsgPosition{cut}, acks)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2}, data.SegmentIDs)
+	require.NotEmpty(t, data.Segments[0].GetDeltalogs())
+	require.Equal(t, manifest, data.Segments[1].GetManifestPath())
+	require.Empty(t, data.Segments[1].GetDeltalogs())
+
+	m.Segments.SetSegment(5, makeSegment(5, "malformed"))
+	_, err = h.GenSnapshotFromDataViews(t.Context(), 1, []*msgpb.MsgPosition{cut}, acks)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
 func TestSnapshotL0UsesMinimumTransformFrontier(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
