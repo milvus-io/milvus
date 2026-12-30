@@ -28,7 +28,6 @@
 #include <memory>
 #include <optional>
 #include <poll.h>
-#include <linux/ioprio.h>
 #include <string>
 #include <sys/eventfd.h>
 #include <thread>
@@ -153,16 +152,15 @@ TEST_F(IoUringExecutorTest, PreservesWritePriorityAndOffset) {
     SCOPE_EXIT {
         std::fclose(file);
     };
-    constexpr auto idle = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
     OnPrepare([](io_uring_sqe& entry) {
         EXPECT_EQ(entry.opcode, IORING_OP_WRITE);
-        EXPECT_EQ(entry.ioprio, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+        EXPECT_EQ(entry.ioprio, IoUringExecutor::kIdleIoPriority);
         EXPECT_EQ(entry.off, 4096);
     });
     const char byte = 'x';
     io_uring_sqe sqe{};
     io_uring_prep_write(&sqe, fileno(file), &byte, 1, 4096);
-    sqe.ioprio = idle;
+    sqe.ioprio = IoUringExecutor::kIdleIoPriority;
     const auto result =
         blockingWait(ring->Submit(sqe, {LoadSchedulingPriority::Low, 1}));
     EXPECT_EQ(result.res, 1);

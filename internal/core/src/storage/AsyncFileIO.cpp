@@ -22,10 +22,6 @@
 #include <unistd.h>
 #include <utility>
 
-#ifdef __linux__
-#include <linux/ioprio.h>
-#endif
-
 #include "folly/coro/WithCancellation.h"
 #include "storage/IoUringExecutor.h"
 #include "storage/LocalFileIOPool.h"
@@ -101,7 +97,7 @@ AsyncFileIO::WriteAt(int fd,
         io_uring_sqe sqe{};
         io_uring_prep_write(&sqe, fd, data.data(), data.size(), offset);
         if (order_.priority == LoadSchedulingPriority::Low)
-            sqe.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+            sqe.ioprio = IoUringExecutor::kIdleIoPriority;
         const auto result = co_await ring_->Submit(sqe, order_);
         co_return result.res;
     }
