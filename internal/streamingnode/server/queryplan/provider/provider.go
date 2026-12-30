@@ -34,20 +34,18 @@ func QueryTarget(ctx context.Context, manager WALManager, vchannel string, requi
 	if expected := funcutil.ToPhysicalChannel(vchannel); route.Name != expected {
 		return nil, viewerror.NewUnknownError("query view pchannel metadata mismatch, expected %s, got %s", expected, route.Name)
 	}
-	if (requireWriter && route.Term <= 0) || ((requireWriter || route.WALReplicaID == 0) && route.AccessMode != types.AccessModeRW) {
+	writer := requireWriter || route.WALReplicaID == 0
+	if writer && (route.Term <= 0 || route.AccessMode != types.AccessModeRW) {
 		return nil, viewerror.NewNotPrimaryError("query requires the serving writer for %s", route.Name)
 	}
 	var target wal.WAL
-	if requireWriter || (route.WALReplicaID == 0 && route.Term > 0) {
+	if writer {
 		// Legacy deployments identify the writer by term alone.
 		target, err = manager.GetAvailableWAL(route)
 	} else {
 		target, err = manager.GetAvailableRawWALByPChannel(route.Name)
-		if err == nil {
-			owner := target.Channel()
-			if owner.WALReplicaID != route.WALReplicaID || (route.WALReplicaID == 0 && owner.AccessMode != types.AccessModeRW) {
-				return nil, viewerror.NewNotPrimaryError("WAL replica changed for %s", route.Name)
-			}
+		if err == nil && target.Channel().WALReplicaID != route.WALReplicaID {
+			return nil, viewerror.NewNotPrimaryError("WAL replica changed for %s", route.Name)
 		}
 	}
 	if err != nil {

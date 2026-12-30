@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/querymvcc"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -28,7 +29,6 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
 	mu              sync.RWMutex
-	replica         *replicaBaseline
 	frontiers       map[string]QueryVChannelMVCC
 	pending         map[string]uint64
 	pendingAll      uint64
@@ -58,18 +58,14 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 	if kind != message.MessageTypeInsert && kind != message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg) {
 		return
 	}
-	global := messageutil.IsPChannelTransformBarrier(kind) && (channel == "" || msg.IsPChannelLevel())
-	if !global && (channel == "" || msg.IsPChannelLevel() || funcutil.IsControlChannel(channel)) {
-		return
-	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	if tick <= cm.through {
 		return
 	}
-	if global {
+	if messageutil.IsPChannelTransformBarrier(kind) && (channel == "" || msg.IsPChannelLevel()) {
 		cm.pendingAll = max(cm.pendingAll, tick)
-	} else {
+	} else if channel != "" && !msg.IsPChannelLevel() && !funcutil.IsControlChannel(channel) {
 		cm.pending[channel] = max(cm.pending[channel], tick)
 	}
 }
@@ -98,7 +94,7 @@ func (cm *QueryMVCCManager) Snapshot(channel string, minimum uint64) (QueryVChan
 
 // SnapshotAt returns execution frontiers equivalent to the fixed timestamp,
 // only after the complete published prefix covers it. Publication precedes
-// WAB delivery; the caller acquires its View before sampling.
+// confirmation delivery; the caller acquires its View before sampling.
 // If a frontier is below timestamp, the covered interval contains no relevant
 // events for that frontier. Otherwise timestamp excludes all later events.
 // A ready zero pair still denotes an absent channel, as with Snapshot.
@@ -133,8 +129,10 @@ func (cm *QueryMVCCManager) WaitSnapshot(ctx context.Context, channel string, mi
 	return snapshot, nil
 }
 
-// Publish consumes a complete ACK prefix after the confirmation append succeeds
-// and before WAB delivery. Execution still waits for consumer visibility.
+// Publish consumes a complete successful ACK prefix before its confirmation is
+// appended to WAL/WAB. The data is already durable; execution still waits for
+// consumer visibility. Retained ACKs may be supplied again after an append-entry
+// cancellation, so messages covered by the previous prefix are not reapplied.
 func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage, bool], through uint64, barrierChannels []string) {
 	cm.mu.Lock()
 	if messages != nil {
@@ -186,37 +184,13 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 		delete(cm.frontiers, channel)
 		return
 	}
-	if cm.replica != nil && !cm.replica.dropped[channel].IsZero() {
-		return
-	}
 	current, live := cm.frontiers[channel]
-	if !live && cm.replica == nil && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
+	if !live && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
 		return
 	}
-	if (kind == message.MessageTypeCommitTxn && insertOnly) || (kind == message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg)) {
-		kind = message.MessageTypeInsert
+	if next, changed := querymvcc.Advance(current, msg, insertOnly); changed {
+		cm.frontiers[channel] = next
 	}
-	switch kind {
-	case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot:
-		current.GrowingTimetick = tick
-		current.TransformingTimetick = tick
-	case message.MessageTypeInsert:
-		current.GrowingTimetick = max(current.GrowingTimetick, tick)
-	case message.MessageTypeDelete, message.MessageTypeUpsert, message.MessageTypeUpdate, message.MessageTypeCommitTxn:
-		current.TransformingTimetick = max(current.TransformingTimetick, tick)
-		current.GrowingTimetick = max(current.GrowingTimetick, tick)
-	default:
-		if !messageutil.AdvancesQueryTransformMVCC(msg) {
-			return
-		}
-		current.TransformingTimetick = max(current.TransformingTimetick, tick)
-	}
-	cm.frontiers[channel] = current
 }
 
-// QueryVChannelMVCC is the executable projection of one complete WAL prefix.
-// Pure growing writes leave the Transform frontier unchanged.
-type QueryVChannelMVCC struct {
-	GrowingTimetick      uint64
-	TransformingTimetick uint64
-}
+type QueryVChannelMVCC = querymvcc.Frontier

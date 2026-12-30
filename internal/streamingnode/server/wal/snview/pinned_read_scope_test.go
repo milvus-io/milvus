@@ -55,7 +55,7 @@ type mockQueryRuntime struct {
 	handleErr            error
 }
 
-func (r *mockQueryRuntime) WaitMVCCVisible(_ context.Context, growingTimetick uint64, transformingTimetick uint64) error {
+func (r *mockQueryRuntime) WaitMVCCVisibleUntil(_, _ context.Context, growingTimetick uint64, transformingTimetick uint64) error {
 	r.growingTimetick = growingTimetick
 	r.transformingTimetick = transformingTimetick
 	return r.waitErr

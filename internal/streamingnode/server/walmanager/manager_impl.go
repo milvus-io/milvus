@@ -64,6 +64,8 @@ func newManager(opener wal.Opener) *managerImpl {
 	}
 }
 
+type readReplicaProvider interface{ ReadReplica() wal.WAL }
+
 // All management operation for a wal will be serialized with order of term.
 type managerImpl struct {
 	replicas *ReplicaControl
@@ -173,7 +175,7 @@ func (m *managerImpl) GetAvailableRawWALByPChannel(pchannel string) (wal.WAL, er
 	}
 	// Forced drain can retire the writer before the handoff publishes its
 	// reader. Only raw reads can use this still-active physical replica.
-	if writer, ok := l.(interface{ ReadReplica() wal.WAL }); ok && l.Channel().WALReplicaID != 0 {
+	if writer, ok := l.(readReplicaProvider); ok && l.Channel().WALReplicaID != 0 {
 		if reader := writer.ReadReplica(); reader.IsAvailable() {
 			return reader, nil
 		}

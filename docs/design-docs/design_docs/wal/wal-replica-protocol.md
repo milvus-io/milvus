@@ -72,8 +72,9 @@ WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens wi
 Each successful subscription asks the TimeTick inspector to persist a PChannel
 `RecoveryBarrier`. Concurrent requests can share a sync with pending scoped
 barriers. If an earlier append blocks the ACK prefix, the inspector retries at
-the next periodic sync. After a successful append the writer publishes the
-query prefix before WAB delivery. Each scanner establishes the execution
+the next periodic sync. The writer publishes the complete ACK prefix to
+QueryMVCC before appending the confirmation to the WAL. Only a successful
+append permits WAB delivery and ACK removal. Each scanner establishes the execution
 baseline from ordered WAL records independently of watch delivery.
 
 With confirmed membership and a nonzero confirmed tick, the writer sends
@@ -102,9 +103,13 @@ sample change. A sample cannot advance the scanner or release metadata.
 | `BarrierMvcc` | Require coverage of the nonzero barrier B. Clip the snapshot at `min(through, B)`. |
 | `QueryPlanMvcc` | Wait for physical scanner coverage of `max(G, T)` and preserve the supplied pair. |
 
-Logical coverage selects the local `ReplicaSnapshot`. Only a scalar barrier
+Logical coverage selects the local `Buffer.QuerySnapshot`. Only a scalar barrier
 clips it. A missing baseline or expired RO budget returns `NotPrimary`.
 Shutdown interrupts the wait and caller cancellation is preserved.
+The scanner retains Drop tombstones for ten minutes. Once a tombstone is
+pruned, a RecoveryBarrier may supply a historical baseline for that channel.
+QueryView admission and retirement remain responsible for preventing new
+reads of a dropped collection.
 
 Like non-persisted RW TimeTicks, volatile confirmations bypass the WAL's
 exclusive-producer fence. During failover, an old writer that has yet to
@@ -140,7 +145,7 @@ key and the target state, then proceeds. A nonpositive value skips waiting
 for RO reports. A superseding command cancels the current wait.
 
 1. On Preparing, each replica pins its suffix and subscription, loads the durable baseline and verifies schema, ownership and catch-up. Once locally Ready, the RW waits for Ready reports before reporting Ready to Coord. Up also satisfies Ready.
-2. On Up, the RW waits for Ready before committing durable Up. It publishes and applies Up, then starts a separate wait for Up reports before reporting local Up to Coord. An RO must still prepare locally before serving.
+2. On Up, the RW waits for Ready before committing durable Up. It publishes and applies Up locally, then reports Up to Coord immediately. Phase 1 can wait for a matching Ready replica to activate. An RO must still prepare locally before serving.
 3. On Down, the RW forwards the drain target. Each participant honors its own leases and references. After local drain the RW waits for Down or Dropped reports, deletes durable Up and reports Down. Expiry permits deletion while an RO is still draining. A restarted writer receives outstanding targets from ViewSync.
 4. The RO sends the logical view key and local state in WALQueryViewReport. The RW takes WALReplicaID and writer term from the current watch and tracks each view per replica. Only reports valid for the current transition advance confirmation. A repeated Ready counts once. Once the target is Down, a late Ready cannot confirm drain. An RO accepts an asynchronous preparation result only if it still belongs to the current resource reference. [Report matching](../../../../internal/views/coord/coordview/syncer/pending_sync_query_views.go) · [Preparation checks](../../../../internal/streamingnode/server/wal/vchannel/queryresource/manager.go)
 

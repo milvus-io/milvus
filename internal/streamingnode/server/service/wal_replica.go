@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -78,6 +79,12 @@ func (s *WALReplicaService) SyncWALReplicas(stream streamingpb.StreamingNodeWALR
 	return err
 }
 
+type replicaWatchTarget interface {
+	ReplicaPublisher() *replica.Publisher
+	ReplicaTimeTick() (persisted, confirmed uint64)
+	MergeShardAccess(qviews.ShardID, uint64)
+}
+
 func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -92,11 +99,11 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	if err != nil {
 		return err
 	}
-	provider, ok := wal.Unwrap(local).(interface{ ReplicaPublisher() *replica.Publisher })
+	target, ok := wal.Unwrap(local).(replicaWatchTarget)
 	if !ok {
 		return status.NewChannelNotExist(open.Pchannel)
 	}
-	pub := provider.ReplicaPublisher()
+	pub := target.ReplicaPublisher()
 	if pub == nil {
 		return status.NewChannelNotExist(open.Pchannel)
 	}
@@ -125,7 +132,11 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 				continue
 			}
 			if access := request.GetShardAccess(); access != nil {
-				sub.ReportShardAccess(access)
+				if active, _ := sub.WatchStatus(); active {
+					for _, sample := range access.GetShardAccess() {
+						target.MergeShardAccess(qviews.ShardID{ReplicaID: sample.GetReplicaId(), VChannel: sample.GetVchannel()}, sample.GetRequestCount())
+					}
+				}
 				continue
 			}
 			report := request.GetViewReport()
@@ -160,8 +171,11 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	// Only the RPC goroutine sends. Each stream starts with its own sample.
 	var lastPersisted, lastConfirmed uint64
 	sendTimeTick := func() error {
-		persisted, confirmed, ok := pub.ReplicaTimeTick()
-		if !ok || (persisted == lastPersisted && confirmed == lastConfirmed) {
+		if active, confirmed := sub.WatchStatus(); !active || !confirmed {
+			return nil
+		}
+		persisted, confirmed := target.ReplicaTimeTick()
+		if confirmed == 0 || (persisted == lastPersisted && confirmed == lastConfirmed) {
 			return nil
 		}
 		lastPersisted, lastConfirmed = persisted, confirmed

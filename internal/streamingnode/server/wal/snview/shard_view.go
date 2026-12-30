@@ -558,9 +558,9 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	}
 	if selected != nil {
 		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
-		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true, true)
+		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, snapshotLease)
 		if mirror != nil {
-			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true, true)
+			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, snapshotLease)
 			lease.Mirror = shadow
 			release := lease.Release
 			lease.Release = func() {
@@ -573,7 +573,7 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	if recovering {
 		return nil, &planningWait{changed: s.recoveryChangedLocked(), recovering: true}, nil
 	}
-	if !opts.ReadyWaitDeadline.IsZero() {
+	if opts.WaitForReady {
 		for _, entry := range s.views {
 			if entry.sm.State() == qviews.QueryViewStateReady && !entry.leaseDisabled && (schema == nil || planningMeta(entry).GetSchemaVersion() == *schema) {
 				return nil, &planningWait{changed: s.recoveryChangedLocked()}, nil

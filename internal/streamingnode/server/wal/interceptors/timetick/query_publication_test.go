@@ -25,7 +25,7 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 		for _, scoped := range []bool{false, true} {
 			for _, stopped := range []bool{false, true} {
 				t.Run(fmt.Sprintf("persisted=%v/scoped=%v/stopped=%v", persisted, scoped, stopped), func(t *testing.T) {
-					mockey.PatchConvey("query targets follow WAL success and precede WAB delivery", t, func() {
+					mockey.PatchConvey("query targets precede WAL and WAB delivery", t, func() {
 						cm := mvcc.NewMVCCManager(100)
 						cm.ApplyRecoveryBarrier("v", 100)
 						id := walimplstest.NewTestMessageID(1)
@@ -66,8 +66,7 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 						ctx, cancel := context.WithCancel(t.Context())
 						defer cancel()
 						err := operator.sendTsMsgToWAL(ctx, 200, id, req, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-							_, published := cm.QueryMVCC().Snapshot("v", 200)
-							require.False(t, published)
+							checkPublication()
 							require.Zero(t, appended.Times(), "WAB cannot deliver the prefix before confirmation append")
 							if stopped {
 								// A terminal append failure ends the writer; backend timeouts
@@ -82,10 +81,7 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 							require.Zero(t, appended.Times())
 							require.Zero(t, operator.lastPublishedTick, "scoped requests must not complete before delivery")
 							require.Equal(t, persisted, !operator.ackDetails.Empty())
-							previous, ready := cm.QueryMVCC().Snapshot("v", 200)
-							require.False(t, ready)
-							require.EqualValues(t, 100, previous.GrowingTimetick)
-							require.EqualValues(t, 100, previous.TransformingTimetick)
+							checkPublication()
 							appended.UnPatch()
 
 							// Retry retained data without the failed scoped barrier, then go idle.
@@ -96,12 +92,8 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 							require.NoError(t, operator.sendTsMsgToWAL(t.Context(), 220, id, syncRequest{persist: false}, appendOK))
 							got, ready := cm.QueryMVCC().Snapshot("v", 220)
 							require.True(t, ready)
-							require.EqualValues(t, 100, got.GrowingTimetick)
-							if persisted {
-								require.EqualValues(t, 150, got.TransformingTimetick)
-							} else {
-								require.EqualValues(t, 100, got.TransformingTimetick)
-							}
+							require.Equal(t, expected, got)
+							require.True(t, operator.ackDetails.Empty())
 						} else {
 							require.NoError(t, err)
 							require.Equal(t, 1, appended.Times())

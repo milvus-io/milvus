@@ -5,31 +5,40 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func (r *Runtime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformTimetick uint64) error {
+	return r.WaitMVCCVisibleUntil(ctx, ctx, growingTimetick, transformTimetick)
+}
+
+// WaitMVCCVisibleUntil limits blocking to waitCtx while ctx owns the read.
+func (r *Runtime) WaitMVCCVisibleUntil(ctx, waitCtx context.Context, growingTimetick, transformTimetick uint64) error {
 	if r == nil {
 		return merr.WrapErrServiceInternalMsg("growing runtime is nil")
 	}
-	err := ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := r.growingWatermark.Wait(waitCtx, growingTimetick)
 	if err == nil {
-		_, err = r.growingWatermark.Wait(ctx, growingTimetick)
+		_, err = r.transformWatermark.Wait(waitCtx, transformTimetick)
 	}
-	if err == nil {
-		_, err = r.transformWatermark.Wait(ctx, transformTimetick)
+	if callerErr := ctx.Err(); callerErr != nil {
+		return callerErr
 	}
-	if err == nil {
-		err = ctx.Err()
+	// A satisfied watermark can outlive its notifier. Never serve a closed runtime.
+	if closed := r.growingWatermark.Err(); closed != nil {
+		return closed
 	}
-	// A zero budget or a deadline racing either notification still permits
-	// an immediately visible RO read. Caller cancellation and runtime close win.
-	if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(ctx) && r.growingWatermark.Current() >= growingTimetick && r.transformWatermark.Current() >= transformTimetick {
-		return nil
+	if closed := r.transformWatermark.Err(); closed != nil {
+		return closed
 	}
-	return err
+	if err != nil && (!errors.Is(err, context.DeadlineExceeded) || r.growingWatermark.Current() < growingTimetick || r.transformWatermark.Current() < transformTimetick) {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (r *Runtime) MayHaveVisibleGrowingSegments(dataVersion qviews.DataVersion, growingTimetick uint64, transformTimetick uint64, partitionIDs []int64) bool {

@@ -422,7 +422,7 @@ func TestReplicaHandoffIgnoresSubscriptionBarriers(t *testing.T) {
 	next := observe(40)
 	_, _, ok = c.TakeTransactions(next)
 	require.False(t, ok)
-	pair, ok := b.QueryMVCC().ReplicaSnapshot("v", 0)
+	pair, ok := b.QuerySnapshot("v", 0)
 	require.True(t, ok)
 	require.EqualValues(t, 40, pair.TransformingTimetick)
 }

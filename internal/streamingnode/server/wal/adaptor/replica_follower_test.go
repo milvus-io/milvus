@@ -652,9 +652,9 @@ func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
 	before := w.param.MVCCManager.GetConfirmedTimeTick()
 	inspector.TriggerRecoveryBarrier(channel)
 	require.Eventually(t, func() bool {
-		pair, ok := reader.queryMVCC.ReplicaSnapshot("historical", 0)
+		pair, ok := reader.replicaBuffer.QuerySnapshot("historical", 0)
 		return ok && pair.GrowingTimetick > before && pair.TransformingTimetick == pair.GrowingTimetick &&
-			reader.Through() >= pair.GrowingTimetick && w.param.MVCCManager.GetConfirmedTimeTick() >= pair.GrowingTimetick
+			reader.replicaBuffer.Through() >= pair.GrowingTimetick && w.param.MVCCManager.GetConfirmedTimeTick() >= pair.GrowingTimetick
 	}, 5*time.Second, time.Millisecond)
 
 	var lastDrop uint64
@@ -675,7 +675,7 @@ func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
 		return floor >= lastDrop
 	}, 20*time.Second, 10*time.Millisecond)
 	for id := int64(1); id <= 4; id++ {
-		_, ok := reader.queryMVCC.ReplicaSnapshot(channel.Name+"_"+strconv.FormatInt(id, 10)+"v0", 0)
+		_, ok := reader.replicaBuffer.QuerySnapshot(channel.Name+"_"+strconv.FormatInt(id, 10)+"v0", 0)
 		require.False(t, ok)
 	}
 }

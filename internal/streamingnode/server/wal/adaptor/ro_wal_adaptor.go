@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -32,14 +31,10 @@ import (
 var _ wal.WAL = (*roWALAdaptorImpl)(nil)
 
 type roWALAdaptorImpl struct {
-	readQueries           *vchannel.ReplicaQueries
-	readViews             *snview.SNQueryViewHandler
-	follower              *replicaFollower
-	writerTimeTickMu      sync.Mutex
-	writerTimeTickTerm    int64
-	writerPersisted       uint64
-	writerConfirmed       uint64
-	writerTimeTickChanged chan struct{}
+	readQueries *vchannel.ReplicaQueries
+	readViews   *snview.SNQueryViewHandler
+	follower    *replicaFollower
+	writerClock replica.WriterClock
 
 	followMu          sync.Mutex
 	stopFollow        context.CancelFunc
@@ -49,7 +44,6 @@ type roWALAdaptorImpl struct {
 	writerPersistence *replica.PersistenceAdmission
 	replicaPublisher  *replica.Publisher
 	replicaBuffer     *replica.Buffer
-	queryMVCC         *mvcc.QueryMVCCManager
 	replicaScanner    *scannerAdaptorImpl
 	replicaReaderDone chan struct{}
 	*rate.WALRateLimitComponent
@@ -277,11 +271,13 @@ func (w *roWALAdaptorImpl) startFollowing() {
 		// before the next snapshot, including reconnects within the same term.
 		var nextFeedback time.Time
 		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), manager.ReplicaWatchHandler{
-			TimeTick:     w.observeWriterTimeTick,
-			Disconnected: w.clearWriterTimeTick,
+			TimeTick: func(term int64, msg *streamingpb.WALReplicaTimeTick) {
+				w.writerClock.Observe(term, msg.PersistedTimeTick, msg.ConfirmedTimeTick)
+			},
+			Disconnected: w.writerClock.Reset,
 			Apply: func(ctx context.Context, term int64, state *streamingpb.WALReplicaState, snapshot bool) error {
 				if snapshot {
-					w.clearWriterTimeTick(term)
+					w.writerClock.Reset(term)
 					nextFeedback = time.Now()
 				}
 				if cp := state.Checkpoint; cp != nil {
@@ -322,36 +318,6 @@ func (w *roWALAdaptorImpl) nextReplicaRequest(ctx context.Context, nextFeedback 
 		}
 	}
 	return nil, ctx.Err()
-}
-
-func (w *roWALAdaptorImpl) observeWriterTimeTick(term int64, msg *streamingpb.WALReplicaTimeTick) {
-	w.writerTimeTickMu.Lock()
-	defer w.writerTimeTickMu.Unlock()
-	if term < w.writerTimeTickTerm {
-		return
-	}
-	persisted, confirmed := msg.PersistedTimeTick, msg.ConfirmedTimeTick
-	if term == w.writerTimeTickTerm {
-		persisted = max(persisted, w.writerPersisted)
-		confirmed = max(confirmed, w.writerConfirmed)
-	}
-	w.setWriterTimeTickLocked(term, persisted, confirmed)
-}
-
-func (w *roWALAdaptorImpl) clearWriterTimeTick(term int64) {
-	w.writerTimeTickMu.Lock()
-	defer w.writerTimeTickMu.Unlock()
-	if term >= w.writerTimeTickTerm {
-		w.setWriterTimeTickLocked(term, 0, 0)
-	}
-}
-
-func (w *roWALAdaptorImpl) setWriterTimeTickLocked(term int64, persisted, confirmed uint64) {
-	w.writerTimeTickTerm, w.writerPersisted, w.writerConfirmed = term, persisted, confirmed
-	if w.writerTimeTickChanged != nil {
-		close(w.writerTimeTickChanged)
-	}
-	w.writerTimeTickChanged = make(chan struct{})
 }
 
 func (w *roWALAdaptorImpl) stopFollowing() {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -385,4 +386,21 @@ func TestUpdatePublishesTransformAtCommittedPrefix(t *testing.T) {
 	actual, ready := cm.Snapshot("v", 20)
 	require.True(t, ready)
 	require.Equal(t, QueryVChannelMVCC{20, 20}, actual)
+}
+
+func TestWriterAndReplicaQueryFrontiers(t *testing.T) {
+	writer := NewQueryMVCCManager(0)
+	reader := replica.NewBuffer(0)
+	defer reader.Close()
+	for i, kind := range []message.MessageType{message.MessageTypeCreateCollection, message.MessageTypeInsert, message.MessageTypeDelete, message.MessageTypeUpsert, message.MessageTypeUpdate, message.MessageTypeFlush, message.MessageTypeTimeTick, message.MessageTypeDropCollection, message.MessageTypeRestoreSnapshot} {
+		tick := uint64(i + 1)
+		batch := []message.ImmutableMessage{createQueryTestMessage(t, tick, "v", kind, false, true).IntoImmutableMessage(nil)}
+		writer.Publish(queryMVCCMessages(batch), tick, nil)
+		reader.Observe(batch, tick)
+		want, ready := writer.Snapshot("v", tick)
+		require.True(t, ready)
+		got, live := reader.QuerySnapshot("v", 0)
+		require.Equal(t, kind != message.MessageTypeDropCollection, live)
+		require.Equal(t, want, got, "after %v", kind)
+	}
 }

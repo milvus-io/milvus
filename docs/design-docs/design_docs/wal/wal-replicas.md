@@ -86,8 +86,8 @@ The RW matches reports by active watch, ShardID and QueryViewVersion.
 acknowledgements. A nonpositive value skips these waits. After local
 preparation the RW waits for Ready before reporting Ready to Coord.
 When Coord requests Up, it waits for Ready before persisting Up, then
-publishes and applies Up. It waits for Up reports before reporting local
-Up to Coord. For Down the RW distributes the drain request, drains locally
+publishes and applies Up locally and immediately reports Up to Coord.
+For Down the RW distributes the drain request, drains locally
 and waits for Down before deleting durable Up. A lagging or disconnected
 RO can delay each step only until its deadline. Local leases, call
 references and resource preparation still apply on every replica.

@@ -161,26 +161,48 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}()
 
-	planner := queryPlanner{readyWaitDeadline: readyWaitDeadline, views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
+	planner := queryPlanner{views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
 	if w.readSide != nil {
 		planner.resources = w.readSide.readQueries
 	} else if w.viewResourceManager != nil {
 		planner.resources = w.viewResourceManager
 	}
-	return planner.plan(ctx, req)
+	readyCtx, cancel := context.WithDeadlineCause(ctx, readyWaitDeadline, errLocalReadWaitTimeout)
+	defer cancel()
+	response, err = planner.plan(ctx, readyCtx, ctx, req)
+	if err == errLocalReadWaitTimeout {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, viewerror.NewViewNotFound("query view is not ready")
+	}
+	return response, err
+}
+
+var errLocalReadWaitTimeout = errors.New("local query readiness deadline expired")
+
+// Mark only the bounded waits. Later optimizer or partition errors retain their own identity.
+func readWaitError(ctx, waitCtx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) && context.Cause(waitCtx) == errLocalReadWaitTimeout {
+		return errLocalReadWaitTimeout
+	}
+	return err
+}
+
+type queryReadRuntimeProvider interface {
+	GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
 }
 
 type queryPlanner struct {
-	readyWaitDeadline time.Time
-	roWaitDeadline    time.Time
-	views             *snview.SNQueryViewHandler
-	resolve           func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
-	resources         interface {
-		GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
-	}
+	views     *snview.SNQueryViewHandler
+	resolve   func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources queryReadRuntimeProvider
 }
 
-func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+func (p queryPlanner) plan(ctx, readyCtx, progressCtx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
 	if req == nil || req.GetShardId() == nil {
 		return nil, viewerror.NewUnknownError("query plan request misses shard id")
 	}
@@ -199,10 +221,9 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest)
 	}
 	leaseTimer := planLease.Begin()
 	opts := snview.PlanningOptions{
-		ReadyWaitDeadline:    p.readyWaitDeadline,
-		RecoveryWaitDeadline: p.roWaitDeadline,
-		BypassHandoff:        req.GetBypassHandoff() || requestIgnoresGrowing(req),
-		PrimaryOnly:          req.GetPrimaryOnly(),
+		WaitForReady:  true,
+		BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
+		PrimaryOnly:   req.GetPrimaryOnly(),
 	}
 	schema := &schemaVersion
 	if req.GetStatisticsRequest() != nil {
@@ -211,10 +232,10 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest)
 		schema = nil
 		opts.BypassHandoff = true
 	}
-	lease, err := views.AcquireUpViewForPlanning(ctx, shardID, schema, opts)
+	lease, err := views.AcquireUpViewForPlanning(ctx, readyCtx, progressCtx, shardID, schema, opts)
 	leaseTimer.End(err)
 	if err != nil {
-		return nil, err
+		return nil, readWaitError(ctx, readyCtx, err)
 	}
 	defer lease.Release()
 	if req.GetStatisticsRequest() == nil && schemaVersion != lease.Meta.GetSchemaVersion() {
@@ -238,13 +259,13 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest)
 	}
 
 	var skipSearch bool // Per-View pruning can also leave an empty topology. Only an optimizer skip applies to both Views.
-	primary, err := p.buildPlannedQueryForLease(ctx, req, lease, viewShardID, mvcc, nil, &skipSearch)
+	primary, err := p.buildPlannedQueryForLease(ctx, progressCtx, req, lease, viewShardID, mvcc, nil, &skipSearch)
 	if err != nil {
 		return nil, err
 	}
 	response = &viewpb.GetQueryPlanResponse{Primary: primary}
 	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
-		target, err := p.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+		target, err := p.buildPlannedQueryForLease(ctx, progressCtx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
 		// Only a failure local to the mirror may fall back to the source.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -270,7 +291,7 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest)
 	return response, nil
 }
 
-func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
+func (p queryPlanner) buildPlannedQueryForLease(ctx, progressCtx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
 	var err error
 	var readRuntime *queryresource.ReadRuntime
 	key := qviews.QueryViewKey{ShardID: viewShardID, QueryViewVersion: lease.Version}
@@ -283,22 +304,8 @@ func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, req *viewpb
 	runtime := readRuntime.QueryRuntime
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
-	waitCtx := ctx
-	if !p.roWaitDeadline.IsZero() {
-		var cancel context.CancelFunc
-		waitCtx, cancel = snview.WithROWaitDeadline(ctx, p.roWaitDeadline)
-		defer cancel()
-	}
-	if err := runtime.WaitMVCCVisible(waitCtx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
-		if !p.roWaitDeadline.IsZero() {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(waitCtx) {
-				return nil, viewerror.NewNotPrimaryError("query replica MVCC is not visible for %s", viewShardID.String())
-			}
-		}
-		return nil, err
+	if err := runtime.WaitMVCCVisibleUntil(ctx, progressCtx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+		return nil, readWaitError(ctx, progressCtx, err)
 	}
 	plan := &viewpb.QueryPlan{
 		Version: lease.Version.IntoProto(),

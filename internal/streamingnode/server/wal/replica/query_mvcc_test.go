@@ -1,6 +1,7 @@
-package mvcc
+package replica
 
 import (
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,15 +13,15 @@ import (
 )
 
 func TestReplicaQueryMVCCBaseline(t *testing.T) {
-	cm := NewReplicaQueryMVCCManager(100)
+	cm := NewBuffer(100)
 	observe := func(tick uint64, vc string, kind message.MessageType) {
-		cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, tick, vc, kind, false, true).IntoImmutableMessage(nil)}, tick)
+		cm.Observe([]message.ImmutableMessage{typedRecord(tick, vc, kind)}, tick)
 	}
 	check := func(growing, transform uint64) {
-		actual, ok := cm.ReplicaSnapshot("v", 0)
+		actual, ok := cm.QuerySnapshot("v", 0)
 		require.Equal(t, growing > 0, ok)
-		require.Equal(t, growing, actual.GetGrowingTimetick())
-		require.Equal(t, transform, actual.GetTransformingTimetick())
+		require.Equal(t, growing, actual.GrowingTimetick)
+		require.Equal(t, transform, actual.TransformingTimetick)
 	}
 	observe(90, "v", message.MessageTypeCreateCollection)
 	observe(110, "v", message.MessageTypeInsert)
@@ -33,10 +34,11 @@ func TestReplicaQueryMVCCBaseline(t *testing.T) {
 	check(115, 115)
 	observe(120, "v", message.MessageTypeFlush)
 	check(115, 120)
-	observe(122, "v", message.MessageTypeUpsert)
+	mixed := message.NewUpsertMessageBuilderV2().WithVChannel("v").WithHeader(&message.UpsertMessageHeader{DeleteRows: 1}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(122)
+	cm.Observe([]message.ImmutableMessage{mixed.IntoImmutableMessage(nil)}, 122)
 	check(122, 122)
 	upsert := message.NewUpsertMessageBuilderV2().WithVChannel("v").WithHeader(&message.UpsertMessageHeader{}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(125)
-	cm.ObserveReplica([]message.ImmutableMessage{upsert.IntoImmutableMessage(nil)}, 125)
+	cm.Observe([]message.ImmutableMessage{upsert.IntoImmutableMessage(nil)}, 125)
 	check(125, 122)
 	observe(130, "", message.MessageTypeTimeTick)
 	check(125, 122)
@@ -49,67 +51,73 @@ func TestReplicaQueryMVCCBaseline(t *testing.T) {
 	observe(192, "v", message.MessageTypeCreateCollection)
 	check(192, 192)
 	barrier := message.NewMVCCBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v"}}).WithBody(&message.MVCCBarrierMessageBody{}).MustBuildMutable().WithTimeTick(200)
-	cm.ObserveReplica([]message.ImmutableMessage{barrier.IntoImmutableMessage(nil)}, 200)
+	cm.Observe([]message.ImmutableMessage{barrier.IntoImmutableMessage(nil)}, 200)
 	check(200, 200)
 	observe(220, "", message.MessageTypeRecoveryBarrier)
 	check(220, 220)
-	pair, ok := cm.ReplicaSnapshot("historical", 0)
+	pair, ok := cm.QuerySnapshot("historical", 0)
 	require.True(t, ok)
 	require.EqualValues(t, 220, pair.GrowingTimetick)
 	observe(221, "v", message.MessageTypeInsert)
 	check(221, 220)
-	pair, ok = cm.ReplicaSnapshot("v", 215)
+	pair, ok = cm.QuerySnapshot("v", 215)
 	require.True(t, ok)
 	require.EqualValues(t, 215, pair.GrowingTimetick)
 	require.EqualValues(t, 215, pair.TransformingTimetick)
 	observe(225, "v", message.MessageTypeDropCollection)
-	require.False(t, cm.replica.dropped["v"].IsZero())
+	require.False(t, cm.queryMVCC.dropped["v"].IsZero())
 	observe(240, "", message.MessageTypeRecoveryBarrier)
 	check(0, 0)
 }
 
 func TestReplicaDroppedRetentionPruning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cm := NewReplicaQueryMVCCManager(1)
+		cm := NewBuffer(1)
 		observe := func(tick uint64, vc string, kind message.MessageType) {
-			cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, tick, vc, kind, false, true).IntoImmutableMessage(nil)}, tick)
+			cm.Observe([]message.ImmutableMessage{typedRecord(tick, vc, kind)}, tick)
 		}
+		observe(5, "", message.MessageTypeRecoveryBarrier)
 		observe(10, "old", message.MessageTypeDropCollection)
-		require.Contains(t, cm.replica.dropped, "old")
+		require.Contains(t, cm.queryMVCC.dropped, "old")
 
 		time.Sleep(replicaDroppedRetention - time.Minute)
 		observe(20, "fresh", message.MessageTypeDropCollection)
-		require.Contains(t, cm.replica.dropped, "old")
-		require.Contains(t, cm.replica.dropped, "fresh")
+		require.Contains(t, cm.queryMVCC.dropped, "old")
+		require.Contains(t, cm.queryMVCC.dropped, "fresh")
 
-		time.Sleep(time.Minute)
+		time.Sleep(time.Minute + time.Second)
 		observe(30, "", message.MessageTypeTimeTick)
-		require.NotContains(t, cm.replica.dropped, "old")
-		require.Contains(t, cm.replica.dropped, "fresh")
+		require.NotContains(t, cm.queryMVCC.dropped, "old")
+		pair, ok := cm.QuerySnapshot("old", 0)
+		require.True(t, ok, "a pruned tombstone is indistinguishable from a historical channel")
+		require.EqualValues(t, 5, pair.GrowingTimetick)
+		_, ok = cm.QuerySnapshot("fresh", 0)
+		require.False(t, ok)
+		require.Contains(t, cm.queryMVCC.dropped, "fresh")
 	})
 }
 
 func TestReplicaQueryMVCCTransactions(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
-		cm := NewReplicaQueryMVCCManager(1)
-		cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, 40, "", message.MessageTypeRecoveryBarrier, false, true).IntoImmutableMessage(nil)}, 40)
+		cm := NewBuffer(1)
+		cm.Observe([]message.ImmutableMessage{typedRecord(40, "", message.MessageTypeRecoveryBarrier)}, 40)
 		txnCtx := message.TxnContext{TxnID: 1, Keepalive: time.Second}
 		freeze := func(m message.MutableMessage, tick uint64) message.ImmutableMessage {
 			return m.WithTxnContext(txnCtx).WithTimeTick(tick).WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
 		}
 		begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("v").WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable()
 		builder := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(freeze(begin, 60)))
-		builder.Add(freeze(createQueryTestMessage(t, 61, "v", message.MessageTypeInsert, false, true), 61))
+		builder.Add(freeze(message.NewMutableMessageBeforeAppend(nil, map[string]string{"_vc": "v", "_t": strconv.Itoa(int(message.MessageTypeInsert))}), 61))
 		transform := uint64(40)
 		if mixed {
-			builder.Add(freeze(createQueryTestMessage(t, 62, "v", message.MessageTypeDelete, false, true), 62))
+			builder.Add(freeze(message.NewMutableMessageBeforeAppend(nil, map[string]string{"_vc": "v", "_t": strconv.Itoa(int(message.MessageTypeDelete))}), 62))
 			transform = 70
 		}
 		commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("v").WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable()
 		txn, err := builder.Build(message.MustAsImmutableCommitTxnMessageV2(freeze(commit, 70)))
 		require.NoError(t, err)
-		cm.ObserveReplica([]message.ImmutableMessage{txn}, 80)
-		pair, ok := cm.ReplicaSnapshot("v", 0)
+		cm.Observe([]message.ImmutableMessage{txn}, 80)
+		pair, ok := cm.QuerySnapshot("v", 0)
 		require.True(t, ok)
 		require.EqualValues(t, 70, pair.GrowingTimetick)
 		require.Equal(t, transform, pair.TransformingTimetick)
@@ -117,25 +125,25 @@ func TestReplicaQueryMVCCTransactions(t *testing.T) {
 }
 
 func TestReplicaMembershipAndControlFiltering(t *testing.T) {
-	cm := NewReplicaQueryMVCCManager(1)
+	cm := NewBuffer(1)
 	observe := func(tick uint64, vc string, kind message.MessageType) {
-		cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, tick, vc, kind, false, true).IntoImmutableMessage(nil)}, tick)
+		cm.Observe([]message.ImmutableMessage{typedRecord(tick, vc, kind)}, tick)
 	}
 	observe(2, "p_vcchan", message.MessageTypeCreateCollection)
-	require.Empty(t, cm.replica.created)
+	require.Empty(t, cm.queryMVCC.created)
 	observe(3, "p_vcchan", message.MessageTypeDropCollection)
-	require.Empty(t, cm.replica.dropped)
+	require.Empty(t, cm.queryMVCC.dropped)
 	observe(4, "dead", message.MessageTypeDropCollection)
 	observe(5, "dead", message.MessageTypeInsert)
 	barrier := message.NewMVCCBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"dead", "p_vcchan"}}).WithBody(&message.MVCCBarrierMessageBody{}).MustBuildMutable().WithTimeTick(6)
-	cm.ObserveReplica([]message.ImmutableMessage{barrier.IntoImmutableMessage(nil)}, 6)
-	require.Empty(t, cm.frontiers)
+	cm.Observe([]message.ImmutableMessage{barrier.IntoImmutableMessage(nil)}, 6)
+	require.Empty(t, cm.queryMVCC.frontiers)
 	observe(7, "historical", message.MessageTypeInsert)
 	observe(8, "old", message.MessageTypeCreateCollection)
 	observe(9, "new", message.MessageTypeRestoreSnapshot)
-	require.Len(t, cm.frontiers, 3)
-	require.Equal(t, map[string]uint64{"old": 8, "new": 9}, cm.replica.created)
-	pair, ok := cm.ReplicaSnapshot("new", 0)
+	require.Len(t, cm.queryMVCC.frontiers, 3)
+	require.Equal(t, map[string]uint64{"old": 8, "new": 9}, cm.queryMVCC.created)
+	pair, ok := cm.QuerySnapshot("new", 0)
 	require.True(t, ok)
 	require.EqualValues(t, 9, pair.GrowingTimetick)
 }

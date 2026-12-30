@@ -40,7 +40,9 @@ type gcWriterWAL struct {
 	publisher *replica.Publisher
 }
 
-func (w *gcWriterWAL) ReplicaPublisher() *replica.Publisher { return w.publisher }
+func (w *gcWriterWAL) ReplicaTimeTick() (uint64, uint64)       { return 0, 0 }
+func (w *gcWriterWAL) MergeShardAccess(qviews.ShardID, uint64) { panic("unexpected shard access") }
+func (w *gcWriterWAL) ReplicaPublisher() *replica.Publisher    { return w.publisher }
 
 func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -205,7 +207,8 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 		persisted.Store(123)
 		confirmed.Store(125)
 		var accesses uint64
-		p.SetReplicaHooks(func() (uint64, uint64) { return persisted.Load(), confirmed.Load() }, func(_ qviews.ShardID, n uint64) { accesses += n })
+		defer mockey.Mock((*gcWriterWAL).ReplicaTimeTick).To(func() (uint64, uint64) { p.CleanupFloor(0); return persisted.Load(), confirmed.Load() }).Build().UnPatch()
+		defer mockey.Mock((*gcWriterWAL).MergeShardAccess).To(func(_ qviews.ShardID, n uint64) { p.CleanupFloor(0); accesses += n }).Build().UnPatch()
 		defer mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build().UnPatch()
 		var triggers []types.PChannelInfo
 		defer mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "TriggerRecoveryBarrier")).To(func(ch types.PChannelInfo) {

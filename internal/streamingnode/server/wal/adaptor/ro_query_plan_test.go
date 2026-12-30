@@ -15,6 +15,8 @@ import (
 	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
@@ -45,7 +47,7 @@ func newQueryReader(t *testing.T, through uint64) *roWALAdaptorImpl {
 	buf := replica.NewBuffer(through)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	return &roWALAdaptorImpl{roWALImpls: impl, lifetime: typeutil.NewLifetime(), availableCtx: ctx, availableCancel: cancel, replicaBuffer: buf, queryMVCC: buf.QueryMVCC(), readViews: &snview.SNQueryViewHandler{}, readQueries: &vchannel.ReplicaQueries{}}
+	return &roWALAdaptorImpl{roWALImpls: impl, lifetime: typeutil.NewLifetime(), availableCtx: ctx, availableCancel: cancel, replicaBuffer: buf, readViews: &snview.SNQueryViewHandler{}, readQueries: &vchannel.ReplicaQueries{}}
 }
 
 type replicaStreamManager struct{ wal.TransformLogStreamManager }
@@ -98,26 +100,30 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 	manager.ObserveMessage(ctx, last)
 	manager.ObserveMessage(ctx, barrier)
 	ro.replicaBuffer.Observe([]message.ImmutableMessage{last, barrier}, 150)
-	pair, ok := ro.queryMVCC.ReplicaSnapshot(replicaVC, 0)
+	pair, ok := ro.replicaBuffer.QuerySnapshot(replicaVC, 0)
 	require.True(t, ok)
 	require.EqualValues(t, 150, pair.TransformingTimetick)
 	require.NoError(t, guard.WaitTransformVisible(ctx, pair.TransformingTimetick))
 }
 
 func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string, deadline time.Time) (*viewpb.QueryPlanMVCC, error) {
-	target, barrier, err := w.parseQueryPlanMVCC(req)
+	q := roQuery{w}
+	target, barrier, err := q.parseQueryPlanMVCC(req)
 	if err != nil {
 		return nil, err
 	}
-	return w.resolveReplicaMVCC(ctx, req, vc, target, barrier, deadline)
+	waitCtx, cancel := context.WithDeadlineCause(ctx, deadline, errLocalReadWaitTimeout)
+	defer cancel()
+	pair, err := q.resolve(ctx, waitCtx, req, vc, target, barrier)
+	return pair, q.mapError(ctx, err, false)
 }
 
 func TestROQueryPlanIdleBounded(t *testing.T) {
 	ctx := t.Context()
 	reader := newQueryReader(t, 90)
 	reader.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 100, "", message.MessageTypeRecoveryBarrier, true)}, 100)
-	reader.observeWriterTimeTick(1, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 100, ConfirmedTimeTick: 400})
-	defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ *int32, _ snview.PlanningOptions) (*snview.QueryViewLease, error) {
+	reader.writerClock.Observe(1, 100, 400)
+	defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _, _, _ context.Context, id qviews.ShardID, _ *int32, _ snview.PlanningOptions) (*snview.QueryViewLease, error) {
 		view := newQueryShutdownTestView(id.VChannel, id.ReplicaID, viewpb.QueryViewState_QueryViewStateUp)
 		return &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}, Renew: func() {}}, nil
 	}).Build().UnPatch()
@@ -125,7 +131,7 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 	defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 	defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
 	defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{1}, nil).Build().UnPatch()
-	wait := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, _ context.Context, g, tr uint64) error {
+	wait := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _, _ context.Context, g, tr uint64) error {
 		require.EqualValues(t, 100, g)
 		require.EqualValues(t, 100, tr)
 		return nil
@@ -144,16 +150,12 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 		require.EqualValues(t, 100, resp.Primary.Plan.Mvcc.TransformingTimetick)
 	}
 	check()
-	reader.clearWriterTimeTick(1)
+	reader.writerClock.Reset(1)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
-	writer := &snview.SNQueryViewHandler{}
-	pub := replica.NewPublisher(nil)
-	defer pub.Close()
-	pub.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-	pub.SetReplicaHooks(nil, writer.MergeShardAccess)
-	sub, _, err := pub.Subscribe(2)
-	require.NoError(t, err)
-	defer sub.Close()
+	writer := &walAdaptorImpl{readSide: newQueryReader(t, 100), param: &interceptors.InterceptorBuildParam{MVCCManager: mvcc.NewMVCCManager(100)}}
+	persisted, confirmed := writer.ReplicaTimeTick()
+	require.EqualValues(t, 100, persisted)
+	require.EqualValues(t, 100, confirmed)
 	var previous int64
 	for round := range 2 {
 		for _, vc := range []string{"p_2v0", replicaVC, "p_2v0"} {
@@ -163,8 +165,10 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 		next := time.Now()
 		request, err := reader.nextReplicaRequest(ctx, &next)
 		require.NoError(t, err)
-		sub.ReportShardAccess(request.GetShardAccess())
-		window := writer.TakeViewFeedback()
+		for _, sample := range request.GetShardAccess().GetShardAccess() {
+			writer.MergeShardAccess(qviews.ShardID{ReplicaID: sample.ReplicaId, VChannel: sample.Vchannel}, sample.RequestCount)
+		}
+		window := writer.readSide.readViews.TakeViewFeedback()
 		require.Len(t, window.Shards, 2)
 		for id, access := range window.Shards {
 			require.EqualValues(t, 1, id.ReplicaID)
@@ -180,7 +184,7 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 	}
 	require.Equal(t, 8, wait.Times())
 	require.Empty(t, reader.readViews.TakeViewFeedback().Shards)
-	require.EqualValues(t, 100, reader.Through())
+	require.EqualValues(t, 100, reader.replicaBuffer.Through())
 }
 
 func TestROQueryPlanBoundedReadiness(t *testing.T) {
@@ -204,13 +208,13 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		check(true)
 		time.Sleep(time.Millisecond)
 		check(false)
-		w.observeWriterTimeTick(1, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: through, ConfirmedTimeTick: tsoutil.ComposeTSByTime(time.Now())})
+		w.writerClock.Observe(1, through, tsoutil.ComposeTSByTime(time.Now()))
 		check(true)
 		grace.SwapTempValue("0")
 		check(false)
 		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: through + 1}}
 		check(true)
-		w.clearWriterTimeTick(1)
+		w.writerClock.Reset(1)
 		check(false)
 		req.GetLegacySearchRequest().GuaranteeTimestamp = through
 		check(true)
@@ -307,10 +311,10 @@ func TestROQueryPlanWaitThrough(t *testing.T) {
 				req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 120}
 			}
 			entered := make(chan uint64, 1)
-			var original func(*roWALAdaptorImpl, context.Context, context.Context, uint64) error
-			defer mockey.Mock((*roWALAdaptorImpl).waitLogicalCovered).Origin(&original).To(func(r *roWALAdaptorImpl, ctx, waitCtx context.Context, target uint64) error {
+			var original func(*replica.WriterClock, context.Context, context.Context, *replica.Buffer, uint64) error
+			defer mockey.Mock((*replica.WriterClock).WaitCovered).Origin(&original).To(func(r *replica.WriterClock, ctx, waitCtx context.Context, b *replica.Buffer, target uint64) error {
 				entered <- target
-				return original(r, ctx, waitCtx, target)
+				return original(r, ctx, waitCtx, b, target)
 			}).Build().UnPatch()
 			view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
 			lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}}
@@ -384,7 +388,7 @@ func TestROQueryPlanReadinessBudget(t *testing.T) {
 					w.replicaBuffer.Observe(nil, 120)
 					runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 					defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
-					defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, ctx context.Context, _, _ uint64) error {
+					defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _, ctx context.Context, _, _ uint64) error {
 						<-ctx.Done()
 						return ctx.Err()
 					}).Build().UnPatch()
@@ -425,7 +429,7 @@ func TestROQueryScopeSurvivesWriterSeal(t *testing.T) {
 	writer := &walAdaptorImpl{readSide: reader, writerCtx: writerCtx, cancelWriter: cancel, roWALAdaptorImpl: newQueryReader(t, 100)}
 	writer.replicaPublisher = replica.NewPublisher(nil)
 	releases := 0
-	defer mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(h *snview.SNQueryViewHandler, _ context.Context, _ viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	defer mockey.Mock((*snview.SNQueryViewHandler).OpenScopeWithWaitContext).To(func(h *snview.SNQueryViewHandler, _, _ context.Context, _ viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 		require.Same(t, reader.readViews, h)
 		return &viewquery.OpenedReadScope{Release: func() { releases++ }, Pin: func(ctx context.Context, _ *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
 			return nil, ctx.Err()
@@ -474,6 +478,11 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	reader.readQueries = vchannel.NewReplicaQueries(reader.availableCtx, "p", reader.replicaBuffer, 100)
 	defer reader.readQueries.Close()
 	reader.follower = newFollower("p", reader.readViews, nil)
+	covered := func() bool {
+		wait, cancel := context.WithTimeout(t.Context(), 0)
+		defer cancel()
+		return reader.writerClock.WaitCovered(t.Context(), wait, reader.replicaBuffer, 120) == nil
+	}
 	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, handler clientmanager.ReplicaWatchHandler) {
 		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 100}}
 		// An idle reader sends its floor without waiting for a writer sample.
@@ -490,11 +499,11 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if reader.writerConfirmed != 0 || reader.writerPersisted != 0 {
+			if covered() {
 				t.Error("snapshot retained a stale sample")
 			}
 			handler.TimeTick(term, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 100, ConfirmedTimeTick: 120})
-			if reader.writerConfirmed != 120 {
+			if !covered() {
 				t.Error("missing writer sample")
 			}
 		}
@@ -508,17 +517,16 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	reader.startFollowing()
 	<-reader.followDone
 	reader.stopFollowing()
-	require.Zero(t, reader.writerConfirmed)
-	require.Zero(t, reader.writerPersisted)
-	_, ok := reader.queryMVCC.ReplicaSnapshot(replicaVC, 0)
+	require.False(t, covered())
+	_, ok := reader.replicaBuffer.QuerySnapshot(replicaVC, 0)
 	require.False(t, ok)
-	require.EqualValues(t, 100, reader.Through())
+	require.EqualValues(t, 100, reader.replicaBuffer.Through())
 	barrier := message.NewRecoveryBarrierMessageBuilderV2().
 		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
 		WithAllVChannel().MustBuildMutable().WithTimeTick(250).IntoImmutableMessage(walimplstest.NewTestMessageID(250))
 	reader.replicaBuffer.Observe([]message.ImmutableMessage{barrier}, 250)
-	require.EqualValues(t, 250, reader.Through())
-	pair, ok := reader.queryMVCC.ReplicaSnapshot(replicaVC, 280)
+	require.EqualValues(t, 250, reader.replicaBuffer.Through())
+	pair, ok := reader.replicaBuffer.QuerySnapshot(replicaVC, 280)
 	require.True(t, ok)
 	require.EqualValues(t, 250, pair.GrowingTimetick)
 	require.EqualValues(t, 250, pair.TransformingTimetick)
@@ -563,7 +571,7 @@ func TestROQueryPlanSharesDeadline(t *testing.T) {
 		runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 		var waited time.Duration
-		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, ctx context.Context, _, _ uint64) error {
+		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _, ctx context.Context, _, _ uint64) error {
 			start := time.Now()
 			<-ctx.Done()
 			waited = time.Since(start)
@@ -643,16 +651,14 @@ func TestReplicaLogicalCoverage(t *testing.T) {
 				synctest.Wait()
 				require.Empty(t, done)
 				push := func(term int64, p, c uint64) {
-					w.observeWriterTimeTick(term, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: p, ConfirmedTimeTick: c})
+					w.writerClock.Observe(term, p, c)
 				}
 				push(2, 110, 160)
 				push(2, 90, 140)
 				push(1, 100, 180)
-				w.clearWriterTimeTick(1)
+				w.writerClock.Reset(1)
 				synctest.Wait()
 				require.Empty(t, done)
-				require.EqualValues(t, 110, w.writerPersisted)
-				require.EqualValues(t, 160, w.writerConfirmed)
 				switch mode {
 				case "writer":
 					push(3, 100, 150)
@@ -660,7 +666,7 @@ func TestReplicaLogicalCoverage(t *testing.T) {
 					w.replicaBuffer.Observe(nil, 110)
 				case "disconnect", "explicit":
 					if mode == "disconnect" {
-						w.clearWriterTimeTick(2)
+						w.writerClock.Reset(2)
 					}
 					w.replicaBuffer.Observe(nil, 110)
 					synctest.Wait()
@@ -733,7 +739,7 @@ func TestQueryPlanReadyWait(t *testing.T) {
 				defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 				defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
 				defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{1}, nil).Build().UnPatch()
-				defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).Return(nil).Build().UnPatch()
+				defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).Return(nil).Build().UnPatch()
 				req := &viewpb.GetQueryPlanRequest{
 					ShardId: &viewpb.ShardID{Vchannel: replicaVC, ReplicaId: 1},
 					Mvcc:    &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1, TransformingTimetick: 1}},
@@ -762,4 +768,32 @@ func TestQueryPlanReadyWait(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestROScopeCancellationAfterAcquisition(t *testing.T) {
+	reader := newQueryReader(t, 100)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var releases int
+	defer mockey.Mock((*snview.SNQueryViewHandler).OpenScopeWithWaitContext).To(func(_, _ context.Context, _ viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+		cancel()
+		return &viewquery.OpenedReadScope{Release: func() { releases++ }}, nil
+	}).Build().UnPatch()
+	opened, err := reader.OpenScope(ctx, phase2Scope(1, 1))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, opened)
+	require.Equal(t, 1, releases)
+	reader.lifetime.Wait()
+}
+
+func TestROQueryErrorMapping(t *testing.T) {
+	q := roQuery{newQueryReader(t, 100)}
+	ctx := t.Context()
+	for _, err := range []error{viewerror.NewViewNotFound("missing candidate"), viewerror.NewViewInvalidated("schema changed")} {
+		require.Same(t, err, q.mapError(ctx, err, false))
+		require.True(t, viewerror.AsViewError(q.mapError(ctx, err, true)).IsNotPrimary())
+	}
+	// An unrelated deadline from the optimizer must not be mistaken for a wait.
+	require.ErrorIs(t, q.mapError(ctx, context.DeadlineExceeded, false), context.DeadlineExceeded)
+	require.ErrorIs(t, q.mapError(ctx, readWaitError(ctx, ctx, context.DeadlineExceeded), false), context.DeadlineExceeded)
 }

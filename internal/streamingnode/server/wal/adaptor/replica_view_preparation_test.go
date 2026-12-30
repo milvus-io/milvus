@@ -80,15 +80,13 @@ func TestWriterViewReplicaPreparation(t *testing.T) {
 
 		delta := f.waitPublishedUp(sub)
 		f.checkDurableViews(f.v1, f.key)
-		third(viewpb.QueryViewState_QueryViewStateUp)
-		f.expectPending()
+		f.expectReport(qviews.QueryViewStateUp)
 		require.NoError(t, reader.apply(f.ctx, delta, false))
 		for {
 			report, err := reader.next(f.ctx)
 			require.NoError(t, err)
 			if report.LocalState == viewpb.QueryViewState_QueryViewStateUp {
 				sub.Report(report)
-				f.expectReport(qviews.QueryViewStateUp)
 				break
 			}
 			require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
@@ -551,11 +549,10 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	f.expectReport(qviews.QueryViewStateReady)
 	f.reports = f.push(qviews.QueryViewStateUp)
 	f.waitPublishedUp(sub)
-	// Cancellation during the visibility barrier must suppress the Coord report.
+	// Coord learns Up even though this reader has not applied its delta.
+	f.expectReport(qviews.QueryViewStateUp)
 	sub.Close()
-	f.expectPending()
 	f.control.Stop()
-	require.Empty(t, f.reports)
 	_, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 	require.Error(t, err)
 
@@ -567,7 +564,7 @@ func TestPromotedReaderAppliesCommittedUp(t *testing.T) {
 	defer promoted.Stop()
 	promoted.seed("p", persisted)
 
-	// The durable Up survives cancellation even before Coord replays its command.
+	// The durable Up survives promotion even before Coord replays its command.
 	require.Eventually(t, func() bool {
 		lease, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 		if err != nil {
@@ -775,28 +772,16 @@ func (f *replicaPreparationTest) waitPublishedUp(sub *replica.Subscription) *str
 	}
 }
 
-func TestWriterUpWaitTracksMembership(t *testing.T) {
+func TestWriterReportsUpWithoutReaderActivation(t *testing.T) {
 	f := newReplicaPreparationTest(t)
 	f.local.OnReady()
-	second := f.subscribe(2)
-	third, _, err := f.control.publisher.Subscribe(3)
-	require.NoError(t, err)
-	defer third.Close()
-	second(viewpb.QueryViewState_QueryViewStateReady)
-	third.Report(&streamingpb.WALQueryViewReport{
-		View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
-		LocalState: viewpb.QueryViewState_QueryViewStateReady,
-	})
+	for _, id := range []int64{2, 3} {
+		f.subscribe(id)(viewpb.QueryViewState_QueryViewStateReady)
+	}
 	f.expectReport(qviews.QueryViewStateReady)
 	f.reports = f.push(qviews.QueryViewStateUp)
-	f.waitPublishedUp(third)
-	second(viewpb.QueryViewState_QueryViewStateUp)
-	f.expectPending()
-	f.control.publisher.SetMembers(&streamingpb.WALReplicaTopology{
-		Pchannel: "p", Revision: 3, WriterTerm: 8, WriterReplicaId: 1,
-		Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}},
-	}, true)
 	f.expectReport(qviews.QueryViewStateUp)
+	f.checkDurableViews(f.v1, f.key)
 }
 
 func TestReplicaSyncTimeoutAdvancesWriter(t *testing.T) {

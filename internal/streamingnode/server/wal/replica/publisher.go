@@ -24,8 +24,6 @@ type Publisher struct {
 	commitLock chan struct{}
 
 	selfReplicaID  int64
-	sampleTimeTick func() (uint64, uint64)
-	mergeAccess    func(qviews.ShardID, uint64)
 	topology       *streamingpb.WALReplicaTopology
 	members        map[int64]bool
 	confirmed      bool
@@ -66,38 +64,12 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption
 	return p
 }
 
-// SetReplicaHooks binds the recovered writer before watch admission.
-func (p *Publisher) SetReplicaHooks(sample func() (uint64, uint64), merge func(qviews.ShardID, uint64)) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.sampleTimeTick, p.mergeAccess = sample, merge
-}
-
-// ReplicaTimeTick samples MVCC outside the publisher lock.
-func (p *Publisher) ReplicaTimeTick() (persisted, confirmed uint64, ok bool) {
-	p.mu.Lock()
-	sample := p.sampleTimeTick
-	enabled := !p.closed && p.confirmed && sample != nil
-	p.mu.Unlock()
-	if !enabled {
-		return 0, 0, false
-	}
-	persisted, confirmed = sample()
-	return persisted, confirmed, confirmed > 0
-}
-
-// ReportShardAccess accepts feedback only from the current subscription.
-func (s *Subscription) ReportShardAccess(report *streamingpb.WALReplicaShardAccessReport) {
+// WatchStatus snapshots membership without holding the lock across watch I/O.
+func (s *Subscription) WatchStatus() (active, confirmed bool) {
 	p := s.publisher
 	p.mu.Lock()
-	active, merge := p.subscriptions[s.id] == s, p.mergeAccess
-	p.mu.Unlock()
-	if !active || merge == nil {
-		return
-	}
-	for _, access := range report.GetShardAccess() {
-		merge(qviews.ShardID{ReplicaID: access.GetReplicaId(), VChannel: access.GetVchannel()}, access.GetRequestCount())
-	}
+	defer p.mu.Unlock()
+	return !p.closed && p.subscriptions[s.id] == s, p.confirmed
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }

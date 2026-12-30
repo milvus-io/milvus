@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -52,7 +51,7 @@ func WithDiskBudget(dir string, segmentBytes int64, budget *DiskBudget) BufferOp
 // Buffer holds the scanner's confirmed stream. The logical floor protects
 // metadata cleanup independently of cache eviction and physical WAL retention.
 type Buffer struct {
-	queryMVCC   *mvcc.QueryMVCCManager
+	queryMVCC   queryMVCC
 	switchTick  uint64
 	switchStart message.MessageID
 	// Serialize scanner delivery with draining the worker on role changes.
@@ -75,7 +74,7 @@ type Buffer struct {
 
 func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 	b := &Buffer{
-		queryMVCC:    mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
+		queryMVCC:    newQueryMVCC(),
 		floor:        recoveredThrough,
 		through:      recoveredThrough,
 		checkpoint:   recoveredThrough,
@@ -102,8 +101,6 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 	}
 	return b
 }
-
-func (b *Buffer) QueryMVCC() *mvcc.QueryMVCCManager { return b.queryMVCC }
 
 func (b *Buffer) Through() uint64 {
 	b.mu.Lock()
@@ -132,7 +129,7 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 			b.memoryBytes += messageBytes(msg)
 		}
 	}
-	b.queryMVCC.ObserveReplica(batch, through)
+	b.queryMVCC.observeLocked(batch, b.through)
 	b.through = through
 	b.notifyLocked()
 	b.truncateLocked()

@@ -224,41 +224,25 @@ func TestPublisherHandoffSuccessor(t *testing.T) {
 	}), context.DeadlineExceeded)
 }
 
-func TestPublisherReplicaTimeTick(t *testing.T) {
+func TestSubscriptionWatchStatus(t *testing.T) {
 	p := NewPublisher(nil)
 	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
-	check := func(want uint64) {
-		t.Helper()
-		tick, confirmed, ok := p.ReplicaTimeTick()
-		require.Equal(t, want, confirmed)
-		require.Equal(t, want, tick)
-		require.Equal(t, want > 0, ok)
-	}
-	p.SetMembers(topology, true)
-	check(0)
-	var persisted uint64
-	var count uint64
-	p.SetReplicaHooks(func() (uint64, uint64) {
-		// A callback can acquire the publisher lock without nesting it.
-		p.CleanupFloor(0)
-		return persisted, persisted
-	}, func(_ qviews.ShardID, n uint64) { p.CleanupFloor(0); count += n })
-	check(0)
-	persisted = 100
-	check(100)
+	p.SetMembers(topology, false)
 	sub, _, err := p.Subscribe(2)
 	require.NoError(t, err)
-	report := &streamingpb.WALReplicaShardAccessReport{ShardAccess: []*streamingpb.WALReplicaShardAccess{{RequestCount: 4}}}
-	sub.ReportShardAccess(report)
-	sub.Close()
-	sub.ReportShardAccess(report)
-	require.EqualValues(t, 4, count)
-	p.SetMembers(topology, false)
-	check(0)
+	active, confirmed := sub.WatchStatus()
+	require.True(t, active)
+	require.False(t, confirmed)
 	p.SetMembers(topology, true)
-	check(100)
+	next, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	active, _ = sub.WatchStatus()
+	require.False(t, active)
+	active, confirmed = next.WatchStatus()
+	require.True(t, active && confirmed)
 	p.Close()
-	check(0)
+	active, _ = next.WatchStatus()
+	require.False(t, active)
 }
 
 func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
@@ -279,7 +263,6 @@ func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
 	progress := make(chan struct{})
 	go func() {
 		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 2}, true)
-		p.ReplicaTimeTick()
 		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Version: (&qviews.QueryViewVersion{}).IntoProto()}}, viewpb.QueryViewState_QueryViewStateUp)
 		close(progress)
 	}()
@@ -297,7 +280,6 @@ func TestWithReportsSerializesCommits(t *testing.T) {
 		p := NewPublisher(nil)
 		defer p.Close()
 		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 1}, true)
-		p.SetReplicaHooks(func() (uint64, uint64) { return 10, 12 }, nil)
 		key := qviews.QueryViewKey{}
 		const ready = viewpb.QueryViewState_QueryViewStateReady
 		started, release := make(chan struct{}), make(chan struct{})
@@ -331,9 +313,6 @@ func TestWithReportsSerializesCommits(t *testing.T) {
 
 		next := &streamingpb.WALReplicaTopology{Revision: 2}
 		p.SetMembers(next, true)
-		_, confirmed, ok := p.ReplicaTimeTick()
-		require.True(t, ok)
-		require.EqualValues(t, 12, confirmed)
 		revision, floor := p.CleanupFloor(10)
 		require.EqualValues(t, 2, revision)
 		require.EqualValues(t, 10, floor)

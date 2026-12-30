@@ -285,89 +285,81 @@ func TestSNHandler_QueryWaitsForRecovery(t *testing.T) {
 }
 
 func TestPlanningReadyWait(t *testing.T) {
-	for _, role := range []string{"RW", "RO"} {
-		for _, outcome := range []string{"up", "timeout", "down", "dropped", "unrecoverable", "serving", "schema", "cancel"} {
-			t.Run(role+"/"+outcome, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					ctx, cancel := context.WithCancel(t.Context())
-					defer cancel()
-					mgr := newMockResourceManager()
-					h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), mgr, nil)
-					apply := func(version int64, state viewpb.QueryViewState) qviews.QueryViewKey {
-						v := newFullSNViewWithState(version, state, 101)
-						h.ApplyViews([]handler.ApplyView{{View: v}})
-						return v.QueryViewKey()
-					}
-					prepare := func(version int64) qviews.QueryViewKey {
-						key := apply(version, viewpb.QueryViewState_QueryViewStatePreparing)
-						resource, ok := mgr.getAcquired(key)
-						require.True(t, ok)
-						resource.OnReady()
-						return key
-					}
-					if outcome == "serving" {
-						prepare(1)
-						apply(1, viewpb.QueryViewState_QueryViewStateUp)
-					}
-					key := prepare(2)
-					schema := buildHandlerTestMeta(2).SchemaVersion
-					if outcome == "schema" {
-						schema++
-					}
-					start := time.Now()
-					opts := PlanningOptions{ReadyWaitDeadline: start.Add(time.Second)}
-					if role == "RO" {
-						opts.RecoveryWaitDeadline = opts.ReadyWaitDeadline
-					}
-					result := make(chan queryLeaseResult, 1)
-					go func() {
-						lease, err := h.AcquireUpViewForPlanning(ctx, key.ShardID, &schema, opts)
-						result <- queryLeaseResult{lease, err}
-					}()
-					synctest.Wait()
-					if outcome != "serving" && outcome != "schema" {
-						require.Empty(t, result)
-					}
-					switch outcome {
-					case "up":
-						apply(2, viewpb.QueryViewState_QueryViewStateUp)
-					case "down":
-						apply(2, viewpb.QueryViewState_QueryViewStateDown)
-					case "dropped":
-						apply(2, viewpb.QueryViewState_QueryViewStateDropped)
-					case "unrecoverable":
-						// Production rejects stale failure callbacks after Ready. Exercise
-						// the waiter's terminal-state recheck without changing that contract.
-						shard := h.shards[key.ShardID]
-						shard.mu.Lock()
-						entry := shard.views[key.QueryViewVersion]
-						entry.sm.state = qviews.QueryViewStateUnrecoverable
-						shard.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
-						shard.mu.Unlock()
-					case "cancel":
-						cancel()
-					}
-					got := <-result
-					switch outcome {
-					case "serving", "up":
-						require.NoError(t, got.err)
-						got.lease.Release()
-					case "timeout":
-						require.Equal(t, time.Second, time.Since(start))
-						if role == "RO" {
-							require.True(t, viewerror.AsViewError(got.err).IsNotPrimary())
-						} else {
-							require.True(t, viewerror.AsViewError(got.err).IsViewNotFound())
-						}
-						return
-					case "cancel":
-						require.ErrorIs(t, got.err, context.Canceled)
-					default:
-						require.True(t, viewerror.AsViewError(got.err).IsViewNotFound(), "%v", got.err)
-					}
-					require.Zero(t, time.Since(start))
-				})
+	for _, outcome := range []string{"up", "timeout", "down", "dropped", "unrecoverable", "serving", "schema", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				mgr := newMockResourceManager()
+				h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), mgr, nil)
+				apply := func(version int64, state viewpb.QueryViewState) qviews.QueryViewKey {
+					v := newFullSNViewWithState(version, state, 101)
+					h.ApplyViews([]handler.ApplyView{{View: v}})
+					return v.QueryViewKey()
+				}
+				prepare := func(version int64) qviews.QueryViewKey {
+					key := apply(version, viewpb.QueryViewState_QueryViewStatePreparing)
+					resource, ok := mgr.getAcquired(key)
+					require.True(t, ok)
+					resource.OnReady()
+					return key
+				}
+				if outcome == "serving" {
+					prepare(1)
+					apply(1, viewpb.QueryViewState_QueryViewStateUp)
+				}
+				key := prepare(2)
+				schema := buildHandlerTestMeta(2).SchemaVersion
+				if outcome == "schema" {
+					schema++
+				}
+				start := time.Now()
+				readyCtx, stop := context.WithTimeout(ctx, time.Second)
+				defer stop()
+				result := make(chan queryLeaseResult, 1)
+				go func() {
+					lease, err := h.AcquireUpViewForPlanning(ctx, readyCtx, ctx, key.ShardID, &schema, PlanningOptions{WaitForReady: true})
+					result <- queryLeaseResult{lease, err}
+				}()
+				synctest.Wait()
+				if outcome != "serving" && outcome != "schema" {
+					require.Empty(t, result)
+				}
+				switch outcome {
+				case "up":
+					apply(2, viewpb.QueryViewState_QueryViewStateUp)
+				case "down":
+					apply(2, viewpb.QueryViewState_QueryViewStateDown)
+				case "dropped":
+					apply(2, viewpb.QueryViewState_QueryViewStateDropped)
+				case "unrecoverable":
+					// Production rejects stale failure callbacks after Ready. Exercise
+					// the waiter's terminal-state recheck without changing that contract.
+					shard := h.shards[key.ShardID]
+					shard.mu.Lock()
+					entry := shard.views[key.QueryViewVersion]
+					entry.sm.state = qviews.QueryViewStateUnrecoverable
+					shard.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
+					shard.mu.Unlock()
+				case "cancel":
+					cancel()
+				}
+				got := <-result
+				switch outcome {
+				case "serving", "up":
+					require.NoError(t, got.err)
+					got.lease.Release()
+				case "timeout":
+					require.Equal(t, time.Second, time.Since(start))
+					require.ErrorIs(t, got.err, context.DeadlineExceeded)
+					return
+				case "cancel":
+					require.ErrorIs(t, got.err, context.Canceled)
+				default:
+					require.True(t, viewerror.AsViewError(got.err).IsViewNotFound(), "%v", got.err)
+				}
+				require.Zero(t, time.Since(start))
 			})
-		}
+		})
 	}
 }

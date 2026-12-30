@@ -424,7 +424,6 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
-		roWAL.replicaPublisher.SetReplicaHooks(param.MVCCManager.GetReplicaTimeTick, readSide.readViews.MergeShardAccess)
 		readSide.stopFollowing()
 		if cp != nil {
 			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
@@ -530,7 +529,6 @@ func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WAL
 		replica.WithCheckpointID(cp.MessageID), replica.WithRangeReader(r), replica.WithCacheEnabled(cacheEnabled),
 		replica.WithL1MaxBytes(stream.WALReplicaReadAheadBufferMemoryCapacity.GetAsSize()),
 		replica.WithDiskBudget(dir, stream.WALReplicaReadAheadBufferDiskSegmentSize.GetAsSize(), o.diskBudget))
-	r.queryMVCC = r.replicaBuffer.QueryMVCC()
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	if recoverViews {
 		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)

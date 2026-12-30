@@ -11,7 +11,6 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -37,24 +36,28 @@ func TestRuntimeWaitMVCCVisibleBlocksUntilBothFrontiersReachTarget(t *testing.T)
 	require.NoError(t, <-done)
 }
 
-func TestRuntimeWaitMVCCVisibleRODeadline(t *testing.T) {
+func TestRuntimeWaitMVCCVisibleLocalDeadline(t *testing.T) {
 	r := newRuntime()
-	expired, cancel := snview.WithROWaitDeadline(t.Context(), time.Now())
+	expired, cancel := context.WithDeadline(t.Context(), time.Now())
 	defer cancel()
 	r.markTimeTicks(20, 9)
-	require.ErrorIs(t, r.WaitMVCCVisible(expired, 20, 10), context.DeadlineExceeded)
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10), context.DeadlineExceeded)
 	r.markTimeTicks(20, 10)
-	require.NoError(t, r.WaitMVCCVisible(expired, 20, 10))
-	require.ErrorIs(t, r.WaitMVCCVisible(expired, 21, 10), context.DeadlineExceeded)
+	require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10))
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 21, 10), context.DeadlineExceeded)
 
 	caller, stop := context.WithCancel(t.Context())
-	wait, release := snview.WithROWaitDeadline(caller, time.Now().Add(time.Minute))
+	wait, release := context.WithDeadline(caller, time.Now().Add(time.Minute))
 	defer release()
 	stop()
-	require.ErrorIs(t, r.WaitMVCCVisible(wait, 20, 10), context.Canceled)
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, wait, 20, 10), context.Canceled)
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, expired, 20, 10), context.Canceled)
+	require.ErrorIs(t, r.WaitMVCCVisible(expired, 20, 10), context.DeadlineExceeded)
+	r.Close()
+	require.True(t, viewerror.AsViewError(r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10)).IsViewInvalidated())
 }
 
-func TestRuntimeWaitMVCCVisibleRODeadlineRace(t *testing.T) {
+func TestRuntimeWaitMVCCVisibleLocalDeadlineRace(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		target  uint64
@@ -67,10 +70,10 @@ func TestRuntimeWaitMVCCVisibleRODeadlineRace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := newRuntime()
-				ctx, cancel := snview.WithROWaitDeadline(t.Context(), time.Now().Add(time.Second))
+				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(time.Second))
 				defer cancel()
 				// Arrange both possible select outcomes when progress and the
-				// RO deadline arrive together, after the initial context check.
+				// local deadline arrive together, after the initial context check.
 				defer mockey.Mock((*syncutil.WatermarkNotifier).Wait).To(func(ctx context.Context, target uint64) (uint64, error) {
 					if target == tc.target {
 						<-ctx.Done()
@@ -80,8 +83,8 @@ func TestRuntimeWaitMVCCVisibleRODeadlineRace(t *testing.T) {
 					r.markGrowingTimeTick(target)
 					return target, nil
 				}).Build().UnPatch()
-				require.NoError(t, r.WaitMVCCVisible(ctx, 20, 10))
-				require.True(t, snview.ROWaitExpired(ctx))
+				require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), ctx, 20, 10))
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 			})
 		})
 	}

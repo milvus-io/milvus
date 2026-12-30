@@ -8,12 +8,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (r *QueryRuntime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformingTimetick uint64) error {
+func (r *QueryRuntime) WaitMVCCVisibleUntil(ctx, waitCtx context.Context, growingTimetick uint64, transformingTimetick uint64) error {
 	runtime, ok := r.growingRuntime()
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("growing runtime module is not available")
 	}
-	return runtime.WaitMVCCVisible(ctx, growingTimetick, transformingTimetick)
+	return runtime.WaitMVCCVisibleUntil(ctx, waitCtx, growingTimetick, transformingTimetick)
 }
 
 func (r *QueryRuntime) AcquireGrowingSegmentHandles(ctx context.Context, dataVersion qviews.DataVersion, partitionIDs []int64) ([]snview.GrowingSegmentHandle, error) {
@@ -33,7 +33,7 @@ func (r *QueryRuntime) MayHaveVisibleGrowingSegments(dataVersion qviews.DataVers
 }
 
 type growingRuntime interface {
-	WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformingTimetick uint64) error
+	WaitMVCCVisibleUntil(ctx, waitCtx context.Context, growingTimetick uint64, transformingTimetick uint64) error
 	AcquireGrowingSegmentHandles(ctx context.Context, dataVersion qviews.DataVersion, partitionIDs []int64) ([]snview.GrowingSegmentHandle, error)
 	MayHaveVisibleGrowingSegments(dataVersion qviews.DataVersion, growingTimetick uint64, transformingTimetick uint64, partitionIDs []int64) bool
 }

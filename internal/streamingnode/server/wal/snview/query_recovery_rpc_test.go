@@ -24,12 +24,12 @@ type recoveryWaitRuntime struct {
 	visible chan struct{}
 }
 
-func (r *recoveryWaitRuntime) WaitMVCCVisible(ctx context.Context, growing, transforming uint64) error {
-	_ = r.mockQueryRuntime.WaitMVCCVisible(ctx, growing, transforming)
+func (r *recoveryWaitRuntime) WaitMVCCVisibleUntil(ctx, waitCtx context.Context, growing, transforming uint64) error {
+	_ = r.mockQueryRuntime.WaitMVCCVisibleUntil(ctx, waitCtx, growing, transforming)
 	close(r.entered)
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-waitCtx.Done():
+		return waitCtx.Err()
 	case <-r.visible:
 		return nil
 	}

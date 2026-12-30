@@ -259,25 +259,24 @@ type QueryViewLease struct {
 }
 
 func (h *SNQueryViewHandler) AcquireLatestUpView(ctx context.Context, shardID qviews.ShardID) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, shardID, nil, PlanningOptions{})
+	return h.AcquireUpViewForPlanning(ctx, ctx, ctx, shardID, nil, PlanningOptions{})
 }
 
 // AcquireUpViewAtSchema selects the newest Up view of one exact read schema.
 // Version zero is an exact version, not a latest selector.
 func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID qviews.ShardID, schema int32) (*QueryViewLease, error) {
-	return h.AcquireUpViewForPlanning(ctx, shardID, &schema, PlanningOptions{})
+	return h.AcquireUpViewForPlanning(ctx, ctx, ctx, shardID, &schema, PlanningOptions{})
 }
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
-	ReadyWaitDeadline    time.Time // Zero skips Ready-to-Up waits.
-	RecoveryWaitDeadline time.Time // Zero keeps RW recovery on the caller context.
-	BypassHandoff        bool      // Use the newest eligible View.
-	PrimaryOnly          bool      // Keep the selected primary without advancing the mirror rotation.
+	WaitForReady  bool
+	BypassHandoff bool // Use the newest eligible View.
+	PrimaryOnly   bool // Keep the selected primary without advancing the mirror rotation.
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
-func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
+func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx, readyCtx, recoveryCtx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -319,26 +318,17 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		}
 		// An eligible recovery takes precedence over Ready, including for
 		// requests that can use any logical replica of the VChannel.
-		deadline := opts.ReadyWaitDeadline
+		waitCtx := readyCtx
 		if recovering {
-			deadline = opts.RecoveryWaitDeadline
+			waitCtx = recoveryCtx
 		}
-		if deadline.IsZero() {
-			reflect.Select(waits)
-			continue
-		}
-		timer := time.NewTimer(time.Until(deadline))
-		waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+		waits = append(waits, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(waitCtx.Done())})
 		chosen, _, _ := reflect.Select(waits)
-		timer.Stop()
 		if chosen == len(waits)-1 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if !opts.RecoveryWaitDeadline.IsZero() {
-				return nil, viewerror.NewNotPrimaryError("query replica view is not ready for %s", shardID.String())
-			}
-			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
+			return nil, waitCtx.Err()
 		}
 	}
 }
