@@ -470,7 +470,7 @@ class LoadTaskQueue final
 };
 
 // Each pool fixes its queue implementation at construction.
-class PriorityThreadPoolExecutor : public folly::CPUThreadPoolExecutor {
+class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
  public:
     PriorityThreadPoolExecutor(std::pair<size_t, size_t> threads,
                                std::array<size_t, 3> weights,
@@ -613,7 +613,7 @@ BindLoadWorker(ThreadPoolPriority fallback,
                LoadSchedulingPriority priority,
                uint64_t sequence_id,
                size_t* concurrency) {
-    const bool enabled = LoadCPUCgroupPolicyEnabled();
+    const bool enabled = QueryLoadExecutorsEnabled();
     if (enabled && priority == LoadSchedulingPriority::Urgent) {
         if (concurrency) {
             *concurrency = GetQueryReadWorkerLimit();
@@ -733,7 +733,7 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
     // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
     // Only redirect the leaf queues. Vector reloads select QSLOAD directly.
     if (load_priority == LoadSchedulingPriority::Urgent &&
-        LoadCPUCgroupPolicyEnabled() &&
+        QueryLoadExecutorsEnabled() &&
         dynamic_cast<StorageReadExecutor*>(executor.get())) {
         executor = GetQuerySyncExecutor();
     }

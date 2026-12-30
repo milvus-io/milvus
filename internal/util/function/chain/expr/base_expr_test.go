@@ -19,6 +19,7 @@
 package expr
 
 import (
+	"context"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type BaseExprTestSuite struct {
@@ -288,4 +290,34 @@ func (s *BaseExprTestSuite) TestGetNumericValueUnsupportedType() {
 	_, err := GetNumericValue(arr, 0)
 	s.Error(err)
 	s.Contains(err.Error(), "unsupported input column type")
+}
+
+func (s *BaseExprTestSuite) TestColumnOnlyExpressionsRejectInvalidInputs() {
+	enablePyUDFForTest(s.T())
+	ctx := types.NewFuncContextFull(context.Background(), s.pool, types.StageL2Rerank)
+	scalar := intParam(1)
+	for name, fn := range map[string]types.FunctionExpr{
+		"decay":         &DecayExpr{},
+		"round_decimal": &RoundDecimalExpr{},
+		"rerank_model":  &RerankModelExpr{},
+		"py_udf":        &PyUDFExpr{},
+		"xgboost":       &XGBoostExpr{cache: globalXGBoostModelCache},
+		"boost_score":   &BoostScoreExpr{segment: boostSegmentFunc(nil)},
+	} {
+		s.Run(name, func() {
+			for _, tc := range []struct {
+				input   types.ExprInput
+				want    error
+				message string
+			}{
+				{types.ColumnInput(nil), merr.ErrServiceInternal, "input column 0 is nil"},
+				{types.ScalarInput(nil), merr.ErrServiceInternal, "input column 0 is nil"},
+				{types.ScalarInput(scalar), merr.ErrParameterInvalid, "scalar input at arg[0] is not supported"},
+			} {
+				_, err := fn.Execute(ctx, []types.ExprInput{tc.input})
+				s.ErrorIs(err, tc.want)
+				s.ErrorContains(err, tc.message)
+			}
+		})
+	}
 }

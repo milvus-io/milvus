@@ -1423,13 +1423,15 @@ class SegmentLoadInfo {
     ComputeDiffBinlogs(LoadDiff& diff,
                        SegmentLoadInfo& new_info,
                        const SealedFieldLayoutPtr& old_fields,
-                       const SealedFieldLayoutPtr& fields);
+                       const SealedFieldLayoutPtr& fields,
+                       const LoadDiffInputState& existing);
 
     void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
                             const SealedFieldLayoutPtr& old_fields,
-                            const SealedFieldLayoutPtr& fields);
+                            const SealedFieldLayoutPtr& fields,
+                            const LoadDiffInputState& existing);
 
     // Plan construction from the target index identities and raw-field actions.
     // Resolve retirement against the captured generation, before execution.

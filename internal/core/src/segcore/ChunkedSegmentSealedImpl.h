@@ -40,6 +40,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
 #include "common/Chunk.h"
@@ -1262,7 +1263,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     find_sorted_pk_last_doc_offset(
         const PK& pk, const std::shared_ptr<ChunkStorage>& pk_column) const {
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+        op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
         auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
         auto [chunk_id, in_chunk_offset, exact_match] =
             this->pk_lower_bound<PK>(pk, pk_column.get(), all_chunk_pins, 0);

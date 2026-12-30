@@ -56,7 +56,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "cachinglayer/LoadOverheadController.h"
 #include <cstdlib>
-#include "storage/LoadCPUCgroupPolicy.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -310,10 +310,9 @@ TEST_P(GroupChunkTranslatorTest,
 
 TEST_P(GroupChunkTranslatorTest,
        AsyncPreparationYieldsAndPreservesRequestedOrder) {
-    // Run this test in isolation for the opt-in, process-wide policy.
-    if (const auto* policy =
-            std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY")) {
-        ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    // Run this test in isolation for the process-wide query pools.
+    if (std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        storage::InitializeQueryLoadExecutors();
     }
     for (const auto priority : {LoadSchedulingPriority::High,
                                 LoadSchedulingPriority::Low,
@@ -350,7 +349,7 @@ TEST_P(GroupChunkTranslatorTest,
         ASSERT_EQ(opened_future.wait_for(std::chrono::seconds(3)),
                   std::future_status::ready);
         const auto prefix = priority == LoadSchedulingPriority::Urgent &&
-                                    storage::LoadCPUCgroupPolicyEnabled()
+                                    storage::QueryLoadExecutorsEnabled()
                                 ? "SEGC_QSLOAD_"
                             : priority != LoadSchedulingPriority::Low
                                 ? "HIGH_SEGC_POOL"

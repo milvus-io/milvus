@@ -4927,6 +4927,8 @@ type queryNodeConfig struct {
 
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
+	SeparateQueryLoadPools ParamItem `refreshable:"false"`
+
 	LoadCPUCgroupPolicy ParamItem `refreshable:"false"`
 
 	// memory limit
@@ -5933,13 +5935,23 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
 
+	p.SeparateQueryLoadPools = ParamItem{
+		Forbidden:    true,
+		Key:          "queryNode.segcore.load.separateQueryLoadPools",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Export:       false,
+		Doc:          "Use dedicated async and synchronous workers for search and query cache misses. Shares the load admission limits. Requires a restart.",
+	}
+	p.SeparateQueryLoadPools.Init(base.mgr)
+
 	p.LoadCPUCgroupPolicy = ParamItem{
 		Forbidden:    true,
 		Key:          loadCPUCgroupPolicyKey,
 		Version:      "3.1.0",
 		DefaultValue: "off",
 		Export:       false,
-		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers and the background async load pool. The SEGC_LOAD_ executor is excluded. Choose one of off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Combining these settings with a semicolon disables the entire policy. Requires delegation and a restart.",
+		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers and the background async load pool. The SEGC_LOAD_ executor is excluded. Choose one of off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Combining these settings with a semicolon disables the entire policy. A successful policy also enables separate query load pools. Requires writable delegation and a restart.",
 		Formatter:    formatLoadCPUCgroupPolicy,
 	}
 	p.LoadCPUCgroupPolicy.Init(base.mgr)

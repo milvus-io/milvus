@@ -98,7 +98,7 @@ func (s *RoundDecimalExprTestSuite) TestExecute_RoundTo2Decimals() {
 	input := s.buildScoreInput([]float32{0.956, 0.834, 0.715, 0.123, 0.999})
 	defer input.Release()
 
-	results, err := expr.Execute(ctx, []*arrow.Chunked{input})
+	results, err := expr.Execute(ctx, types.ColumnInputs(input))
 	s.Require().NoError(err)
 	s.Len(results, 1)
 	defer results[0].Release()
@@ -121,7 +121,7 @@ func (s *RoundDecimalExprTestSuite) TestExecute_RoundTo0Decimals() {
 	input := s.buildScoreInput([]float32{0.5, 1.4, 2.5, 3.6})
 	defer input.Release()
 
-	results, err := expr.Execute(ctx, []*arrow.Chunked{input})
+	results, err := expr.Execute(ctx, types.ColumnInputs(input))
 	s.Require().NoError(err)
 	defer results[0].Release()
 
@@ -153,7 +153,7 @@ func (s *RoundDecimalExprTestSuite) TestExecute_MultipleChunks() {
 	arr2.Release()
 	defer input.Release()
 
-	results, err := expr.Execute(ctx, []*arrow.Chunked{input})
+	results, err := expr.Execute(ctx, types.ColumnInputs(input))
 	s.Require().NoError(err)
 	defer results[0].Release()
 
@@ -176,7 +176,7 @@ func (s *RoundDecimalExprTestSuite) TestExecute_WrongInputCount() {
 	input2 := s.buildScoreInput([]float32{0.5})
 	defer input2.Release()
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{input1, input2})
+	_, err = expr.Execute(ctx, types.ColumnInputs(input1, input2))
 	s.Error(err)
 	s.Contains(err.Error(), "expected 1 input")
 }
@@ -191,7 +191,7 @@ func (s *RoundDecimalExprTestSuite) TestExecute_MatchesOldFormula() {
 	input := s.buildScoreInput([]float32{0.12345, 0.98765, 0.55555})
 	defer input.Release()
 
-	results, err := expr.Execute(ctx, []*arrow.Chunked{input})
+	results, err := expr.Execute(ctx, types.ColumnInputs(input))
 	s.Require().NoError(err)
 	defer results[0].Release()
 

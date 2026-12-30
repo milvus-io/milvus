@@ -45,6 +45,37 @@ booleans, signed integers, unsigned integers within int64 range, floats, strings
 `[]byte`, slices/arrays and string-keyed maps. Strings are literals; use `Col` for
 field references. Nil literals and cyclic parameter structures are rejected.
 
+## Combining numeric values
+
+`fc.NumCombine` accepts column references, signed integer literals, and finite
+floating-point literals. Include at least one column. A single column is valid
+when you set `min_value` or `max_value`. The Go helper defaults to `sum`.
+
+This L2 chain bounds a quality signal, blends it with a freshness signal,
+and uses a fallback score when neither signal is available.
+
+```go
+chain := fc.NewFunctionChain(fc.L2Rerank).
+    Map("quality", fc.NumCombine(fc.Col("raw_quality")).
+        WithParam("min_value", 0.0).WithParam("max_value", 1.0)).
+    Map("blend", fc.NumCombine(fc.Col("quality"), fc.Col("freshness")).
+        WithParam("mode", "weighted_avg").
+        WithParam("weights", []float64{3, 1}).
+        WithParam("null_policy", "skip").
+        WithParam("max_value", 0.9)).
+    Map("$score", fc.NumCombine(fc.Col("blend"), 0.5).WithParam("mode", "first")).
+    SortBy(fc.Col("$score"), true, fc.Col("$id"))
+```
+
+With `skip`, a missing signal drops out along with its weight. If only
+`freshness` is available, the blend equals that value capped at 0.9.
+If no positive weight remains, `weighted_avg` returns NULL. The final
+`first` skips NULLs by default, so it substitutes 0.5 while preserving
+a valid score of zero. Other modes default to `propagate`.
+
+See the [`num_combine` reference](../../docs/design-docs/design_docs/20260624-function-chain-api.md#num_combine)
+for all modes, weight constraints, and NULL policies.
+
 ## Hybrid search
 
 For a top-level chain, use one `L2Rerank` chain with exactly one `Merge`

@@ -21,6 +21,7 @@
 #include <linux/magic.h>
 #include <sched.h>
 #include <sys/file.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -219,8 +220,17 @@ Prepare(Groups& groups,
     struct statfs info {};
     // Validate the mount against the calling thread. A bind mount and the
     // cgroup namespace need not have the same root. Never modify host root.
-    if (statfs(root.c_str(), &info) || info.f_type != CGROUP2_SUPER_MAGIC ||
-        !HasToken(root / "cgroup.type", "domain") ||
+    if (statfs(root.c_str(), &info) || info.f_type != CGROUP2_SUPER_MAGIC) {
+        return false;
+    }
+    if (info.f_flags & ST_RDONLY) {
+        LOG_WARN(
+            "Cannot apply the load CPU policy because the cgroup v2 mount at "
+            "{} is read-only. QueryNode needs a writable delegated cgroup.",
+            root.c_str());
+        return false;
+    }
+    if (!HasToken(root / "cgroup.type", "domain") ||
         !HasToken(root / "cgroup.threads",
                   std::to_string(syscall(SYS_gettid))) ||
         !HasToken(root / "cgroup.controllers", "cpu")) {

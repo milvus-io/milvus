@@ -5846,6 +5846,19 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     }
 }
 
+namespace {
+// These two result selection APIs do not receive the plan's OpContext.
+// Keep the legacy null context for callers with shared workers.
+OpContext*
+QueryPkContext(std::optional<OpContext>& context) {
+    if (!storage::QueryLoadExecutorsEnabled()) {
+        return nullptr;
+    }
+    context.emplace().runtime_load_priority = LoadSchedulingPriority::Urgent;
+    return &*context;
+}
+}  // namespace
+
 std::pair<std::vector<OffsetMap::OffsetType>, bool>
 ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                                        const BitsetTypeView& bitset) const {
@@ -5853,6 +5866,8 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->find_first_n(limit, bitset);
     }
+    std::optional<OpContext> context;
+    auto* op_ctx = QueryPkContext(context);
     // PKIndexed (STL_SORT): the PK lookup reader's order-by operator returns
     // PK-ordered offsets directly, equivalent to the sorted path (design
     // 20261119). Unlimited/NoLimit (-1/0) both map to "all" inside the index
@@ -5885,8 +5900,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (!is_sorted_by_pk_) {
         if (HasPkIndex(runtime)) {
             int64_t selected_id = 0;
-            auto pk_reader =
-                CreatePkIndexReader(nullptr, runtime, &selected_id);
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime, &selected_id);
             if (pk_reader != nullptr) {
                 switch (primary_key_type_) {
                     case DataType::INT64: {
@@ -5920,7 +5934,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                 }
             }
         }
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -5948,7 +5962,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
-    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+    auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
     auto collect_latest_per_pk = [&](auto value_at) {
         using Key = decltype(value_at(int64_t{}));
@@ -6030,13 +6044,15 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         return runtime->virtual_pk2offset->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
+    std::optional<OpContext> context;
+    auto* op_ctx = QueryPkContext(context);
     // PKIndexed segments (physically unsorted, PK lookup index registered)
     // share the lazy pk2offset path here: the STL_SORT reader surface has no
     // order-by operator, and the lazily built pk2offset already yields
     // PK-ordered (doc, element) iterations, so results are equivalent (design
     // 20261119).
     if (!is_sorted_by_pk_) {
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -6088,7 +6104,7 @@ ChunkedSegmentSealedImpl::find_first_n_element(
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
-    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+    auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
     auto dedup_elements = [&](auto value_at) {
         using Key = decltype(value_at(int64_t{}));
@@ -9839,6 +9855,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             const auto can_skip = [&](FieldId field) {
                 if (SystemProperty::Instance().IsSystem(field) ||
                     (pk && field == *pk)) {
+                    return false;
+                }
+                // Index reads cannot refresh a resident column used by scans.
+                if (replace && !diff.field_data_to_drop.contains(field) &&
+                    (existing.stored_fields.contains(field) ||
+                     existing.raw_ready_fields.contains(field))) {
                     return false;
                 }
                 // An interim index cannot supply a replacement for its own column.

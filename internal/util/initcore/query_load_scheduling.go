@@ -20,8 +20,8 @@ import (
 )
 
 // InitQueryNode also runs in the streaming server. Only an explicitly
-// enabled QueryNode should take ownership of the load cgroup in mixture mode.
-func useQueryNodeLoadCPUCgroupPolicy(role string, localQueryNode bool) bool {
+// enabled QueryNode should configure load scheduling in mixture mode.
+func useQueryNodeLoadScheduling(role string, localQueryNode bool) bool {
 	if role != typeutil.MixtureRole {
 		return role != typeutil.StreamingNodeRole
 	}

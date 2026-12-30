@@ -14,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 #include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/VectorLoadExecution.h"
@@ -23,10 +22,10 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstdlib>
-#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/MemFileManagerImpl.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include <atomic>
 #include <thread>
 #include "storage/LocalChunkManager.h"
@@ -421,12 +420,12 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
 };
 
 TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!policy) {
-        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    storage::InitializeQueryLoadExecutors();
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_EQ(readers, 2);
     auto manager = std::make_shared<CountingLegacyChunkManager>(
@@ -475,12 +474,12 @@ TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
 }
 
 TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!policy) {
-        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    storage::InitializeQueryLoadExecutors();
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_GT(readers, 0);
     class FailingManager final : public storage::LocalChunkManager {
@@ -515,11 +514,16 @@ TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
 
 TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
     const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!policy) {
-        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    if (!policy && !std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP() << "Run in an isolated process with query pools or a "
+                        "delegated cgroup";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    if (policy) {
+        ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    } else {
+        storage::InitializeQueryLoadExecutors();
+    }
     auto membership = [] {
         std::ifstream groups("/proc/thread-self/cgroup");
         std::string line;
@@ -530,7 +534,9 @@ TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
         return std::string{};
     };
     const auto parent = membership();
-    ASSERT_FALSE(parent.empty());
+    if (policy) {
+        ASSERT_FALSE(parent.empty());
+    }
     auto adapted = AdaptIndexType({
         .index_type = "FLAT",
         .field_type = DataType::VECTOR_FLOAT,
@@ -1946,12 +1952,12 @@ TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
 }
 
 TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!policy) {
-        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    storage::InitializeQueryLoadExecutors();
     auto cache = TestIndexCacheConfig();
     cache.meta.cache_warmup_policy =
         CacheWarmupPolicy::CacheWarmupPolicy_Disable;

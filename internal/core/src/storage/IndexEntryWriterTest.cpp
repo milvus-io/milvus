@@ -50,7 +50,6 @@
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
-#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/AsyncLoadExecutor.h"
 #include <cstdlib>
 #include "storage/EntryStreamUtils.h"
@@ -2152,15 +2151,14 @@ class IndexEntryStreamAdmissionTest
     folly::CancellationSource cancellation_;
 };
 
-// Run alone in a fresh delegated cgroup, so the process-wide cgroup policy
+// Run alone in a fresh process so the query pools
 // and worker count are established before any storage worker is created.
 TEST_F(IndexEntryEncryptedV3Test, ForegroundPositionedReadWindow) {
-    const auto* mode = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!mode || !std::string_view(mode).starts_with("cpu.")) {
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
         GTEST_SKIP();
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(EnableLoadCPUCgroupPolicy(mode));
+    InitializeQueryLoadExecutors();
     ASSERT_EQ(GetQueryReadWorkerLimit(), 2);
     IndexEntryStreamConfigGuard restore;
     auto& admission = LoadAdmissionController::GetInstance();

@@ -26,8 +26,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
-#include <fstream>
+#include "folly/system/ThreadName.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadCPUCgroupPolicy.h"
+#include <fstream>
 #include <array>
 #include <numeric>
 #include "folly/executors/ManualExecutor.h"
@@ -759,9 +761,13 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     class RecordingStream : public storage::RemoteInputStream {
      public:
         using RemoteInputStream::RemoteInputStream;
+        std::string worker;
         std::string group;
         size_t
         ReadAt(void* data, size_t offset, size_t size) override {
+            if (storage::QueryLoadExecutorsEnabled()) {
+                worker = folly::getCurrentThreadName().value_or("");
+            }
             if (storage::LoadCPUCgroupPolicyEnabled()) {
                 std::ifstream membership("/proc/thread-self/cgroup");
                 std::getline(membership, group);
@@ -773,6 +779,9 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
         mode && !storage::LoadCPUCgroupPolicyEnabled() &&
         std::string_view(mode).starts_with("cpu.")) {
         ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(mode));
+    }
+    if (std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        storage::InitializeQueryLoadExecutors();
     }
     auto input = std::make_shared<RecordingStream>(
         std::make_shared<arrow::io::BufferReader>(
@@ -799,17 +808,24 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     ASSERT_TRUE(read());
     EXPECT_EQ(first, 42);
     EXPECT_EQ(next, 43);
-    if (storage::LoadCPUCgroupPolicyEnabled()) {
-        EXPECT_TRUE(input->group.ends_with("/milvus-load"));
-        std::ifstream membership("/proc/thread-self/cgroup");
-        std::string parent;
-        ASSERT_TRUE(std::getline(membership, parent));
+    if (storage::QueryLoadExecutorsEnabled()) {
+        EXPECT_FALSE(input->worker.starts_with("SEGC_QSLOAD_"));
+        if (storage::LoadCPUCgroupPolicyEnabled()) {
+            EXPECT_TRUE(input->group.ends_with("/milvus-load"));
+        }
         OpContext query;
         query.runtime_load_priority = LoadSchedulingPriority::Urgent;
         reader->SetLoadContext(&query, {});
+        input->worker.clear();
         input->group.clear();
         ASSERT_TRUE(read());
-        EXPECT_EQ(input->group, parent);
+        EXPECT_TRUE(input->worker.starts_with("SEGC_QSLOAD_"));
+        if (storage::LoadCPUCgroupPolicyEnabled()) {
+            std::ifstream membership("/proc/thread-self/cgroup");
+            std::string parent;
+            ASSERT_TRUE(std::getline(membership, parent));
+            EXPECT_EQ(input->group, parent);
+        }
     }
 }
 

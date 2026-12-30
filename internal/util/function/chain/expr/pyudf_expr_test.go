@@ -217,9 +217,61 @@ func TestPyUDFExprValidateArgs(t *testing.T) {
 	assert.Error(t, expr.ValidateArgs(nil))
 	assert.Error(t, expr.ValidateArgs([]*schemapb.FunctionChainExprArg{nil}))
 	assert.Error(t, expr.ValidateArgs([]*schemapb.FunctionChainExprArg{pyUDFLiteralArg(stringParam("value"))}))
+	for _, tc := range []struct {
+		args    []*schemapb.FunctionChainExprArg
+		message string
+	}{
+		{[]*schemapb.FunctionChainExprArg{pyUDFColumnArg("a"), pyUDFLiteralArg(intParam(1))}, "py_udf: literal expr arg[1] is not supported"},
+		{[]*schemapb.FunctionChainExprArg{pyUDFLiteralArg(doubleParam(0.5)), pyUDFColumnArg("a")}, "py_udf: literal expr arg[0] is not supported"},
+	} {
+		err := expr.ValidateArgs(tc.args)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.ErrorContains(t, err, tc.message)
+	}
 	assert.NoError(t, expr.ValidateArgs([]*schemapb.FunctionChainExprArg{
 		pyUDFColumnArg("a"), pyUDFColumnArg("a"), pyUDFColumnArg("b"),
 	}))
+}
+
+func TestPyUDFExprExecuteRejectsMixedScalarInputs(t *testing.T) {
+	enablePyUDFForTest(t)
+	mockPyUDFPath(t, nil)
+	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer pool.AssertSize(t, 0)
+	input := newPyUDFFloat32Chunked(pool, [][]float32{{1, 2}, {3}})
+	defer input.Release()
+
+	calls := 0
+	client := &fakePyUDFClient{execute: func(_ context.Context, req pyudf.ExecuteRequest) ([]*arrow.Chunked, error) {
+		calls++
+		require.Len(t, req.Inputs, 1)
+		require.Same(t, input, req.Inputs[0])
+		return []*arrow.Chunked{newPyUDFFloat32Chunked(pool, [][]float32{{2, 4}, {6}})}, nil
+	}}
+	e, err := NewPyUDFExpr("rank_udf", nil, client)
+	require.NoError(t, err)
+	ctx := types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank)
+	for _, tc := range []struct {
+		inputs  []types.ExprInput
+		message string
+	}{
+		{[]types.ExprInput{types.ColumnInput(input), types.ScalarInput(intParam(1))}, "scalar input at arg[1] is not supported"},
+		{[]types.ExprInput{types.ScalarInput(doubleParam(0.5)), types.ColumnInput(input)}, "scalar input at arg[0] is not supported"},
+	} {
+		outputs, err := e.Execute(ctx, tc.inputs)
+		require.Zero(t, calls)
+		require.Nil(t, outputs)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.ErrorContains(t, err, tc.message)
+	}
+
+	outputs, err := e.Execute(ctx, types.ColumnInputs(input))
+	require.NoError(t, err)
+	defer releasePyUDFOutputs(outputs)
+	require.Len(t, outputs, 1)
+	require.Equal(t, 1, calls)
 }
 
 func TestPyUDFExprExecute(t *testing.T) {
@@ -242,7 +294,7 @@ func TestPyUDFExprExecute(t *testing.T) {
 	}}
 	e, err := NewPyUDFExpr("rank_udf", params, client)
 	require.NoError(t, err)
-	outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), []*arrow.Chunked{input, input})
+	outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), types.ColumnInputs(input, input))
 	require.NoError(t, err)
 	require.Len(t, outputs, 1)
 	releasePyUDFOutputs(outputs)
@@ -275,7 +327,7 @@ func TestPyUDFExprCreatesClientOnlyForExecution(t *testing.T) {
 	require.Zero(t, created)
 	ctx := types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank)
 	for range 2 {
-		outputs, err := e.Execute(ctx, []*arrow.Chunked{input})
+		outputs, err := e.Execute(ctx, types.ColumnInputs(input))
 		require.NoError(t, err)
 		require.Len(t, outputs, 1)
 		releasePyUDFOutputs(outputs)
@@ -306,7 +358,7 @@ func TestPyUDFExprClientInitializationErrorsRemainSystemErrors(t *testing.T) {
 			defer mockey.Mock(pyudf.NewClient).Return(nil, tc.clientErr).Build().UnPatch()
 			e, err := NewPyUDFExpr("rank_udf", nil, nil)
 			require.NoError(t, err)
-			_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), []*arrow.Chunked{input})
+			_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), types.ColumnInputs(input))
 			require.ErrorIs(t, err, tc.want)
 			status := merr.Status(err)
 			require.Equal(t, merr.Code(tc.want), status.Code)
@@ -337,7 +389,7 @@ func TestPyUDFExprExecuteErrors(t *testing.T) {
 			mockPyUDFPath(t, nil)
 			e, err := NewPyUDFExpr("rank_udf", nil, &fakePyUDFClient{execute: func(context.Context, pyudf.ExecuteRequest) ([]*arrow.Chunked, error) { return nil, tc.err }})
 			require.NoError(t, err)
-			outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), []*arrow.Chunked{input})
+			outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), types.ColumnInputs(input))
 			require.Nil(t, outputs)
 			require.ErrorIs(t, err, tc.expected)
 			require.ErrorIs(t, err, tc.err)
@@ -351,15 +403,15 @@ func TestPyUDFExprExecuteErrors(t *testing.T) {
 			return nil, nil
 		}})
 		require.NoError(t, err)
-		_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), []*arrow.Chunked{input})
+		_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), types.ColumnInputs(input))
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	})
 	t.Run("context_and_stage", func(t *testing.T) {
 		e, err := NewPyUDFExpr("rank_udf", nil, &fakePyUDFClient{})
 		require.NoError(t, err)
-		_, err = e.Execute(nil, []*arrow.Chunked{input})
+		_, err = e.Execute(nil, types.ColumnInputs(input))
 		require.ErrorContains(t, err, "function context is nil")
-		_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL0Rerank), []*arrow.Chunked{input})
+		_, err = e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL0Rerank), types.ColumnInputs(input))
 		require.ErrorContains(t, err, "is not supported")
 	})
 }
@@ -428,7 +480,7 @@ func TestPyUDFExprValidationErrorReleasesOutputs(t *testing.T) {
 		return []*arrow.Chunked{newPyUDFFloat32Chunked(pool, [][]float32{{1, 2}}), newPyUDFFloat32Chunked(pool, [][]float32{{1}})}, nil
 	}})
 	require.NoError(t, err)
-	outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), []*arrow.Chunked{input})
+	outputs, err := e.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL2Rerank), types.ColumnInputs(input))
 	require.Nil(t, outputs)
 	require.ErrorIs(t, err, merr.ErrFunctionFailed)
 }

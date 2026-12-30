@@ -208,6 +208,8 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     if (std::string(mode) == "fallback") {
         EXPECT_FALSE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
         EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
+        EXPECT_FALSE(QueryLoadExecutorsEnabled());
+        EXPECT_EQ(RetrieveLoadPriority(), LoadSchedulingPriority::High);
         EXPECT_EQ(Membership(), parent);
         return;
     }
@@ -259,6 +261,8 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     }
     ASSERT_TRUE(InitLoadCPUCgroupPolicy(mode));
     ASSERT_TRUE(LoadCPUCgroupPolicyEnabled());
+    ASSERT_TRUE(QueryLoadExecutorsEnabled());
+    ASSERT_EQ(RetrieveLoadPriority(), LoadSchedulingPriority::Urgent);
     EXPECT_EQ(Membership(), parent);
     const auto child =
         parent + (parent.ends_with("/") ? "" : "/") + "milvus-load";
@@ -393,8 +397,7 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     SetAsyncLoadThreadPoolSize(2);
     EXPECT_EQ(GetAsyncLoadWorkerLimit(), 2 + extra);
     auto high = ResolveLoadExecutor({}, LoadSchedulingPriority::High);
-    auto urgent =
-        ResolveLoadExecutor(high.copy(), LoadSchedulingPriority::Urgent);
+    auto urgent = ResolveLoadExecutor(high.copy(), RetrieveLoadPriority());
     auto low = ResolveLoadExecutor(urgent.copy(), LoadSchedulingPriority::Low);
     EXPECT_EQ(folly::via(high.get(), &Membership).get(), child);
     const auto nice = getpriority(PRIO_PROCESS, 0);

@@ -15,8 +15,9 @@
 // limitations under the License.
 
 #include "common/CGoCatch.h"
-#include "storage/storage_c.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadCPUCgroupPolicy.h"
+#include "storage/storage_c.h"
 
 #include <algorithm>
 #include <exception>
@@ -187,6 +188,16 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
 bool
 InitLoadCPUCgroupPolicy(const char* policy) {
     return policy && milvus::storage::EnableLoadCPUCgroupPolicy(policy);
+}
+
+bool
+InitQueryLoadExecutors() {
+    try {
+        milvus::storage::InitializeQueryLoadExecutors();
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 CStatus

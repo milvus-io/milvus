@@ -20,6 +20,7 @@
 #include <cstddef>
 #include "folly/Executor.h"
 #include "folly/Function.h"
+#include "common/LoadSchedulingPriority.h"
 
 namespace milvus::storage {
 
@@ -32,9 +33,20 @@ folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load);
 
-// Startup only. Publish the foreground pools only if the policy commits.
+// Startup only. Publish both fixed pools together after construction.
+void
+InitializeQueryLoadExecutors();
+
+// Only publish new pools if the optional CPU policy commits before timeout.
 bool
 InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
+
+bool
+QueryLoadExecutorsEnabled() noexcept;
+
+// Preserve the legacy High priority until both query pools are available.
+LoadSchedulingPriority
+RetrieveLoadPriority() noexcept;
 
 // Blocking foreground reads and native index loads share this pool.
 // Do not synchronously wait for another task on the same pool.

@@ -78,18 +78,12 @@ func (o *FilterOp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorR
 	if o.function == nil {
 		return nil, merr.WrapErrServiceInternalMsg("filter_op: function is nil")
 	}
-	inputs, err := o.ReadInputColumns("filter_op", input)
+	inputs, err := o.ReadExprInputs("filter_op", input)
 	if err != nil {
 		return nil, err
 	}
 	outputs, err := o.function.Execute(ctx, inputs)
-	defer func() {
-		for _, output := range outputs {
-			if output != nil {
-				output.Release()
-			}
-		}
-	}()
+	defer func() { releaseChunkedColumns(outputs) }()
 	if err != nil {
 		return nil, merr.Wrap(err, "filter_op: function execution failed")
 	}
@@ -135,8 +129,14 @@ func NewFilterOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionB
 	if err != nil {
 		return nil, merr.Wrap(err, "filter function")
 	}
-	if len(repr.Inputs) == 0 {
+	inputs, internalInputs := bindExprInputs(fn, repr.Inputs)
+	if len(inputs) == 0 {
 		return nil, merr.WrapErrParameterMissingMsg("filter_op: inputs is required")
 	}
-	return NewFilterOp(fn, repr.Inputs)
+	op, err := NewFilterOp(fn, inputs)
+	if err != nil {
+		return nil, err
+	}
+	op.setExprArgs(repr.Function.Args, internalInputs)
+	return op, nil
 }

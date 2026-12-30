@@ -626,7 +626,7 @@ func TestExplainV2Authorization(t *testing.T) {
 		username = "explainer"
 		role     = "explain_reader"
 	)
-	proxy.InitEmptyMetaCacheForTest()
+	t.Cleanup(proxy.InitEmptyMetaCacheForTest().Close)
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
 	grant := func(objectType commonpb.ObjectType, objectName string, priv commonpb.ObjectPrivilege, dbName string) {
@@ -696,10 +696,25 @@ func TestExplainV2Authorization(t *testing.T) {
 		}
 	})
 
+	key := proxy.Params.ProxyCfg.ResolveAliasForPrivilege.Key
+	require.NoError(t, paramtable.Get().Save(key, "true"))
+	defer paramtable.Get().Reset(key)
+	t.Run("stable alias passes both Search privilege checks", func(t *testing.T) {
+		schema, err := metacache.NewSchemaInfo(generateCollectionSchema(schemapb.DataType_Int64, false, true))
+		require.NoError(t, err)
+		cache := proxy.NewMockCache(t)
+		cache.EXPECT().ResolveCollectionAlias(mock.Anything, "db1", "books_alias").Return(DefaultCollectionName, nil).Twice()
+		cache.EXPECT().GetCollectionSchema(mock.Anything, "db1", "books_alias").Return(schema, nil).Once()
+		p := newExplainProxy(t, 0)
+		engine := newRESTV2ServerForRBACTest(t, explainProxyWithMetaCache{explainProxy: p, metaCache: cache})
+		body := strings.Replace(explainTestBody, `"book"`, `"books_alias"`, 1)
+		_, ret := postExplain(t, engine, body, withDB("db1"))
+		require.Equal(t, merr.Code(nil), ret.Code, ret.Message)
+		require.NotNil(t, p.received)
+		assert.Equal(t, "books_alias", p.received.GetCollectionName())
+	})
+
 	t.Run("recheck after an alias changes during preparation", func(t *testing.T) {
-		key := proxy.Params.ProxyCfg.ResolveAliasForPrivilege.Key
-		require.NoError(t, paramtable.Get().Save(key, "true"))
-		defer paramtable.Get().Reset(key)
 		schema, err := metacache.NewSchemaInfo(generateCollectionSchema(schemapb.DataType_Int64, false, true))
 		require.NoError(t, err)
 		for _, tc := range searches {

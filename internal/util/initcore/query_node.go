@@ -73,6 +73,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
 		return err
 	}
+
 	nodeID := paramtable.GetNodeID()
 
 	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
@@ -198,16 +199,27 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	mlog.Info(ctx, "Load CPU queue configured (restart required)",
 		mlog.Bool("useSequenceQueue", useSequenceQueue))
 
-	// Standalone and QueryNode share this setup with dedicated StreamingNodes.
-	policy := paramtable.Get().QueryNodeCfg.LoadCPUCgroupPolicy.GetValue()
-	if policy != "off" && useQueryNodeLoadCPUCgroupPolicy(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
-		cPolicy := C.CString(policy)
-		enabled := C.InitLoadCPUCgroupPolicy(cPolicy)
-		C.free(unsafe.Pointer(cPolicy))
-		if enabled {
-			mlog.Info(ctx, "enabled load CPU cgroup policy", mlog.String("policy", policy))
-		} else {
-			mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
+	if useQueryNodeLoadScheduling(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
+		policy := paramtable.Get().QueryNodeCfg.LoadCPUCgroupPolicy.GetValue()
+		var applied bool
+		if policy != "off" {
+			cPolicy := C.CString(policy)
+			applied = bool(C.InitLoadCPUCgroupPolicy(cPolicy))
+			C.free(unsafe.Pointer(cPolicy))
+			if applied {
+				mlog.Info(ctx, "enabled load CPU cgroup policy", mlog.String("policy", policy))
+			} else {
+				mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check write access to the delegated cgroup v2 hierarchy, CPU controller availability and policy support", mlog.String("policy", policy))
+			}
+		}
+		// The policy activates both pools on success. The explicit option
+		// also works when the parent cgroup cannot be delegated.
+		if !applied && paramtable.Get().QueryNodeCfg.SeparateQueryLoadPools.GetAsBool() {
+			if C.InitQueryLoadExecutors() {
+				mlog.Info(ctx, "enabled dedicated query load pools")
+			} else {
+				mlog.Warn(ctx, "could not create query load pools, continuing with shared workers")
+			}
 		}
 	}
 

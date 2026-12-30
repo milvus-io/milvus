@@ -24,7 +24,7 @@
 #include "storage/LocalChunkManager.h"
 #include "storage/Util.h"
 #include "common/FieldData.h"
-#include "storage/LoadCPUCgroupPolicy.h"
+#include "storage/AsyncLoadExecutor.h"
 #include <cstdlib>
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -149,11 +149,11 @@ TEST(ChunkTranslatorDownloadTest, ShortReadFailsBeforeDecode) {
 }
 
 TEST_P(ChunkTranslatorAwaitTest, UrgentDownloadBypassesBlockedHighPool) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
-    if (!policy) {
-        GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
     }
-    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    storage::InitializeQueryLoadExecutors();
     auto schema = std::make_shared<Schema>();
     const auto field = schema->AddDebugField("value", DataType::INT64);
     auto cm = storage::RemoteChunkManagerSingleton::GetInstance()

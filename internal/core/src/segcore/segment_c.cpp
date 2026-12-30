@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include "segcore/segment_c.h"
+#include "storage/AsyncLoadExecutor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/abi.h>
@@ -988,7 +989,8 @@ AsyncRetrieve(CTraceContext c_trace,
             milvus::tracer::StorageTrace trace("SegCoreRetrieve", parent);
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+            op_ctx.runtime_load_priority =
+                milvus::storage::RetrieveLoadPriority();
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
@@ -1565,7 +1567,8 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
                                                parent);
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+            op_ctx.runtime_load_priority =
+                milvus::storage::RetrieveLoadPriority();
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
@@ -1752,7 +1755,8 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
                                                parent);
 
             milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+            op_ctx.runtime_load_priority =
+                milvus::storage::RetrieveLoadPriority();
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(

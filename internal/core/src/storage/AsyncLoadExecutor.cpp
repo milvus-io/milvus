@@ -44,6 +44,8 @@ MakeAsyncLoadThreadFactory() {
 #endif
 }
 
+std::atomic<bool> query_pools_ready{false};
+
 // Keeps configuration lazy and serializes resizes separately from executor
 // acquisition, so a finishing worker can acquire a keep-alive during shrink.
 struct DefaultExecutorState {
@@ -52,7 +54,7 @@ struct DefaultExecutorState {
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
-    // Published with the pools when the load CPU cgroup policy becomes active.
+    // Immutable once the query pools are published.
     size_t query_threads = 0;
     size_t sync_threads = 0;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_sync;
@@ -96,7 +98,7 @@ GetDefaultAsyncLoadExecutor() {
 folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load) {
-    if (!LoadCPUCgroupPolicyEnabled()) {
+    if (!QueryLoadExecutorsEnabled()) {
         return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
     }
     auto& state = GetDefaultExecutorState();
@@ -114,7 +116,26 @@ SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
 }
 
 bool
+QueryLoadExecutorsEnabled() noexcept {
+    return query_pools_ready.load(std::memory_order_acquire);
+}
+
+LoadSchedulingPriority
+RetrieveLoadPriority() noexcept {
+    return QueryLoadExecutorsEnabled() ? LoadSchedulingPriority::Urgent
+                                       : LoadSchedulingPriority::High;
+}
+
+void
+InitializeQueryLoadExecutors() {
+    InitializeQueryLoadExecutors([] { return true; });
+}
+
+bool
 InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
+    if (QueryLoadExecutorsEnabled()) {
+        return commit();
+    }
     // Create fixed workers here on the startup thread. A lazy worker
     // spawned by a background submitter would inherit its Linux nice.
     auto& state = GetDefaultExecutorState();
@@ -140,10 +161,14 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     if (!commit()) {
         return false;
     }
+    if (state.query_load) {
+        return true;
+    }
     state.query_threads = query_threads;
     state.sync_threads = sync_threads;
     state.query_sync = std::move(sync);
     state.query_load = std::move(query);
+    query_pools_ready.store(true, std::memory_order_release);
     return true;
 }
 
@@ -154,16 +179,15 @@ GetQuerySyncExecutor() {
 
 size_t
 GetQueryReadWorkerLimit() {
-    return LoadCPUCgroupPolicyEnabled() ? GetDefaultExecutorState().sync_threads
-                                        : 0;
+    return QueryLoadExecutorsEnabled() ? GetDefaultExecutorState().sync_threads
+                                       : 0;
 }
 
 size_t
 GetAsyncLoadWorkerLimit() {
     const auto background = static_cast<size_t>(GetAsyncLoadThreadPoolSize());
     const auto& state = GetDefaultExecutorState();
-    return background +
-           (LoadCPUCgroupPolicyEnabled() ? state.query_threads : 0);
+    return background + (QueryLoadExecutorsEnabled() ? state.query_threads : 0);
 }
 
 void
