@@ -49,10 +49,10 @@ func TestReopenedIndexStartsEmpty(t *testing.T) {
 
 	assert.Empty(t, idx.eng.FrozenGenerations(), "the engine directory is wiped at the open")
 	assert.DirExists(t, idx.sstStore.dir, "the sst directory stays for warm start")
-	assert.Zero(t, idx.segmentOf(t, 1), "the old key is gone")
+	assert.Zero(t, idx.partitionOf(t, 1), "the old key is gone")
 
 	idx.insert(t, 20, 3)
-	assert.EqualValues(t, 20, idx.segmentOf(t, 3))
+	assert.EqualValues(t, 20, idx.partitionOf(t, 3))
 }
 
 // TestOpenKeepsSSTDirForInstall checks that openIndex preserves the local sst
@@ -69,7 +69,7 @@ func TestOpenKeepsSSTDirForInstall(t *testing.T) {
 	idx.open(t)
 	assert.FileExists(t, leftover, "open keeps sst/ until Install reconciles it")
 	assert.Empty(t, idx.eng.FrozenGenerations())
-	assert.Zero(t, idx.segmentOf(t, 1))
+	assert.Zero(t, idx.partitionOf(t, 1))
 }
 
 // corruptedEngine stands for an engine that finds a damaged table file: every
@@ -160,7 +160,7 @@ func TestInstallDownloadsMissingTables(t *testing.T) {
 		assert.FileExists(t, sstPath(idx.sstStore.dir, sst.ID(id)))
 	}
 	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
-	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
+	assert.EqualValues(t, 10, idx.partitionOf(t, 1))
 }
 
 func TestInstallIfNewerIgnoresAnOlderVersion(t *testing.T) {
@@ -181,5 +181,5 @@ func TestInstallIfNewerIgnoresAnOlderVersion(t *testing.T) {
 	assert.EqualValues(t, 2, idx.sstStore.version())
 	assert.Equal(t, paths, idx.sstStore.installedPaths)
 	assert.Equal(t, tables, idx.eng.Stats().CommittedTables)
-	assert.EqualValues(t, 20, idx.segmentOf(t, 2))
+	assert.EqualValues(t, 20, idx.partitionOf(t, 2))
 }

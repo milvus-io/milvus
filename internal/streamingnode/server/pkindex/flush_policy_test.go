@@ -29,13 +29,15 @@ func TestPickFlushesPerIndexTriggers(t *testing.T) {
 	pendingIdx := &Index{}
 	explicitIdx := &Index{}
 	sizedIdx := &Index{}
+	activeL0Idx := &Index{}
 	smallIdx := &Index{}
 	notCoveredIdx := &Index{}
 
 	params := Params{
-		ActiveBytes:   100,
-		TailBytes:     math.MaxUint64,
-		SoftWatermark: math.MaxUint64,
+		ActiveBytes:      100,
+		MaxActiveL0Files: 12,
+		TailBytes:        math.MaxUint64,
+		SoftWatermark:    math.MaxUint64,
 	}
 	state := flushPolicyState{
 		lastObserved: 50,
@@ -43,8 +45,9 @@ func TestPickFlushesPerIndexTriggers(t *testing.T) {
 			{idx: pendingIdx, runnable: true, hasPending: true},
 			{idx: explicitIdx, runnable: true, dirty: true, lastCommitted: 20, requestedFlushTT: 50},
 			{idx: notCoveredIdx, runnable: true, dirty: true, lastCommitted: 20, requestedFlushTT: 60},
-			{idx: sizedIdx, runnable: true, dirty: true, activeBytes: 100},
-			{idx: smallIdx, runnable: true, dirty: true, activeBytes: 99},
+			{idx: sizedIdx, runnable: true, dirty: true, activeBytes: 100, activeL0Files: 20},
+			{idx: activeL0Idx, runnable: true, dirty: true, activeBytes: 10, activeL0Files: 12},
+			{idx: smallIdx, runnable: true, dirty: true, activeBytes: 99, activeL0Files: 11},
 		},
 	}
 
@@ -53,8 +56,68 @@ func TestPickFlushesPerIndexTriggers(t *testing.T) {
 		{idx: pendingIdx, trigger: flushTriggerPending},
 		{idx: explicitIdx, trigger: flushTriggerExplicit},
 		{idx: sizedIdx, trigger: flushTriggerSize},
+		{idx: activeL0Idx, trigger: flushTriggerActiveL0},
 	}, out)
 	assert.True(t, next.IsZero())
+}
+
+func TestPickFlushesActiveL0TriggerGuards(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	idx := &Index{}
+
+	t.Run("non-positive MaxActiveL0Files disables trigger", func(t *testing.T) {
+		for _, limit := range []int{0, -1} {
+			params := Params{
+				ActiveBytes:      math.MaxUint64,
+				MaxActiveL0Files: limit,
+				TailBytes:        math.MaxUint64,
+				SoftWatermark:    math.MaxUint64,
+			}
+			state := flushPolicyState{
+				candidates: []flushCandidate{
+					{idx: idx, runnable: true, dirty: true, activeL0Files: 100},
+				},
+			}
+			out, _ := pickFlushes(state, params, now)
+			assert.Empty(t, out)
+		}
+	})
+
+	t.Run("clean index does not trigger active_l0", func(t *testing.T) {
+		params := Params{
+			ActiveBytes:      math.MaxUint64,
+			MaxActiveL0Files: 4,
+			TailBytes:        math.MaxUint64,
+			SoftWatermark:    math.MaxUint64,
+		}
+		state := flushPolicyState{
+			candidates: []flushCandidate{
+				{idx: idx, runnable: true, dirty: false, activeL0Files: 10},
+			},
+		}
+		out, _ := pickFlushes(state, params, now)
+		assert.Empty(t, out)
+	})
+
+	t.Run("active_l0 beats WAL-bound triggers without duplication", func(t *testing.T) {
+		params := Params{
+			ActiveBytes:      math.MaxUint64,
+			MaxActiveL0Files: 4,
+			TailBytes:        10,
+			SoftWatermark:    20,
+			StallTimeout:     time.Minute,
+		}
+		state := flushPolicyState{
+			tail:                WALTailSnapshot{Bytes: 100, CompletedTimeTick: 100},
+			holdsCheckpointBack: true,
+			stalledFor:          10 * time.Minute,
+			candidates: []flushCandidate{
+				{idx: idx, runnable: true, dirty: true, lastCommitted: 10, activeL0Files: 4},
+			},
+		}
+		out, _ := pickFlushes(state, params, now)
+		assert.Equal(t, []flushPick{{idx: idx, trigger: flushTriggerActiveL0}}, out)
+	})
 }
 
 func TestPickFlushesBackoffReturnsEarliestNext(t *testing.T) {
