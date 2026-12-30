@@ -178,6 +178,27 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         return;
     }
+    // Run pinned to a CPU excluded by the pre-existing child's cpuset.
+    if (std::string_view(mode) == "affinity") {
+        const auto weight =
+            "/sys/fs/cgroup" + parent.substr(3) + "/milvus-load/cpu.weight";
+        std::string before;
+        ASSERT_TRUE(std::ifstream(weight) >> before);
+        auto entered = std::make_shared<std::atomic<bool>>(false);
+        EXPECT_FALSE(detail::EnableWithProbeGate(
+            before == "10" ? "cpu.weight=11" : "cpu.weight=10",
+            [entered](detail::SetupStage stage) {
+                if (stage == detail::SetupStage::InChild) {
+                    entered->store(true);
+                }
+            }));
+        EXPECT_TRUE(entered->load());
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
+        std::string after;
+        ASSERT_TRUE(std::ifstream(weight) >> after);
+        EXPECT_EQ(after, before);
+        return;
+    }
     if (std::string(mode) == "fallback") {
         EXPECT_FALSE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
         EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
