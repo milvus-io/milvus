@@ -270,6 +270,7 @@ func TestResolvePChannelInfoByVChannel(t *testing.T) {
 	t.Run("matched assignment", func(t *testing.T) {
 		w := &walAccesserImpl{
 			lifetime: typeutil.NewLifetime(),
+			ctx:      t.Context(),
 			streamingCoordClient: newResolvePChannelInfoTestClient(t, &types.VersionedStreamingNodeAssignments{
 				Assignments: map[int64]types.StreamingNodeAssignment{
 					100: {
@@ -284,6 +285,7 @@ func TestResolvePChannelInfoByVChannel(t *testing.T) {
 				},
 			}, nil),
 		}
+		w.assignments = w.streamingCoordClient.Assignment()
 		defer w.Close()
 
 		pchannelInfo, err := w.ResolvePChannelInfo(context.Background(), vchannel)
@@ -295,6 +297,7 @@ func TestResolvePChannelInfoByVChannel(t *testing.T) {
 	t.Run("missing assignment", func(t *testing.T) {
 		w := &walAccesserImpl{
 			lifetime: typeutil.NewLifetime(),
+			ctx:      t.Context(),
 			streamingCoordClient: newResolvePChannelInfoTestClient(t, &types.VersionedStreamingNodeAssignments{
 				Assignments: map[int64]types.StreamingNodeAssignment{
 					100: {
@@ -303,6 +306,7 @@ func TestResolvePChannelInfoByVChannel(t *testing.T) {
 				},
 			}, nil),
 		}
+		w.assignments = w.streamingCoordClient.Assignment()
 		defer w.Close()
 
 		pchannelInfo, err := w.ResolvePChannelInfo(context.Background(), vchannel)

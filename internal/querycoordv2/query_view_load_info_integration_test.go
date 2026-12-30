@@ -3,6 +3,7 @@ package querycoordv2
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/google/uuid"
@@ -18,6 +19,8 @@ import (
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -74,7 +77,6 @@ func TestQueryViewLoadInfoInitializationAndRecovery(t *testing.T) {
 		t.Cleanup(func() {
 			deps.queryNodeManager.Close()
 			deps.streamingNodeHandler.Close()
-			deps.streamingCoordClient.Close()
 		})
 		configs, err := loadmgr.RecoverLoadConfigStore(ctx, deps.loadConfigDependencies)
 		require.NoError(t, err)
@@ -110,7 +112,6 @@ func TestDefaultQViewsRuntimeSources(t *testing.T) {
 		client, _ := kvfactory.GetEtcdAndPath()
 		deps := newDefaultQViewsRuntimeDependencies(nil, nil, client, nil, &coordMocks.MixCoord{})
 		defer deps.queryNodeManager.Close()
-		defer deps.streamingCoordClient.Close()
 		defer deps.streamingNodeHandler.Close()
 		require.Equal(t, []string{"p"}, deps.pchannels)
 		version, err := deps.loadConfigDependencies.AllocateVersion(t.Context())
@@ -126,6 +127,59 @@ func TestDefaultQViewsRuntimeSources(t *testing.T) {
 		_, err = deps.vchannels(t.Context(), 1)
 		require.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func TestQViewsInitFailureStopsLocalDiscovery(t *testing.T) {
+	// Until activation the resolver can be blocked waiting for the balancer.
+	stopped := make(chan struct{})
+	defer mockey.Mock(balance.GetWithContext).To(func(ctx context.Context) (balancer.Balancer, error) {
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	}).Build().UnPatch()
+	defer mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{}).Build().UnPatch()
+	client, _ := kvfactory.GetEtcdAndPath()
+	s := &Server{ctx: t.Context(), etcdCli: client, meta: &meta.Meta{}}
+	require.ErrorContains(t, s.initQViewsRuntime(nil), "query view catalog")
+	require.Nil(t, s.qviewsRuntime)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed QViews initialization did not stop local discovery")
+	}
+}
+
+func TestQViewsRuntimeHandlerDependencies(t *testing.T) {
+	defer mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{}).Build().UnPatch()
+	client, _ := kvfactory.GetEtcdAndPath()
+	deps := newDefaultQViewsRuntimeDependencies(nil, nil, client, nil, nil)
+	defer deps.queryNodeManager.Close()
+	defer deps.streamingNodeHandler.Close()
+
+	// Exercise dependency validation and the fallback from an injected
+	// handler to its QueryViewSyncClient, without opening a sync stream.
+	partial := qviewsRuntimeDependencies{}
+	checkMissing := func(name string) {
+		t.Helper()
+		_, err := newQViewsRuntime(t.Context(), partial)
+		require.ErrorContains(t, err, name)
+	}
+	checkMissing("query view catalog")
+	partial.queryViewCatalog = &fakeQueryViewCatalog{}
+	checkMissing("resource group manager")
+	partial.resourceGroupManager = &fakeRuntimeResourceGroupManager{}
+	checkMissing("DataView provider")
+	partial.dataViewProvider = newRuntimeDataViewProvider(t)
+	checkMissing("querynode client")
+	partial.queryNodeClient = &fakeRuntimeQueryNodeClient{}
+	checkMissing("querynode manager")
+	partial.queryNodeClient = nil
+	partial.queryNodeManager = deps.queryNodeManager
+	checkMissing("streamingnode query view sync client")
+	partial.streamingNodeHandler = deps.streamingNodeHandler
+	defer mockey.Mock(loadmgr.RecoverLoadConfigStore).Return(nil, context.Canceled).Build().UnPatch()
+	_, err := newQViewsRuntime(t.Context(), partial)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestReconcileSchemaVersionProvider(t *testing.T) {

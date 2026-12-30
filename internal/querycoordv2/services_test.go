@@ -48,8 +48,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
-	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	sbalance "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -1365,12 +1363,11 @@ func (suite *ServiceSuite) TestLegacyMetadataMetrics() {
 
 func (suite *ServiceSuite) TestGetReplicas() {
 	ctx := context.Background()
-	suite.server.qviewsRuntime.streamingCoordClient = streamingcoordclient.NewClient(suite.server.etcdCli)
 	assignments := &types.VersionedStreamingNodeAssignments{Assignments: map[int64]types.StreamingNodeAssignment{
 		9: {NodeInfo: types.StreamingNodeInfo{ServerID: 9, Address: "sn:9000"}, Channels: map[string]types.PChannelInfo{"p0": {Name: "p0"}}},
 	}}
 	var assignmentErr, placementErr error
-	patch := mockey.Mock((*assignment.AssignmentServiceImpl).GetLatestAssignments).To(func(_ *assignment.AssignmentServiceImpl, _ context.Context) (*types.VersionedStreamingNodeAssignments, error) {
+	patch := mockey.Mock(sbalance.LocalAssignmentWatcher.GetLatestAssignments).To(func(_ sbalance.LocalAssignmentWatcher, _ context.Context) (*types.VersionedStreamingNodeAssignments, error) {
 		return assignments, assignmentErr
 	}).Build()
 	defer patch.UnPatch()
