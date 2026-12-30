@@ -19,6 +19,7 @@ package compaction
 import (
 	"math"
 	"sort"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -97,10 +98,20 @@ func collectDroppedPartitionIDs(dps []*pkindexpb.DroppedPartition) []int64 {
 	return out
 }
 
-// safeExpireBeforeUs returns min(checkpointTT physical us, currentTSO physical us),
-// or 0 when either timestamp is zero or non-positive.
-func safeExpireBeforeUs(checkpointTT, currentTSO uint64) int64 {
-	if checkpointTT == 0 || currentTSO == 0 {
+// defaultTTLPurgeGrace is the conservative grace period subtracted from
+// min(checkpointTT, currentTSO) before DataNode compaction physically purges
+// expired 17-byte 0x02 TTL entries. A 7-day retention window keeps expired keys
+// in the index across non-iterator BeginTs/ReadTimestamp read windows, Bounded
+// staleness, cross-cluster clock skew, and CDC replication lag (including
+// SwitchOver, assuming CDC lag remains below 7 days), so Insert/Upsert/Delete
+// still emit AllPartitions companion deletes when reusing expired keys.
+const defaultTTLPurgeGrace = 7 * 24 * time.Hour
+
+// safeExpireBeforeUs returns min(checkpointTT physical us, currentTSO physical us)
+// minus grace, or 0 when either timestamp is zero/non-positive, grace is negative,
+// or subtracting grace would underflow to <= 0 (disabling TTL purge safely).
+func safeExpireBeforeUs(checkpointTT, currentTSO uint64, grace time.Duration) int64 {
+	if checkpointTT == 0 || currentTSO == 0 || grace < 0 {
 		return 0
 	}
 	cpMs, _ := tsoutil.ParseHybridTs(checkpointTT)
@@ -109,7 +120,12 @@ func safeExpireBeforeUs(checkpointTT, currentTSO uint64) int64 {
 	if minMs <= 0 {
 		return 0
 	}
-	return minMs * 1000
+	minUs := minMs * 1000
+	graceUs := grace.Microseconds()
+	if minUs <= graceUs {
+		return 0
+	}
+	return minUs - graceUs
 }
 
 // outputIDCount is the number of output IDs reserved for a compaction: twice

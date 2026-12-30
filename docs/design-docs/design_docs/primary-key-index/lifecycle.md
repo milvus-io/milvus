@@ -313,11 +313,21 @@ are supported natively without mutating the primary key index DDL flow:
   Bounded/Eventually readers and CDC secondaries never observe duplicate rows.
 - **Compaction purge**: Whenever compaction is planned for a manifest, DataCoord's
   compaction inspector computes `CompactionRequest.expire_before_us` strictly
-  from `min(physical_ms(manifest.checkpoint_time_tick), physical_ms(nowTSO)) * 1000`
-  (never local wall clock). DataNode's `ttlPurgeOperator` rewrites expired
-  `0x02` entries whose `ExpireAtUs <= expire_before_us` to `0x00` tombstones
-  (dropped outright on bottommost compaction), while leaving `9`-byte `0x01`
-  entries (including `NULL` `ttl_field`) untouched.
+  after `makePlan` as `min(physical_ms(manifest.checkpoint_time_tick), physical_ms(nowTSO)) * 1000 - 7d`
+  (returning `0` to disable TTL purge when the timestamp is zero/non-positive or
+  `<= 7d`; never falling back to local wall clock). DataNode's `ttlPurgeOperator`
+  rewrites expired `0x02` entries whose `ExpireAtUs <= expire_before_us` to
+  `0x00` tombstones (dropped outright on bottommost compaction), while leaving
+  `9`-byte `0x01` entries (including `NULL` `ttl_field`) untouched.
+  - **7-day grace contract**: Retaining expired `0x02` entries in the primary
+    key index for 7 days past expiry guarantees that re-inserts (`Insert`
+    upgraded to `Upsert V2`), `Upsert`, and `Delete` continue emitting
+    `AllPartitions` companion deletes across non-iterator `BeginTs`/`ReadTimestamp`
+    read windows, `Bounded` staleness, cross-cluster clock skew, and CDC
+    replication lag including `SwitchOver` (assuming CDC lag remains below
+    7 days). For `ttl_field` collections, read-side TTL filtering under
+    non-`Strong` consistency relies on Proxy deriving `EntityTtlPhysicalTime`
+    from the request timestamp (`BeginTs`) rather than `GuaranteeTimestamp`.
 
 ## Not done
 

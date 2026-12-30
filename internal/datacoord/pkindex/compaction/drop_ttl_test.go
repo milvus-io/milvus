@@ -77,14 +77,43 @@ func TestMakePlanDroppedPartitionsFullVsPartial(t *testing.T) {
 }
 
 func TestSafeExpireBeforeUs(t *testing.T) {
-	cp := tsoutil.ComposeTS(10_000, 5)
-	tsoHigher := tsoutil.ComposeTS(12_000, 1)
-	tsoLower := tsoutil.ComposeTS(8_000, 9)
+	const grace7d = defaultTTLPurgeGrace
+	require.Equal(t, 7*24*time.Hour, grace7d)
 
-	assert.Equal(t, int64(10_000_000), safeExpireBeforeUs(cp, tsoHigher))
-	assert.Equal(t, int64(8_000_000), safeExpireBeforeUs(cp, tsoLower))
-	assert.Equal(t, int64(0), safeExpireBeforeUs(0, tsoHigher))
-	assert.Equal(t, int64(0), safeExpireBeforeUs(cp, 0))
+	// Realistic epoch timestamps (> 7 days).
+	baseMs := int64(1_700_000_000_000)
+	cp := tsoutil.ComposeTS(baseMs, 5)
+	tsoHigher := tsoutil.ComposeTS(baseMs+2_000, 1)
+	tsoLower := tsoutil.ComposeTS(baseMs-2_000, 9)
+
+	// 7-day grace subtraction picks min(checkpoint, TSO) - 7d.
+	assert.Equal(t, baseMs*1000-grace7d.Microseconds(), safeExpireBeforeUs(cp, tsoHigher, grace7d))
+	assert.Equal(t, (baseMs-2_000)*1000-grace7d.Microseconds(), safeExpireBeforeUs(cp, tsoLower, grace7d))
+
+	// grace == 0 returns exact min physical microseconds.
+	assert.Equal(t, baseMs*1000, safeExpireBeforeUs(cp, tsoHigher, 0))
+	assert.Equal(t, (baseMs-2_000)*1000, safeExpireBeforeUs(cp, tsoLower, 0))
+
+	// Negative grace safely disables TTL purge (returns 0).
+	assert.Equal(t, int64(0), safeExpireBeforeUs(cp, tsoHigher, -time.Microsecond))
+	assert.Equal(t, int64(0), safeExpireBeforeUs(cp, tsoHigher, -time.Hour))
+
+	// Zero checkpoint or zero TSO disables TTL purge.
+	assert.Equal(t, int64(0), safeExpireBeforeUs(0, tsoHigher, grace7d))
+	assert.Equal(t, int64(0), safeExpireBeforeUs(cp, 0, grace7d))
+
+	// Boundary checks around minUs <= graceUs vs minUs == graceUs + 1.
+	exactGraceMs := grace7d.Milliseconds()
+	ttExactGrace := tsoutil.ComposeTS(exactGraceMs, 0)
+	ttBelowGrace := tsoutil.ComposeTS(exactGraceMs-1, 0)
+	assert.Equal(t, int64(0), safeExpireBeforeUs(ttBelowGrace, ttBelowGrace, grace7d))
+	assert.Equal(t, int64(0), safeExpireBeforeUs(ttExactGrace, ttExactGrace, grace7d))
+
+	// minUs == graceUs + 1 us (using sub-millisecond grace so minUs - graceUs == 1).
+	tt10s := tsoutil.ComposeTS(10_000, 0) // 10_000_000 us
+	assert.Equal(t, int64(1), safeExpireBeforeUs(tt10s, tt10s, 10*time.Second-time.Microsecond))
+	assert.Equal(t, int64(0), safeExpireBeforeUs(tt10s, tt10s, 10*time.Second))
+	assert.Equal(t, int64(0), safeExpireBeforeUs(tt10s, tt10s, 10*time.Second+time.Microsecond))
 }
 
 func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) {
@@ -107,16 +136,17 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		assert.Zero(t, tsCalls.Load())
 	})
 
-	t.Run("makePlan true calls allocTS and sets min(checkpoint, TSO)", func(t *testing.T) {
+	t.Run("makePlan true calls allocTS and sets min(checkpoint, TSO) - 7d grace", func(t *testing.T) {
+		baseMs := int64(1_700_000_000_000)
 		m := fourL0()
-		m.CheckpointTimeTick = tsoutil.ComposeTS(10_000, 0)
+		m.CheckpointTimeTick = tsoutil.ComposeTS(baseMs, 0)
 		committer := &fakeCommitter{current: m}
 		sched := task.NewMockGlobalScheduler(t)
 		insp := newTestInspector(t, testConfig(), committer, sched)
 		var tsCalls atomic.Int32
 		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
 			tsCalls.Add(1)
-			return tsoutil.ComposeTS(9_000, 0), nil
+			return tsoutil.ComposeTS(baseMs-1_000, 0), nil
 		})
 		var enqueued *Task
 		sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { enqueued = tk.(*Task) }).Once()
@@ -124,7 +154,24 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		insp.inspect(time.Now())
 		require.NotNil(t, enqueued)
 		assert.EqualValues(t, 1, tsCalls.Load())
-		assert.EqualValues(t, 9_000_000, enqueued.expireBeforeUs)
+		assert.EqualValues(t, (baseMs-1_000)*1000-defaultTTLPurgeGrace.Microseconds(), enqueued.expireBeforeUs)
+	})
+
+	t.Run("early timestamp below 7d grace sets expireBeforeUs to 0 without underflow", func(t *testing.T) {
+		m := fourL0()
+		m.CheckpointTimeTick = tsoutil.ComposeTS(10_000, 0)
+		committer := &fakeCommitter{current: m}
+		sched := task.NewMockGlobalScheduler(t)
+		insp := newTestInspector(t, testConfig(), committer, sched)
+		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
+			return tsoutil.ComposeTS(9_000, 0), nil
+		})
+		var enqueued *Task
+		sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { enqueued = tk.(*Task) }).Once()
+		insp.ManifestChanged(context.Background(), m)
+		insp.inspect(time.Now())
+		require.NotNil(t, enqueued)
+		assert.Zero(t, enqueued.expireBeforeUs)
 	})
 
 	t.Run("allocTS failure aborts launch without falling back to wall clock", func(t *testing.T) {

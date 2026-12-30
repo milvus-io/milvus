@@ -294,7 +294,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 			mlog.Warn(i.ctx, "pkindex compaction cannot allocate timestamp", mlog.FieldCollectionID(target.CollectionID), mlog.FieldVChannel(target.VChannel), mlog.Err(err))
 			return false
 		}
-		p.expireBeforeUs = safeExpireBeforeUs(m.GetCheckpointTimeTick(), nowTSO)
+		p.expireBeforeUs = safeExpireBeforeUs(m.GetCheckpointTimeTick(), nowTSO, defaultTTLPurgeGrace)
 	}
 	if i.ctx.Err() != nil {
 		return false

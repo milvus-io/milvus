@@ -426,10 +426,15 @@ message CompactionResult {
    resurrected. On bottommost compaction (`drop_tombstones = true`), `emit`
    physically drops both original and operator-emitted tombstones.
    In DataCoord `Inspector.launch`, `expire_before_us` is computed strictly
-   after `makePlan` succeeds as `min(checkpoint_time_tick physical us, TSO physical us)`
-   via `TimestampAllocator` (never falling back to local wall clock on TSO
-   errors). `dropped_partition_ids` is populated on all plans; `RetiredPartitions`
-   is set only on full-manifest plans covering `[0, len(groups)-1]`.
+   after `makePlan` succeeds as `min(checkpoint_time_tick physical us, TSO physical us) - 7d`
+   (clamped to `0` when the timestamp is zero/non-positive or `<= 7d`, disabling
+   TTL purge safely) via `TimestampAllocator` (never falling back to local wall
+   clock on TSO errors). The hardcoded 7-day grace window keeps expired entries
+   present in the primary key index across non-iterator `BeginTs`/`ReadTimestamp`
+   read windows, `Bounded` staleness, cross-cluster clock skew, and CDC
+   replication lag (including `SwitchOver`, assuming CDC lag stays below 7 days).
+   `dropped_partition_ids` is populated on all plans; `RetiredPartitions` is set
+   only on full-manifest plans covering `[0, len(groups)-1]`.
    The merge holds one iterator per input and one copied key in memory.
 3. **Split.** `splitOutput` in `output.go` writes the entries to `out/`. It
    takes the IDs from the reserved range in order. It closes a table when the

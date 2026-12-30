@@ -774,11 +774,9 @@ func (s *WriteDedupSuite) flush(ctx context.Context, collectionName string) {
 	s.WaitForFlush(ctx, segmentIDs.GetData(), flushTs, "", collectionName)
 }
 
-// manifestVersions returns the manifest version of the primary key index on
-// every vchannel of the collection, keyed by vchannel. A vchannel without a
-// manifest is absent. It returns an error instead of failing the test, so a
-// poll can retry it.
-func (s *WriteDedupSuite) manifestVersions(ctx context.Context, collectionName string) (map[string]int64, error) {
+// manifestPointers returns the ManifestPointer of the primary key index on
+// every vchannel of the collection, keyed by vchannel.
+func (s *WriteDedupSuite) manifestPointers(ctx context.Context, collectionName string) (map[string]*pkindexpb.ManifestPointer, error) {
 	descResp, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: collectionName})
 	if err != nil {
 		return nil, err
@@ -802,7 +800,7 @@ func (s *WriteDedupSuite) manifestVersions(ctx context.Context, collectionName s
 	}
 	indexID := indexResp.GetIndexDescriptions()[0].GetIndexID()
 
-	versions := make(map[string]int64)
+	pointers := make(map[string]*pkindexpb.ManifestPointer)
 	for _, vchannel := range descResp.GetVirtualChannelNames() {
 		key := path.Join(s.Cluster.RootPath(), "meta", manifest.PointerKey(descResp.GetCollectionID(), indexID, vchannel))
 		resp, err := s.Cluster.EtcdCli.Get(ctx, key)
@@ -816,6 +814,22 @@ func (s *WriteDedupSuite) manifestVersions(ctx context.Context, collectionName s
 		if err := proto.Unmarshal(resp.Kvs[0].Value, &p); err != nil {
 			return nil, err
 		}
+		pointers[vchannel] = &p
+	}
+	return pointers, nil
+}
+
+// manifestVersions returns the manifest version of the primary key index on
+// every vchannel of the collection, keyed by vchannel. A vchannel without a
+// manifest is absent. It returns an error instead of failing the test, so a
+// poll can retry it.
+func (s *WriteDedupSuite) manifestVersions(ctx context.Context, collectionName string) (map[string]int64, error) {
+	pointers, err := s.manifestPointers(ctx, collectionName)
+	if err != nil {
+		return nil, err
+	}
+	versions := make(map[string]int64, len(pointers))
+	for vchannel, p := range pointers {
 		versions[vchannel] = p.GetVersion()
 	}
 	return versions, nil
@@ -840,6 +854,45 @@ func (s *WriteDedupSuite) waitForManifest(ctx context.Context, collectionName st
 		return true
 	}, 60*time.Second, 500*time.Millisecond, "the flush must commit a manifest of the primary key index on every vchannel")
 	return versions
+}
+
+// waitForManifestAfter waits until every vchannel's manifest version is
+// strictly greater than prevVersions[vchannel] and reads the committed
+// Manifest bodies from object storage.
+func (s *WriteDedupSuite) waitForManifestAfter(ctx context.Context, collectionName string, prevVersions map[string]int64) map[string]*pkindexpb.Manifest {
+	descResp, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: collectionName})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(descResp.GetStatus()), descResp.GetStatus().GetReason())
+	vchannels := descResp.GetVirtualChannelNames()
+
+	var manifests map[string]*pkindexpb.Manifest
+	s.Require().Eventually(func() bool {
+		pointers, err := s.manifestPointers(ctx, collectionName)
+		if err != nil || len(pointers) != len(vchannels) {
+			return false
+		}
+		for _, vch := range vchannels {
+			p, ok := pointers[vch]
+			if !ok || p.GetVersion() <= prevVersions[vch] {
+				return false
+			}
+		}
+		loaded := make(map[string]*pkindexpb.Manifest, len(vchannels))
+		for _, vch := range vchannels {
+			raw, err := s.Cluster.ChunkManager.Read(ctx, pointers[vch].GetBodyKey())
+			if err != nil {
+				return false
+			}
+			var m pkindexpb.Manifest
+			if err := proto.Unmarshal(raw, &m); err != nil {
+				return false
+			}
+			loaded[vch] = &m
+		}
+		manifests = loaded
+		return true
+	}, 60*time.Second, 500*time.Millisecond, "the post-drop flush must commit a newer manifest version on every vchannel")
+	return manifests
 }
 
 // waitUntilQueryable waits until a query of the collection succeeds again:

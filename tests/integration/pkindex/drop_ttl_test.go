@@ -45,12 +45,28 @@ func (s *WriteDedupSuite) TestDropPartitionCleanupAndRecovery() {
 	collectionName := "TestPKIndexDropPart" + funcutil.GenRandomStr()
 	s.createAndLoadCollectionWithShards(ctx, collectionName, 2, []string{"p1", "p2"})
 
+	// Resolve p1's partition ID before dropping so we can assert its persisted
+	// DroppedPartition marker on the post-drop manifest.
+	showPartResp, err := s.Cluster.MilvusClient.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{
+		CollectionName: collectionName,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(showPartResp.GetStatus()), showPartResp.GetStatus().GetReason())
+	var p1ID int64
+	for i, name := range showPartResp.GetPartitionNames() {
+		if name == "p1" {
+			p1ID = showPartResp.GetPartitionIDs()[i]
+			break
+		}
+	}
+	s.Require().Positive(p1ID, "partition p1 must exist")
+
 	// Insert [0..9] (tag=1) into p1 and [10..19] (tag=2) into p2, then flush so
 	// p1 keys are committed in PKIndex SSTs.
 	s.insertToPartition(ctx, collectionName, "p1", 0, 10, 1)
 	s.insertToPartition(ctx, collectionName, "p2", 10, 10, 2)
 	s.flush(ctx, collectionName)
-	s.waitForManifest(ctx, collectionName)
+	preDropVersions := s.waitForManifest(ctx, collectionName)
 
 	// Insert additional unflushed keys [20..24] (tag=1) into p1 (live in memtable/WAL).
 	s.insertToPartition(ctx, collectionName, "p1", 20, 5, 1)
@@ -92,9 +108,22 @@ func (s *WriteDedupSuite) TestDropPartitionCleanupAndRecovery() {
 	s.Require().NoError(err)
 	s.ErrorIs(merr.Error(dupSurv.GetStatus()), merr.ErrDuplicatePrimaryKey)
 
-	// Flush so DropPartition markers persist to the manifest, then restart StreamingNode.
+	// Flush so DropPartition markers persist to a newer manifest version on
+	// every vchannel, verify the persisted DroppedPartition marker, then
+	// restart StreamingNode.
 	s.flush(ctx, collectionName)
-	s.waitForManifest(ctx, collectionName)
+	postDropManifests := s.waitForManifestAfter(ctx, collectionName, preDropVersions)
+	for vch, m := range postDropManifests {
+		s.Greater(m.GetVersion(), preDropVersions[vch], "vchannel %s must advance manifest version after DropPartition flush", vch)
+		foundMarker := false
+		for _, dp := range m.GetDroppedPartitions() {
+			if dp.GetPartitionId() == p1ID && dp.GetDropTimeTick() > 0 {
+				foundMarker = true
+				break
+			}
+		}
+		s.True(foundMarker, "vchannel %s manifest must persist DroppedPartition marker for p1 (%d)", vch, p1ID)
+	}
 
 	for _, sn := range s.Cluster.GetAllStreamingNodes() {
 		_ = sn.Stop()
