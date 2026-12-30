@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
+	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
 type L0Reader interface {
@@ -43,6 +44,8 @@ type l0Reader struct {
 	bufferSize int
 	deltaLogs  []string
 	readIdx    int
+
+	retryAttempts uint
 
 	// new filter-based approach
 	filters []L0Filter
@@ -61,6 +64,8 @@ func NewL0Reader(ctx context.Context,
 		cm:         cm,
 		pkField:    pkField,
 		bufferSize: bufferSize,
+
+		retryAttempts: paramtable.Get().CommonCfg.StorageReadRetryAttempts.GetAsUint(),
 	}
 
 	// Initialize filters
@@ -111,7 +116,7 @@ func (r *l0Reader) Read() (*storage.DeleteData, error) {
 		}
 		path := r.deltaLogs[r.readIdx]
 
-		bytes, err := r.cm.Read(r.ctx, path)
+		bytes, err := readWithRetry(r.ctx, r.cm, path, r.retryAttempts)
 		if err != nil {
 			return nil, err
 		}

@@ -24,14 +24,17 @@ import (
 	"strconv"
 
 	"github.com/samber/lo"
+	"go.uber.org/zap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v2/common"
+	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
+	"github.com/milvus-io/milvus/pkg/v2/util/retry"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
@@ -60,11 +63,74 @@ func readData(reader *storage.BinlogReader, et storage.EventTypeCode) ([]any, []
 	return rowsSet, validDataRowsSet, nil
 }
 
+// singleAttempt limits the chunk manager to one attempt per call. The binlog
+// reader runs its own retry loop over every error that is not permanent, so the
+// chunk manager's internal retry (throttling, unexpected EOF) must not run
+// inside it: the two would multiply, and one object could be requested
+// attempts x attempts times from a store that is already overloaded.
+func singleAttempt(ctx context.Context) context.Context {
+	return retry.WithMaxAttemptsContext(ctx, 1)
+}
+
+// readWithRetry wraps cm.Read with denylist retry: retries all errors except
+// permanent/validation ones (key not found, permission denied, etc.), matching
+// the strategy used for insert logs via multiReadWithRetry. cm.Read itself only
+// retries the errors marked retriable, so transient failures such as an HTTP
+// response header timeout (mapped to ErrIoFailed) would otherwise fail the
+// whole import job on the first occurrence. retryAttempts is the total budget
+// per object (see singleAttempt).
+func readWithRetry(ctx context.Context, cm storage.ChunkManager, path string, retryAttempts uint) ([]byte, error) {
+	var bytes []byte
+	err := retry.Handle(ctx, func() (bool, error) {
+		var e error
+		bytes, e = cm.Read(singleAttempt(ctx), path)
+		if e == nil {
+			return false, nil
+		}
+		e = storage.ToMilvusIoError(path, e)
+		if merr.IsNonRetryableErr(e) {
+			return false, e
+		}
+		log.Ctx(ctx).Warn("failed to read binlog, will retry", zap.String("path", path), zap.Error(e))
+		return true, e
+	}, retry.Attempts(retryAttempts))
+	return bytes, err
+}
+
+// filesSizeWithRetry sums the sizes of the given objects. Each cm.Size call is
+// wrapped with the same retry as readWithRetry: cm.Size itself only
+// retries the errors marked retriable, so a single HEAD that times out would
+// otherwise fail the whole import job.
+func filesSizeWithRetry(ctx context.Context, cm storage.ChunkManager, paths []string, retryAttempts uint) (int64, error) {
+	totalSize := int64(0)
+	for _, path := range paths {
+		var size int64
+		err := retry.Handle(ctx, func() (bool, error) {
+			var e error
+			size, e = cm.Size(singleAttempt(ctx), path)
+			if e == nil {
+				return false, nil
+			}
+			e = storage.ToMilvusIoError(path, e)
+			if merr.IsNonRetryableErr(e) {
+				return false, e
+			}
+			log.Ctx(ctx).Warn("failed to get binlog size, will retry", zap.String("path", path), zap.Error(e))
+			return true, e
+		}, retry.Attempts(retryAttempts))
+		if err != nil {
+			return 0, err
+		}
+		totalSize += size
+	}
+	return totalSize, nil
+}
+
 // read delete data only
-func newBinlogReader(ctx context.Context, cm storage.ChunkManager, path string) (*storage.BinlogReader, error) {
-	bytes, err := cm.Read(ctx, path)
+func newBinlogReader(ctx context.Context, cm storage.ChunkManager, path string, retryAttempts uint) (*storage.BinlogReader, error) {
+	bytes, err := readWithRetry(ctx, cm, path, retryAttempts)
 	if err != nil {
-		// cm.Read returns a typed storage error (Io* family); keep its code and
+		// readWithRetry returns a typed storage error (Io* family); keep its code and
 		// retriability instead of flattening it into a generic import failure.
 		return nil, merr.Wrapf(err, "failed to open binlog %s", path)
 	}
