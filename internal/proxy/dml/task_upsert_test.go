@@ -1296,6 +1296,60 @@ func TestRepackInsertDataByPartitionForStreamingServicePropagatesPackingError(t 
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
+func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.T) {
+	const budget = 32 << 10
+	p := &paramtable.Get().PulsarCfg
+	defer p.MaxMessageSize.SwapTempValue(p.MaxMessageSize.SwapTempValue(strconv.Itoa(256 << 10)))
+	defer p.MessageReserveSize.SwapTempValue(p.MessageReserveSize.SwapTempValue(strconv.Itoa((256 << 10) - budget)))
+	defer p.ProducerCompressionType.SwapTempValue(p.ProducerCompressionType.SwapTempValue("zstd"))
+
+	// Field sizes fit the initial pack. Row IDs, timestamps and framing put
+	// the serialized message over budget even without partial update CAS.
+	row := strings.Repeat("a", budget/2-10)
+	insert := &msgstream.InsertMsg{
+		BaseMsg: msgstream.BaseMsg{HashValues: []uint32{0, 0}},
+		InsertRequest: &msgpb.InsertRequest{
+			Base: &commonpb.MsgBase{}, CollectionID: 100, NumRows: 2,
+			RowIDs: []int64{101, 102}, Timestamps: []uint64{12345, 12345},
+			FieldsData: []*schemapb.FieldData{testutils.NewVarCharFieldDataWithValue("name", []string{row, row})},
+		},
+	}
+	pack := func(offsets ...int) ([]streamingmessage.MutableMessage, error) {
+		return repackInsertDataByPartitionForStreamingService(t.Context(), 200, "_default", offsets, "v0", insert, nil, 1, nil, streamingmessage.WALNamePulsar)
+	}
+	msgs, err := pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 2)
+	for i, msg := range msgs {
+		require.LessOrEqual(t, proto.Size(msg.IntoMessageProto()), budget)
+		body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
+		require.Equal(t, []int64{insert.RowIDs[i]}, body.RowIDs)
+	}
+	p.ProducerCompressionType.SwapTempValue("none")
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Greater(t, proto.Size(msgs[0].IntoMessageProto()), budget)
+
+	p.ProducerCompressionType.SwapTempValue("lz4")
+	insert.FieldsData[0].GetScalars().GetStringData().Data[0] = strings.Repeat("x", budget-1)
+	msgs, err = pack(0)
+	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.Nil(t, msgs)
+
+	// An int64 array can be much smaller on the wire than its estimated
+	// 8 bytes per element. Let the serialized check decide if the row fits.
+	array := testutils.NewArrayFieldDataWithValue("values", []*schemapb.ScalarField{{
+		Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: make([]int64, budget/8)}},
+	}})
+	array.GetScalars().GetArrayData().ElementType = schemapb.DataType_Int64
+	insert.FieldsData = []*schemapb.FieldData{array}
+	msgs, err = pack(0)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Less(t, proto.Size(msgs[0].IntoMessageProto()), budget)
+}
+
 func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrder(t *testing.T) {
 	pks := []int64{10, 20}
 	task := partialUpdateCASRealPackTestTask(t, pks, pks, nil)

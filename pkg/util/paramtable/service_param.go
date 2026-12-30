@@ -1409,12 +1409,17 @@ Valid values: [auto, enable, disable]`,
 
 // /////////////////////////////////////////////////////////////////////////////
 // --- pulsar ---
+
+// DefaultPulsarMessageReserveSize covers metadata and compression expansion.
+const DefaultPulsarMessageReserveSize = 64 << 10
+
 type PulsarConfig struct {
-	Address        ParamItem `refreshable:"false"`
-	Port           ParamItem `refreshable:"false"`
-	WebAddress     ParamItem `refreshable:"false"`
-	WebPort        ParamItem `refreshable:"false"`
-	MaxMessageSize ParamItem `refreshable:"true"`
+	Address            ParamItem `refreshable:"false"`
+	Port               ParamItem `refreshable:"false"`
+	WebAddress         ParamItem `refreshable:"false"`
+	WebPort            ParamItem `refreshable:"false"`
+	MaxMessageSize     ParamItem `refreshable:"true"`
+	MessageReserveSize ParamItem `refreshable:"true"`
 
 	// support auth
 	AuthPlugin ParamItem `refreshable:"false"`
@@ -1506,12 +1511,21 @@ Default value applies when Pulsar is running on the same network with Milvus.`,
 		Key:          "pulsar.maxMessageSize",
 		Version:      "2.0.0",
 		DefaultValue: "2097152",
-		Doc: `The maximum size of each message in Pulsar. Unit: Byte.
-By default, Pulsar can transmit at most 2MB of data in a single message. When the size of inserted data is greater than this value, proxy fragments the data into multiple messages to ensure that they can be transmitted correctly.
-If the corresponding parameter in Pulsar remains unchanged, increasing this configuration will cause Milvus to fail, and reducing it produces no advantage.`,
-		Export: true,
+		Doc:          `Proxy packing threshold in bytes. The Pulsar broker and any Pulsar proxy must allow at least this message size.`,
+		Export:       true,
 	}
 	p.MaxMessageSize.Init(base.mgr)
+
+	p.MessageReserveSize = ParamItem{
+		Key:          "pulsar.messageReserveSize",
+		Version:      "3.0.9",
+		DefaultValue: strconv.Itoa(DefaultPulsarMessageReserveSize),
+		Doc: `Total headroom in bytes for metadata and compression when Proxy packs DML for a compressed Pulsar WAL.
+Proxy reserves the larger of this value and 8192 bytes plus worst-case compression expansion.
+Values below 8192 or above maxMessageSize minus 16384 fall back to 65536. Proxy preserves at least 16384 bytes for payloads and leaves smaller limits unchanged.`,
+		Export: true,
+	}
+	p.MessageReserveSize.Init(base.mgr)
 
 	p.Tenant = ParamItem{
 		Key:          "pulsar.tenant",
@@ -1613,7 +1627,7 @@ exclusive access is enforced by pulsar broker 2.8.0 or later.`,
 		DefaultValue: "zstd",
 		Doc: `Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
 Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
-Restart streaming nodes after changing the compression type or level.`,
+Restart proxies and streaming nodes after changing the compression type. A level change only requires restarting streaming nodes.`,
 		Export: true,
 	}
 	p.ProducerCompressionType.Init(base.mgr)

@@ -18,6 +18,7 @@ package channelmgr
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -147,4 +148,61 @@ func newVarCharInsertMsgForPackTest(rows ...string) *msgstream.InsertMsg {
 			Version:    msgpb.InsertDataVersion_ColumnBased,
 		},
 	}
+}
+
+func TestDMLMessageSizeLimit(t *testing.T) {
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(""))
+	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(""))
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(""))
+	for _, tc := range []struct {
+		codec                       string
+		limit, reserve, wantReserve int
+	}{
+		{"zstd", 2 << 20, 8 << 10, 16384},
+		{"invalid", 2 << 20, 8 << 10, 16384}, // The producer falls back to ZSTD.
+		{"lz4", 2 << 20, 8 << 10, 16432},
+		{"lz4", 5 << 20, 8 << 10, 28768},
+		{"lz4", 20 << 20, 64 << 10, 90449},
+		{"zstd", 20 << 20, 64 << 10, 90112},
+		{"lz4", 2 << 20, 64 << 10, 64 << 10},
+		{"zstd", 2 << 20, 128 << 10, 128 << 10},
+		{"zstd", 2 << 20, 1, 64 << 10},
+		{"zstd", 2 << 20, 2 << 20, 64 << 10},
+		{"zstd", 64 << 10, 8 << 10, 8192 + 256 + 32},
+		{"zstd", 64 << 10, 64 << 10, 48 << 10},
+		{"zstd", 16 << 10, 64 << 10, 0},
+		{"none", 2 << 20, 64 << 10, 0},
+	} {
+		t.Run(tc.codec+"/"+strconv.Itoa(tc.limit)+"/"+strconv.Itoa(tc.reserve), func(t *testing.T) {
+			cfg.ProducerCompressionType.SwapTempValue(tc.codec)
+			cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(tc.limit))
+			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.reserve))
+			got, reserved := GetDMLMessageSizeLimit(message.WALNamePulsar)
+			assert.Equal(t, tc.limit-tc.wantReserve, got)
+			assert.Equal(t, tc.wantReserve > 0, reserved)
+			got, reserved = GetDMLMessageSizeLimit(message.WALNameKafka)
+			assert.Equal(t, tc.limit, got)
+			assert.False(t, reserved)
+		})
+	}
+}
+
+func TestCompressedPulsarPackingReservesRoom(t *testing.T) {
+	cfg := &paramtable.Get().PulsarCfg
+	const limit = 256 << 10
+	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(limit)))
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue("lz4"))
+	// The rows fit under the limit but exceed the default packing budget by two bytes.
+	row := strings.Repeat("x", (limit-paramtable.DefaultPulsarMessageReserveSize)/2+1)
+	insertMsg := newVarCharInsertMsgForPackTest(row, row)
+	pack := func(walName message.WALName) []msgstream.TsMsg {
+		msgs, err := GenInsertMsgsByPartition(t.Context(), 0, 1, "p", []int{0, 1}, "v", insertMsg, walName)
+		assert.NoError(t, err)
+		return msgs
+	}
+	assert.Equal(t, 2, len(pack(message.WALNamePulsar)))
+	assert.Equal(t, 1, len(pack(message.WALNameWoodpecker)))
+	cfg.ProducerCompressionType.SwapTempValue("none")
+	assert.Equal(t, 1, len(pack(message.WALNamePulsar)))
 }

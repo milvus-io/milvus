@@ -15,13 +15,29 @@ StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompres
 when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
 `default` preset (level 5 in the pinned CGO client), including on upgrade. ZSTD
 also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
-Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
-to apply configuration changes.
+Set the type to `none` to keep new writes uncompressed. Keep the type consistent
+on Proxy and StreamingNode and restart both after changing it. A level change
+only requires restarting StreamingNode. When the limit is close to the broker
+limit, upgrade Proxy first when enabling compression. Disable compression on
+StreamingNode before removing the Proxy allowance.
 
-Proxy sizes DML messages before Pulsar compresses them, so its size limit
-still applies to uncompressed records. The Pulsar reader decodes each entry
-using its metadata. Compressed and uncompressed entries can share a topic,
-and each cluster in a CDC topology chooses its own settings.
+In 3.0, Proxy repacks DML before StreamingNode appends it. For compressed
+Pulsar writes, Proxy subtracts the larger of `pulsar.messageReserveSize`
+(64 KiB by default) and 8 KiB plus the codec's worst-case expansion at
+`pulsar.maxMessageSize`. The 8 KiB allowance is for metadata added by
+StreamingNode and the Pulsar client. The client includes per-record metadata
+in the compressed batch and copies the first record's properties to the
+outer metadata. Proxy also checks the serialized insert after packing rows.
+Delete packing uses a per-key estimate. Other WALs and `none` keep their
+previous thresholds. The 16 KiB minimum payload takes precedence at very small
+limits, which can leave less than the requested headroom.
+
+This is a packing allowance. It cannot bound function outputs that StreamingNode
+may add to the body before append. It does not apply to messages bypassing
+Proxy DML packing. Keep the configured limit within the broker limit.
+The Pulsar reader decodes each entry using its metadata. Compressed and
+uncompressed entries can share a topic, and each cluster in a CDC topology
+chooses its own settings.
 
 ## WALImpls Interface
 

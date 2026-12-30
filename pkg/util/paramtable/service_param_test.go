@@ -639,10 +639,13 @@ func TestPulsarProducerCompression(t *testing.T) {
 	var params PulsarConfig
 	params.Init(base)
 
-	// Older milvus.yaml files omit both keys.
+	// Older milvus.yaml files omit these keys.
+	assert.Equal(t, 64<<10, params.MessageReserveSize.GetAsInt())
 	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
 	assert.Equal(t, "default", params.ProducerCompressionLevel.GetValue())
 
+	require.NoError(t, base.Save("pulsar.messageReserveSize", "8192"))
+	assert.Equal(t, 8<<10, params.MessageReserveSize.GetAsInt())
 	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "faster"))
 	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
 	assert.Equal(t, "faster", params.ProducerCompressionLevel.GetValue())
