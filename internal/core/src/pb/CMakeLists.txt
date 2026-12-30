@@ -19,8 +19,10 @@ target_link_libraries(milvus_pb PUBLIC milvus_conan_deps)
 # keep their toolchain settings.
 if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
     NOT BUILD_COVERAGE AND NOT BUILD_SERVER_COVERAGE AND MILVUS_SANITIZER STREQUAL "none")
-    target_compile_options(milvus_pb PRIVATE
-        "$<$<CONFIG:Release>:-O2;-g0>")
+    target_compile_options(milvus_pb PRIVATE "$<$<CONFIG:Release>:-O2>")
+    if (NOT MILVUS_USE_SPLIT_DWARF)
+        target_compile_options(milvus_pb PRIVATE "$<$<CONFIG:Release>:-g0>")
+    endif()
     # Segcore only needs descriptor registration for these RPC messages.
     set(_PB_COLD_RPC_SRCS
         milvus.pb.cc
