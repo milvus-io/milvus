@@ -1089,7 +1089,7 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 			}
 			req := &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}
 			route := candidate.RouteRequest{VChannel: req.Vchannel, PrimaryOnly: scenario == "primary" || scenario == "tie", Exclusions: qviews.NewQueryRoutingExclusions(req.Vchannel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: excluded})}
-			resp, rescan, err := planner.buildCandidates(t.Context(), t.Context(), req, route, snapshot)
+			resp, rescan, err := planner.buildCandidates(t.Context(), time.Time{}, req, route, snapshot)
 			require.Equal(t, pins, releases)
 			feedback := h.TakeViewFeedback().Shards
 			require.Equal(t, scenario == "retired", rescan)
@@ -1191,7 +1191,7 @@ func TestCandidateRetirementReleasesBeforeRescan(t *testing.T) {
 	planner := queryPlanner{views: &snview.SNQueryViewHandler{}, resources: &vchannel.PChannelRecoveryManager{}, resolve: func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error) {
 		return &viewpb.QueryPlanMVCC{GrowingTimetick: 5}, nil
 	}}
-	resp, err := planner.plan(t.Context(), planWait{ready: t.Context(), progress: t.Context()}, &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}}})
+	resp, err := planner.plan(t.Context(), planWait{}, &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}}})
 	require.NoError(t, err)
 	require.Len(t, resp.Groups[0].Routes, 1)
 	require.Equal(t, 2, scans)

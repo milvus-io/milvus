@@ -581,7 +581,7 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 				require.NoError(t, err)
 				if tc.allowOld {
 					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), *candidate.Target)
-					lease, err := h.AcquireUpViewForPlanning(t.Context(), t.Context(), t.Context(), shard.shardID, nil, PlanningOptions{BypassHandoff: bypass})
+					lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, nil, PlanningOptions{BypassHandoff: bypass})
 					require.NoError(t, err)
 					require.Equal(t, *candidate.Target, lease.Version)
 					lease.Release()

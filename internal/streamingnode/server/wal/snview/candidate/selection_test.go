@@ -109,9 +109,7 @@ func TestCommittedFenceAcrossReplicas(t *testing.T) {
 			if mode == "flush" {
 				return
 			}
-			expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-			defer cancel()
-			err = snap.Wait(t.Context(), t.Context(), expired, f.route)
+			err = snap.Wait(t.Context(), time.Time{}, time.Now().Add(-time.Second), f.route)
 			if mode == "failed" {
 				require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 			} else {
@@ -177,10 +175,10 @@ func TestSchemaZeroAndWaitPrecedence(t *testing.T) {
 	snap, err := candidate.Scan(t.Context(), f, f.route, false)
 	require.NoError(t, err)
 	require.Empty(t, snap.Replicas)
-	require.True(t, viewerror.AsViewError(snap.Wait(t.Context(), t.Context(), t.Context(), f.route)).IsSchemaMismatch())
+	require.True(t, viewerror.AsViewError(snap.Wait(t.Context(), time.Time{}, time.Time{}, f.route)).IsSchemaMismatch())
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, snap.Wait(ctx, ctx, ctx, f.route), context.Canceled)
+	require.ErrorIs(t, snap.Wait(ctx, time.Time{}, time.Time{}, f.route), context.Canceled)
 	f.route.SchemaVersion = nil
 	snap, err = candidate.Scan(t.Context(), f, f.route, false)
 	require.NoError(t, err)

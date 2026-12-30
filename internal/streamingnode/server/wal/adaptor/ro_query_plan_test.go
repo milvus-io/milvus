@@ -450,7 +450,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 		}).Build().UnPatch()
 		runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
-		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _, _ context.Context, g, tick uint64) error {
+		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _ context.Context, _ time.Time, g, tick uint64) error {
 			require.EqualValues(t, 91, g)
 			require.EqualValues(t, 88, tick)
 			return nil
