@@ -148,6 +148,7 @@ type SegmentChangeGroup struct {
 	// Publication side effects belong to the group, so restart can finish them
 	// without reconstructing a producer task or exposing the segments first.
 	PartitionStats *datapb.PartitionStatsInfo `json:"partitionStats,omitempty"`
+	GlobalStats    []*datapb.GlobalStatsDelta `json:"globalStats,omitempty"`
 	VChannel       string                     `json:"vchannel,omitempty"`
 	// File-copy workers preserve the source row/delete timeline. Visibility is
 	// committed through the group/DataView; retimestamping those rows would
@@ -192,6 +193,12 @@ func (g *SegmentChangeGroup) Clone() *SegmentChangeGroup {
 		clone.SortJobs = make(map[int64]SegmentChangeSortJob, len(g.SortJobs))
 		for id, job := range g.SortJobs {
 			clone.SortJobs[id] = job
+		}
+	}
+	if g.GlobalStats != nil {
+		clone.GlobalStats = make([]*datapb.GlobalStatsDelta, len(g.GlobalStats))
+		for i, delta := range g.GlobalStats {
+			clone.GlobalStats[i] = proto.CloneOf(delta)
 		}
 	}
 	if g.PartitionStats != nil {

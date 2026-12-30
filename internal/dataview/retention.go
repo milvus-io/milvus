@@ -49,18 +49,28 @@ func (m *dataViewManager) collectionStates() []*collectionState {
 	return slices.Collect(maps.Values(m.states))
 }
 
-// Snapshot only immutable map references. Never call into SegmentMeta with
+// Snapshot only immutable version data. Never call into SegmentMeta with
 // state.mu held. Even temporary tombstones can become acquirable on a failed drop.
-func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
+func (state *collectionState) retainedEntries() ([]*versionEntry, bool) {
 	if !state.mu.TryLock() {
 		return nil, false
 	}
 	defer state.mu.Unlock()
-	versions := make([]map[int64]int64, 0, len(state.versions))
-	for _, entry := range state.versions {
-		versions = append(versions, entry.manifestVersions)
+	return slices.Collect(maps.Values(state.versions)), true
+}
+
+func (entry *versionEntry) addReferencedSegments(ids map[int64]struct{}) {
+	for id := range entry.manifestVersions {
+		ids[id] = struct{}{}
 	}
-	return versions, true
+	// Legacy statistics can refer to a segment represented by its parents in the shard.
+	for _, info := range entry.view.GetGlobalStatsLoadInfo() {
+		for _, partition := range info.GetLegacyPartitions() {
+			for _, id := range partition.GetSegmentIds() {
+				ids[id] = struct{}{}
+			}
+		}
+	}
 }
 
 // ReferencedSegmentsNonBlocking also reports collections whose lineage could
@@ -68,15 +78,13 @@ func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
 func (m *dataViewManager) ReferencedSegmentsNonBlocking() (segments, busyCollections map[int64]struct{}) {
 	segments, busyCollections = make(map[int64]struct{}), make(map[int64]struct{})
 	for _, state := range m.collectionStates() {
-		versions, ok := state.retainedManifests()
+		versions, ok := state.retainedEntries()
 		if !ok {
 			busyCollections[state.id] = struct{}{}
 			continue
 		}
-		for _, manifests := range versions {
-			for id := range manifests {
-				segments[id] = struct{}{}
-			}
+		for _, entry := range versions {
+			entry.addReferencedSegments(segments)
 		}
 	}
 	return segments, busyCollections
@@ -126,7 +134,7 @@ func (m *dataViewManager) MinManifestVersion(collectionID, segmentID int64) (int
 // without an owner. Each distinct segment needs at most one current lookup.
 func (m *dataViewManager) HasLaggingManifest(collectionID int64, currentVersion func(int64) (int64, bool)) bool {
 	lagging := func(state *collectionState) bool {
-		versions, ok := state.retainedManifests()
+		versions, ok := state.retainedEntries()
 		if !ok {
 			return true
 		}
@@ -134,8 +142,8 @@ func (m *dataViewManager) HasLaggingManifest(collectionID int64, currentVersion 
 		if len(versions) > 1 {
 			cache = make(map[int64]int64)
 		}
-		for _, manifests := range versions {
-			for id, v := range manifests {
+		for _, entry := range versions {
+			for id, v := range entry.manifestVersions {
 				current, seen := cache[id]
 				if !seen {
 					var found bool

@@ -2290,7 +2290,7 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 	for channelName, flushTs := range flushTsList {
 		// Truncate's consuming-side Acks already guarantee L1/L0 persistence and
 		// registration. Recovery checkpoint publication is independent of completion.
-		if err := s.meta.TruncateChannelByTime(ctx, channelName, flushTs); err != nil {
+		if err := s.meta.TruncateChannelByTime(ctx, collectionID, channelName, flushTs); err != nil {
 			mlog.Warn(ctx, "TruncateChannelByTime failed", mlog.Err(err))
 			return err
 		}

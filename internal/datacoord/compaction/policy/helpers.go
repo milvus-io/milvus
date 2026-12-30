@@ -318,6 +318,9 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 		// The public protocol has no hash-split type. Keep the plan, state
 		// and all input/output IDs available to existing clients.
 		typ = datapb.CompactionType_UndefinedCompaction
+	case datapb.CompactionType_GlobalStatsCompaction, datapb.CompactionType_UpdateGlobalStatsCompaction:
+		// shortcut: report Merge until milvus-proto exposes a Global Stats compaction type.
+		typ = datapb.CompactionType_MergeCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{
 		Sources:       task.GetInputSegments(),

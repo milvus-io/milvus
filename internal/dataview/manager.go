@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -50,6 +51,12 @@ type CollectionRecoveryValidator func(ctx context.Context, collectionID int64) (
 // re-enter the Manager.
 type Projector func(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]LoadableSegment, error)
 
+type GlobalStatsProjector func(context.Context, int64, *viewpb.DataViewOfCollection) ([]LoadableSegment, []*viewpb.GlobalStatsInfo, error)
+
+func WithGlobalStatsProjector(project GlobalStatsProjector) Option {
+	return func(o *managerOptions) { o.globalStatsProjector = project }
+}
+
 // FrontierProjector supplies conservative migration inputs for snapshots which
 // predate persisted W/A. Native snapshots never use this legacy projection.
 type FrontierProjector func(ctx context.Context, collectionID int64) (map[string]uint64, error)
@@ -62,6 +69,7 @@ type PendingTransformProjector func(ctx context.Context, view *viewpb.DataViewOf
 type Option func(*managerOptions)
 
 type managerOptions struct {
+	globalStatsProjector      GlobalStatsProjector
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
 	listedViews               []*viewpb.DataViewOfCollection
@@ -141,6 +149,7 @@ type Manager interface {
 	AdvanceSchema(ctx context.Context, collectionID int64, schemaVersion int32, project Projector) (*viewpb.DataVersion, error)
 	OnDropCollection(ctx context.Context, collectionID int64) (*viewpb.DataVersion, error)
 
+	HasGlobalStats(collectionID int64, heads []*model.GlobalStatsInfo) bool
 	Latest(ctx context.Context, collectionID int64) (DataViewRef, error)
 	Get(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) (DataViewRef, error)
 	// ReferencedSegments snapshots the IDs in retained DataViews for one GC sweep.
@@ -150,6 +159,7 @@ type Manager interface {
 	MinTransformStart(collectionID int64, vchannel string) (minTs uint64, ok, busy bool)
 	MinManifestVersion(collectionID, segmentID int64) (minVersion int64, found, busy bool)
 	HasLaggingManifest(collectionID int64, currentVersion func(segmentID int64) (int64, bool)) bool
+	ReferencedGlobalStats() []*viewpb.GlobalStatsInfo
 	// DataViewRetention returns per-shard F from each collection's oldest retained view.
 	DataViewRetention(pchannel string) map[string]uint64
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error
@@ -182,6 +192,7 @@ type CreateCollectionDataViewEvent struct {
 	CollectionID    int64
 	VChannels       []string
 	TransformStarts map[string]uint64
+	GlobalStats     []*viewpb.GlobalStatsInfo
 }
 
 // BootstrapCollectionDataViewEvent seeds the initial DataView snapshot for a
@@ -192,11 +203,13 @@ type BootstrapCollectionDataViewEvent struct {
 	CollectionID int64
 	VChannels    []string
 	Segments     []LoadableSegment
+	GlobalStats  []*viewpb.GlobalStatsInfo
 }
 
 type FlushDataViewEvent struct {
-	CollectionID int64
-	Segments     []LoadableSegment
+	CollectionID        int64
+	Segments            []LoadableSegment
+	HasGlobalStatsDelta bool
 	// Per-vchannel WAL proofs, effective only with this Flush's atomic commit.
 	GrowingTransformStarts map[string]uint64
 }
@@ -275,6 +288,7 @@ type dataViewManager struct {
 	// async Recompute worker runs against it. nil means the manager is not
 	// wired for async reconciliation (Recompute returns an error).
 	projector                 Projector
+	globalStatsProjector      GlobalStatsProjector
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
 	// workerCtx bounds the async Recompute worker's lifetime. NewManager uses
@@ -324,6 +338,7 @@ func newSizedManager(ctx context.Context, catalog metastore.GenericCatalog, proj
 		workerCtx:      ctx,
 
 		frontierProjector:         opts.frontierProjector,
+		globalStatsProjector:      opts.globalStatsProjector,
 		pendingTransformProjector: opts.pendingTransformProjector,
 	}
 	m.queue = newDataViewRecomputeQueue(m)
@@ -517,7 +532,7 @@ func RecoverManager(
 			// empty channels and channels without loadable segments are
 			// present (recomputeNow could only discover shards from
 			// projected segments).
-			segments, err := project(ctx, collection.id, nil)
+			segments, globals, err := manager.projectResources(ctx, collection.id, nil, project)
 			if err != nil {
 				mlog.Warn(ctx, "failed to project segments for DataView bootstrap",
 					mlog.Int64("collectionID", collection.id), mlog.Err(err))
@@ -527,6 +542,7 @@ func RecoverManager(
 				CollectionID: collection.id,
 				VChannels:    collectionVChannels[collection.id],
 				Segments:     segments,
+				GlobalStats:  globals,
 			}); err != nil {
 				mlog.Warn(ctx, "failed to bootstrap DataView for collection during recovery",
 					mlog.Int64("collectionID", collection.id), mlog.Err(err))
@@ -646,6 +662,7 @@ func (m *dataViewManager) OnCreateCollection(ctx context.Context, event CreateCo
 
 	view := buildEmptyDataView(event.CollectionID, event.VChannels)
 	view.SchemaVersion = event.SchemaVersion
+	BindGlobalStats(view, event.GlobalStats)
 	for _, shard := range view.Shards {
 		shard.GrowingTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
 		shard.CompactedTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
@@ -673,6 +690,9 @@ func (m *dataViewManager) OnBootstrapCollection(ctx context.Context, event Boots
 	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
 	if err := addSegments(view, event.Segments, 0); err != nil {
 		return nil, err
+	}
+	if len(event.GlobalStats) > 0 {
+		BindGlobalStats(view, event.GlobalStats)
 	}
 	bounds, err := m.captureFrontiers(ctx, event.CollectionID)
 	if err != nil {
@@ -724,7 +744,7 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 		// Only Create/Bootstrap may install the complete initial shard skeleton.
 		return nil, nil, nil
 	}
-	segments, err := project(ctx, collectionID, base)
+	segments, globals, err := m.projectResources(ctx, collectionID, base, project)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -734,6 +754,9 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 	}
 	if err := rebuildSegments(next, segments); err != nil {
 		return nil, nil, err
+	}
+	if m.globalStatsProjector != nil {
+		BindGlobalStats(next, globals)
 	}
 	if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
 		return nil, nil, err
@@ -832,14 +855,26 @@ func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 		state.mu.Lock()
 		for _, entry := range state.versions {
 			if !entry.isTombstone {
-				for id := range entry.manifestVersions {
-					ids[id] = struct{}{}
-				}
+				entry.addReferencedSegments(ids)
 			}
 		}
 		state.mu.Unlock()
 	}
 	return ids
+}
+
+// Descriptors remain immutable while an older generation is pinned.
+func (m *dataViewManager) ReferencedGlobalStats() []*viewpb.GlobalStatsInfo {
+	var refs []*viewpb.GlobalStatsInfo
+	for _, state := range m.collectionStates() {
+		state.mu.Lock()
+		for _, entry := range state.versions {
+			// A failed catalog delete makes a tombstoned version readable again.
+			refs = append(refs, entry.view.GetGlobalStatsLoadInfo()...)
+		}
+		state.mu.Unlock()
+	}
+	return refs
 }
 
 // RetainsBefore also protects growing sources: they are absent from sealed
@@ -955,6 +990,12 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 	}
 	view := entry.view
 
+	// Derive registration and loadable refs from the same immutable DataVersion.
+	initialized := make(map[string][]int64)
+	for _, info := range view.GetGlobalStatsLoadInfo() {
+		ref := info.GetRef()
+		initialized[ref.GetVchannel()] = append(initialized[ref.GetVchannel()], ref.GetField().GetFieldId())
+	}
 	coll := &api.CollectionDataView{
 		SchemaVersion:             view.GetSchemaVersion(),
 		CollectionID:              view.GetCollectionId(),
@@ -972,6 +1013,8 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
+			InitializedGlobalFields:              initialized[shard.GetVchannel()],
+			GlobalStats:                          shard.GetGlobalStats(),
 		}
 		for _, partition := range shard.GetPartitions() {
 			if partition == nil {
@@ -1117,7 +1160,7 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		return nil, nil, nil, err
 	}
 	canonicalizeDataView(next)
-	if dataViewMembershipEqual(base, next) {
+	if !FlushBindsGlobalStats(base, event.HasGlobalStatsDelta) && dataViewMembershipEqual(base, next) {
 		// Idempotent replay of an already-seen flush (e.g. a retried flush
 		// RPC): no new snapshot to persist, return the current one.
 		view := base
@@ -1641,7 +1684,13 @@ func withoutDataVersion(view *viewpb.DataViewOfCollection) *viewpb.DataViewOfCol
 	if view == nil {
 		return nil
 	}
-	membership := &viewpb.DataViewOfCollection{CollectionId: view.GetCollectionId(), Shards: view.GetShards(), SchemaVersion: view.GetSchemaVersion()}
+	membership := &viewpb.DataViewOfCollection{
+		CollectionId:  view.GetCollectionId(),
+		Shards:        view.GetShards(),
+		SchemaVersion: view.GetSchemaVersion(),
+		// Pending registrations have no loadable reference in Shards yet.
+		GlobalStatsLoadInfo: view.GetGlobalStatsLoadInfo(),
+	}
 	membership.ProtoReflect().SetUnknown(view.ProtoReflect().GetUnknown())
 	return membership
 }

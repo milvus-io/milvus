@@ -248,10 +248,7 @@ func TestGetCompactionInfoUsesTargetRuntimeState(t *testing.T) {
 			State:     datapb.CompactionTaskState_executing,
 		},
 	} {
-		if compactionTaskMeta.CompactionTasks[task.GetTriggerID()] == nil {
-			compactionTaskMeta.CompactionTasks[task.GetTriggerID()] = make(map[int64]*datapb.CompactionTask)
-		}
-		compactionTaskMeta.CompactionTasks[task.GetTriggerID()][task.GetPlanID()] = task
+		compactionTaskMeta.SaveCompactionTaskMemory(task)
 	}
 	inspector := &Inspector{
 		compactionTaskMeta:   compactionTaskMeta,

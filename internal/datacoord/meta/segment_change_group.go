@@ -92,9 +92,8 @@ func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 // and the parents out.
 //
 // Lock order: segmentManifestLocks -> DataView collection lock -> segment
-// writer locks -> groupMu. The groupMu.RLock validation in phase 2 is brief and
-// released before the DataView lock is acquired, so no path holds groupMu
-// while waiting on the DataView lock.
+// writer locks -> Global writers -> groupMu -> Global publication.
+// Phase 2 releases groupMu before taking the DataView lock.
 // Once the manifest locks are held, the DataView-lock holders (flush /
 // Recompute) hold the collection lock only briefly and never request a manifest
 // lock, so the publish wait is bounded (design §5.4.2).
@@ -102,7 +101,7 @@ func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 // The write is idempotent for the READY-replay path after recovery: a replayed
 // publish whose members are already visible and whose parents already retired
 // converges (member flips and parent retirements are no-ops, and PublishChange
-// returns the current snapshot without burning a version).
+// can reuse the current snapshot when no Global needs rebinding).
 //
 // The caller (groupInspector / reconciler) owns the state machine: on failure
 // publishGroup leaves the group READY and returns an error so the inspector can
@@ -237,15 +236,17 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	// collection lock; a nil view with no-op callbacks means the collection's
 	// DataViews were dropped in the window).
 	var (
-		view       *viewpb.DataViewOfCollection
+		pub        groupPublication
 		commitView func()
 		abortView  func()
 	)
 	if m.DataViewManager != nil {
-		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
+		pub.mayReuseView = !m.HasGlobalStats(g.CollectionID, "")
+		pub.view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
 			CollectionID:         g.CollectionID,
 			NewSegments:          loadable,
 			PreserveHandoffBase:  g.Source.PreservesLogicalData(),
+			UpdatesGlobalStats:   !pub.mayReuseView,
 			SupersededSegmentIDs: retired,
 		})
 		if err != nil {
@@ -254,7 +255,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			// re-reads and retries.
 			return err
 		}
-		if view == nil {
+		if pub.view == nil {
 			// No consumer to publish into; the caller marks the group ABORTED
 			// and reclaims the members.
 			return ErrSegmentChangeGroupCollectionDropped
@@ -265,7 +266,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	// snapshot, then the terminal group, each in its own Update). It owns ordering (members
 	// before superseded, the terminal group last) and the C3 checks (every
 	// member flipped visible, every superseded retired).
-	if err := m.commitSegmentChangeGroup(ctx, g, commitTs, view, extraOperators...); err != nil {
+	if err := m.commitSegmentChangeGroup(ctx, g, commitTs, pub, extraOperators...); err != nil {
 		if abortView != nil {
 			abortView()
 		}
@@ -283,14 +284,13 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	return nil
 }
 
-// commitSegmentChangeGroup also finishes interrupted publishes behind the
-// startup barrier, before DataView reconstruction. An already-started publish
-// must finish even when readiness has regressed: its parents may be retired.
-func (m *Meta) commitSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, commitTs uint64, view *viewpb.DataViewOfCollection, extraOperators ...UpdateOperator) error {
-	return m.commitSegmentChangeGroupInternal(ctx, g, commitTs, view, false, extraOperators...)
+type groupPublication struct {
+	view         *viewpb.DataViewOfCollection
+	mayReuseView bool // PublishChange can return the shared base on an idempotent replay.
+	recovery     bool // Finish an interrupted publish before DataView reconstruction.
 }
 
-func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.SegmentChangeGroup, commitTs uint64, view *viewpb.DataViewOfCollection, recovery bool, extraOperators ...UpdateOperator) error {
+func (m *Meta) commitSegmentChangeGroup(ctx context.Context, g *model.SegmentChangeGroup, commitTs uint64, pub groupPublication, extraOperators ...UpdateOperator) error {
 	operators := make([]UpdateOperator, 0, len(g.NewSegmentIDs)*2+len(g.SupersededSegmentIDs)+len(extraOperators))
 	for _, id := range g.NewSegmentIDs {
 		if isEmptySegmentChangeOutput(m.GetSegment(ctx, id)) {
@@ -328,7 +328,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	committed.CommitTime = time.Now().Unix()
 	groupActions := []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)}
 
-	return m.updateSegmentChanges(ctx, view, groupActions, recovery, operators...)
+	return m.updateSegmentChanges(ctx, pub, groupActions, operators...)
 }
 
 // loadableSegmentOf converts a segment into the DataView loadable projection,
