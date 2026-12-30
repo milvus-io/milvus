@@ -43,3 +43,19 @@ func TestTierClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionTierWithMiddleRatio(t *testing.T) {
+	idealSize := int64(2048)
+
+	assert.Equal(t, int64(1024), compactionMiddleSizeWithRatio(idealSize, 0.5))
+	assert.Equal(t, int64(870), compactionFragmentThresholdWithRatio(idealSize, 0.5))
+	assert.True(t, isFragmentSegmentWithRatio(idealSize, 300, 0.5))
+	assert.True(t, isFragmentSegmentWithRatio(idealSize, 869, 0.5))
+	assert.False(t, isFragmentSegmentWithRatio(idealSize, 870, 0.5))
+
+	assert.InDelta(t, 0.5, normalizeClusterCompactionMiddleRatio(0), 1e-9)
+	assert.InDelta(t, 0.5, normalizeClusterCompactionMiddleRatio(0.1), 1e-9)
+	assert.InDelta(t, 0.5, normalizeClusterCompactionMiddleRatio(0.6), 1e-9)
+	assert.InDelta(t, 0.4, normalizeClusterCompactionMiddleRatio(0.4), 1e-9)
+	assert.Equal(t, int64(0), compactionMiddleSizeWithRatio(0, 0.5))
+}

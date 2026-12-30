@@ -27,10 +27,11 @@ import (
 )
 
 type AnalyzeInspector struct {
-	mt          *meta.Meta
-	analyzeMeta *AnalyzeMeta
-
-	scheduler task.GlobalScheduler
+	ctx                context.Context
+	mt                 *meta.Meta
+	analyzeMeta        *AnalyzeMeta
+	scheduler          task.GlobalScheduler
+	onStatsTaskChanged func()
 }
 
 func NewAnalyzeInspector(ctx context.Context,
@@ -39,18 +40,27 @@ func NewAnalyzeInspector(ctx context.Context,
 	scheduler task.GlobalScheduler,
 ) *AnalyzeInspector {
 	return &AnalyzeInspector{
+		ctx:         ctx,
 		mt:          mt,
 		analyzeMeta: analyzeMeta,
 		scheduler:   scheduler,
 	}
 }
 
+// SetOnStatsTaskComplete registers a wakeup callback invoked when a reloaded
+// Cluster Index Init AnalyzeTask reaches a terminal state.
+func (ai *AnalyzeInspector) SetOnStatsTaskComplete(fn func()) {
+	if ai == nil {
+		return
+	}
+	ai.onStatsTaskChanged = fn
+}
+
 func (ai *AnalyzeInspector) Start() {
 	ai.reloadFromMeta()
 }
 
-func (ai *AnalyzeInspector) Stop() {
-}
+func (ai *AnalyzeInspector) Stop() {}
 
 func (ai *AnalyzeInspector) reloadFromMeta() {
 	analyzeTasks := ai.analyzeMeta.GetAllTasks()
@@ -60,10 +70,15 @@ func (ai *AnalyzeInspector) reloadFromMeta() {
 			t.GetState() != indexpb.JobState_JobStateInProgress {
 			continue
 		}
-		ai.scheduler.Enqueue(NewAnalyzeTask(
+		at := NewAnalyzeTask(
 			proto.Clone(t).(*indexpb.AnalyzeTask),
 			ai.mt,
 			ai.analyzeMeta,
-		))
+		)
+		if IsClusterInitAnalyzeTask(t) && ai.onStatsTaskChanged != nil {
+			cb := ai.onStatsTaskChanged
+			at.SetOnComplete(func(_ *indexpb.AnalyzeTask) { cb() })
+		}
+		ai.scheduler.Enqueue(at)
 	}
 }

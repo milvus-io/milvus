@@ -57,8 +57,23 @@ type pendingTask struct {
 
 type taskHeap []*pendingTask
 
+func taskPriority(t Task) int {
+	if pt, ok := unwrapScheduledTask(t).(PrioritizedTask); ok {
+		return pt.TaskPriority()
+	}
+	return 0
+}
+
+func pendingTaskLess(a, b *pendingTask) bool {
+	pa, pb := taskPriority(a.Task), taskPriority(b.Task)
+	if pa != pb {
+		return pa < pb
+	}
+	return a.GetTaskID() < b.GetTaskID()
+}
+
 func (h taskHeap) Len() int           { return len(h) }
-func (h taskHeap) Less(i, j int) bool { return h[i].GetTaskID() < h[j].GetTaskID() }
+func (h taskHeap) Less(i, j int) bool { return pendingTaskLess(h[i], h[j]) }
 func (h taskHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].pos, h[j].pos = i, j
@@ -104,7 +119,7 @@ func (q *priorityQueuePolicy) Push(task Task) {
 func (q *priorityQueuePolicy) Pop() Task {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if len(q.indexes) > 0 && (len(q.other) == 0 || q.indexes[0].GetTaskID() < q.other[0].GetTaskID()) {
+	if len(q.indexes) > 0 && (len(q.other) == 0 || pendingTaskLess(q.indexes[0], q.other[0])) {
 		return q.pop(&q.indexes)
 	}
 	return q.pop(&q.other)

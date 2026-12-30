@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
@@ -610,18 +611,35 @@ type compactionBucket struct {
 	maxSize   int64
 }
 
+func isClusterL2GroupBucket(segments []*meta.SegmentInfo) bool {
+	if len(segments) == 0 {
+		return false
+	}
+	first := segments[0]
+	if first == nil || clusterutil.MixLevel(first.GetLevel()) != datapb.SegmentLevel_L2 || first.GetClusterGroupId() <= 0 {
+		return false
+	}
+	gid := first.GetClusterGroupId()
+	for _, seg := range segments[1:] {
+		if seg == nil || clusterutil.MixLevel(seg.GetLevel()) != datapb.SegmentLevel_L2 || seg.GetClusterGroupId() != gid {
+			return false
+		}
+	}
+	return true
+}
+
 // generatePlans packs the candidate segments of one partition and channel into
 // compaction buckets against expectedSize bytes. maxRows is the row cap of the
 // collection (0 for none): every segment is then charged at least
 // expectedSize / maxRows bytes per row, so a segment holding maxRows rows is
 // full however few bytes it stores, and the packing below stays byte based.
-func (t *compactionTrigger) generatePlans(segments []*meta.SegmentInfo, signal *CompactionSignal, compactTime *view.CompactTime, expectedSize int64, maxRows int64) []*compactionBucket {
+func (t *compactionTrigger) generatePlans(segments []*meta.SegmentInfo, signal *CompactionSignal, compactTime *view.CompactTime, expectedSize, maxRows int64) []*compactionBucket {
 	if minRowSize := policy.MinRowSize(expectedSize, maxRows); minRowSize > 0 {
 		segments = lo.Map(segments, func(s *meta.SegmentInfo, _ int) *meta.SegmentInfo {
 			return s.ShadowClone(meta.WithMinRowSize(minRowSize))
 		})
 	}
-	if Params.DataCoordCfg.TwoTierCompaction.GetAsBool() {
+	if isClusterL2GroupBucket(segments) || Params.DataCoordCfg.TwoTierCompaction.GetAsBool() {
 		return t.generatePlansTwoTier(segments, signal, compactTime, expectedSize)
 	}
 	return t.generatePlansLegacy(segments, signal, compactTime, expectedSize)
@@ -633,8 +651,14 @@ func (t *compactionTrigger) generatePlansTwoTier(segments []*meta.SegmentInfo, s
 		return nil
 	}
 
+	isClusterGroup := isClusterL2GroupBucket(segments)
 	maxFragments := Params.DataCoordCfg.MaxFragmentsPerGroup.GetAsInt64()
-	middleSize := compactionMiddleSize(expectedSize)
+	middleRatio := defaultCompactionMiddleSizeRatio
+	if isClusterGroup {
+		maxFragments = max(int64(1), Params.DataCoordCfg.ClusterIndexMaxFragmentsPerGroup.GetAsInt64())
+		middleRatio = normalizeClusterCompactionMiddleRatio(Params.DataCoordCfg.ClusterIndexCompactionMiddleSizeRatio.GetAsFloat())
+	}
+	middleSize := compactionMiddleSizeWithRatio(expectedSize, middleRatio)
 
 	// Step 1: Classify segments.
 	// Force compaction (manual trigger) bypasses the single-compaction
@@ -706,7 +730,7 @@ func (t *compactionTrigger) generatePlansTwoTier(segments []*meta.SegmentInfo, s
 	// Step 3: Fragment-tier composition
 	var fragmentCount int64
 	for _, s := range packer.Candidates {
-		if isFragmentSegment(expectedSize, s.GetResidualSegmentSize()) {
+		if isFragmentSegmentWithRatio(expectedSize, s.GetResidualSegmentSize(), middleRatio) {
 			fragmentCount++
 		}
 	}
@@ -714,14 +738,14 @@ func (t *compactionTrigger) generatePlansTwoTier(segments []*meta.SegmentInfo, s
 	if fragmentCount > maxFragments {
 		var fragments []*meta.SegmentInfo
 		for _, s := range packer.Candidates {
-			if isFragmentSegment(expectedSize, s.GetResidualSegmentSize()) {
+			if isFragmentSegmentWithRatio(expectedSize, s.GetResidualSegmentSize(), middleRatio) {
 				fragments = append(fragments, s)
 			}
 		}
 
 		fragPacker := view.NewSegmentPacker("fragment-tier", fragments, compactTime)
 		for {
-			pack, _ := fragPacker.Pack(middleSize, math.MaxInt64, 2, math.MaxInt64)
+			pack, _ := fragPacker.PackSliding(middleSize, math.MaxInt64, 2, math.MaxInt64)
 			if len(pack) == 0 {
 				break
 			}
@@ -740,6 +764,7 @@ func (t *compactionTrigger) generatePlansTwoTier(segments []*meta.SegmentInfo, s
 	if len(buckets) > 0 {
 		mlog.Info(context.TODO(), "generated compaction plans",
 			mlog.FieldCollectionID(signal.CollectionID),
+			mlog.Bool("isClusterGroup", isClusterGroup),
 			mlog.Int("prioritized", len(prioritized)),
 			mlog.Int("compactable", len(compactable)),
 			mlog.Int("buckets", len(buckets)),
@@ -775,7 +800,7 @@ func (t *compactionTrigger) generatePlansLegacy(segments []*meta.SegmentInfo, si
 	toUpdate := view.NewSegmentPacker("update", prioritizedCandidates, compactTime)
 	toMerge := view.NewSegmentPacker("merge", smallCandidates, compactTime)
 
-	maxSegs := int64(4096)
+	const maxSegs = 4096
 	minSegs := Params.DataCoordCfg.MinSegmentToMerge.GetAsInt64()
 	compactableProportion := Params.DataCoordCfg.SegmentCompactableProportion.GetAsFloat()
 	satisfiedSize := int64(float64(expectedSize) * compactableProportion)
@@ -912,24 +937,17 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		return nil, merr.WrapErrServiceInternalMsg("not all segment ids provided could be compacted")
 	}
 
-	type category struct {
-		collectionID int64
-		partitionID  int64
-		channelName  string
+	groups := make(map[policy.MixGroupKey][]*meta.SegmentInfo)
+	for _, segment := range segments {
+		key := policy.SegmentMixGroup(segment)
+		groups[key] = append(groups[key], segment)
 	}
-	groups := lo.GroupBy(segments, func(segment *meta.SegmentInfo) category {
-		return category{
-			collectionID: segment.CollectionID,
-			partitionID:  segment.PartitionID,
-			channelName:  segment.InsertChannel,
-		}
-	})
 
-	return lo.MapToSlice(groups, func(c category, segments []*meta.SegmentInfo) meta.ChanPartSegments {
+	return lo.MapToSlice(groups, func(c policy.MixGroupKey, segments []*meta.SegmentInfo) meta.ChanPartSegments {
 		return meta.ChanPartSegments{
-			CollectionID: c.collectionID,
-			PartitionID:  c.partitionID,
-			ChannelName:  c.channelName,
+			CollectionID: c.CollectionID,
+			PartitionID:  c.PartitionID,
+			ChannelName:  c.Channel,
 			Segments:     segments,
 		}
 	}), nil

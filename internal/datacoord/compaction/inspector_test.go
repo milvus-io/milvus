@@ -1459,7 +1459,7 @@ func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_BumpSchemaVersionCo
 		Type:      datapb.CompactionType_BumpSchemaVersionCompaction,
 	}
 
-	compactTask, err := handler.admitCompactionTask(t)
+	compactTask, err := handler.admitCompactionTask(context.Background(), t)
 	s.NoError(err)
 	s.NotNil(compactTask)
 	s.Equal(datapb.CompactionType_BumpSchemaVersionCompaction, compactTask.GetTaskProto().GetType())
@@ -1502,7 +1502,7 @@ func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTaskRejectsSnapshotProte
 			}})
 			inspector := NewCompactionInspector(mt, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
 
-			compactTask, err := inspector.admitCompactionTask(&datapb.CompactionTask{
+			compactTask, err := inspector.admitCompactionTask(context.Background(), &datapb.CompactionTask{
 				PlanID:        10,
 				CollectionID:  100,
 				Type:          datapb.CompactionType_MixCompaction,
@@ -1529,7 +1529,7 @@ func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_UnknownType() {
 		Type:      datapb.CompactionType(9999),
 	}
 
-	compactTask, err := handler.admitCompactionTask(t)
+	compactTask, err := handler.admitCompactionTask(context.Background(), t)
 	s.Nil(compactTask)
 	s.Error(err)
 	s.True(errors.Is(err, merr.ErrIllegalCompactionPlan))

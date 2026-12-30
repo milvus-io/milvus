@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // This file implements the segment change groupInspector: the notification-driven driver
@@ -191,6 +193,10 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 		i.failGroup(ctx, g, "collection dropped or schema-less while staged")
 		return
 	}
+	if g.PartitionID > 0 && coll.Partitions != nil && !slices.Contains(coll.Partitions, g.PartitionID) {
+		i.abortGroup(ctx, g, "partition dropped while staged")
+		return
+	}
 	readiness := i.mt.PrepareReadiness(coll)
 	if readiness == nil {
 		i.failGroup(ctx, g, "cannot prepare readiness for collection")
@@ -209,9 +215,11 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 		if meta.IsEmptySegmentChangeOutput(seg) {
 			continue
 		}
-		// Only mix outputs are owned here. Import and clustering jobs have
-		// their own recovery and publication fences.
-		if g.Source == model.SegmentChangeSourceMixCompaction && !g.AwaitCommitFence {
+		// Mix, BumpSchema, and ClusterShuffle outputs are owned here. Import and
+		// legacy clustering jobs have their own recovery and publication fences.
+		if (g.Source == model.SegmentChangeSourceMixCompaction ||
+			g.Source == model.SegmentChangeSourceBumpSchema ||
+			g.Source == model.SegmentChangeSourceClusterShuffle) && !g.AwaitCommitFence {
 			if reason, failed := readiness.PKLookupFailure(seg); failed {
 				i.failGroup(ctx, g, fmt.Sprintf("member %d PK lookup failed: %s", id, reason))
 				return
@@ -281,7 +289,18 @@ func (i *segmentChangeInspector) tryPublish(ctx context.Context, g *model.Segmen
 		i.abortGroup(ctx, g, "collection data views dropped at publish")
 		return
 	}
-	if i.groupUnconvergeable(ctx, g) {
+	if g.IsClusterSnapshotPublish() {
+		if errors.Is(err, merr.ErrDataIntegrity) {
+			i.abortGroup(ctx, g, fmt.Sprintf("snapshot publish aborted: %v", err))
+			return
+		}
+		mlog.Warn(ctx, "segment change inspector cluster snapshot publish failed, will retry",
+			mlog.Int64("groupID", g.GroupID),
+			mlog.Int64("collectionID", g.CollectionID),
+			mlog.Err(err))
+		return
+	}
+	if (g.HasCluster() && errors.Is(err, merr.ErrDataIntegrity)) || i.groupUnconvergeable(ctx, g) {
 		i.failGroup(ctx, g, fmt.Sprintf("publish failed: %v", err))
 		return
 	}
@@ -378,7 +397,9 @@ func (i *segmentChangeInspector) stagingTimedOut(g *model.SegmentChangeGroup) bo
 	// not make their outputs invalid and must not introduce a new one-hour
 	// failure where the producer previously waited for completion.
 	switch g.Source {
-	case model.SegmentChangeSourceClustering, model.SegmentChangeSourceCopySegment, model.SegmentChangeSourceExternalRefresh:
+	case model.SegmentChangeSourceClustering, model.SegmentChangeSourceClusterShuffle,
+		model.SegmentChangeSourceClusterStatsInit, model.SegmentChangeSourceClusterStatsRefresh,
+		model.SegmentChangeSourceCopySegment, model.SegmentChangeSourceExternalRefresh:
 		return false
 	}
 	if g.CreateTS <= 0 {
@@ -412,6 +433,9 @@ func (i *segmentChangeInspector) applyTerminalTransition(ctx context.Context, g 
 		return
 	}
 	i.reclaimGroup(ctx, terminal)
+	if terminal.IsClusterSnapshotPublish() && terminal.CollectionID > 0 {
+		i.mt.NotifyClusterMaintenance(terminal.CollectionID)
+	}
 	mlog.Info(ctx, "segment change group reached terminal state",
 		mlog.Int64("groupID", g.GroupID),
 		mlog.Int64("collectionID", g.CollectionID),

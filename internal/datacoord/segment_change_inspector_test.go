@@ -428,3 +428,44 @@ func TestSegmentChangeInspector_PredecessorCommitWakesReadySuccessor(t *testing.
 	i.checkNotifiedGroups(t.Context())
 	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, 2).State)
 }
+
+func TestSegmentChangeInspector_BumpSchemaPKLookupFailureFastFails(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentPKReadyPolicy, "either")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.EnableSortCompaction, "true")
+
+	// Cluster-owned L2 replacement segment from BumpSchemaVersionCompaction cannot fall back to
+	// private SortCompaction; a terminal STL_SORT PK lookup index failure must fast-fail the group
+	// immediately rather than waiting out SegmentChangeStagingTimeout.
+	m, group := seedStagedInspectorGroup(t,
+		func(g *model.SegmentChangeGroup) {
+			g.Source = model.SegmentChangeSourceBumpSchema
+			g.SourceJobID = 777
+			g.VChannel = "ch-1"
+		},
+		func(seg *meta.SegmentInfo) {
+			seg.IsSorted = false
+			seg.Level = datapb.SegmentLevel_L2
+			seg.ClusterGroupId = 301
+			seg.ClusterSnapshotVersion = 1
+		},
+	)
+	row := &model.SegmentIndex{
+		CollectionID: 10,
+		SegmentID:    1001,
+		IndexID:      -1,
+		BuildID:      88,
+		IndexType:    "STL_SORT",
+		IndexState:   commonpb.IndexState_Failed,
+		FailReason:   "pk sort index build failed",
+	}
+	m.IndexCatalog = newReadinessIndexMeta(10, nil, map[int64][]*model.SegmentIndex{1001: {row}})
+
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	i.checkGroup(t.Context(), group.GroupID)
+
+	current := m.GetSegmentChangeGroup(t.Context(), 10, group.GroupID)
+	require.NotNil(t, current)
+	require.Equal(t, model.SegmentChangeStateFailed, current.State)
+	require.Contains(t, current.FailReason, "pk sort index build failed")
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 1001).GetState())
+}
