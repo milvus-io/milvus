@@ -670,7 +670,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		}
 		segmentIDs = append(segmentIDs, segInfo.GetID())
 		manifestBuildIDs = append(manifestBuildIDs, buildIDs...)
-		segDescList = append(segDescList, h.snapshotDescription(segInfo, indexFiles, collInfo.IsExternal()))
+		segDescList = append(segDescList, h.snapshotDescription(segInfo, indexFiles))
 	}
 
 	data := &snapshotstorage.SnapshotData{
@@ -846,20 +846,16 @@ func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.
 	}
 }
 
-func (h *ServerHandler) snapshotDescription(segInfo *datapb.SegmentInfo, indexFiles []*indexpb.IndexFilePathInfo, external bool) *datapb.SegmentDescription {
+func (h *ServerHandler) snapshotDescription(segInfo *datapb.SegmentInfo, indexFiles []*indexpb.IndexFilePathInfo) *datapb.SegmentDescription {
 	uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
 	for id, jsonStats := range segInfo.GetJsonKeyStats() {
 		uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
 	}
-	var fieldSizes *datapb.FieldLogicalSizes
-	if !external {
-		fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
-	}
 	var stats *datapb.Statistics
 	if segInfo.GetStorageVersion() >= storage.StorageV3 {
-		stats = segInfo.GetStats()
-		if stats != nil {
-			stats.FieldLogicalSizes = nil
+		if rawStats := segInfo.GetStats(); rawStats != nil {
+			stats = proto.Clone(rawStats).(*datapb.Statistics)
+			stats.FieldLogicalSizes = nil //nolint:staticcheck // omit deprecated field from snapshot stats
 		}
 		if !snapshotstorage.HasNonEmptySegmentStats(stats) {
 			stats = nil
@@ -885,7 +881,6 @@ func (h *ServerHandler) snapshotDescription(segInfo *datapb.SegmentInfo, indexFi
 		TextIndexFiles:    segInfo.GetTextStatsLogs(),
 		ManifestPath:      segInfo.GetManifestPath(),
 		ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
-		FieldLogicalSizes: fieldSizes,
 		Stats:             stats,
 	}
 }

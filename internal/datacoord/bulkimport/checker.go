@@ -705,8 +705,7 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 		}
 		log.Info(c.Ctx, "dropped import segments that received no data", mlog.Int64s("segmentIDs", unused))
 	}
-	segments := completedImportSegments(c.Meta, tasks)
-	snapshot := ComputeLogicalWriteBytes(job, segments)
+	snapshot := ComputeLogicalWriteBytes(job, tasks)
 	err = c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), snapshot.apply, UpdateJobState(internalpb.ImportJobState_Sorting))
 	if err != nil {
 		log.Warn(c.Ctx, "failed to update job state to Sorting", mlog.Err(err))
