@@ -406,13 +406,39 @@ func (node *Proxy) GetRestoreSnapshotState(ctx context.Context, req *milvuspb.Ge
 	if err := t.WaitToFinish(); err != nil {
 		log.Warn(ctx, "GetRestoreSnapshotState failed to WaitToFinish",
 			mlog.Err(err))
+		// DataCoord reports an absent job as ImportSysFailed.
+		err = hideMissingJob(ctx, err, merr.ErrImportSysFailed,
+			commonpb.ObjectPrivilege_PrivilegeRestoreSnapshot.String(), restoreJobDenied)
 		return &milvuspb.GetRestoreSnapshotStateResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
+	targetVisible, target, err := node.authorizeRestoreSnapshotJob(ctx, t.JobInfo())
+	if err != nil {
+		log.Info(ctx, "GetRestoreSnapshotState not authorized", mlog.Err(err))
+		return &milvuspb.GetRestoreSnapshotStateResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
+	result := t.Result()
+	if result.GetInfo() != nil {
+		switch {
+		case target != nil:
+			// Name the target as it was authorized, not as the metadata cache,
+			// which can lag a rename, last saw it.
+			result.Info.DbName = target.dbName
+			result.Info.CollectionName = target.collectionName
+		case !targetVisible:
+			// Allowed through the source collection or an external restore,
+			// not through the target: the job's state is the caller's, the
+			// target's database and name are not.
+			result.Info.DbName = ""
+			result.Info.CollectionName = ""
+		}
+	}
 
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	return t.Result(), nil
+	return result, nil
 }
 
 func (node *Proxy) ListRestoreSnapshotJobs(ctx context.Context, req *milvuspb.ListRestoreSnapshotJobsRequest) (*milvuspb.ListRestoreSnapshotJobsResponse, error) {

@@ -72,8 +72,9 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
         index::IndexLoadContext load_ctx(op_ctx, load_info_.load_priority);
         storage::LoadOptions options;
         options.op_ctx = &load_ctx.ctx;
-        const std::map<std::string, std::string> params{
-            {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE}};
+        options.enable_mmap = load_info_.enable_mmap;
+        options.estimated_bytes = load_info_.index_size;
+        options.params[index::INDEX_TYPE] = index::INVERTED_INDEX_TYPE;
         auto inspect = [&]() -> folly::coro::Task<void> {
             // BSON files already carry complete keys; Index preserves them.
             prepared_source_ = co_await storage::V1RemoteSource::OpenAsync(
@@ -88,12 +89,7 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
             });
             async_load_resource_ =
                 co_await index::LegacyScalarIndexLoadResourceAsync(
-                    DataType::VARCHAR,
-                    load_info_.index_size,
-                    params,
-                    load_info_.enable_mmap,
-                    0,
-                    *prepared_source_);
+                    DataType::VARCHAR, 0, *prepared_source_, options);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
             storage::ResolveLoadExecutor({}, &load_ctx.ctx), inspect()));

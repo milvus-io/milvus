@@ -2799,7 +2799,7 @@ type proxyConfig struct {
 	MaxFieldNum                    ParamItem `refreshable:"true"`
 	MaxVectorFieldNum              ParamItem `refreshable:"true"`
 	MaxShardNum                    ParamItem `refreshable:"true"`
-	// Shared by the Bloom and Roaring membership_match kinds. There are no Bloom-named Go
+	// Shared by all membership_match kinds. There are no Bloom-named Go
 	// fields: the old `proxy.maxBloomFilterSize` / `proxy.maxBloomFilterPlanSize`
 	// YAML keys stay accepted through FallbackKeys in init(), which is where
 	// deployment compatibility actually matters.
@@ -3103,8 +3103,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"proxy.maxBloomFilterSize",
 			"proxy.maxRoaringFilterSize",
 		},
-		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte MBF1 or
-		// MRB1 header is allowed on top. Bloom SBBF bodies are powers of two, so
+		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte header is
+		// allowed on top. Bloom SBBF bodies are powers of two, so
 		// any value in [64 MiB, 128 MiB) admits the same Bloom filters; 64 MiB is
 		// chosen as the smallest of those values.
 		//
@@ -3118,14 +3118,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		DefaultValue: "67108864",
 		Version:      "3.0.0",
 		Doc: "The maximum byte size of one client pre-built membership_match filter body accepted " +
-			"by the proxy (the fixed 32-byte MBF1/MRB1 header is allowed " +
+			"by the proxy (the fixed 32-byte header is allowed " +
 			"on top). The blob is embedded into the query plan and fanned out to every QueryNode, " +
 			"so this bounds per-membership-filter memory/network amplification. Must not exceed the format " +
 			"cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies " +
 			"up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. " +
 			"Raising the member count past a tier boundary requires raising the fpr too, not " +
 			"only this limit. Roaring filters remain independently limited to 262144 high " +
-			"containers and a 64 MiB decoded-memory estimate per filter. Keep " +
+			"containers and a 64 MiB decoded-memory estimate per filter. A value set of 64 MiB " +
+			"holds 8.4M integers or about 1.7M strings of 36 bytes. Keep " +
 			"proxy.grpc.serverMaxRecvSize above this plus the rest of the request.",
 		Export: true,
 	}
@@ -3140,7 +3141,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"serialized size of membership-filter-bearing plans, " +
 			"and the aggregate estimated decoded size of Roaring filters. The proxy " +
 			"checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer " +
-			"filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.",
+			"filters share the applicable totals. It does not cover the memory that segcore needs for a value set, " +
+			"which can be up to ten times the size of the set. Must be positive; invalid values fall back to 128 MiB.",
 		Export:       true,
 		PanicIfEmpty: true,
 		Formatter: func(v string) string {
@@ -7283,6 +7285,7 @@ type dataCoordConfig struct {
 	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
+	IndexTaskPendingLimit      ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
 	JSONStatsTriggerCount ParamItem `refreshable:"true"`
@@ -9544,6 +9547,21 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 		Export:       false,
 	}
 	p.SortCompactionTriggerCount.Init(base.mgr)
+
+	p.IndexTaskPendingLimit = ParamItem{
+		Key:          "dataCoord.indexTaskPendingLimit",
+		Version:      "3.1.0",
+		Doc:          "Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.",
+		DefaultValue: "4096",
+		Export:       true,
+		Formatter: func(value string) string {
+			if _, err := strconv.Atoi(value); err != nil {
+				return p.IndexTaskPendingLimit.DefaultValue
+			}
+			return value
+		},
+	}
+	p.IndexTaskPendingLimit.Init(base.mgr)
 
 	p.StatsTaskPendingLimit = ParamItem{
 		Key:          "dataCoord.statsTaskPendingLimit",

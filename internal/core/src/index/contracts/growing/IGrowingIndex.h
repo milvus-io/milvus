@@ -89,12 +89,15 @@ class IGrowingIndex {
 
     // Writer-side maintenance hook for deferred publishers such as Tantivy
     // and R-Tree. Callers may invoke it before pinning, but committing is not
-    // intrinsically required to pin an already published record. Synchronous
-    // publishers need no publication work here and must not wait for their
-    // in-flight Build/Add. Errors propagate instead of being masked by an old
-    // generation; a vector owner only checks an already published poison.
+    // intrinsically required to pin an already published record. A caller that
+    // cannot miss accepted rows below required_row_end passes it, and an
+    // interval publisher then commits them without waiting for its interval.
+    // Synchronous publishers need no publication work here and must not wait
+    // for their in-flight Build/Add. Errors propagate instead of being masked
+    // by an old generation; a vector owner only checks an already published
+    // poison.
     virtual void
-    CommitIfNeeded() {
+    CommitIfNeeded(int64_t required_row_end = 0) {
     }
 
     // For an already-built owner, force every successfully accepted row into a

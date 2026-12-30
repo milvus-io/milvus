@@ -541,7 +541,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			storage.observeMessage(ctx, raw)
 			require.Len(t, tasks, 1, "only L0 work is ready before its retained handle releases")
 			l0Task := <-tasks
-			require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load())
+			require.False(t, storage.broadcastAck.allList.front.exclusive.Load())
 			require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
 			if closeBeforeOutput {
 				storage.closeRecoveryResources()
@@ -551,7 +551,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 				default:
 				}
 				require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-				require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "close cannot release the pending L0 handle as success")
+				require.False(t, storage.broadcastAck.allList.front.exclusive.Load(), "close cannot release the pending L0 handle as success")
 				return
 			}
 			require.NoError(t, l0Task.Execute(ctx))
@@ -603,7 +603,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	require.Len(t, tasks, 2, "the control-channel copy must flush every VChannel on its PChannel")
 	first, second := <-tasks, <-tasks
 	require.NoError(t, first.Execute(ctx))
-	require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "one unfinished VChannel must block Ack")
+	require.False(t, storage.broadcastAck.allList.front.exclusive.Load(), "one unfinished VChannel must block Ack")
 	require.Empty(t, tasks)
 	select {
 	case <-acked:

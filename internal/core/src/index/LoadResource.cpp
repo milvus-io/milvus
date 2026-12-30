@@ -17,7 +17,6 @@
 #include "index/LoadResource.h"
 
 #include <algorithm>
-#include "yaml-cpp/yaml.h"
 #include "index/vector/VectorDiskLoader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/KnowhereEngine.h"
@@ -31,6 +30,7 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
+#include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "index/scalar/spatial/RTreeSerialization.h"
 #include <boost/geometry/index/detail/rtree/utilities/view.hpp>
@@ -54,7 +54,6 @@
 #include "storage/AsyncIndexEntryReader.h"
 #include "cachinglayer/LoadOverheadController.h"
 #include "storage/FileWriter.h"
-#include "roaring/roaring.hh"
 
 namespace milvus::index {
 namespace {
@@ -170,36 +169,6 @@ ValidityBitmapBytes(int64_t num_rows) {
 }
 
 uint64_t
-BitmapMmapFrozenBufferBytes(int64_t num_rows, uint64_t index_size_in_bytes) {
-    constexpr uint64_t kBitmapFrozenAlignment = 32;
-    constexpr uint64_t kValuesPerContainer = uint64_t{1} << 16;
-    constexpr uint64_t kMaxValues = uint64_t{1} << 32;
-    // CRoaring 3.0: array/bitset payloads need at most two bytes per row;
-    // even unoptimized run containers have at most ceil(rows / 2) four-byte
-    // runs. Use the full uint32 domain when the caller has no row count.
-    const auto rows =
-        num_rows > 0 ? std::min(static_cast<uint64_t>(num_rows), kMaxValues)
-                     : kMaxValues;
-    const auto containers =
-        (rows + kValuesPerContainer - 1) / kValuesPerContainer;
-    const auto payload_bytes =
-        std::min(index_size_in_bytes, 2 * AlignUp(rows, 2));
-    // Per-container pointers, keys, typecodes, headers and small run-container
-    // capacity slack fit in 64 bytes; frozen metadata is smaller still.
-    constexpr uint64_t kContainerOverhead = 64;
-    const auto posting_bytes =
-        AlignUp(SaturatingAdd(
-                    payload_bytes,
-                    sizeof(roaring::Roaring) + containers * kContainerOverhead),
-                kBitmapFrozenAlignment);
-    // Decoded Roaring and frozen output coexist. Growing the reusable output
-    // can briefly retain its old allocation too; each output allocation holds
-    // at most one batch prefix plus the largest bitmap.
-    return SaturatingAdd(SaturatingMultiply(posting_bytes, uint64_t{3}),
-                         uint64_t{2 * kBitmapFrozenBatchBytes});
-}
-
-uint64_t
 SortLegacyAuxBytes(int64_t num_rows) {
     if (num_rows <= 0) {
         return 0;
@@ -305,14 +274,12 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
 }
 
 LoadResourceRequest
-ScalarIndexLoadResourceWithOverhead(
-    DataType field_type,
-    uint64_t index_size_in_bytes,
-    const std::map<std::string, std::string>& index_params,
-    bool mmap_enable,
-    int64_t num_rows,
-    uint64_t stream_memory_overhead) {
-    const auto& index_type = index_params.at("index_type");
+ScalarIndexLoadResourceWithOverhead(DataType field_type,
+                                    uint64_t index_size_in_bytes,
+                                    const IndexType& index_type,
+                                    bool mmap_enable,
+                                    int64_t num_rows,
+                                    uint64_t stream_memory_overhead) {
     LoadResourceRequest request{};
     request.has_raw_data = false;
 
@@ -445,32 +412,8 @@ ScalarIndexLoadResourceWithOverhead(
         request.max_disk_cost = 0;
         request.has_raw_data = false;
     } else if (index_type == milvus::index::BITMAP_INDEX_TYPE) {
-        if (mmap_enable) {
-            // V3 streaming: stream to temp file (mmap'd), then MMapIndexData
-            // converts one bitmap at a time to frozen format. The conversion
-            // still allocates a per-bitmap heap buffer, so reserve for the
-            // largest plausible bitmap in addition to stream buffers.
-            auto resident_bytes = BitsetBytes(num_rows);
-            auto frozen_buffer_bytes =
-                BitmapMmapFrozenBufferBytes(num_rows, index_size_in_bytes);
-            request.final_memory_cost = resident_bytes;
-            request.final_disk_cost = index_size_in_bytes;
-            request.max_memory_cost = SaturatingAdd(
-                SaturatingAdd(resident_bytes, stream_memory_overhead),
-                frozen_buffer_bytes);
-            request.max_disk_cost = SaturatingMultiply(
-                index_size_in_bytes, uint64_t{2});  // temp + final
-        } else {
-            // V3 streaming: pre-allocate buffer + deserialize
-            request.final_memory_cost = index_size_in_bytes;
-            request.final_disk_cost = 0;
-            request.max_memory_cost = std::max(
-                SaturatingMultiply(index_size_in_bytes, uint64_t{2}),
-                SaturatingAdd(index_size_in_bytes, stream_memory_overhead));
-            request.max_disk_cost = 0;
-        }
-
-        request.has_raw_data = false;
+        return BitmapIndexLoader::EstimateResource(
+            index_size_in_bytes, mmap_enable, num_rows, stream_memory_overhead);
     } else if (index_type == milvus::index::HYBRID_INDEX_TYPE) {
         request.final_memory_cost = index_size_in_bytes;
         request.final_disk_cost = index_size_in_bytes;
@@ -561,7 +504,7 @@ ScalarIndexLoadResource(DataType field_type,
 
     auto request = ScalarIndexLoadResourceWithOverhead(field_type,
                                                        index_size_in_bytes,
-                                                       index_params,
+                                                       index_type,
                                                        mmap_enable,
                                                        num_rows,
                                                        stream_memory_overhead);
@@ -577,16 +520,13 @@ ScalarIndexLoadResource(DataType field_type,
 
 // Envelope inspection is shared with loading through the caller-owned source.
 folly::coro::Task<LoadResourceRequest>
-LegacyScalarIndexLoadResourceAsync(
-    DataType field_type,
-    uint64_t index_size,
-    const std::map<std::string, std::string>& index_params,
-    bool mmap_enable,
-    int64_t num_rows,
-    storage::V1RemoteSource& source) {
-    auto params = index_params;
-    auto type = params.at(INDEX_TYPE);
-    const auto config = ParseConfigFromIndexParams(params);
+LegacyScalarIndexLoadResourceAsync(DataType field_type,
+                                   int64_t num_rows,
+                                   storage::V1RemoteSource& source,
+                                   const storage::LoadOptions& options) {
+    const auto& config = options.params;
+    auto type = config.at(INDEX_TYPE).get<IndexType>();
+    const bool mmap_enable = options.enable_mmap;
     if (type == HYBRID_INDEX_TYPE) {
         const auto family =
             co_await ResolveLoadFamilyAsync(families::kHybrid, source, config);
@@ -599,68 +539,9 @@ LegacyScalarIndexLoadResourceAsync(
                 break;
             }
         }
-        params[INDEX_TYPE] = type;
     }
     const auto names = source.EntryNames();
     const auto bytes = co_await source.InspectLoadBytesAsync(names);
-    const auto persisted = std::max(index_size, bytes.payload);
-    auto rows = num_rows;
-    if (field_type == DataType::ARRAY) {
-        rows = std::max<int64_t>(
-            rows,
-            std::min<uint64_t>(bytes.payload,
-                               std::numeric_limits<int64_t>::max()));
-    }
-    uint64_t cardinality = 0;
-    if (type == BITMAP_INDEX_TYPE) {
-        const auto encoded = co_await source.ReadEntryAsync(BITMAP_INDEX_META);
-        try {
-            const auto meta =
-                YAML::Load(std::string(encoded.begin(), encoded.end()));
-            const auto count = meta[BITMAP_INDEX_NUM_ROWS].as<uint64_t>();
-            cardinality = meta[BITMAP_INDEX_LENGTH].as<uint64_t>();
-            if (count > uint64_t{std::numeric_limits<int64_t>::max()}) {
-                ThrowInfo(DataFormatBroken,
-                          "legacy bitmap row count exceeds int64");
-            }
-            rows = std::max(rows, static_cast<int64_t>(count));
-        } catch (const YAML::Exception& error) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid legacy bitmap metadata: {}",
-                      error.what());
-        }
-        // Low-cardinality bitmaps stay resident even when mmap is requested.
-        if (cardinality <= DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND) {
-            mmap_enable = false;
-        }
-    }
-    auto request = ScalarIndexLoadResourceWithOverhead(
-        field_type, persisted, params, mmap_enable, rows, 0);
-    if (type == BITMAP_INDEX_TYPE) {
-        auto resident =
-            SaturatingAdd(ValidityBitmapBytes(rows),
-                          SaturatingMultiply(cardinality, uint64_t{128}));
-        if (cardinality <= DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND) {
-            resident = SaturatingAdd(
-                resident,
-                SaturatingMultiply(ValidityBitmapBytes(rows), cardinality));
-        }
-        const auto cache = params.find(ENABLE_OFFSET_CACHE);
-        if (cache != params.end() && IsGoBoolTrue(cache->second)) {
-            resident = SaturatingAdd(
-                resident,
-                SaturatingMultiply(
-                    static_cast<uint64_t>(std::max<int64_t>(0, rows)),
-                    sizeof(void*)));
-        }
-        request.final_memory_cost =
-            std::max(request.final_memory_cost,
-                     SaturatingAdd(resident, kScalarIndexFixedResidentBytes));
-    }
-    if (!mmap_enable && (type == MARISA_TRIE || type == MARISA_TRIE_UPPER)) {
-        request.final_memory_cost = SaturatingAdd(
-            request.final_memory_cost, MarisaLegacyCsrBytes(rows, 2));
-    }
     std::vector<std::string> sidecars;
     for (const auto& name : names) {
         if (name == INDEX_NULL_OFFSET ||
@@ -670,28 +551,45 @@ LegacyScalarIndexLoadResourceAsync(
         }
     }
     const auto sidecar_bytes = co_await source.InspectLoadBytesAsync(sidecars);
-    if (field_type == DataType::JSON) {
-        request.final_memory_cost = SaturatingAdd(
-            request.final_memory_cost,
-            SaturatingAdd(sidecar_bytes.payload, ValidityBitmapBytes(rows)));
-    } else if (type == INVERTED_INDEX_TYPE || type == NGRAM_INDEX_TYPE) {
-        request.final_memory_cost =
-            SaturatingAdd(request.final_memory_cost, sidecar_bytes.payload);
+    LoadResourceRequest request;
+    if (type == BITMAP_INDEX_TYPE) {
+        request = co_await BitmapIndexLoader::EstimateLegacyResource(
+            source, options, bytes.payload, sidecar_bytes.payload);
+    } else {
+        auto rows = num_rows;
+        if (field_type == DataType::ARRAY) {
+            rows = std::max<int64_t>(
+                rows,
+                std::min<uint64_t>(bytes.payload,
+                                   std::numeric_limits<int64_t>::max()));
+        }
+        const auto persisted = std::max<uint64_t>(
+            std::max<int64_t>(0, options.estimated_bytes), bytes.payload);
+        request = ScalarIndexLoadResourceWithOverhead(
+            field_type, persisted, type, mmap_enable, rows, 0);
+        if (!mmap_enable &&
+            (type == MARISA_TRIE || type == MARISA_TRIE_UPPER)) {
+            request.final_memory_cost = SaturatingAdd(
+                request.final_memory_cost, MarisaLegacyCsrBytes(rows, 2));
+        }
+        if (field_type == DataType::JSON) {
+            request.final_memory_cost =
+                SaturatingAdd(request.final_memory_cost,
+                              SaturatingAdd(sidecar_bytes.payload,
+                                            ValidityBitmapBytes(rows)));
+        } else if (type == INVERTED_INDEX_TYPE || type == NGRAM_INDEX_TYPE) {
+            request.final_memory_cost =
+                SaturatingAdd(request.final_memory_cost, sidecar_bytes.payload);
+        }
+        request.max_memory_cost = SaturatingAdd(
+            std::max(request.max_memory_cost, request.final_memory_cost),
+            sidecar_bytes.payload);
+        // Numeric sorted heap loads also stage their input before decoding.
+        request.max_disk_cost = std::max(request.max_disk_cost, persisted);
     }
-    auto retained = sidecar_bytes.payload;
-    if (type == BITMAP_INDEX_TYPE && !mmap_enable) {
-        retained = bytes.payload;
-    }
-    const auto scratch = SaturatingAdd(
-        bytes.transient,
-        SaturatingAdd(
-            bytes.directory,
-            SaturatingAdd(retained,
-                          uint64_t{storage::FileWriter::MAX_BUFFER_SIZE})));
-    request.max_memory_cost = SaturatingAdd(
-        std::max(request.max_memory_cost, request.final_memory_cost), scratch);
-    // Numeric sorted heap loads also stage their input before decoding.
-    request.max_disk_cost = std::max(request.max_disk_cost, persisted);
+    request.max_memory_cost =
+        SaturatingAdd(request.max_memory_cost,
+                      SaturatingAdd(bytes.transient, bytes.directory));
     if (field_type == DataType::ARRAY) {
         request.has_raw_data = false;
     }
@@ -729,12 +627,10 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
         !disk_family && options.enable_mmap &&
         KnowhereMmapSupported(options.params.at(INDEX_TYPE).get<std::string>());
     const auto retained = memory_mmap ? uint64_t{0} : bytes.payload;
+    // Async staging uses PositionedFileWriter. Raw range estimates already
+    // include a possible aligned copy for direct I/O.
     const auto scratch = SaturatingAdd(
-        bytes.transient,
-        SaturatingAdd(
-            bytes.directory,
-            SaturatingAdd(retained,
-                          uint64_t{storage::FileWriter::MAX_BUFFER_SIZE})));
+        bytes.transient, SaturatingAdd(bytes.directory, retained));
     request.max_memory_cost = SaturatingAdd(
         std::max(request.max_memory_cost, request.final_memory_cost), scratch);
     co_return request;
@@ -754,9 +650,9 @@ ScalarIndexFileLoadResource(
     storage::ThrowIfCancelled(
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
         "estimate scalar index resources");
+    auto config = ParseConfigFromIndexParams(index_params);
     const auto version =
-        GetValueFromConfig<int32_t>(ParseConfigFromIndexParams(index_params),
-                                    SCALAR_INDEX_ENGINE_VERSION)
+        GetValueFromConfig<int32_t>(config, SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool use_async_load = context.use_async_load.value_or(
         milvus::storage::LoadAsyncReadEnabled());
@@ -781,14 +677,16 @@ ScalarIndexFileLoadResource(
     }
     auto reader =
         InspectPackedIndexFile(index_files, context, storage_namespace, op_ctx);
-    return PackedScalarIndexLoadResource(field_type,
-                                         index_size,
-                                         index_params,
-                                         mmap_enable,
-                                         num_rows,
-                                         index_files,
-                                         reader,
-                                         use_async_load);
+    config[INDEX_FILES] = index_files;
+    config["field_type"] = static_cast<int32_t>(field_type);
+    config["nested"] =
+        ReadNestedConfigParam(config, "scalar index estimate").value_or(false);
+    storage::LoadOptions options;
+    options.enable_mmap = mmap_enable;
+    options.estimated_bytes = index_size;
+    options.params = std::move(config);
+    return PackedScalarIndexLoadResource(
+        field_type, num_rows, reader, options, use_async_load);
 }
 
 void
@@ -834,25 +732,21 @@ PackedReadEstimate::AddEntry(const storage::EntryMeta& entry,
 }
 
 ScalarIndexLoadResources
-PackedScalarIndexLoadResource(
-    DataType field_type,
-    uint64_t index_size,
-    const std::map<std::string, std::string>& index_params,
-    bool mmap_enable,
-    int64_t num_rows,
-    const std::vector<std::string>& index_files,
-    const PackedIndexSource& source,
-    bool use_async_load) {
+PackedScalarIndexLoadResource(DataType field_type,
+                              int64_t num_rows,
+                              const PackedIndexSource& source,
+                              const storage::LoadOptions& options,
+                              bool use_async_load) {
+    const auto& config = options.params;
+    const uint64_t index_size = std::max<int64_t>(0, options.estimated_bytes);
+    bool mmap_enable = options.enable_mmap;
     const auto version =
-        GetValueFromConfig<int32_t>(ParseConfigFromIndexParams(index_params),
-                                    SCALAR_INDEX_ENGINE_VERSION)
+        GetValueFromConfig<int32_t>(config, SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const auto& directory = source.Directory();
     const auto& metadata = source.Metadata();
-    auto resolved_params = index_params;
-    if (resolved_params.at("index_type") == HYBRID_INDEX_TYPE) {
-        auto config = ParseConfigFromIndexParams(index_params);
-        config[INDEX_FILES] = index_files;
+    auto type = config.at(INDEX_TYPE).get<IndexType>();
+    if (type == HYBRID_INDEX_TYPE) {
         const auto family =
             ResolvePackedLoadFamily(families::kHybrid, metadata, config);
         IndexType resolved;
@@ -867,9 +761,8 @@ PackedScalarIndexLoadResource(
         }
         AssertInfo(
             !resolved.empty(), "Unknown async hybrid index type {}", family);
-        resolved_params["index_type"] = resolved;
+        type = resolved;
     }
-    const auto& type = resolved_params.at(INDEX_TYPE);
     if (type == BSI_INDEX_TYPE) {
         // Its entries are read into heap bitmaps whatever the request asks.
         mmap_enable = false;
@@ -913,57 +806,24 @@ PackedScalarIndexLoadResource(
                                                        file_stream,
                                                        legacy_stream);
     uint64_t staging_bytes = 0;
-    uint64_t bitmap_resident_bytes = 0;
     if ((type == INVERTED_INDEX_TYPE || type == NGRAM_INDEX_TYPE) &&
         directory.HasEntry("index_null_offset")) {
         // The whole sidecar survives until FinalizeSealed builds validity.
         staging_bytes = directory.At("index_null_offset").plaintext_size;
-    } else if (type == BITMAP_INDEX_TYPE) {
-        const auto cardinality =
-            ReadRequiredIndexMeta<size_t>(metadata, BITMAP_INDEX_LENGTH);
-        num_rows =
-            ReadRequiredIndexMeta<int64_t>(metadata, BITMAP_INDEX_NUM_ROWS);
-        const auto validity_bytes = ValidityBitmapBytes(num_rows);
-        const bool uses_bitsets =
-            cardinality <= DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND;
-        const bool loads_to_mmap = mmap_enable && !uses_bitsets;
-        if (!loads_to_mmap) {
-            staging_bytes = directory.At(BITMAP_INDEX_DATA).plaintext_size;
-            mmap_enable = false;
-            // Keep the existing serialized-size allowance for keys/postings.
-            // Validity and low-cardinality dense postings are additional resident
-            // allocations, even when a non-nullable file has no validity entry.
-            bitmap_resident_bytes = validity_bytes;
-            if (uses_bitsets) {
-                bitmap_resident_bytes = SaturatingAdd(
-                    bitmap_resident_bytes,
-                    SaturatingMultiply(validity_bytes,
-                                       static_cast<uint64_t>(cardinality)));
-            }
-        }
-        if (!use_async_load && directory.HasEntry(BITMAP_INDEX_VALID_BITSET)) {
-            staging_bytes = SaturatingAdd(
-                staging_bytes,
-                directory.At(BITMAP_INDEX_VALID_BITSET).plaintext_size);
-        }
     }
-    // Async packed bitmaps are read into their final allocation. Synchronous
-    // loaders still retain a packed sidecar while constructing TargetBitmap.
     if (!use_async_load && type == FMINDEX_INDEX_TYPE &&
         directory.HasEntry("fm_index_null_bitmap")) {
-        staging_bytes = SaturatingAdd(
-            staging_bytes, directory.At("fm_index_null_bitmap").plaintext_size);
+        staging_bytes = directory.At("fm_index_null_bitmap").plaintext_size;
     }
-    auto request = ScalarIndexLoadResourceWithOverhead(
-        field_type, index_size, resolved_params, mmap_enable, num_rows, 0);
+    auto request =
+        type == BITMAP_INDEX_TYPE
+            ? BitmapIndexLoader::EstimatePackedResource(
+                  source, options, use_async_load)
+            : ScalarIndexLoadResourceWithOverhead(
+                  field_type, index_size, type, mmap_enable, num_rows, 0);
     // Construction scratch survives outside the admitted download tasks.
-    auto private_memory = request.max_memory_cost - request.final_memory_cost;
-    request.final_memory_cost =
-        SaturatingAdd(request.final_memory_cost, bitmap_resident_bytes);
-    if (type == BITMAP_INDEX_TYPE && mmap_enable) {
-        private_memory =
-            SaturatingAdd(private_memory, storage::FileWriter::MAX_BUFFER_SIZE);
-    }
+    const auto private_memory =
+        request.max_memory_cost - request.final_memory_cost;
     if (type == RTREE_INDEX_TYPE) {
         // This branch replaces the generic resident estimate; retain its
         // per-index reader reservation.
@@ -975,7 +835,7 @@ PackedScalarIndexLoadResource(
         request.final_memory_cost = SaturatingAdd(
             request.final_memory_cost, kScalarIndexFixedResidentBytes);
     }
-    if (field_type == DataType::JSON) {
+    if (field_type == DataType::JSON && type != BITMAP_INDEX_TYPE) {
         const auto non_exist_bytes =
             directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)
                 ? directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size
