@@ -294,6 +294,54 @@ func TestExpandIndexParams(t *testing.T) {
 		})
 		assert.Error(t, err)
 	})
+
+	t.Run("top_level_precedence_over_nested_params_regardless_of_order", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			kvs  []*commonpb.KeyValuePair
+		}{
+			{
+				name: "params_before_top_level",
+				kvs: []*commonpb.KeyValuePair{
+					{Key: common.ParamsKey, Value: `{"visible": true, "mmap.enabled": true}`},
+					{Key: common.IndexVisibleKey, Value: "false"},
+				},
+			},
+			{
+				name: "top_level_before_params",
+				kvs: []*commonpb.KeyValuePair{
+					{Key: common.IndexVisibleKey, Value: "false"},
+					{Key: common.ParamsKey, Value: `{"visible": true, "mmap.enabled": true}`},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				params, err := ExpandIndexParams(tc.kvs)
+				assert.NoError(t, err)
+				assert.Equal(t, "false", params[common.IndexVisibleKey])
+				assert.Equal(t, "true", params[common.MmapEnabledKey])
+			})
+		}
+	})
+}
+
+func TestValidateVisibleIndexParamsCanonicalization(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		expected string
+	}{
+		{raw: "True", expected: "true"},
+		{raw: "False", expected: "false"},
+		{raw: "1", expected: "true"},
+		{raw: "0", expected: "false"},
+	} {
+		params := map[string]string{common.IndexVisibleKey: tc.raw}
+		assert.NoError(t, ValidateVisibleIndexParams(false, params))
+		assert.Equal(t, tc.expected, params[common.IndexVisibleKey])
+	}
+
+	assert.Error(t, ValidateVisibleIndexParams(true, map[string]string{common.IndexVisibleKey: "False"}))
+	assert.Error(t, ValidateVisibleIndexParams(false, map[string]string{common.IndexVisibleKey: "not_a_bool"}))
 }
 
 func TestValidateFieldIndexParams(t *testing.T) {

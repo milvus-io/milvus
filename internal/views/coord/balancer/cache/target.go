@@ -90,6 +90,10 @@ func (c *Cache) PublishReplicaActivity(planned *CollectionEntry, active map[int6
 	if !planned.SameLoad(&next) {
 		return false
 	}
+	// Even the first fully active layout has an empty suspended set.
+	if c.promotions != nil {
+		c.promotions.PublishPlacement(next.id, next.configVersion, active)
+	}
 	var suspended immutableIndex[bool]
 	for replica, enabled := range active {
 		if !enabled {

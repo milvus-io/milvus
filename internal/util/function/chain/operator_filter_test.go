@@ -27,6 +27,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 )
 
@@ -51,8 +52,8 @@ func TestFilterOpTestSuite(t *testing.T) {
 type alwaysFalseExpr struct{}
 
 func (e *alwaysFalseExpr) Name() string { return "always_false" }
-func (e *alwaysFalseExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	input := inputs[0]
+func (e *alwaysFalseExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	input := inputs[0].Column()
 	chunks := make([]arrow.Array, len(input.Chunks()))
 	for i, chunk := range input.Chunks() {
 		b := array.NewBooleanBuilder(ctx.Pool())
@@ -79,8 +80,8 @@ func (e *alwaysFalseExpr) Stages() []string             { return []string{"reran
 type alwaysTrueExpr struct{}
 
 func (e *alwaysTrueExpr) Name() string { return "always_true" }
-func (e *alwaysTrueExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	input := inputs[0]
+func (e *alwaysTrueExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	input := inputs[0].Column()
 	chunks := make([]arrow.Array, len(input.Chunks()))
 	for i, chunk := range input.Chunks() {
 		b := array.NewBooleanBuilder(ctx.Pool())
@@ -123,6 +124,45 @@ func (s *FilterOpTestSuite) createFilterTestDF(ids []int64, scores []float64) *D
 	s.Require().NoError(err)
 
 	return builder.Build()
+}
+
+func (s *FilterOpTestSuite) TestFilterFromReprBindsInternalInputs() {
+	const name = "test_filter_builtin_binding"
+	types.MustRegisterFunction(name, types.FunctionDefinition{
+		Factory: func(types.FunctionBuildContext, types.FunctionConfig) (types.FunctionExpr, error) {
+			return &builtinInputExpr{FunctionExpr: &alwaysTrueExpr{}}, nil
+		},
+	})
+	repr, err := ProtoOpToRepr(&schemapb.FunctionChainOp{
+		Op: types.OpTypeFilter,
+		Expr: &schemapb.FunctionChainExpr{
+			Name: name,
+			Args: []*schemapb.FunctionChainExprArg{
+				literalArg(doubleParam(0.5)),
+				columnArg(types.IDFieldName),
+				literalArg(intParam(1)),
+			},
+		},
+	})
+	s.Require().NoError(err)
+	op, err := NewFilterOpFromRepr(repr)
+	s.Require().NoError(err)
+	s.Equal([]string{types.IDFieldName, types.ScoreFieldName}, op.Inputs())
+	s.Equal([]string{types.IDFieldName}, repr.Inputs)
+
+	df := s.createFilterTestDF([]int64{1}, []float64{0.8})
+	defer df.Release()
+	inputs, err := op.(*FilterOp).ReadExprInputs("filter_op", df)
+	s.Require().NoError(err)
+	s.Require().Len(inputs, 4)
+	s.Equal(0.5, inputs[0].Scalar().GetDoubleValue())
+	s.Same(df.Column(types.IDFieldName), inputs[1].Column())
+	s.Equal(int64(1), inputs[2].Scalar().GetInt64Value())
+	s.Same(df.Column(types.ScoreFieldName), inputs[3].Column())
+
+	internalOnly, err := NewFilterOpFromRepr(&OperatorRepr{Function: &FunctionRepr{Name: name}})
+	s.Require().NoError(err)
+	s.Equal([]string{types.ScoreFieldName}, internalOnly.Inputs())
 }
 
 func (s *FilterOpTestSuite) TestFilterAllFalse() {

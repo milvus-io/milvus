@@ -25,6 +25,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/Expr.h"

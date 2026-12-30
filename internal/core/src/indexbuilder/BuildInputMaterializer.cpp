@@ -38,6 +38,7 @@
 #include "index/scalar/text/TextIndexBuilder.h"
 #include "indexbuilder/JsonBuildMaterializer.h"
 #include "storage/StatusToErrorCode.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::indexbuilder {
 namespace {

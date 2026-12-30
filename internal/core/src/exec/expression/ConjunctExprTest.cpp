@@ -26,6 +26,7 @@
 
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/ConjunctExpr.h"

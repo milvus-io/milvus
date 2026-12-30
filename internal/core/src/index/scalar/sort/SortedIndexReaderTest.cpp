@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -1262,6 +1263,181 @@ TEST(SortedIndexReaderTest, StringBlockOperationsAgreeAcrossLayouts) {
                     expected.end(), latest.begin(), latest.begin() + taken);
                 EXPECT_EQ(rows, expected);
                 EXPECT_EQ(more, taken < latest.size());
+            }
+        }
+    }
+}
+
+// VisitMatches, which the blocked reader calls per key block with the keys
+// between the block's first and last value, and MarkMembership, which it calls
+// per key block when a row can hold several values, against brute force on
+// the packed layout that loading creates, the heap layout and a layout of
+// another type; then IN and NOT IN of the loaded index, in memory and in a
+// mapped file, with each list and its reverse. The lists lie on both sides of
+// the thresholds of the lockstep string search, two values and four
+// dictionary values per value, which only the packed layout applies; the
+// results do not show which search ran.
+TEST(SortedIndexReaderTest, StringVisitMatchesAgreeAcrossLayouts) {
+    constexpr size_t kValues = 600;
+    // Short values, and values after a prefix longer than the inline
+    // comparison.
+    std::vector<std::string> sorted;
+    for (size_t i = 0; i < kValues; ++i) {
+        sorted.push_back(i % 3 ? fmt::format("v{:04}", i)
+                               : std::string(20, 'p') + std::to_string(i));
+    }
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<SortedStringPostingList> postings(kValues);
+    std::vector<std::string> values(kValues);
+    for (size_t i = 0; i < kValues; ++i) {
+        // Value i holds row (7 * i) % kValues.
+        const size_t row = 7 * i % kValues;
+        values[row] = sorted[i];
+        postings[i].push_back(static_cast<uint32_t>(row));
+    }
+    ScalarTestData<std::string_view> data(values);
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    const auto& mmap_backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharMmap");
+    const ScalarTestInput<std::string_view> input(data);
+    const auto persisted = SerializeV3(*backend.Build(input.View()));
+    const auto packed = SortedStringLayout::FromPackedHeap(
+        persisted.entries.at(std::string(sort_format::kIndexData)));
+    ASSERT_EQ(packed->UniqueCount(), kValues);
+    const std::pair<const char*, std::shared_ptr<const SortedStringLayout>>
+        layouts[] = {
+            {"packed", packed},
+            {"heap", SortedStringLayout::FromHeap(sorted, postings, kValues)},
+            {"other", std::make_shared<ForwardingStringLayout>(packed)}};
+
+    // Ordinals of the sorted values; absent(i) lies between values i and
+    // i + 1.
+    const auto absent = [&](size_t i) { return sorted[i] + '\x01'; };
+    const auto ordinals =
+        [](std::initializer_list<std::pair<size_t, size_t>> ranges,
+           size_t step = 1) {
+            std::vector<size_t> picked;
+            for (const auto& [first, end] : ranges) {
+                for (size_t i = first; i < end; i += step) {
+                    picked.push_back(i);
+                }
+            }
+            return picked;
+        };
+    std::vector<std::pair<std::string, std::vector<std::string>>> lists;
+    const auto add = [&](std::string name,
+                         const std::vector<size_t>& present,
+                         const std::vector<size_t>& missing = {}) {
+        std::vector<std::string> list;
+        for (const auto i : present) {
+            list.push_back(sorted[i]);
+        }
+        for (const auto i : missing) {
+            list.push_back(absent(i));
+        }
+        std::sort(list.begin(), list.end());
+        lists.emplace_back(std::move(name), std::move(list));
+    };
+    add("every value", ordinals({{0, kValues}}));
+    add("first", {0});
+    add("last", {kValues - 1});
+    add("first and last", {0, kValues - 1});
+    // kLockstepMinStringQueries, written out.
+    const size_t threshold = 2;
+    for (size_t count = 1; count <= threshold + 2; ++count) {
+        add("near the start " + std::to_string(count),
+            ordinals({{1, 1 + 3 * count}}, 3));
+        add("spread " + std::to_string(count),
+            ordinals({{5, kValues}}, kValues / count));
+        add("absent " + std::to_string(count), {}, ordinals({{2, 2 + count}}));
+    }
+    // Four dictionary values per key, kLockstepMinValuesPerQuery written out,
+    // and one key more.
+    const size_t dense = kValues / 4;
+    add("density boundary", ordinals({{1, 1 + 4 * dense}}, 4));
+    add("dense", ordinals({{1, 2 + 3 * dense}}, 3));
+    add("every other value", ordinals({{0, kValues}}, 2));
+    add("mostly absent",
+        ordinals({{3, kValues}}, 97),
+        ordinals({{0, kValues - 1}}, 5));
+    TargetBitmap initial(kValues, false);
+    for (size_t row = 0; row < kValues; row += 7) {
+        initial.set(row);
+    }
+
+    for (const auto& [name, layout] : layouts) {
+        SCOPED_TRACE(name);
+        const sorted_reader_detail::SortedStorageView<std::string_view> view(
+            sorted_reader_detail::SortedStorageView<std::string_view>::OpenArgs{
+                layout});
+        for (const auto& [list_name, list] : lists) {
+            SCOPED_TRACE(list_name);
+            ASSERT_TRUE(std::adjacent_find(
+                            list.begin(), list.end(), std::greater_equal<>()) ==
+                        list.end());
+            ASSERT_FALSE(list.empty());
+            ASSERT_GE(list.front(), sorted.front());
+            ASSERT_LE(list.back(), sorted.back());
+            const std::vector<std::string_view> keys(list.begin(), list.end());
+            std::vector<size_t> visited;
+            view.VisitMatches(keys, [&](size_t first, size_t end) {
+                EXPECT_EQ(end, first + 1);
+                visited.push_back(first);
+            });
+            std::vector<size_t> expected;
+            for (size_t i = 0; i < kValues; ++i) {
+                if (std::binary_search(list.begin(), list.end(), sorted[i])) {
+                    expected.push_back(i);
+                }
+            }
+            EXPECT_EQ(visited, expected);
+            for (bool match : {true, false}) {
+                SCOPED_TRACE(::testing::Message() << "mark=" << match);
+                auto result = initial.clone();
+                view.MarkMembership(result, keys.size(), keys.data(), match);
+                for (size_t row = 0; row < kValues; ++row) {
+                    const bool hit = std::binary_search(
+                        list.begin(), list.end(), values[row]);
+                    ASSERT_EQ(
+                        result[row],
+                        match ? initial[row] || hit : initial[row] && !hit)
+                        << row;
+                }
+            }
+        }
+    }
+    const std::pair<const char*, IIndexReaderBasePtr> readers[] = {
+        {"loaded", OpenV3(backend, persisted, {.row_count = kValues})},
+        {"loaded_mmap",
+         OpenV3(mmap_backend,
+                SerializeV3(*mmap_backend.Build(input.View())),
+                {.row_count = kValues})}};
+    for (const auto& [name, reader] : readers) {
+        SCOPED_TRACE(name);
+        ASSERT_NE(reader, nullptr);
+        const auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                reader.get());
+        ASSERT_NE(predicate, nullptr);
+        for (const auto& [list_name, list] : lists) {
+            SCOPED_TRACE(list_name);
+            std::vector<std::string_view> keys(list.begin(), list.end());
+            for (const bool reversed : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "reversed=" << reversed);
+                if (reversed) {
+                    std::reverse(keys.begin(), keys.end());
+                }
+                const auto in = predicate->In(keys.size(), keys.data());
+                const auto not_in = predicate->NotIn(keys.size(), keys.data());
+                ASSERT_EQ(in.size(), kValues);
+                ASSERT_EQ(not_in.size(), kValues);
+                for (size_t row = 0; row < kValues; ++row) {
+                    const bool hit = std::binary_search(
+                        list.begin(), list.end(), values[row]);
+                    ASSERT_EQ(in[row], hit) << row;
+                    ASSERT_EQ(not_in[row], !hit) << row;
+                }
             }
         }
     }

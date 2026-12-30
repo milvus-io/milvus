@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"

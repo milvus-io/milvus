@@ -258,7 +258,7 @@ func TestAddStatsDeltaIncompleteFormatsPreservesUnknownMarker(t *testing.T) {
 		res := &datapb.CompactionSegment{
 			Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 512, Formats: []string{"vortex"}},
 		}
-		out := addStatsDelta(ctx, seg, res, nil)
+		out := addStatsDelta(ctx, seg, res)
 		assert.Equal(t, []string{storage.FormatUnknown, "vortex"}, out.GetFormats())
 	})
 
@@ -415,7 +415,7 @@ func TestBumpSchemaVersionLegacyNilStatsMergesNewColumnGroupsOnly(t *testing.T) 
 			{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 1024}}},
 			{FieldID: 102, ChildFields: []int64{102}, Format: "", Binlogs: []*datapb.Binlog{{LogID: 2, MemorySize: 512}}},
 		},
-	}, schema)
+	})
 	assert.Equal(t, []string{storage.FormatUnknown, "vortex"}, mergedFormatless.GetFormats())
 	require.Len(t, mergedFormatless.GetLoadResource().GetColumnGroups(), 2)
 	assert.EqualValues(t, 1536, mergedFormatless.GetInsertBinlogSize())

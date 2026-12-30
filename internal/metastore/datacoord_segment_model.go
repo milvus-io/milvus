@@ -55,6 +55,10 @@ var SegmentType = RegisterModelType(ModelType{
 		segment := v.(*datapb.SegmentInfo)
 		record := proto.Clone(segment).(*datapb.SegmentInfo)
 		record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
+		if record.Stats != nil {
+			record.Stats.FieldLogicalSizes = nil //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
+		}
+		record.FieldLogicalSizesManifest = "" //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
 		// Row-count reconciliation is V2-only (any segment with a manifest
 		// carries an authoritative row count). Clearing stats file-path slices
 		// and skipping V2 stats path transforms requires both StorageV3 and a
@@ -87,6 +91,10 @@ var SegmentType = RegisterModelType(ModelType{
 		if err := proto.Unmarshal(value, segment); err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal datapb.SegmentInfo")
 		}
+		if segment.Stats != nil {
+			segment.Stats.FieldLogicalSizes = nil //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
+		}
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
 		if hasTextStatsFiles(segment.GetTextStatsLogs()) || hasJSONKeyStatsFiles(segment.GetJsonKeyStats()) {
 			if basePath, ok := committedV3ManifestBasePath(segment); ok {
 				clearV3ManifestOwnedStatsFiles(segment, basePath)

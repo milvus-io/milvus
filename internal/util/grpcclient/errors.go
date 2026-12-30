@@ -20,7 +20,38 @@ import (
 	"fmt"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+const (
+	milvusErrorDomain  = "milvus.io"
+	mixCoordRecovering = "MIXCOORD_RECOVERING"
+)
+
+// ErrMixCoordRecovering lets clients distinguish a live coordinator restoring
+// metadata from a broken transport. Older clients still see Unavailable.
+var ErrMixCoordRecovering = func() error {
+	st := status.New(codes.Unavailable, "MixCoord is recovering")
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{
+		Domain: milvusErrorDomain,
+		Reason: mixCoordRecovering,
+	})
+	if err != nil {
+		return st.Err()
+	}
+	return detailed.Err()
+}()
+
+func isMixCoordRecovering(err error) bool {
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == milvusErrorDomain && info.Reason == mixCoordRecovering {
+			return true
+		}
+	}
+	return false
+}
 
 // ErrConnect is the instance for errors.Is target usage.
 var ErrConnect errConnect

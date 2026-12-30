@@ -22,7 +22,7 @@
 
 #include "AggregateInfo.h"
 #include "RowContainer.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 #include "exec/HashTable.h"
 #include "exec/VectorHasher.h"

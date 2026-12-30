@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "segcore/arrow_field_utils.h"
+#include "common/TypesArrow.h"
 
 namespace {
 

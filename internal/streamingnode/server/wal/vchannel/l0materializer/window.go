@@ -20,14 +20,17 @@ package l0materializer
 
 import (
 	"context"
+	"io"
 	"math"
 	"sort"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -46,6 +49,8 @@ type Config struct {
 	// Invoked after successful output, outside the window lock and before the
 	// next batch. The owner mirrors this frontier into its dirty VChannelMeta.
 	OnMaterialized func(uint64)
+	// Report the first terminal failure even when no explicit Flush is waiting.
+	OnFatal func(error)
 }
 
 // L0Materializer keeps a constant-sized window (M,W] subject to L1 bound L.
@@ -61,14 +66,21 @@ type L0Materializer struct {
 	backlogThrough        uint64
 	activeGoal            uint64
 	capacityProbeThrough  uint64
+	capacityCheckedSafe   uint64 // safe prefix already checked below capacity
+	lastDeleteTimeTick    uint64 // includes recovered Deletes ahead of replay
+	summaryTailChecked    bool
 	materializeUpperBound uint64
+	upperBoundSeq         uint64
+	pressureThrough       uint64
 	reader                walsummary.TransformReader
 	materializeMaxRows    uint64
 	materializeMaxBytes   uint64
 	materializer          Materializer
 	runtime               moduleapi.Runtime
 	onMaterialized        func(uint64)
+	onFatal               func(error)
 	task                  *materializeTask
+	terminalErr           error
 }
 
 func New(config Config) *L0Materializer {
@@ -83,7 +95,7 @@ func New(config Config) *L0Materializer {
 		requestedThrough: config.MaterializedTimeTick, materializeUpperBound: math.MaxUint64,
 		reader: config.Reader, materializer: config.Materializer,
 		materializeMaxRows: config.MaterializeMaxRows, materializeMaxBytes: config.MaterializeMaxBytes,
-		runtime: config.Runtime, onMaterialized: config.OnMaterialized,
+		runtime: config.Runtime, onMaterialized: config.OnMaterialized, onFatal: config.OnFatal,
 	}
 }
 
@@ -99,11 +111,16 @@ func (m *L0Materializer) ObserveMessage(msg message.ImmutableMessage) {
 	if msg.VChannel() != m.vchannel && msg.VChannel() != "" && !msg.IsPChannelLevel() {
 		return
 	}
-	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindNone {
+	kind := messageutil.ClassifyTransformLogMessage(msg)
+	if kind == messageutil.TransformLogKindNone {
 		return
 	}
 	m.mu.Lock()
-	m.requestedThrough = max(m.requestedThrough, msg.TimeTick())
+	tt := msg.TimeTick()
+	m.requestedThrough = max(m.requestedThrough, tt)
+	if kind == messageutil.TransformLogKindDelete {
+		m.lastDeleteTimeTick = max(m.lastDeleteTimeTick, tt)
+	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
@@ -111,7 +128,27 @@ func (m *L0Materializer) ObserveMessage(msg message.ImmutableMessage) {
 
 // SetMaterializeUpperBound independently wakes work after L1 final commit.
 func (m *L0Materializer) SetMaterializeUpperBound(tt uint64) bool {
+	return m.setUpperBound(0, tt)
+}
+
+// SyncMaterializeUpperBound ignores callbacks overtaken by a newer L1 snapshot.
+// The owner assigns sequence numbers under its lock but submits work outside it.
+func (m *L0Materializer) SyncMaterializeUpperBound(seq, tt uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	return m.setUpperBound(seq, tt)
+}
+
+func (m *L0Materializer) setUpperBound(seq, tt uint64) bool {
 	m.mu.Lock()
+	if seq != 0 {
+		if seq <= m.upperBoundSeq {
+			m.mu.Unlock()
+			return false
+		}
+		m.upperBoundSeq = seq
+	}
 	if tt == m.materializeUpperBound {
 		m.mu.Unlock()
 		return false
@@ -135,6 +172,11 @@ func (m *L0Materializer) HasPendingMaterializeTask() bool {
 // L >= F proves all earlier L1 segments have completed final commit.
 func (m *L0Materializer) RequestFlush(owned message.RetainedImmutableMessage) {
 	m.mu.Lock()
+	if m.terminalErr != nil {
+		m.mu.Unlock()
+		owned.IntoPoisoned()
+		return
+	}
 	through := owned.Message().TimeTick()
 	if through <= m.materializedTimeTick {
 		m.mu.Unlock()
@@ -157,9 +199,40 @@ func (m *L0Materializer) RequestBacklogThrough(through uint64) {
 	m.submit(task)
 }
 
+// PromoteThrough raises the priority of admitted work without forcing a
+// below-capacity Delete tail. A blocked Flush can become runnable on L1 commit.
+func (m *L0Materializer) PromoteThrough(through uint64) {
+	m.mu.Lock()
+	m.pressureThrough = max(m.pressureThrough, through)
+	task := m.task
+	promote := task != nil && m.underPressureLocked(task.target)
+	m.mu.Unlock()
+	if promote {
+		task.priority.Promote()
+	}
+}
+
+func (m *L0Materializer) underPressureLocked(target uint64) bool {
+	return target <= m.pressureThrough ||
+		len(m.pendingFlushes) > 0 && m.pendingFlushes[0].Message().TimeTick() <= m.pressureThrough
+}
+
+// SYNC_UP requests can arrive without a FlushBarrier. Recheck the first
+// outstanding cut on every batch, coalescing only gaps without Deletes.
+func (m *L0Materializer) limitToFlushLocked(target uint64) uint64 {
+	if len(m.pendingFlushes) > 0 {
+		first := m.pendingFlushes[0].Message().TimeTick()
+		if first > m.materializedTimeTick && first < target &&
+			(m.reader == nil || m.reader.TransformStats(m.vchannel, first, target).UpperBytes > 0) {
+			return first
+		}
+	}
+	return target
+}
+
 func (m *L0Materializer) scheduleLocked() *materializeTask {
 	safe := min(m.requestedThrough, m.materializeUpperBound)
-	if m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
+	if m.terminalErr != nil || m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
 		return nil
 	}
 	target := safe
@@ -177,41 +250,109 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		if m.activeGoal > safe {
 			return nil
 		}
-		target = m.activeGoal
+		target = m.limitToFlushLocked(m.activeGoal)
 	case flushThrough > m.materializedTimeTick:
-		target = flushThrough
+		target = m.limitToFlushLocked(flushThrough)
 		m.activeGoal = target
 	case min(m.backlogThrough, safe) > m.materializedTimeTick:
 		target = min(m.backlogThrough, safe)
 		m.activeGoal = target
 	default:
-		if m.reader == nil {
+		if m.reader == nil || safe <= m.capacityCheckedSafe {
+			return nil
+		}
+		// Ordered observation closes the checked prefix. Advancing W or L
+		// without any further Delete cannot increase its logical bytes.
+		if m.summaryTailChecked && m.lastDeleteTimeTick <= m.capacityCheckedSafe {
+			m.capacityCheckedSafe = safe
 			return nil
 		}
 		stats := m.reader.TransformStats(m.vchannel, m.materializedTimeTick, safe)
 		if stats.UpperBytes < m.materializeMaxBytes || stats.LastTimeTick <= m.capacityProbeThrough {
+			m.capacityCheckedSafe = safe
+			// Replay can skip pre-checkpoint Deletes still blocked by L.
+			// Discover them once before relying on live Delete observation.
+			if !m.summaryTailChecked {
+				tail := m.reader.TransformStats(m.vchannel, safe, math.MaxUint64)
+				m.lastDeleteTimeTick = max(m.lastDeleteTimeTick, tail.LastTimeTick)
+				m.summaryTailChecked = true
+			}
 			return nil
 		}
 		capacity = true
 	}
 	m.task = &materializeTask{materializer: m, target: target, capacity: capacity}
+	if m.underPressureLocked(target) {
+		m.task.priority.Promote()
+	}
 	return m.task
 }
 
 func (m *L0Materializer) submit(task *materializeTask) {
 	if task != nil {
-		m.runtime.Scheduler.Submit(task, nodescheduler.WithPriority(moduleapi.PriorityData))
+		task.priority.Submit(m.runtime.Scheduler, task)
 	}
+}
+
+type terminalMaterializeError struct{ err error }
+
+func (e terminalMaterializeError) Error() string { return e.err.Error() }
+func (e terminalMaterializeError) Unwrap() error { return e.err }
+
+// Match Summary chunk reads. Unexpected EOF during output registration may
+// instead be a transient network failure, so only mark it at the reader.
+func classifySummaryReadError(err error) error {
+	if !merr.IsCanceledOrTimeout(err) && (errors.Is(err, io.ErrUnexpectedEOF) || isTerminalMaterializeError(err)) {
+		return terminalMaterializeError{err: err}
+	}
+	return err
+}
+
+func isTerminalMaterializeError(err error) bool {
+	var terminal terminalMaterializeError
+	return errors.As(err, &terminal) || errors.IsAny(err, merr.ErrDataIntegrity, walsummary.ErrStoreCorrupted) ||
+		merr.IsNonRetryableErr(err)
+}
+
+// Stop admission and detach the queued handles atomically with RequestFlush.
+func (m *L0Materializer) markTerminal(err error) (handles []message.RetainedImmutableMessage, first bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.terminalErr == nil {
+		m.terminalErr = err
+		first = true
+	}
+	m.task = nil
+	handles = m.pendingFlushes
+	m.pendingFlushes = nil
+	return handles, first
+}
+
+// Finalizers can re-enter the owner. Release outside both materializer locks.
+func poisonFlushHandles(ctx context.Context, vchannel string, handles []message.RetainedImmutableMessage, err error) {
+	for _, handle := range handles {
+		handle.PoisonedRelease()
+	}
+	clear(handles)
+	mlog.Error(ctx, "L0 materializer stopped on terminal error, poisoned pending flush handles",
+		mlog.FieldVChannel(vchannel), mlog.Err(err))
 }
 
 func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool) error {
 	m.mu.Lock()
 	after := m.materializedTimeTick
-	target = min(target, m.requestedThrough, m.materializeUpperBound)
+	safe := min(target, m.requestedThrough, m.materializeUpperBound)
 	m.mu.Unlock()
-	if target <= after {
+	if safe <= after {
 		return nil
 	}
+	// Keep fenced work scheduled: Release has no wakeup callback. Complete
+	// the pre-cut prefix first, as its handles may be holding the fence.
+	bound := m.runtime.FlushBarrier.AllowedUpperBound(m.vchannel)
+	if bound <= after {
+		return nodescheduler.ErrDelay
+	}
+	target = min(safe, bound)
 	if m.reader == nil {
 		return merr.WrapErrServiceInternalMsg("L0 materializer summary reader is nil")
 	}
@@ -221,15 +362,19 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 			return err
 		}
 		if !ready {
+			if bound < safe {
+				return nodescheduler.ErrDelay
+			}
 			m.mu.Lock()
 			m.capacityProbeThrough = max(m.capacityProbeThrough, target)
+			m.capacityCheckedSafe = max(m.capacityCheckedSafe, target)
 			m.mu.Unlock()
 			return nil
 		}
 	}
 	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes})
 	if err != nil {
-		return err
+		return classifySummaryReadError(err)
 	}
 	if batch.FastForwardTimeTick > after {
 		return merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
@@ -256,6 +401,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	m.mu.Lock()
 	m.materializedTimeTick = batch.CoveredThrough
 	m.capacityProbeThrough = 0
+	m.capacityCheckedSafe = m.materializedTimeTick
 	if m.materializedTimeTick >= m.activeGoal {
 		m.activeGoal = 0
 	}
@@ -289,7 +435,7 @@ func (m *L0Materializer) checkCapacity(ctx context.Context, after, target uint64
 	}
 	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxBytes: m.materializeMaxBytes})
 	if err != nil {
-		return false, err
+		return false, classifySummaryReadError(err)
 	}
 	if batch.FastForwardTimeTick > after {
 		return false, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)

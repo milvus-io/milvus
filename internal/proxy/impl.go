@@ -2711,7 +2711,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isTopkReduce := false
 	isRecallEvaluation := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isSearchIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -2990,7 +2990,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	resultSizeInsufficient := false
 	isTopkReduce := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), false, func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -3748,7 +3748,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isQueryIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
 		return false, merr.CheckRPCCall(result, err)
@@ -4271,6 +4271,10 @@ func (node *Proxy) GetSegmentsInfo(ctx context.Context, req *internalpb.GetSegme
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
+	if err := node.authorizeSegments(ctx, infoResp.GetInfos()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
 	mlog.Debug(context.TODO(), "GetPersistentSegmentInfo",
 		mlog.Int("len(infos)", len(infoResp.Infos)),
 		mlog.Any("status", infoResp.Status))
@@ -4754,6 +4758,19 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 			resp.Status = merr.Status(err)
 			return resp, nil
 		}
+		// Authorize the name before resolving it, with the privilege that
+		// starts a manual compaction, so that a collection the caller may not
+		// compact and one that does not exist look the same.
+		req.DbName = GetCurDBNameFromRequestOrContext(ctx, req)
+		var err error
+		ctx, err = node.authorizeCollectionMetadata(ctx, &milvuspb.ManualCompactionRequest{
+			DbName:         req.GetDbName(),
+			CollectionName: req.GetCollectionName(),
+		})
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
 		collectionID, err := node.GetMetaCache().GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
 		if err != nil {
 			resp.Status = merr.Status(err)
@@ -4766,7 +4783,16 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 	mlog.Debug(context.TODO(), "received GetCompactionStateWithPlans response",
 		mlog.Any("resp", resp),
 		mlog.Err(err))
-	return resp, err
+	if err != nil || !merr.Ok(resp.GetStatus()) {
+		return resp, err
+	}
+	// Selected by compaction ID, the tasks can belong to any collection.
+	// Selected by name, they belong to the authorized collection unless it was
+	// renamed or recreated after the name was resolved; check them either way.
+	if err := node.authorizeCompactionPlans(ctx, resp); err != nil {
+		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
+	}
+	return resp, nil
 }
 
 // GetFlushState gets the flush state based on the provided segment IDs.
@@ -7699,9 +7725,23 @@ func (node *Proxy) GetRefreshExternalCollectionProgress(ctx context.Context, req
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		mlog.Warn(context.TODO(), "failed to get refresh external collection progress", mlog.Err(err))
+		// DataCoord reports an absent job as ParameterInvalid.
+		err = hideMissingJob(ctx, err, merr.ErrParameterInvalid,
+			commonpb.ObjectPrivilege_PrivilegeRefreshExternalCollection.String(), refreshJobDenied)
 		return &milvuspb.GetRefreshExternalCollectionProgressResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	authorizer, err := node.newRefreshJobAuthorizer(ctx)
+	if err != nil {
+		return &milvuspb.GetRefreshExternalCollectionProgressResponse{Status: merr.Status(err)}, nil
+	}
+	allowed, err := authorizer.permits(ctx, resp.GetJobInfo())
+	if err == nil && !allowed {
+		err = refreshJobDenied()
+	}
+	if err != nil {
+		return &milvuspb.GetRefreshExternalCollectionProgressResponse{Status: merr.Status(err)}, nil
 	}
 
 	mlog.Debug(ctx, rpcDone(method),
@@ -7742,8 +7782,22 @@ func (node *Proxy) ListRefreshExternalCollectionJobs(ctx context.Context, req *m
 			}, nil
 		}
 
+		// Authorize the name before resolving it, so that a collection the
+		// caller may not refresh and one that does not exist look the same.
+		dbName := GetCurDBNameFromRequestOrContext(ctx, req)
+		var err error
+		ctx, err = node.authorizeCollectionMetadata(ctx, &milvuspb.RefreshExternalCollectionRequest{
+			DbName:         dbName,
+			CollectionName: req.GetCollectionName(),
+		})
+		if err != nil {
+			return &milvuspb.ListRefreshExternalCollectionJobsResponse{
+				Status: merr.Status(err),
+			}, nil
+		}
+
 		// Get collection info from cache and validate it's an external collection
-		collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx, req.GetDbName(), req.GetCollectionName(), 0)
+		collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx, dbName, req.GetCollectionName(), 0)
 		if err != nil {
 			mlog.Warn(context.TODO(), "failed to get collection info", mlog.Err(err))
 			return &milvuspb.ListRefreshExternalCollectionJobsResponse{
@@ -7776,9 +7830,23 @@ func (node *Proxy) ListRefreshExternalCollectionJobs(ctx context.Context, req *m
 
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 
+	// Without a collection name DataCoord returns the jobs of every external
+	// collection in the cluster; keep the ones the caller may see.
+	authorizer, err := node.newRefreshJobAuthorizer(ctx)
+	if err != nil {
+		return &milvuspb.ListRefreshExternalCollectionJobsResponse{Status: merr.Status(err)}, nil
+	}
+
 	// Convert internal JobInfos to external JobInfos
 	externalJobs := make([]*milvuspb.RefreshExternalCollectionJobInfo, 0, len(resp.GetJobs()))
 	for _, job := range resp.GetJobs() {
+		allowed, err := authorizer.permits(ctx, job)
+		if err != nil {
+			return &milvuspb.ListRefreshExternalCollectionJobsResponse{Status: merr.Status(err)}, nil
+		}
+		if !allowed {
+			continue
+		}
 		externalJobs = append(externalJobs, convertToExternalCollectionJobInfo(job))
 	}
 

@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/query/ReaderCaps.h"
 
 // Type-erased ownership and metadata base for an opened index. Scalar and

@@ -197,8 +197,8 @@ func (f *BenchFilterFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *BenchFilterFunction) IsRunnable(stage string) bool { return true }
 
-func (f *BenchFilterFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	col := inputs[0]
+func (f *BenchFilterFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	col := inputs[0].Column()
 
 	chunks := make([]arrow.Array, len(col.Chunks()))
 	for i, chunk := range col.Chunks() {
@@ -242,8 +242,8 @@ func (f *BenchScoreTransformFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *BenchScoreTransformFunction) IsRunnable(stage string) bool { return true }
 
-func (f *BenchScoreTransformFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	col := inputs[0]
+func (f *BenchScoreTransformFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	col := inputs[0].Column()
 
 	chunks := make([]arrow.Array, len(col.Chunks()))
 	for i, chunk := range col.Chunks() {

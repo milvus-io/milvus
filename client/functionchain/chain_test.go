@@ -171,3 +171,45 @@ func TestBoostScoreValidation(t *testing.T) {
 	_, err = e.ProtoMessage()
 	require.ErrorContains(t, err, "weight")
 }
+
+func TestNumCombineMixedArgs(t *testing.T) {
+	p, err := NumCombine(2, Col("score"), 0.5).WithParam("mode", "weighted_avg").WithParam("weights", []int{0, 1, 2}).WithParam("null_policy", "skip").ProtoMessage()
+	require.NoError(t, err)
+	require.Equal(t, int64(2), p.Args[0].GetLiteral().GetInt64Value())
+	require.Equal(t, "score", p.Args[1].GetColumn().GetName())
+	require.Equal(t, 0.5, p.Args[2].GetLiteral().GetDoubleValue())
+	require.Equal(t, 2.0, p.Params["weights"].GetArrayValue().Values[2].GetDoubleValue())
+
+	col := Col("score")
+	for _, e := range []*Expr{
+		NumCombine(col).WithParam("min_value", 0),
+		NumCombine(col).WithParam("max_value", 1.5),
+		NumCombine(col, 0).WithParam("mode", "first").WithParam("null_policy", "as_zero"),
+		NumCombine(col, 1).WithParam("mode", "weighted").WithParam("weights", []int{-1, 2}),
+	} {
+		_, err := e.ProtoMessage()
+		require.NoError(t, err)
+	}
+}
+
+func TestNumCombineInvalidParams(t *testing.T) {
+	col := Col("score")
+	for _, e := range []*Expr{
+		NumCombine(1, 2), NumCombine(col, Col("")), NumCombine(col, nil),
+		NumCombine(col, "2"), NumCombine(col, true), NumCombine(col, []byte{1}),
+		NumCombine(col, uint(1)), NumCombine(col, uint64(math.MaxUint64)), NumCombine(col, Stage(1)),
+		NumCombine(col, math.NaN()), NumCombine(col, math.Inf(1)),
+		NumCombine(col, 1).WithParam("mode", "unknown"),
+		NumCombine(col, 1).WithParam("null_policy", "unknown"),
+		NumCombine(col).WithParam("min_value", nil),
+		NumCombine(col).WithParam("max_value", math.Inf(1)),
+		NumCombine(col).WithParam("min_value", 2).WithParam("max_value", 1),
+		NumCombine(col, 1).WithParam("mode", "weighted_avg"),
+		NumCombine(col, 1).WithParam("mode", "weighted_avg").WithParam("weights", []int{1}),
+		NumCombine(col, 1).WithParam("mode", "weighted_avg").WithParam("weights", []int{1, -1}),
+		NumCombine(col, 1).WithParam("mode", "weighted").WithParam("weights", []float64{1, math.NaN()}),
+	} {
+		_, err := e.ProtoMessage()
+		require.Error(t, err, "%v", e)
+	}
+}

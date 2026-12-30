@@ -18,7 +18,7 @@
 
 #include <cstdint>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/config.h"
 

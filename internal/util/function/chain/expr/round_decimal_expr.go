@@ -75,12 +75,16 @@ func (e *RoundDecimalExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 
-func (e *RoundDecimalExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *RoundDecimalExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if len(inputs) != 1 {
 		return nil, merr.WrapErrServiceInternalMsg("round_decimal: expected 1 input column, got %d", len(inputs))
 	}
+	cols, err := types.RequireColumns("round_decimal", inputs)
+	if err != nil {
+		return nil, err
+	}
 
-	scoreCol := inputs[0]
+	scoreCol := cols[0]
 	numChunks := len(scoreCol.Chunks())
 	newChunks := make([]arrow.Array, numChunks)
 

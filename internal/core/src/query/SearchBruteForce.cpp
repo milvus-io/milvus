@@ -28,6 +28,7 @@
 #include "common/FastMem.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesKnowhere.h"
 #include "common/Utils.h"
 #include "glog/logging.h"
 #include "knowhere/comp/brute_force.h"

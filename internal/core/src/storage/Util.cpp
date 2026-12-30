@@ -53,6 +53,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/Geometry.h"
 #include "common/Schema.h"
 #include "common/FieldDataInterface.h"
@@ -69,6 +70,7 @@
 #include "storage/artifact/LocalFileUtils.h"
 #include "common/Common.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/VectorArray.h"
 #include "storage/ThreadPools.h"
 #include "storage/KeyRetriever.h"
@@ -2804,6 +2806,7 @@ BuildTextSegmentReaderConfig(
     const std::string& lob_base_path) {
     milvus_storage::segment::SegmentReaderConfig config;
     config.properties = properties;
+    config.key_retriever = MakeManifestKeyRetriever(true);
 
     milvus_storage::lob_column::LobColumnConfig lob_config;
     lob_config.data_type = milvus_storage::lob_column::LobDataType::kText;

@@ -10,10 +10,8 @@ through the same reader. See the canonical document for current limitations and 
 
 Related contracts:
 
-- [WAL L0 Materializer](../l0_materializer.md): the active VChannel-owned
-  materializer, retaining WAL Delete handles independently of subscriptions.
-- [Summary L0 consumer](../summary_l0_materializer.md): retained for future
-  wiring, using bounded Summary reads; not active alongside the WAL consumer.
+- [Summary L0 consumer](../summary_l0_materializer.md) reads Delete records
+  independently of subscriptions and owns L0 output.
 - [WALSummary](../summary.md): shared storage, bounded reads, readable coverage,
   manifest publication, LastAcked, and retention.
 - [Message Ack](../message_ack.md): successful handle completion and poison.

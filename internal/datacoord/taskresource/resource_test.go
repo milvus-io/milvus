@@ -589,217 +589,49 @@ func TestEstimateFieldSize(t *testing.T) {
 	assert.Equal(t, total, EstimateFieldSize(v3, unsizable, 102))
 }
 
-func TestEstimateUnknownTextFieldSize(t *testing.T) {
+func TestEstimateFieldSizeTextAndIndexFieldSizes(t *testing.T) {
 	paramtable.Init()
-	for _, tc := range []struct {
-		name     string
-		rows     int64
-		recorded int64
-		want     int64
-	}{
-		{"references omit LOB bodies", 100_000, 24 * 100_000, 6_553_600_000},
-		{"recorded payload exceeds row estimate", 10, 2 << 20, 2 << 20},
-		{"no recorded field size", 100_000, 0, 6_553_600_000},
-		{"row multiplication saturates", math.MaxInt64, 24, math.MaxInt64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 3, NumOfRows: tc.rows, StorageVersion: storage.StorageV3,
-				Level: datapb.SegmentLevel_L1, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
-				Stats: &datapb.Statistics{
-					InsertBinlogSize: 256,
-					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
-						{GroupId: 0, FieldIds: []int64{102}, MemorySize: tc.recorded},
-					}},
-				},
-			}}
-			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Text}}}
-			assert.Equal(t, tc.want, EstimateFieldSize(segment, schema, 102))
-			fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
-			assert.Equal(t, segment.GetFieldBinlogSize(102), fieldSize)
-			assert.Equal(t, fieldSize, basis)
-		})
-	}
-}
-
-func TestTextFieldSizeUsesLogicalStatsWhenAvailable(t *testing.T) {
-	paramtable.Init()
-	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		ID: 3, NumOfRows: 10, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
-		ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
-		Stats:        &datapb.Statistics{InsertBinlogSize: 256},
+	manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "doc", DataType: schemapb.DataType_Text},
+		{FieldID: 103, Name: "tag", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "64"}}},
 	}}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Text}}}
-	assert.EqualValues(t, 655_360, EstimateFieldSize(segment, schema, 102))
-	segment.FieldLogicalSizesManifest = segment.ManifestPath
-	segment.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
-		Version: storage.FieldLogicalSizeVersion, RowCount: 10,
-		Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 500}},
-	}
-	assert.EqualValues(t, 500, EstimateFieldSize(segment, schema, 102), "a valid logical total replaces the fallback")
-	fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
-	assert.EqualValues(t, 256, fieldSize)
-	assert.EqualValues(t, 500, basis)
-}
 
-func TestEstimateFieldSizeLogicalSizes(t *testing.T) {
-	paramtable.Init()
-	for _, tc := range []struct {
-		name   string
-		change func(*meta.SegmentInfo, *schemapb.CollectionSchema)
-		want   int64
-	}{
-		{name: "payload exceeds encoded group and segment", want: 1000},
-		{name: "known zero", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.Stats.FieldLogicalSizes.Fields[102].PayloadBytes = 0
-		}, want: 0},
-		{name: "unsigned payload saturates the resource budget", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.Stats.FieldLogicalSizes.Fields[102].PayloadBytes = math.MaxUint64
-		}, want: math.MaxInt64},
-		{name: "nullable bitmap", change: func(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema) {
-			schema.Fields[0].Nullable = true
-			segment.Stats.FieldLogicalSizes.Fields[102].ValidityBits = 9
-		}, want: 1002},
-		{name: "unmeasured field", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			delete(segment.Stats.FieldLogicalSizes.Fields, 102)
-		}, want: 9 * 64 * 1024},
-		{name: "legacy segment", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.Stats.FieldLogicalSizes = nil
-			segment.FieldLogicalSizesManifest = ""
-		}, want: 9 * 64 * 1024},
-		{name: "replaced manifest", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 2)
-		}, want: 9 * 64 * 1024},
-		{name: "changed row count", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.NumOfRows++
-		}, want: 10 * 64 * 1024},
-		{name: "unknown statistics version", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
-			segment.Stats.FieldLogicalSizes.Version++
-		}, want: 9 * 64 * 1024},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
-			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 3, NumOfRows: 9, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
-				ManifestPath: manifest, FieldLogicalSizesManifest: manifest,
-				Stats: &datapb.Statistics{
-					InsertBinlogSize: 256,
-					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
-						{GroupId: 0, FieldIds: []int64{102, 103}, MemorySize: 64},
-					}},
-					FieldLogicalSizes: &datapb.FieldLogicalSizes{
-						Version: storage.FieldLogicalSizeVersion, RowCount: 9,
-						Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 1000}},
-					},
-				},
-			}}
-			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-				{FieldID: 102, DataType: schemapb.DataType_Text},
-				{FieldID: 103, DataType: schemapb.DataType_Text},
-			}}
-			if tc.change != nil {
-				tc.change(segment, schema)
-			}
-			size := EstimateFieldSize(segment, schema, 102)
-			assert.Equal(t, tc.want, size)
-			if tc.want == math.MaxInt64 {
-				assert.EqualValues(t, math.MaxInt64, Index(size, false).Memory)
-			}
-		})
-	}
-}
-
-func TestStatsInputSizeUnknownTextSharedGroup(t *testing.T) {
-	paramtable.Init()
-	for _, cachedBinlogs := range []bool{false, true} {
-		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID: 3, NumOfRows: 10, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
-			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
-			Stats: &datapb.Statistics{
-				InsertBinlogSize: 256,
-				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
-					{GroupId: 0, FieldIds: []int64{102, 103, 104}, MemorySize: 64},
-				}},
+	// Recorded column-group size is used directly for TEXT; legacy/deprecated
+	// FieldLogicalSizes on SegmentInfo are ignored.
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 3, NumOfRows: 1000, StorageVersion: storage.StorageV3,
+		Level: datapb.SegmentLevel_L1, ManifestPath: manifest,
+		FieldLogicalSizesManifest: manifest, //nolint:staticcheck
+		Stats: &datapb.Statistics{
+			InsertBinlogSize: 16 * testMiB,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 0, FieldIds: []int64{100, 102, 103}, MemorySize: 8 * testMiB},
+			}},
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{ //nolint:staticcheck
+				Version: storage.FieldLogicalSizeVersion, RowCount: 1000,
+				Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 500}},
 			},
-		}}
-		if cachedBinlogs {
-			segment.Binlogs = []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{102, 103, 104}, Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}
-		}
-		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-			{FieldID: 102, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
-			{FieldID: 103, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
-			{FieldID: 104, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
-		}}
-		// TEXT bypasses the encoded cap; the two VARCHAR fields still share
-		// one group charge, even when binlogs and persistent stats both exist.
-		input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
-		assert.EqualValues(t, 655_424, input)
-		assert.EqualValues(t, 64, readBasis)
-		segment.NumOfRows = math.MaxInt64
-		// All selected TEXT fields are charged before group caps, saturating
-		// rather than wrapping the aggregate back to a small budget.
-		schema.Fields = schema.Fields[:1]
-		input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
-		assert.EqualValues(t, math.MaxInt64, input)
-		assert.EqualValues(t, 64, readBasis)
-	}
-}
+		},
+	}}
+	assert.Equal(t, 8*testMiB, EstimateFieldSize(segment, schema, 102))
+	fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[1])
+	assert.Equal(t, 8*testMiB, fieldSize)
+	assert.Equal(t, 8*testMiB, basis)
 
-func TestStatsInputSizeLogicalSizes(t *testing.T) {
-	paramtable.Init()
-	for _, tc := range []struct {
-		name           string
-		fields         map[int64]*datapb.FieldLogicalSize
-		want, wantRead int64
-	}{
-		// Round the selected fields' validity bits after aggregation: six bits
-		// need one byte. Neither the group nor segment size caps known payloads.
-		{"known fields exceed reference group", map[int64]*datapb.FieldLogicalSize{
-			102: {PayloadBytes: 1000, ValidityBits: 3}, 103: {PayloadBytes: 2000, ValidityBits: 3},
-		}, 3001, 3001},
-		{"known and unmeasured fields share a group", map[int64]*datapb.FieldLogicalSize{
-			102: {PayloadBytes: 1000, ValidityBits: 3},
-		}, 1001 + 3*64*1024, 1001 + 64},
-		{"known nulls", map[int64]*datapb.FieldLogicalSize{
-			102: {ValidityBits: 3}, 103: {ValidityBits: 3},
-		}, 1, 1},
-		{"unmeasured TEXT fields charged independently", nil, 2 * 3 * 64 * 1024, 64},
-		{"unsigned payload and unmeasured field saturate the resource budget", map[int64]*datapb.FieldLogicalSize{
-			102: {PayloadBytes: math.MaxUint64, ValidityBits: 3},
-		}, math.MaxInt64, math.MaxInt64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
-			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 3, NumOfRows: 3, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
-				ManifestPath: manifest, FieldLogicalSizesManifest: manifest,
-				Stats: &datapb.Statistics{
-					InsertBinlogSize: 256,
-					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
-						{GroupId: 0, FieldIds: []int64{102, 103}, MemorySize: 64},
-					}},
-					FieldLogicalSizes: &datapb.FieldLogicalSizes{
-						Version: storage.FieldLogicalSizeVersion, RowCount: 3, Fields: tc.fields,
-					},
-				},
-			}}
-			schema := &schemapb.CollectionSchema{}
-			for _, id := range []int64{102, 103} {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: id, DataType: schemapb.DataType_Text, Nullable: true,
-					TypeParams: []*commonpb.KeyValuePair{
-						{Key: "enable_match", Value: "true"}, {Key: "enable_analyzer", Value: "true"},
-					},
-				})
-			}
-			size, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
-			assert.Equal(t, tc.want, size)
-			assert.Equal(t, tc.wantRead, readBasis)
-			if tc.want == math.MaxInt64 {
-				assert.EqualValues(t, math.MaxInt64, Stats(size).Memory)
-			}
-		})
-	}
+	// Shared column group: IndexFieldSizes retains the recorded group size as
+	// fieldSize while capping VarChar's readBasis at its schema bound.
+	varCharSize, varCharBasis := IndexFieldSizes(segment, schema, schema.Fields[2])
+	assert.Equal(t, 8*testMiB, varCharSize)
+	assert.Equal(t, int64(1000*(64+4)), varCharBasis)
+
+	// Without recorded column-group stats, TEXT falls back to the whole segment.
+	segment.Stats.LoadResource = nil
+	assert.Equal(t, 16*testMiB, EstimateFieldSize(segment, schema, 102))
+	fieldSize, basis = IndexFieldSizes(segment, schema, schema.Fields[1])
+	assert.Equal(t, 16*testMiB, fieldSize)
+	assert.Equal(t, 16*testMiB, basis)
 }
 
 // The schema bound of a varchar(65535) or a JSON field is rows x the per-value
@@ -919,9 +751,9 @@ func TestCompactionReaderMemoryStreamingBatches(t *testing.T) {
 func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 100, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
-		{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
-		{FieldID: 102, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
+		{FieldID: 100, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
+		{FieldID: 101, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
+		{FieldID: 102, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
 	}}
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		StorageVersion: storage.StorageV2, NumOfRows: 100,

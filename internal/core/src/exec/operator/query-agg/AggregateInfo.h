@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "Aggregate.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "exec/operator/Operator.h"
 #include "plan/PlanNode.h"
 

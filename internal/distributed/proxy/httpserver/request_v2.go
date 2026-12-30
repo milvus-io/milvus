@@ -95,6 +95,11 @@ func (req *CollectionNameReq) GetPartitionNames() []string {
 	return req.PartitionNames
 }
 
+type LoadCollectionReq struct {
+	CollectionNameReq
+	Priority string `json:"priority"`
+}
+
 type CollectionReqWithProperties struct {
 	DbName         string                 `json:"dbName"`
 	CollectionName string                 `json:"collectionName" binding:"required"`
@@ -318,11 +323,6 @@ type ImportReq struct {
 	Options        map[string]string `json:"options"`
 }
 
-const (
-	autoCommitTrue  = "true"
-	autoCommitFalse = "false"
-)
-
 func (req *ImportReq) UnmarshalJSON(data []byte) error {
 	type importReqAlias struct {
 		DbName         string             `json:"dbName"`
@@ -339,16 +339,15 @@ func (req *ImportReq) UnmarshalJSON(data []byte) error {
 	options := make(map[string]string, len(decoded.Options))
 	for key, value := range decoded.Options {
 		if value == nil {
-			if key == importutilv2.AutoCommitKey {
-				return merr.WrapErrParameterInvalidMsg("options.%s must be one of %q or %q", importutilv2.AutoCommitKey, autoCommitTrue, autoCommitFalse)
-			}
 			options[key] = ""
-			continue
+		} else {
+			options[key] = *value
 		}
-		if key == importutilv2.AutoCommitKey && strings.ToLower(*value) != autoCommitTrue && strings.ToLower(*value) != autoCommitFalse {
-			return merr.WrapErrParameterInvalidMsg("options.%s must be one of %q or %q", importutilv2.AutoCommitKey, autoCommitTrue, autoCommitFalse)
+		if key == importutilv2.AutoCommitKey {
+			if err := importutilv2.ValidateAutoCommit(options[key]); err != nil {
+				return err
+			}
 		}
-		options[key] = *value
 	}
 
 	req.DbName = decoded.DbName
@@ -803,6 +802,11 @@ func (req *HybridSearchReq) GetCollectionName() string { return req.CollectionNa
 type ReturnErrMsg struct {
 	Code    int32  `json:"code"`
 	Message string `json:"message"`
+}
+
+type LoadPartitionsReq struct {
+	PartitionsReq
+	Priority string `json:"priority"`
 }
 
 type PartitionsReq struct {
@@ -1543,9 +1547,38 @@ func (req *ListRunningRequestsReq) GetDbName() string { return req.DbName }
 type CancelRequestsReq struct {
 	// Ids exactly as listRunningRequests returned them. They are strings so
 	// that a client decoding JSON numbers as doubles cannot round them.
-	RequestIDs []string `json:"requestIds" binding:"required"`
-	Reason     string   `json:"reason"`
-	User       string   `json:"user"`
+	RequestIDs requestIDList `json:"requestIds" binding:"required"`
+	Reason     string        `json:"reason"`
+	User       string        `json:"user"`
+}
+
+// requestIDList is a JSON list of strings that refuses a null element.
+// encoding/json leaves a string at "" when the JSON value is null, so a
+// malformed element would reach the proxy as an id that is merely not found
+// while the rest of the batch is canceled. Failing the decode instead refuses
+// the whole request before any id in it is acted on. An explicit "" is still a
+// string and is still reported as not found.
+type requestIDList []string
+
+func (l *requestIDList) UnmarshalJSON(data []byte) error {
+	var raw []*string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		// A null list stays nil, so that "required" still reports it missing.
+		*l = nil
+		return nil
+	}
+	ids := make([]string, 0, len(raw))
+	for i, id := range raw {
+		if id == nil {
+			return merr.WrapErrParameterInvalidMsg("requestIds[%d] is null, a string is expected", i)
+		}
+		ids = append(ids, *id)
+	}
+	*l = ids
+	return nil
 }
 
 type GetQuotaMetricsReq struct{}

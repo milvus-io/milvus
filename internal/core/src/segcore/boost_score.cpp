@@ -30,6 +30,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Expr.h"
 #include "futures/Executor.h"
@@ -45,6 +46,8 @@
 namespace {
 
 using OffsetChunks = std::vector<milvus::FixedVector<int32_t>>;
+// What a CScorer points to.
+using SharedScorer = std::shared_ptr<milvus::rescores::Scorer>;
 
 milvus::FixedVector<int32_t>
 BuildScorerOffsets(const std::shared_ptr<arrow::Array>& offsets) {
@@ -73,8 +76,7 @@ BuildScorerOffsets(const std::shared_ptr<arrow::Array>& offsets) {
 void
 ValidateScorerScoreInputs(CSegmentInterface c_segment,
                           CSearchPlan c_plan,
-                          const void* serialized_score_function,
-                          int64_t serialized_score_function_size,
+                          CScorer c_scorer,
                           ArrowArray* offset_chunks,
                           ArrowSchema* offset_schemas,
                           int64_t num_chunks,
@@ -82,10 +84,7 @@ ValidateScorerScoreInputs(CSegmentInterface c_segment,
                           bool* const* output_has_score_chunks) {
     AssertInfo(c_segment != nullptr, "segment is null");
     AssertInfo(c_plan != nullptr, "search plan is null");
-    AssertInfo(serialized_score_function != nullptr,
-               "serialized score function is null");
-    AssertInfo(serialized_score_function_size > 0,
-               "serialized score function is empty");
+    AssertInfo(c_scorer != nullptr, "scorer is null");
     AssertInfo(num_chunks >= 0, "chunk count must be non-negative");
     if (num_chunks > 0) {
         AssertInfo(offset_chunks != nullptr, "offset chunks is null");
@@ -97,7 +96,7 @@ ValidateScorerScoreInputs(CSegmentInterface c_segment,
     }
 }
 
-std::shared_ptr<milvus::rescores::Scorer>
+SharedScorer
 ParseScorer(milvus::query::Plan* plan,
             const void* serialized_score_function,
             int64_t serialized_score_function_size) {
@@ -139,7 +138,7 @@ void
 ComputeScorerScoresOnPreparedChunks(
     milvus::segcore::SegmentInternalInterface* segment,
     milvus::query::Plan* plan,
-    const std::shared_ptr<milvus::rescores::Scorer>& scorer,
+    const SharedScorer& scorer,
     OffsetChunks& scorer_offset_chunks,
     uint64_t timestamp,
     uint64_t collection_ttl,
@@ -240,10 +239,34 @@ ComputeScorerScoresOnPreparedChunks(
 }  // namespace
 
 CStatus
+CreateScorer(CSearchPlan c_plan,
+             const void* serialized_score_function,
+             int64_t serialized_score_function_size,
+             CScorer* c_scorer) {
+    try {
+        AssertInfo(c_plan != nullptr, "search plan is null");
+        AssertInfo(serialized_score_function != nullptr,
+                   "serialized score function is null");
+        AssertInfo(serialized_score_function_size > 0,
+                   "serialized score function is empty");
+        *c_scorer = new SharedScorer(
+            ParseScorer(static_cast<milvus::query::Plan*>(c_plan),
+                        serialized_score_function,
+                        serialized_score_function_size));
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+void
+DeleteScorer(CScorer c_scorer) {
+    delete static_cast<SharedScorer*>(c_scorer);
+}
+
+CStatus
 ComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
                                   CSearchPlan c_plan,
-                                  const void* serialized_score_function,
-                                  int64_t serialized_score_function_size,
+                                  CScorer c_scorer,
                                   ArrowArray* offset_chunks,
                                   ArrowSchema* offset_schemas,
                                   int64_t num_chunks,
@@ -256,8 +279,7 @@ ComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
     try {
         ValidateScorerScoreInputs(c_segment,
                                   c_plan,
-                                  serialized_score_function,
-                                  serialized_score_function_size,
+                                  c_scorer,
                                   offset_chunks,
                                   offset_schemas,
                                   num_chunks,
@@ -267,8 +289,7 @@ ComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
         auto segment =
             static_cast<milvus::segcore::SegmentInternalInterface*>(c_segment);
         auto plan = static_cast<milvus::query::Plan*>(c_plan);
-        auto scorer = ParseScorer(
-            plan, serialized_score_function, serialized_score_function_size);
+        auto scorer = *static_cast<SharedScorer*>(c_scorer);
         auto scorer_offset_chunks =
             BuildScorerOffsetChunks(offset_chunks, offset_schemas, num_chunks);
         ComputeScorerScoresOnPreparedChunks(segment,
@@ -289,8 +310,7 @@ ComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
 CFuture*
 AsyncComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
                                        CSearchPlan c_plan,
-                                       const void* serialized_score_function,
-                                       int64_t serialized_score_function_size,
+                                       CScorer c_scorer,
                                        ArrowArray* offset_chunks,
                                        ArrowSchema* offset_schemas,
                                        int64_t num_chunks,
@@ -303,8 +323,7 @@ AsyncComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
     try {
         ValidateScorerScoreInputs(c_segment,
                                   c_plan,
-                                  serialized_score_function,
-                                  serialized_score_function_size,
+                                  c_scorer,
                                   offset_chunks,
                                   offset_schemas,
                                   num_chunks,
@@ -314,8 +333,7 @@ AsyncComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
         auto segment =
             static_cast<milvus::segcore::SegmentInternalInterface*>(c_segment);
         auto plan = static_cast<milvus::query::Plan*>(c_plan);
-        auto scorer = ParseScorer(
-            plan, serialized_score_function, serialized_score_function_size);
+        auto scorer = *static_cast<SharedScorer*>(c_scorer);
         auto scorer_offset_chunks = std::make_shared<OffsetChunks>(
             BuildScorerOffsetChunks(offset_chunks, offset_schemas, num_chunks));
         auto future = milvus::futures::Future<bool>::async(

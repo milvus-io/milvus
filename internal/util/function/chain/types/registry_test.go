@@ -38,7 +38,7 @@ func (d *dummyFunc) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float64}
 }
 
-func (d *dummyFunc) Execute(_ *FuncContext, _ []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (d *dummyFunc) Execute(_ *FuncContext, _ []ExprInput) ([]*arrow.Chunked, error) {
 	return nil, nil
 }
 func (d *dummyFunc) IsRunnable(_ string) bool { return true }

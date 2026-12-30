@@ -25,6 +25,7 @@ impl IndexWriterWrapper {
                     path,
                     analyzer_name,
                     analyzer_params,
+                    analyzer_extra_info,
                     num_threads,
                     overall_memory_budget_in_bytes,
                     in_ram,

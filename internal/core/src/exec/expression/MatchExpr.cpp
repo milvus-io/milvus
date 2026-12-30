@@ -26,6 +26,7 @@
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Utils.h"

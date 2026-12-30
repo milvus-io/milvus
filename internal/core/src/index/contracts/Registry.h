@@ -23,7 +23,7 @@
 #include <string_view>
 
 #include "folly/coro/Task.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/IndexLoader.h"
 #include "index/IndexLoadInput.h"

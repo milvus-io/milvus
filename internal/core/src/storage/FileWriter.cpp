@@ -104,7 +104,9 @@ RoundUpToAlignment(size_t size) {
 
 }  // namespace
 
-FileWriter::FileWriter(std::string filename, io::Priority priority)
+FileWriter::FileWriter(std::string filename,
+                       io::Priority priority,
+                       std::optional<size_t> reserved_buffer_size)
     : filename_(std::move(filename)),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
@@ -115,7 +117,7 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
         use_direct_io_ =
             priority_ != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
         // Admission charges the same buffer size for every writer priority.
-        buf_size = buffer_size_;
+        buf_size = reserved_buffer_size.value_or(buffer_size_);
     }
     AssertInfo(
         buf_size != 0 && (buf_size % ALIGNMENT_BYTES) == 0,

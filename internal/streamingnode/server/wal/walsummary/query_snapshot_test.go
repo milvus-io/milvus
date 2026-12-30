@@ -58,6 +58,7 @@ func TestQuerySnapshotReplaysOnlyTargetDeletes(t *testing.T) {
 	manager, store := newTransformTestManagerWithStore(t)
 	var released bool
 	flushTransform(t, manager, "v1", 10, &released)
+	manager.AdvanceGCTimeTick("v1", 10)
 	manager.SetDataViewRetention("v1", 10)
 	manager.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(ctx, manager))

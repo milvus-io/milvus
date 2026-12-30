@@ -93,6 +93,7 @@ func TestExpr_MembershipMatch(t *testing.T) {
 		assert.ErrorContains(t, err, "unknown format magic")
 		assert.ErrorContains(t, err, "MBF1")
 		assert.ErrorContains(t, err, "MRB1")
+		assert.ErrorContains(t, err, "MVS1")
 		assert.NotContains(t, err.Error(), secretMagic, "errors must not echo caller-controlled blob bytes")
 	})
 

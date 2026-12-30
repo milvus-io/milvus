@@ -33,7 +33,8 @@
 #include "arrow/api.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/TypesArrow.h"
 #include "common/jsmn.h"
 
 namespace milvus::index {

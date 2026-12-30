@@ -20,6 +20,7 @@
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
 #include "common/VectorArray.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::segcore {
 
