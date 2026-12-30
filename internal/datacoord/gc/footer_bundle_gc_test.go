@@ -14,23 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build dynamic
+//go:build dynamic && test
 
 package gc
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/apache/arrow/go/v17/arrow"
-	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
-	"github.com/apache/arrow/go/v17/parquet"
-	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -41,43 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
-
-func writeSimpleGCParquet(t *testing.T, filePath string) {
-	t.Helper()
-	as := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-	}, nil)
-	b := array.NewRecordBuilder(memory.DefaultAllocator, as)
-	defer b.Release()
-	b.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
-	rec := b.NewRecord()
-	defer rec.Release()
-	var buf bytes.Buffer
-	w, err := pqarrow.NewFileWriter(as, &buf, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
-	require.NoError(t, err)
-	require.NoError(t, w.Write(rec))
-	require.NoError(t, w.Close())
-	require.NoError(t, os.MkdirAll(filepath.Dir(filePath), 0o755))
-	require.NoError(t, os.WriteFile(filePath, buf.Bytes(), 0o600))
-}
-
-func listGCBundles(t *testing.T, basePath string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(basePath, packed.ManifestDir))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	require.NoError(t, err)
-	var out []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "footers-") && strings.HasSuffix(e.Name(), ".vortex") {
-			out = append(out, filepath.Join(basePath, packed.ManifestDir, e.Name()))
-		}
-	}
-	return out
-}
 
 // TestF5_GCReclaimsDroppedExternalBundleAndProtectsSibling verifies that normal
 // V3 GC (RemoveDroppedSegmentFiles) reclaims _metadata/footers-*.vortex together
@@ -85,24 +42,17 @@ func listGCBundles(t *testing.T, basePath string) []string {
 // live segment sharing a numeric prefix (2001 vs 20010), and never deletes the
 // external source Parquet file.
 func TestF5_GCReclaimsDroppedExternalBundleAndProtectsSibling(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
-	const writeKey = "common.storage.footerBundle.writeEnabled"
-	orig := pt.GetWithDefault(writeKey, "")
-	t.Cleanup(func() {
-		if orig == "" {
-			_ = pt.Reset(writeKey)
-		} else {
-			_ = pt.Save(writeKey, orig)
-		}
-	})
-	require.NoError(t, pt.Save(writeKey, "true"))
+	packed.SaveFooterBundleConfigForTest(t, true, true)
 
 	ctx := context.Background()
 	root := t.TempDir()
 	extDir := t.TempDir()
 	extParquet := filepath.Join(extDir, "source.parquet")
-	writeSimpleGCParquet(t, extParquet)
+	packed.WriteTestParquetFile(t, extParquet, []packed.TestParquetRow{
+		{ID: 1, Text: "a", Val: 1},
+		{ID: 2, Text: "b", Val: 2},
+		{ID: 3, Text: "c", Val: 3},
+	})
 
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root, BucketName: root}
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
@@ -115,19 +65,19 @@ func TestF5_GCReclaimsDroppedExternalBundleAndProtectsSibling(t *testing.T) {
 
 	droppedBase := storage.SegmentManifestBasePath(root, 100, 10, 2001)
 	droppedManifest, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
-		ctx, droppedBase, externalspec.FormatParquet, []string{"id"}, frags, cfg, extCtx,
+		ctx, droppedBase, externalspec.FormatParquet, []string{"id", "text", "val"}, frags, cfg, extCtx,
 	)
 	require.NoError(t, err)
-	droppedBundles := listGCBundles(t, droppedBase)
+	droppedBundles := packed.ListFooterBundleFiles(t, droppedBase)
 	require.NotEmpty(t, droppedBundles, "dropped external segment must have a footer bundle before GC")
 
 	// Sibling live segment 20010 shares prefix "2001" and must stay protected.
 	siblingBase := storage.SegmentManifestBasePath(root, 100, 10, 20010)
 	siblingManifest, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
-		ctx, siblingBase, externalspec.FormatParquet, []string{"id"}, frags, cfg, extCtx,
+		ctx, siblingBase, externalspec.FormatParquet, []string{"id", "text", "val"}, frags, cfg, extCtx,
 	)
 	require.NoError(t, err)
-	siblingBundles := listGCBundles(t, siblingBase)
+	siblingBundles := packed.ListFooterBundleFiles(t, siblingBase)
 	require.NotEmpty(t, siblingBundles, "live sibling segment must have its own footer bundle")
 
 	gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
@@ -144,14 +94,14 @@ func TestF5_GCReclaimsDroppedExternalBundleAndProtectsSibling(t *testing.T) {
 	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, droppedSeg, nil, nil))
 
 	// Dropped segment's manifest and footer bundle must be gone.
-	require.Empty(t, listGCBundles(t, droppedBase), "GC must reclaim dropped segment's footer bundles")
+	require.Empty(t, packed.ListFooterBundleFiles(t, droppedBase), "GC must reclaim dropped segment's footer bundles")
 	droppedManifestObj, err := packed.ManifestFilePath(droppedManifest)
 	require.NoError(t, err)
 	_, err = os.Stat(droppedManifestObj)
 	require.True(t, os.IsNotExist(err), "GC must reclaim dropped segment's manifest")
 
 	// Sibling segment 20010 and its footer bundle must stay completely intact.
-	require.Equal(t, siblingBundles, listGCBundles(t, siblingBase), "GC must not delete sibling segment's footer bundles")
+	require.Equal(t, siblingBundles, packed.ListFooterBundleFiles(t, siblingBase), "GC must not delete sibling segment's footer bundles")
 	siblingManifestObj, err := packed.ManifestFilePath(siblingManifest)
 	require.NoError(t, err)
 	_, err = os.Stat(siblingManifestObj)

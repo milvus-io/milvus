@@ -31,9 +31,7 @@ import (
 )
 
 const manifestV11AvroSchema = `{
-	"type": "record",
-	"name": "Manifest",
-	"namespace": "milvus_storage",
+	"type": "record", "name": "Manifest", "namespace": "milvus_storage",
 	"fields": [
 		{"name": "column_groups", "type": {"type": "array", "items": {
 			"type": "record", "name": "ColumnGroup", "fields": [
@@ -61,9 +59,7 @@ const manifestV11AvroSchema = `{
 		}}},
 		{"name": "delta_logs", "type": {"type": "array", "items": {
 			"type": "record", "name": "DeltaLog", "fields": [
-				{"name": "path", "type": "string"},
-				{"name": "type", "type": "int"},
-				{"name": "num_entries", "type": "long"}
+				{"name": "path", "type": "string"}, {"name": "type", "type": "int"}, {"name": "num_entries", "type": "long"}
 			]
 		}}},
 		{"name": "stats", "type": {"type": "map", "values": {
@@ -74,135 +70,108 @@ const manifestV11AvroSchema = `{
 		}}},
 		{"name": "indexes", "type": {"type": "array", "items": {
 			"type": "record", "name": "Index", "fields": [
-				{"name": "column_name", "type": "string"},
-				{"name": "index_type", "type": "string"},
-				{"name": "path", "type": "string"},
-				{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+				{"name": "column_name", "type": "string"}, {"name": "index_type", "type": "string"},
+				{"name": "path", "type": "string"}, {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
 			]
 		}}, "default": []},
 		{"name": "lob_files", "type": {"type": "array", "items": {
 			"type": "record", "name": "LobFileInfo", "fields": [
-				{"name": "path", "type": "string"},
-				{"name": "field_id", "type": "long"},
-				{"name": "total_rows", "type": "long"},
-				{"name": "valid_rows", "type": "long"},
-				{"name": "file_size_bytes", "type": "long"},
-				{"name": "total_bytes", "type": "long", "default": 0},
+				{"name": "path", "type": "string"}, {"name": "field_id", "type": "long"},
+				{"name": "total_rows", "type": "long"}, {"name": "valid_rows", "type": "long"},
+				{"name": "file_size_bytes", "type": "long"}, {"name": "total_bytes", "type": "long", "default": 0},
 				{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
 			]
 		}}, "default": []}
 	]
 }`
 
-// TestF6_DecodeManifestAndEnumerateSegmentFiles_FooterBundles verifies the raw
-// manifest bytes path (DecodeManifest + EnumerateSegmentFiles) on Manifest v11:
-// - Resolves segment-relative footer bundle paths under <base>/_metadata/;
-// - Includes footer bundles in EnumerateSegmentFiles so snapshot restore copies them;
-// - Does NOT pollute NativeManifestFiles.ColumnFiles or ColumnGroups[].Files;
-// - Preserves external source URIs in ColumnFiles unchanged.
-func TestF6_DecodeManifestAndEnumerateSegmentFiles_FooterBundles(t *testing.T) {
+type testBundleDesc struct {
+	Path          string `avro:"path"`
+	FileSize      int64  `avro:"file_size"`
+	MinPath       string `avro:"min_path"`
+	MaxPath       string `avro:"max_path"`
+	FormatVersion string `avro:"format_version"`
+	Encoding      string `avro:"encoding"`
+}
+
+func encodeTestManifestV11(t *testing.T, dataPaths []string, bundles []testBundleDesc) []byte {
+	t.Helper()
 	type cgFile struct {
 		Path       string            `avro:"path"`
 		StartIndex int64             `avro:"start_index"`
 		EndIndex   int64             `avro:"end_index"`
 		Properties map[string]string `avro:"properties"`
 	}
-	type bundleInfo struct {
-		Path          string `avro:"path"`
-		FileSize      int64  `avro:"file_size"`
-		MinPath       string `avro:"min_path"`
-		MaxPath       string `avro:"max_path"`
-		FormatVersion string `avro:"format_version"`
-		Encoding      string `avro:"encoding"`
-	}
 	type colGroup struct {
-		Columns       []string     `avro:"columns"`
-		Files         []cgFile     `avro:"files"`
-		Format        string       `avro:"format"`
-		FooterBundles []bundleInfo `avro:"footer_bundles"`
-	}
-	type deltaLog struct {
-		Path       string `avro:"path"`
-		Type       int32  `avro:"type"`
-		NumEntries int64  `avro:"num_entries"`
-	}
-	type statRec struct {
-		Paths    []string          `avro:"paths"`
-		Metadata map[string]string `avro:"metadata"`
-	}
-	type idxRec struct {
-		ColumnName string            `avro:"column_name"`
-		IndexType  string            `avro:"index_type"`
-		Path       string            `avro:"path"`
-		Properties map[string]string `avro:"properties"`
-	}
-	type lobRec struct {
-		Path          string            `avro:"path"`
-		FieldID       int64             `avro:"field_id"`
-		TotalRows     int64             `avro:"total_rows"`
-		ValidRows     int64             `avro:"valid_rows"`
-		FileSizeBytes int64             `avro:"file_size_bytes"`
-		TotalBytes    int64             `avro:"total_bytes"`
-		Properties    map[string]string `avro:"properties"`
+		Columns       []string         `avro:"columns"`
+		Files         []cgFile         `avro:"files"`
+		Format        string           `avro:"format"`
+		FooterBundles []testBundleDesc `avro:"footer_bundles"`
 	}
 	type manifestV11 struct {
-		ColumnGroups []colGroup         `avro:"column_groups"`
-		DeltaLogs    []deltaLog         `avro:"delta_logs"`
-		Stats        map[string]statRec `avro:"stats"`
-		Indexes      []idxRec           `avro:"indexes"`
-		LobFiles     []lobRec           `avro:"lob_files"`
+		ColumnGroups []colGroup          `avro:"column_groups"`
+		DeltaLogs    []struct{}          `avro:"delta_logs"`
+		Stats        map[string]struct{} `avro:"stats"`
+		Indexes      []struct{}          `avro:"indexes"`
+		LobFiles     []struct{}          `avro:"lob_files"`
 	}
-
+	files := make([]cgFile, len(dataPaths))
+	for i, p := range dataPaths {
+		files[i] = cgFile{Path: p, StartIndex: 0, EndIndex: 100}
+	}
 	var buf bytes.Buffer
 	enc, err := ocf.NewEncoder(manifestV11AvroSchema, &buf)
 	require.NoError(t, err)
 	require.NoError(t, enc.Encode(manifestV11{
 		ColumnGroups: []colGroup{{
-			Columns: []string{"id", "text"},
-			Format:  "parquet",
-			Files: []cgFile{
-				{Path: "s3://lake/table/part-0.parquet", StartIndex: 0, EndIndex: 100},
-				{Path: "s3://lake/table/part-1.parquet", StartIndex: 0, EndIndex: 200},
-			},
-			FooterBundles: []bundleInfo{
-				{
-					Path:          "footers-shard-0.vortex",
-					FileSize:      512,
-					MinPath:       "s3://lake/table/part-0.parquet",
-					MaxPath:       "s3://lake/table/part-0.parquet",
-					FormatVersion: "1",
-					Encoding:      "raw_tail_v1",
-				},
-				{
-					Path:          "footers-shard-1.vortex",
-					FileSize:      768,
-					MinPath:       "s3://lake/table/part-1.parquet",
-					MaxPath:       "s3://lake/table/part-1.parquet",
-					FormatVersion: "1",
-					Encoding:      "raw_tail_v1",
-				},
-			},
+			Columns:       []string{"id", "text"},
+			Format:        "parquet",
+			Files:         files,
+			FooterBundles: bundles,
 		}},
-		DeltaLogs: []deltaLog{},
-		Stats:     map[string]statRec{},
-		Indexes:   []idxRec{},
-		LobFiles:  []lobRec{},
+		DeltaLogs: []struct{}{},
+		Stats:     map[string]struct{}{},
+		Indexes:   []struct{}{},
+		LobFiles:  []struct{}{},
 	}))
 	require.NoError(t, enc.Flush())
+	return buf.Bytes()
+}
+
+// TestF6_DecodeManifestAndEnumerateSegmentFiles_FooterBundles verifies the raw
+// manifest bytes path (DecodeManifest + EnumerateSegmentFiles) on Manifest v11:
+// - Resolves segment-relative footer bundle paths under <base>/_metadata/;
+// - Filters upstream unusable descriptors (e.g. file_size=0 or min_path>max_path);
+// - Emits unique refs with exact Type and SegmentID;
+// - Does NOT pollute NativeManifestFiles.ColumnFiles or ColumnGroups[].Files;
+// - Preserves external source URIs in ColumnFiles unchanged.
+func TestF6_DecodeManifestAndEnumerateSegmentFiles_FooterBundles(t *testing.T) {
+	raw := encodeTestManifestV11(t,
+		[]string{"s3://lake/table/part-0.parquet", "s3://lake/table/part-1.parquet"},
+		[]testBundleDesc{
+			{Path: "footers-shard-0.vortex", FileSize: 512, MinPath: "s3://lake/table/part-0.parquet", MaxPath: "s3://lake/table/part-0.parquet", FormatVersion: "1", Encoding: "raw_tail_v1"},
+			{Path: "footers-shard-1.vortex", FileSize: 768, MinPath: "s3://lake/table/part-1.parquet", MaxPath: "s3://lake/table/part-1.parquet", FormatVersion: "1", Encoding: "raw_tail_v1"},
+			// Unusable descriptors must still be skipped per upstream filtering.
+			{Path: "footers-empty.vortex", FileSize: 0, MinPath: "a", MaxPath: "b", FormatVersion: "1", Encoding: "raw_tail_v1"},
+			{Path: "footers-inverted.vortex", FileSize: 128, MinPath: "z", MaxPath: "a", FormatVersion: "1", Encoding: "raw_tail_v1"},
+		},
+	)
 
 	const base = "root/insert_log/100/10/1"
-	decoded, err := DecodeManifest(buf.Bytes(), base)
+	decoded, err := DecodeManifest(raw, base)
 	require.NoError(t, err)
 	decoded.ManifestFile = base + "/_metadata/manifest-1.avro"
 
-	// ColumnFiles must ONLY contain the 2 data files, never the footer bundles.
 	require.Equal(t, []string{
 		"s3://lake/table/part-0.parquet",
 		"s3://lake/table/part-1.parquet",
 	}, decoded.ColumnFiles, "footer bundles must not pollute NativeManifestFiles.ColumnFiles")
 	require.Len(t, decoded.ColumnGroups, 1)
-	require.Equal(t, decoded.ColumnFiles, decoded.ColumnGroups[0].Files,
-		"footer bundles must not pollute NativeColumnGroupInfo.Files")
+	require.Equal(t, decoded.ColumnFiles, decoded.ColumnGroups[0].Files)
+	require.Equal(t, []string{
+		base + "/_metadata/footers-shard-0.vortex",
+		base + "/_metadata/footers-shard-1.vortex",
+	}, decoded.FooterBundleFiles)
 
 	seg := &datapb.SegmentDescription{
 		SegmentId:      1,
@@ -215,17 +184,62 @@ func TestF6_DecodeManifestAndEnumerateSegmentFiles_FooterBundles(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	var enumeratedPaths []string
-	for _, ref := range inv.Files {
-		enumeratedPaths = append(enumeratedPaths, ref.Path)
+	wantRefs := map[string]SnapshotFileType{
+		base + "/_metadata/manifest-1.avro":        SnapshotFileTypeStorageV3ManifestFile,
+		base + "/_metadata/footers-shard-0.vortex": SnapshotFileTypeStorageV3ManifestObject,
+		base + "/_metadata/footers-shard-1.vortex": SnapshotFileTypeStorageV3ManifestObject,
+		"s3://lake/table/part-0.parquet":           SnapshotFileTypeStorageV3ManifestObject,
+		"s3://lake/table/part-1.parquet":           SnapshotFileTypeStorageV3ManifestObject,
 	}
-	require.Contains(t, enumeratedPaths, base+"/_metadata/footers-shard-0.vortex",
-		"EnumerateSegmentFiles must include resolved footer bundle shard 0")
-	require.Contains(t, enumeratedPaths, base+"/_metadata/footers-shard-1.vortex",
-		"EnumerateSegmentFiles must include resolved footer bundle shard 1")
-	require.Contains(t, enumeratedPaths, base+"/_metadata/manifest-1.avro")
-	require.Contains(t, enumeratedPaths, "s3://lake/table/part-0.parquet")
-	require.Contains(t, enumeratedPaths, "s3://lake/table/part-1.parquet")
+	require.Len(t, inv.Files, len(wantRefs), "enumerated refs must have exact count without duplicates")
+	seen := make(map[string]struct{}, len(inv.Files))
+	for _, ref := range inv.Files {
+		require.Equal(t, int64(1), ref.SegmentID, "ref %q must preserve SegmentID", ref.Path)
+		_, dup := seen[ref.Path]
+		require.False(t, dup, "duplicate ref path %q", ref.Path)
+		seen[ref.Path] = struct{}{}
+		wantType, ok := wantRefs[ref.Path]
+		require.True(t, ok, "unexpected enumerated ref %q", ref.Path)
+		require.Equal(t, wantType, ref.Type, "unexpected ref type for %q", ref.Path)
+	}
+}
+
+// TestF6_DecodeManifestRejectsOutOfOwnershipFooterBundles verifies the raw
+// DecodeManifest path enforces segment _metadata/<plain-file> ownership:
+// valid plain filename succeeds; parent traversal, nested subdir, absolute path,
+// and foreign URI are rejected with ErrDataIntegrity.
+func TestF6_DecodeManifestRejectsOutOfOwnershipFooterBundles(t *testing.T) {
+	const base = "root/insert_log/100/10/1"
+	const dataURI = "s3://lake/table/part-0.parquet"
+
+	// Positive control: plain filename inside _metadata succeeds.
+	t.Run("valid_same_segment_bundle", func(t *testing.T) {
+		raw := encodeTestManifestV11(t, []string{dataURI}, []testBundleDesc{{
+			Path: "footers-owned.vortex", FileSize: 256, MinPath: dataURI, MaxPath: dataURI, FormatVersion: "1", Encoding: "raw_tail_v1",
+		}})
+		decoded, err := DecodeManifest(raw, base)
+		require.NoError(t, err)
+		require.Equal(t, []string{base + "/_metadata/footers-owned.vortex"}, decoded.FooterBundleFiles)
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "cross_segment_traversal", path: "../../../../999/10/99/_metadata/footers-foreign.vortex"},
+		{name: "nested_subdirectory", path: "sub/footers-nested.vortex"},
+		{name: "absolute_path", path: "/etc/footers-abs.vortex"},
+		{name: "foreign_uri", path: "s3://other-bucket/footers-foreign.vortex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeTestManifestV11(t, []string{dataURI}, []testBundleDesc{{
+				Path: tc.path, FileSize: 256, MinPath: dataURI, MaxPath: dataURI, FormatVersion: "1", Encoding: "raw_tail_v1",
+			}})
+			decoded, err := DecodeManifest(raw, base)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity, "raw DecodeManifest must reject out-of-ownership bundle %q", tc.path)
+			require.Nil(t, decoded)
+		})
+	}
 }
 
 // TestF6_ExternalCollectionExportRemainsUnsupported verifies that existing
