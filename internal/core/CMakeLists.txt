@@ -208,39 +208,6 @@ include( CTest )
 include( BuildUtils )
 include( AwsRuntime )
 
-# Server coverage needs GNU ld's --dynamic-list-data.
-function(milvus_select_linker)
-    # A plain link probe cannot verify the compiler's LTO plugin.
-    if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE OR CMAKE_INTERPROCEDURAL_OPTIMIZATION)
-        return()
-    endif()
-    foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
-        if ("${${flags}}" MATCHES "-fuse-ld=|-flto")
-            return()
-        endif()
-        foreach(config IN ITEMS ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
-            string(TOUPPER "${config}" config)
-            if (CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config} OR
-                "${${flags}_${config}}" MATCHES "-fuse-ld=|-flto")
-                return()
-            endif()
-        endforeach()
-    endforeach()
-
-    include(CheckLinkerFlag)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
-    foreach(linker mold lld)
-        # Probe the driver again on reconfigure in case the linker was removed.
-        unset(MILVUS_LINKER_WORKS CACHE)
-        check_linker_flag(CXX "-fuse-ld=${linker}" MILVUS_LINKER_WORKS)
-        if (MILVUS_LINKER_WORKS)
-            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
-            set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
-            message(STATUS "Auto-selected ${linker} linker for faster linking")
-            return()
-        endif()
-    endforeach()
-endfunction()
 milvus_select_linker()
 
 # ---- Split DWARF (Linux only) ----

@@ -261,6 +261,36 @@ MACRO(clear_global_ccache_launchers)
     set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "")
 ENDMACRO(clear_global_ccache_launchers)
 
+# Only choose a linker for ordinary single-config builds. A standalone probe
+# cannot verify coverage, LTO or custom linker arguments on all real targets.
+function(milvus_select_linker)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
+    if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE OR CMAKE_CONFIGURATION_TYPES OR
+        CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config} OR
+        CMAKE_C_COMPILER_ARG1 OR CMAKE_CXX_COMPILER_ARG1)
+        return()
+    endif()
+    foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+        if ("${${flags}} ${${flags}_${config}}" MATCHES "-fuse-ld=|--ld-path=|-flto|-Wl,|-Xlinker")
+            return()
+        endif()
+    endforeach()
+
+    include(CheckLinkerFlag)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+    foreach(linker mold lld)
+        # Probe the driver again on reconfigure in case the linker was removed.
+        unset(MILVUS_LINKER_WORKS CACHE)
+        check_linker_flag(CXX "-fuse-ld=${linker}" MILVUS_LINKER_WORKS)
+        if (MILVUS_LINKER_WORKS)
+            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
+            set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
+            message(STATUS "Auto-selected ${linker} linker for faster linking")
+            return()
+        endif()
+    endforeach()
+endfunction()
+
 function(milvus_share_pch producer)
     # CMake defaults to PIC for object libraries and PIE for executables.
     get_target_property(consumer_type ${ARGV1} TYPE)
@@ -269,6 +299,10 @@ function(milvus_share_pch producer)
     endif()
     set_property(TARGET ${producer} ${ARGN} PROPERTY MILVUS_SHARED_PCH ON)
     if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
+        if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            # Regenerating identical protobuf headers should not invalidate the PCH.
+            target_compile_options(${producer} PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+        endif()
         set_property(TARGET ${producer} ${ARGN} PROPERTY
             CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
     endif()
