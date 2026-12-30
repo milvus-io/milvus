@@ -202,16 +202,24 @@ _SETTLED_CREATE_CODES = (8, 102, 105, 107, 800, 1100, 1101, 1102, 1400, 1401, 17
 _pending_rest_drop = pytest.StashKey[dict]()
 
 
+def _mix_timeout(deadline):
+    if deadline is None:
+        return 10
+    remaining = deadline - time.monotonic()
+    assert remaining > 0, "Mix observation deadline expired"
+    return min(10, remaining)
+
+
 def _mix_segments(client, name, deadline):
     from pymilvus.exceptions import MilvusException
     from pymilvus.grpc_gen import common_pb2
 
     # A source may retire between the proxy's ID lookup and the metadata read.
     for attempt in range(3):
-        remaining = deadline - time.monotonic()
-        assert remaining > 0, "Mix metadata deadline expired"
         try:
-            return client.list_persistent_segments(name, timeout=min(10, remaining), retry_times=0)
+            segments = client.list_persistent_segments(name, timeout=_mix_timeout(deadline), retry_times=0)
+            assert len({s.segment_id for s in segments}) == len(segments), segments
+            return segments
         except MilvusException as exc:
             missing = exc.code == 600 or exc.compatible_code == common_pb2.SegmentNotFound
             if (
@@ -242,7 +250,8 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
         client.close()
     remaining()
     assert result.state.name == "Completed" and len(result.plans) == completed > 0, result
-    assert len({plan.plan_id for plan in result.plans}) == completed, result
+    plan_ids = {plan.plan_id for plan in result.plans}
+    assert len(plan_ids) == completed, result
     persisted = {segment.segment_id: segment for segment in segments}
     sources, targets = set(), set()
     for plan in result.plans:
@@ -250,8 +259,10 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
         assert plan.compaction_type.name == "MixCompaction" and plan.partition_id > 0 and plan.channel, plan
         assert plan.state.name in {"Completed", "Cleaned"} and not plan.failure_reason, plan
         # A delete adds no L1 segment. A single-source rewrite must consume the previous Mix output.
-        assert len(plan.sources) >= 2 or (len(plan.sources) == 1 and set(plan.sources) == merge_targets), plan
+        assert len(plan.sources) >= 2 or (len(plan.sources) == 1 and set(plan.sources) == merge_targets.keys()), plan
         assert plan.targets and plan.target == plan.targets[0], plan
+        for sid in merge_targets.keys() & set(plan.sources):
+            assert merge_targets[sid] == (plan.partition_id, plan.channel), plan
         for ids, seen in ((plan.sources, sources), (plan.targets, targets)):
             assert len(set(ids)) == len(ids) and seen.isdisjoint(ids) and min(ids) > 0, plan
             seen.update(ids)
@@ -264,14 +275,21 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
                 plan,
                 output,
             )
-    assert sources.isdisjoint(targets) and merge_targets <= sources, (merge_targets, sources, targets)
+    assert sources.isdisjoint(targets) and merge_targets.keys() <= sources, (merge_targets, sources, targets)
     merge_targets.clear()
-    merge_targets.update(targets)
+    merge_targets.update({sid: (persisted[sid].partition_id, persisted[sid].insert_channel) for sid in targets})
+    return plan_ids
 
 
 class TestVectorlessRestContract:
     def _mix_observer(self, *, timeout=10):
         from pymilvus import MilvusClient
+
+        # Dedicated clients connect eagerly. Leave the teardown reserve untouched.
+        deadline = self.collection_client.case_deadline
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        assert timeout > 0, "Mix observer connection deadline expired"
 
         return MilvusClient(
             uri=self.endpoint, token=self.collection_client.api_key, db_name="default", dedicated=True, timeout=timeout
@@ -286,7 +304,6 @@ class TestVectorlessRestContract:
             assert job == -1, reply
             return
         assert job > 0 and job not in compaction_ids, (job, compaction_ids)
-        compaction_ids.add(job)
         deadline = time.monotonic() + 90
         reader = _read_client(self.collection_client, deadline=deadline)
         while True:
@@ -300,7 +317,11 @@ class TestVectorlessRestContract:
             assert data["timeoutPlanNumber"] == 0, data
             if data["state"] == "Completed":
                 assert data["completedPlanNumber"] > 0 and data["executingPlanNumber"] == 0, data
-                _observe_mix(self, name, collection_id, job, data["completedPlanNumber"], merge_targets, deadline)
+                plan_ids = _observe_mix(
+                    self, name, collection_id, job, data["completedPlanNumber"], merge_targets, deadline
+                )
+                assert all(plan_ids.isdisjoint(previous) for previous in compaction_ids.values()), (job, plan_ids)
+                compaction_ids[job] = plan_ids
                 return
             assert data["state"] == "Executing", data
             time.sleep(0.25)
@@ -331,11 +352,14 @@ class TestVectorlessRestContract:
         # Leave time for ownership checks, Drop and reconciliation before pytest kills the worker.
         manager = getattr(request.config, "pluginmanager", None)
         plugin = (manager.get_plugin("timeout") or manager.get_plugin("pytest_timeout")) if manager else None
-        timeout = (
-            plugin.get_env_settings(request.config).timeout
-            if plugin
-            else getattr(getattr(request.config, "option", None), "timeout", None)
-        )
+        # Use the effective pytest-timeout setting, including per-item overrides.
+        if plugin:
+            # The shared Python image pins pytest-timeout 1.3.3, while REST pins 2.3.1.
+            get_settings = getattr(plugin, "_get_item_settings", None) or plugin.get_params
+            settings = get_settings(request.node)
+        else:
+            settings = getattr(request.config, "option", None)
+        timeout = getattr(settings, "timeout", None)
         end = time.monotonic() + timeout if timeout else None
         deadline = end - min(120, timeout / 3) if end else None
 
@@ -696,7 +720,7 @@ class TestVectorlessRestContract:
             assert "field index of the field: emb is not loaded" in _error_message(result), result
             time.sleep(0.5)
 
-    def _check_vector_index(self, name, field, index_type, metric):
+    def _check_index_definition(self, name, field, index_type, metric):
         deadline = time.monotonic() + 120
         reader = _read_client(self.vector_client, deadline=deadline)
         while True:
@@ -706,7 +730,9 @@ class TestVectorlessRestContract:
             assert _code(result) == 0, result
             [index] = result["data"]
             assert index["fieldName"] == index["indexName"] == field, index
-            assert index["indexType"] == index_type and index["metricType"] == metric, index
+            assert index["indexType"] == index_type, index
+            if metric is not None:
+                assert index["metricType"] == metric, index
             if index_type == "IVF_FLAT":
                 [params] = [item["value"] for item in index["indexParams"] if item["key"] == "params"]
                 assert json.loads(params)["nlist"] == "1", index
@@ -760,9 +786,9 @@ class TestVectorlessRestContract:
             )
             assert _code(changed) == 0, changed
 
-        compaction_ids = set()
+        compaction_ids = {}
 
-        merge_targets = set()
+        merge_targets = {}
 
         def compact(*, reject=False):
             self._compact_mix(name, collection_id, compaction_ids, merge_targets, reject=reject)
@@ -964,7 +990,7 @@ class TestVectorlessRestContract:
 
         def verify_stage():
             if with_vector:
-                self._check_vector_index(name, "emb", "FLAT", "L2")
+                self._check_index_definition(name, "emb", "FLAT", "L2")
             search_contract()
             verify_rows(expected)
             if not with_vector:
@@ -1124,7 +1150,7 @@ class TestVectorlessRestContract:
                 assert type(distance) in (int, float) and distance == 0.0625, result
 
             verify_added_vector(wait_for_index=True)
-            self._check_vector_index(name, "emb", "FLAT", "L2")
+            self._check_index_definition(name, "emb", "FLAT", "L2")
             flush()
             compact()
             verify_added_vector(wait_for_index=False)
@@ -1281,7 +1307,7 @@ class TestVectorlessRestContract:
                 self._load_and_wait(name, collection_id)
                 reloaded = metadata()
                 assert reloaded["fields"] == after["fields"]
-            self._check_vector_index(name, "emb", index, metric)
+            self._check_index_definition(name, "emb", index, metric)
             self._assert_count(target, 2)
             hits = self._search_added_field(
                 {
@@ -1402,7 +1428,7 @@ class TestVectorlessRestContract:
                 self._release(name)
             self._load_and_wait(name, collection_id)
             assert describe_generated(indexed=True) == identity
-            self._check_vector_index(name, "generated", "SPARSE_INVERTED_INDEX", "BM25")
+            self._check_index_definition(name, "generated", "SPARSE_INVERTED_INDEX", "BM25")
             self._assert_count(target, len(rows))
             hits = self._post(
                 self.vector_client,

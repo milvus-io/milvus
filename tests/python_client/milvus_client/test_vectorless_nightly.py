@@ -1199,10 +1199,8 @@ class VectorlessTestBase(_ScopedClient, TestMilvusClientV2Base):
 
     def _dedicated_client(self, database=""):
         # Register cleanup before the first version probe, which can fail independently of connection setup.
-        uri, _ = self._connection_params()
-        return _credential_call(
-            MilvusClient, uri=uri, token=_Sensitive(cf.param_info.param_token or ""), db_name=database, dedicated=True
-        )
+        uri, token = self._connection_params()
+        return _credential_call(MilvusClient, uri=uri, token=token, db_name=database, dedicated=True)
 
     @pytest.fixture
     def readonly_table(self, request):
@@ -2351,8 +2349,18 @@ class TestVectorlessSchemaConversion(VectorlessTestBase):
             _check_index_definition(client, name, "emb", index_type, "L2")
             segments = _stable_flushed_segments(client, name, total + 1, timeout=180, indexes=("emb",), l1_only=True)
             assert all(segment.collection_id == identity for segment in segments), segments
-            history_ids = {s.segment_id for s in history}
-            targets = [seg for seg in segments if seg.segment_id not in history_ids]
+            # Sort can replace the one-row scalar segment while the index is built.
+            # A merged segment containing new vectors must still prove index readiness.
+            [original] = history
+            targets = []
+            for seg in segments:
+                assert (seg.partition_id, seg.insert_channel) == (original.partition_id, original.insert_channel), seg
+                if seg.segment_id == original.segment_id:
+                    assert seg.num_rows == 1, seg
+                elif list(seg.compaction_from) == [original.segment_id]:
+                    assert seg.is_sorted and seg.num_rows == 1, seg
+                else:
+                    targets.append(seg)
             record_property("indexed_segments", repr([(s.segment_id, s.num_rows, s.state_name) for s in targets]))
             assert targets and all(seg.num_rows >= total for seg in targets), segments
             if index_type == "IVF_FLAT":
@@ -2551,15 +2559,16 @@ def _handoff_segments(client, name, deadline):
     options = {}
     for attempt in range(3):
         try:
-            return reader.list_persistent_segments(name, **options)
+            segments = reader.list_persistent_segments(name, **options)
+            assert len({s.segment_id for s in segments}) == len(segments), segments
+            return segments
         except MilvusException as exc:
             if not is_segment_not_found(exc) or attempt == 2 or deadline - time.monotonic() <= 0.1:
                 raise
-            time.sleep(0.1)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise
-            options["timeout"] = min(10, remaining)
+        time.sleep(0.1)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (name, "segment read deadline exceeded")
+        options["timeout"] = min(10, remaining)
 
 
 class TestVectorlessCompaction(VectorlessTestBase):
@@ -2788,7 +2797,9 @@ class TestVectorlessCompaction(VectorlessTestBase):
             if serving == (sources_before - sources) | targets:
                 break
             time.sleep(0.5)
-        final = {seg.segment_id: seg for seg in client.list_persistent_segments(name)}
+        segments = client.list_persistent_segments(name)
+        final = {seg.segment_id: seg for seg in segments}
+        assert len(final) == len(segments), segments
         for plan in plans:
             self._check_merge_targets(plan, final, identity, serving=serving)
         assert all(type(final[sid].num_rows) is int for sid in targets), final

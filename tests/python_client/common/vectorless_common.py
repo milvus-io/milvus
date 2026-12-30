@@ -1,6 +1,7 @@
 """Shared client, reporting and bounded SDK operations for vectorless tests."""
 
 import os
+import shlex
 import time
 import traceback
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ import pytest
 import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
+from common import common_type as ct
 from pymilvus import MilvusClient, MilvusException
 from pymilvus.exceptions import ErrorCode
 from pymilvus.grpc_gen import common_pb2
@@ -151,13 +153,51 @@ def _split_endpoint(url):
 
 
 class _ScopedClient:
-    @staticmethod
-    def _connection_params():
+    _password_supplied = False
+
+    @pytest.fixture(scope="class", autouse=True)
+    def _track_password_option(self, request):
+        # Only retain whether the option was supplied, never its value.
+        config = request.config
+        supplied = any(
+            str(arg).partition("=")[0] == "--password"
+            for args in (
+                config.getini("addopts"),
+                shlex.split(os.getenv("PYTEST_ADDOPTS", "")),
+                config.invocation_params.args,
+            )
+            for arg in args
+        )
+        with patch.object(request.cls, "_password_supplied", supplied):
+            yield
+
+    @classmethod
+    def _connection_params(cls):
         uri, token = TestMilvusClientV2Base._connection_params()
-        token = _Sensitive(token) if token else token
+        token = _Sensitive(token or "")
+        if not cf.param_info.param_token:
+            # An empty token must not opt an anonymous run into the framework's
+            # default account or silently pair one override with a default.
+            has_user = bool(cf.param_info.param_user) and cf.param_info.param_user != ct.default_user
+            has_password = bool(cf.param_info.param_password) and (
+                cf.param_info.param_password != ct.default_password or cls._password_supplied
+            )
+            if has_user != has_password:
+                pytest.fail("Provide a non-default --user with --password or an explicit token", pytrace=False)
+            if not has_user:
+                token = _Sensitive("")
         endpoint = _split_endpoint(uri)
         if endpoint.username is not None or endpoint.query or endpoint.fragment or "\\" in uri:
             pytest.fail("Unexpected credentials or parameters in Milvus URI", pytrace=False)
+        # The shared host/port resolver defaults to HTTP even with --secure.
+        secure = str(cf.param_info.param_secure).strip().lower()
+        if secure not in {"false", "0", "no", "off", "true", "1", "yes", "on"}:
+            pytest.fail("Invalid --secure value", pytrace=False)
+        if secure in {"true", "1", "yes", "on"}:
+            if not cf.param_info.param_uri:
+                uri = endpoint._replace(scheme="https").geturl()
+            elif endpoint.scheme != "https":
+                pytest.fail("--secure requires an HTTPS Milvus URI", pytrace=False)
         return uri, token
 
     def _teardown_objects(self):
@@ -173,8 +213,7 @@ class _ScopedClient:
     def _client(self, **kwargs):
         if self.skip_connection:
             return None
-        uri, _ = self._connection_params()
-        token = _Sensitive(cf.param_info.param_token or "")
+        uri, token = self._connection_params()
         # api_request logs positional credentials, including during teardown.
         client = _credential_call(MilvusClient, uri=uri, token=token, **kwargs)
         try:

@@ -1096,16 +1096,19 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 }
 
 // Count transport sends inside SDK retries, not just calls to the outer interceptor.
-type vectorlessCancelKey struct{}
-type vectorlessCancelFault struct {
-	sends atomic.Int32
-	reply *milvuspb.CancelRequestsResponse
-}
+type (
+	vectorlessCancelKey   struct{}
+	vectorlessCancelFault struct {
+		sends atomic.Int32
+		reply *milvuspb.CancelRequestsResponse
+	}
+)
 type vectorlessCancelStats struct{}
 
 func (vectorlessCancelStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
 	return ctx
 }
+
 func (vectorlessCancelStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
 	return ctx
 }
