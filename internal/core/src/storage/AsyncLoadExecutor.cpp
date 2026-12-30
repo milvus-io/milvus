@@ -18,8 +18,10 @@
 #include "log/Log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include "common/EasyAssert.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
 #include "folly/executors/thread_factory/PriorityThreadFactory.h"
@@ -41,6 +43,8 @@ MakeAsyncLoadThreadFactory() {
 #endif
 }
 
+std::atomic<bool> query_pools_ready{false};
+
 // Keeps configuration lazy and serializes resizes separately from executor
 // acquisition, so a finishing worker can acquire a keep-alive during shrink.
 struct DefaultExecutorState {
@@ -48,6 +52,14 @@ struct DefaultExecutorState {
     std::mutex executor_mutex;
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
+    std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
+    // Immutable once the query pools are published.
+    size_t query_threads = 0;
+    size_t sync_threads = 0;
+    std::unique_ptr<folly::CPUThreadPoolExecutor> query_sync;
+    // Pools are never replaced. Rebinding does not need the resize lock.
+    std::atomic<folly::Executor*> background_id{nullptr};
+    std::optional<std::array<size_t, 3>> latest_weights;
 };
 
 DefaultExecutorState&
@@ -73,18 +85,109 @@ GetDefaultAsyncLoadExecutor() {
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
             MakeAsyncLoadThreadFactory());
+        state.background_id.store(state.executor.get(),
+                                  std::memory_order_release);
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);
 }
 
-// Update only the existing default pool; future creation uses the shared weights.
+folly::Executor::KeepAlive<>
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
+                        bool is_query_load) {
+    if (!QueryLoadExecutorsEnabled()) {
+        return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
+    }
+    auto& state = GetDefaultExecutorState();
+    if (!is_query_load) {
+        if (executor && executor.get() != state.query_load.get()) {
+            return executor;
+        }
+        return GetDefaultAsyncLoadExecutor();
+    }
+    if (executor &&
+        executor.get() != state.background_id.load(std::memory_order_acquire)) {
+        return executor;
+    }
+    return folly::getKeepAliveToken(state.query_load.get());
+}
+
+bool
+QueryLoadExecutorsEnabled() noexcept {
+    return query_pools_ready.load(std::memory_order_acquire);
+}
+
+LoadSchedulingPriority
+RetrieveLoadPriority() noexcept {
+    return QueryLoadExecutorsEnabled() ? LoadSchedulingPriority::Urgent
+                                       : LoadSchedulingPriority::High;
+}
+
+void
+InitializeQueryLoadExecutors() {
+    if (QueryLoadExecutorsEnabled()) {
+        return;
+    }
+    // Create fixed workers here on the startup thread. A lazy worker
+    // spawned by a background submitter would inherit its Linux nice.
+    auto& state = GetDefaultExecutorState();
+    // A colocated component can touch the background state before InitCpuNum.
+    const auto query_threads =
+        static_cast<size_t>(std::max(1, milvus::CPU_NUM));
+    const auto sync_threads = std::min<size_t>(query_threads, 4);
+    auto query = MakeLoadPriorityExecutor(
+        {query_threads, query_threads},
+        std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
+    // The same workers run synchronous reads and Knowhere operations.
+    // Preserve sequence ordering for queued reloads, and FIFO when disabled.
+    auto sync = MakeLoadPriorityExecutor(
+        {sync_threads, sync_threads},
+        std::make_shared<folly::NamedThreadFactory>("SEGC_QSLOAD_"),
+        1);
+    // Construction and destruction can block. Synchronize only the
+    // final weight update and publication with background pool changes.
+    std::lock_guard lock(state.executor_mutex);
+    if (state.latest_weights) {
+        SetLoadPriorityExecutorWeights(*query, *state.latest_weights);
+    }
+    if (state.query_load) {
+        return;
+    }
+    state.query_threads = query_threads;
+    state.sync_threads = sync_threads;
+    state.query_sync = std::move(sync);
+    state.query_load = std::move(query);
+    query_pools_ready.store(true, std::memory_order_release);
+}
+
+folly::Executor::KeepAlive<>
+GetQuerySyncExecutor() {
+    return folly::getKeepAliveToken(GetDefaultExecutorState().query_sync.get());
+}
+
+size_t
+GetQueryReadWorkerLimit() {
+    return QueryLoadExecutorsEnabled() ? GetDefaultExecutorState().sync_threads
+                                       : 0;
+}
+
+size_t
+GetAsyncLoadWorkerLimit() {
+    const auto background = static_cast<size_t>(GetAsyncLoadThreadPoolSize());
+    const auto& state = GetDefaultExecutorState();
+    return background + (QueryLoadExecutorsEnabled() ? state.query_threads : 0);
+}
+
 void
 SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights) {
     auto& state = GetDefaultExecutorState();
     std::lock_guard lock(state.executor_mutex);
+    state.latest_weights = weights;
     if (state.executor) {
         SetLoadPriorityExecutorWeights(*state.executor, weights);
+    }
+    if (state.query_load) {
+        SetLoadPriorityExecutorWeights(*state.query_load, weights);
     }
 }
 

@@ -39,8 +39,11 @@ SetSourceContext(OpenedIndexSource& source,
         AssertInfo(legacy->source != nullptr, "Null legacy source");
         if (auto* remote =
                 dynamic_cast<storage::V1RemoteSource*>(legacy->source.get())) {
-            remote->SetLoadContext(ResolveLoadPriority(context),
-                                   std::move(token));
+            remote->SetLoadContext(
+                cachinglayer::LoadAdmissionController::ResolvePriority(
+                    context, LoadSchedulingPriority::High),
+                std::move(token),
+                context ? context->sequence_id : 0);
         }
     } else {
         auto& packed = std::get<PackedIndexSource>(source);
@@ -124,13 +127,19 @@ OpenIndexSource(const IndexLoadRequest& request,
     }
     const auto pool_priority = milvus::PriorityForLoad(priority);
     auto open =
-        folly::via(&milvus::ThreadPools::GetExecutor(pool_priority), [&] {
-            auto input =
-                manager.OpenInputStream(files.paths.front(), is_index_file);
-            AssertInfo(input != nullptr, "Failed to open packed index");
-            auto size = input->Size();
-            return std::pair{std::move(input), size};
-        }).semi();
+        folly::via(
+            storage::BindLoadWorker(pool_priority,
+                                    *operation.ctx.runtime_load_priority,
+                                    operation.ctx.sequence_id),
+            [&] {
+                storage::ThrowIfCancelled(token, "open packed index");
+                auto input =
+                    manager.OpenInputStream(files.paths.front(), is_index_file);
+                AssertInfo(input != nullptr, "Failed to open packed index");
+                auto size = input->Size();
+                return std::pair{std::move(input), size};
+            })
+            .semi();
     auto [input, size] = co_await folly::coro::co_withCancellation(
         folly::CancellationToken{}, std::move(open));
     storage::ThrowIfCancelled(token, "open packed index");
@@ -138,8 +147,9 @@ OpenIndexSource(const IndexLoadRequest& request,
         std::move(input),
         size,
         files.context.fieldDataMeta.collection_id,
-        pool_priority,
-        token);
+        *operation.ctx.runtime_load_priority,
+        token,
+        operation.ctx.sequence_id);
 
     co_return OpenedIndexSource{PackedIndexSource{
         std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};

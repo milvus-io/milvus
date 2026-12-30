@@ -28,6 +28,8 @@
 #include "index/vector/KnowhereEngine.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
+#include "storage/AsyncLoadExecutor.h"
 
 namespace milvus::index {
 
@@ -71,6 +73,13 @@ CreateVectorSlot(LegacyIndexSource source,
             if (std::exchange(sync_warmup, false)) {
                 executor = folly::getKeepAliveToken(
                     co_await folly::coro::co_current_executor);
+            } else if (storage::QueryLoadExecutorsEnabled() && ctx &&
+                       ctx->runtime_load_priority ==
+                           LoadSchedulingPriority::Urgent) {
+                // A priority queue cannot preempt a running background
+                // deserialization. Keep query reloads off a saturated MIDDLE.
+                executor = storage::ResolveLoadExecutor(
+                    storage::GetQuerySyncExecutor(), ctx);
             } else {
                 executor = ThreadPools::GetMiddleLoadExecutor(ctx);
             }

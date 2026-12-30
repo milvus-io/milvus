@@ -3273,3 +3273,18 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
 }
+
+func TestQueryNodeSeparateQueryLoadPools(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("LOCAL_STORAGE_SIZE", "100"))
+	pt := &ComponentParam{}
+	pt.Init(base)
+	item := &pt.QueryNodeCfg.SeparateQueryLoadPools
+	assert.True(t, item.Forbidden)
+	assert.Equal(t, "queryNode.segcore.load.separateQueryLoadPools", item.Key)
+	assert.False(t, item.Export)
+	assert.False(t, item.GetAsBool())
+	require.NoError(t, pt.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+}

@@ -84,8 +84,8 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
                 storage::ArtifactStorageNamespace::Index,
                 storage::V1SourceLayout::DiskFiles);
             auto detach = folly::makeGuard([&] {
-                prepared_source_->SetLoadContext(
-                    proto::common::LoadPriority::HIGH, {});
+                prepared_source_->SetLoadContext(LoadSchedulingPriority::High,
+                                                 {});
             });
             async_load_resource_ =
                 co_await index::LegacyScalarIndexLoadResourceAsync(
@@ -199,7 +199,9 @@ BsonInvertedIndexTranslator::get_cells_async(
                     storage::V1SourceLayout::DiskFiles);
             }
         }
-        source->SetLoadContext(priority, load_ctx.ctx.cancellation_token);
+        source->SetLoadContext(*load_ctx.ctx.runtime_load_priority,
+                               load_ctx.ctx.cancellation_token,
+                               load_ctx.ctx.sequence_id);
         std::unique_ptr<index::BsonInvertedIndex> index;
         auto create = [&] {
             index = std::make_unique<index::BsonInvertedIndex>(

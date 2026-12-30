@@ -199,6 +199,15 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	mlog.Info(ctx, "Load CPU queue configured (restart required)",
 		mlog.Bool("useSequenceQueue", useSequenceQueue))
 
+	if paramtable.Get().QueryNodeCfg.SeparateQueryLoadPools.GetAsBool() &&
+		useQueryNodeLoadScheduling(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
+		if C.InitQueryLoadExecutors() {
+			mlog.Info(ctx, "enabled dedicated query load pools")
+		} else {
+			mlog.Warn(ctx, "could not create query load pools, continuing with shared workers")
+		}
+	}
+
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
 	if err := registerQueryNodeAsyncLoadThreadPoolConfig(ctx, paramtable.Get(), updateLoadExecutorThreads); err != nil {

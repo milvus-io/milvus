@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "common/Array.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -311,7 +312,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+    op_context.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
     query_context->set_op_context(&op_context);
 
     // Do task execution

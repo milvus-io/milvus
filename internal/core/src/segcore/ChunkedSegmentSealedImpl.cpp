@@ -4121,6 +4121,7 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
         // num_chunks may synchronously open a cold manifest reader.
         milvus::monitor::QueryStageTimer prepare_timer(
             milvus::monitor::QueryStage::FieldPrefetchPrepare);
+        column->Prepare(op_ctx);
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
         std::iota(ids.begin(), ids.end(), 0);
@@ -5117,6 +5118,23 @@ ChunkedSegmentSealedImpl::CheckSearchFromState(
     }
 }
 
+milvus::OpContext*
+ChunkedSegmentSealedImpl::PrepareSortedPkColumn(
+    const std::shared_ptr<ChunkStorage>& pk_column,
+    milvus::OpContext* op_ctx,
+    std::optional<milvus::OpContext>& fallback) const {
+    // Lazy metadata and data pins must use the same search context.
+    if (!op_ctx) {
+        op_ctx = &fallback.emplace();
+        op_ctx->runtime_load_priority = LoadSchedulingPriority::High;
+    }
+    if (op_ctx->cancellation_token.isCancellationRequested()) {
+        CheckCancellation(op_ctx, id_, "sorted primary key lookup");
+    }
+    pk_column->Prepare(op_ctx);
+    return op_ctx;
+}
+
 void
 ChunkedSegmentSealedImpl::search_pks(
     BitsetType& bitset,
@@ -5206,14 +5224,16 @@ ChunkedSegmentSealedImpl::search_pks(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    std::optional<milvus::OpContext> fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_pks_with_two_pointers_impl<int64_t>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         case DataType::VARCHAR:
             search_pks_with_two_pointers_impl<std::string>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5677,14 +5697,16 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    std::optional<milvus::OpContext> fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_sorted_pk_range_impl<int64_t>(
-                op, std::get<int64_t>(pk), pk_column, bitset);
+                op_ctx, op, std::get<int64_t>(pk), pk_column, bitset);
             break;
         case DataType::VARCHAR:
             search_sorted_pk_range_impl<std::string>(
-                op, std::get<std::string>(pk), pk_column, bitset);
+                op_ctx, op, std::get<std::string>(pk), pk_column, bitset);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5795,9 +5817,12 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
+    std::optional<milvus::OpContext> fallback;
+    op_ctx = PrepareSortedPkColumn(pk_column, op_ctx, fallback);
     switch (primary_key_type_) {
         case DataType::INT64:
             search_sorted_pk_binary_range_impl<int64_t>(
+                op_ctx,
                 std::get<int64_t>(lower_pk),
                 lower_inclusive,
                 std::get<int64_t>(upper_pk),
@@ -5807,6 +5832,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(
             break;
         case DataType::VARCHAR:
             search_sorted_pk_binary_range_impl<std::string>(
+                op_ctx,
                 std::get<std::string>(lower_pk),
                 lower_inclusive,
                 std::get<std::string>(upper_pk),
@@ -5820,6 +5846,19 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     }
 }
 
+namespace {
+// These two result selection APIs do not receive the plan's OpContext.
+// Keep the legacy null context for callers with shared workers.
+OpContext*
+QueryPkContext(std::optional<OpContext>& context) {
+    if (!storage::QueryLoadExecutorsEnabled()) {
+        return nullptr;
+    }
+    context.emplace().runtime_load_priority = LoadSchedulingPriority::Urgent;
+    return &*context;
+}
+}  // namespace
+
 std::pair<std::vector<OffsetMap::OffsetType>, bool>
 ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                                        const BitsetTypeView& bitset) const {
@@ -5827,6 +5866,8 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->find_first_n(limit, bitset);
     }
+    std::optional<OpContext> context;
+    auto* op_ctx = QueryPkContext(context);
     // PKIndexed (STL_SORT): the PK lookup reader's order-by operator returns
     // PK-ordered offsets directly, equivalent to the sorted path (design
     // 20261119). Unlimited/NoLimit (-1/0) both map to "all" inside the index
@@ -5859,8 +5900,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (!is_sorted_by_pk_) {
         if (HasPkIndex(runtime)) {
             int64_t selected_id = 0;
-            auto pk_reader =
-                CreatePkIndexReader(nullptr, runtime, &selected_id);
+            auto pk_reader = CreatePkIndexReader(op_ctx, runtime, &selected_id);
             if (pk_reader != nullptr) {
                 switch (primary_key_type_) {
                     case DataType::INT64: {
@@ -5894,7 +5934,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                 }
             }
         }
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -5922,7 +5962,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
-    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+    auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
     auto collect_latest_per_pk = [&](auto value_at) {
         using Key = decltype(value_at(int64_t{}));
@@ -6004,13 +6044,15 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         return runtime->virtual_pk2offset->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
+    std::optional<OpContext> context;
+    auto* op_ctx = QueryPkContext(context);
     // PKIndexed segments (physically unsorted, PK lookup index registered)
     // share the lazy pk2offset path here: the STL_SORT reader surface has no
     // order-by operator, and the lazily built pk2offset already yields
     // PK-ordered (doc, element) iterations, so results are equivalent (design
     // 20261119).
     if (!is_sorted_by_pk_) {
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -6062,7 +6104,7 @@ ChunkedSegmentSealedImpl::find_first_n_element(
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
     auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
-    auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
+    auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
     auto dedup_elements = [&](auto value_at) {
         using Key = decltype(value_at(int64_t{}));
@@ -8961,11 +9003,13 @@ ChunkedSegmentSealedImpl::generate_interim_index(
         auto engine_slot =
             milvus::cachinglayer::Manager::GetInstance()
                 .CreateCacheSlot<index::KnowhereEngine>(std::move(translator));
-        auto interim_index =
-            std::make_shared<index::VectorIndex>(std::move(engine_slot),
-                                                 value_type,
-                                                 interim_index_type,
-                                                 index_metric);
+        auto interim_index = std::make_shared<index::VectorIndex>(
+            std::move(engine_slot),
+            value_type,
+            interim_index_type,
+            index_metric,
+            std::nullopt,
+            [vec_data](OpContext* ctx) { vec_data->Prepare(ctx); });
         bool has_raw_data = false;
         if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
             has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(

@@ -26,6 +26,7 @@
 #include "folly/coro/Task.h"
 #include "folly/CancellationToken.h"
 #include "pb/common.pb.h"
+#include "common/LoadSchedulingPriority.h"
 #include "storage/artifact/FileSink.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -143,8 +144,9 @@ class V1RemoteSource final : public FileSource {
 
     // Set per-load state only between fully drained sequential operations.
     void
-    SetLoadContext(proto::common::LoadPriority priority,
-                   folly::CancellationToken token);
+    SetLoadContext(LoadSchedulingPriority priority,
+                   folly::CancellationToken token,
+                   uint64_t sequence_id = 0);
 
     folly::coro::Task<int64_t>
     EntrySizeAsync(std::string_view name, bool use_async = true) override;

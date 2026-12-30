@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include "folly/system/ThreadName.h"
+#include "storage/AsyncLoadExecutor.h"
 #include <array>
 #include <numeric>
 #include "folly/executors/ManualExecutor.h"
@@ -754,7 +756,22 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     TestArtifactData artifact;
     artifact.entries["first"] = {42};
     artifact.entries["next"] = {43};
-    auto input = std::make_shared<storage::RemoteInputStream>(
+    class RecordingStream : public storage::RemoteInputStream {
+     public:
+        using RemoteInputStream::RemoteInputStream;
+        std::string worker;
+        size_t
+        ReadAt(void* data, size_t offset, size_t size) override {
+            if (storage::QueryLoadExecutorsEnabled()) {
+                worker = folly::getCurrentThreadName().value_or("");
+            }
+            return RemoteInputStream::ReadAt(data, offset, size);
+        }
+    };
+    if (std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        storage::InitializeQueryLoadExecutors();
+    }
+    auto input = std::make_shared<RecordingStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
     auto reader = storage::IndexEntryReader::Open(input, input->Size());
@@ -779,6 +796,15 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     ASSERT_TRUE(read());
     EXPECT_EQ(first, 42);
     EXPECT_EQ(next, 43);
+    if (storage::QueryLoadExecutorsEnabled()) {
+        EXPECT_FALSE(input->worker.starts_with("SEGC_QSLOAD_"));
+        OpContext query;
+        query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        reader->SetLoadContext(&query, {});
+        input->worker.clear();
+        ASSERT_TRUE(read());
+        EXPECT_TRUE(input->worker.starts_with("SEGC_QSLOAD_"));
+    }
 }
 
 TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {

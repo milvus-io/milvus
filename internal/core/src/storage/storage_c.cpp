@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "common/CGoCatch.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/storage_c.h"
 
 #include <algorithm>
@@ -181,6 +182,16 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+bool
+InitQueryLoadExecutors() {
+    try {
+        milvus::storage::InitializeQueryLoadExecutors();
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 CStatus

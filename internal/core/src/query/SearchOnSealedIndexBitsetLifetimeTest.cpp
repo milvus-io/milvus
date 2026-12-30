@@ -1686,11 +1686,27 @@ TEST(SearchOnSealedColumnCancellation,
         EXPECT_FALSE(column->GetOffsetMapping().IsEnabled());
         EXPECT_EQ(factory_calls, 1);
 
+        if (!nullable) {
+            search_info = MakeNullableRawVectorSearchInfo(
+                field_id, 2, std::nullopt, true);
+            cancelled_ctx.runtime_load_priority =
+                LoadSchedulingPriority::Urgent;
+            observed_ctx = nullptr;
+            try {
+                search(&cancelled_ctx);
+                FAIL() << "expected cancelled iterator initialization";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+            }
+            EXPECT_EQ(observed_ctx, &cancelled_ctx);
+            EXPECT_FALSE(group->IsMaterialized());
+            search_info = MakeNullableRawVectorSearchInfo(field_id, 2);
+        }
         OpContext fresh_ctx;
         auto result = search(&fresh_ctx);
         EXPECT_EQ(observed_ctx, &fresh_ctx);
         EXPECT_TRUE(group->IsMaterialized());
-        EXPECT_EQ(factory_calls, 2);
+        EXPECT_EQ(factory_calls, nullable ? 2 : 3);
         ASSERT_EQ(result.seg_offsets_.size(), 2);
         EXPECT_EQ(result.seg_offsets_[0], 2);
         EXPECT_EQ(result.seg_offsets_[1], nullable ? 0 : 1);

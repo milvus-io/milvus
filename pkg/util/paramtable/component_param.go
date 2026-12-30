@@ -4927,6 +4927,8 @@ type queryNodeConfig struct {
 
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
+	SeparateQueryLoadPools ParamItem `refreshable:"false"`
+
 	// memory limit
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
@@ -5892,6 +5894,16 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export: true,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
+
+	p.SeparateQueryLoadPools = ParamItem{
+		Forbidden:    true,
+		Key:          "queryNode.segcore.load.separateQueryLoadPools",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Export:       false,
+		Doc:          "Use dedicated async and synchronous workers for search and query cache misses. Shares the load admission limits. Requires a restart.",
+	}
+	p.SeparateQueryLoadPools.Init(base.mgr)
 
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",
