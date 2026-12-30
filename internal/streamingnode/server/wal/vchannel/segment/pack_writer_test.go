@@ -577,6 +577,48 @@ func TestV2GrowingPackRejectsInvalidLogPath(t *testing.T) {
 	require.Nil(t, result)
 }
 
+func TestV2GrowingPackReusesSplitAfterLegacyFlush(t *testing.T) {
+	schema := crashTestSchema()
+	meta := &streamingpb.SegmentAssignmentMeta{
+		CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV2,
+		PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101}},
+		}),
+	}
+	var firstSplit []storagecommon.ColumnGroup
+	writer := &growingBulkPackWriter{}
+	for _, tick := range []uint64{10, 20} {
+		pack := crashTestPack(1, 2, 3, "v1", tick, schema, buildCrashTestInsertMessage(t, "v1", 1, 2, 3, tick, tick))
+		pack.Meta = meta
+		writer.writeFn = func(_ context.Context, req *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
+			if tick == 10 {
+				firstSplit = req.currentSplit
+			} else {
+				require.Equal(t, firstSplit, req.currentSplit)
+			}
+			inserts := make(map[int64]*datapb.FieldBinlog)
+			for _, group := range req.currentSplit {
+				inserts[group.GroupID] = &datapb.FieldBinlog{
+					FieldID: group.GroupID, ChildFields: group.Fields, Format: group.Format,
+					Binlogs: []*datapb.Binlog{{LogID: int64(tick)}},
+				}
+			}
+			return &growingBulkWriteResult{insertBinlogs: inserts}, nil
+		}
+		result, err := writer.FlushInsertBuffer(t.Context(), pack)
+		require.NoError(t, err)
+		appendPersistedStorage(result.PersistedStorage, meta)
+		fields := meta.GetPersistedStorage().GetV2().GetBinlogs()
+		require.Len(t, fields, 4)
+		require.Equal(t, []int64{0, 1, 100}, fields[0].GetChildFields())
+		require.EqualValues(t, 1, fields[1].GetFieldID())
+		require.Empty(t, fields[1].GetChildFields())
+		require.EqualValues(t, 100, fields[2].GetFieldID())
+		require.Empty(t, fields[2].GetChildFields())
+		require.Equal(t, []int64{101}, fields[3].GetChildFields())
+	}
+}
+
 func TestV2GrowingPackMergesCompressedFields(t *testing.T) {
 	schema := crashTestSchema()
 	meta := &streamingpb.SegmentAssignmentMeta{CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV2}

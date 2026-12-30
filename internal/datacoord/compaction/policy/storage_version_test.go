@@ -535,30 +535,6 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		newStorageVersionPolicyTestSegment(collID, 104, storage.StorageV2, "parquet"),
 		"vortex",
 	))
-	for _, tc := range []struct {
-		formats []string
-		match   bool
-	}{
-		{[]string{"vortex"}, true},
-		{[]string{"parquet"}, false},
-		{[]string{"parquet", "vortex"}, false},
-		{[]string{"vortex", "parquet"}, false},
-		{[]string{""}, false},
-	} {
-		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID:             108,
-			CollectionID:   collID,
-			StorageVersion: storage.StorageV3,
-			Stats:          &datapb.Statistics{Formats: tc.formats},
-		}}
-		s.Equal(tc.match, segmentColumnGroupFormatsAllEqual(segment, "vortex"), "formats %q", tc.formats)
-	}
-	s.NotContains(logs.String(), "unexpected empty binlogs for V3 segment during storage format compaction")
-
-	withBinlogs := newStorageVersionPolicyTestSegment(collID, 109, storage.StorageV3, "parquet")
-	withBinlogs.Stats = &datapb.Statistics{Formats: []string{"vortex"}}
-	s.False(segmentColumnGroupFormatsAllEqual(withBinlogs, "vortex"))
-
 	s.False(segmentColumnGroupFormatsAllEqual(
 		&meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{

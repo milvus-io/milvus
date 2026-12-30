@@ -344,14 +344,22 @@ func currentSplitFromPersistedStorage(schema *schemapb.CollectionSchema, persist
 			groups = append(groups, storagecommon.ColumnGroup{GroupID: g.GetGroupId(), Fields: g.GetFieldIds(), Format: g.GetFormat()})
 		}
 	} else {
-		grouped := false
-		for _, f := range persisted.GetV2().GetBinlogs() {
-			grouped = grouped || len(f.GetChildFields()) > 0
-			groups = append(groups, storagecommon.ColumnGroup{GroupID: f.GetFieldID(), Fields: f.GetChildFields(), Format: f.GetFormat()})
+		binlogs := persisted.GetV2().GetBinlogs()
+		coveredFields := typeutil.NewSet[int64]()
+		for _, f := range binlogs {
+			coveredFields.Insert(f.GetChildFields()...)
 		}
 		// Pre-column-group field binlogs carry no physical layout.
-		if !grouped {
+		if coveredFields.Len() == 0 {
 			return nil, nil
+		}
+		for _, f := range binlogs {
+			// The first grouped flush leaves legacy per-field logs behind.
+			// Keep uncovered entries so mapGrowingColumns rejects incomplete layouts.
+			if len(f.GetChildFields()) == 0 && coveredFields.Contain(f.GetFieldID()) {
+				continue
+			}
+			groups = append(groups, storagecommon.ColumnGroup{GroupID: f.GetFieldID(), Fields: f.GetChildFields(), Format: f.GetFormat()})
 		}
 	}
 	return mapGrowingColumns(schema, groups)

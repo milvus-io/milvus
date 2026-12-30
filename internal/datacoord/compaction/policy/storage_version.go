@@ -97,18 +97,7 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 	}
 
 	binlogs := segment.GetBinlogs()
-	if len(binlogs) > 0 {
-		for _, fieldBinlog := range binlogs {
-			if fieldBinlog.GetFormat() != targetFormat {
-				return false
-			}
-		}
-		return true
-	}
-
-	// V3 segments can persist only the manifest and aggregate statistics.
-	formats := segment.EnsureStats().GetFormats()
-	if len(formats) == 0 {
+	if len(binlogs) == 0 {
 		mlog.Warn(context.TODO(), "unexpected empty binlogs for V3 segment during storage format compaction",
 			mlog.Int64("segmentID", segment.GetID()),
 			mlog.Int64("collectionID", segment.GetCollectionID()),
@@ -116,8 +105,8 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 		return false
 	}
 
-	for _, format := range formats {
-		if format != targetFormat {
+	for _, fieldBinlog := range binlogs {
+		if fieldBinlog.GetFormat() != targetFormat {
 			return false
 		}
 	}
