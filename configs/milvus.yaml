@@ -384,8 +384,8 @@ pulsar:
   # Restart streaming nodes after changing the compression type or level.
   producerCompressionType: zstd
   # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
-  # Omitted or invalid values use faster. Set default explicitly for level 5. Ignored for lz4 and none.
-  producerCompressionLevel: faster
+  # Omitted or invalid values use default. Ignored for lz4 and none.
+  producerCompressionLevel: default
   # The deadline for creating the pulsar producer when opening a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # Checked before and after a single creation attempt; the SDK call may return after this deadline.

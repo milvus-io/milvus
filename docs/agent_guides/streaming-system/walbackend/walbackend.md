@@ -13,9 +13,9 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 
 StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompressionLevel`
 when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
-`faster` preset (level 1 in the pinned CGO client), including on upgrade.
-Explicit `default` selects level 5 and `better` selects level 9. The `lz4`
-and `none` types ignore the level.
+`default` preset (level 5 in the pinned CGO client), including on upgrade.
+An invalid ZSTD level also falls back to `default`. Select `faster` for level 1
+or `better` for level 9. The `lz4` and `none` types ignore the level.
 Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
 to apply configuration changes.
 

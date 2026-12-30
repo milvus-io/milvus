@@ -724,11 +724,11 @@ func TestPulsarProducerCompression(t *testing.T) {
 	assert.Equal(t, 2<<20, params.MaxMessageSize.GetAsInt())
 	assert.Equal(t, 64<<10, params.MessageReserveSize.GetAsInt())
 	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
-	assert.Equal(t, "faster", params.ProducerCompressionLevel.GetValue())
-
-	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "default"))
-	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
 	assert.Equal(t, "default", params.ProducerCompressionLevel.GetValue())
+
+	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "faster"))
+	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
+	assert.Equal(t, "faster", params.ProducerCompressionLevel.GetValue())
 	require.NoError(t, base.Save("pulsar.producerCompressionType", "none"))
 	assert.Equal(t, "none", params.ProducerCompressionType.GetValue())
 }
