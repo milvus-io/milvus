@@ -251,12 +251,25 @@ func TestConsumerServeSendArm(t *testing.T) {
 
 func TestConsumeServerSendArmPropagatesUnrecoverableScannerError(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		scannerErr error
+		name         string
+		scannerErr   error
+		expectedCode streamingpb.StreamingCode
 	}{
-		{name: "unrecoverable", scannerErr: status.NewUnrecoverableError("decrypt WAL message failed")},
-		{name: "corrupted_chunk", scannerErr: message.ErrCorruptedChunk},
-		{name: "corrupted_frame", scannerErr: message.ErrCorruptedFrame},
+		{
+			name:         "nil_graceful_close",
+			scannerErr:   nil,
+			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_INNER,
+		},
+		{
+			name:         "unrecoverable_decrypt",
+			scannerErr:   status.NewUnrecoverableError("decrypt WAL message failed"),
+			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
+		},
+		{
+			name:         "unrecoverable_corrupted_chunk",
+			scannerErr:   errors.Join(status.NewUnrecoverableError("corrupted WAL record"), message.ErrCorruptedChunk),
+			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			grpcConsumerServer := mock_streamingpb.NewMockStreamingNodeHandlerService_ConsumeServer(t)
@@ -279,8 +292,8 @@ func TestConsumeServerSendArmPropagatesUnrecoverableScannerError(t *testing.T) {
 
 			err := s.sendLoop()
 			sErr := status.AsStreamingError(err)
-			assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE, sErr.Code)
-			assert.True(t, sErr.IsUnrecoverable())
+			assert.Equal(t, tc.expectedCode, sErr.Code)
+			assert.Equal(t, tc.expectedCode == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE, sErr.IsUnrecoverable())
 		})
 	}
 }

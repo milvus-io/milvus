@@ -146,8 +146,7 @@ func (c *ConsumeServer) sendLoop() (err error) {
 		case msg, ok := <-c.scanner.Chan():
 			if !ok {
 				scannerErr := c.scanner.Error()
-				if errors.IsAny(scannerErr, message.ErrCorruptedChunk, message.ErrCorruptedFrame) ||
-					status.AsStreamingError(scannerErr).IsUnrecoverable() {
+				if scannerErr != nil && status.AsStreamingError(scannerErr).IsUnrecoverable() {
 					return status.NewUnrecoverableError("scanner error: %s", scannerErr)
 				}
 				return status.NewInner("scanner error: %s", scannerErr)

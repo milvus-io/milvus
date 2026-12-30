@@ -217,6 +217,10 @@ func (s *scannerAdaptorImpl) execute() {
 	} else if producerErr != nil && !errors.Is(producerErr, context.Canceled) {
 		finalErr = producerErr
 	}
+	if errors.IsAny(finalErr, message.ErrCorruptedChunk, message.ErrCorruptedFrame) &&
+		!status.AsStreamingError(finalErr).IsUnrecoverable() {
+		finalErr = errors.Join(status.NewUnrecoverableError("corrupted WAL record: %s", finalErr), finalErr)
+	}
 }
 
 const bypassWABPersistedSyncInterval = time.Second

@@ -114,6 +114,7 @@ func TestScannerAdaptorStopsOnCorruptedChunk(t *testing.T) {
 		t.Fatal("scanner did not stop after corrupted chunk")
 	}
 	require.ErrorIs(t, s.Error(), message.ErrCorruptedChunk)
+	require.True(t, status.AsStreamingError(s.Error()).IsUnrecoverable())
 	_, ok := <-s.Chan()
 	assert.False(t, ok)
 	require.ErrorIs(t, s.Close(), message.ErrCorruptedChunk)
