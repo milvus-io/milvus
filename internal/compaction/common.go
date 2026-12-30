@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -216,4 +217,22 @@ func buildPk2TsMap(pks []storage.PrimaryKey, tss []typeutil.Timestamp) map[any]t
 		pk2Ts[key] = tss[i]
 	}
 	return pk2Ts
+}
+
+// AccumulateDeletesFromReader keeps the latest DELETE per PK across files.
+func AccumulateDeletesFromReader(ctx context.Context, reader storage.RecordReader, pkType schemapb.DataType, deletes map[any]typeutil.Timestamp) error {
+	return storage.VisitDeltalog(ctx, reader, pkType, func(batch *storage.DeleteBatch) error {
+		for i, pk := range batch.Pks {
+			key := pk.GetValue()
+			if prev, ok := deletes[key]; ok && prev >= batch.Tss[i] {
+				continue
+			}
+			// String PKs borrow the current Arrow batch.
+			if str, ok := key.(string); ok {
+				key = strings.Clone(str)
+			}
+			deletes[key] = batch.Tss[i]
+		}
+		return nil
+	})
 }
