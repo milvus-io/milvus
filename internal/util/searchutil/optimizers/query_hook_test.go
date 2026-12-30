@@ -13,6 +13,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/mocks/util/searchutil/mock_optimizers"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -814,4 +815,90 @@ func (suite *QueryHookSuite) TestStrictGroupPhase1AndRefineSettings() {
 			cfg.Reset(key)
 		}
 	}
+}
+
+type fakeClusterRouteHook struct {
+	tuningUpdates map[string]string
+	tuningDeletes []string
+}
+
+func (h *fakeClusterRouteHook) Run(map[string]any) error { return nil }
+func (h *fakeClusterRouteHook) Init(string) error        { return nil }
+func (h *fakeClusterRouteHook) InitTuningConfig(m map[string]string) error {
+	if h.tuningUpdates == nil {
+		h.tuningUpdates = make(map[string]string)
+	}
+	for k, v := range m {
+		h.tuningUpdates[k] = v
+	}
+	return nil
+}
+
+func (h *fakeClusterRouteHook) DeleteTuningConfig(k string) error {
+	h.tuningDeletes = append(h.tuningDeletes, k)
+	return nil
+}
+func (h *fakeClusterRouteHook) CalculateEffectiveSegmentNum([]int64, int64) int { return 1 }
+func (h *fakeClusterRouteHook) PlanClusterSegments(
+	_ map[string]any,
+	_ []extension.ClusterProbedCentroid,
+	cands []extension.ClusterSegmentMCCC,
+) ([]extension.ClusterRoutedSegmentDecision, error) {
+	out := make([]extension.ClusterRoutedSegmentDecision, 0, len(cands))
+	for _, c := range cands {
+		var budget int32
+		if c.IndexType == "HNSW" {
+			budget = 192
+		}
+		out = append(out, extension.ClusterRoutedSegmentDecision{
+			SegmentID:    c.SegmentID,
+			SegmentTopK:  32,
+			SearchBudget: budget,
+		})
+	}
+	return out, nil
+}
+
+func (suite *QueryHookSuite) TestInitQueryHookRegistersClusterRouteHookAndNormalizesTuningEvents() {
+	defer SetActiveClusterRouteHook(nil)
+
+	routeHook := &fakeClusterRouteHook{}
+	suite.Require().NoError(InitQueryHook(routeHook))
+	activeRoute := ActiveClusterRouteHook()
+	suite.Require().NotNil(activeRoute)
+
+	decisions, err := activeRoute.PlanClusterSegments(nil, nil, []extension.ClusterSegmentMCCC{
+		{SegmentID: 7, IndexType: "HNSW"},
+		{SegmentID: 8, IndexType: "IVF_FLAT"},
+	})
+	suite.Require().NoError(err)
+	suite.Require().Len(decisions, 2)
+	suite.EqualValues(32, decisions[0].SegmentTopK)
+	suite.EqualValues(192, decisions[0].SearchBudget)
+	suite.EqualValues(0, decisions[1].SearchBudget)
+
+	// Verify trimTuningEventKey handles dot, slash, uppercase camelCase, and Etcd root prefix.
+	prefix := "autoIndex.params.tuning."
+	for _, rawKey := range []string{
+		"autoIndex.params.tuning.123",
+		"autoindex.params.tuning.123",
+		"autoIndex/params/tuning/123",
+		"/by-dev/config/autoIndex/params/tuning/123",
+	} {
+		subKey, ok := trimTuningEventKey(rawKey, prefix)
+		suite.True(ok, "expected %s to match tuning prefix", rawKey)
+		suite.Equal("123", subKey)
+	}
+	key, ok := trimTuningEventKey("autoIndex/params/tuning/Custom_Hook", prefix)
+	suite.True(ok)
+	suite.Equal("custom_hook", key)
+	_, ok = trimTuningEventKey("autoIndex/params/search", prefix)
+	suite.False(ok)
+
+	// Initializing a plain QueryHook without ClusterRouteHook clears the active hook.
+	plain := mock_optimizers.NewMockQueryHook(suite.T())
+	plain.EXPECT().Init(mock.Anything).Return(nil)
+	plain.EXPECT().InitTuningConfig(mock.Anything).Return(nil)
+	suite.Require().NoError(InitQueryHook(plain))
+	suite.Nil(ActiveClusterRouteHook())
 }

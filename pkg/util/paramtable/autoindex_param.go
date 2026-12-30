@@ -18,6 +18,7 @@ package paramtable
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -229,9 +230,20 @@ func (p *AutoIndexConfig) init(base *BaseTable) {
 	}
 	p.AutoIndexSearchConfig.Init(base.mgr)
 
+	const tuningPrefix = "autoindex.params.tuning."
 	p.AutoIndexTuningConfig = ParamGroup{
-		KeyPrefix: "autoindex.params.tuning.",
+		KeyPrefix: tuningPrefix,
 		Version:   "2.3.0",
+		GetFunc: func() map[string]string {
+			// Etcd retains the original spelling alongside a separator-free
+			// lookup key. Match both slash and dotted paths on cold start,
+			// just as the tuning event handler does on refresh.
+			return base.mgr.GetEffectiveBy(func(key string) (string, bool) {
+				key = strings.ReplaceAll(strings.ToLower(key), "/", ".")
+				suffix, ok := strings.CutPrefix(key, tuningPrefix)
+				return suffix, ok && suffix != ""
+			})
+		},
 	}
 	p.AutoIndexTuningConfig.Init(base.mgr)
 

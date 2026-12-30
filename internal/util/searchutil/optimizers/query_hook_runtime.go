@@ -37,8 +37,8 @@ func SetActiveInFilterHookForTest(hook extension.InFilterQueryHook) {
 	activeInFilterHook.Store(&inFilterHookHolder{hook: hook})
 }
 
-// LoadQueryHook shares the same plugin/compiled-hook policy between the legacy
-// QueryNode delegator and Proxy's QueryViewClient.
+// LoadQueryHook applies the same compiled/plugin precedence on QueryNode,
+// StreamingNode and the Proxy query client.
 func LoadQueryHook() (QueryHook, error) {
 	path := paramtable.Get().QueryNodeCfg.SoPath.GetValue()
 	if compiled := extension.InstalledQueryHook(); compiled != nil {
@@ -53,6 +53,30 @@ func LoadQueryHook() (QueryHook, error) {
 	return hookutil.LoadPlugin[QueryHook](path, "QueryNodePlugin")
 }
 
+type clusterRouteHookBox struct {
+	hook extension.ClusterRouteHook
+}
+
+var activeClusterRouteHook atomic.Pointer[clusterRouteHookBox]
+
+// SetActiveClusterRouteHook registers the process-wide optional cluster routing hook.
+// Passing nil clears the active hook.
+func SetActiveClusterRouteHook(hook extension.ClusterRouteHook) {
+	if hook == nil {
+		activeClusterRouteHook.Store(nil)
+		return
+	}
+	activeClusterRouteHook.Store(&clusterRouteHookBox{hook: hook})
+}
+
+// ActiveClusterRouteHook returns the active ClusterRouteHook, or nil.
+func ActiveClusterRouteHook() extension.ClusterRouteHook {
+	if box := activeClusterRouteHook.Load(); box != nil {
+		return box.hook
+	}
+	return nil
+}
+
 func InitQueryHook(hook QueryHook) error {
 	inFilterHook, isInFilter := hook.(extension.InFilterQueryHook)
 	autoIndexEnabled := paramtable.Get().AutoIndexConfig.Enable.GetAsBool()
@@ -62,6 +86,7 @@ func InitQueryHook(hook QueryHook) error {
 		} else {
 			activeInFilterHook.Store(nil)
 		}
+		SetActiveClusterRouteHook(nil)
 		return merr.Wrap(err, "fail to init configs for the hook")
 	}
 	if err := hook.InitTuningConfig(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.GetValue()); err != nil {
@@ -70,6 +95,7 @@ func InitQueryHook(hook QueryHook) error {
 		} else {
 			activeInFilterHook.Store(nil)
 		}
+		SetActiveClusterRouteHook(nil)
 		return merr.Wrap(err, "fail to init tuning configs for the hook")
 	}
 	if isInFilter {
@@ -77,10 +103,28 @@ func InitQueryHook(hook QueryHook) error {
 	} else {
 		activeInFilterHook.Store(nil)
 	}
+	if routeHook, ok := hook.(extension.ClusterRouteHook); ok {
+		SetActiveClusterRouteHook(routeHook)
+	} else {
+		SetActiveClusterRouteHook(nil)
+	}
 	return nil
 }
 
-// WatchQueryHook follows the same dynamic settings in both execution hosts.
+func trimTuningEventKey(eventKey, tuningPrefix string) (string, bool) {
+	normalize := func(key string) string {
+		return strings.ReplaceAll(strings.ToLower(strings.TrimLeft(key, "/.")), "/", ".")
+	}
+	key, prefix := normalize(eventKey), normalize(tuningPrefix)
+	if prefix == "" {
+		return "", false
+	}
+	// A watcher can receive either a relative key or the full etcd path.
+	_, suffix, ok := strings.Cut("."+key, "."+prefix)
+	return suffix, ok && suffix != ""
+}
+
+// WatchQueryHook follows the same dynamic settings on every execution host.
 // The host owns the returned unregister function and a distinct handler name.
 func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 	params := paramtable.Get()
@@ -90,16 +134,24 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 		if hook != nil {
 			if err := hook.Init(event.Value); err != nil {
 				mlog.Error(ctx, "failed to refresh hook config", mlog.Err(err))
-			} else if inFilterHook, ok := hook.(extension.InFilterQueryHook); ok {
-				activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
+			} else {
+				if inFilterHook, ok := hook.(extension.InFilterQueryHook); ok {
+					activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
+				}
+				if routeHook, ok := hook.(extension.ClusterRouteHook); ok {
+					SetActiveClusterRouteHook(routeHook)
+				}
 			}
 		}
 	})
 	tuning := config.NewHandler(name+"2", func(event *config.Event) {
-		if hook == nil || !strings.HasPrefix(event.Key, tuningPrefix) {
+		if hook == nil {
 			return
 		}
-		key := strings.TrimPrefix(event.Key, tuningPrefix)
+		key, ok := trimTuningEventKey(event.Key, tuningPrefix)
+		if !ok {
+			return
+		}
 		var err error
 		switch event.EventType {
 		case config.CreateType, config.UpdateType:

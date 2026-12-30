@@ -297,3 +297,18 @@ func TestTwoStageSearchParams(t *testing.T) {
 		assert.Equal(t, 10, CParams.AutoIndexConfig.TwoStageSearchMinNumSegments.GetAsInt())
 	})
 }
+
+func TestAutoIndexTuningConfigPaths(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	var params ComponentParam
+	params.Init(bt)
+	assert.NoError(t, bt.SaveGroup(map[string]string{
+		"autoIndex/params/tuning/custom_hook": "{}",
+		"autoindex.params.tuning.123":         "collection",
+		"autoindex.params.tuning_other.123":   "ignore",
+	}))
+	values := params.AutoIndexConfig.AutoIndexTuningConfig.GetValue()
+	assert.Equal(t, "{}", values["custom_hook"])
+	assert.Equal(t, "collection", values["123"])
+	assert.NotContains(t, values, "tuning_other.123")
+}
