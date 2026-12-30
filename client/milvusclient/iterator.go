@@ -64,6 +64,10 @@ type searchIteratorV2 struct {
 	limit  int64
 	db     string
 
+	// callOptions are applied to every Search RPC issued by the iterator,
+	// including the V2 compatibility probe and each page request.
+	callOptions []grpc.CallOption
+
 	// sessionTs is the snapshot timestamp returned by the server on the
 	// first page. It is pinned as the guarantee_timestamp for all subsequent
 	// pages so every batch reads from the same data snapshot.
@@ -113,7 +117,7 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 	var rs ResultSet
 
 	err = it.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
-		resp, err := milvusService.Search(ctx, req)
+		resp, err := milvusService.Search(ctx, req, it.callOptions...)
 		err = merr.CheckRPCCall(resp, err)
 		if err != nil {
 			return err
@@ -182,7 +186,7 @@ func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
 	}
 	req.DbName = it.db
 	return it.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
-		resp, err := milvusService.Search(ctx, req)
+		resp, err := milvusService.Search(ctx, req, it.callOptions...)
 		err = merr.CheckRPCCall(resp, err)
 		if err != nil {
 			return err
@@ -205,13 +209,14 @@ func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
 //
 // It sets up the collection ID and checks if the server supports search iterator V2.
 // If the server does not support search iterator V2, it returns an error.
-func newSearchIteratorV2(ctx context.Context, client *Client, option SearchIteratorOption) (*searchIteratorV2, error) {
+func newSearchIteratorV2(ctx context.Context, client *Client, option SearchIteratorOption, callOptions ...grpc.CallOption) (*searchIteratorV2, error) {
 	search := option.SearchOption()
 	iter := &searchIteratorV2{
-		client: client,
-		option: search.cloneForIterator(search.annRequest.topK),
-		limit:  option.Limit(),
-		db:     client.getCurrentDB(),
+		client:      client,
+		option:      search.cloneForIterator(search.annRequest.topK),
+		limit:       option.Limit(),
+		db:          client.getCurrentDB(),
+		callOptions: callOptions,
 	}
 	if err := iter.setupCollectionID(ctx); err != nil {
 		return nil, err
@@ -239,6 +244,9 @@ func newSearchIteratorV1(_ *Client) (*searchIteratorV1, error) {
 
 // SearchIterator creates a search iterator from a collection.
 //
+// The supplied call options are applied to every Search request the iterator
+// issues, including the compatibility probe performed at creation time.
+//
 // If the server supports search iterator V2, it creates a search iterator V2.
 //
 // Note: the iterator pins the server-returned session timestamp
@@ -251,7 +259,7 @@ func (c *Client) SearchIterator(ctx context.Context, option SearchIteratorOption
 		return nil, err
 	}
 
-	iter, err := newSearchIteratorV2(ctx, c, option)
+	iter, err := newSearchIteratorV2(ctx, c, option, callOptions...)
 	if err == nil {
 		return iter, nil
 	}
@@ -275,6 +283,10 @@ type queryIterator struct {
 	option QueryIteratorOption
 	schema *entity.Schema
 	db     string
+
+	// callOptions are applied to every Query RPC issued by the iterator,
+	// including the initial batch fetched at construction.
+	callOptions []grpc.CallOption
 
 	// pagination state
 	expr         string   // base expression from option
@@ -352,7 +364,7 @@ func (it *queryIterator) fetchNextBatch(ctx context.Context) (ResultSet, error) 
 
 	var resultSet ResultSet
 	err = it.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
-		resp, err := milvusService.Query(ctx, req)
+		resp, err := milvusService.Query(ctx, req, it.callOptions...)
 		err = merr.CheckRPCCall(resp, err)
 		if err != nil {
 			return err
@@ -445,7 +457,7 @@ func (it *queryIterator) Next(ctx context.Context) (ResultSet, error) {
 }
 
 // newQueryIterator creates a new query iterator.
-func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorOption) (*queryIterator, error) {
+func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorOption, callOptions ...grpc.CallOption) (*queryIterator, error) {
 	req, err := option.Request()
 	if err != nil {
 		return nil, err
@@ -481,6 +493,7 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 		option:       option,
 		schema:       collection.Schema,
 		db:           db,
+		callOptions:  callOptions,
 		expr:         req.GetExpr(),
 		outputFields: outputFields,
 		pkField:      pkField,
@@ -500,6 +513,9 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 
 // QueryIterator creates a query iterator from a collection.
 //
+// The supplied call options are applied to every Query request the iterator
+// issues, including the first batch fetched at creation time.
+//
 // Note: the iterator pins the server-returned session timestamp
 // (QueryResults.session_ts) as the guarantee_timestamp for all subsequent
 // pages, so every batch reads from the same data snapshot - this matches the
@@ -510,5 +526,5 @@ func (c *Client) QueryIterator(ctx context.Context, option QueryIteratorOption, 
 		return nil, err
 	}
 
-	return newQueryIterator(ctx, c, option)
+	return newQueryIterator(ctx, c, option, callOptions...)
 }
