@@ -15,10 +15,10 @@ add_source_at_current_directory_recursively()
 add_library(milvus_pb OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_pb PUBLIC milvus_conan_deps)
 
-# Limit the cheaper protobuf flags to Release so debug and coverage builds
+# Limit the cheaper protobuf flags to Release so debug, coverage and sanitizer builds
 # keep their toolchain settings.
 if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
-    NOT BUILD_COVERAGE AND NOT BUILD_SERVER_COVERAGE)
+    NOT BUILD_COVERAGE AND NOT BUILD_SERVER_COVERAGE AND MILVUS_SANITIZER STREQUAL "none")
     target_compile_options(milvus_pb PRIVATE
         "$<$<CONFIG:Release>:-O2;-g0>")
     # Segcore only needs descriptor registration for these RPC messages.

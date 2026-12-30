@@ -385,11 +385,8 @@ target_link_libraries(test_json_uint64 milvus-planparser-cpp)
 set_target_properties(test_json_uint64 PROPERTIES BUILD_RPATH "${PLANPARSER_LIB_DIR}" INSTALL_RPATH "${PLANPARSER_LIB_DIR}")
 install(TARGETS test_json_uint64 DESTINATION unittest)
 
-# ---- Shared Precompiled Header for C++ unit tests ----
-# Reuse one precompiled header (milvus_pch.hxx + gtest) across ~190 unit test
-# sources so UT-CPP / test-go CI builds do not re-parse STL/Folly/Arrow/Boost/
-# Knowhere/GTest headers per test file.
-if (MILVUS_USE_PCH AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+# Keep the PIC test utility libraries separate from the PIE test executables.
+if (TARGET milvus_pch)
     add_library(milvus_unittest_pch OBJECT
         ${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch_anchor.cpp)
     target_link_libraries(milvus_unittest_pch PRIVATE
@@ -397,29 +394,9 @@ if (MILVUS_USE_PCH AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
         GTest::gmock
         simdjson
         milvus_conan_deps)
-    # The test executables use PIE, while CMake defaults object libraries to PIC.
-    target_compile_options(milvus_unittest_pch PRIVATE ${CMAKE_CXX_COMPILE_OPTIONS_PIE})
     target_precompile_headers(milvus_unittest_pch PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch.hxx>
         $<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h>>)
-    if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-        set_property(TARGET milvus_unittest_pch PROPERTY
-            CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-    endif()
-    set(_MILVUS_UT_PCH_TARGETS
-        all_tests
-        index_tests
-        index_runtime_acceptance_test
-        test_json_uint64
-        json_stats_test)
-    foreach(_ut_target IN LISTS _MILVUS_UT_PCH_TARGETS)
-        if (TARGET ${_ut_target})
-            target_precompile_headers(${_ut_target} REUSE_FROM milvus_unittest_pch)
-            if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-                set_property(TARGET ${_ut_target} PROPERTY
-                    CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-            endif()
-        endif()
-    endforeach()
-    unset(_MILVUS_UT_PCH_TARGETS)
+    milvus_share_pch(milvus_unittest_pch
+        all_tests index_tests index_runtime_acceptance_test test_json_uint64 json_stats_test)
 endif()

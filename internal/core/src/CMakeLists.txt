@@ -182,18 +182,8 @@ else()
         milvus_indexbuilder milvus_clustering milvus_futures milvus_rescores milvus_plan)
 endif()
 
-# ---- Precompiled Headers (PCH) ----
-# Compile the shared PCH once in `milvus_pch` and reuse it across all compatible
-# OBJECT libraries via REUSE_FROM (CMake >= 3.22), eliminating 15x redundant PCH
-# builds and ~1.5 GB of duplicate .gch output. Fall back to per-target PCH on
-# older CMake versions.
-if (MILVUS_USE_PCH)
-    # Use generator expression to apply PCH only for C++ compilation.
-    # The project enables both C and CXX languages; without this guard
-    # CMake would also generate a C PCH containing C++ headers, which fails.
-    set(MILVUS_PCH_HEADERS
-        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch.hxx>
-    )
+# Avoid building a separate copy of the large PCH for each target on older CMake.
+if (MILVUS_USE_PCH AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
     # NOTE: milvus_bitset and milvus_minhash are excluded because they contain
     # source files compiled with special target flags (-mavx512f, -march=armv8-a+sve)
     # which are incompatible with PCH compiled under default target features.
@@ -204,31 +194,12 @@ if (MILVUS_USE_PCH)
         list(APPEND MILVUS_PCH_TARGETS milvus_grep)
     endif()
 
-    if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
-        add_library(milvus_pch OBJECT
-            ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch_anchor.cpp)
-        target_link_libraries(milvus_pch PUBLIC milvus_conan_deps)
-        target_precompile_headers(milvus_pch PRIVATE ${MILVUS_PCH_HEADERS})
-        if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-            set_property(TARGET milvus_pch PROPERTY
-                CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-        endif()
-        foreach(_target ${MILVUS_PCH_TARGETS})
-            target_precompile_headers(${_target} REUSE_FROM milvus_pch)
-            if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-                set_property(TARGET ${_target} PROPERTY
-                    CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-            endif()
-        endforeach()
-    else()
-        foreach(_target ${MILVUS_PCH_TARGETS})
-            target_precompile_headers(${_target} PRIVATE ${MILVUS_PCH_HEADERS})
-            if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-                set_property(TARGET ${_target} PROPERTY
-                    CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-            endif()
-        endforeach()
-    endif()
+    add_library(milvus_pch OBJECT
+        ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch_anchor.cpp)
+    target_link_libraries(milvus_pch PUBLIC milvus_conan_deps)
+    target_precompile_headers(milvus_pch PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch.hxx>)
+    milvus_share_pch(milvus_pch ${MILVUS_PCH_TARGETS})
 endif()
 
 add_library(milvus_core SHARED)

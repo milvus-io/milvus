@@ -64,12 +64,6 @@ using spatial_params::ValidateGeometryParams;
 
 constexpr std::string_view kRTreeLoaderArchiveSuffix = ".bgi";
 
-bool
-RTreeEndsWith(std::string_view value, std::string_view suffix) {
-    return value.size() >= suffix.size() &&
-           value.substr(value.size() - suffix.size()) == suffix;
-}
-
 // Accept integer or decimal-string row counts only within the nonnegative
 // int64 domain.
 int64_t
@@ -147,7 +141,7 @@ ValidateEntryNames(const std::vector<std::string>& names) {
             ThrowInfo(
                 DataFormatBroken, "duplicate R-Tree artifact entry {}", name);
         }
-        if (RTreeEndsWith(name, kRTreeLoaderArchiveSuffix)) {
+        if (name.ends_with(kRTreeLoaderArchiveSuffix)) {
             ++archives;
         }
     }
@@ -197,7 +191,7 @@ ReadRTreePersistedEntries(storage::FileSource& source) {
 std::string
 FindBasePath(const std::vector<std::string>& local_paths) {
     for (const auto& path : local_paths) {
-        if (RTreeEndsWith(path, kRTreeLoaderArchiveSuffix)) {
+        if (path.ends_with(kRTreeLoaderArchiveSuffix)) {
             return path.substr(0, path.size() - kRTreeLoaderArchiveSuffix.size());
         }
     }

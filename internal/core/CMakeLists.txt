@@ -81,7 +81,11 @@ if (CMAKE_COMPILER_IS_GNUCC)
     endif ()
     if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 12.99)
         # gcc>=13 removed implicit includes for <cstdint>, <cstdlib>, <algorithm> etc.
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include cstdint -include cstdlib -include algorithm")
+        # GCC silently skips a PCH if a forced include declares anything first.
+        set(MILVUS_GCC_INCLUDES -include cstdint -include cstdlib -include algorithm)
+        string(JOIN " " _includes ${MILVUS_GCC_INCLUDES})
+        add_compile_options(
+            "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:$<TARGET_PROPERTY:MILVUS_SHARED_PCH>>>>:SHELL:${_includes}>")
     endif ()
 endif ()
 
@@ -204,37 +208,38 @@ include( CTest )
 include( BuildUtils )
 include( AwsRuntime )
 
-# ---- Fast linker auto-detection (Linux only) ----
-# Prefer mold > lld when no explicit -fuse-ld= flag is configured and the
-# active compiler/linker toolchain accepts the flag (e.g. GCC < 12.1 does not
-# support -fuse-ld=mold).
-# ServerCoverage.cmake requires GNU ld's --dynamic-list-data.
-if (LINUX AND NOT BUILD_SERVER_COVERAGE AND
-    NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "-fuse-ld=" AND
-    NOT CMAKE_EXE_LINKER_FLAGS MATCHES "-fuse-ld=")
+# Server coverage needs GNU ld's --dynamic-list-data.
+function(milvus_select_linker)
+    if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE)
+        return()
+    endif()
+    foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+        if ("${${flags}}" MATCHES "-fuse-ld=")
+            return()
+        endif()
+        foreach(config IN ITEMS ${CMAKE_BUILD_TYPE} ${CMAKE_CONFIGURATION_TYPES})
+            string(TOUPPER "${config}" config)
+            if ("${${flags}_${config}}" MATCHES "-fuse-ld=")
+                return()
+            endif()
+        endforeach()
+    endforeach()
+
     include(CheckLinkerFlag)
-    find_program(MILVUS_MOLD_LINKER mold)
-    find_program(MILVUS_LLD_LINKER lld)
-    set(_MILVUS_SELECTED_LINKER "")
-    if (MILVUS_MOLD_LINKER)
-        check_linker_flag(CXX "-fuse-ld=mold" MILVUS_COMPILER_SUPPORTS_MOLD)
-        if (MILVUS_COMPILER_SUPPORTS_MOLD)
-            set(_MILVUS_SELECTED_LINKER "mold")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
+    foreach(linker mold lld)
+        # Probe the driver again on reconfigure in case the linker was removed.
+        unset(MILVUS_LINKER_WORKS CACHE)
+        check_linker_flag(CXX "-fuse-ld=${linker}" MILVUS_LINKER_WORKS)
+        if (MILVUS_LINKER_WORKS)
+            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
+            set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${linker}" PARENT_SCOPE)
+            message(STATUS "Auto-selected ${linker} linker for faster linking")
+            return()
         endif()
-    endif()
-    if (NOT _MILVUS_SELECTED_LINKER AND MILVUS_LLD_LINKER)
-        check_linker_flag(CXX "-fuse-ld=lld" MILVUS_COMPILER_SUPPORTS_LLD)
-        if (MILVUS_COMPILER_SUPPORTS_LLD)
-            set(_MILVUS_SELECTED_LINKER "lld")
-        endif()
-    endif()
-    if (_MILVUS_SELECTED_LINKER)
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${_MILVUS_SELECTED_LINKER}")
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fuse-ld=${_MILVUS_SELECTED_LINKER}")
-        message(STATUS "Auto-selected ${_MILVUS_SELECTED_LINKER} linker for faster linking")
-    endif()
-    unset(_MILVUS_SELECTED_LINKER)
-endif()
+    endforeach()
+endfunction()
+milvus_select_linker()
 
 # ---- Split DWARF (Linux only) ----
 # Keep this opt-in: .dwo files stay in the build tree and are not included in
