@@ -542,8 +542,8 @@ func TestTransformProbeInvalidationDuringRead(t *testing.T) {
 			// oldestDelete can cache the result of this partial-section read.
 			decoded, resume := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(resume) })
-			var decode func([]byte, uint64, *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.VChannelSummaryTransformRecord, error)
-			patch := mockey.Mock(unmarshalTransformSection).Origin(&decode).To(func(data []byte, end uint64, index *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.VChannelSummaryTransformRecord, error) {
+			var decode func([]byte, uint64, *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.TransformLogEntry, error)
+			patch := mockey.Mock(unmarshalTransformSection).Origin(&decode).To(func(data []byte, end uint64, index *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.TransformLogEntry, error) {
 				records, err := decode(data, end, index)
 				close(decoded)
 				<-resume
