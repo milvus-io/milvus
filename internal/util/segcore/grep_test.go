@@ -81,6 +81,31 @@ func TestGrepSegmentAdapter(t *testing.T) {
 			require.Equal(t, []int{2}, result.Positions)
 			require.True(t, arrow.TypeEqual(native.GrepDetailsType(), result.Details.DataType()))
 			result.Release()
+			t.Run("output shaping", func(t *testing.T) {
+				for _, tc := range []struct{ flags, first, second string }{
+					{"-o -M7", `{"items":[{"type":"match","text":"timeout","absolute_offset":7,"line_number":1,"starts":[0],"ends":[7]}]}`, ""},
+					{"-M7", `{"items":[{"type":"match","text":"","absolute_offset":0,"line_number":1,"starts":[],"ends":[]}]}`, ""},
+					{"-c", `{"count":1}`, `{"count":2}`},
+					{"-co", `{"count":1}`, `{"count":3}`},
+					{"-oc -M1", `{"count":1}`, `{"count":3}`},
+					{"-co -m1", `{"count":1}`, `{"count":1}`},
+					{"-l -co", "{}", "{}"},
+				} {
+					spec, err := grep.Parse(tc.flags+" -e timeout", 65536)
+					require.NoError(t, err)
+					scan := req
+					scan.Spec, scan.Limit = *spec, 2
+					got, err := scanGrepOffsets(context.Background(), adapter, offsets, scan)
+					require.NoError(t, err)
+					require.Equal(t, []int{2, 3}, got.Positions)
+					details := got.Details.(*array.Binary)
+					require.JSONEq(t, tc.first, string(details.Value(0)), tc.flags)
+					if tc.second != "" {
+						require.JSONEq(t, tc.second, string(details.Value(1)), tc.flags)
+					}
+					got.Release()
+				}
+			})
 			t.Run("soft scan threshold", func(t *testing.T) {
 				request := req
 				request.Limit = 100
@@ -475,11 +500,23 @@ func TestGrepSegmentAdapter(t *testing.T) {
 				require.NoError(t, err)
 				jsonBytes := uint64(len(first.Details.(*array.Binary).Value(0))) + 16
 				first.Release()
+				for _, flags := range []string{"-o", "-M16"} {
+					spec, err := grep.Parse(flags+" -e timeout", 65536)
+					require.NoError(t, err)
+					shaped := scan
+					shaped.Spec = *spec
+					shaped.ExecutionLimits.MaxResultBytes = 512
+					got, err := scanGrepOffsets(context.Background(), adapter, candidates, shaped)
+					require.NoError(t, err)
+					require.Equal(t, []int{0}, got.Positions)
+					got.Release()
+				}
 				for _, tc := range []struct {
 					name   string
 					budget uint64
 					reason string
 				}{
+					{"full line exceeds native budget", 512, "ResultBytes"},
 					{"JSON expansion exceeds budget", 1800, "actual="},
 					{"no budget for next batch", jsonBytes, "remaining=0 bytes"},
 				} {

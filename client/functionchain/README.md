@@ -129,18 +129,23 @@ The JSON column contains one result object per selected input:
 | Arguments | Result |
 |---|---|
 | Default | `{"items":[...]}` containing matching and requested context lines |
-| `-c` / `--count` | `{"count":N}` for a matching-line count |
+| `-o` / `--only-matching` | `{"items":[...]}` emitting one item per occurrence (without trailing LF) while keeping requested context lines |
+| `-M COUNT` / `--max-columns COUNT` | Omits `text` and `starts`/`ends` for detail items exceeding `COUNT` bytes (`0` disables the cap) |
+| `-c` / `--count` | `{"count":N}` for matching lines, or occurrences when combined with `-o` |
 | `-l` / `--files-with-matches` | `{}` indicating that the selected input matches |
 
-Each details item contains `type` (`match` or `context`), `text` (including its
-original line terminator), `line_number`, `absolute_offset`, and paired
-`starts`/`ends` arrays of half-open byte spans relative to `text`. Context items
-have empty span arrays. Nonmatching inputs are omitted in every mode; `{}` is a
-successful existence result, not a missing value.
+Each details item contains `type` (`match` or `context`), `text` (original line
+including its line terminator, an individual occurrence without trailing LF
+under `-o`, or `""` when omitted by `-M`), `line_number`, `absolute_offset`,
+and paired `starts`/`ends` arrays of half-open byte spans relative to `text`.
+Context and omitted items have empty span arrays. Nonmatching inputs are omitted
+in every mode; `{}` is a successful existence result, not a missing value.
 
-Count mode counts each matching line once and ignores context windows. With a
-positive `-m M`, the count is capped at M. A count equal to M does not indicate
-whether additional matching lines exist; no completeness flag is returned.
+Count mode counts each matching line once (or each occurrence when `-o` is also
+set) and ignores `-M` and context windows. With a positive `-m M`, matching
+stops after processing the Mth matching line (so `-c` is capped at M, while
+`-c -o` can exceed M). A capped count does not indicate whether additional
+matching lines exist; no completeness flag is returned.
 A final `-m 0` selects no inputs. When both
 `-c` and `-l` are present, existence mode wins regardless of argument order.
 Consumers should tolerate additional JSON keys. For element-level queries,

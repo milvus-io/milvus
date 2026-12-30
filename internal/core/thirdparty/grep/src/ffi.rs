@@ -73,6 +73,10 @@ pub struct MgGrepMatchOptions {
     pub before_context: u64,
     pub after_context: u64,
     pub result_mode: u32,
+    /// 1 emits or counts individual matches. Exists ignores this switch.
+    pub only_matching: u32,
+    /// Maximum bytes per detail item. Zero disables omission.
+    pub max_columns: u64,
 }
 
 /// At least one pattern; ordered OR. Empty patterns are valid. No literal
@@ -101,9 +105,8 @@ pub struct MgGrepSpan {
     pub end: u64,
 }
 
-/// Complete matching or context line, including its original terminal LF.
-/// Context lines have zero spans; matching spans are line-local and include
-/// zero-length matches at the end of the line. Selection is carried separately by MgGrepTextResult.matched.
+/// A full line including its original LF, or one occurrence without LF.
+/// Spans are content-relative. Context and omitted items have no spans.
 /// Empty content is {NULL,0}.
 #[repr(C)]
 pub struct MgGrepLine {
@@ -124,6 +127,7 @@ pub struct MgGrepLine {
 pub struct MgGrepTextResult {
     pub lines: *const MgGrepLine,
     pub line_count: usize,
+    /// Count mode reports matching lines or, with only_matching, occurrences.
     pub count: u64,
     pub matched: bool,
     pub complete: bool,
@@ -514,6 +518,12 @@ fn options(o: MgGrepMatchOptions) -> Result<MatchOptions, Error> {
             2 => ResultMode::Exists,
             _ => return Err(invalid("unknown result mode")),
         },
+        only_matching: match o.only_matching {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("invalid only-matching switch")),
+        },
+        max_columns: o.max_columns,
         before_context: o.before_context,
         after_context: o.after_context,
         max_count: match o.has_max_count {
@@ -783,15 +793,17 @@ mod tests {
                 offset_of!(MgGrepMatchOptions, before_context),
                 offset_of!(MgGrepMatchOptions, after_context),
                 offset_of!(MgGrepMatchOptions, result_mode),
+                offset_of!(MgGrepMatchOptions, only_matching),
+                offset_of!(MgGrepMatchOptions, max_columns),
             ),
-            (48, 8, 12, 16, 24, 32, 40)
+            (56, 8, 12, 16, 24, 32, 40, 44, 48)
         );
         assert_eq!(
             (
                 size_of::<MgGrepSpecView>(),
                 offset_of!(MgGrepSpecView, options)
             ),
-            (64, 16)
+            (72, 16)
         );
         assert_eq!(
             (

@@ -32,6 +32,8 @@ func FuzzParse(f *testing.F) {
 	f.Add("-m1 -C+2 -e hit")
 	f.Add("-cl -C2 -e hit")
 	f.Add("--count -m1 -e hit")
+	f.Add("-oM128 -e hit")
+	f.Add("--max-columns=+5 -co -e hit")
 	f.Fuzz(func(t *testing.T, input string) {
 		const maxArgumentBytes int64 = 4096
 		spec, err := Parse(input, maxArgumentBytes)
@@ -50,6 +52,12 @@ func FuzzParse(f *testing.F) {
 			args = append(args, "-c")
 		case ResultExists:
 			args = append(args, "-l")
+		}
+		if spec.OnlyMatching() {
+			args = append(args, "-o")
+		}
+		if columns := spec.MaxColumns(); columns != 0 {
+			args = append(args, "-M", strconv.FormatUint(columns, 10))
 		}
 		count, capped := spec.MaxCount()
 		if capped {
