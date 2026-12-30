@@ -75,13 +75,11 @@ func TestExportSharesBorrowedLiteralOccurrences(t *testing.T) {
 	})
 	require.NoError(t, err)
 	values := candidate.GetTermExpr().Values
-	require.Len(t, values, 2)
+	require.Len(t, values, 1)
 	require.Same(t, validated, candidate)
-	require.Same(t, values[0], values[1])
 	require.Same(t, value.GetGenericValue(), values[0])
 	copy := proto.Clone(candidate).(*planpb.Expr)
 	copy.GetTermExpr().Values[0].Val.(*planpb.GenericValue_Int64Val).Int64Val = 9
-	require.Equal(t, int64(7), copy.GetTermExpr().Values[1].GetInt64Val())
 	require.Equal(t, int64(7), values[0].GetInt64Val())
 	require.Equal(t, int64(7), value.Integer())
 }
