@@ -247,8 +247,9 @@ class TestGroupedQueryOrder(TestMilvusClientV2Base):
                 if offset:
                     expected = []
                 assert list(values) == expected
-                if col.valid_data:
-                    assert list(col.valid_data) == [True] * len(expected)
+                valid = col.valid_data or col.scalars.valid_data
+                if valid:
+                    assert list(valid) == [True] * len(expected)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_nullable_group_keys(self, ordered):
