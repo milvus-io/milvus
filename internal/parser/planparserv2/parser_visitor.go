@@ -2552,6 +2552,64 @@ func (v *ParserVisitor) VisitBitOr(ctx *parser.BitOrContext) interface{} {
 	return v.visitBitwiseBinaryOp(ctx.Expr(0), ctx.Expr(1), parser.PlanParserBOR, ctx.GetText())
 }
 
+// splitJSONIdentifierKeys walks a JSONIdentifier token and returns the raw field
+// name plus each bracketed segment, including quotes and any r/R prefix.
+// Quoted keys are scanned so a key that itself contains "][" is preserved.
+func splitJSONIdentifierKeys(identifier string) (string, []string, error) {
+	open := strings.IndexByte(identifier, '[')
+	if open <= 0 {
+		return "", nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+	}
+	fieldName := identifier[:open]
+	segments := make([]string, 0, 1)
+	for i := open; i < len(identifier); {
+		if identifier[i] != '[' {
+			return "", nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+		}
+		i++
+		if i >= len(identifier) {
+			return "", nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+		}
+		start := i
+		if (identifier[i] == 'r' || identifier[i] == 'R') && i+1 < len(identifier) &&
+			(identifier[i+1] == '"' || identifier[i+1] == '\'') {
+			i++
+		}
+		if identifier[i] == '"' || identifier[i] == '\'' {
+			quote := identifier[i]
+			i++
+			for i < len(identifier) {
+				if identifier[i] == '\\' {
+					if i+1 >= len(identifier) {
+						break
+					}
+					i += 2
+					continue
+				}
+				if identifier[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(identifier) && identifier[i] != ']' {
+				i++
+			}
+		}
+		if i >= len(identifier) || identifier[i] != ']' {
+			return "", nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+		}
+		segment := identifier[start:i]
+		if segment == "" {
+			return "", nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+		}
+		segments = append(segments, segment)
+		i++
+	}
+	return fieldName, segments, nil
+}
+
 // getColumnInfoFromJSONIdentifier parse JSON field name and JSON nested path.
 // input: user["name"]["first"],
 // output: if user is JSON field name, and fieldID is 102
@@ -2585,7 +2643,11 @@ func (v *ParserVisitor) getColumnInfoFromJSONIdentifier(identifier string) (*pla
 	// Do NOT decodeUnicode the whole identifier up front: a raw-string key
 	// (r"..." / R'...') is verbatim, so its \uXXXX must survive untouched. Decode
 	// the field name and normal (non-raw) keys individually below instead.
-	rawFieldName := strings.Split(identifier, "[")[0]
+	open := strings.IndexByte(identifier, '[')
+	if open <= 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
+	}
+	rawFieldName := identifier[:open]
 	fieldName := decodeUnicode(rawFieldName)
 	// Reject a bare `null`/`NULL` base (e.g. `NULL["x"]`, `NULL[0]`) here too —
 	// this lookup bypasses translateIdentifierWithText. Schema-aware like the
@@ -2627,12 +2689,13 @@ func (v *ParserVisitor) getColumnInfoFromJSONIdentifier(identifier string) (*pla
 		}, nil
 	}
 
-	ss := strings.Split(jsonKeyStr, "][")
-	for i := 0; i < len(ss); i++ {
-		path := strings.Trim(ss[i], "[]")
-		if path == "" {
-			return nil, merr.WrapErrParameterInvalidMsg("invalid identifier: %s", identifier)
-		}
+	// Legacy and ordinary ARRAY paths use the quote-aware legacy scanner.
+	// Typed paths above also accept encoding-prefixed literals.
+	_, segments, err := splitJSONIdentifierKeys(identifier)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range segments {
 		// A raw-string key (r"..." / R'...'): drop the r/R prefix and take the
 		// content verbatim — no decodeUnicode, so a literal \uXXXX in the key is
 		// the key, not its decoded rune (issue #43864).

@@ -35,6 +35,7 @@ func TestTypedJSONPathParsing(t *testing.T) {
 		{`JSONField["a"][1]`, `["a"][1]`},
 		{`JSONField["a"]["1"]`, `["a"]["1"]`},
 		{`JSONField["a][b"]`, `["a][b"]`},
+		{`JSONField[u8"a][b"][1]`, `["a][b"][1]`},
 		{`JSONField["a\"b"]["\\"]["\u0061"]`, `["a\\\"b"]["\\\\"]["a"]`},
 		{`JSONField[r"\u0061"][R'\"']`, `["\\u0061"]["\\\""]`},
 		{`JSONField[u8"a"][U'b'][L"c"]`, `["a"]["b"]["c"]`},
