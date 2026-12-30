@@ -856,7 +856,9 @@ func validateRecoveredViewMeta(
 		switch vchannel.GetState() {
 		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 			streamingpb.VChannelState_VCHANNEL_STATE_DROPPED,
-			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED:
+			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING:
 		default:
 			return merr.WrapErrDataIntegrityMsg("unknown vchannel state in recovery meta: %s", vchannelName)
 		}

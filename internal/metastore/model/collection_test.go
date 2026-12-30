@@ -827,4 +827,31 @@ func TestSplitCollectionRoundTrip(t *testing.T) {
 	clone := collection.Clone()
 	clone.ShardInfos["vch"].Residues[0] = 6
 	require.Equal(t, uint32(1), collection.ShardInfos["vch"].Residues[0])
+
+	// Exercise DDLChannels and UnmarshalShardInfos directly.
+	c := &Collection{
+		VirtualChannelNames:  []string{"s", "u", "t0", "t1"},
+		PhysicalChannelNames: []string{"p0", "p1", "p2", "p3"},
+		ShardInfos: UnmarshalShardInfos(
+			[]string{"s", "u", "t0", "t1"},
+			[]string{"p0", "p1", "p2", "p3"},
+			[]*pb.CollectionShardInfo{
+				{State: pb.ShardState_ShardSplitSourcePreparing},
+				{State: pb.ShardState_ShardNormal, Residues: []uint32{1, 3}},
+				{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+				{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+			},
+		),
+	}
+	require.Equal(t, []string{"s", "u", "t0", "t1"}, c.DDLChannels())
+	c.ShardInfos["s"].State = pb.ShardState_ShardRetired
+	require.Equal(t, []string{"u", "t0", "t1"}, c.DDLChannels())
+	marshaled := c.MarshalShardInfos()
+	require.Len(t, marshaled, 4)
+	require.Equal(t, pb.ShardState_ShardRetired, marshaled[0].GetState())
+	require.Equal(t, []uint32{0}, marshaled[2].GetResidues())
+
+	// Missing ShardInfo entry defaults to empty CollectionShardInfo.
+	delete(c.ShardInfos, "u")
+	require.Zero(t, c.MarshalShardInfos()[1].GetLastTruncateTimeTick())
 }

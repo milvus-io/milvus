@@ -7,14 +7,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -260,4 +263,83 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		require.True(t, status.AsStreamingError(err).IsOnShutdown())
 		require.False(t, waited)
 	})
+}
+
+func TestRedoInterceptorResolvesReplicatedSplitTargetAndAdmitsFlush(t *testing.T) {
+	const (
+		localSrc  = "sec_p0_10v0"
+		localT0   = "sec_p1_10v1"
+		localT1   = "sec_p2_10v2"
+		remoteSrc = "pri_p0_10v0"
+		remoteT1  = "pri_p2_10v2"
+	)
+
+	shardMgr := mock_shards.NewMockShardManager(t)
+	preparingState := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     77,
+			SourceVchannel:  localSrc,
+			TargetVchannels: []string{localT0, localT1},
+		},
+	}
+	shardMgr.EXPECT().SplitState(localSrc).Return(preparingState)
+
+	allocReady := make(chan struct{})
+	shardMgr.EXPECT().WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{
+		CollectionID:        10,
+		PartitionID:         20,
+		SplitTargetVchannel: localT1,
+	}).Return(allocReady, nil).Once()
+
+	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
+	defer interceptor.Close()
+
+	msg := message.NewUpsertMessageBuilderV2().
+		WithVChannel(localSrc).
+		WithSplitTarget(&message.SplitTarget{Ordinal: 1, Vchannel: remoteT1}).
+		WithHeader(&message.UpsertMessageHeader{
+			CollectionId: 10,
+			Partitions:   []*message.PartitionSegmentAssignment{{PartitionId: 20, Rows: 1}},
+		}).
+		WithBody(&message.UpsertMessageBody{}).
+		MustBuildMutable().
+		WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID:              "primary",
+			VChannel:               remoteSrc,
+			TimeTick:               50,
+			MessageID:              walimplstest.NewTestMessageID(1),
+			LastConfirmedMessageID: walimplstest.NewTestMessageID(1),
+		})
+
+	waitedOutside := make(chan struct{})
+	ctx := interceptors.WithAppendWait(t.Context(), func(wait func() error) error {
+		close(waitedOutside)
+		return wait()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(2), nil
+		})
+		done <- err
+	}()
+	<-waitedOutside
+	close(allocReady)
+	require.NoError(t, <-done)
+
+	// Flush with _st passes through redo without waiting on growing segment readiness.
+	flushMsg := message.NewFlushMessageBuilderV2().
+		WithVChannel(localSrc).
+		WithSplitTarget(&message.SplitTarget{Vchannel: localT1}).
+		WithHeader(&message.FlushMessageHeader{CollectionId: 10, PartitionId: 20, SegmentId: 300}).
+		WithBody(&message.FlushMessageBody{}).
+		MustBuildMutable()
+	id, err := interceptor.DoAppend(t.Context(), flushMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(3), nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, walimplstest.NewTestMessageID(3), id)
 }

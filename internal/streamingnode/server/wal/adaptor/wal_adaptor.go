@@ -334,6 +334,11 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		return nil, err
 	}
 	w.appendRateCounter.Add(int64(appendMetrics.Message().EstimateSize()))
+	if msg.MessageType() == message.MessageTypePrepareShardSplit {
+		if r := resource.Resource(); r != nil && r.TimeTickInspector() != nil {
+			r.TimeTickInspector().TriggerSync(w.Channel(), false)
+		}
+	}
 
 	var extra *anypb.Any
 	if extraAppendResult.Extra != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -736,6 +737,14 @@ func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChanne
 			continue
 		}
 		switch msg.MessageType() {
+		case message.MessageTypePrepareShardSplit:
+			control := splitstate.Immutable(msg)
+			if vc == nil && msg.VChannel() != control.GetSourceVchannel() {
+				vc = NewVChannelViewFromCreateCollectionMessage(splitstate.TargetGenesis(msg))
+			}
+			if vc != nil {
+				vc.observeSplit(msg, control)
+			}
 		case message.MessageTypeRestoreSnapshot:
 			msg = messageutil.RestoreCollectionMessage(msg)
 			if msg == nil {

@@ -11,11 +11,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	idempotencyutils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
@@ -30,6 +32,7 @@ var (
 )
 
 type idempotencyInterceptor struct {
+	param  *interceptors.InterceptorBuildParam
 	config WindowConfig
 	cache  *windowManager
 
@@ -88,6 +91,7 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 	cache := newWindowManager(config)
 	cache.start()
 	interceptor := &idempotencyInterceptor{
+		param:                  param,
 		cache:                  cache,
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
@@ -156,7 +160,23 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 	}
 }
 
+func (impl *idempotencyInterceptor) splitState(vc string) splitstate.State {
+	if impl.param != nil && impl.param.ShardManager != nil {
+		return impl.param.ShardManager.SplitState(vc)
+	}
+	return splitstate.State{}
+}
+
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
+	if !funcutil.IsControlChannel(msg.VChannel()) && msg.MessageType() == message.MessageTypePrepareShardSplit {
+		id, err := append(ctx, msg)
+		if err == nil {
+			impl.replicatedMu.Lock()
+			impl.topologyGeneration++
+			impl.replicatedMu.Unlock()
+		}
+		return id, err
+	}
 	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
 		impl.replicatedMu.Lock()
 		defer impl.replicatedMu.Unlock()
@@ -182,6 +202,11 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	admission.Lock()
 	defer admission.Unlock()
 	for {
+		if !replicated && !funcutil.IsControlChannel(msg.VChannel()) && !impl.shouldLetReplicateGateHandle(msg) {
+			if err := splitstate.ValidateAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
+				return nil, err
+			}
+		}
 		generation := impl.topologyGeneration
 		waitCtx := interceptors.WithAppendWait(ctx, func(wait func() error) (err error) {
 			admission.Unlock()

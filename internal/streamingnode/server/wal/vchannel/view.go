@@ -1,6 +1,7 @@
 package vchannel
 
 import (
+	"context"
 	"math"
 	"slices"
 	"sync"
@@ -9,7 +10,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -123,20 +126,32 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 	return proto.Clone(info.meta).(*streamingpb.VChannelMeta)
 }
 
+// RetainsSplitTargetSegments reports whether split-target segment assignments
+// on this source shard must stay in P_source's catalog until the source shard
+// is tombstoned.
+func (info *VChannelView) RetainsSplitTargetSegments() bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	return info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+}
+
 // WritePathRecoveryState captures write-path state with a shared, read-only
 // Schema. Callers may retain it across history updates and cleanup, but must
 // not modify the schema or its nested values.
 func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathRecoveryState, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || info.meta.GetCollectionInfo() == nil {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) || info.meta.GetCollectionInfo() == nil {
 		return moduleapi.VChannelWritePathRecoveryState{}, false
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
-		VChannel:     info.meta.GetVchannel(),
-		CollectionID: collection.GetCollectionId(),
-		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
+		VChannel:           info.meta.GetVchannel(),
+		CollectionID:       collection.GetCollectionId(),
+		CheckpointTimeTick: info.meta.GetCheckpointTimeTick(),
+		State:              info.meta.GetState(),
+		Split:              proto.CloneOf(info.meta.Split),
+		PartitionIDs:       make([]int64, 0, len(collection.GetPartitions())),
 	}
 	for _, partition := range collection.GetPartitions() {
 		if isPartitionNormal(partition.GetState()) && !info.closingLocked(partition.GetPartitionId()) {
@@ -244,7 +259,7 @@ func (info *VChannelView) HasCleanupCandidate() bool {
 func (info *VChannelView) IsActive() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	return !info.closingLocked(0) && info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_NORMAL
+	return !info.closingLocked(0) && isVChannelOpen(info.meta.GetState())
 }
 
 func (info *VChannelView) IsTombstoned() bool {
@@ -295,11 +310,11 @@ func (info *VChannelView) canObserveAtLocked(timetick uint64) bool {
 	if info.closingLocked(0) {
 		return false
 	}
-	switch info.meta.GetState() {
-	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
-		// A normal vchannel observes every message.
+	switch {
+	case isVChannelOpen(info.meta.GetState()):
+		// An open vchannel observes every message.
 		return true
-	case streamingpb.VChannelState_VCHANNEL_STATE_DROPPED:
+	case info.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED:
 		// A dropped vchannel observes only through its checkpoint; data
 		// beyond it belongs to the dropped lifetime and is filtered.
 		return timetick <= info.meta.GetCheckpointTimeTick()
@@ -544,7 +559,7 @@ func (info *VChannelView) ObserveSchemaChangeMessageV2(msg message.ImmutableSche
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	if info.hasSchemaVersionLocked(msg.TimeTick(), msg.MustBody().Schema) {
@@ -568,7 +583,7 @@ func (info *VChannelView) ObserveAlterCollectionMessageV2(msg message.ImmutableA
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	schemas := info.meta.CollectionInfo.Schemas
@@ -618,7 +633,7 @@ func (info *VChannelView) ObserveTruncateCollectionMessageV2(msg message.Immutab
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	// The rows before the truncate are gone. The primary key index stays
@@ -654,7 +669,7 @@ func (info *VChannelView) ObserveCreatePartitionMessageV1(msg message.ImmutableC
 	if !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}
-	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+	if info.closingLocked(0) || !isVChannelOpen(info.meta.GetState()) {
 		return false
 	}
 	for _, partition := range info.meta.CollectionInfo.Partitions {
@@ -742,6 +757,17 @@ func (info *VChannelView) partitionTombstoneFinalizeReadyLocked(partition *strea
 		checkpointTimeTick >= partition.GetCheckpointTimeTick()
 }
 
+func isVChannelOpen(state streamingpb.VChannelState) bool {
+	switch state {
+	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING:
+		return true
+	default:
+		return false
+	}
+}
+
 func isVChannelClosed(state streamingpb.VChannelState) bool {
 	return state == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED ||
 		state == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
@@ -779,4 +805,49 @@ func (info *VChannelView) SegmentDataVersionSummaryPersisted(version qviews.Data
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	return info.persistedSegmentDataVersion.GTE(version)
+}
+
+func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control splitstate.Control) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	// Target creation installs the preparation record at this same tick.
+	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
+	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
+		return
+	}
+	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), splitstate.State{
+		VChannelState: info.meta.GetState(),
+		Split:         info.meta.Split,
+	})
+	if err != nil {
+		mlog.Error(context.TODO(), "invalid split transition on vchannel",
+			mlog.FieldVChannel(msg.VChannel()),
+			mlog.String("messageType", msg.MessageType().String()),
+			mlog.Uint64("timeTick", msg.TimeTick()),
+			mlog.String("state", info.meta.GetState().String()),
+			mlog.Any("persistedSplit", info.meta.Split),
+			mlog.FieldCollectionID(control.GetCollectionId()),
+			mlog.Int64("splitTaskID", control.GetSplitTaskId()),
+			mlog.String("sourceVChannel", control.GetSourceVchannel()),
+			mlog.Strings("targetVChannels", control.Targets),
+			mlog.Err(err))
+		return
+	}
+	info.meta.State = next.VChannelState
+	info.meta.Split = next.Split
+	info.meta.CheckpointTimeTick = msg.TimeTick()
+	info.dirty = true
+}
+
+// IsPreparingSplitTarget also reads the restored split state after reassignment.
+func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	view := m.vchannelView
+	if m.removed || view == nil {
+		return false
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	return view.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
 }

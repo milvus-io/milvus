@@ -106,6 +106,10 @@ type Meta struct {
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
 	// Onces initialize them and segmentManifestLocks for a meta built without
 	// newMeta.
+	splitLocks               *lock.KeyLock[int64]
+	splitLocksOnce           sync.Once
+	activeShardSplits        sync.Map // collection ID -> immutable task root
+	quarantinedShardSplits   sync.Map // collection ID -> struct{} when cache reconciliation failed
 	segmentLocks             *lock.KeyLock[int64]
 	segmentLocksOnce         sync.Once
 	segmentManifestLocksOnce sync.Once
@@ -400,6 +404,7 @@ func GetSegmentsChanPart(m *Meta, collectionID int64, filters ...SegmentFilter) 
 	type dim struct {
 		partitionID int64
 		channelName string
+		splitTarget string
 	}
 
 	mDimEntry := make(map[dim]*ChanPartSegments)
@@ -407,7 +412,7 @@ func GetSegmentsChanPart(m *Meta, collectionID int64, filters ...SegmentFilter) 
 	filters = append(filters, WithCollection(collectionID))
 	candidates := m.SelectSegments(context.Background(), filters...)
 	for _, si := range candidates {
-		d := dim{si.PartitionID, si.InsertChannel}
+		d := dim{si.PartitionID, si.InsertChannel, si.GetSplitTargetVchannel()}
 		entry, ok := mDimEntry[d]
 		if !ok {
 			entry = &ChanPartSegments{
@@ -917,7 +922,7 @@ func (p *UpdateSegmentPack) lock(segmentID int64) bool {
 
 type UpdateOperator func(*UpdateSegmentPack) bool
 
-func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string) UpdateOperator {
+func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string, splitTarget string) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		segment := modPack.Peek(segmentID)
 		if segment == nil {
@@ -927,12 +932,13 @@ func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string
 				mlog.Int64("segmentID", segmentID))
 
 			modPack.Segments[segmentID] = NewSegmentInfo(&datapb.SegmentInfo{
-				ID:            segmentID,
-				CollectionID:  collectionID,
-				PartitionID:   partitionID,
-				InsertChannel: channel,
-				State:         commonpb.SegmentState_Flushed,
-				Level:         datapb.SegmentLevel_L0,
+				ID:                  segmentID,
+				CollectionID:        collectionID,
+				PartitionID:         partitionID,
+				InsertChannel:       channel,
+				SplitTargetVchannel: splitTarget,
+				State:               commonpb.SegmentState_Flushed,
+				Level:               datapb.SegmentLevel_L0,
 			})
 		}
 		return true
@@ -2738,6 +2744,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			CollectionID:                compactFromSegInfos[0].CollectionID,
 			PartitionID:                 compactFromSegInfos[0].PartitionID,
 			InsertChannel:               t.GetChannel(),
+			SplitTargetVchannel:         compactFromSegInfos[0].GetSplitTargetVchannel(),
 			NumOfRows:                   seg.NumOfRows,
 			State:                       commonpb.SegmentState_Flushed,
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
@@ -2847,6 +2854,7 @@ func (m *Meta) completeMixCompactionMutation(
 			CollectionID:                compactFromSegInfos[0].CollectionID,
 			PartitionID:                 compactFromSegInfos[0].PartitionID,
 			InsertChannel:               t.GetChannel(),
+			SplitTargetVchannel:         compactFromSegInfos[0].GetSplitTargetVchannel(),
 			NumOfRows:                   compactToSegment.NumOfRows,
 			State:                       commonpb.SegmentState_Flushed,
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
@@ -3071,6 +3079,7 @@ func compactionSegmentIDs(t *datapb.CompactionTask, result *datapb.CompactionPla
 }
 
 func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (newSegments []*SegmentInfo, retErr error) {
+	defer m.LockShardSplit(t.GetCollectionID())()
 	if err := m.checkCompactionSchemaPublication(ctx, t.GetCollectionID(), t.GetSchema()); err != nil {
 		return nil, err
 	}
@@ -3087,6 +3096,18 @@ func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.Compact
 		newSegments = appliedSegments
 		retErr = appliedErr
 	} else {
+		var inputTarget string
+		for i, id := range t.GetInputSegments() {
+			seg := m.Segments.GetSegment(id)
+			if seg == nil {
+				return nil, merr.WrapErrSegmentNotFound(id)
+			}
+			target := seg.GetSplitTargetVchannel()
+			if i > 0 && target != inputTarget {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("input %d changed shard split ownership", id)
+			}
+			inputTarget = target
+		}
 		switch t.GetType() {
 		case datapb.CompactionType_MixCompaction:
 			newSegments, retErr = m.completeMixCompactionMutation(t, result)
@@ -3379,6 +3400,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 		CollectionID:                oldSegment.GetCollectionID(),
 		PartitionID:                 oldSegment.GetPartitionID(),
 		InsertChannel:               oldSegment.GetInsertChannel(),
+		SplitTargetVchannel:         oldSegment.GetSplitTargetVchannel(),
 		MaxRowNum:                   oldSegment.GetMaxRowNum(),
 		LastExpireTime:              oldSegment.GetLastExpireTime(),
 		StartPosition:               startPos,
@@ -3653,6 +3675,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		CollectionID:                oldSegment.GetCollectionID(),
 		PartitionID:                 oldSegment.GetPartitionID(),
 		InsertChannel:               oldSegment.GetInsertChannel(),
+		SplitTargetVchannel:         oldSegment.GetSplitTargetVchannel(),
 		MaxRowNum:                   oldSegment.GetMaxRowNum(),
 		LastExpireTime:              oldSegment.GetLastExpireTime(),
 		StartPosition:               startPos,

@@ -44,6 +44,9 @@ var (
 	RegisterAlterAliasV2AckCallback = registerMessageAckCallback[*message.AlterAliasMessageHeader, *message.AlterAliasMessageBody]
 	RegisterDropAliasV2AckCallback  = registerMessageAckCallback[*message.DropAliasMessageHeader, *message.DropAliasMessageBody]
 
+	// Shard Split
+	RegisterPrepareShardSplitV2AckCallback = registerMessageAckCallback[*message.PrepareShardSplitMessageHeader, *message.PrepareShardSplitMessageBody]
+
 	// Index
 	RegisterCreateIndexV2AckCallback = registerMessageAckCallback[*message.CreateIndexMessageHeader, *message.CreateIndexMessageBody]
 	RegisterAlterIndexV2AckCallback  = registerMessageAckCallback[*message.AlterIndexMessageHeader, *message.AlterIndexMessageBody]
@@ -105,6 +108,7 @@ func resetMessageAckCallbacks() {
 		message.MessageTypeCreateCollectionV1:   syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeDropCollectionV1:     syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeTruncateCollectionV2: syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypePrepareShardSplitV2:  syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeAlterLoadConfigV2:    syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeDropLoadConfigV2:     syncutil.NewFuture[messageInnerAckCallback](),
 

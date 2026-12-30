@@ -835,7 +835,7 @@ message ChannelWatchInfo {
 
 // Forward-only shard split lifecycle. DropCollection may preempt any state.
 enum ShardSplitTaskState {
-  ShardSplitPlanning = 0;
+  ShardSplitUnspecified = 0;
   ShardSplitPreparing = 1;
   ShardSplitCompacting = 2;
   ShardSplitPrewarming = 3;

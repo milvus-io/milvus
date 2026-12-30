@@ -126,6 +126,7 @@ func (w *segmentLifecycleWriter) saveBinlogPaths(ctx context.Context, req *datap
 
 func buildEnsureGrowingSegmentRequest(meta *streamingpb.SegmentAssignmentMeta) *datapb.AllocSegmentRequest {
 	return &datapb.AllocSegmentRequest{
+		SplitTargetVchannel:  meta.SplitTargetVchannel,
 		CollectionId:         meta.GetCollectionId(),
 		PartitionId:          meta.GetPartitionId(),
 		SegmentId:            meta.GetSegmentId(),
@@ -161,6 +162,7 @@ func buildSaveBinlogPathsRequest(serverID int64, meta *streamingpb.SegmentAssign
 	}
 
 	return &datapb.SaveBinlogPathsRequest{
+		SplitTargetVchannel: meta.SplitTargetVchannel,
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(0),
 			commonpbutil.WithMsgID(0),

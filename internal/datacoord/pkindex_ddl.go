@@ -79,6 +79,10 @@ func (s *Server) checkPKIndexCreateRequest(coll *meta.CollectionInfo, req *index
 		return merr.WrapErrParameterInvalidMsg("%s index is not supported on the external collection %d",
 			common.KVIndexType, req.GetCollectionID())
 	}
+	if coll.ShardModulus > 0 {
+		return merr.WrapErrParameterInvalidMsg("%s index is not supported on collection %d after shard split",
+			common.KVIndexType, req.GetCollectionID())
+	}
 	return nil
 }
 
@@ -103,6 +107,14 @@ func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, coll *meta
 			return merr.WrapErrParameterInvalidMsg("%s index is not supported on a collection with TTL enabled",
 				common.KVIndexType)
 		}
+	}
+	activeSplit, err := s.meta.ActiveShardSplit(ctx, req.GetCollectionID())
+	if err != nil {
+		return err
+	}
+	if activeSplit != nil {
+		return merr.WrapErrParameterInvalidMsg("%s index is not supported on collection %d while shard split is active",
+			common.KVIndexType, req.GetCollectionID())
 	}
 	if err := s.checkPKIndexStreamingNodeVersions(ctx); err != nil {
 		return err

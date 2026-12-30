@@ -892,6 +892,8 @@ message VChannelSplitState {
     string source_vchannel = 2;
     repeated string target_vchannels = 3; // Local names in ordinal order.
     uint64 switch_time_tick = 4; // Source cutover TimeTick (T_switch) only.
+    common.MessageID prepare_last_confirmed_message_id = 5; // Source PrepareShardSplit LastConfirmedMessageID lower bound.
+    uint64 prepare_time_tick = 6; // Source PrepareShardSplit TimeTick.
 }
 
 // VChannelWriteHistory tells whether rows were ever written to a vchannel

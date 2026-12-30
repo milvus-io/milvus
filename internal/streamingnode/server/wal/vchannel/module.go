@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -254,6 +255,17 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	}
 	var seq, upper uint64
 	switch msg.MessageType() {
+	case message.MessageTypePrepareShardSplit:
+		control := splitstate.Immutable(msg)
+		if m.vchannelView == nil && msg.VChannel() != control.GetSourceVchannel() {
+			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
+		}
+		if m.vchannelView != nil {
+			m.vchannelView.observeSplit(msg, control)
+			if msg.VChannel() == control.GetSourceVchannel() {
+				m.flushAllSegmentsCreatedBefore(ctx, retained)
+			}
+		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
 	case message.MessageTypeRestoreSnapshot:
@@ -910,6 +922,9 @@ func (m *VChannelRecoveryModule) completeVChannelCleanup(checkpointTimeTick uint
 
 func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, physical uint64) bool {
 	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
+		return false
+	}
+	if view.HasSplitTarget() && m.vchannelView.RetainsSplitTargetSegments() {
 		return false
 	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion

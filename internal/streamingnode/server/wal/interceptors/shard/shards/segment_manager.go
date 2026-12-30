@@ -17,11 +17,12 @@ import (
 
 func newSegmentAllocManagerFromRecovery(pchannel types.PChannelInfo, state moduleapi.SegmentWritePathRecoveryState) *segmentAllocManager {
 	meta := &streamingpb.SegmentAssignmentMeta{
-		CollectionId: state.CollectionID,
-		PartitionId:  state.PartitionID,
-		SegmentId:    state.SegmentID,
-		Vchannel:     state.VChannel,
-		State:        streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+		CollectionId:        state.CollectionID,
+		PartitionId:         state.PartitionID,
+		SegmentId:           state.SegmentID,
+		Vchannel:            state.VChannel,
+		SplitTargetVchannel: state.SplitTargetVchannel,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
 	}
 	if state.Stat != nil {
 		meta.Stat = proto.Clone(state.Stat).(*streamingpb.SegmentAssignmentStat)
@@ -65,14 +66,15 @@ func newSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreat
 	header := msg.Header()
 	now := tsoutil.PhysicalTime(msg.TimeTick()).Unix()
 	return &streamingpb.SegmentAssignmentMeta{
-		CollectionId:       header.CollectionId,
-		PartitionId:        header.PartitionId,
-		SegmentId:          header.SegmentId,
-		Vchannel:           msg.VChannel(),
-		State:              streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
-		StorageVersion:     header.StorageVersion,
-		CheckpointTimeTick: msg.TimeTick(),
-		PersistedStorage:   &streamingpb.L1SegmentPersistedStorage{},
+		CollectionId:        header.CollectionId,
+		PartitionId:         header.PartitionId,
+		SegmentId:           header.SegmentId,
+		Vchannel:            msg.VChannel(),
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+		StorageVersion:      header.StorageVersion,
+		SplitTargetVchannel: message.SplitTargetOf(msg).GetVchannel(),
+		CheckpointTimeTick:  msg.TimeTick(),
+		PersistedStorage:    &streamingpb.L1SegmentPersistedStorage{},
 		Stat: &streamingpb.SegmentAssignmentStat{
 			MaxRows:               header.MaxRows,
 			MaxBinarySize:         header.MaxSegmentSize,
@@ -157,6 +159,11 @@ func (s *segmentAllocManager) GetSegmentID() int64 {
 // GetVChannel returns the vchannel of the segment assignment meta.
 func (s *segmentAllocManager) GetVChannel() string {
 	return s.inner.GetVchannel()
+}
+
+// GetSplitTargetVchannel returns the split target vchannel of the segment assignment meta.
+func (s *segmentAllocManager) GetSplitTargetVchannel() string {
+	return s.inner.GetSplitTargetVchannel()
 }
 
 // AckSem returns the ack sem.

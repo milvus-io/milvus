@@ -59,6 +59,11 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	if c.splitCoordinator != nil {
+		if err := c.splitCoordinator.CheckShardSplitOperation(ctx, coll.CollectionID, "RenameCollection"); err != nil {
+			return err
+		}
+	}
 
 	updateMask := &fieldmaskpb.FieldMask{
 		Paths: []string{},
@@ -90,7 +95,7 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 		WithBody(&message.AlterCollectionMessageBody{
 			Updates: updates,
 		}).
-		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err = broadcaster.Broadcast(ctx, msg)
 	return err
