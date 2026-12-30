@@ -97,7 +97,7 @@ func TestNewWALProducerCompression(t *testing.T) {
 		{"zstd", "default", pulsar.ZSTD, pulsar.Default},
 		{"zstd", "better", pulsar.ZSTD, pulsar.Better},
 		{"invalid", "better", pulsar.ZSTD, pulsar.Better},
-		{"zstd", "invalid", pulsar.ZSTD, pulsar.Faster},
+		{"zstd", "invalid", pulsar.ZSTD, pulsar.Default},
 	} {
 		t.Run(tc.codec+"/"+tc.level, func(t *testing.T) {
 			cfg := &paramtable.Get().PulsarCfg

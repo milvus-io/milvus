@@ -1641,9 +1641,9 @@ Restart proxies and streaming nodes after changing the compression type. A level
 	p.ProducerCompressionLevel = ParamItem{
 		Key:          "pulsar.producerCompressionLevel",
 		Version:      "3.0.9",
-		DefaultValue: "faster",
+		DefaultValue: "default",
 		Doc: `ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
-Omitted or invalid values use faster. Set default explicitly for level 5. Ignored for lz4 and none.`,
+Omitted or invalid values use default. Ignored for lz4 and none.`,
 		Export: true,
 	}
 	p.ProducerCompressionLevel.Init(base.mgr)
