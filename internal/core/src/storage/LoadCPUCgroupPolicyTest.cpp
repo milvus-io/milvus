@@ -215,6 +215,7 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     }
     if (std::string_view(mode) == "single-worker") {
         milvus::InitCpuNum(1);
+        SetHighPriorityThreadCoreCoefficient(1.0f);
         ASSERT_TRUE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
         ASSERT_EQ(GetQueryReadWorkerLimit(), 1);
         // Growing field loaders submit a MIDDLE callback that joins its
@@ -254,7 +255,7 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     milvus::InitCpuNum(1);
     EXPECT_GT(GetAsyncLoadThreadPoolSize(), 0);
     milvus::InitCpuNum(2);
-    HIGH_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
+    HIGH_PRIORITY_THREAD_CORE_COEFFICIENT.store(1.0f);
     LOW_PRIORITY_THREAD_CORE_COEFFICIENT.store(0.5f);
     for (auto priority : {HIGH, MIDDLE, LOW}) {
         auto& pool = ThreadPools::GetExecutor(priority);
@@ -380,21 +381,19 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
     const auto extra = GetAsyncLoadWorkerLimit() - GetAsyncLoadThreadPoolSize();
     const auto cpus = static_cast<size_t>(std::max(1, milvus::CPU_NUM));
     EXPECT_EQ(extra, cpus);
-    const auto readers = std::min<size_t>(cpus, 4);
-    EXPECT_EQ(GetQueryReadWorkerLimit(), readers);
-    // The scalar fallback has no live executor count. Two foreground readers
-    // can retain more slices than either one-worker background pool.
-    ASSERT_EQ(ThreadPools::GetExecutor(HIGH).numThreads(), 1);
+    // QSLOAD must match HIGH even when HIGH was created before activation.
+    auto check_workers = [](size_t readers) {
+        EXPECT_EQ(ThreadPools::GetExecutor(HIGH).numThreads(), readers);
+        EXPECT_EQ(GetQueryReadWorkerLimit(), readers);
+        EXPECT_EQ(ThreadPools::GetLoadExecutorWorkers(),
+                  2 * readers + ThreadPools::GetExecutor(LOW).numThreads());
+    };
+    check_workers(2);
     ASSERT_EQ(ThreadPools::GetExecutor(LOW).numThreads(), 1);
     EXPECT_EQ(EntryStreamMaxTransientBytes(4096, 1024), 2048);
-    auto check_workers = [readers] {
-        EXPECT_EQ(ThreadPools::GetLoadExecutorWorkers(),
-                  ThreadPools::GetExecutor(HIGH).numThreads() +
-                      ThreadPools::GetExecutor(LOW).numThreads() + readers);
-    };
-    check_workers();
     ThreadPools::ResizeThreadPool(HIGH, 2.0f);
-    check_workers();
+    check_workers(4);
+    EXPECT_EQ(EntryStreamMaxTransientBytes(4096, 1024), 4096);
     SetAsyncLoadThreadPoolSize(2);
     EXPECT_EQ(GetAsyncLoadWorkerLimit(), 2 + extra);
     auto high = ResolveLoadExecutor({}, LoadSchedulingPriority::High);
@@ -423,7 +422,7 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         auto first_released = release_one.get_future().share();
         bool first_done = false;
         auto released = release.get_future().share();
-        std::array<std::promise<void>, 2> started;
+        std::vector<std::promise<void>> started(GetQueryReadWorkerLimit());
         std::vector<folly::Future<folly::Unit>> blocked;
         blocked.reserve(started.size());
         auto unblock = folly::makeGuard([&] {
@@ -475,6 +474,8 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         EXPECT_EQ(std::move(older).get(), 1);
         EXPECT_EQ(std::move(newer).get(), 2);
     }
+    ThreadPools::ResizeThreadPool(HIGH, 1.0f);
+    check_workers(2);
     EXPECT_TRUE(folly::via(urgent.get(), worker_name)
                     .get()
                     .starts_with("SEGC_QALOAD_"));

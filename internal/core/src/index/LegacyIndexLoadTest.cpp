@@ -428,6 +428,7 @@ TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
             << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
     }
     milvus::InitCpuNum(2);
+    milvus::SetHighPriorityThreadCoreCoefficient(1.0f);
     storage::InitializeQueryLoadExecutors();
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_EQ(readers, 2);

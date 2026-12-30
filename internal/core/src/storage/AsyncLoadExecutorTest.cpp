@@ -53,6 +53,8 @@ namespace {
 void
 CheckQueryLoadRouting() {
     milvus::InitCpuNum(2);
+    SetHighPriorityThreadCoreCoefficient(10);
+    SetThreadPoolMaxThreadsSize(16);
     EXPECT_FALSE(QueryLoadExecutorsEnabled());
     EXPECT_EQ(RetrieveLoadPriority(), LoadSchedulingPriority::High);
     EXPECT_EQ(GetQueryReadWorkerLimit(), 0);
@@ -69,7 +71,34 @@ CheckQueryLoadRouting() {
     auto sync = GetQuerySyncExecutor();
     ASSERT_TRUE(InitQueryLoadExecutors());
     EXPECT_EQ(GetQuerySyncExecutor().get(), sync.get());
-    EXPECT_EQ(GetQueryReadWorkerLimit(), 2);
+    EXPECT_EQ(GetQueryReadWorkerLimit(), 16);
+    auto check_readers = [&](size_t expected) {
+        EXPECT_EQ(ThreadPools::GetExecutor(HIGH).numThreads(), expected);
+        EXPECT_EQ(GetQueryReadWorkerLimit(), expected);
+        EXPECT_EQ(GetQuerySyncExecutor().get(), sync.get());
+        EXPECT_EQ(ThreadPools::GetLoadExecutorWorkers(),
+                  2 * expected + ThreadPools::GetExecutor(LOW).numThreads());
+        size_t concurrency = 0;
+        auto bound =
+            BindLoadWorker(HIGH, RetrieveLoadPriority(), 1, &concurrency);
+        EXPECT_EQ(concurrency, expected);
+        EXPECT_TRUE(worker(std::move(bound)).starts_with("SEGC_QSLOAD_"));
+    };
+    // Resize before HIGH is first used, then exercise the cap and rounding.
+    ThreadPools::ResizeThreadPool(HIGH, 1.25f);
+    check_readers(3);
+    SetThreadPoolMaxThreadsSize(6);
+    ThreadPools::ResizeThreadPool(HIGH, 10);
+    check_readers(6);
+    ThreadPools::ResizeThreadPool(LOW, 0.5f);
+    (void)ThreadPools::GetExecutor(MIDDLE);
+    ThreadPools::ResizeThreadPool(MIDDLE, 1.0f);
+    check_readers(6);
+    SetThreadPoolMaxThreadsSize(0);
+    ThreadPools::ResizeThreadPool(HIGH, 4);
+    check_readers(8);
+    ThreadPools::ResizeThreadPool(HIGH, 0.5f);
+    check_readers(1);
     EXPECT_EQ(GetAsyncLoadWorkerLimit(), GetAsyncLoadThreadPoolSize() + 2);
     OpContext query;
     query.runtime_load_priority = RetrieveLoadPriority();

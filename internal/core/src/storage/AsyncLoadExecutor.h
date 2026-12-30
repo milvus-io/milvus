@@ -33,7 +33,7 @@ folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load);
 
-// Startup only. Publish both fixed pools together after construction.
+// Startup only. Publish both foreground pools together after construction.
 void
 InitializeQueryLoadExecutors();
 
@@ -56,6 +56,10 @@ GetQuerySyncExecutor();
 // Count query reads with synchronous workers, even in async V2 loads.
 size_t
 GetQueryReadWorkerLimit();
+
+// Only called for an active query pool under the storage resize lock.
+void
+ResizeQueryReadWorkers(size_t threads);
 
 // Coroutine workers only. Query reads are counted separately.
 [[nodiscard]] size_t
