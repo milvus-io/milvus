@@ -92,9 +92,7 @@ func TestSummaryMutationPKLimitPreservesTransaction(t *testing.T) {
 			txn := walTxn(t, updateForPartition("v1", 100, 7, 10, 1, 2), updateForPartition("v1", 110, 7, 10, 3))
 			observeTransform(t, m, txn)
 			observeTransform(t, m, walDelete(310))
-			require.Empty(t, *tasks, "PK limit alone must not trigger materialization")
-			m.RequestBacklogThrough(310)
-			require.Len(t, *tasks, 1)
+			require.Len(t, *tasks, 1, "PK limit triggers capacity materialization")
 			require.NoError(t, (*tasks)[0].Execute(t.Context()))
 			require.Len(t, *batches, 1)
 			first := (*batches)[0].Entries[0]
@@ -103,6 +101,8 @@ func TestSummaryMutationPKLimitPreservesTransaction(t *testing.T) {
 			if limit < 4 {
 				require.EqualValues(t, 300, m.MaterializedTimeTick())
 				require.Len(t, (*batches)[0].Entries, 1)
+				require.Len(t, *tasks, 1, "below-limit delete tail waits for backlog or flush")
+				m.RequestBacklogThrough(310)
 				require.Len(t, *tasks, 2)
 				require.NoError(t, (*tasks)[1].Execute(t.Context()))
 			} else {

@@ -181,7 +181,7 @@ func TestSummaryMaterializerPassesSchema(t *testing.T) {
 	})})
 	m.materializeUpperBound = 100
 	m.requestedThrough = 100
-	require.NoError(t, m.materialize(t.Context(), 100, false))
+	require.NoError(t, m.materialize(t.Context(), &materializeTask{materializer: m, target: 100}))
 	require.Equal(t, []uint64{100}, calls)
 	require.EqualValues(t, 100, m.MaterializedTimeTick())
 }
