@@ -761,7 +761,7 @@ func TestIndexTaskGetResource(t *testing.T) {
 	assert.Equal(t, want, NewStatsTask(ctx, cancel,
 		&workerpb.CreateStatsRequest{}, manager, nil, nil, nil, want).GetResource())
 	assert.Equal(t, want, NewAnalyzeTask(ctx, cancel,
-		&workerpb.AnalyzeRequest{}, manager, nil, nil, want).GetResource())
+		&workerpb.AnalyzeRequest{}, nil, manager, nil, nil, want).GetResource())
 
 	// A coordinator that predates the properties books nothing.
 	assert.True(t, NewIndexBuildTask(ctx, cancel,
@@ -769,7 +769,7 @@ func TestIndexTaskGetResource(t *testing.T) {
 	assert.True(t, NewStatsTask(ctx, cancel,
 		&workerpb.CreateStatsRequest{}, manager, nil, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
 	assert.True(t, NewAnalyzeTask(ctx, cancel,
-		&workerpb.AnalyzeRequest{}, manager, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
+		&workerpb.AnalyzeRequest{}, nil, manager, nil, nil, taskcommon.Resource{}).GetResource().IsZero())
 }
 
 func newTestTaskScheduler(ctx context.Context) *TaskScheduler {
