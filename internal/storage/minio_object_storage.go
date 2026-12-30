@@ -157,6 +157,22 @@ var errBulkRemoveUnsupported = errors.New("bulk remove unsupported")
 // error explicitly returned HTTP 501 Not Implemented or 405 Method Not Allowed.
 // Per-key errors and HTTP 500 responses carrying those codes must not trigger
 // whole-batch fallback.
+func mergePerKeyRemoveError(existing, incoming error) error {
+	if incoming == nil {
+		return existing
+	}
+	if errors.Is(incoming, merr.ErrIoKeyNotFound) {
+		if existing == nil {
+			return incoming
+		}
+		return existing
+	}
+	if existing == nil || errors.Is(existing, merr.ErrIoKeyNotFound) {
+		return incoming
+	}
+	return merr.Combine(existing, incoming)
+}
+
 func isBulkDeleteUnsupportedStatus(err error) bool {
 	if err == nil {
 		return false
@@ -287,9 +303,7 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 		mappedErr := objectstorage.ToMilvusIoError(result.ObjectName, result.Err)
 		for _, index := range indexes {
 			resolved[index] = true
-			if mappedErr != nil {
-				results[index].Err = merr.Combine(results[index].Err, mappedErr)
-			}
+			results[index].Err = mergePerKeyRemoveError(results[index].Err, mappedErr)
 		}
 	}
 

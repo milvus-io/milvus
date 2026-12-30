@@ -24,8 +24,12 @@ External (`v0`/`v1`) exact index files go before V3 directories so an index
 deletion failure retains the manifest that identifies the files to retry;
 segment-rooted (`v2`) paths strictly under the validated V3 segment prefix are
 still validated and snapshot-checked (recording their BuildIDs for Pass 2
-in-memory rechecks) without redundant exact-key pre-deletion. Existing path
-ownership and local-root validation are unchanged.
+in-memory rechecks) without redundant exact-key pre-deletion on S3/MinIO, GCS,
+and local storage. On Azure (`AzureObjectStorage`), where recursive prefix
+listing skips 0-byte blobs, segment-rooted `v2` `_index/` paths are retained in
+`exactFiles` and explicitly deleted before prefix removal so 0-byte index
+artifacts are not orphaned. Existing path ownership and local-root validation
+are unchanged.
 
 Catalog segment deletion has two phases. First remove the slash-terminated
 insert, delta, stats and BM25 binlog prefixes for segments that may hold legacy
@@ -70,10 +74,16 @@ endpoints that return non-conforming HTTP `200` bulk responses can dynamically
 disable bulk deletion via `dataCoord.gc.batchDelete.enableBulkRemove=false`
 without restarting DataCoord. Other backends (or when `enableBulkRemove` is
 false) use bounded individual deletes.
-`dataCoord.gc.batchDelete.maxDeleteKeysPerSec` (default `2000`, `0` unlimited)
-paces batch, fallback, and non-bulk remote delete key throughput. Each requested path has an
-outcome: NotFound is success; missing, unknown or failed results retain its
-later metadata. Prefix deletion lists each prefix separately with bounded
+`dataCoord.gc.batchDelete.maxDeleteKeysPerSec` (default `2000`, `0` unlimited;
+non-finite or negative values fall back to the default) paces batch, fallback,
+and non-bulk remote delete key throughput. For bulk POSTs, each slice size is
+atomically bounded to `min(remaining, 1000, burst)` and authorized in a single
+`WaitSlice` acquisition against the active limiter, so dynamic rate-limit
+reductions never issue a POST larger than the configured per-second burst. Each
+requested path has an outcome: exact-key NotFound is success (unless paired with
+a non-NotFound error for the same key), whereas remote prefix LIST NotFound/404
+failures and missing, unknown, or failed results fail closed and retain later
+metadata. Prefix deletion lists each prefix separately with bounded
 slowdown-aware concurrency and coalesces discovered object keys into bounded
 delete batches. It does not assume a server-side multi-prefix delete operation.
 Cancellation stops subsequent metadata stages; partial object deletion is retried.

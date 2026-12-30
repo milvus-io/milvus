@@ -114,11 +114,12 @@ type individualObjectStorageTarget struct {
 
 type prefixBatchObjectStorageTarget struct {
 	ObjectStorage
-	objects       map[string][]string
-	walkErrors    map[string]error
-	removeErrors  map[string]error
-	omitResults   map[string]struct{}
-	removeBatches [][]string
+	objects         map[string][]string
+	walkErrors      map[string]error
+	removeErrors    map[string]error
+	omitResults     map[string]struct{}
+	removeBatches   [][]string
+	onRemoveObjects func(batch []string)
 }
 
 func (s *individualObjectStorageTarget) RemoveObject(ctx context.Context, bucketName, objectName string) error {
@@ -152,7 +153,11 @@ func (s *prefixBatchObjectStorageTarget) RemoveObjects(
 	_ string,
 	objectNames []string,
 ) []RemoveResult {
-	s.removeBatches = append(s.removeBatches, append([]string(nil), objectNames...))
+	batch := append([]string(nil), objectNames...)
+	s.removeBatches = append(s.removeBatches, batch)
+	if s.onRemoveObjects != nil {
+		s.onRemoveObjects(batch)
+	}
 	results := make([]RemoveResult, 0, len(objectNames))
 	for _, objectName := range objectNames {
 		if _, omitted := s.omitResults[objectName]; omitted {
@@ -977,6 +982,80 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 		assert.NotContains(t, bulkBodies[0], "p/bad")
 		mu.Unlock()
 	})
+
+	mixedKeyCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "Deleted and AccessDenied for same key",
+			body: `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Error><Key>a</Key><Code>AccessDenied</Code><Message>access denied</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`,
+		},
+		{
+			name: "AccessDenied and Deleted for same key",
+			body: `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>AccessDenied</Code><Message>access denied</Message></Error><Deleted><Key>a</Key></Deleted><Deleted><Key>b</Key></Deleted></DeleteResult>`,
+		},
+		{
+			name: "NoSuchKey and AccessDenied for same key",
+			body: `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>NoSuchKey</Code><Message>not found</Message></Error><Error><Key>a</Key><Code>AccessDenied</Code><Message>access denied</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`,
+		},
+		{
+			name: "AccessDenied and NoSuchKey for same key",
+			body: `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>AccessDenied</Code><Message>access denied</Message></Error><Error><Key>a</Key><Code>NoSuchKey</Code><Message>not found</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`,
+		},
+	}
+
+	for _, tc := range mixedKeyCases {
+		t.Run("malformed DeleteResult with "+tc.name+" fails with AccessDenied", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, tc.body)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			assert.ErrorIs(t, results[0].Err, merr.ErrIoPermissionDenied)
+			assert.NotErrorIs(t, results[0].Err, merr.ErrIoKeyNotFound)
+			assert.NoError(t, results[1].Err)
+			assert.Zero(t, individualCalls.Load())
+		})
+	}
+
+	t.Run("mergePerKeyRemoveError never masks non-NotFound errors with NotFound", func(t *testing.T) {
+		notFound := merr.WrapErrIoKeyNotFound("a")
+		denied := merr.WrapErrIoPermissionDenied("a", errors.New("denied"))
+		ioFail := merr.WrapErrIoFailed("a", errors.New("io failed"))
+
+		// NotFound + AccessDenied in either order yields AccessDenied without ErrIoKeyNotFound.
+		err1 := mergePerKeyRemoveError(notFound, denied)
+		assert.ErrorIs(t, err1, merr.ErrIoPermissionDenied)
+		assert.NotErrorIs(t, err1, merr.ErrIoKeyNotFound)
+
+		err2 := mergePerKeyRemoveError(denied, notFound)
+		assert.ErrorIs(t, err2, merr.ErrIoPermissionDenied)
+		assert.NotErrorIs(t, err2, merr.ErrIoKeyNotFound)
+
+		// nil after error keeps error; NotFound after nil keeps NotFound.
+		assert.ErrorIs(t, mergePerKeyRemoveError(denied, nil), merr.ErrIoPermissionDenied)
+		assert.ErrorIs(t, mergePerKeyRemoveError(nil, notFound), merr.ErrIoKeyNotFound)
+
+		// Two non-NotFound errors are both preserved.
+		err3 := mergePerKeyRemoveError(denied, ioFail)
+		assert.ErrorIs(t, err3, merr.ErrIoPermissionDenied)
+		assert.ErrorIs(t, err3, merr.ErrIoFailed)
+		assert.NotErrorIs(t, err3, merr.ErrIoKeyNotFound)
+	})
 }
 
 func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
@@ -1053,13 +1132,191 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 			assert.Equal(t, defaultMaxDeleteKeysPerSec, currentDeleteKeysPerSec(), "rate=%s", bad)
 		}
 		limiter := NewGCDeleteRateLimiter()
-		l1, b1 := limiter.getLimiter(currentDeleteKeysPerSec())
-		l2, b2 := limiter.getLimiter(currentDeleteKeysPerSec())
-		assert.Same(t, l1, l2, "defaulted rate limit must not trigger repeated limiter rebuilds")
+		granted1, err := limiter.WaitSlice(context.Background(), 1, maxBulkRemoveKeys)
+		require.NoError(t, err)
+		assert.Equal(t, 1, granted1)
+		l1 := limiter.limiter
+		b1 := limiter.burst
+
+		granted2, err := limiter.WaitSlice(context.Background(), 1, maxBulkRemoveKeys)
+		require.NoError(t, err)
+		assert.Equal(t, 1, granted2)
+		assert.Same(t, l1, limiter.limiter, "defaulted rate limit must not trigger repeated limiter rebuilds")
 		assert.Equal(t, 2000, b1)
-		assert.Equal(t, b1, b2)
+		assert.Equal(t, b1, limiter.burst)
 		assert.Equal(t, 1, deleteRateBurst(0.25))
 		assert.Greater(t, deleteRateBurst(1e30), 0)
+
+		// Switching to unlimited clears the cached limiter and grants up to maxChunk.
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+		grantedUnlimited, err := limiter.WaitSlice(context.Background(), 1500, maxBulkRemoveKeys)
+		require.NoError(t, err)
+		assert.Equal(t, maxBulkRemoveKeys, grantedUnlimited)
+		assert.Nil(t, limiter.limiter)
+	})
+
+	t.Run("dynamic rate reduction 2000 to 10 between slices bounds subsequent POSTs", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "2000"))
+
+		var reduceOnce sync.Once
+		client := &prefixBatchObjectStorageTarget{
+			onRemoveObjects: func(_ []string) {
+				reduceOnce.Do(func() {
+					require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "10"))
+				})
+			},
+		}
+		mcm := &RemoteChunkManager{
+			client:        client,
+			bucketName:    "bucket",
+			deleteLimiter: NewGCDeleteRateLimiter(),
+		}
+
+		keys := make([]string, 1050)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("hot-reload-%d", i)
+		}
+		results := mcm.MultiRemoveWithResult(context.Background(), keys)
+		require.Len(t, results, len(keys))
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		gotSizes := make([]int, len(client.removeBatches))
+		for i, batch := range client.removeBatches {
+			gotSizes[i] = len(batch)
+		}
+		assert.Equal(t, []int{1000, 10, 10, 10, 10, 10}, gotSizes,
+			"after lowering rate from 2000 to 10, remaining 50 keys must never exceed 10 keys per POST")
+	})
+
+	t.Run("dynamic rate reduction 2000 to 10 right before first WaitSlice caps first POST", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "2000"))
+
+		limiter := NewGCDeleteRateLimiter()
+		// Prime the limiter at 2000 keys/s before the hot-reload happens.
+		granted, err := limiter.WaitSlice(context.Background(), 1, maxBulkRemoveKeys)
+		require.NoError(t, err)
+		assert.Equal(t, 1, granted)
+
+		var reduceOnce sync.Once
+		limiter.beforeWaitSlice = func() {
+			reduceOnce.Do(func() {
+				require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "10"))
+			})
+		}
+
+		client := &prefixBatchObjectStorageTarget{}
+		mcm := &RemoteChunkManager{
+			client:        client,
+			bucketName:    "bucket",
+			deleteLimiter: limiter,
+		}
+
+		keys := make([]string, 25)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("pre-slice-%d", i)
+		}
+		results := mcm.MultiRemoveWithResult(context.Background(), keys)
+		require.Len(t, results, len(keys))
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		gotSizes := make([]int, len(client.removeBatches))
+		for i, batch := range client.removeBatches {
+			gotSizes[i] = len(batch)
+		}
+		assert.Equal(t, []int{10, 10, 5}, gotSizes,
+			"WaitSlice must atomically bind every POST size to the active 10 keys/s burst")
+	})
+
+	t.Run("cancellation mid-drain after slice 1 fails every unsent key and records metrics", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "10"))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &prefixBatchObjectStorageTarget{
+			onRemoveObjects: func(_ []string) {
+				cancel()
+			},
+		}
+		mcm := &RemoteChunkManager{
+			client:        client,
+			bucketName:    "bucket",
+			deleteLimiter: NewGCDeleteRateLimiter(),
+		}
+
+		totalBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+		cancelBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+
+		keys := make([]string, 25)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("cancel-after-s1-%d", i)
+		}
+		results := mcm.MultiRemoveWithResult(ctx, keys)
+		require.Len(t, results, 25)
+		require.Len(t, client.removeBatches, 1)
+		assert.Len(t, client.removeBatches[0], 10)
+		for i := 0; i < 10; i++ {
+			assert.NoError(t, results[i].Err, "sent key %d must succeed", i)
+		}
+		for i := 10; i < 25; i++ {
+			assert.Equal(t, keys[i], results[i].Path)
+			assert.ErrorIs(t, results[i].Err, context.Canceled, "unsent key %d must fail with context.Canceled", i)
+		}
+
+		totalAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+		cancelAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+		assert.Equal(t, float64(25), totalAfter-totalBefore)
+		assert.Equal(t, float64(15), cancelAfter-cancelBefore)
+	})
+
+	t.Run("cancellation while waiting inside WaitSlice fails every unsent key", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "10"))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var sliceCount atomic.Int32
+		limiter := NewGCDeleteRateLimiter()
+		limiter.beforeWaitSlice = func() {
+			if sliceCount.Add(1) == 2 {
+				// Slice 1 consumed the full 10-token burst; cancel while slice 2 is
+				// blocked inside limiter.WaitN waiting for replenishment.
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					cancel()
+				}()
+			}
+		}
+
+		client := &prefixBatchObjectStorageTarget{}
+		mcm := &RemoteChunkManager{
+			client:        client,
+			bucketName:    "bucket",
+			deleteLimiter: limiter,
+		}
+
+		keys := make([]string, 25)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("cancel-in-wait-%d", i)
+		}
+		start := time.Now()
+		results := mcm.MultiRemoveWithResult(ctx, keys)
+		elapsed := time.Since(start)
+		require.Len(t, results, 25)
+		require.Len(t, client.removeBatches, 1)
+		assert.Less(t, elapsed, 700*time.Millisecond, "WaitSlice must abort promptly on cancel")
+		for i := 0; i < 10; i++ {
+			assert.NoError(t, results[i].Err)
+		}
+		for i := 10; i < 25; i++ {
+			assert.Equal(t, keys[i], results[i].Path)
+			assert.ErrorIs(t, results[i].Err, context.Canceled)
+		}
 	})
 
 	t.Run("rate limit handles batch larger than burst without error", func(t *testing.T) {

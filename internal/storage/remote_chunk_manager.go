@@ -93,12 +93,16 @@ func deleteRateBurst(limit float64) int {
 
 // GCDeleteRateLimiter enforces dataCoord.gc.batchDelete.maxDeleteKeysPerSec
 // across remote GC delete operations, resizing dynamically on config refresh
-// and chunking WaitN calls so n > burst never errors.
+// and binding each bulk POST slice size to a single token authorization.
 type GCDeleteRateLimiter struct {
 	mu      sync.Mutex
 	limiter *rate.Limiter
 	limit   float64
 	burst   int
+
+	// beforeWaitSlice is an optional test-only hook invoked right before
+	// WaitSlice reads the active rate-limit configuration.
+	beforeWaitSlice func()
 }
 
 // NewGCDeleteRateLimiter creates an independent GCDeleteRateLimiter instance.
@@ -106,16 +110,46 @@ func NewGCDeleteRateLimiter() *GCDeleteRateLimiter {
 	return &GCDeleteRateLimiter{}
 }
 
-func (l *GCDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int) {
+// WaitSlice atomically selects the next slice size for up to min(remaining, maxChunk)
+// keys against the active rate limit and blocks until a single WaitN authorization
+// for that exact slice completes.
+func (l *GCDeleteRateLimiter) WaitSlice(ctx context.Context, remaining, maxChunk int) (int, error) {
+	if l == nil {
+		l = &fallbackDeleteRateLimiter
+	}
+	if remaining <= 0 || maxChunk <= 0 {
+		return 0, nil
+	}
+	if l.beforeWaitSlice != nil {
+		l.beforeWaitSlice()
+	}
+
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	limit := currentDeleteKeysPerSec()
+	if limit <= 0 {
+		l.limiter = nil
+		l.limit = 0
+		l.burst = 0
+		l.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return min(remaining, maxChunk), nil
+	}
 	burst := deleteRateBurst(limit)
 	if l.limiter == nil || l.limit != limit || l.burst != burst {
 		l.limiter = rate.NewLimiter(rate.Limit(limit), burst)
 		l.limit = limit
 		l.burst = burst
 	}
-	return l.limiter, l.burst
+	limiter := l.limiter
+	granted := min(remaining, maxChunk, burst)
+	l.mu.Unlock()
+
+	if err := limiter.WaitN(ctx, granted); err != nil {
+		return 0, err
+	}
+	return granted, nil
 }
 
 // Wait blocks until n delete-key tokens are available or ctx is canceled.
@@ -128,16 +162,11 @@ func (l *GCDeleteRateLimiter) Wait(ctx context.Context, n int) error {
 	}
 	remaining := n
 	for remaining > 0 {
-		limit := currentDeleteKeysPerSec()
-		if limit <= 0 {
-			return ctx.Err()
-		}
-		limiter, burst := l.getLimiter(limit)
-		step := min(remaining, burst)
-		if err := limiter.WaitN(ctx, step); err != nil {
+		granted, err := l.WaitSlice(ctx, remaining, remaining)
+		if err != nil {
 			return err
 		}
-		remaining -= step
+		remaining -= granted
 	}
 	return nil
 }
@@ -448,18 +477,26 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 
 	results := make([]RemoveResult, 0, len(keys))
 	for start := 0; start < len(keys); {
-		sliceSize := min(len(keys)-start, maxBulkRemoveKeys)
-		if limit := currentDeleteKeysPerSec(); limit > 0 {
-			sliceSize = min(sliceSize, deleteRateBurst(limit))
-		}
-		chunk := keys[start : start+sliceSize]
-		if err := mcm.deleteLimiter.Wait(ctx, len(chunk)); err != nil {
+		granted, err := mcm.deleteLimiter.WaitSlice(ctx, len(keys)-start, maxBulkRemoveKeys)
+		if err != nil {
+			unsent := len(keys) - start
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Add(float64(unsent))
+			var canceled, failed int
 			for i := start; i < len(keys); i++ {
-				results = append(results, RemoveResult{Path: keys[i], Err: err})
+				mappedErr := objectstorage.ToMilvusIoError(keys[i], err)
+				results = append(results, RemoveResult{Path: keys[i], Err: mappedErr})
+				if errors.Is(mappedErr, context.Canceled) {
+					canceled++
+				} else {
+					failed++
+				}
 			}
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel).Add(float64(canceled))
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel).Add(float64(failed))
 			return results
 		}
-		start += len(chunk)
+		chunk := keys[start : start+granted]
+		start += granted
 
 		tr := timerecord.NewTimeRecorder("removeObjects")
 		chunkResults := bulkClient.RemoveObjects(ctx, mcm.bucketName, chunk)
