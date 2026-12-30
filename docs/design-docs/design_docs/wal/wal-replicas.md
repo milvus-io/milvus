@@ -91,7 +91,7 @@ The RW matches reports by active watch, ShardID and QueryViewVersion.
 command. A nonpositive value skips these waits.
 
 - Preparing waits for RO Ready reports after local preparation, then the RW reports Ready to Coord.
-- Up starts one deadline for both the Ready reports before committing Up and the Up reports after publication and local activation. The RW reports Up to Coord when current ROs acknowledge Up or the remaining budget expires. Healthy ROs can switch versions before Coord observes a same-schema change such as Truncate.
+- Up starts one deadline after local preparation and assignment publication complete, shared by the Ready reports before committing Up and the Up reports after publication and local activation. The RW reports Up to Coord when current ROs acknowledge Up or the remaining budget expires. Healthy ROs can switch versions before Coord observes a same-schema change such as Truncate. On warm promotion of a lagging RO whose newer view is not yet Up, keeping an existing Up view servable intentionally favors availability while views converge asynchronously (MVCC remains the hard visibility barrier).
 - Down drains local leases and references, then waits for RO Down or Dropped reports before deleting durable Up. On timeout the RW may proceed while an RO still drains. A query holding an RO plan longer than `replicaSyncTimeout` may need to retry if a remote QueryNode retires the view.
 
 `Publisher.WithReports` always captures a confirmed topology under its

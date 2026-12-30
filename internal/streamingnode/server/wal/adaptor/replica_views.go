@@ -25,6 +25,9 @@ func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 
 // Restore this channel's committed views and retire any uncommitted reader
 // preparations. Coord replays outstanding commands when ViewSync reconnects.
+// Warm promotion intentionally favors availability over fencing an already-Up
+// older view behind an unready newer view after a best-effort sync timeout;
+// MVCC remains the hard visibility barrier while views converge asynchronously.
 func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfShard) {
 	var commands []handler.ApplyView
 	known := make(map[qviews.QueryViewKey]bool, len(durable))
