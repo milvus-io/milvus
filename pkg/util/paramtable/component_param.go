@@ -477,8 +477,6 @@ type commonConfig struct {
 	BloomFilterApplyBatchSize ParamItem `refreshable:"true"`
 	PanicWhenPluginFail       ParamItem `refreshable:"false"`
 
-	UsePartitionKeyAsClusteringKey ParamItem `refreshable:"true"`
-	UseVectorAsClusteringKey       ParamItem `refreshable:"true"`
 	// Deprecated: superseded by dataCoord.clusterIndex.*; retained for legacy config compatibility.
 	EnableVectorClusteringKey ParamItem `refreshable:"true"`
 
@@ -1755,24 +1753,6 @@ The default matches the milvus-storage default.`,
 		Doc:          "panic or not when plugin fail to init",
 	}
 	p.PanicWhenPluginFail.Init(base.mgr)
-
-	p.UsePartitionKeyAsClusteringKey = ParamItem{
-		Key:          "common.usePartitionKeyAsClusteringKey",
-		Version:      "2.4.6",
-		Doc:          "if true, do clustering compaction and segment prune on partition key field",
-		DefaultValue: "false",
-		Export:       true,
-	}
-	p.UsePartitionKeyAsClusteringKey.Init(base.mgr)
-
-	p.UseVectorAsClusteringKey = ParamItem{
-		Key:          "common.useVectorAsClusteringKey",
-		Version:      "2.4.6",
-		Doc:          "if true, do clustering compaction and segment prune on vector field",
-		DefaultValue: "false",
-		Export:       true,
-	}
-	p.UseVectorAsClusteringKey.Init(base.mgr)
 
 	p.EnableVectorClusteringKey = ParamItem{
 		Key:          "common.enableVectorClusteringKey",
@@ -7127,8 +7107,6 @@ type dataCoordConfig struct {
 	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
 
 	// Cluster Index (dataCoord.clusterIndex.*)
-	ClusterIndexEnable                        ParamItem `refreshable:"true"`
-	ClusterIndexAutoEnable                    ParamItem `refreshable:"true"`
 	ClusterIndexInitDataSizeMultiplierLimit   ParamItem `refreshable:"true"`
 	ClusterIndexClusterTrainSizeLimit         ParamItem `refreshable:"true"`
 	ClusterIndexPreferSegmentSizeRatio        ParamItem `refreshable:"true"`
@@ -8280,24 +8258,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxClusterSize.Init(base.mgr)
-
-	p.ClusterIndexEnable = ParamItem{
-		Key:          "dataCoord.clusterIndex.enable",
-		Version:      "3.1.0",
-		DefaultValue: "false",
-		Doc:          "Enable Cluster Index background tasks (Init / Shuffle / Refresh).",
-		Export:       true,
-	}
-	p.ClusterIndexEnable.Init(base.mgr)
-
-	p.ClusterIndexAutoEnable = ParamItem{
-		Key:          "dataCoord.clusterIndex.autoEnable",
-		Version:      "3.1.0",
-		DefaultValue: "false",
-		Doc:          "Enable automatic Cluster Index background patrol and scheduling.",
-		Export:       true,
-	}
-	p.ClusterIndexAutoEnable.Init(base.mgr)
 
 	p.ClusterIndexInitDataSizeMultiplierLimit = ParamItem{
 		Key:          "dataCoord.clusterIndex.initDataSizeMultiplierLimit",

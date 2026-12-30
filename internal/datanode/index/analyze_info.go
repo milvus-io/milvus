@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -260,16 +259,6 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		MinClusterRatio: req.GetMinClusterSizeRatio(),
 		MaxClusterRatio: req.GetMaxClusterSizeRatio(),
 		MaxClusterSize:  req.GetMaxClusterSize(),
-	}
-
-	// Legacy ClusteringCompaction Analyze path (CandidateSnapshot == nil).
-	if req.GetCandidateSnapshot() == nil {
-		trainSize := int64(float64(hardware.GetFreeMemoryCount()) * req.GetMaxTrainSizeRatio())
-		if trainSize <= 0 {
-			trainSize = max(1, min(paramtable.Get().DataCoordCfg.ClusterIndexClusterTrainSizeLimit.GetAsInt64()*1024*1024, totalRows*req.GetDim()*4))
-		}
-		info.TrainSize = trainSize
-		return info
 	}
 
 	// Cluster Index V=1 single-CGO KmeansClustering initialization path.

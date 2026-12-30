@@ -42,10 +42,10 @@ func TestCompactionQueue(t *testing.T) {
 		Type:   datapb.CompactionType_Level0DeleteCompaction,
 	})
 
-	t3 := &ctask.ClusteringCompactionTask{}
+	t3 := &ctask.ClusterShuffleTask{}
 	t3.SetTask(&datapb.CompactionTask{
 		PlanID: 2,
-		Type:   datapb.CompactionType_ClusteringCompaction,
+		Type:   datapb.CompactionType_ClusterShuffleCompaction,
 	})
 
 	t.Run("default prioritizer", func(t *testing.T) {
@@ -89,7 +89,7 @@ func TestCompactionQueue(t *testing.T) {
 		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTaskProto().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_ClusterShuffleCompaction, task.GetTaskProto().GetType())
 	})
 
 	t.Run("mix first prioritizer", func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestCompactionQueue(t *testing.T) {
 		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_ClusterShuffleCompaction, task.GetTaskProto().GetType())
 	})
 
 	t.Run("update prioritizer", func(t *testing.T) {

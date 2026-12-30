@@ -128,3 +128,23 @@ func WithExtraIndexParams(idx Index, extra map[string]string) Index {
 		extra: extra,
 	}
 }
+
+type clusteringSpec struct {
+	ProjectionFields []string `json:"projection_fields"`
+}
+
+// WithClusteringProjectionFields attaches clustering projection fields metadata
+// (`{"projection_fields":[...]}`) under the "clustering" index extra parameter.
+//
+// Note: non-empty projection_fields is reserved for future clustering projection
+// pushdown and currently returns merr.ErrServiceUnimplemented from the server.
+func WithClusteringProjectionFields(idx Index, projectionFields ...string) Index {
+	fields := make([]string, len(projectionFields))
+	copy(fields, projectionFields)
+	bs, _ := json.Marshal(clusteringSpec{
+		ProjectionFields: fields,
+	})
+	return WithExtraIndexParams(idx, map[string]string{
+		ClusteringKey: string(bs),
+	})
+}

@@ -2675,10 +2675,6 @@ func TestComponentParam(t *testing.T) {
 
 	t.Run("clustering compaction config", func(t *testing.T) {
 		Params := &params.CommonCfg
-		params.Save("common.usePartitionKeyAsClusteringKey", "true")
-		assert.Equal(t, true, Params.UsePartitionKeyAsClusteringKey.GetAsBool())
-		params.Save("common.useVectorAsClusteringKey", "true")
-		assert.Equal(t, true, Params.UseVectorAsClusteringKey.GetAsBool())
 		params.Save("common.enableVectorClusteringKey", "true")
 		assert.Equal(t, true, Params.EnableVectorClusteringKey.GetAsBool())
 	})

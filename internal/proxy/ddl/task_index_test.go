@@ -3001,3 +3001,42 @@ func TestFieldIndexIDByFieldSkipsPKIndex(t *testing.T) {
 	}
 	assert.Equal(t, map[int64]int64{101: 20}, fieldIndexIDByField(infos))
 }
+
+func TestCreateIndexTaskRejectsClusteringExtraParam(t *testing.T) {
+	field := &schemapb.FieldSchema{
+		FieldID:    101,
+		Name:       "vec",
+		DataType:   schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		params []*commonpb.KeyValuePair
+	}{
+		{
+			name: "top_level_clustering",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: "clustering", Value: `{"projection_fields":["id","vec"]}`},
+			},
+		},
+		{
+			name: "nested_params_clustering",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.ParamsKey, Value: `{"clustering":{"projection_fields":["id","vec"]}}`},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cit := &CreateIndexTask{
+				fieldSchema: field,
+				req:         &milvuspb.CreateIndexRequest{ExtraParams: tc.params},
+			}
+			err := cit.parseIndexParams(context.Background())
+			require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+		})
+	}
+}

@@ -528,7 +528,9 @@ const (
 
 // Field properties key
 const (
-	FieldDescriptionKey = "field.description"
+	FieldDescriptionKey  = "field.description"
+	FieldIsClusteringKey = "field.is_clustering_key"
+	IsClusteringKey      = "is_clustering_key"
 )
 
 // local format type

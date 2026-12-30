@@ -2395,8 +2395,10 @@ class TestCollectionMaintenance(TestBase):
             # Flush after each insert
             c = Collection(name)
             c.flush()
-        # Compact collection
-        response = client.compact(name, is_clustering=True)
+        # Retired clustering compaction trigger is rejected; regular compact succeeds.
+        rejected = client.compact(name, is_clustering=True)
+        assert rejected["code"] != 0, rejected
+        response = client.compact(name)
         assert response["code"] == 0
         compaction_id = response.get("data", {}).get("compactionID")
         assert isinstance(compaction_id, int) and compaction_id > 0, response

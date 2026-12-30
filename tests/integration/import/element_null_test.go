@@ -611,7 +611,7 @@ func (s *importTestBase) enCompact(ctx context.Context, name string) {
 	describe, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(describe.GetStatus(), err))
 	resp, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
-		CollectionID: describe.GetCollectionID(), MajorCompaction: true,
+		CollectionID: describe.GetCollectionID(),
 	})
 	s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err))
 	s.Require().Eventually(func() bool {

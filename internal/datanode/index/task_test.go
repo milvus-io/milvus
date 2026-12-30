@@ -679,7 +679,17 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 		},
 		MetricType:  "L2",
 		NumClusters: 1,
-		Field:       &schemapb.FieldSchema{FieldID: suite.fieldID, DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "128"}}},
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope: &clusteringpb.ClusterScope{
+				CollectionId: suite.collectionID,
+				PartitionId:  suite.partitionID,
+				Channel:      "ch-1",
+				FieldId:      suite.fieldID,
+			},
+			Version: 1,
+			Path:    "files/cluster_snapshot/1000/1001/ch-1/102/1004/1-att0/snapshot",
+		},
+		Field: &schemapb.FieldSchema{FieldID: suite.fieldID, DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "128"}}},
 		SegmentStats: map[int64]*indexpb.SegmentStats{
 			4: {ID: 4, NumRows: 1, ManifestPath: "manifest"},
 		},
@@ -725,6 +735,25 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 			}
 		})
 	}
+
+	suite.Run("legacy_without_candidate_snapshot_rejected", func() {
+		legacyReq := &workerpb.AnalyzeRequest{
+			TaskID:       suite.taskID,
+			CollectionID: suite.collectionID,
+			PartitionID:  suite.partitionID,
+			FieldID:      suite.fieldID,
+			FieldType:    schemapb.DataType_FloatVector,
+		}
+		task := &analyzeTask{
+			ctx:    ctx,
+			cancel: cancel,
+			req:    legacyReq,
+			tr:     timerecord.NewTimeRecorder("test-legacy-analyze-rejected"),
+		}
+		err := task.Execute(ctx)
+		suite.Error(err)
+		suite.Contains(err.Error(), "no longer supported")
+	})
 }
 
 func TestAnalyzeTaskSuite(t *testing.T) {

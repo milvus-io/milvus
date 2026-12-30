@@ -46,10 +46,11 @@ type VectorClusteringCompactionSuite struct {
 
 func (s *VectorClusteringCompactionSuite) SetupSuite() {
 	s.WithMilvusConfig(paramtable.Get().PulsarCfg.MaxMessageSize.Key, strconv.Itoa(500*1024))
-	s.WithMilvusConfig(paramtable.Get().DataNodeCfg.ClusteringCompactionWorkerPoolSize.Key, strconv.Itoa(8))
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "false")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.Key, "1.0")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "1.0")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "true")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key, "1")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexRefreshPatrolInterval.Key, "0.5")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.Key, "1.0")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.TaskCheckInterval.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.TaskScheduleInterval.Key, "100")
 	s.WithMilvusConfig(paramtable.Get().CommonCfg.EnableVectorClusteringKey.Key, "true")
@@ -167,39 +168,40 @@ func (s *VectorClusteringCompactionSuite) TestVectorClusteringCompaction() {
 	s.Equal(commonpb.ErrorCode_Success, loadStatus.GetErrorCode())
 	s.WaitForLoad(ctx, collectionName)
 
-	// trigger clustering compaction
+	// Retired manual clustering compaction must be rejected as an input error.
 	compactReq := &milvuspb.ManualCompactionRequest{
 		CollectionID:    showCollectionsResp.CollectionIds[0],
 		MajorCompaction: true,
 	}
 	compactResp, err := c.MilvusClient.ManualCompaction(ctx, compactReq)
 	s.NoError(err)
-	s.Greater(compactResp.GetCompactionID(), int64(0), "compaction should be triggered, got zero compactionID")
-	mlog.Info(context.TODO(), "compaction triggered", mlog.Int64("compactionID", compactResp.GetCompactionID()))
+	s.ErrorIs(merr.Error(compactResp.GetStatus()), merr.ErrClusteringCompactionClusterNotSupport)
 
-	// wait for compaction to complete with timeout
-	compacted := func() bool {
-		resp, err := c.MilvusClient.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{
-			CompactionID: compactResp.GetCompactionID(),
+	// Wait for automatic ClusterStatsInit -> ClusterShuffleCompaction to produce clustered L2 segments with MCLV logs.
+	s.Require().Eventually(func() bool {
+		flushedResp, fErr := c.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{
+			CollectionID: showCollectionsResp.CollectionIds[0],
+			PartitionID:  -1,
 		})
-		if err != nil {
+		if fErr != nil || flushedResp.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(flushedResp.GetSegments()) == 0 {
 			return false
 		}
-		if resp.GetState() == commonpb.CompactionState_Completed {
-			return true
+		infoResp, iErr := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			SegmentIDs: flushedResp.GetSegments(),
+		})
+		if iErr != nil || infoResp.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(infoResp.GetInfos()) == 0 {
+			return false
 		}
-		mlog.Info(context.TODO(), "waiting for compaction", mlog.String("state", resp.GetState().String()))
-		return false
-	}
-	for !compacted() {
-		select {
-		case <-ctx.Done():
-			s.FailNow("compaction did not complete within timeout")
-		default:
-			time.Sleep(3 * time.Second)
+		var rows int64
+		for _, info := range infoResp.GetInfos() {
+			if info.GetClusterGroupId() <= 0 || info.GetClusterSnapshotVersion() <= 0 {
+				return false
+			}
+			rows += info.GetNumOfRows()
 		}
-	}
-	mlog.Info(context.TODO(), "compaction completed")
+		return rows == int64(rowNum)
+	}, 3*time.Minute, time.Second)
+	mlog.Info(context.TODO(), "vector cluster init + shuffle completed")
 
 	// verify: get segment info after compaction
 	desCollResp, err := c.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
@@ -221,33 +223,31 @@ func (s *VectorClusteringCompactionSuite) TestVectorClusteringCompaction() {
 	s.NoError(err)
 	s.Equal(commonpb.ErrorCode_Success, segsInfoResp.GetStatus().GetErrorCode())
 
-	// verify 1: total row count unchanged
+	// verify 1: total row count unchanged and all segments belong to published cluster groups
 	totalRows := int64(0)
 	segCountAfter := 0
-	hasPartitionStats := false
+	hasClusterOwnership := false
 	for _, segInfo := range segsInfoResp.GetInfos() {
 		totalRows += segInfo.GetNumOfRows()
 		if segInfo.GetState() == commonpb.SegmentState_Flushed {
 			segCountAfter++
 		}
-		if segInfo.GetPartitionStatsVersion() > 0 {
-			hasPartitionStats = true
+		if segInfo.GetClusterGroupId() > 0 && segInfo.GetClusterSnapshotVersion() > 0 {
+			hasClusterOwnership = true
 		}
-		mlog.Info(context.TODO(), "segment after compaction",
+		mlog.Info(context.TODO(), "segment after cluster shuffle",
 			mlog.Int64("id", segInfo.GetID()),
 			mlog.String("state", segInfo.GetState().String()),
 			mlog.String("level", segInfo.GetLevel().String()),
 			mlog.Int64("numOfRows", segInfo.GetNumOfRows()),
-			mlog.Int64("partitionStatsVersion", segInfo.GetPartitionStatsVersion()))
+			mlog.Int64("clusterGroupId", segInfo.GetClusterGroupId()),
+			mlog.Int64("clusterSnapshotVersion", segInfo.GetClusterSnapshotVersion()))
 	}
-	s.Equal(int64(rowNum), totalRows, "total row count should be unchanged after compaction")
-	mlog.Info(context.TODO(), "segments after compaction", mlog.Int("count", segCountAfter))
+	s.Equal(int64(rowNum), totalRows, "total row count should be unchanged after cluster shuffle")
+	mlog.Info(context.TODO(), "segments after cluster shuffle", mlog.Int("count", segCountAfter))
 
-	// verify 2: segment count changed (compaction merged segments)
-	s.NotEqual(segCountBefore, segCountAfter, "segment count should change after clustering compaction")
-
-	// verify 3: result segments have PartitionStatsVersion > 0 (proves clustering compaction ran)
-	s.True(hasPartitionStats, "at least one result segment should have PartitionStatsVersion > 0")
+	// verify 2: result segments carry ClusterGroupId > 0 and ClusterSnapshotVersion > 0
+	s.True(hasClusterOwnership, "result segments must carry ClusterGroupId > 0 and ClusterSnapshotVersion > 0")
 
 	// verify 4: search still works correctly
 	expr := fmt.Sprintf("%s > 0", integration.Int64Field)
@@ -300,6 +300,5 @@ func (s *VectorClusteringCompactionSuite) TestVectorClusteringCompaction() {
 }
 
 func TestVectorClusteringCompaction(t *testing.T) {
-	t.Skip("V2 vector clustering analyze cannot read column-group binlogs; pending owner fix")
 	suite.Run(t, new(VectorClusteringCompactionSuite))
 }

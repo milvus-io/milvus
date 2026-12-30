@@ -1105,8 +1105,6 @@ dataCoord:
       enable: false # Whether one scalar field may carry several indexes.
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   clusterIndex:
-    enable: false # Enable Cluster Index background tasks (Init / Shuffle / Refresh).
-    autoEnable: false # Enable automatic Cluster Index background patrol and scheduling.
     initDataSizeMultiplierLimit: 10 # Minimum sorted L1 data size (multiplier of max segment size) required at ClusterStatsInit admission.
     clusterTrainSizeLimit: 4096 # Maximum sampled training data size in MB for ClusterStatsInit (default 4096 MB); actual sample size is min(clusterTrainSizeLimit, raw * trainSampleRatio).
     preferSegmentSizeRatio: 0.9 # Preferred target segment size ratio relative to max segment size for initial cluster grouping.
@@ -1645,8 +1643,6 @@ common:
   bloomFilterType: BlockedBloomFilter # bloom filter type, support BasicBloomFilter and BlockedBloomFilter
   maxBloomFalsePositive: 0.001 # max false positive rate for bloom filter
   bloomFilterApplyBatchSize: 1000 # batch size when to apply pk to bloom filter
-  usePartitionKeyAsClusteringKey: false # if true, do clustering compaction and segment prune on partition key field
-  useVectorAsClusteringKey: false # if true, do clustering compaction and segment prune on vector field
   enableVectorClusteringKey: false # if true, enable vector clustering key and vector clustering compaction
   localRPCEnabled: false # enable local rpc for internal communication when mix or standalone mode.
   # Prefer IPv6 addresses when automatically selecting the local IP.

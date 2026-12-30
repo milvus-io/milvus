@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
@@ -20,6 +21,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestCompactionSegmentBinlogFieldsUsesChildFields(t *testing.T) {
@@ -310,7 +313,7 @@ func TestCompactionDeleteReadBuffer(t *testing.T) {
 	fix := buildBumpFixture(t, withTargetDroppedField(bumpFxTextField),
 		withDeletedPKs(map[any]uint64{int64(1): bumpFxTS(1) + 1}))
 	cm := fix.task.chunkManager
-	for _, name := range []string{"bump", "sort", "cluster", "mergeSplit", "mergeSort"} {
+	for _, name := range []string{"bump", "sort", "mergeSplit", "mergeSort"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -325,11 +328,6 @@ func TestCompactionDeleteReadBuffer(t *testing.T) {
 			case "sort":
 				plan.Type = datapb.CompactionType_SortCompaction
 				task = NewSortCompactionTask(ctx, cm, plan, params, keys)
-			case "cluster":
-				plan.Type = datapb.CompactionType_ClusteringCompaction
-				plan.ClusteringKeyField = bumpFxPKField
-				plan.MaxSegmentRows = plan.TotalRows
-				task = NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), plan, params)
 			case "mergeSplit", "mergeSort":
 				plan.Type = datapb.CompactionType_MixCompaction
 				params.UseMergeSort = name == "mergeSort"
@@ -370,5 +368,67 @@ func TestCompactionDeleteReadBuffer(t *testing.T) {
 				require.Equal(t, taskcost.NewBudget(plan.ReadBasisBytes).ReadBatchBytes(readers), size)
 			}
 		})
+	}
+}
+
+func genCollectionSchemaWithBM25() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name:        "schema",
+		Description: "schema",
+		Fields: []*schemapb.FieldSchema{
+			{
+				FieldID:  common.RowIDField,
+				Name:     "row_id",
+				DataType: schemapb.DataType_Int64,
+			},
+			{
+				FieldID:  common.TimeStampField,
+				Name:     "Timestamp",
+				DataType: schemapb.DataType_Int64,
+			},
+			{
+				FieldID:      100,
+				Name:         "pk",
+				DataType:     schemapb.DataType_Int64,
+				IsPrimaryKey: true,
+			},
+			{
+				FieldID:  101,
+				Name:     "text",
+				DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{
+						Key:   common.MaxLengthKey,
+						Value: "8",
+					},
+				},
+			},
+			{
+				FieldID:          102,
+				Name:             "sparse",
+				DataType:         schemapb.DataType_SparseFloatVector,
+				IsFunctionOutput: true,
+			},
+		},
+		Functions: []*schemapb.FunctionSchema{{
+			Name:             "BM25",
+			Id:               100,
+			Type:             schemapb.FunctionType_BM25,
+			InputFieldNames:  []string{"text"},
+			InputFieldIds:    []int64{101},
+			OutputFieldNames: []string{"sparse"},
+			OutputFieldIds:   []int64{102},
+		}},
+	}
+}
+
+func genRowWithBM25(magic int64) map[int64]interface{} {
+	ts := tsoutil.ComposeTSByTime(getMilvusBirthday())
+	return map[int64]interface{}{
+		common.RowIDField:     magic,
+		common.TimeStampField: int64(ts),
+		100:                   magic,
+		101:                   "varchar",
+		102:                   typeutil.CreateAndSortSparseFloatRow(map[uint32]float32{1: 1}),
 	}
 }

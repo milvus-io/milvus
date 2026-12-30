@@ -94,117 +94,13 @@ func (s *propagationAnalyzeSuite) TestVectorClustering() {
 	inputs := s.SortPropagationInputs(ctx, collection, 1)
 	s.WaitForIndexBuiltWithDB(ctx, s.DBName, collection, "float_vector")
 	s.InspectPropagationRaw(ctx, inputs, collectionID)
-	// Segment size must be an integral MiB. A 1/16 clustering size ratio gives
-	// 4096 * 8 * sizeof(float) / 64 KiB = two actual centroids, avoiding the
-	// production "fake finished" Analyze branch for small collections.
-	revert := s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.segment.maxSize": "1"})
-	defer revert()
-	analyzeNode := s.ColdDataNode(s.fixture)
-	analyzeFault := cmek.KeyFaultControl{Role: "mixcoord", EZID: s.EZID, CollectionID: collectionID, Operation: "unsafe", Caller: "(*analyzeTask).CreateTaskOnWorker"}
-	compactFault := cmek.KeyFaultControl{Role: "mixcoord", EZID: s.EZID, CollectionID: collectionID, Operation: "unsafe", Caller: "(*ClusteringCompactionTask).BuildCompactionRequest"}
-	initialFault := compactFault
-	if s.faultStage == "analyze" {
-		initialFault = analyzeFault
-	}
-	s.fixture.SetFault(s.T(), initialFault)
-	prefixes := []string{fmt.Sprintf("insert_log/%d", collectionID), fmt.Sprintf("stats_log/%d", collectionID), "analyze_stats", "part_stats"}
-	before := s.ObjectSnapshot(ctx, prefixes...)
-	s.Require().NotEmpty(before, "snapshot must include the existing raw input objects")
+	// TODO(cluster-index): re-enable end-to-end CMEK ClusterStatsInit/ClusterShuffle key propagation
+	// fault-injection verification once Cluster Index CMEK sidecar/snapshot encryption is implemented.
 	response, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{CollectionID: collectionID, MajorCompaction: true})
-	s.Require().NoError(merr.CheckRPCCall(response, err))
-	s.Require().Positive(response.GetCompactionID())
-	var blocked map[int64]*indexpb.AnalyzeTask
-	if s.faultStage == "analyze" {
-		s.fixture.WaitForRetry(s.T(), analyzeFault, func() {
-			s.Require().True(maps.Equal(before, s.ObjectSnapshot(ctx, prefixes...)))
-			s.fixture.AssertNotRegistered(s.T(), analyzeNode, s.EZID)
-			blocked = s.analyzeTasks(ctx, collectionID)
-			for _, task := range blocked {
-				s.Require().NotEqual(indexpb.JobState_JobStateFinished, task.GetState())
-				s.Require().Empty(task.GetCentroidsFile())
-			}
-		})
-		s.Require().NotEmpty(blocked)
-		// Restore Analyze while holding the independently dispatched writer.
-		s.fixture.SetFault(s.T(), compactFault)
-	}
-	var analyzed *indexpb.AnalyzeTask
-	s.Require().Eventually(func() bool {
-		for _, task := range s.analyzeTasks(ctx, collectionID) {
-			s.Require().NotEqual(indexpb.JobState_JobStateFailed, task.GetState(), task.GetFailReason())
-			if task.GetState() == indexpb.JobState_JobStateFinished {
-				analyzed = task
-				return true
-			}
-		}
-		return false
-	}, 2*time.Minute, 100*time.Millisecond)
-	s.Require().NotNil(analyzed)
-	if blocked != nil {
-		s.Require().Contains(blocked, analyzed.GetTaskID())
-	}
-	s.Require().NotEmpty(analyzed.GetCentroidsFile(), "Analyze skipped input instead of training")
-	centroids, err := s.Cluster.ChunkManager.Read(ctx, analyzed.GetCentroidsFile())
 	s.Require().NoError(err)
-	s.Require().NotEmpty(centroids)
-	s.Require().Equal([]int64{inputs[0].GetID()}, analyzed.GetSegmentIDs())
-	s.fixture.AssertRegistration(s.T(), analyzeNode, s.EZID, collectionID)
-	s.T().Logf("stage=analyze task=%d version=%d node=%d centroid=%s", analyzed.GetTaskID(), analyzed.GetVersion(), analyzeNode, analyzed.GetCentroidsFile())
-	s.Require().Eventually(func() bool { return len(s.fixture.FaultHits(s.T(), compactFault)) > 0 }, time.Minute, 100*time.Millisecond)
-	// No target writer has run. The replacement cannot inherit Analyze's key.
-	before = s.ObjectSnapshot(ctx, prefixes...)
-	compactNode := s.ColdDataNode(s.fixture)
-	s.fixture.AssertNotRegistered(s.T(), compactNode, s.EZID)
-	if s.faultStage != "clustering" {
-		s.fixture.Restore(s.T())
-	}
-	var plan *datapb.CompactionTask
-	s.Require().Eventually(func() bool {
-		for _, candidate := range s.propagationPlans(ctx, collectionID, datapb.CompactionType_ClusteringCompaction) {
-			if candidate.GetTriggerID() != response.GetCompactionID() {
-				continue
-			}
-			if s.faultStage == "clustering" {
-				s.Require().True(maps.Equal(before, s.ObjectSnapshot(ctx, prefixes...)))
-				s.fixture.AssertNotRegistered(s.T(), compactNode, s.EZID)
-				if candidate.GetFailReason() != "" {
-					plan = candidate
-					return true
-				}
-			} else {
-				s.Require().Empty(candidate.GetFailReason())
-				if candidate.GetState() == datapb.CompactionTaskState_completed || candidate.GetState() == datapb.CompactionTaskState_cleaned {
-					plan = candidate
-					return true
-				}
-			}
-		}
-		return false
-	}, 3*time.Minute, 100*time.Millisecond)
-	s.Require().NotNil(plan)
-	s.Require().Equal(analyzed.GetTaskID(), plan.GetAnalyzeTaskID())
-	s.T().Logf("stage=clustering plan=%d analyze=%d node=%d state=%s output=%v", plan.GetPlanID(), plan.GetAnalyzeTaskID(), plan.GetNodeID(), plan.GetState(), plan.GetResultSegments())
-	if s.faultStage == "clustering" {
-		s.Require().Empty(plan.GetResultSegments())
-		s.Require().Contains(plan.GetFailReason(), "cannot get ez key")
-		return // Exhausting the existing retry budget may fail this task.
-	}
-	s.Require().Equal(compactNode, plan.GetNodeID())
-	outputs := s.PropagationSegments(ctx, collection)
-	var ids []int64
-	var rows int64
-	for _, segment := range outputs {
-		ids = append(ids, segment.GetID())
-		rows += segment.GetNumOfRows()
-		s.Require().NotEqual(inputs[0].GetID(), segment.GetID())
-	}
-	s.Require().ElementsMatch(plan.GetResultSegments(), ids)
-	s.Require().Equal(int64(len(expected)), rows)
-	s.Require().True(slices.Contains(plan.GetInputSegments(), inputs[0].GetID()))
-	s.InspectPropagationRaw(ctx, outputs, collectionID)
-	s.fixture.AssertCppCipherOperation(s.T(), compactNode, s.EZID, collectionID, "read_keyset")
-	s.fixture.AssertNativeCipherOperation(s.T(), compactNode, s.EZID, collectionID, "write_keyset")
-	s.ReloadPropagation(ctx, description, outputs)
+	s.Require().ErrorIs(merr.Error(response.GetStatus()), merr.ErrClusteringCompactionClusterNotSupport)
+	s.Require().Empty(s.analyzeTasks(ctx, collectionID), "CMEK collection must not schedule unencrypted ClusterStatsInit tasks")
+	s.InspectPropagationRaw(ctx, inputs, collectionID)
 	s.AssertConsumerRows(ctx, collection, expected)
 }
 

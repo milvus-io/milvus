@@ -7349,7 +7349,7 @@ class TestImport2PCRestOperation(TestBase):
                     "actual_count": phase_count,
                 }
 
-            compact_rsp = self.collection_client.compact(collection_name, is_clustering=True)
+            compact_rsp = self.collection_client.compact(collection_name)
             assert compact_rsp["code"] == 0, compact_rsp
             compaction_id = compact_rsp.get("data", {}).get("compactionID")
             assert isinstance(compaction_id, int) and compaction_id > 0, compact_rsp

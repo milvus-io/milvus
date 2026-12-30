@@ -1383,6 +1383,20 @@ func (m *Meta) applySegmentChangesWithReclaimLocked(ctx context.Context, dataVie
 	for _, action := range final {
 		m.applySegmentChangeGroupActionMemoryLocked(action)
 	}
+	notifiedColls := make(map[int64]struct{})
+	for _, action := range final {
+		if entry, ok := action.Entry.(*model.SegmentChangeGroup); ok && action.Type == metastore.ActionUpdate && entry != nil && entry.State == model.SegmentChangeStateCommitted && entry.CollectionID > 0 {
+			notifiedColls[entry.CollectionID] = struct{}{}
+		}
+	}
+	for _, sc := range lockedDeltaScopes {
+		if sc.GetCollectionId() > 0 {
+			notifiedColls[sc.GetCollectionId()] = struct{}{}
+		}
+	}
+	for cid := range notifiedColls {
+		m.NotifyClusterMaintenance(cid)
+	}
 	return nil
 }
 

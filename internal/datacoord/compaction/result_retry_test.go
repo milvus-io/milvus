@@ -48,7 +48,6 @@ func TestCompactionUnavailableResult(t *testing.T) {
 		datapb.CompactionType_MixCompaction,
 		datapb.CompactionType_SortCompaction,
 		datapb.CompactionType_Level0DeleteCompaction,
-		datapb.CompactionType_ClusteringCompaction,
 		datapb.CompactionType_ClusterShuffleCompaction,
 		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
@@ -62,8 +61,6 @@ func TestCompactionUnavailableResult(t *testing.T) {
 				switch typ {
 				case datapb.CompactionType_Level0DeleteCompaction:
 					return ctask.NewL0CompactionTask(p, nil, mt, compactionTaskMeta)
-				case datapb.CompactionType_ClusteringCompaction:
-					return ctask.NewClusteringCompactionTask(p, nil, mt, compactionTaskMeta, nil, nil, nil, nil, nil, nil, nil)
 				case datapb.CompactionType_ClusterShuffleCompaction:
 					return ctask.NewClusterShuffleTask(p, nil, mt, compactionTaskMeta, nil, nil)
 				case datapb.CompactionType_BumpSchemaVersionCompaction:

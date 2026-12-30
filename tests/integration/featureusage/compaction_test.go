@@ -26,7 +26,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -159,21 +161,46 @@ func (s *Suite) TestClusteringCompactionAndSegmentPrune() {
 	s.Require().Equal(commonpb.ErrorCode_Success, index.GetErrorCode(), index.GetReason())
 	s.WaitForIndexBuilt(ctx, name, "vec")
 
+	// Retired manual MajorCompaction:true is rejected; automatic ClusterStatsInit -> ClusterShuffleCompaction
+	// handles clustering and records compaction=clustering.
 	compact, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
 		CollectionName:  name,
 		MajorCompaction: true,
 	})
 	s.Require().NoError(err)
-	s.Require().Equal(commonpb.ErrorCode_Success, compact.GetStatus().GetErrorCode(), compact.GetStatus().GetReason())
+	s.Require().ErrorIs(merr.Error(compact.GetStatus()), merr.ErrClusteringCompactionClusterNotSupport)
 	s.requireCounterEventually(ctx, typeutil.MixCoordRole, "compaction=clustering",
-		"a major compaction on a clustering key is a clustering compaction")
+		"automatic cluster shuffle on a clustering key records compaction=clustering")
+
+	desColl, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
+		CollectionName: name,
+	})
+	s.Require().NoError(err)
+	s.Require().Equal(commonpb.ErrorCode_Success, desColl.GetStatus().GetErrorCode(), desColl.GetStatus().GetReason())
 
 	s.Require().Eventually(func() bool {
-		state, err := s.Cluster.MilvusClient.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{
-			CompactionID: compact.GetCompactionID(),
+		flushed, fErr := s.Cluster.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{
+			CollectionID: desColl.GetCollectionID(),
+			PartitionID:  -1,
 		})
-		return err == nil && state.GetState() == commonpb.CompactionState_Completed
-	}, 300*time.Second, 2*time.Second, "clustering compaction should finish")
+		if fErr != nil || flushed.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(flushed.GetSegments()) < 2 {
+			return false
+		}
+		infos, iErr := s.Cluster.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			SegmentIDs: flushed.GetSegments(),
+		})
+		if iErr != nil || infos.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(infos.GetInfos()) < 2 {
+			return false
+		}
+		var totalRows int64
+		for _, seg := range infos.GetInfos() {
+			if seg.GetClusterGroupId() <= 0 || seg.GetClusterSnapshotVersion() <= 0 {
+				return false
+			}
+			totalRows += seg.GetNumOfRows()
+		}
+		return totalRows == 20*rows
+	}, 300*time.Second, time.Second, "cluster shuffle compaction should converge all segments into multiple scalar groups")
 
 	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: name})
 	s.Require().NoError(err)

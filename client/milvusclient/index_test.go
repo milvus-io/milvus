@@ -636,6 +636,17 @@ func (s *IndexSuite) TestDropIndexProperties() {
 	})
 }
 
+func (s *IndexSuite) TestCreateIndexClusteringProjectionUnimplemented() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idx := index.WithClusteringProjectionFields(index.NewHNSWIndex(entity.L2, 16, 64), "id", "vec")
+	task, err := s.client.CreateIndex(ctx, NewCreateIndexOption("coll", "vec", idx))
+	s.Nil(task)
+	s.Error(err)
+	s.ErrorIs(err, merr.ErrServiceUnimplemented)
+}
+
 func TestIndex(t *testing.T) {
 	suite.Run(t, new(IndexSuite))
 }

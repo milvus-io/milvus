@@ -58,7 +58,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		DatabaseForceDenyFlushDDLKey, DatabaseForceDenyCompactionDDLKey,
 
 		// field properties
-		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey,
+		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey, FieldIsClusteringKey, IsClusteringKey,
 
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,

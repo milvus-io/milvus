@@ -45,13 +45,19 @@ type L2SingleCompactionSuite struct {
 }
 
 func (s *L2SingleCompactionSuite) SetupSuite() {
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.MixCompactionTriggerInterval.Key, "10")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.MixCompactionTriggerInterval.Key, "2")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key, "1")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key, "0.001")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexRefreshPatrolInterval.Key, "0.5")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.Key, "0")
 	s.MiniClusterSuite.SetupSuite()
 }
 
 func (s *L2SingleCompactionSuite) TearDownSuite() {
 	paramtable.Get().Reset(paramtable.Get().DataCoordCfg.MixCompactionTriggerInterval.Key)
+	paramtable.Get().Reset(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key)
+	paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key)
+	paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ClusterIndexRefreshPatrolInterval.Key)
 	paramtable.Get().Reset(paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.Key)
 	s.MiniClusterSuite.TearDownSuite()
 }
@@ -109,7 +115,7 @@ func (s *L2SingleCompactionSuite) TestL2SingleCompaction() {
 		DbName:         dbName,
 		CollectionName: collectionName,
 		Schema:         marshaledSchema,
-		ShardsNum:      common.DefaultShardsNum,
+		ShardsNum:      1,
 	})
 	s.NoError(err)
 	if createCollectionStatus.GetErrorCode() != commonpb.ErrorCode_Success {
@@ -176,27 +182,21 @@ func (s *L2SingleCompactionSuite) TestL2SingleCompaction() {
 	s.WaitForLoad(ctx, collectionName)
 	mlog.Info(context.TODO(), "Finish load", mlog.FieldDbName(dbName), mlog.FieldCollectionName(collectionName))
 
-	compactReq := &milvuspb.ManualCompactionRequest{
-		CollectionID:    showCollectionsResp.CollectionIds[0],
-		MajorCompaction: true,
-	}
-	compactResp, err := c.MilvusClient.ManualCompaction(ctx, compactReq)
-	s.NoError(err)
-	mlog.Info(context.TODO(), "compact", mlog.Any("compactResp", compactResp))
-
-	compacted := func() bool {
-		resp, err := c.MilvusClient.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{
-			CompactionID: compactResp.GetCompactionID(),
-		})
-		if err != nil {
+	// Wait for automatic ClusterStatsInit -> ClusterShuffleCompaction to produce grouped L2 segment.
+	s.Require().Eventually(func() bool {
+		segments, sErr := c.ShowSegments(collectionName)
+		if sErr != nil {
 			return false
 		}
-		return resp.GetState() == commonpb.CompactionState_Completed
-	}
-	for !compacted() {
-		time.Sleep(3 * time.Second)
-	}
-	mlog.Info(context.TODO(), "compact done")
+		flushed := lo.Filter(segments, func(segment *datapb.SegmentInfo, _ int) bool {
+			return segment.GetState() == commonpb.SegmentState_Flushed
+		})
+		return len(flushed) == 1 &&
+			flushed[0].GetLevel() == datapb.SegmentLevel_L2 &&
+			flushed[0].GetClusterGroupId() > 0 &&
+			flushed[0].GetNumOfRows() == rowNum
+	}, 2*time.Minute, time.Second)
+	mlog.Info(context.TODO(), "cluster shuffle done")
 
 	// delete
 	deleteResult, err := c.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{
@@ -231,12 +231,13 @@ func (s *L2SingleCompactionSuite) TestL2SingleCompaction() {
 			return segment.GetState() == commonpb.SegmentState_Flushed
 		})
 		if len(flushed) == 1 &&
-			flushed[0].GetLevel() == datapb.SegmentLevel_L1 &&
+			(flushed[0].GetLevel() == datapb.SegmentLevel_L1 || flushed[0].GetLevel() == datapb.SegmentLevel_L2) &&
 			flushed[0].GetNumOfRows() == rowNum {
 			mlog.Info(context.TODO(), "l0 compaction done, wait for single compaction")
 		}
 		return len(flushed) == 1 &&
-			flushed[0].GetLevel() == datapb.SegmentLevel_L1 &&
+			flushed[0].GetLevel() == datapb.SegmentLevel_L2 &&
+			flushed[0].GetClusterGroupId() > 0 &&
 			flushed[0].GetNumOfRows() == rowNum-deleteCnt
 	}
 	for !showSegments() {

@@ -262,6 +262,9 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 	if !published {
 		return it.finishUnpublishedTask(it.meta.Ctx, result)
 	}
+	if result.GetState() == commonpb.IndexState_Finished {
+		it.meta.NotifyClusterMaintenance(it.CollectionID)
+	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
 }

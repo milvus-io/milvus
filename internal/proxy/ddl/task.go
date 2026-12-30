@@ -2537,6 +2537,7 @@ var allowedAlterProps = []string{
 	common.MmapEnabledKey,
 	common.MaxCapacityKey,
 	common.FieldDescriptionKey,
+	common.IsClusteringKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
 	common.MultiAnalyzerParamKey,
@@ -2579,9 +2580,12 @@ func IsKeyAllowDrop(key string) bool {
 
 func updateKey(key string) string {
 	var updatedKey string
-	if key == MmapEnabledKey {
+	switch key {
+	case MmapEnabledKey:
 		updatedKey = common.MmapEnabledKey
-	} else {
+	case common.FieldIsClusteringKey:
+		updatedKey = common.IsClusteringKey
+	default:
 		updatedKey = key
 	}
 	return updatedKey
@@ -2752,6 +2756,11 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			maxArrayCapacity := paramtable.Get().ProxyCfg.MaxArrayCapacity.GetAsInt64()
 			if maxCapacityPerRow > maxArrayCapacity || maxCapacityPerRow <= 0 {
 				return merr.WrapErrParameterInvalidMsg("the maximum capacity specified for a Array should be in (0, %d]", maxArrayCapacity)
+			}
+
+		case common.IsClusteringKey:
+			if _, err := schemautil.ValidateEnableClusteringKey(collSchema.CollectionSchema, t.FieldName, prop.Value); err != nil {
+				return err
 			}
 		}
 	}

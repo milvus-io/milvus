@@ -1193,7 +1193,7 @@ class TestMilvusClientSearchDecayRerank(TestMilvusClientV2Base):
         ]
         self.insert(client, collection_name, rows)
         # 3. compact
-        self.compact(client, collection_name, is_clustering=is_clustering)
+        self.compact(client, collection_name)
         # 4. search
         my_rerank_fn = Function(
             name="my_reranker",

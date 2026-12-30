@@ -6,14 +6,22 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
+	"github.com/milvus-io/milvus/internal/datacoord/clusterstats"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -43,7 +51,7 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 	require.Len(t, inspector.snapshot(), 1)
 	require.EqualValues(t, 1002, inspector.snapshot()[0].CollectionID)
 
-	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusterShuffleCompaction} {
 		// Already selected when truncate started.
 		require.ErrorIs(t, enqueueCompaction(t.Context(), inspector, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
 	}
@@ -73,7 +81,7 @@ func TestPendingTruncateSkipsPolicyViews(t *testing.T) {
 	views, _, err := l0.TriggerOneCollection(ctx, id)
 	require.NoError(t, err)
 	require.Empty(t, views)
-	views, _, err = policy.NewClusteringCompactionPolicy(m, nil, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
+	views, _, err = policy.NewClusterIndexPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, true)
 	require.NoError(t, err)
 	require.Empty(t, views)
 	views, _, err = policy.NewForceMergeCompactionPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, 1024)
@@ -159,7 +167,7 @@ func TestPendingSnapshotDefersCompaction(t *testing.T) {
 		require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(force)))
 	}
 	require.Empty(t, recorder.snapshot())
-	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusterShuffleCompaction} {
 		require.ErrorIs(t, enqueueCompaction(ctx, recorder, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
 	}
 	l0 := policy.NewL0CompactionPolicy(m, alloc)
@@ -169,7 +177,7 @@ func TestPendingSnapshotDefersCompaction(t *testing.T) {
 	views, _, err = policy.NewForceMergeCompactionPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, 1024)
 	require.NoError(t, err)
 	require.Empty(t, views)
-	views, _, err = policy.NewClusteringCompactionPolicy(m, nil, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
+	views, _, err = policy.NewClusterIndexPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, true)
 	require.NoError(t, err)
 	require.Empty(t, views)
 	single := policy.NewSingleCompactionPolicy(m, im, alloc, handler)
@@ -179,7 +187,7 @@ func TestPendingSnapshotDefersCompaction(t *testing.T) {
 	require.Empty(t, visible)
 	seg := m.SelectSegments(ctx, meta.WithCollection(id))[0]
 	require.Nil(t, single.TriggerSegmentSortCompaction(ctx, seg.GetID()))
-	_, err = (&Inspector{meta: m}).admitCompactionTask(&datapb.CompactionTask{
+	_, err = (&Inspector{meta: m}).admitCompactionTask(ctx, &datapb.CompactionTask{
 		CollectionID: id, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{seg.GetID()},
 	})
 	require.ErrorIs(t, err, merr.ErrCompactionPlanConflict)
@@ -217,4 +225,69 @@ func TestPendingSnapshotAllowsPrivateSort(t *testing.T) {
 	require.Nil(t, single.TriggerSegmentSortCompaction(ctx, visible.ID))
 	pending = false
 	require.NotNil(t, single.TriggerSegmentSortCompaction(ctx, visible.ID))
+}
+
+func TestTruncateBlocksClusterMaintenanceAndShuffleWithRealDataView(t *testing.T) {
+	ctx := context.Background()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	im := dm.IndexMeta
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mt.DataViewManager = dataview.NewManager(mt.Catalog, nil)
+	am, err := analyze.NewAnalyzeMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	handler := meta.NewMockHandlerWithMeta(mt)
+	sched := globaltask.NewMockGlobalScheduler(t)
+	enqueued := 0
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(globaltask.Task) {
+		enqueued++
+	}).Maybe()
+	ctrl := clusterstats.NewController(mt, im, alloc, am, sched, nil)
+
+	coll := &meta.CollectionInfo{
+		ID: 10,
+		Schema: &schemapb.CollectionSchema{
+			Name: "trunc_cluster_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			},
+		},
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+	}
+	mt.AddCollection(coll)
+	_, err = mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 101, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 20000,
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, LogSize: 12 * 1024 * meta.MB, MemorySize: 12 * 1024 * meta.MB}}}},
+	})))
+	_, err = mt.DataViewManager.RecomputeNow(ctx, 10, mt.LoadableProjection)
+	require.NoError(t, err)
+
+	// 1. Broadcast pending truncate blocks both ClusterStatsInit patrol and ClusterIndexPolicy.
+	pending := mockey.Mock(broadcast.HasPendingBroadcast).Return(true).Build()
+	defer pending.UnPatch()
+	ctrl.RunPatrolOnce(ctx)
+	require.Zero(t, enqueued, "pending truncate broadcast must block ClusterStatsInit")
+	views, _, err := policy.NewClusterIndexPolicy(mt, im, alloc, handler).TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, views)
+
+	// 2. CollectionOnTruncatingKey property also blocks Init and Shuffle policy scheduling.
+	pending.Return(false)
+	coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionOnTruncatingKey, Value: "1"}}
+	ctrl.RunPatrolOnce(ctx)
+	require.Zero(t, enqueued, "CollectionOnTruncatingKey property must block ClusterStatsInit")
+	views, _, err = policy.NewClusterIndexPolicy(mt, im, alloc, handler).TriggerOneCollection(ctx, 10, true)
+	require.NoError(t, err)
+	require.Empty(t, views)
+
+	// 3. Once truncate clears, ClusterStatsInit schedules normally on the mounted DataViewManager.
+	coll.Properties = nil
+	ctrl.RunPatrolOnce(ctx)
+	require.Equal(t, 1, enqueued)
 }

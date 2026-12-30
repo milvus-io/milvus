@@ -104,12 +104,17 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 
 	log.Info(ctx, "Begin to execute analyze task")
 
-	if at.req.GetCandidateSnapshot() != nil && (at.pluginContext != nil || len(at.req.GetPluginContext()) > 0 || (at.req.GetSchema() != nil && hookutil.ContainsCipherProperties(at.req.GetSchema().GetProperties(), nil))) {
+	if at.req.GetCandidateSnapshot() == nil {
+		return merr.WrapErrServiceInternalMsg("legacy clustering compaction analyze without candidate snapshot is no longer supported")
+	}
+	if at.pluginContext != nil ||
+		len(at.req.GetPluginContext()) > 0 ||
+		(at.req.GetSchema() != nil && hookutil.ContainsCipherProperties(at.req.GetSchema().GetProperties(), nil)) {
 		return merr.Wrap(merr.ErrServiceUnimplemented, "cluster index does not support CMEK-encrypted collections yet")
 	}
 
 	switch {
-	case at.req.GetCandidateSnapshot() == nil || clusterutil.IsVectorClusterDataType(at.req.GetFieldType()):
+	case clusterutil.IsVectorClusterDataType(at.req.GetFieldType()):
 		analyzeInfo := buildAnalyzeInfo(at.req)
 		var err error
 		at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
@@ -151,14 +156,7 @@ func (at *analyzeTask) PostExecute(ctx context.Context) error {
 
 	var centroidsFile string
 	published := at.publishedSnapshot
-	if at.req.GetCandidateSnapshot() == nil {
-		var err error
-		centroidsFile, _, _, _, err = at.analyze.GetResult(len(at.req.GetSegmentStats()))
-		if err != nil {
-			log.Error(ctx, "failed to get legacy analyze result", mlog.Err(err))
-			return err
-		}
-	} else if clusterutil.IsVectorClusterDataType(at.req.GetFieldType()) {
+	if clusterutil.IsVectorClusterDataType(at.req.GetFieldType()) {
 		if at.pluginContext != nil || len(at.req.GetPluginContext()) > 0 {
 			return merr.WrapErrParameterInvalidMsg("cluster index does not support CMEK-encrypted collections yet")
 		}

@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -108,24 +109,26 @@ func TestCompactionRejectsUnavailableWriterContext(t *testing.T) {
 		})
 	}
 
-	t.Run(datapb.CompactionType_ClusteringCompaction.String(), func(t *testing.T) {
+	t.Run(datapb.CompactionType_ClusterShuffleCompaction.String(), func(t *testing.T) {
 		cipher.key = nil
 		mt := NewDefaultMockCompactionMeta(t)
 		mt.EXPECT().CompactionStorageRoot().Return("/tmp").Maybe()
+		mt.EXPECT().GetSegmentInfos(mock.Anything).Return(nil).Maybe()
 		mt.EXPECT().GetHealthySegment(mock.Anything, int64(31)).Return(&meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{ID: 31, CollectionID: 23, Level: datapb.SegmentLevel_L1},
 		}).Maybe()
 		alloc := allocator.NewMockAllocator(t)
 		taskProto := &datapb.CompactionTask{
-			PlanID: 1, CollectionID: 23, Type: datapb.CompactionType_ClusteringCompaction,
+			PlanID: 1, CollectionID: 23, Type: datapb.CompactionType_ClusterShuffleCompaction,
 			State:              datapb.CompactionTaskState_pipelining,
 			InputSegments:      []int64{31},
 			ClusteringKeyField: &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64},
+			RouteSnapshot:      &clusteringpb.ClusterSnapshotRef{Version: 1, Path: "/tmp/snap"},
 			Schema: &schemapb.CollectionSchema{Properties: []*commonpb.KeyValuePair{
 				{Key: common.EncryptionEzIDKey, Value: "17"},
 			}},
 		}
-		task := NewClusteringCompactionTask(taskProto, alloc, mt, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
+		task := NewClusterShuffleTask(taskProto, alloc, mt, nil, nil, index.NewTestVersionManager())
 		plan, err := task.BuildCompactionRequest()
 		require.Nil(t, plan)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
