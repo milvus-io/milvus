@@ -47,6 +47,21 @@ const (
 	maxCipherChunkSize = SSTEnvelopeChunkSize + (3 << 20)
 )
 
+// EstimateSSTEnvelopeOverhead returns a conservative upper bound on the
+// PKSSTENC V1 header and per-chunk framing/AEAD overhead for a plaintext SST
+// of plainSize bytes, used by disk admission before encrypted upload.
+func EstimateSSTEnvelopeOverhead(plainSize int64) int64 {
+	if plainSize <= 0 {
+		return 4 << 10
+	}
+	const (
+		maxHeaderBytes      = 4 << 10
+		perChunkOverheadMax = 256
+	)
+	chunks := (plainSize + SSTEnvelopeChunkSize - 1) / SSTEnvelopeChunkSize
+	return maxHeaderBytes + chunks*perChunkOverheadMax
+}
+
 // Encryptor encrypts plaintext chunks using a single data encryption key (DEK).
 type Encryptor interface {
 	Encrypt(plainText []byte) ([]byte, error)

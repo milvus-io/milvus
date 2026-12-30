@@ -602,47 +602,42 @@ func TestTaskPluginContextPropagationAndFailClosed(t *testing.T) {
 		require.Empty(t, sent.GetPluginContext())
 	})
 
-	t.Run("provider error refuses dispatch keeps Init and does not allocate ids", func(t *testing.T) {
-		tk := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
+	t.Run("retryable key unavailability fails immediately releases slot and does not allocate ids", func(t *testing.T) {
+		var ended *Task
+		tbl := newTaskTable()
+		tk := newTestTask(t, &fakeCommitter{}, func(done *Task) {
+			ended = done
+			tbl.remove(done.taskID)
+		})
+		require.True(t, tbl.add(tk))
 		allocCalls := 0
-		alloc := &fakeAlloc{next: 1000}
-		tk.alloc = func(ctx context.Context, n int64) (int64, int64, error) {
+		tk.alloc = func(context.Context, int64) (int64, int64, error) {
 			allocCalls++
-			return alloc.AllocN(ctx, n)
+			return 1000, 1002, nil
 		}
-		unavailable := true
-		wantCtx := []*commonpb.KeyValuePair{{Key: "cipher.ezk", Value: "42:a2V5"}}
 		tk.pluginContextOf = func(context.Context, int64) (int64, []*commonpb.KeyValuePair, error) {
-			if unavailable {
-				return 0, nil, merr.WrapErrServiceUnavailableMsg("kms unavailable")
-			}
-			return 42, wantCtx, nil
+			return 0, nil, merr.WrapErrServiceUnavailableMsg("kms unavailable")
 		}
 		cluster := session.NewMockCluster(t) // no RPC expected while unavailable
 		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
-		require.Equal(t, taskcommon.Init, tk.GetTaskState())
+		require.Equal(t, taskcommon.Failed, tk.GetTaskState())
+		require.True(t, tk.isKeyUnavailable())
+		require.Same(t, tk, ended)
+		require.Zero(t, tbl.len(), "inspector slot must be released immediately on key unavailability")
 		require.Zero(t, allocCalls, "must not burn output IDs when encryption context fails")
 		begin, end := tk.outputRange()
 		require.Zero(t, begin)
 		require.Zero(t, end)
-
-		// Once KMS recovers, the next scheduling attempt dispatches cleanly.
-		unavailable = false
-		var sent *pkindexpb.CompactionRequest
-		cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-			func(_ int64, req *pkindexpb.CompactionRequest, _ int64, _ taskcommon.Resource) error {
-				sent = req
-				return nil
-			}).Once()
-		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
-		require.Equal(t, taskcommon.InProgress, tk.GetTaskState())
-		require.Equal(t, 1, allocCalls)
-		require.EqualValues(t, 42, sent.GetEzId())
-		require.Equal(t, wantCtx, sent.GetPluginContext())
 	})
 
-	t.Run("missing plugin context for positive ez_id refuses dispatch and keeps Init", func(t *testing.T) {
-		tk := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
+	t.Run("missing plugin context for positive ez_id fails immediately and releases slot", func(t *testing.T) {
+		var ended *Task
+		tbl := newTaskTable()
+		tk := newTestTask(t, &fakeCommitter{}, func(done *Task) {
+			ended = done
+			tbl.remove(done.taskID)
+		})
+		require.True(t, tbl.add(tk))
 		allocCalls := 0
 		tk.alloc = func(context.Context, int64) (int64, int64, error) {
 			allocCalls++
@@ -653,7 +648,10 @@ func TestTaskPluginContextPropagationAndFailClosed(t *testing.T) {
 		}
 		cluster := session.NewMockCluster(t) // no RPC expected
 		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
-		require.Equal(t, taskcommon.Init, tk.GetTaskState())
+		require.Equal(t, taskcommon.Failed, tk.GetTaskState())
+		require.True(t, tk.isKeyUnavailable())
+		require.Same(t, tk, ended)
+		require.Zero(t, tbl.len(), "inspector slot must be released immediately when plugin context is missing")
 		require.Zero(t, allocCalls)
 	})
 

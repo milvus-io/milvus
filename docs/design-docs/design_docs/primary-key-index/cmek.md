@@ -90,8 +90,14 @@ when the database had CMEK enabled.
   whose KMS key was revoked would block or fail WAL open for the entire
   pchannel, impacting every healthy database sharing that pchannel. Keeping
   manifests plaintext eliminates all KMS dependencies from WAL open and
-  confines key-revocation failures strictly to the affected database's own
-  background SST download task.
+  confines key-revocation failures for an **idle database** or **cold start**
+  to that database's own background SST download task. (Note: if a database's
+  key is revoked *after* new writes are appended to WAL and before handover
+  commits, its dirty index fails closed and holds back `LastAcked`, which
+  holds back the shared pchannel checkpoint—causing WAL retention to grow and
+  writes on that pchannel to eventually be backpressured or rejected until the
+  key is restored. This matches existing dirty L1 segment flush behavior for
+  CMEK and is required to preserve WAL durability.)
 - **Preserving pre-commit validation and future key-range compaction.** Keeping
   `SSTRef.min_key` and `SSTRef.max_key` in plaintext manifests allows
   DataCoord's `applyCompaction` (`checkRunEdit`) to keep verifying ascending,
@@ -300,39 +306,49 @@ error categories in `internal/pkindex/errors.go`:
 
 | Failure Source | Category | Runtime Behavior Across Roles |
 |---|---|---|
-| `GetEncryptor` / `GetDecryptor` error, nil cipher when `EzID > 0`, KMS throttling, `ErrKmsKeyInvalid`, missing local EZ | `pkindex.ErrUnavailable` | **StreamingNode handover:** exponential backoff retry; writes no plaintext and does not advance `LastAcked`.<br>**StreamingNode cold-start `installTask`:** returns `nodescheduler.ErrDelay`, retrying only that index without calling pchannel-wide `OnFatal`.<br>**DataCoord compaction dispatch:** refuses dispatch and leaves the task in `Init` (while non-retryable metadata errors such as `ErrCollectionNotFound` or `ErrParameterInvalid` fail the task permanently and release its `Inspector` slot).<br>**DataNode compaction execution:** fails as retriable (`ServiceUnavailable`) so coordinator retries later. |
+| `GetEncryptor` / `GetDecryptor` error, nil cipher when `EzID > 0`, KMS throttling, `ErrKmsKeyInvalid`, missing local EZ | `pkindex.ErrUnavailable` | **StreamingNode handover:** exponential backoff retry; writes no plaintext and does not advance `LastAcked`.<br>**StreamingNode cold-start `installTask`:** returns `nodescheduler.ErrDelay`, retrying only that index without calling pchannel-wide `OnFatal`.<br>**DataCoord compaction dispatch:** fails the task immediately on encryption-context error (matching `Mix`/`L0` compaction) to release its `Inspector` concurrency slot into a short cooldown (`keyUnavailableCooldown=20s`) so revoked databases cannot starve healthy databases cluster-wide (`ManifestDropped` also cancels queued `Init` tasks immediately; non-retryable metadata errors fail with `failureCooldown`).<br>**DataNode compaction execution:** fails as retriable (`ServiceUnavailable`) so coordinator retries later. |
 | Bad magic (encrypted table reading plaintext or plaintext table reading `"PKSSTENC"`), unsupported `Version`/`Flags`, `header.EzID != scope.EzID`, `Decrypt` authentication/tamper failure, truncated header/chunk, trailing garbage bytes, `totalPlain != PlainFileSize`, missing S3 object | `pkindex.ErrCorrupted` | **StreamingNode recovery / handover:** triggers `OnFatal` and marks vchannel for cold-start wipe (periodic manifest refresh logs best-effort warn).<br>**DataNode compaction:** fails as non-retriable (`DataIntegrity`), placing the vchannel into cooldown. |
 | Local file open/stat/read/write/sync/rename failure (including `.enc.tmp` and `.download-*`) | `pkindex.ErrIO` | Retried according to existing local I/O rules in handover and compaction. |
 | Remote object storage transport errors | Existing `pkindex.MarkRemote` rules | Transient errors map to `ErrUnavailable`; permanent store errors (`IoPermissionDenied`, `IoBucketNotFound`, `IoInvalidCredentials`, `IoEntityTooLarge`, etc.) retain their `merr` codes. |
 
 ### Fail-Closed Invariants
 
-1. **Cold-start KMS revocation isolation.** Every key-resolution, missing-plugin,
-   or KMS-revocation failure during `DownloadFile` MUST be marked
-   `pkindex.ErrUnavailable` and NEVER `pkindex.ErrCorrupted`. In
-   `installTask.Execute` (`internal/streamingnode/server/pkindex/recovery_install_task.go`),
-   `IsFatal` treats `ErrCorrupted` as fatal (calling pchannel-wide `OnFatal`),
-   whereas `ErrUnavailable` returns `nodescheduler.ErrDelay`. Keeping key
-   errors in `ErrUnavailable` guarantees that an idle database with a revoked
-   KMS key retries only its own install task while healthy databases on the
-   same pchannel finish recovery and advance `LastAcked` normally.
-2. **No silent plaintext fallback on DataCoord or DataNode.** For any
-   collection with `ezID > 0`, DataCoord MUST obtain a valid `plugin_context`
-   containing `cipher.ezk` before allocating output IDs or calling
-   `CreatePKIndexCompaction`. In `CreateTaskOnWorker`, transient key/KMS
-   unavailability (`ErrServiceUnavailable`, `pkindex.ErrUnavailable`,
-   retryable/canceled/timeout errors, or missing `plugin_context` for positive
-   `ezID`) refuses dispatch and keeps the task in `Init`, whereas non-retryable
+1. **Cold-start KMS revocation isolation (and dirty handover boundary).** Every
+   key-resolution, missing-plugin, or KMS-revocation failure during
+   `DownloadFile` MUST be marked `pkindex.ErrUnavailable` and NEVER
+   `pkindex.ErrCorrupted`. In `installTask.Execute`
+   (`internal/streamingnode/server/pkindex/recovery_install_task.go`), `IsFatal`
+   treats `ErrCorrupted` as fatal (calling pchannel-wide `OnFatal`), whereas
+   `ErrUnavailable` returns `nodescheduler.ErrDelay`. Keeping key errors in
+   `ErrUnavailable` guarantees that an **idle** database with a revoked KMS key
+   retries only its own install task while healthy databases on the same
+   pchannel finish WAL open and keep operating normally. Conversely, if a
+   database has **dirty unflushed writes** when its key is revoked, its
+   handover fails closed and holds back `LastAcked`, which holds back the
+   shared pchannel WAL checkpoint (WAL retention grows and pchannel writes may
+   eventually be backpressured or rejected until the key is restored—matching
+   existing CMEK dirty segment flush semantics).
+2. **No silent plaintext fallback and immediate slot release on DataCoord/DataNode.**
+   For any collection with `ezID > 0`, DataCoord MUST obtain a valid
+   `plugin_context` containing `cipher.ezk` before allocating output IDs or
+   calling `CreatePKIndexCompaction`. In `CreateTaskOnWorker`, matching
+   `Mix`/`L0` compaction, any encryption-context resolution failure fails the
+   task immediately so `onTerminal` releases its `Inspector` concurrency slot:
+   transient key/KMS unavailability or missing `plugin_context` for positive
+   `ezID` enters a short `keyUnavailableCooldown` (`20s`), while non-retryable
    metadata errors (`ErrCollectionNotFound`, `ErrParameterInvalid`,
-   `ErrServiceInternal`) and negative `ezID` fail the task permanently so
-   `onTerminal` releases its `Inspector` concurrency slot. On DataNode,
-   `CreateTask` for `taskcommon.PKIndexCompaction` rejects negative `ez_id`,
-   calls `hookutil.RegisterEZsFromPluginContext` when `plugin_context` is
-   non-empty, and rejects the RPC immediately on registration failure or when
-   `ez_id > 0` without a populated `cipher.ezk`. During execution, `task.run`
-   binds `pkindex.ScopeStore(store, pkindex.CipherScope{EzID: req.GetEzId(),
-   CollectionID: req.GetCollectionId()})`, refusing to read or write plaintext
-   whenever `EzId > 0`.
+   `ErrServiceInternal`) and negative `ezID` use `failureCooldown`;
+   `Inspector.ManifestDropped` also cancels queued `Init` tasks immediately on
+   index drop. On DataNode, `CreateTask` for `taskcommon.PKIndexCompaction`
+   rejects negative `ez_id`, calls `hookutil.RegisterEZsFromPluginContext` when
+   `plugin_context` is non-empty, and rejects the RPC immediately on
+   registration failure or when `ez_id > 0` without a populated `cipher.ezk`.
+   Disk admission (`Executor.reserveDiskLocked`) also reserves
+   `min(inputBytes, TargetFileSize)` plus envelope overhead when `ez_id > 0` to
+   account for the temporary `*.enc.tmp` upload file. During execution,
+   `task.run` binds `pkindex.ScopeStore(store, pkindex.CipherScope{EzID:
+   req.GetEzId(), CollectionID: req.GetCollectionId()})`, refusing to read or
+   write plaintext whenever `EzId > 0`.
 3. **Bidirectional downgrade and cross-tenant protection.** Downloading with
    `EzID == 0` rejects any object beginning with `"PKSSTENC"` (`ErrCorrupted`),
    preventing a misconfigured plaintext reader from consuming encrypted SSTs.
@@ -360,7 +376,7 @@ StreamingNode and DataNode wire `hookutil.GetCipher()` lazily through
 | **Proto** | `pkg/proto/pkindex.proto`, `pkg/proto/pkindexpb/pkindex.pb.go` | Add `plugin_context` (13) and `ez_id` (14) to `CompactionRequest`. |
 | **Core Cipher & Store** | `internal/pkindex/cipher.go`, `internal/pkindex/store.go`, `internal/pkindex/objstore/store.go` | Define narrow `Cipher`/`Encryptor`/`Decryptor`/`CipherScope`/`ScopedStore` types and `AdaptHookCipher`/`ScopeStore`/`EncryptSST`/`DecryptSST`; implement `PKSSTENC` V1 streaming upload/download, downgrade checks, and error classification in immutable `objstore.Store`. |
 | **StreamingNode** | `internal/streamingnode/server/pkindex/{open,recovery,index,handover}.go` | Wire lazy `defaultCipherProvider()` via `ScopedStore.WithCipherProvider` in `Open`; strictly parse `ezID` via `parseCollectionEzID` in `Recovery.openIndex` (covering both `VChannelMeta.CollectionInfo.Schemas` on recovery and `VChannelState.Schema` on live create, failing closed with `ParameterInvalid` on malformed/non-positive/duplicate entries); store `EzID` on `IndexSpec`/`Index`, bind `sstStore.remote` via `pkindex.ScopeStore`, and upload through `idx.sstStore.remote.UploadFile` in `Index.upload`. |
-| **DataCoord** | `internal/datacoord/pkindex/compaction/{task,inspector}.go`, `internal/datacoord/pkindex_service.go` | Inject `PluginContextProvider` callback wired to `(*Server).pkindexPluginContext` into `pkcompaction.New`; resolve `ez_id` and `plugin_context` (`cipher.ezk`) in `CreateTaskOnWorker` before output ID allocation; keep task in `Init` on transient key/KMS unavailability and fail permanently (releasing the `Inspector` slot) on non-retryable metadata errors (`ErrCollectionNotFound`, `ErrParameterInvalid`, `ErrServiceInternal`) or negative `ez_id`. |
+| **DataCoord** | `internal/datacoord/pkindex/compaction/{task,inspector,table}.go`, `internal/datacoord/pkindex_service.go` | Inject `PluginContextProvider` callback wired to `(*Server).pkindexPluginContext` into `pkcompaction.New`; resolve `ez_id` and `plugin_context` (`cipher.ezk`) in `CreateTaskOnWorker` before output ID allocation; fail immediately on any encryption-context error (releasing the `Inspector` slot into `keyUnavailableCooldown` for transient key unavailability or `failureCooldown` for non-retryable metadata errors/negative `ez_id`), and cancel queued `Init` tasks in `ManifestDropped`. |
 | **DataNode** | `internal/datanode/services.go`, `internal/datanode/pkindex.go`, `internal/datanode/pkindex/compaction/{store,executor,task}.go` | Validate `ez_id`, call `hookutil.RegisterEZsFromPluginContext`, and reject missing `cipher.ezk` for `ez_id > 0` in `CreateTask`; attach lazy `objstore.WithCipherProvider` in `initializePKIndexStore`; forward `pkindex.ScopedStore` through `timedStore`, reject `ez_id < 0` in `Executor.Create`, and bind `pkindex.ScopeStore` in `task.run`. |
 
 ## Out of Scope / Non-Goals
@@ -415,11 +431,12 @@ StreamingNode and DataNode wire `hookutil.GetCipher()` lazily through
 - **DataCoord & DataNode (`internal/datacoord/pkindex/compaction`,
   `internal/datanode/pkindex/compaction`):**
   - DataCoord populates `ez_id` and `plugin_context` for encrypted collections
-    and leaves them empty for plaintext collections; keeps task in `Init` on
-    transient key/KMS unavailability (`ErrServiceUnavailable` / missing
-    `plugin_context`) and transitions to `Failed` (releasing the `Inspector`
-    slot) on non-retryable metadata errors (`ErrCollectionNotFound`,
-    `ErrParameterInvalid`, `ErrServiceInternal`) or negative `ez_id`.
+    and leaves them empty for plaintext collections; fails immediately on any
+    encryption-context resolution error (releasing the `Inspector` slot into
+    `keyUnavailableCooldown` for transient key unavailability / missing
+    `plugin_context` and `failureCooldown` for `ErrCollectionNotFound`,
+    `ErrParameterInvalid`, `ErrServiceInternal`, or negative `ez_id`);
+    `ManifestDropped` cancels queued `Init` tasks immediately.
   - DataNode encrypted compaction roundtrip (encrypted inputs -> local merge ->
     encrypted outputs with valid `PKSSTENC` headers).
   - DataNode Fail-Closed behavior when `req.EzId > 0` and cipher is nil or EZ

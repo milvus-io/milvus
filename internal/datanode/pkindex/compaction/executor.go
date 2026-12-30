@@ -206,7 +206,7 @@ func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.
 		cancel()
 		return errors.Mark(errors.New("pkindex compaction executor is closed"), pkindex.ErrUnavailable)
 	}
-	diskBytes, err := e.reserveDiskLocked(inputBytes)
+	diskBytes, err := e.reserveDiskLocked(inputBytes, req.GetTargetFileSize(), req.GetEzId() > 0)
 	if err != nil {
 		e.mu.Unlock()
 		cancel()
@@ -277,12 +277,19 @@ func (e *Executor) prepareRoot() error {
 // fresh free-disk sample would count already-written task files twice.
 // The additional instantaneous check rejects a task that cannot fit right now;
 // neither check bounds other disk users or SST size-estimation errors.
-func (e *Executor) reserveDiskLocked(inputBytes int64) (uint64, error) {
+func (e *Executor) reserveDiskLocked(inputBytes, targetFileSize int64, encrypted bool) (uint64, error) {
 	free, err := e.freeDisk(e.cfg.LocalRoot)
 	if err != nil {
 		return 0, pkindex.MarkIO(err, "stat %s", e.cfg.LocalRoot)
 	}
 	need, margin := uint64(inputBytes)*2, uint64(e.cfg.DiskMargin)
+	if encrypted && inputBytes > 0 {
+		encPeak := inputBytes
+		if targetFileSize > 0 && targetFileSize < encPeak {
+			encPeak = targetFileSize
+		}
+		need += uint64(encPeak) + uint64(pkindex.EstimateSSTEnvelopeOverhead(encPeak))
+	}
 	if free < margin || need > free-margin {
 		return 0, errors.Mark(errors.Newf("free disk %d cannot fit %d compaction bytes plus margin %d", free, need, margin), pkindex.ErrUnavailable)
 	}

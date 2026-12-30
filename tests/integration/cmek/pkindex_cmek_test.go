@@ -167,19 +167,22 @@ func (s *pkindexCMEKSuite) TestEndToEndAtRestEncryptionAndCompaction() {
 	for _, sn := range s.Cluster.GetAllStreamingNodes() {
 		_ = sn.Stop()
 	}
-	s.Cluster.AddStreamingNode()
+	newSN := s.Cluster.AddStreamingNode()
+	newSNNodeID := newSN.GetNodeID()
 	s.waitUntilPKQueryable(ctx, target)
 
-	// Duplicate inserts spanning compacted SST keys and WAL-tail keys.
-	s.insertPKRows(ctx, target, pks[0:5], 9)
-	s.insertPKRows(ctx, target, pks[60:65], 9)
+	// Duplicate inserts spanning keys that exist ONLY in the compacted encrypted
+	// SST (pks[30:35] from Batch 1 and pks[70:75] from Batch 2, never rewritten
+	// after Flush 2) plus WAL-tail keys (pks[100:105]).
+	s.insertPKRows(ctx, target, pks[30:35], 9)
+	s.insertPKRows(ctx, target, pks[70:75], 9)
 	s.insertPKRows(ctx, target, pks[100:105], 9)
 	s.Require().Equal(int64(100), s.queryPKCount(ctx, target), "duplicate inserts after StreamingNode restart must not inflate count")
 	s.Require().Equal(
-		map[string]int64{pks[0]: 9, pks[4]: 9, pks[60]: 9, pks[64]: 9, pks[100]: 9, pks[104]: 9, pks[109]: 8},
-		s.queryPKTags(ctx, target, []string{pks[0], pks[4], pks[60], pks[64], pks[100], pks[104], pks[109]}),
+		map[string]int64{pks[30]: 9, pks[34]: 9, pks[70]: 9, pks[74]: 9, pks[100]: 9, pks[104]: 9, pks[109]: 8},
+		s.queryPKTags(ctx, target, []string{pks[30], pks[34], pks[70], pks[74], pks[100], pks[104], pks[109]}),
 	)
-	s.assertStreamingNodeDecrypted(target.ezID, target.collectionID)
+	s.assertStreamingNodeDecrypted(newSNNodeID, target.ezID, target.collectionID)
 }
 
 // TestPlaintextRegression verifies that a plaintext database with PKIndex works
@@ -616,10 +619,10 @@ func (s *pkindexCMEKSuite) assertDataNodePKIndexCipherOps(nodeID, ezID, collecti
 	s.Require().True(sawEncrypt, "cold DataNode %d did not encrypt output SSTs for EZ %d collection %d", nodeID, ezID, collectionID)
 }
 
-func (s *pkindexCMEKSuite) assertStreamingNodeDecrypted(ezID, collectionID int64) {
+func (s *pkindexCMEKSuite) assertStreamingNodeDecrypted(nodeID, ezID, collectionID int64) {
 	var sawDecrypt bool
 	for _, ev := range s.fixture.Observations(s.T(), "go") {
-		if ev.Role == "streamingnode" && ev.EZID == ezID && ev.CollectionID == collectionID &&
+		if ev.Role == "streamingnode" && ev.NodeID == nodeID && ev.EZID == ezID && ev.CollectionID == collectionID &&
 			ev.Operation == "decrypt" && ev.Outcome == "available" {
 			for _, frame := range ev.Stack {
 				if strings.Contains(frame, "internal/pkindex") {
@@ -629,7 +632,7 @@ func (s *pkindexCMEKSuite) assertStreamingNodeDecrypted(ezID, collectionID int64
 			}
 		}
 	}
-	s.Require().True(sawDecrypt, "restarted StreamingNode did not decrypt PKIndex SSTs for EZ %d collection %d", ezID, collectionID)
+	s.Require().True(sawDecrypt, "restarted StreamingNode %d did not decrypt PKIndex SSTs for EZ %d collection %d", nodeID, ezID, collectionID)
 }
 
 func (s *pkindexCMEKSuite) waitUntilPKQueryable(ctx context.Context, target pkindexTarget) {

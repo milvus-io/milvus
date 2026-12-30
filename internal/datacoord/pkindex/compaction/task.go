@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -95,6 +96,10 @@ type Task struct {
 	// commitBackoff is the wait that follows the next unavailable commit.
 	nextCommitAt  time.Time
 	commitBackoff time.Duration
+
+	keyUnavailable bool
+	dropped        atomic.Bool
+	terminalOnce   sync.Once
 }
 
 // newTask returns a task in Init with no node. See Task for the rules of
@@ -159,6 +164,10 @@ func (t *Task) logFields(fields ...mlog.Field) []mlog.Field {
 // retry never reuses an ID range: the node of an earlier attempt may still
 // write objects under the old IDs.
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	if t.dropped.Load() {
+		t.fail("manifest dropped")
+		return
+	}
 	n := outputIDCount(t.inputBytes, t.cfg.TargetFileSize)
 	if n > math.MaxUint32 {
 		t.fail(fmt.Sprintf("output ID reservation exceeds %d: input bytes %d, target file size %d", uint64(math.MaxUint32), t.inputBytes, t.cfg.TargetFileSize))
@@ -173,7 +182,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		ezID, pluginCtx, err = t.pluginContextOf(t.ctx, t.target.CollectionID)
 		if err != nil {
 			if !merr.IsMilvusError(err) || merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) || errors.Is(err, pkindex.ErrUnavailable) {
-				mlog.Warn(t.ctx, "pkindex compaction cannot resolve encryption context", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+				t.failKeyUnavailable(fmt.Sprintf("encryption context unavailable: %v", err))
 				return
 			}
 			t.fail(fmt.Sprintf("cannot resolve encryption context: %v", err))
@@ -184,7 +193,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 			return
 		}
 		if ezID > 0 && len(pluginCtx) == 0 {
-			mlog.Warn(t.ctx, "pkindex compaction missing plugin context for encrypted collection", t.logFields(mlog.FieldNodeID(nodeID), mlog.Int64("ezID", ezID))...)
+			t.failKeyUnavailable(fmt.Sprintf("missing plugin context for encrypted collection ezID %d", ezID))
 			return
 		}
 	}
@@ -205,6 +214,10 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		return
 	}
 	t.mu.Lock()
+	if t.state != taskcommon.Init {
+		t.mu.Unlock()
+		return
+	}
 	t.state, t.nodeID, t.idBegin, t.idEnd = taskcommon.InProgress, nodeID, begin, end
 	t.nextCommitAt, t.commitBackoff = time.Time{}, 0
 	t.mu.Unlock()
@@ -356,6 +369,37 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	}
 }
 
+func (t *Task) isKeyUnavailable() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.keyUnavailable
+}
+
+func (t *Task) failKeyUnavailable(reason string) {
+	t.mu.Lock()
+	t.state, t.reason, t.keyUnavailable = taskcommon.Failed, reason, true
+	t.mu.Unlock()
+	mlog.Warn(t.ctx, "pkindex compaction failed due to unavailable encryption context", t.logFields(mlog.String("reason", reason))...)
+	t.end()
+}
+
+// cancelDropped marks the task dropped after its manifest is removed. If the
+// task is still in Init (never dispatched or waiting for retry), it transitions
+// to Failed immediately so its Inspector concurrency slot is released without
+// blocking on the scheduler lock.
+func (t *Task) cancelDropped(reason string) {
+	t.dropped.Store(true)
+	t.mu.Lock()
+	if t.state != taskcommon.Init {
+		t.mu.Unlock()
+		return
+	}
+	t.state, t.reason = taskcommon.Failed, reason
+	t.mu.Unlock()
+	mlog.Info(t.ctx, "pkindex compaction canceled after manifest drop", t.logFields(mlog.String("reason", reason))...)
+	t.end()
+}
+
 func (t *Task) fail(reason string) {
 	t.mu.Lock()
 	t.state, t.reason = taskcommon.Failed, reason
@@ -365,7 +409,9 @@ func (t *Task) fail(reason string) {
 }
 
 func (t *Task) end() {
-	if t.onTerminal != nil {
-		t.onTerminal(t)
-	}
+	t.terminalOnce.Do(func() {
+		if t.onTerminal != nil {
+			t.onTerminal(t)
+		}
+	})
 }

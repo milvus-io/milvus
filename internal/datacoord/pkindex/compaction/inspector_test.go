@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -609,4 +610,80 @@ func TestInspectorManifestDropped(t *testing.T) {
 	insp.onTerminal(droppedTask)
 	require.NotContains(t, insp.dirty, target)
 	require.NotContains(t, insp.cooldown, target)
+}
+
+func TestInspectorManifestDroppedCancelsQueuedInitTask(t *testing.T) {
+	paramtable.Init()
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
+	cfg := testConfig()
+	sched := task.NewMockGlobalScheduler(t)
+	var planned *Task
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
+
+	insp := newTestInspector(t, cfg, &fakeCommitter{current: fourL0()}, sched)
+	insp.ManifestChanged(context.Background(), fourL0())
+	insp.inspect(time.Now())
+	require.NotNil(t, planned)
+	require.Equal(t, 1, insp.table.len())
+	require.Equal(t, taskcommon.Init, planned.GetTaskState())
+
+	// Dropping the manifest while the task is still in Init must transition the
+	// task to Failed immediately and free its MaxConcurrent table slot.
+	insp.ManifestDropped(context.Background(), target)
+	require.Equal(t, taskcommon.Failed, planned.GetTaskState())
+	require.Zero(t, insp.table.len())
+	require.NotContains(t, insp.dirty, target)
+	require.NotContains(t, insp.cooldown, target)
+}
+
+func TestInspectorKeyUnavailableReleasesSlotForHealthyDB(t *testing.T) {
+	paramtable.Init()
+	cfg := testConfig()
+	cfg.MaxConcurrent = 1
+	revokedManifest := fourL0() // collection 1, vchannel "v"
+	healthyManifest := &pkindexpb.Manifest{
+		CollectionId: 2, IndexId: 3, Vchannel: "v-healthy", Version: 4, SstBasePath: "sst/2/3/v-healthy",
+		Ssts: []*pkindexpb.SSTRef{ref(1, 0, 100), ref(2, 0, 100), ref(3, 0, 100), ref(4, 0, 100)},
+	}
+	committer := &fakeCommitter{
+		byTarget: map[manifest.Target]*pkindexpb.Manifest{
+			{CollectionID: 1, IndexID: 2, VChannel: "v"}:         revokedManifest,
+			{CollectionID: 2, IndexID: 3, VChannel: "v-healthy"}: healthyManifest,
+		},
+	}
+	sched := task.NewMockGlobalScheduler(t)
+	var enqueued []*Task
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { enqueued = append(enqueued, tk.(*Task)) }).Times(2)
+
+	provider := func(_ context.Context, collectionID int64) (int64, []*commonpb.KeyValuePair, error) {
+		if collectionID == 1 {
+			return 0, nil, errors.New("kms key revoked")
+		}
+		return 0, nil, nil
+	}
+	insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched, provider)
+	now := time.Now()
+	insp.ManifestChanged(context.Background(), revokedManifest)
+	insp.inspect(now)
+	require.Len(t, enqueued, 1)
+	require.Equal(t, 1, insp.table.len())
+
+	// Queue healthy DB while the single MaxConcurrent slot is held by the revoked DB.
+	insp.ManifestChanged(context.Background(), healthyManifest)
+	insp.inspect(now.Add(time.Second))
+	require.Len(t, enqueued, 1, "healthy DB waits while slot is held")
+
+	// On the first failed dispatch attempt, the revoked task fails immediately
+	// with keyUnavailableCooldown and releases the slot so healthy DB runs.
+	cluster := session.NewMockCluster(t)
+	enqueued[0].CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+	require.Equal(t, taskcommon.Failed, enqueued[0].GetTaskState())
+	require.Zero(t, insp.table.len())
+	cd, ok := insp.cooldown[manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}]
+	require.True(t, ok)
+	require.Less(t, time.Until(cd), failureCooldown/2, "key-unavailable failure must use short cooldown")
+
+	insp.inspect(now.Add(2 * time.Second))
+	require.Len(t, enqueued, 2, "healthy DB must be scheduled once revoked task releases slot")
+	require.EqualValues(t, 2, enqueued[1].target.CollectionID)
 }

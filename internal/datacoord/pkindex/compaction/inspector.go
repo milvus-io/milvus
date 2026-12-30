@@ -32,9 +32,10 @@ import (
 )
 
 const (
-	inspectInterval       = 10 * time.Second
-	failureCooldown       = 600 * time.Second
-	manifestLookupTimeout = 10 * time.Second
+	inspectInterval        = 10 * time.Second
+	failureCooldown        = 600 * time.Second
+	keyUnavailableCooldown = 20 * time.Second
+	manifestLookupTimeout  = 10 * time.Second
 )
 
 // Inspector plans compactions. It keeps a summary of every manifest it was
@@ -110,13 +111,18 @@ func (i *Inspector) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
 }
 
 // ManifestDropped removes the summary, dirty mark and cooldown of a dropped
-// index on a vchannel (see manifest.Observer).
+// index on a vchannel, and cancels any Init task still holding a slot in the
+// table (see manifest.Observer).
 func (i *Inspector) ManifestDropped(_ context.Context, target manifest.Target) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	delete(i.summaries, target)
 	delete(i.dirty, target)
 	delete(i.cooldown, target)
+	t := i.table.get(target)
+	i.mu.Unlock()
+	if t != nil {
+		t.cancelDropped("manifest dropped")
+	}
 }
 
 func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
@@ -311,7 +317,11 @@ func (i *Inspector) onTerminal(t *Task) {
 	i.table.remove(t.taskID)
 	if i.summaries[t.target] != nil {
 		if state == taskcommon.Failed {
-			i.cooldown[t.target] = time.Now().Add(failureCooldown)
+			cooldown := failureCooldown
+			if t.isKeyUnavailable() {
+				cooldown = keyUnavailableCooldown
+			}
+			i.cooldown[t.target] = time.Now().Add(cooldown)
 		}
 		i.dirty[t.target] = struct{}{}
 	}

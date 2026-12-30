@@ -403,3 +403,65 @@ func TestExecutorEncryptedFailClosed(t *testing.T) {
 		require.ErrorIs(t, err, errInvalidRequest)
 	})
 }
+
+func TestExecutorEncryptedDiskAdmissionBoundary(t *testing.T) {
+	const (
+		inputBytes     int64 = 64 << 20 // 64 MiB
+		targetFileSize int64 = 32 << 20 // 32 MiB
+		diskMargin     int64 = 16 << 20 // 16 MiB
+	)
+	plainNeed := uint64(inputBytes) * 2
+	encPeak := targetFileSize // min(inputBytes, targetFileSize)
+	encExtra := uint64(encPeak) + uint64(pkindex.EstimateSSTEnvelopeOverhead(encPeak))
+	encNeed := plainNeed + encExtra
+
+	newExecWithFree := func(t *testing.T, free uint64) *Executor {
+		t.Helper()
+		root := t.TempDir()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		store := objstore.New(cm, objstore.WithCipher(newTestCMEKState(42)))
+		cfg := Config{
+			LocalRoot:       filepath.Join(t.TempDir(), "pkindex_compaction"),
+			TerminalTaskTTL: time.Hour,
+			TaskSlot:        4,
+			Parallelism:     1,
+			DiskMargin:      diskMargin,
+		}
+		exec, err := New(context.Background(), cfg, fixedStore(store))
+		require.NoError(t, err)
+		exec.freeDisk = func(string) (uint64, error) { return free, nil }
+		t.Cleanup(exec.Close)
+		return exec
+	}
+
+	makeReq := func(taskID, ezID int64) *pkindexpb.CompactionRequest {
+		return &pkindexpb.CompactionRequest{
+			TaskId: taskID, CollectionId: 1001, Vchannel: "v", SstBasePath: "sst",
+			Inputs:         []*pkindexpb.SSTRef{{Id: 1, Size: inputBytes}},
+			SortedRunId:    2,
+			OutputIdBegin:  10,
+			OutputIdEnd:    20,
+			TargetFileSize: targetFileSize,
+			EzId:           ezID,
+		}
+	}
+
+	// Free space just enough for plaintext (2*inputBytes + margin), NOT enough for encrypted (*.enc.tmp).
+	tightFree := plainNeed + uint64(diskMargin)
+	execEncTight := newExecWithFree(t, tightFree)
+	err := execEncTight.Create(context.Background(), "test", makeReq(1, 42), 0, taskcommon.Resource{})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable), "encrypted task must reserve *.enc.tmp peak and reject with ErrUnavailable")
+
+	execPlainTight := newExecWithFree(t, tightFree)
+	require.NoError(t, execPlainTight.Create(context.Background(), "test", makeReq(2, 0), 0, taskcommon.Resource{}))
+
+	// One byte below encrypted need still rejects; exact encrypted need + margin admits.
+	execEncBelow := newExecWithFree(t, encNeed+uint64(diskMargin)-1)
+	err = execEncBelow.Create(context.Background(), "test", makeReq(3, 42), 0, taskcommon.Resource{})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
+
+	execEncExact := newExecWithFree(t, encNeed+uint64(diskMargin))
+	require.NoError(t, execEncExact.Create(context.Background(), "test", makeReq(4, 42), 0, taskcommon.Resource{}))
+}
