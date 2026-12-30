@@ -14,42 +14,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build dynamic
+//go:build dynamic && test
 
 package importv2
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/apache/arrow/go/v17/arrow"
-	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
-	"github.com/apache/arrow/go/v17/parquet"
-	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/bytedance/mockey"
-	"github.com/iskorotkov/avro/v2/ocf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -58,265 +48,49 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-const (
-	restoreWriteKey = "common.storage.footerBundle.writeEnabled"
-	restoreReadKey  = "common.storage.footerBundle.readEnabled"
-)
-
-type restoreParquetRow struct {
-	ID   int64
-	Name string
-}
-
-func makeRestoreParquetBytes(t *testing.T, rows []restoreParquetRow) []byte {
-	t.Helper()
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: false},
-	}, nil)
-	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-	defer b.Release()
-	for _, r := range rows {
-		b.Field(0).(*array.Int64Builder).Append(r.ID)
-		b.Field(1).(*array.StringBuilder).Append(r.Name)
+func makeRestoreSampleSchema(source, spec string) *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name:           "restored_ext",
+		ExternalSource: source,
+		ExternalSpec:   spec,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "id"},
+			{
+				FieldID:       101,
+				Name:          "text",
+				DataType:      schemapb.DataType_VarChar,
+				ExternalField: "text",
+				TypeParams:    []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}},
+			},
+			{FieldID: 102, Name: "val", DataType: schemapb.DataType_Float, ExternalField: "val"},
+		},
 	}
-	rec := b.NewRecord()
-	defer rec.Release()
-	var buf bytes.Buffer
-	w, err := pqarrow.NewFileWriter(schema, &buf, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
-	require.NoError(t, err)
-	require.NoError(t, w.Write(rec))
-	require.NoError(t, w.Close())
-	return buf.Bytes()
-}
-
-func restoreParquetFooterStart(t *testing.T, data []byte) int64 {
-	t.Helper()
-	require.GreaterOrEqual(t, len(data), 12)
-	require.Equal(t, "PAR1", string(data[len(data)-4:]))
-	footerLen := int64(binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4]))
-	return int64(len(data)) - (footerLen + 8)
-}
-
-func zeroRestoreParquetTail(t *testing.T, data []byte) []byte {
-	t.Helper()
-	footerStart := restoreParquetFooterStart(t, data)
-	out := append([]byte(nil), data...)
-	for i := footerStart; i < int64(len(out)); i++ {
-		out[i] = 0
-	}
-	return out
-}
-
-type restoreS3Req struct {
-	method string
-	path   string
-	rng    string
-}
-
-type restoreExtS3 struct {
-	srv     *httptest.Server
-	bucket  string
-	mu      sync.Mutex
-	objects map[string][]byte
-	reqs    []restoreS3Req
-}
-
-func newRestoreExtS3(t *testing.T, bucket string) *restoreExtS3 {
-	t.Helper()
-	s := &restoreExtS3{bucket: bucket, objects: make(map[string][]byte)}
-	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		s.reqs = append(s.reqs, restoreS3Req{r.Method, r.URL.Path, r.Header.Get("Range")})
-		key := strings.TrimPrefix(r.URL.Path, "/"+s.bucket+"/")
-		data, ok := s.objects[key]
-		if ok {
-			data = append([]byte(nil), data...)
-		}
-		s.mu.Unlock()
-		if r.URL.Path == "/"+s.bucket || r.URL.Path == "/"+s.bucket+"/" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, len(data)))
-		http.ServeContent(w, r, path.Base(key), time.Unix(1700000000, 0), bytes.NewReader(data))
-	}))
-	t.Cleanup(s.srv.Close)
-	return s
-}
-
-func (s *restoreExtS3) Put(key string, data []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.objects[strings.TrimPrefix(key, "/")] = append([]byte(nil), data...)
-}
-
-func (s *restoreExtS3) ResetReqs() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reqs = nil
-}
-
-func (s *restoreExtS3) CountHeadAndTailGets(key string, footerStart, fileSize int64) (heads, tailGets int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	target := "/" + s.bucket + "/" + strings.TrimPrefix(key, "/")
-	for _, r := range s.reqs {
-		if r.path != target {
-			continue
-		}
-		if r.method == http.MethodHead {
-			heads++
-			continue
-		}
-		if r.method != http.MethodGet {
-			continue
-		}
-		if r.rng == "" {
-			tailGets++
-			continue
-		}
-		spec := strings.TrimPrefix(r.rng, "bytes=")
-		parts := strings.SplitN(spec, "-", 2)
-		if len(parts) != 2 || parts[0] == "" {
-			tailGets++
-			continue
-		}
-		start, err1 := strconv.ParseInt(parts[0], 10, 64)
-		end := fileSize - 1
-		if parts[1] != "" {
-			if parsed, err2 := strconv.ParseInt(parts[1], 10, 64); err2 == nil {
-				end = parsed
-			}
-		}
-		if err1 != nil || start >= footerStart || end >= footerStart {
-			tailGets++
-		}
-	}
-	return heads, tailGets
-}
-
-func (s *restoreExtS3) HostPort() string { return strings.TrimPrefix(s.srv.URL, "http://") }
-func (s *restoreExtS3) SourceURI(prefix string) string {
-	return fmt.Sprintf("s3://%s/%s/", s.bucket, strings.Trim(prefix, "/"))
-}
-func (s *restoreExtS3) ObjectURI(key string) string {
-	return fmt.Sprintf("s3://%s/%s/%s", s.HostPort(), s.bucket, strings.TrimPrefix(key, "/"))
-}
-func (s *restoreExtS3) Spec() string {
-	return fmt.Sprintf(
-		`{"format":"parquet","extfs":{"endpoint_url":%q,"cloud_provider":"minio","region":"us-east-1","access_key_id":"ak","access_key_value":"sk","use_virtual_host":"false"}}`,
-		s.srv.URL,
-	)
-}
-
-func listRestoreBundles(t *testing.T, basePath string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(basePath, packed.ManifestDir))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	require.NoError(t, err)
-	var out []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "footers-") && strings.HasSuffix(e.Name(), ".vortex") {
-			out = append(out, filepath.Join(basePath, packed.ManifestDir, e.Name()))
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func readRestoredRows(
-	t *testing.T,
-	manifestPath string,
-	cfg *indexpb.StorageConfig,
-	ext packed.ExternalReaderContext,
-) ([]restoreParquetRow, error) {
-	t.Helper()
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: false},
-	}, nil)
-	reader, err := packed.NewFFIPackedReader(manifestPath, schema, []string{"id", "name"}, 64*1024*1024, cfg, nil, ext)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	var rows []restoreParquetRow
-	for {
-		rec, rerr := reader.ReadNext()
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return nil, rerr
-		}
-		if rec == nil {
-			break
-		}
-		ids := rec.Column(0).(*array.Int64)
-		names := rec.Column(1).(*array.String)
-		for i := 0; i < int(rec.NumRows()); i++ {
-			rows = append(rows, restoreParquetRow{ID: ids.Value(i), Name: names.Value(i)})
-		}
-		rec.Release()
-	}
-	return rows, nil
 }
 
 // TestF6_RestoreExternalPinnedManifestCopiesBundleAndPreservesOptimization verifies:
-//   - Snapshot restore enumerates the pinned revision through the native handle path
-//     (packed.ReadManifestFiles) and copies segment-owned _metadata/footers-*.vortex
-//     to the target segment base path;
-//   - External source URIs are NEVER copied and remain intact in the target manifest;
-//   - ColumnFiles and buildCopiedV3SegmentStats are NOT polluted by footer bundles;
-//   - After deleting the source segment and zeroing the external Parquet file's tail,
-//     reading the restored target segment succeeds with exact rows and 0 HEAD / 0 tail GET
-//     (positive optimization preservation proof), while readEnabled=false bypasses it;
-//   - Copy failure policy and path ownership validation remain strictly enforced.
+//   - Pinned revision v1 enumeration via native handle (packed.ReadManifestFiles)
+//     copies segment-owned _metadata/footers-*.vortex once without touching distractor
+//     v2 artifacts or calling WalkWithPrefix;
+//   - External source URIs are excluded from copy and retained in the target manifest;
+//   - ColumnFiles, InsertBinlogCount, and InsertDataSize are not polluted by footer bundles;
+//   - After deleting the source segment and tail-zeroing external Parquet, both FFI
+//     packed reader and Go sampling hit the copied bundle (0 HEAD / 0 tail GET, exact rows);
+//   - Go sampling obeys readEnabled=false bypass cleanly.
 func TestF6_RestoreExternalPinnedManifestCopiesBundleAndPreservesOptimization(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
-	require.NoError(t, initcore.InitStorageRuntime())
-	initcore.SetupCoreConfigChangelCallback()
-	initcore.RegisterArrowReaderConfigWatchers(pt, "restore-footer-bundle-test")
-	initcore.RegisterLoonReaderConfigWatchers(pt, "restore-footer-bundle-test")
-	origWrite := pt.GetWithDefault(restoreWriteKey, "")
-	origRead := pt.GetWithDefault(restoreReadKey, "")
-	t.Cleanup(func() {
-		if origWrite == "" {
-			_ = pt.Reset(restoreWriteKey)
-		} else {
-			_ = pt.Save(restoreWriteKey, origWrite)
-		}
-		if origRead == "" {
-			_ = pt.Reset(restoreReadKey)
-		} else {
-			_ = pt.Save(restoreReadKey, origRead)
-		}
-		_ = initcore.InitArrowReaderConfig(pt)
-	})
-	require.NoError(t, pt.Save(restoreWriteKey, "true"))
-	require.NoError(t, pt.Save(restoreReadKey, "true"))
-	require.NoError(t, initcore.InitArrowReaderConfig(pt))
+	packed.SaveFooterBundleConfigForTest(t, true, true)
 
 	ctx := context.Background()
-	s3Srv := newRestoreExtS3(t, "restore-lake")
-	wantRows := []restoreParquetRow{
-		{ID: 10, Name: "restore-row-0"},
-		{ID: 20, Name: "restore-row-1"},
-		{ID: 30, Name: "restore-row-2"},
+	s3Srv := packed.NewTestExternalS3Server(t, "restore-lake")
+	wantRows := []packed.TestParquetRow{
+		{ID: 10, Text: "restore-row-0", Val: 1.5},
+		{ID: 20, Text: "restore-row-1", Val: 2.5},
+		{ID: 30, Text: "restore-row-2", Val: 3.5},
 	}
-	parquetBytes := makeRestoreParquetBytes(t, wantRows)
+	parquetBytes := packed.WriteTestParquetBytes(t, wantRows)
+	footerStart, _ := packed.ParquetFooterByteRange(t, parquetBytes)
 	const dataKey = "ext/part-0.parquet"
 	s3Srv.Put(dataKey, parquetBytes)
 	externalURI := s3Srv.ObjectURI(dataKey)
-	footerStart := restoreParquetFooterStart(t, parquetBytes)
 
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
@@ -325,40 +99,46 @@ func TestF6_RestoreExternalPinnedManifestCopiesBundleAndPreservesOptimization(t 
 	sourceExt := packed.ExternalSpecContext{
 		CollectionID: 100,
 		Source:       s3Srv.SourceURI("ext"),
-		Spec:         s3Srv.Spec(),
+		Spec:         s3Srv.ExternalSpec(externalspec.FormatParquet),
 	}
 
 	pinnedManifest, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
-		ctx,
-		sourceBase,
-		externalspec.FormatParquet,
-		[]string{"id", "name"},
+		ctx, sourceBase, externalspec.FormatParquet, []string{"id", "text", "val"},
 		[]packed.Fragment{{FragmentID: 0, FilePath: externalURI, StartRow: 0, EndRow: 3, RowCount: 3}},
-		cfg,
-		sourceExt,
+		cfg, sourceExt,
 	)
 	require.NoError(t, err)
-	sourceBundles := listRestoreBundles(t, sourceBase)
-	require.Len(t, sourceBundles, 1, "source external segment must have 1 footer bundle")
+	sourceBundles := packed.ListFooterBundleFiles(t, sourceBase)
+	require.Len(t, sourceBundles, 1)
 	sourceBundleName := filepath.Base(sourceBundles[0])
 	sourceBundleBytes, err := os.ReadFile(sourceBundles[0])
 	require.NoError(t, err)
+	sourceManifestObj, err := packed.ManifestFilePath(pinnedManifest)
+	require.NoError(t, err)
 
-	// Advance source segment to revision 2 with an unreferenced file to prove Restore
-	// reads ONLY the pinned revision (ver=1) and never walks the segment directory.
+	// Advance source segment to revision 2 with an unreferenced stat AND a distractor v2
+	// bundle file under _metadata/ to prove Restore copies ONLY pinned v1 references.
 	orphanStat := path.Join(sourceBase, "_stats/unreferenced")
 	require.NoError(t, cm.Write(ctx, orphanStat, []byte("unreferenced-v2")))
+	require.NoError(t, cm.Write(ctx, path.Join(sourceBase, packed.ManifestDir, "footers-v2-distractor.vortex"), []byte("distractor-v2")))
 	_, err = packed.CommitManifestUpdates(pinnedManifest, cfg, &packed.ManifestUpdates{
 		Stats: []packed.StatEntry{{Key: "text_index.100", Files: []string{orphanStat}}},
 	})
 	require.NoError(t, err)
 
-	// Block WalkWithPrefix to guarantee pinned manifest enumeration (no LIST fallback).
-	defer mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).Return(merr.ErrServiceInternal).Build().UnPatch()
+	var walkCalls atomic.Int32
+	walkPatch := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(func(_ *storage.LocalChunkManager, _ context.Context, _ string, _ bool, _ storage.ChunkObjectWalkFunc) error {
+		walkCalls.Add(1)
+		return merr.ErrServiceInternal
+	}).Build()
+	defer walkPatch.UnPatch()
 
+	var copyMu sync.Mutex
 	var copiedSources []string
 	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		copyMu.Lock()
 		copiedSources = append(copiedSources, src)
+		copyMu.Unlock()
 		data, rerr := cm.Read(ctx, src)
 		if rerr != nil {
 			return rerr
@@ -376,15 +156,11 @@ func TestF6_RestoreExternalPinnedManifestCopiesBundleAndPreservesOptimization(t 
 		NumOfRows:            3,
 		InsertBinlogs:        []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 3}}}},
 	}
-	target := &datapb.CopySegmentTarget{
-		CollectionId:   200,
-		PartitionId:    20,
-		SegmentId:      2,
-		TargetRootPath: root,
-	}
+	target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: root}
 
 	result, copied, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "", source, target, nil)
 	require.NoError(t, err)
+	require.Zero(t, walkCalls.Load(), "restore must enumerate pinned manifest without calling WalkWithPrefix")
 	assert.Nil(t, result.GetStats(), "external collection restore must not synthesize native V3 stats")
 
 	targetBase := path.Join(root, "insert_log/200/20/2")
@@ -392,85 +168,291 @@ func TestF6_RestoreExternalPinnedManifestCopiesBundleAndPreservesOptimization(t 
 	require.NoError(t, err)
 	targetBundleObj := path.Join(targetBase, packed.ManifestDir, sourceBundleName)
 
-	// Verify exact copied objects: manifest + footer bundle ONLY (no external URI, no v2 orphan).
-	require.ElementsMatch(t, []string{targetManifestObj, targetBundleObj}, copied,
-		"restore must copy pinned manifest and segment-owned footer bundle only")
-	for _, src := range copiedSources {
-		require.NotEqual(t, externalURI, src, "restore must never copy external source URIs")
-		require.False(t, strings.Contains(src, "://"), "restore must not copy scheme-bearing external URIs: %s", src)
-	}
-
+	// Exact source and target sets: pinned v1 manifest + v1 bundle copied ONCE each.
+	require.ElementsMatch(t, []string{sourceManifestObj, sourceBundles[0]}, copiedSources,
+		"restore must copy ONLY pinned v1 manifest and v1 footer bundle")
+	require.ElementsMatch(t, []string{targetManifestObj, targetBundleObj}, copied)
 	gotTargetBundleBytes, err := os.ReadFile(targetBundleObj)
 	require.NoError(t, err)
 	require.Equal(t, sourceBundleBytes, gotTargetBundleBytes)
 
-	// Verify native handle inventory (packed.ReadManifestFiles) on restored segment does NOT pollute ColumnFiles/stats.
+	// Native handle inventory and V3 stats must not be polluted by footer bundles.
 	restoredInv, err := packed.ReadManifestFiles(ctx, result.GetManifestPath(), cfg)
 	require.NoError(t, err)
-	require.Equal(t, []string{externalURI}, restoredInv.ColumnFiles,
-		"restored manifest ColumnFiles must contain only external data file, not footer bundle")
+	require.Equal(t, []string{externalURI}, restoredInv.ColumnFiles)
 	v3Stats := buildCopiedV3SegmentStats(restoredInv, map[string]int64{
 		externalURI:     int64(len(parquetBytes)),
 		targetBundleObj: int64(len(sourceBundleBytes)),
 	})
 	require.NotNil(t, v3Stats)
-	require.Equal(t, int64(1), v3Stats.GetInsertBinlogCount(),
-		"footer bundle must not pollute InsertBinlogCount")
+	require.Equal(t, int64(1), v3Stats.GetInsertBinlogCount(), "footer bundle must not pollute InsertBinlogCount")
+	require.Equal(t, int64(len(parquetBytes)), v3Stats.GetInsertBinlogSize(), "footer bundle must not pollute InsertBinlogSize")
 
-	// Remove the entire source segment directory and tail-scramble the external Parquet file on S3!
+	// Delete entire source segment and tail-zero external Parquet on S3!
 	require.NoError(t, os.RemoveAll(sourceBase))
-	s3Srv.Put(dataKey, zeroRestoreParquetTail(t, parquetBytes))
-	s3Srv.ResetReqs()
-
+	s3Srv.Put(dataKey, packed.ScrambleParquetTailBytes(t, parquetBytes))
 	targetExt := packed.ExternalReaderContext{
 		CollectionID: 200,
 		Source:       s3Srv.SourceURI("ext"),
-		Spec:         s3Srv.Spec(),
+		Spec:         s3Srv.ExternalSpec(externalspec.FormatParquet),
 	}
-	gotRows, err := readRestoredRows(t, result.GetManifestPath(), cfg, targetExt)
-	require.NoError(t, err, "restored target segment must hit its copied footer bundle even with source deleted and tail scrambled")
+
+	s3Srv.ResetRequests()
+	gotRows, err := packed.ReadParquetRowsFromManifest(t, result.GetManifestPath(), cfg, targetExt)
+	require.NoError(t, err, "restored segment must hit copied footer bundle with source deleted and tail zeroed")
 	require.Equal(t, wantRows, gotRows)
-
 	heads, tailGets := s3Srv.CountHeadAndTailGets(dataKey, footerStart, int64(len(parquetBytes)))
-	require.Zero(t, heads, "restored target bundle hit must issue 0 HEAD requests")
-	require.Zero(t, tailGets, "restored target bundle hit must issue 0 tail-footer GET requests")
+	require.Zero(t, heads)
+	require.Zero(t, tailGets)
 
-	targetSchema := &schemapb.CollectionSchema{
-		Name:           "restored_ext",
-		ExternalSource: targetExt.Source,
-		ExternalSpec:   targetExt.Spec,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "id"},
-			{FieldID: 101, Name: "name", DataType: schemapb.DataType_VarChar, ExternalField: "name"},
-		},
-	}
+	targetSchema := makeRestoreSampleSchema(targetExt.Source, targetExt.Spec)
+	s3Srv.ResetRequests()
 	sizes, err := packed.SampleExternalFieldSizes(result.GetManifestPath(), 3, 200, targetExt.Source, targetExt.Spec, targetSchema, cfg)
-	require.NoError(t, err, "sampling restored target segment must hit copied footer bundle")
+	require.NoError(t, err, "Go sampling on restored segment must hit copied footer bundle")
 	require.Positive(t, sizes["id"])
+	require.Positive(t, sizes["text"])
+	require.Positive(t, sizes["val"])
+	headsS, tailS := s3Srv.CountHeadAndTailGets(dataKey, footerStart, int64(len(parquetBytes)))
+	require.Zero(t, headsS)
+	require.Zero(t, tailS)
 
-	// Kill-switch bypass on restored segment must fail on the tail-scrambled file.
-	require.NoError(t, pt.Save(restoreReadKey, "false"))
-	require.NoError(t, initcore.InitArrowReaderConfig(pt))
-	_, err = readRestoredRows(t, result.GetManifestPath(), cfg, targetExt)
-	require.Error(t, err, "readEnabled=false must bypass copied footer bundle on restored segment")
+	// Go sampling readEnabled=false bypass on restored segment.
+	pt := paramtable.Get()
+	require.NoError(t, pt.Save(packed.FooterBundleReadEnabledConfigKey, "false"))
+	_, err = packed.SampleExternalFieldSizes(result.GetManifestPath(), 3, 200, targetExt.Source, targetExt.Spec, targetSchema, cfg)
+	require.Error(t, err, "readEnabled=false must bypass copied bundle in Go sampling")
+
+	s3Srv.Put(dataKey, parquetBytes)
+	s3Srv.ResetRequests()
+	sizesOff, err := packed.SampleExternalFieldSizes(result.GetManifestPath(), 3, 200, targetExt.Source, targetExt.Spec, targetSchema, cfg)
+	require.NoError(t, err)
+	require.Positive(t, sizesOff["id"])
+	_, tailOff := s3Srv.CountHeadAndTailGets(dataKey, footerStart, int64(len(parquetBytes)))
+	require.Positive(t, tailOff, "readEnabled=false sampling on restored segment must issue native tail GET")
+}
+
+// TestF2_F6_RestoredSegmentStartupReadDisabledSubprocess proves startup-only
+// readEnabled=false in a fresh subprocess on a restored external segment:
+// C++ FFI reader issues 0 target bundle reads, succeeds via native tail GET on
+// intact external Parquet, and fails on tail-zeroed external Parquet.
+func TestF2_F6_RestoredSegmentStartupReadDisabledSubprocess(t *testing.T) {
+	const envFlag = "MILVUS_TEST_RESTORE_STARTUP_READ_OFF"
+	if os.Getenv(envFlag) == "" {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.Command(exe, "-test.run=^TestF2_F6_RestoredSegmentStartupReadDisabledSubprocess$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			envFlag+"=1",
+			"MILVUS_CONF_COMMON_STORAGE_FOOTERBUNDLE_WRITEENABLED=true",
+			"MILVUS_CONF_COMMON_STORAGE_FOOTERBUNDLE_READENABLED=false",
+		)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess failed:\n%s", string(out))
+		return
+	}
+
+	ctx := context.Background()
+	paramtable.Init()
+	require.NoError(t, initcore.InitStorageRuntime())
+
+	srcS3 := packed.NewTestExternalS3Server(t, "restore-src-off")
+	dstS3 := packed.NewTestExternalS3Server(t, "restore-dst-off")
+	extS3 := packed.NewTestExternalS3Server(t, "restore-ext-off")
+	wantRows := []packed.TestParquetRow{{ID: 7, Text: "restored-off", Val: 7.5}}
+	parquetBytes := packed.WriteTestParquetBytes(t, wantRows)
+	footerStart, _ := packed.ParquetFooterByteRange(t, parquetBytes)
+	const dataKey = "ext/part.parquet"
+	extS3.Put(dataKey, parquetBytes)
+
+	srcCfg := srcS3.StorageConfig("files")
+	dstCfg := dstS3.StorageConfig("files")
+	sourceBase := "files/insert_log/100/10/1"
+	pinnedManifest, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
+		ctx, sourceBase, externalspec.FormatParquet, []string{"id", "text", "val"},
+		[]packed.Fragment{{FragmentID: 0, FilePath: extS3.ObjectURI(dataKey), StartRow: 0, EndRow: 1, RowCount: 1}},
+		srcCfg, packed.ExternalSpecContext{CollectionID: 100, Source: extS3.SourceURI("ext"), Spec: extS3.ExternalSpec(externalspec.FormatParquet)},
+	)
+	require.NoError(t, err)
+	require.Len(t, srcS3.Keys(sourceBase+"/_metadata/footers-"), 1)
+
+	targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		data, ok := srcS3.Get(src)
+		if !ok {
+			return merr.ErrIoKeyNotFound
+		}
+		dstS3.Put(dst, data)
+		return nil
+	})
+	source := &datapb.CopySegmentSource{
+		CollectionId: 100, PartitionId: 10, SegmentId: 1,
+		StorageVersion: storage.StorageV3, ManifestPath: pinnedManifest,
+		IsExternalCollection: true, NumOfRows: 1,
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: "files"}
+
+	result, _, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), nil, srcCfg, dstCfg, targetStore, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.Len(t, dstS3.Keys("files/insert_log/200/20/2/_metadata/footers-"), 1)
+
+	targetExt := packed.ExternalReaderContext{
+		CollectionID: 200,
+		Source:       extS3.SourceURI("ext"),
+		Spec:         extS3.ExternalSpec(externalspec.FormatParquet),
+	}
+
+	// Intact external Parquet: native tail GET, 0 target bundle requests.
+	dstS3.ResetRequests()
+	extS3.ResetRequests()
+	got, err := packed.ReadParquetRowsFromManifest(t, result.GetManifestPath(), dstCfg, targetExt)
+	require.NoError(t, err)
+	require.Equal(t, wantRows, got)
+	require.Zero(t, dstS3.CountPathRequests("/footers-"), "startup readEnabled=false must issue 0 target bundle reads")
+	_, tailGets := extS3.CountHeadAndTailGets(dataKey, footerStart, int64(len(parquetBytes)))
+	require.Positive(t, tailGets)
+
+	// Tail-zeroed external Parquet: fails and still issues 0 target bundle reads.
+	extS3.Put(dataKey, packed.ScrambleParquetTailBytes(t, parquetBytes))
+	dstS3.ResetRequests()
+	_, err = packed.ReadParquetRowsFromManifest(t, result.GetManifestPath(), dstCfg, targetExt)
+	require.Error(t, err)
+	require.Zero(t, dstS3.CountPathRequests("/footers-"))
+}
+
+// TestF6_RestoreRemoteURIDescriptorNormalization verifies F6 on a remote S3
+// URI-addressed pinned snapshot descriptor (s3://src-snap/bundle/files/...):
+//   - Project SnapshotManifestReadPath normalizes the remote URI descriptor to a
+//     remote object key before native handle projection;
+//   - Positive control copies ONLY pinned v1 manifest + v1 bundle once (excluding
+//     external source URI and distractor v2) and preserves bundle hit after deleting
+//     source objects and tail-zeroing external Parquet;
+//   - Negative controls (replacing ONLY the shard with a cross-segment path or foreign
+//     URI) MUST reject with ErrDataIntegrity BEFORE any copy call is dispatched.
+func TestF6_RestoreRemoteURIDescriptorNormalization(t *testing.T) {
+	packed.SaveFooterBundleConfigForTest(t, true, true)
+	ctx := context.Background()
+
+	srcS3 := packed.NewTestExternalS3Server(t, "src-snap")
+	extS3 := packed.NewTestExternalS3Server(t, "ext-snap")
+	wantRows := []packed.TestParquetRow{
+		{ID: 101, Text: "uri-norm-0", Val: 1.0},
+		{ID: 102, Text: "uri-norm-1", Val: 2.0},
+	}
+	parquetBytes := packed.WriteTestParquetBytes(t, wantRows)
+	footerStart, _ := packed.ParquetFooterByteRange(t, parquetBytes)
+	const dataKey = "tbl/part-0.parquet"
+	extS3.Put(dataKey, parquetBytes)
+	externalURI := extS3.ObjectURI(dataKey)
+
+	srcCfg := srcS3.StorageConfig("bundle/files")
+	sourceKeyBase := "bundle/files/insert_log/100/10/1"
+	_, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
+		ctx, sourceKeyBase, externalspec.FormatParquet, []string{"id", "text", "val"},
+		[]packed.Fragment{{FragmentID: 0, FilePath: externalURI, StartRow: 0, EndRow: 2, RowCount: 2}},
+		srcCfg, packed.ExternalSpecContext{CollectionID: 100, Source: extS3.SourceURI("tbl"), Spec: extS3.ExternalSpec(externalspec.FormatParquet)},
+	)
+	require.NoError(t, err)
+	v1Bundles := srcS3.Keys(sourceKeyBase + "/_metadata/footers-")
+	require.Len(t, v1Bundles, 1)
+	v1BundleKey := v1Bundles[0]
+	v1ManifestKey := sourceKeyBase + "/_metadata/manifest-1.avro"
+
+	// Add distractor v2 manifest and bundle on the same remote segment prefix.
+	srcS3.Put(sourceKeyBase+"/_metadata/footers-distractor-v2.vortex", []byte("v2-bundle"))
+	srcS3.Put(sourceKeyBase+"/_stats/distractor-v2", []byte("v2-stat"))
+	_, err = packed.CommitManifestUpdates(packed.MarshalManifestPath(sourceKeyBase, 1), srcCfg, &packed.ManifestUpdates{
+		Stats: []packed.StatEntry{{Key: "text_index.100", Files: []string{sourceKeyBase + "/_stats/distractor-v2"}}},
+	})
+	require.NoError(t, err)
+
+	uriManifestV1 := packed.MarshalManifestPath("s3://src-snap/"+sourceKeyBase, 1)
+	targetRoot := t.TempDir()
+	targetCM := storage.NewLocalChunkManager(objectstorage.RootPath(targetRoot))
+	targetCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: targetRoot, BucketName: targetRoot}
+
+	t.Run("positive_uri_descriptor_copies_v1_once_and_hits_bundle", func(t *testing.T) {
+		var mu sync.Mutex
+		var copiedSources []string
+		targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+			mu.Lock()
+			copiedSources = append(copiedSources, src)
+			mu.Unlock()
+			data, ok := srcS3.Get(src)
+			if !ok {
+				return merr.ErrIoKeyNotFound
+			}
+			return targetCM.Write(ctx, dst, data)
+		})
+
+		source := &datapb.CopySegmentSource{
+			CollectionId: 100, PartitionId: 10, SegmentId: 1,
+			StorageVersion: storage.StorageV3, ManifestPath: uriManifestV1,
+			SourceRootPath: "s3://src-snap/bundle/files", IsExternalCollection: true, NumOfRows: 2,
+		}
+		target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 2, TargetRootPath: targetRoot}
+
+		result, copied, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), nil, srcCfg, targetCfg, targetStore, "", "", source, target, nil)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{v1ManifestKey, v1BundleKey}, copiedSources,
+			"URI descriptor restore must normalize remote key and copy ONLY pinned v1 manifest and v1 bundle once")
+		require.Len(t, copied, 2)
+
+		// Delete all source objects on srcS3 and tail-zero external Parquet on extS3!
+		for _, k := range srcS3.Keys(sourceKeyBase) {
+			srcS3.Delete(k)
+		}
+		extS3.Put(dataKey, packed.ScrambleParquetTailBytes(t, parquetBytes))
+		extS3.ResetRequests()
+
+		gotRows, err := packed.ReadParquetRowsFromManifest(t, result.GetManifestPath(), targetCfg, packed.ExternalReaderContext{
+			CollectionID: 200, Source: extS3.SourceURI("tbl"), Spec: extS3.ExternalSpec(externalspec.FormatParquet),
+		})
+		require.NoError(t, err, "restored target segment from URI descriptor must hit copied footer bundle")
+		require.Equal(t, wantRows, gotRows)
+		heads, tailGets := extS3.CountHeadAndTailGets(dataKey, footerStart, int64(len(parquetBytes)))
+		require.Zero(t, heads)
+		require.Zero(t, tailGets)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		segID      int64
+		bundlePath string
+	}{
+		{name: "negative_uri_descriptor_cross_segment_rejected", segID: 31, bundlePath: "../../../../999/10/99/_metadata/footers-foreign.vortex"},
+		{name: "negative_uri_descriptor_foreign_uri_rejected", segID: 32, bundlePath: "s3://other-bucket/footers-foreign.vortex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badKeyBase := path.Join("bundle/files/insert_log/100/10", strconv.FormatInt(tc.segID, 10))
+			rawOCF := packed.EncodeManifestV11ForTest(t, []string{externalURI}, []string{tc.bundlePath})
+			srcS3.Put(badKeyBase+"/_metadata/manifest-1.avro", rawOCF)
+
+			var copyCalls atomic.Int32
+			targetStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+				copyCalls.Add(1)
+				return nil
+			})
+			source := &datapb.CopySegmentSource{
+				CollectionId: 100, PartitionId: 10, SegmentId: tc.segID,
+				StorageVersion:       storage.StorageV3,
+				ManifestPath:         packed.MarshalManifestPath("s3://src-snap/"+badKeyBase, 1),
+				SourceRootPath:       "s3://src-snap/bundle/files",
+				IsExternalCollection: true, NumOfRows: 1,
+			}
+			target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: tc.segID + 100, TargetRootPath: targetRoot}
+			_, _, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), nil, srcCfg, targetCfg, targetStore, "", "", source, target, nil)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity, "invalid shard reference %q must be rejected with ErrDataIntegrity", tc.bundlePath)
+			require.Zero(t, copyCalls.Load(), "rejected segment must dispatch 0 copy calls")
+		})
+	}
 }
 
 // TestF6_RestoreFooterBundleCopyFailureAndPathOwnership verifies:
-//   - Copy failure on a segment-owned footer bundle fails the segment restore
-//     (preserving existing copy failure policy);
-//   - Out-of-ownership / traversal footer bundle paths are rejected with ErrDataIntegrity.
+//   - Copy failure on a segment-owned footer bundle fails CopySegmentAndIndexFiles;
+//   - Positive control: valid same-segment OCF footer bundle is accepted;
+//   - Negative controls: cross-segment traversal, nested subdirectory, and foreign URI
+//     bundle references are rejected with ErrDataIntegrity BEFORE any copy call.
 func TestF6_RestoreFooterBundleCopyFailureAndPathOwnership(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
-	origWrite := pt.GetWithDefault(restoreWriteKey, "")
-	t.Cleanup(func() {
-		if origWrite == "" {
-			_ = pt.Reset(restoreWriteKey)
-		} else {
-			_ = pt.Save(restoreWriteKey, origWrite)
-		}
-	})
-	require.NoError(t, pt.Save(restoreWriteKey, "true"))
+	packed.SaveFooterBundleConfigForTest(t, true, true)
 
 	ctx := context.Background()
 	root := t.TempDir()
@@ -479,17 +461,16 @@ func TestF6_RestoreFooterBundleCopyFailureAndPathOwnership(t *testing.T) {
 
 	// 1) Copy failure on footer bundle must fail CopySegmentAndIndexFiles.
 	t.Run("bundle_copy_error_fails_restore", func(t *testing.T) {
-		s3Srv := newRestoreExtS3(t, "fail-lake")
-		s3Srv.Put("ext/a.parquet", makeRestoreParquetBytes(t, []restoreParquetRow{{ID: 1, Name: "a"}}))
+		s3Srv := packed.NewTestExternalS3Server(t, "fail-lake")
+		s3Srv.Put("ext/a.parquet", packed.WriteTestParquetBytes(t, []packed.TestParquetRow{{ID: 1, Text: "a", Val: 1}}))
 		sourceBase := path.Join(root, "insert_log/100/10/11")
 		manifest, err := packed.CreateSegmentManifestWithBasePathAndExtfs(
-			ctx, sourceBase, externalspec.FormatParquet, []string{"id", "name"},
+			ctx, sourceBase, externalspec.FormatParquet, []string{"id", "text", "val"},
 			[]packed.Fragment{{FragmentID: 0, FilePath: s3Srv.ObjectURI("ext/a.parquet"), StartRow: 0, EndRow: 1, RowCount: 1}},
-			cfg,
-			packed.ExternalSpecContext{CollectionID: 100, Source: s3Srv.SourceURI("ext"), Spec: s3Srv.Spec()},
+			cfg, packed.ExternalSpecContext{CollectionID: 100, Source: s3Srv.SourceURI("ext"), Spec: s3Srv.ExternalSpec(externalspec.FormatParquet)},
 		)
 		require.NoError(t, err)
-		require.Len(t, listRestoreBundles(t, sourceBase), 1)
+		require.Len(t, packed.ListFooterBundleFiles(t, sourceBase), 1)
 
 		failingStore := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
 			if strings.Contains(filepath.Base(src), "footers-") {
@@ -507,129 +488,58 @@ func TestF6_RestoreFooterBundleCopyFailureAndPathOwnership(t *testing.T) {
 		}
 		target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 22, TargetRootPath: root}
 		_, _, err = CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, failingStore, "", "", source, target, nil)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable,
-			"failure copying segment-owned footer bundle must propagate under existing copy failure policy")
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	})
 
-	// 2) Path ownership: a manifest referencing a footer bundle outside segment ownership
-	//    (parent traversal escaping basePath) must be rejected with ErrDataIntegrity.
-	t.Run("out_of_ownership_bundle_path_rejected", func(t *testing.T) {
-		const schemaV11 = `{
-			"type": "record", "name": "Manifest", "namespace": "milvus_storage",
-			"fields": [
-				{"name": "column_groups", "type": {"type": "array", "items": {
-					"type": "record", "name": "ColumnGroup", "fields": [
-						{"name": "columns", "type": {"type": "array", "items": "string"}},
-						{"name": "files", "type": {"type": "array", "items": {
-							"type": "record", "name": "ColumnGroupFile", "fields": [
-								{"name": "path", "type": "string"},
-								{"name": "start_index", "type": "long", "default": 0},
-								{"name": "end_index", "type": "long", "default": 0},
-								{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
-							]
-						}}},
-						{"name": "format", "type": "string"},
-						{"name": "footer_bundles", "type": {"type": "array", "items": {
-							"type": "record", "name": "FooterBundleInfo", "fields": [
-								{"name": "path", "type": "string"},
-								{"name": "file_size", "type": "long", "default": 0},
-								{"name": "min_path", "type": "string", "default": ""},
-								{"name": "max_path", "type": "string", "default": ""},
-								{"name": "format_version", "type": "string", "default": ""},
-								{"name": "encoding", "type": "string", "default": ""}
-							]
-						}}, "default": []}
-					]
-				}}},
-				{"name": "delta_logs", "type": {"type": "array", "items": {
-					"type": "record", "name": "DeltaLog", "fields": [
-						{"name": "path", "type": "string"}, {"name": "type", "type": "int"}, {"name": "num_entries", "type": "long"}
-					]
-				}}},
-				{"name": "stats", "type": {"type": "map", "values": {
-					"type": "record", "name": "Statistics", "fields": [
-						{"name": "paths", "type": {"type": "array", "items": "string"}},
-						{"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
-					]
-				}}},
-				{"name": "indexes", "type": {"type": "array", "items": {
-					"type": "record", "name": "Index", "fields": [
-						{"name": "column_name", "type": "string"}, {"name": "index_type", "type": "string"},
-						{"name": "path", "type": "string"}, {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
-					]
-				}}, "default": []},
-				{"name": "lob_files", "type": {"type": "array", "items": {
-					"type": "record", "name": "LobFileInfo", "fields": [
-						{"name": "path", "type": "string"}, {"name": "field_id", "type": "long"},
-						{"name": "total_rows", "type": "long"}, {"name": "valid_rows", "type": "long"},
-						{"name": "file_size_bytes", "type": "long"}, {"name": "total_bytes", "type": "long", "default": 0},
-						{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
-					]
-				}}, "default": []}
-			]
-		}`
-		type cgFile struct {
-			Path       string            `avro:"path"`
-			StartIndex int64             `avro:"start_index"`
-			EndIndex   int64             `avro:"end_index"`
-			Properties map[string]string `avro:"properties"`
-		}
-		type bundleInfo struct {
-			Path          string `avro:"path"`
-			FileSize      int64  `avro:"file_size"`
-			MinPath       string `avro:"min_path"`
-			MaxPath       string `avro:"max_path"`
-			FormatVersion string `avro:"format_version"`
-			Encoding      string `avro:"encoding"`
-		}
-		type colGroup struct {
-			Columns       []string     `avro:"columns"`
-			Files         []cgFile     `avro:"files"`
-			Format        string       `avro:"format"`
-			FooterBundles []bundleInfo `avro:"footer_bundles"`
-		}
-		type emptyManifest struct {
-			ColumnGroups []colGroup          `avro:"column_groups"`
-			DeltaLogs    []struct{}          `avro:"delta_logs"`
-			Stats        map[string]struct{} `avro:"stats"`
-			Indexes      []struct{}          `avro:"indexes"`
-			LobFiles     []struct{}          `avro:"lob_files"`
-		}
-		badBase := path.Join(root, "insert_log/100/10/12")
-		manifestObj := path.Join(badBase, packed.ManifestDir, "manifest-1.avro")
-		var buf bytes.Buffer
-		enc, err := ocf.NewEncoder(schemaV11, &buf)
-		require.NoError(t, err)
-		require.NoError(t, enc.Encode(emptyManifest{
-			ColumnGroups: []colGroup{{
-				Columns: []string{"id"},
-				Format:  "parquet",
-				Files:   []cgFile{{Path: "s3://lake/table/part-0.parquet", StartIndex: 0, EndIndex: 1}},
-				FooterBundles: []bundleInfo{{
-					Path:          "../../../../999/10/99/_metadata/footers-foreign.vortex",
-					FileSize:      128,
-					MinPath:       "s3://lake/table/part-0.parquet",
-					MaxPath:       "s3://lake/table/part-0.parquet",
-					FormatVersion: "1",
-					Encoding:      "raw_tail_v1",
-				}},
-			}},
-			DeltaLogs: []struct{}{},
-			Stats:     map[string]struct{}{},
-			Indexes:   []struct{}{},
-			LobFiles:  []struct{}{},
-		}))
-		require.NoError(t, enc.Flush())
-		require.NoError(t, cm.Write(ctx, manifestObj, buf.Bytes()))
+	// 2) Positive control: same-segment OCF bundle path succeeds in prepareSegmentCopy.
+	t.Run("same_segment_bundle_path_accepted", func(t *testing.T) {
+		okBase := path.Join(root, "insert_log/100/10/12")
+		rawOCF := packed.EncodeManifestV11ForTest(t, []string{"s3://lake/table/part-0.parquet"}, []string{"footers-owned.vortex"})
+		require.NoError(t, cm.Write(ctx, path.Join(okBase, packed.ManifestDir, "manifest-1.avro"), rawOCF))
+		require.NoError(t, cm.Write(ctx, path.Join(okBase, packed.ManifestDir, "footers-owned.vortex"), []byte("bundle")))
 
 		source := &datapb.CopySegmentSource{
 			CollectionId: 100, PartitionId: 10, SegmentId: 12,
-			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(badBase, 1),
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(okBase, 1),
 			IsExternalCollection: true, NumOfRows: 1,
 		}
-		target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 23, TargetRootPath: root}
+		target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: 22, TargetRootPath: root}
 		plan, err := prepareSegmentCopy(ctx, cm, cfg, source, target)
-		require.Error(t, err, "out-of-ownership footer bundle path must be rejected")
-		require.Nil(t, plan)
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		require.Len(t, plan.mappings, 2, "same-segment manifest + owned bundle must be planned")
 	})
+
+	// 3) Negative controls: out-of-ownership bundle references must be rejected with
+	//    ErrDataIntegrity BEFORE any copy call is dispatched.
+	for _, tc := range []struct {
+		name       string
+		segID      int64
+		bundlePath string
+	}{
+		{name: "out_of_ownership_bundle_path_rejected", segID: 13, bundlePath: "../../../../999/10/99/_metadata/footers-foreign.vortex"},
+		{name: "nested_subdir_bundle_path_rejected", segID: 14, bundlePath: "sub/footers-nested.vortex"},
+		{name: "foreign_uri_bundle_path_rejected", segID: 15, bundlePath: "s3://other-bucket/footers-foreign.vortex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badBase := path.Join(root, "insert_log/100/10", strconv.FormatInt(tc.segID, 10))
+			rawOCF := packed.EncodeManifestV11ForTest(t, []string{"s3://lake/table/part-0.parquet"}, []string{tc.bundlePath})
+			require.NoError(t, cm.Write(ctx, path.Join(badBase, packed.ManifestDir, "manifest-1.avro"), rawOCF))
+
+			var copyCalls atomic.Int32
+			store := newCopySegmentStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+				copyCalls.Add(1)
+				return nil
+			})
+			source := &datapb.CopySegmentSource{
+				CollectionId: 100, PartitionId: 10, SegmentId: tc.segID,
+				StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(badBase, 1),
+				IsExternalCollection: true, NumOfRows: 1,
+			}
+			target := &datapb.CopySegmentTarget{CollectionId: 200, PartitionId: 20, SegmentId: tc.segID + 100, TargetRootPath: root}
+			_, _, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, store, "", "", source, target, nil)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity, "out-of-ownership bundle %q must be rejected with ErrDataIntegrity", tc.bundlePath)
+			require.Zero(t, copyCalls.Load(), "rejected segment must dispatch 0 copy calls")
+		})
+	}
 }

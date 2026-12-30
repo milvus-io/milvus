@@ -15,8 +15,8 @@
 // limitations under the License.
 
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
 #include <arrow/filesystem/filesystem.h>
-#include <arrow/util/base64.h>
 #include <boost/filesystem/operations.hpp>
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
@@ -26,6 +26,7 @@
 #include <parquet/properties.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -41,12 +42,15 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/VirtualPK.h"
+#include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/transaction/transaction.h"
+#include "pb/index_cgo_msg.pb.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
@@ -54,14 +58,19 @@
 #include "segcore/default_fs.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/loon_ffi/ffi_reader_c.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "storage/storage_c.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
 using namespace milvus::segcore;
 
 namespace {
+
+constexpr const char* kValidExternalSource = "s3://test-bucket/data";
+constexpr const char* kParquetExternalSpec = R"({"format":"parquet"})";
 
 class FooterBundleTempDirGuard {
  public:
@@ -107,9 +116,7 @@ WriteLocalFileBytes(const std::string& path,
 }
 
 // Overwrites ONLY the trailing [file_size - (footer_len + 8), file_size) bytes
-// of a plaintext Parquet file while preserving exact file size and all data
-// pages. Any reader that returns exact rows afterward physically proved it hit
-// the footer bundle rather than reading the Parquet tail.
+// of a plaintext Parquet file while preserving exact file size and data pages.
 void
 ZeroParquetFooterTail(const std::string& path) {
     auto bytes = ReadLocalFileBytes(path);
@@ -130,6 +137,21 @@ ZeroParquetFooterTail(const std::string& path) {
     WriteLocalFileBytes(path, bytes);
 }
 
+// Corrupts column-chunk data pages while leaving the Parquet footer intact.
+void
+CorruptParquetDataPages(const std::string& path) {
+    auto bytes = ReadLocalFileBytes(path);
+    ASSERT_GE(bytes.size(), 12u);
+    uint32_t footer_len = 0;
+    std::memcpy(&footer_len, bytes.data() + bytes.size() - 8, sizeof(uint32_t));
+    const size_t footer_start = bytes.size() - (static_cast<size_t>(footer_len) + 8);
+    ASSERT_GT(footer_start, 4u);
+    for (size_t i = 4; i < footer_start; ++i) {
+        bytes[i] ^= 0xFF;
+    }
+    WriteLocalFileBytes(path, bytes);
+}
+
 void
 WriteExternalParquetFile(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
@@ -144,17 +166,21 @@ WriteExternalParquetFile(
         ASSERT_TRUE(id_builder.Append(ids[i]).ok());
         ASSERT_TRUE(label_builder.Append(labels[i]).ok());
     }
-    auto id_arr = id_builder.Finish().ValueOrDie();
-    auto label_arr = label_builder.Finish().ValueOrDie();
+    auto id_res = id_builder.Finish();
+    ASSERT_TRUE(id_res.ok()) << id_res.status().ToString();
+    auto label_res = label_builder.Finish();
+    ASSERT_TRUE(label_res.ok()) << label_res.status().ToString();
     auto arrow_schema = arrow::schema(
         {arrow::field("id", arrow::int64(), false),
          arrow::field("label", arrow::utf8(), false)});
-    auto table = arrow::Table::Make(arrow_schema, {id_arr, label_arr});
+    auto table = arrow::Table::Make(arrow_schema, {*id_res, *label_res});
 
     ASSERT_TRUE(
         fs->CreateDir(std::filesystem::path(file_path).parent_path().string())
             .ok());
-    auto sink = fs->OpenOutputStream(file_path).ValueOrDie();
+    auto sink_res = fs->OpenOutputStream(file_path);
+    ASSERT_TRUE(sink_res.ok()) << sink_res.status().ToString();
+    auto sink = *sink_res;
     ::parquet::WriterProperties::Builder writer_builder;
     if (encryption) {
         writer_builder.encryption(std::move(encryption));
@@ -173,11 +199,11 @@ WriteExternalParquetFile(
 }
 
 std::pair<SchemaPtr, proto::schema::FieldSchema>
-BuildExternalParquetSchema(const std::string& source_path) {
+BuildExternalParquetSchema(const std::string& source_uri) {
     proto::schema::CollectionSchema proto_schema;
     proto_schema.set_name("cpp_footer_bundle_ext");
-    proto_schema.set_external_source(source_path);
-    proto_schema.set_external_spec(R"({"format":"parquet"})");
+    proto_schema.set_external_source(source_uri);
+    proto_schema.set_external_spec(kParquetExternalSpec);
 
     auto* pk = proto_schema.add_fields();
     pk->set_fieldid(100);
@@ -208,91 +234,198 @@ MakeManifestPathJSON(const std::string& base_path, int64_t version) {
     return nlohmann::json({{"base_path", base_path}, {"ver", version}}).dump();
 }
 
-std::vector<int64_t>
+// QueryNode reader through ChunkedSegmentSealedImpl::Load.
+arrow::Result<std::vector<int64_t>>
 ReadIdsFromChunkedSegment(const std::string& manifest_path,
                           const SchemaPtr& schema,
                           int64_t segment_id,
                           int64_t num_rows) {
-    proto::segcore::SegmentLoadInfo info;
-    info.set_segmentid(segment_id);
-    info.set_collectionid(1);
-    info.set_partitionid(1);
-    info.set_num_of_rows(num_rows);
-    info.set_storageversion(STORAGE_V3);
-    info.set_manifest_path(manifest_path);
+    try {
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(segment_id);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_num_of_rows(num_rows);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(manifest_path);
 
-    ChunkedSegmentSealedImpl segment(
-        schema, nullptr, SegcoreConfig::default_config(), segment_id);
-    segment.SetLoadInfo(info);
-    milvus::tracer::TraceContext trace_ctx;
-    segment.Load(trace_ctx, nullptr);
+        ChunkedSegmentSealedImpl segment(
+            schema, nullptr, SegcoreConfig::default_config(), segment_id);
+        segment.SetLoadInfo(info);
+        milvus::tracer::TraceContext trace_ctx;
+        segment.Load(trace_ctx, nullptr);
 
-    std::vector<int64_t> offsets(static_cast<size_t>(num_rows));
-    for (int64_t i = 0; i < num_rows; ++i) {
-        offsets[static_cast<size_t>(i)] = i;
+        std::vector<int64_t> offsets(static_cast<size_t>(num_rows));
+        for (int64_t i = 0; i < num_rows; ++i) {
+            offsets[static_cast<size_t>(i)] = i;
+        }
+        auto arr = segment.bulk_subscript(
+            nullptr, FieldId(101), offsets.data(), num_rows);
+        const auto& long_data = arr->scalars().long_data();
+        return std::vector<int64_t>(long_data.data().begin(),
+                                    long_data.data().end());
+    } catch (const std::exception& e) {
+        return arrow::Status::Invalid(e.what());
     }
-    auto arr =
-        segment.bulk_subscript(nullptr, FieldId(101), offsets.data(), num_rows);
-    const auto& long_data = arr->scalars().long_data();
-    return std::vector<int64_t>(long_data.data().begin(),
-                                long_data.data().end());
 }
 
-std::vector<int64_t>
-ReadIdsViaIndexManifestVisitor(
-    const std::string& manifest_path,
-    const std::shared_ptr<const milvus_storage::api::Properties>& props,
-    const proto::schema::FieldSchema& id_field_schema,
-    int64_t segment_id) {
-    storage::FieldDataMeta meta{1, 1, segment_id, 101, id_field_schema};
-    std::vector<int64_t> out;
-    storage::VisitFieldDataFromManifest(
-        manifest_path,
-        props,
-        meta,
-        DataType::INT64,
+// Index build reader through REAL IndexBuildCapiAdapter::AdaptBuildIndexInfo
+// (which calls MakeStorageProperties -> ApplyFooterBundleConfig) + VisitFieldDataFromManifest.
+arrow::Result<std::vector<int64_t>>
+ReadIdsViaIndexBuildAdapter(const std::string& manifest_path,
+                            const proto::schema::FieldSchema& id_field_schema,
+                            const std::string& local_root,
+                            int64_t segment_id,
+                            int64_t num_rows) {
+    try {
+        proto::indexcgo::BuildIndexInfo info;
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_segmentid(segment_id);
+        info.set_buildid(9001);
+        info.set_index_version(1);
+        info.set_num_rows(num_rows);
+        info.set_storage_version(STORAGE_V3);
+        info.set_manifest(manifest_path);
+        info.set_external_source(kValidExternalSource);
+        info.set_external_spec(kParquetExternalSpec);
+        *info.mutable_field_schema() = id_field_schema;
+        auto* idx_param = info.add_index_params();
+        idx_param->set_key("index_type");
+        idx_param->set_value("STL_SORT");
+        auto* sc = info.mutable_storage_config();
+        sc->set_storage_type("local");
+        sc->set_root_path(local_root);
+
+        auto prepared = milvus::indexbuilder::AdaptBuildIndexInfo(
+            info, milvus::indexbuilder::BuildPurpose::ScalarIndex);
+        auto props = prepared.file_manager_context.loon_ffi_properties;
+        if (props == nullptr) {
+            return arrow::Status::Invalid("AdaptBuildIndexInfo returned null loon_ffi_properties");
+        }
+
+        storage::FieldDataMeta meta{1, 1, segment_id, 101, id_field_schema};
+        std::vector<int64_t> out;
+        storage::VisitFieldDataFromManifest(
+            manifest_path,
+            props,
+            meta,
+            DataType::INT64,
+            1,
+            DataType::NONE,
+            std::nullopt,
+            [&](FieldDataPtr field_data) {
+                for (size_t i = 0; i < field_data->get_num_rows(); ++i) {
+                    out.push_back(
+                        *static_cast<const int64_t*>(field_data->RawValue(i)));
+                }
+                return storage::VisitControl::Continue;
+            });
+        return out;
+    } catch (const std::exception& e) {
+        return arrow::Status::Invalid(e.what());
+    }
+}
+
+std::string
+ConsumeCStatusMessage(CStatus& status) {
+    std::string msg = status.error_msg != nullptr ? status.error_msg : "";
+    if (status.error_code != 0 && status.error_msg != nullptr) {
+        std::free(const_cast<char*>(status.error_msg));
+        status.error_msg = nullptr;
+    }
+    return msg;
+}
+
+// Function-input / FFI Packed Reader through REAL NewPackedFFIReaderWithManifest +
+// GetFFIReaderStream (which calls MakeScanProperties(MakeStorageProperties(...)) ->
+// ApplyFooterBundleConfig).
+arrow::Result<std::vector<int64_t>>
+ReadIdsViaFFIPackedReader(const std::string& base_path,
+                          int64_t version,
+                          const std::string& local_root) {
+    const char* prop_keys[] = {"fs.storage_type", "fs.root_path"};
+    const char* prop_vals[] = {"local", "/"};
+    LoonProperties c_props = {};
+    auto prop_res = loon_properties_create(prop_keys, prop_vals, 2, &c_props);
+    if (!loon_ffi_is_success(&prop_res)) {
+        std::string msg = loon_ffi_get_errmsg(&prop_res);
+        loon_ffi_free_result(&prop_res);
+        return arrow::Status::Invalid("loon_properties_create: " + msg);
+    }
+    auto prop_guard = folly::makeGuard([&] { loon_properties_free(&c_props); });
+
+    LoonTransactionHandle txn = 0;
+    auto txn_res = loon_transaction_open(
+        base_path.c_str(), &c_props, version, /*size_hint=*/0, LOON_TRANSACTION_RESOLVE_FAIL, 1, &txn);
+    if (!loon_ffi_is_success(&txn_res)) {
+        std::string msg = loon_ffi_get_errmsg(&txn_res);
+        loon_ffi_free_result(&txn_res);
+        return arrow::Status::Invalid("loon_transaction_begin: " + msg);
+    }
+    auto txn_guard = folly::makeGuard([&] { loon_transaction_destroy(txn); });
+
+    LoonManifest* manifest = nullptr;
+    auto man_res = loon_transaction_get_manifest(txn, &manifest);
+    if (!loon_ffi_is_success(&man_res)) {
+        std::string msg = loon_ffi_get_errmsg(&man_res);
+        loon_ffi_free_result(&man_res);
+        return arrow::Status::Invalid("loon_transaction_get_manifest: " + msg);
+    }
+    auto man_guard = folly::makeGuard([&] { loon_manifest_destroy(manifest); });
+
+    auto arrow_schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+    struct ArrowSchema c_schema = {};
+    ARROW_RETURN_NOT_OK(arrow::ExportSchema(*arrow_schema, &c_schema));
+    auto schema_guard = folly::makeGuard([&] {
+        if (c_schema.release != nullptr) {
+            c_schema.release(&c_schema);
+        }
+    });
+
+    char col_id[] = "id";
+    char* needed_cols[] = {col_id};
+    CStorageConfig c_cfg = {};
+    c_cfg.storage_type = "local";
+    c_cfg.root_path = local_root.c_str();
+
+    CFFIPackedReader reader = nullptr;
+    auto open_status = NewPackedFFIReaderWithManifest(
+        manifest,
+        &c_schema,
+        needed_cols,
         1,
-        DataType::NONE,
-        std::nullopt,
-        [&](FieldDataPtr field_data) {
-            for (size_t i = 0; i < field_data->get_num_rows(); ++i) {
-                out.push_back(
-                    *static_cast<const int64_t*>(field_data->RawValue(i)));
-            }
-            return storage::VisitControl::Continue;
-        });
-    return out;
-}
+        &reader,
+        c_cfg,
+        nullptr,
+        1,
+        kValidExternalSource,
+        kParquetExternalSpec,
+        64 * 1024 * 1024);
+    if (open_status.error_code != 0) {
+        return arrow::Status::Invalid("open_ffi_reader: " +
+                                      ConsumeCStatusMessage(open_status));
+    }
+    auto reader_guard = folly::makeGuard([&] {
+        auto close_st = CloseFFIReader(reader);
+        (void)ConsumeCStatusMessage(close_st);
+    });
 
-std::vector<int64_t>
-ReadIdsViaScanReader(
-    const std::string& base_path,
-    int64_t version,
-    const std::shared_ptr<const milvus_storage::api::Properties>& props) {
-    auto fs = milvus_storage::FilesystemCache::getInstance()
-                  .get(props, base_path)
-                  .ValueOrDie();
-    auto txn = milvus_storage::api::transaction::Transaction::Open(
-                   fs, base_path, version)
-                   .ValueOrDie();
-    auto manifest = txn->GetManifest().ValueOrDie();
-    auto cgs = std::make_shared<milvus_storage::api::ColumnGroups>(
-        manifest->columnGroups());
-    auto arrow_schema =
-        arrow::schema({arrow::field("id", arrow::int64(), false)});
-    auto needed = std::make_shared<std::vector<std::string>>(
-        std::vector<std::string>{"id"});
-    auto reader =
-        milvus_storage::api::Reader::create(cgs, arrow_schema, needed, props);
-    auto batch_reader = reader->get_record_batch_reader().ValueOrDie();
+    struct ArrowArrayStream c_stream = {};
+    auto stream_status = GetFFIReaderStream(reader, &c_stream);
+    if (stream_status.error_code != 0) {
+        return arrow::Status::Invalid("get_ffi_stream: " +
+                                      ConsumeCStatusMessage(stream_status));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto batch_reader,
+                          arrow::ImportRecordBatchReader(&c_stream));
+
     std::vector<int64_t> out;
     while (true) {
         std::shared_ptr<arrow::RecordBatch> batch;
-        auto status = batch_reader->ReadNext(&batch);
-        if (!status.ok()) {
-            ThrowInfo(milvus::ErrorCode::UnexpectedError,
-                      "scan read failed: {}",
-                      status.ToString());
+        auto st = batch_reader->ReadNext(&batch);
+        if (!st.ok()) {
+            return arrow::Status::Invalid("read_next: " + st.ToString());
         }
         if (!batch) {
             break;
@@ -305,15 +438,25 @@ ReadIdsViaScanReader(
     return out;
 }
 
+void
+ExpectFooterMagicError(const arrow::Status& status, const char* context) {
+    ASSERT_FALSE(status.ok()) << context << " expected footer error, got OK";
+    const auto msg = status.ToString();
+    EXPECT_TRUE(msg.find("Parquet magic") != std::string::npos ||
+                msg.find("footer") != std::string::npos ||
+                msg.find("Invalid") != std::string::npos)
+        << context << " unexpected error: " << msg;
+}
+
 }  // namespace
 
-// Verifies F2 & F4 across C++ QueryNode (ChunkedSegmentSealedImpl), Index build
-// (VisitFieldDataFromManifest), and Scan/Function reader (MakeScanProperties):
-// - Positive hit proven via Parquet tail-zeroing;
-// - reader.footer_bundle.enable=false completely bypasses bundle;
-// - Missing bundle, corrupt bundle, and v10 (no-bundle) manifest degrade to
-//   native tail read;
-// - Real data-source errors surface rather than being swallowed.
+// Verifies F2 & F4 across real Milvus C++ paths:
+// - QueryNode: ChunkedSegmentSealedImpl (startup readEnabled=true from init_gtest);
+// - Index Build: AdaptBuildIndexInfo -> MakeStorageProperties -> VisitFieldDataFromManifest;
+// - Function/Scan FFI Reader: NewPackedFFIReaderWithManifest -> GetFFIReaderStream;
+// Exercises positive hit (tail-zeroed), real InitFooterBundleConfig(false, false) bypass,
+// corrupt/missing bundle fallbacks, and real data-source error propagation with explicit
+// status checks (never calling ValueOrDie on expected failures).
 TEST(ExternalFooterBundleTest,
      QueryNodeIndexAndScanReadersHitBundleAndDegradeCleanly) {
     auto fs = GetDefaultArrowFileSystem();
@@ -321,22 +464,26 @@ TEST(ExternalFooterBundleTest,
     FooterBundleTempDirGuard guard(fs, root);
     ASSERT_TRUE(fs->CreateDir(root).ok());
 
+    auto restore_cfg = folly::makeGuard([] {
+        auto st = InitFooterBundleConfig(false, true);
+        (void)ConsumeCStatusMessage(st);
+    });
+
     const std::string ext_file_0 = root + "/ext/part-0.parquet";
     const std::string ext_file_1 = root + "/ext/part-1.parquet";
-    const std::vector<int64_t> ids0{10, 20, 30};
-    const std::vector<int64_t> ids1{40, 50};
     const std::vector<int64_t> all_ids{10, 20, 30, 40, 50};
-    WriteExternalParquetFile(fs, ext_file_0, ids0, {"a0", "a1", "a2"});
-    WriteExternalParquetFile(fs, ext_file_1, ids1, {"b0", "b1"});
+    WriteExternalParquetFile(fs, ext_file_0, {10, 20, 30}, {"a0", "a1", "a2"});
+    WriteExternalParquetFile(fs, ext_file_1, {40, 50}, {"b0", "b1"});
     const auto orig_bytes_0 = ReadLocalFileBytes(ext_file_0);
     const auto orig_bytes_1 = ReadLocalFileBytes(ext_file_1);
 
     const auto base_props =
         storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
     ASSERT_NE(base_props, nullptr);
-    auto [schema, id_field_schema] = BuildExternalParquetSchema(root + "/ext");
+    auto [schema, id_field_schema] =
+        BuildExternalParquetSchema(kValidExternalSource);
 
-    // 1) Old-style manifest (write disabled -> no footer bundles).
+    // 1) Old-style no-bundle manifest reads cleanly across all 3 real Milvus C++ paths.
     const std::string old_base = root + "/seg_old";
     {
         auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
@@ -344,17 +491,26 @@ TEST(ExternalFooterBundleTest,
         group->columns = {"id", "label"};
         group->files.push_back({ext_file_0, 0, 3, {}});
         group->files.push_back({ext_file_1, 0, 2, {}});
-        auto txn = milvus_storage::api::transaction::Transaction::Open(
-                       fs, old_base)
-                       .ValueOrDie();
-        txn->AddColumnGroup(group);
-        const auto ver = txn->Commit().ValueOrDie();
-        const auto old_manifest = MakeManifestPathJSON(old_base, ver);
-        EXPECT_EQ(
-            ReadIdsFromChunkedSegment(old_manifest, schema, 4001, 5), all_ids);
-        EXPECT_EQ(ReadIdsViaIndexManifestVisitor(
-                      old_manifest, base_props, id_field_schema, 4001),
-                  all_ids);
+        auto txn_res =
+            milvus_storage::api::transaction::Transaction::Open(fs, old_base);
+        ASSERT_TRUE(txn_res.ok()) << txn_res.status().ToString();
+        (*txn_res)->AddColumnGroup(group);
+        auto ver_res = (*txn_res)->Commit();
+        ASSERT_TRUE(ver_res.ok()) << ver_res.status().ToString();
+        const auto old_manifest = MakeManifestPathJSON(old_base, *ver_res);
+
+        auto qn = ReadIdsFromChunkedSegment(old_manifest, schema, 4001, 5);
+        ASSERT_TRUE(qn.ok()) << qn.status().ToString();
+        EXPECT_EQ(*qn, all_ids);
+
+        auto idx = ReadIdsViaIndexBuildAdapter(
+            old_manifest, id_field_schema, root, 4001, 5);
+        ASSERT_TRUE(idx.ok()) << idx.status().ToString();
+        EXPECT_EQ(*idx, all_ids);
+
+        auto ffi = ReadIdsViaFFIPackedReader(old_base, *ver_res, root);
+        ASSERT_TRUE(ffi.ok()) << ffi.status().ToString();
+        EXPECT_EQ(*ffi, all_ids);
     }
 
     // 2) Bundled Manifest v11 with segment.footer_bundle.enable=true.
@@ -374,18 +530,18 @@ TEST(ExternalFooterBundleTest,
     ASSERT_TRUE(milvus_storage::FooterBundleBuilder::BuildForColumnGroups(
                     bundled_base, groups, build_props)
                     .ok());
-    ASSERT_FALSE(group->footer_bundles.empty())
-        << "FooterBundleBuilder must emit at least one bundle shard";
+    ASSERT_EQ(group->footer_bundles.size(), 1u);
 
-    auto txn =
-        milvus_storage::api::transaction::Transaction::Open(fs, bundled_base)
-            .ValueOrDie();
-    txn->AddColumnGroup(group);
-    const auto bundled_ver = txn->Commit().ValueOrDie();
+    auto txn_res =
+        milvus_storage::api::transaction::Transaction::Open(fs, bundled_base);
+    ASSERT_TRUE(txn_res.ok()) << txn_res.status().ToString();
+    (*txn_res)->AddColumnGroup(group);
+    auto ver_res = (*txn_res)->Commit();
+    ASSERT_TRUE(ver_res.ok()) << ver_res.status().ToString();
+    const int64_t bundled_ver = *ver_res;
     const auto bundled_manifest =
         MakeManifestPathJSON(bundled_base, bundled_ver);
 
-    // Record original bundle bytes on disk for corrupt/missing fallback tests.
     const std::string bundle_disk_path =
         bundled_base + "/_metadata/" +
         std::filesystem::path(group->footer_bundles[0].path)
@@ -394,75 +550,116 @@ TEST(ExternalFooterBundleTest,
     const auto orig_bundle_bytes = ReadLocalFileBytes(bundle_disk_path);
     ASSERT_FALSE(orig_bundle_bytes.empty());
 
-    // 3) POSITIVE BUNDLE HIT PROOF across QueryNode, Index, and Scan readers:
+    // 3) POSITIVE BUNDLE HIT PROOF across QueryNode, Index Adapter, and FFI Packed Reader:
     // Zero ONLY the trailing footer bytes of both Parquet files!
     ZeroParquetFooterTail(ext_file_0);
     ZeroParquetFooterTail(ext_file_1);
 
-    // QueryNode ChunkedSegmentSealedImpl MUST hit the bundle and return exact rows.
-    EXPECT_EQ(
-        ReadIdsFromChunkedSegment(bundled_manifest, schema, 4002, 5), all_ids);
+    auto qn_hit = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4002, 5);
+    ASSERT_TRUE(qn_hit.ok()) << qn_hit.status().ToString();
+    EXPECT_EQ(*qn_hit, all_ids);
 
-    // Index build VisitFieldDataFromManifest MUST hit the bundle and return exact rows.
-    EXPECT_EQ(ReadIdsViaIndexManifestVisitor(
-                  bundled_manifest, base_props, id_field_schema, 4002),
-              all_ids);
+    auto idx_hit = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4002, 5);
+    ASSERT_TRUE(idx_hit.ok()) << idx_hit.status().ToString();
+    EXPECT_EQ(*idx_hit, all_ids);
 
-    // Scan / Function reader via MakeScanProperties MUST hit the bundle and return exact rows.
-    auto scan_props = MakeScanProperties(base_props);
-    EXPECT_EQ(ReadIdsViaScanReader(bundled_base, bundled_ver, scan_props),
-              all_ids);
+    auto ffi_hit = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    ASSERT_TRUE(ffi_hit.ok()) << ffi_hit.status().ToString();
+    EXPECT_EQ(*ffi_hit, all_ids);
 
-    // 4) KILL-SWITCH BYPASS: reader.footer_bundle.enable=false MUST bypass bundle
-    // and fail on tail-zeroed Parquet files across both Index and Scan readers.
-    auto disabled_props =
-        std::make_shared<milvus_storage::api::Properties>(*base_props);
-    (*disabled_props)[PROPERTY_READER_FOOTER_BUNDLE_ENABLE] = false;
-    EXPECT_ANY_THROW(ReadIdsViaIndexManifestVisitor(
-        bundled_manifest, disabled_props, id_field_schema, 4003));
-    EXPECT_ANY_THROW(
-        ReadIdsViaScanReader(bundled_base, bundled_ver, disabled_props));
+    // 4) KILL-SWITCH BYPASS through real InitFooterBundleConfig(false, false):
+    // Both Index Build Adapter and FFI Packed Reader construct properties via
+    // MakeStorageProperties -> ApplyFooterBundleConfig and MUST bypass the bundle.
+    // (QueryNode ChunkedSegmentSealedImpl startup readEnabled=false is verified
+    // in a fresh process before InitArrowFileSystem in initcore tests.)
+    auto dis_st = InitFooterBundleConfig(false, false);
+    ASSERT_EQ(dis_st.error_code, 0) << ConsumeCStatusMessage(dis_st);
+
+    auto idx_dis_bad = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4003, 5);
+    ExpectFooterMagicError(idx_dis_bad.status(), "Index readEnabled=false tail-zeroed");
+
+    auto ffi_dis_bad = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    ExpectFooterMagicError(ffi_dis_bad.status(), "FFI reader readEnabled=false tail-zeroed");
 
     // Restore intact Parquet files: disabled switch MUST succeed via native tail read.
     WriteLocalFileBytes(ext_file_0, orig_bytes_0);
     WriteLocalFileBytes(ext_file_1, orig_bytes_1);
-    EXPECT_EQ(ReadIdsViaIndexManifestVisitor(
-                  bundled_manifest, disabled_props, id_field_schema, 4004),
-              all_ids);
-    EXPECT_EQ(ReadIdsViaScanReader(bundled_base, bundled_ver, disabled_props),
-              all_ids);
 
-    // 5) CORRUPT BUNDLE FALLBACK: corrupting bundle bytes degrades cleanly to native read.
+    auto idx_dis_ok = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4004, 5);
+    ASSERT_TRUE(idx_dis_ok.ok()) << idx_dis_ok.status().ToString();
+    EXPECT_EQ(*idx_dis_ok, all_ids);
+
+    auto ffi_dis_ok = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    ASSERT_TRUE(ffi_dis_ok.ok()) << ffi_dis_ok.status().ToString();
+    EXPECT_EQ(*ffi_dis_ok, all_ids);
+
+    // Re-enable readEnabled=true for fallback and source-error checks.
+    auto ena_st = InitFooterBundleConfig(false, true);
+    ASSERT_EQ(ena_st.error_code, 0) << ConsumeCStatusMessage(ena_st);
+
+    // 5) CORRUPT BUNDLE FALLBACK across QueryNode, Index Adapter, and FFI Packed Reader.
     WriteLocalFileBytes(bundle_disk_path,
                         std::vector<uint8_t>(orig_bundle_bytes.size(), 0x5A));
-    EXPECT_EQ(
-        ReadIdsFromChunkedSegment(bundled_manifest, schema, 4005, 5), all_ids);
-    EXPECT_EQ(ReadIdsViaIndexManifestVisitor(
-                  bundled_manifest, base_props, id_field_schema, 4005),
-              all_ids);
+    auto qn_corrupt = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4005, 5);
+    ASSERT_TRUE(qn_corrupt.ok()) << qn_corrupt.status().ToString();
+    EXPECT_EQ(*qn_corrupt, all_ids);
 
-    // 6) MISSING BUNDLE FALLBACK: deleting bundle degrades cleanly to native read.
+    auto idx_corrupt = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4005, 5);
+    ASSERT_TRUE(idx_corrupt.ok()) << idx_corrupt.status().ToString();
+    EXPECT_EQ(*idx_corrupt, all_ids);
+
+    auto ffi_corrupt = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    ASSERT_TRUE(ffi_corrupt.ok()) << ffi_corrupt.status().ToString();
+    EXPECT_EQ(*ffi_corrupt, all_ids);
+
+    // 6) MISSING BUNDLE FALLBACK across QueryNode, Index Adapter, and FFI Packed Reader.
     ASSERT_TRUE(std::filesystem::remove(bundle_disk_path));
-    EXPECT_EQ(
-        ReadIdsFromChunkedSegment(bundled_manifest, schema, 4006, 5), all_ids);
-    EXPECT_EQ(ReadIdsViaIndexManifestVisitor(
-                  bundled_manifest, base_props, id_field_schema, 4006),
-              all_ids);
+    auto qn_missing = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4006, 5);
+    ASSERT_TRUE(qn_missing.ok()) << qn_missing.status().ToString();
+    EXPECT_EQ(*qn_missing, all_ids);
 
-    // 7) REAL DATA-SOURCE ERROR PROPAGATION: intact bundle + missing Parquet file MUST fail.
+    auto idx_missing = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4006, 5);
+    ASSERT_TRUE(idx_missing.ok()) << idx_missing.status().ToString();
+    EXPECT_EQ(*idx_missing, all_ids);
+
+    auto ffi_missing = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    ASSERT_TRUE(ffi_missing.ok()) << ffi_missing.status().ToString();
+    EXPECT_EQ(*ffi_missing, all_ids);
+
+    // 7) REAL DATA-SOURCE ERROR PROPAGATION with intact bundle:
+    // (a) Corrupted Parquet data pages must surface read error;
     WriteLocalFileBytes(bundle_disk_path, orig_bundle_bytes);
+    CorruptParquetDataPages(ext_file_0);
+    auto qn_bad_data = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4007, 5);
+    EXPECT_FALSE(qn_bad_data.ok()) << "QueryNode must surface corrupted data pages";
+    auto idx_bad_data = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4007, 5);
+    EXPECT_FALSE(idx_bad_data.ok()) << "Index must surface corrupted data pages";
+    auto ffi_bad_data = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    EXPECT_FALSE(ffi_bad_data.ok()) << "FFI reader must surface corrupted data pages";
+
+    // (b) Missing external Parquet file must surface file-not-found error.
+    WriteLocalFileBytes(ext_file_0, orig_bytes_0);
     ASSERT_TRUE(std::filesystem::remove(ext_file_1));
-    EXPECT_ANY_THROW(
-        ReadIdsFromChunkedSegment(bundled_manifest, schema, 4007, 5));
-    EXPECT_ANY_THROW(ReadIdsViaIndexManifestVisitor(
-        bundled_manifest, base_props, id_field_schema, 4007));
+    auto qn_no_file = ReadIdsFromChunkedSegment(bundled_manifest, schema, 4008, 5);
+    EXPECT_FALSE(qn_no_file.ok()) << "QueryNode must surface missing external file";
+    auto idx_no_file = ReadIdsViaIndexBuildAdapter(
+        bundled_manifest, id_field_schema, root, 4008, 5);
+    EXPECT_FALSE(idx_no_file.ok()) << "Index must surface missing external file";
+    auto ffi_no_file = ReadIdsViaFFIPackedReader(bundled_base, bundled_ver, root);
+    EXPECT_FALSE(ffi_no_file.ok()) << "FFI reader must surface missing external file";
 }
 
 // Verifies F4 encrypted-file skip: in a mixed group containing a real AES-GCM
 // encrypted Parquet file and a plaintext Parquet peer, FooterBundleBuilder skips
-// the encrypted file and bundles the plaintext peer. Reading with a key_retriever
-// hits the bundle for the plaintext peer (proven via tail-zeroing) and decrypts
-// the encrypted file natively.
+// the encrypted file and bundles the plaintext peer. Reading with a raw-key
+// key_retriever hits the bundle for the plaintext peer (proven via tail-zeroing)
+// and decrypts the encrypted file natively.
 TEST(ExternalFooterBundleTest,
      EncryptedParquetFileSkippedWhilePlaintextPeerHitsBundle) {
     auto fs = GetDefaultArrowFileSystem();
@@ -473,7 +670,6 @@ TEST(ExternalFooterBundleTest,
     const std::string plain_file = root + "/ext/plain.parquet";
     const std::string enc_file = root + "/ext/encrypted.parquet";
     const std::string raw_aes_key = "0123456789abcdef";  // 16-byte AES-128 key
-    const std::string b64_aes_key = arrow::util::base64_encode(raw_aes_key);
 
     ::parquet::FileEncryptionProperties::Builder enc_builder(raw_aes_key);
     enc_builder.footer_key_metadata("k1");
@@ -497,11 +693,15 @@ TEST(ExternalFooterBundleTest,
     group->files.push_back({enc_file, 0, 2, {}});
     groups.push_back(group);
 
-    ASSERT_TRUE(milvus_storage::FooterBundleBuilder::BuildForColumnGroups(
-                    seg_base, groups, build_props)
-                    .ok());
-    ASSERT_FALSE(group->footer_bundles.empty())
+    auto build_st = milvus_storage::FooterBundleBuilder::BuildForColumnGroups(
+        seg_base, groups, build_props);
+    ASSERT_TRUE(build_st.ok()) << build_st.ToString();
+    ASSERT_EQ(group->footer_bundles.size(), 1u)
         << "plaintext peer must still be bundled when an encrypted file is skipped";
+    EXPECT_EQ(group->footer_bundles[0].min_path, plain_file);
+    EXPECT_EQ(group->footer_bundles[0].max_path, plain_file);
+    EXPECT_TRUE(group->files[0].properties.count("footer_size") == 1u);
+    EXPECT_TRUE(group->files[1].properties.count("footer_size") == 0u);
 
     // Zero ONLY the plaintext file's tail footer; encrypted file stays intact.
     ZeroParquetFooterTail(plain_file);
@@ -514,15 +714,18 @@ TEST(ExternalFooterBundleTest,
     auto reader = milvus_storage::api::Reader::create(
         cgs, arrow_schema, needed, base_props);
     reader->set_keyretriever(
-        [b64_aes_key](const std::string& meta) -> std::string {
-            return meta == "k1" ? b64_aes_key : std::string();
+        [raw_aes_key](const std::string& meta) -> std::string {
+            return meta == "k1" ? raw_aes_key : std::string();
         });
 
-    auto batch_reader = reader->get_record_batch_reader().ValueOrDie();
+    auto batch_reader_res = reader->get_record_batch_reader();
+    ASSERT_TRUE(batch_reader_res.ok()) << batch_reader_res.status().ToString();
+    auto batch_reader = *batch_reader_res;
     std::vector<int64_t> got_ids;
     while (true) {
         std::shared_ptr<arrow::RecordBatch> batch;
-        ASSERT_TRUE(batch_reader->ReadNext(&batch).ok());
+        auto read_st = batch_reader->ReadNext(&batch);
+        ASSERT_TRUE(read_st.ok()) << read_st.ToString();
         if (!batch) {
             break;
         }
