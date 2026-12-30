@@ -99,8 +99,12 @@ AsyncFileIO::WriteAt(int fd,
     if (ring_) {
         io_uring_sqe sqe{};
         io_uring_prep_write(&sqe, fd, data.data(), data.size(), offset);
-        if (order_.priority == LoadSchedulingPriority::Low)
-            sqe.ioprio = IoUringExecutor::kIdleIoPriority;
+        if (order_.priority == LoadSchedulingPriority::Low) {
+            // Older Linux headers lack <linux/ioprio.h>. Bits 15:13 encode
+            // the priority class (3 for IOPRIO_CLASS_IDLE).
+            constexpr auto kIdleIoPriority = 3U << 13;
+            sqe.ioprio = kIdleIoPriority;
+        }
         const auto result = co_await ring_->Submit(sqe, order_);
         co_return result.res;
     }

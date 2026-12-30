@@ -59,8 +59,10 @@ class AsyncFileIO {
     [[nodiscard]] folly::coro::Task<int>
     SyncData(int fd) const;
 
-    // Await all operations first. Both backends close on a file worker.
-    // The worker sets fd to -1 before close(2), including on syscall failure.
+    // Await all operations first. Close borrows the fd variable by reference.
+    // Keep it alive and do not access or reuse it from task creation until
+    // completion. Both backends set fd to -1 on the worker before close(2),
+    // even if the syscall fails.
     [[nodiscard]] folly::coro::Task<int>
     Close(int& fd) const;
 

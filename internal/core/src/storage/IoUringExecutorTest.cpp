@@ -152,15 +152,16 @@ TEST_F(IoUringExecutorTest, PreservesWritePriorityAndOffset) {
     SCOPE_EXIT {
         std::fclose(file);
     };
+    static constexpr auto kIdle = 3U << 13;  // IOPRIO_CLASS_IDLE
     OnPrepare([](io_uring_sqe& entry) {
         EXPECT_EQ(entry.opcode, IORING_OP_WRITE);
-        EXPECT_EQ(entry.ioprio, IoUringExecutor::kIdleIoPriority);
+        EXPECT_EQ(entry.ioprio, kIdle);
         EXPECT_EQ(entry.off, 4096);
     });
     const char byte = 'x';
     io_uring_sqe sqe{};
     io_uring_prep_write(&sqe, fileno(file), &byte, 1, 4096);
-    sqe.ioprio = IoUringExecutor::kIdleIoPriority;
+    sqe.ioprio = kIdle;
     const auto result =
         blockingWait(ring->Submit(sqe, {LoadSchedulingPriority::Low, 1}));
     EXPECT_EQ(result.res, 1);

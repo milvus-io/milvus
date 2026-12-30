@@ -46,10 +46,6 @@ class IoUringExecutor {
     IoUringExecutor&
     operator=(IoUringExecutor&&) = delete;
 
-    // Linux encodes IOPRIO_CLASS_IDLE (3) in bits 15:13. Older userspace
-    // headers do not provide linux/ioprio.h.
-    static constexpr uint16_t kIdleIoPriority = 3U << 13;
-
     // Each ring applies the shared limit independently on its next batch.
     // Existing requests drain normally. Values outside [1, 128] restore 64.
     static void
