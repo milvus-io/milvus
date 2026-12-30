@@ -50,6 +50,7 @@
 #include "storage/PrefetchThreadPool.h"
 #include "storage/Util.h"
 #include "test_utils/cachinglayer_test_utils.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace {

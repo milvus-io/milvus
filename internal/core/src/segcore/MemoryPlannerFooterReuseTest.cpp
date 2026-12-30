@@ -38,7 +38,6 @@
 #include "monitor/Monitor.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
-#include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
 
@@ -432,7 +431,7 @@ TEST_F(GrowingFooterTest, CancelWhileWaitingForSlots) {
     using namespace std::chrono_literals;
     admission.SetCapacitySlots(1);
     auto lease = folly::coro::blockingWait(
-        storage::AcquireMetadataLoadSlotAsync(priority));
+        admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
     folly::CancellationSource cancel;
     OpContext ctx(cancel.getToken());
     ctx.runtime_load_priority = LoadSchedulingPriority::Low;

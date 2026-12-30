@@ -65,6 +65,7 @@
 #include "common/Utils.h"
 #include "common/Span.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/VectorArray.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
@@ -546,7 +547,9 @@ class WarmupTestReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string&) const override {
+    get_record_batch_reader(const std::string&,
+                            folly::Executor::KeepAlive<>,
+                            size_t) const override {
         return arrow::Status::NotImplemented("warmup test reader");
     }
 

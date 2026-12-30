@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"

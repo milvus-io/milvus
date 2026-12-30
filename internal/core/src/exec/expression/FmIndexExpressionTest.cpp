@@ -35,6 +35,7 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanProto.h"
 #include "test_utils/GenExprProto.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 

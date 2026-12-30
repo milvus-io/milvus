@@ -148,7 +148,10 @@ impl Session {
                     &mut self.searcher,
                     text,
                     SummarySink {
-                        control: &control,
+                        matcher: &matcher,
+                        count_occurrences: self._plan.result_mode() == ResultMode::Count
+                            && self._plan.only_matching(),
+                        matching_lines: 0,
                         result: &mut summary,
                         limit,
                     },
@@ -162,6 +165,7 @@ impl Session {
                 text,
                 ResultSink {
                     input_index,
+                    plan: &self._plan,
                     matcher: &matcher,
                     lines: &mut lines,
                     budget: &mut budget,
@@ -185,21 +189,30 @@ impl Session {
 }
 
 // Multi-line search is disabled, so each matched callback is one matching line.
-// Summary modes never enumerate spans, copy text, or allocate line objects.
-struct SummarySink<'a, 'b> {
-    control: &'a Control<'b>,
+struct SummarySink<'a, 'b, 'c> {
+    matcher: &'a CheckedMatcher<'b, 'c>,
+    count_occurrences: bool,
+    matching_lines: u64,
     result: &'a mut TextResult,
     limit: Option<u64>,
 }
 
-impl Sink for SummarySink<'_, '_> {
+impl Sink for SummarySink<'_, '_, '_> {
     type Error = Error;
 
-    fn matched(&mut self, _: &Searcher, _: &SinkMatch<'_>) -> Result<bool, Error> {
-        self.control.check()?;
+    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Error> {
+        self.matcher.control.check()?;
         self.result.matched = true;
-        self.result.count += 1;
-        if self.limit.is_some_and(|limit| self.result.count >= limit) {
+        self.matching_lines += 1;
+        if self.count_occurrences {
+            self.matcher.each_match(logical(mat.bytes()), |_| {
+                self.result.count += 1;
+                Ok(())
+            })?;
+        } else {
+            self.result.count += 1;
+        }
+        if self.limit.is_some_and(|limit| self.matching_lines >= limit) {
             // Do not scan the tail merely to establish an exact count.
             self.result.complete = false;
             return Ok(false);
@@ -208,56 +221,31 @@ impl Sink for SummarySink<'_, '_> {
     }
 }
 
-fn collect_spans(
-    matcher: &CheckedMatcher<'_, '_>,
-    bytes: &[u8],
-    budget: &mut ResultBudget,
-    overhead: ResultOverhead,
-) -> Result<Vec<Span>, Error> {
-    // Enumerate on one complete logical line without LF.
-    // Absolute anchors are line-local; an empty match at EOF is a valid span.
-    let mut spans = Vec::new();
-    matcher
-        .try_find_iter_at(bytes, 0, |m| -> Result<bool, Error> {
-            budget.charge(size_of::<Span>())?;
-            budget.charge(overhead.span)?;
-            spans.try_reserve(1)?;
-            spans.push(Span {
-                start: m.start() as u64,
-                end: m.end() as u64,
-            });
-            Ok(true)
-        })
-        .map_err(|_| matcher.take_error())??;
-    Ok(spans)
+fn logical(raw: &[u8]) -> &[u8] {
+    raw.strip_suffix(b"\n").unwrap_or(raw)
 }
 
-// Charge context and matching lines identically before copying their content.
-fn push_line(
-    lines: &mut Vec<Line>,
-    content: &str,
-    is_match: bool,
-    line_number: u64,
-    start: u64,
-    spans: Vec<Span>,
-    budget: &mut ResultBudget,
-    overhead: ResultOverhead,
-) -> Result<(), Error> {
-    budget.charge(size_of::<Line>())?;
-    budget.charge(overhead.line)?;
-    budget.charge(content.len())?;
-    let mut owned = String::new();
-    owned.try_reserve_exact(content.len())?;
-    owned.push_str(content);
-    lines.try_reserve(1)?;
-    lines.push(Line {
-        line_number,
-        line_start_offset: start,
-        content: owned.into_boxed_str(),
-        is_match,
-        spans: spans.into_boxed_slice(),
-    });
-    Ok(())
+// Byte-mode matches may split a character. Expand only across a valid code point.
+fn split_char(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    if !matches!(bytes.get(at), Some(0x80..=0xbf)) {
+        return None;
+    }
+    let start = (at.saturating_sub(3)..at)
+        .rev()
+        .find(|&i| !matches!(bytes[i], 0x80..=0xbf))?;
+    let width = bytes[start].leading_ones() as usize;
+    let end = start + width;
+    if (2..=4).contains(&width) && at < end && std::str::from_utf8(bytes.get(start..end)?).is_ok() {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+enum Item {
+    Context,
+    FullMatch,
+    Occurrence(Span),
 }
 
 struct Control<'a> {
@@ -277,6 +265,7 @@ impl Control<'_> {
 // This Sink only builds the Milvus result and accounts for its allocations.
 struct ResultSink<'a, 'b, 'c> {
     input_index: usize,
+    plan: &'a Plan,
     matcher: &'a CheckedMatcher<'b, 'c>,
     lines: &'a mut Vec<Line>,
     budget: &'a mut ResultBudget,
@@ -289,53 +278,99 @@ impl ResultSink<'_, '_, '_> {
         bytes: &[u8],
         line_number: Option<u64>,
         offset: u64,
-        spans: Vec<Span>,
-        is_match: bool,
-    ) -> Result<bool, Error> {
+        item: Item,
+    ) -> Result<(), Error> {
         self.matcher.control.check()?;
-        // Only lines retained for JSON details need to be valid UTF-8.
-        let content = std::str::from_utf8(bytes).map_err(|source| Error::InvalidUtf8 {
-            kind: InputKind::Text,
-            index: self.input_index,
-            source,
+        let cap = self.plan.max_columns();
+        let omitted = cap != 0 && bytes.len() as u64 > cap;
+        let content = std::str::from_utf8(if omitted { &[] } else { bytes }).map_err(|source| {
+            Error::InvalidUtf8 {
+                kind: InputKind::Text,
+                index: self.input_index,
+                source,
+            }
         })?;
         let line_number = line_number.ok_or(Error::Internal("searcher omitted line number"))?;
-        push_line(
-            self.lines,
-            content,
-            is_match,
+        self.budget.charge(size_of::<Line>())?;
+        self.budget.charge(self.overhead.line)?;
+        self.budget.charge(content.len())?;
+        let mut spans = Vec::new();
+        if !omitted {
+            match item {
+                Item::Context => {}
+                Item::Occurrence(span) => {
+                    self.budget.charge(size_of::<Span>())?;
+                    self.budget.charge(self.overhead.span)?;
+                    spans.try_reserve_exact(1)?;
+                    spans.push(span);
+                }
+                Item::FullMatch => self.matcher.each_match(logical(bytes), |m| {
+                    self.budget.charge(size_of::<Span>())?;
+                    self.budget.charge(self.overhead.span)?;
+                    spans.try_reserve(1)?;
+                    spans.push(Span {
+                        start: m.start() as u64,
+                        end: m.end() as u64,
+                    });
+                    Ok(())
+                })?,
+            }
+        }
+        let mut owned = String::new();
+        owned.try_reserve_exact(content.len())?;
+        owned.push_str(content);
+        self.lines.try_reserve(1)?;
+        self.lines.push(Line {
             line_number,
-            offset,
-            spans,
-            self.budget,
-            self.overhead,
-        )?;
-        self.matcher.control.check()?;
-        Ok(true)
+            line_start_offset: offset,
+            content: owned.into_boxed_str(),
+            is_match: !matches!(item, Item::Context),
+            spans: spans.into_boxed_slice(),
+        });
+        self.matcher.control.check()
     }
 }
 
 impl Sink for ResultSink<'_, '_, '_> {
     type Error = Error;
     fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Error> {
-        let bytes = mat.bytes().strip_suffix(b"\n").unwrap_or(mat.bytes());
-        let spans = collect_spans(self.matcher, bytes, self.budget, self.overhead)?;
-        self.emit(
-            mat.bytes(),
-            mat.line_number(),
-            mat.absolute_byte_offset(),
-            spans,
-            true,
-        )
+        let offset = mat.absolute_byte_offset();
+        let number = mat.line_number();
+        if self.plan.only_matching() {
+            let bytes = logical(mat.bytes());
+            self.matcher.each_match(bytes, |m| {
+                let (mut start, mut end) = (m.start(), m.end());
+                if !m.is_empty() {
+                    if let Some((s, _)) = split_char(bytes, start) {
+                        start = s;
+                    }
+                    if let Some((_, e)) = split_char(bytes, end) {
+                        end = e;
+                    }
+                }
+                self.emit(
+                    &bytes[start..end],
+                    number,
+                    offset + start as u64,
+                    Item::Occurrence(Span {
+                        start: (m.start() - start) as u64,
+                        end: (m.end() - start) as u64,
+                    }),
+                )
+            })?;
+        } else {
+            self.emit(mat.bytes(), number, offset, Item::FullMatch)?;
+        }
+        Ok(true)
     }
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, Error> {
         self.emit(
             context.bytes(),
             context.line_number(),
             context.absolute_byte_offset(),
-            Vec::new(),
-            false,
-        )
+            Item::Context,
+        )?;
+        Ok(true)
     }
 }
 
@@ -377,6 +412,16 @@ impl CheckedMatcher<'_, '_> {
             .take()
             .unwrap_or(Error::Internal("missing matcher error"))
     }
+    // Logical lines exclude LF but include zero-width matches at EOF.
+    fn each_match(
+        &self,
+        bytes: &[u8],
+        mut visit: impl FnMut(Match) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.try_find_iter_at(bytes, 0, |m| visit(m).map(|_| true))
+            .map_err(|_| self.take_error())?
+    }
+
     fn search<S: Sink<Error = Error>>(
         &self,
         searcher: &mut Searcher,
@@ -585,9 +630,8 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_control_rejects_no_match_calls() {
+    fn cancellation_interrupts_enumeration_and_rejects_later_calls() {
         let session = session();
-        session.cancellation_token().cancel();
         let control = Control {
             cancellation: &session.cancellation,
         };
@@ -596,6 +640,16 @@ mod tests {
             control: &control,
             failure: Cell::new(None),
         };
+        let mut seen = 0;
+        let result = matcher.each_match(&[b'a'; 1024], |_| {
+            seen += 1;
+            if seen == 10 {
+                session.cancellation.cancel();
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(seen, 10);
         assert!(matcher.find_at(b"no hits", 0).is_err());
         assert!(matches!(matcher.take_error(), Error::Cancelled));
         for text in [b"no hits".as_slice(), b"a", b""] {
@@ -614,6 +668,7 @@ mod tests {
         };
         let sink = ResultSink {
             input_index: 0,
+            plan: &session._plan,
             matcher: &matcher,
             lines: &mut lines,
             budget: &mut budget,

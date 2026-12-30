@@ -33,8 +33,8 @@ remains separate because it also serves other operators.
 
 The details result is now a JSON object containing `items`, as specified in
 [Section 14](#14-result-object-format-and-planned-parameter-extensions).
-Matching-line count (`-c`) and existence (`-l`) modes are implemented; other
-new option aliases in that section remain planned;
+Matching-line count (`-c`), existence (`-l`), and output shaping (`-o`, `-M`)
+are implemented; other new option aliases in that section remain planned;
 the supported-option whitelist describes the implemented parser. There is no
 legacy-format switch or dual-format implementation.
 
@@ -86,15 +86,14 @@ input; values are never concatenated across records. C++ skips database NULLs
 and retains the mapping from batch positions to segment offsets.
 
 The request supplies an rg-style `arguments` string and a separate field name.
-Supported flags are repeated `-e`, `-F`, `-i`/`-s`, `-w`/`-x`, `-m`, `-A`/`-B`/`-C`, and `-c`/`-l`, including the
+Supported flags are repeated `-e`, `-F`, `-i`/`-s`, `-w`/`-x`, `-m`, `-A`/`-B`/`-C`, `-o`, `-M`, and `-c`/`-l`, including the
 exact aliases in [the argument grammar](#51-argument-string-grammar-and-whitelist).
 Parsing and compilation happen on the execution node. The matcher performs no
 file traversal, external command execution, network access or terminal output.
 
-Matching is LF line-oriented. Matching details include line numbers and line
-start byte offsets within the field. Context lines are supported; multiline, smart case, CRLF normalization,
-fragment-only output,
-inversion, occurrence counts (`--count-matches`), PCRE2, transcoding and replacement are unsupported. The
+Matching is LF line-oriented. Matching details include line numbers and item
+start byte offsets within the field. Context lines and output shaping (`-o`, `-M`) are supported; multiline, smart case, CRLF normalization,
+inversion, standalone `--count-matches`, PCRE2, transcoding and replacement are unsupported. The
 parser rejects unlisted flags, including flags whose supplied value would make
 them a no-op. There is no fallback to a different matcher.
 
@@ -741,7 +740,9 @@ produces the following logical spec (field identity is resolved by GrepOp on Que
 | `-A COUNT` | `--after-context COUNT` | Include COUNT following lines |
 | `-B COUNT` | `--before-context COUNT` | Include COUNT preceding lines |
 | `-C COUNT` | `--context COUNT` | Default both context sides to COUNT; explicit -A/-B take precedence |
-| `-c` | `--count` | Return matching-line count without line details |
+| `-o` | `--only-matching` | Emit one item per occurrence on matching lines |
+| `-M COUNT` | `--max-columns COUNT` | Omit text and spans for items exceeding COUNT bytes. Zero disables the cap |
+| `-c` | `--count` | Count matching lines, or occurrences with `-o` |
 | `-l` | `--files-with-matches` | Return `{}` for each matching text; stop matching at its first matching line |
 
 `-l` takes precedence over `-c` regardless of order. Summary modes validate
@@ -749,7 +750,7 @@ context options but ignore their windows. A capped count is a lower bound;
 `-m 0` selects nothing in all modes. See Section 14 for output semantics.
 
 Support attached `-ePATTERN`, `--regexp=PATTERN`, `-mCOUNT`, and `--max-count=COUNT`. Context counts also support attached short values (`-C2`) and long `=COUNT` values. Short flags can be grouped
-(e.g. `-Fi` or `-im2`); `e`, `m`, `A`, `B`, and `C` consume the remainder of their token or the next token.
+(e.g. `-Fi` or `-im2`); `e`, `m`, `M`, `A`, `B`, and `C` consume the remainder of their token or the next token.
 Attached short values also accept one leading `=` separator: `-e=foo`,
 `-m=+1`, `-A=1`, `-B=1`, `-C=1`, and grouped forms such as `-Fie=foo`.
 Strip only that separator: `-e==foo` and `-e =foo` both search for `=foo`.
@@ -779,8 +780,8 @@ Unknown flags and rg flags outside this whitelist fail
 at the execution node as typed request-input errors. The diagnostic names the offending
 option and reason; do not parse error messages for control flow. These Go
 parsing failures do not cross the Rust C API. There is no best-effort
-acceptance, ignored option, or fallback to ordinary Query. An unsupported flag
-fails even if its value would disable its effect, such as `--max-columns 0`.
+acceptance, ignored option, or fallback to ordinary Query. For example,
+`--max-columns-preview` is unsupported. See Section 14.7 for `-o`, `-co`, and `-M` semantics.
 
 | Actual argument string | First-phase outcome |
 |---|---|
@@ -875,11 +876,12 @@ All context bytes and metadata count toward existing result budgets.
 
 The normalized matching options are `pattern_kind` (regex/literal), `case_mode`
 (sensitive/insensitive), `boundary` (none/word/line), `result_mode`
-(details/count/exists), and optional `max_count`, plus unsigned `before_context`
-and `after_context` counts (default zero).
+(details/count/exists), `only_matching` (bool; 0/1 at C ABIs), `max_columns`
+(uint64 byte cap, default zero), and optional `max_count`, plus unsigned
+`before_context` and `after_context` counts (default zero).
 The in-process C ABIs represent presence separately as `has_max_count` (0/1),
 so explicit zero and unlimited remain distinct. Zero initialization selects
-regex, case-sensitive, no boundary or matching-line-count restriction. Reject unknown enum
+regex, case-sensitive, no boundary, full-line output, no column cap, or matching-line-count restriction. Reject unknown enum
 values when constructing the Go specification and at the Rust compile boundary.
 Word mode uses the pinned builder's
 Unicode word matching semantics; it is not a tokenizer or Chinese segmentation.
@@ -1731,8 +1733,8 @@ Cover:
 
 ## 14. Result Object Format and Planned Parameter Extensions
 
-**Status:** Details, matching-line count (`-c`) and existence (`-l`) modes are
-implemented. Other new aliases remain planned; verification requirements are listed below.
+**Status:** Details, matching-line count (`-c`), existence (`-l`), and output
+shaping (`-o`, `-M`) are implemented. Other new aliases remain planned; verification requirements are listed below.
 **Related issue:** [#55532](https://github.com/milvus-io/milvus/issues/55532).
 
 ### 14.1 Scope and format selection
@@ -1842,18 +1844,12 @@ it does not produce a count object. Invalid arguments still fail validation.
 Timeout, cancellation, allocation failure and output-budget failure remain
 errors, not successful partial count objects.
 
-`--count-matches` remains a future extension, not part of the initial `-c`
-implementation. It would count occurrences instead of matching lines. Its
-interaction with the matching-line cap and future multiline matching needs
-separate execution design and tests. Do not reinterpret `-c -o` as occurrence
-counting.
-
-The JSON object is extensible: consumers must tolerate unknown additional keys.
-Future extensions may add a `unit` field without removing existing fields or
-changing their types. An absent `unit` retains the current matching-line
-meaning; `-c` must continue to count lines. Occurrence counting must require an
-explicit new option and identify its unit, so existing requests and responses
-retain their meaning.
+With `-c -o` (or `-o -c`), `{"count": N}` counts occurrences across matching
+lines instead of matching lines, keeping the same JSON shape without a `unit`
+field. When `-m N` is active, matching still stops after processing the entire
+Nth matching line, so the reported occurrence count can exceed N. Plain `-c`
+continues to count matching lines, and standalone `--count-matches` is not
+added. See Section 14.7 for execution details.
 
 ### 14.4 Existence results
 
@@ -1879,25 +1875,26 @@ immediate cancellation of every distributed segment once one match is found.
 ### 14.5 Parameter behavior
 
 The existing argument grammar and lexical validation continue to apply.
-`-c/--count` and `-l/--files-with-matches` are supported. `-n`, `-S`, `-o`,
-`--count-matches` and their aliases remain planned and rejected by the parser.
+`-c/--count`, `-l/--files-with-matches`, `-o/--only-matching`, and
+`-M/--max-columns` are supported. `-n`, `-S`, and their aliases remain planned
+and rejected by the parser; `--count-matches` is unsupported.
 
-| Option | Planned effect on the result |
+| Option | Effect on the result |
 |---|---|
 | Default | Details object containing `items` |
 | `-A/-B/-C` and existing long aliases | Add context items in details mode |
-| `-n/--line-number` | Accept as no-op; item line numbers are always present |
-| `-S/--smart-case` | Change matching semantics, not the JSON shape |
-| `-o/--only-matching` | Accept as no-op for structured output; callers can extract byte ranges from original text |
-| `-c/--count` | Matching-line count object (`count`) |
+| `-n/--line-number` | Planned: accept as no-op; item line numbers are always present |
+| `-S/--smart-case` | Planned: change matching semantics, not the JSON shape |
+| `-o/--only-matching` | Emit one item per occurrence on matching lines; with `-c`, count occurrences |
+| `-M/--max-columns COUNT` | Omit text and spans for detail items exceeding COUNT bytes; `0` disables the cap |
+| `-c/--count` | Count object (`count`): matching lines, or occurrences with `-o` |
 | `-l/--files-with-matches` | Empty existence object |
-| `--count-matches` | Future count-object extension; remains unsupported initially |
+| `--count-matches` | Unsupported |
 
 For `-c` plus `-l`, existence takes precedence independent of argument order.
-Count/existence modes validate context options but do not generate context.
-`-o` never changes selection, context windows, counting units, or coordinates;
-in particular `-o -C 2` still returns requested context in details mode. This
-replaces the earlier discussion of suppressing context or emitting display hints.
+Count/existence modes validate context and `-M` options but ignore context
+windows and `-M`. In details mode, `-o` preserves document selection, line
+numbers, matching-line limits, and requested `-A`/`-B`/`-C` context windows.
 
 The last of `-i`, `-s`, `-S` determines the requested case mode. Smart-case
 must be resolved consistently for both the authoritative matcher and NGRAM
@@ -1960,9 +1957,94 @@ Verification for the details migration and subsequent parameter extensions:
    existing array-format tests. SDK source inspection alone is not this test.
 
 The current details examples and contracts in Sections 4 and 5 use the object
-format. Count/existence examples describe the implemented `-c` and `-l` modes.
-The `--count-matches` extension remains a design target. Update the
-supported-option table and verification evidence when extensions are implemented.
+format. Count/existence examples describe the implemented `-c`, `-co`, and `-l`
+modes. Update the supported-option table and verification evidence when future
+extensions are implemented.
+
+### 14.7 Output shaping (`-o` and `-M`)
+
+Long single-line TEXT and JSON values can inflate result payloads and exhaust
+the native result budget even for short matches. `-o` / `--only-matching` and
+`-M COUNT` / `--max-columns COUNT` apply ripgrep's standard text-output
+selection and length rules in Rust before copying text into the result, while
+preserving the six-field Details schema, `{"count": N}`, document selection,
+NGRAM candidate pruning, line numbers, and matching-line limits across VARCHAR,
+TEXT, declared JSON documents, and decoded JSON string paths (`$meta` and
+dynamic keys remain excluded as Grep inputs per [Grep on JSON](20261216-grep-json.md)).
+Milvus adds no preview mode, placeholder strings, or `truncated` field.
+
+#### Option parsing and precedence
+
+- `-o` / `--only-matching` is an idempotent switch; `--only-matching=...` is
+  rejected. Grouped switches (`-Fo`, `-io`, `-om1`, `-oM128`, `-co`,
+  `-Foe foo`) are accepted.
+- `-M COUNT` / `--max-columns COUNT` parses a decimal `uint64` byte cap via the
+  existing unsigned integer parser (`-M256`, `-M=256`, `-M 256`,
+  `--max-columns 256`, `--max-columns=256`, optional single leading `+`). Zero
+  disables the cap; the last value wins. Missing values return
+  `ParameterMissing`; empty, negative, non-decimal, or overflowing values
+  return `ParameterInvalid`.
+- Syntax, ranges, and native switches (`only_matching <= 1`) are validated
+  before any `-m 0` early return and in summary modes.
+
+#### Details execution
+
+Let `line_offset = mat.absolute_byte_offset()`, `raw = mat.bytes()`, and
+`logical = raw.strip_suffix(b"\n").unwrap_or(raw)`. Choose the candidate before
+applying `-M`:
+
+| Input | Candidate text | `absolute_offset` | Spans before omission |
+|---|---|---|---|
+| Matching line without `-o` | `raw` | Original line start | All logical-line spans |
+| Matching line with `-o` | One slice `logical[s..e]` per occurrence | `line_offset + s` | One relative span `[m_start - s, m_end - s)` |
+| Context line with or without `-o` | `context.bytes()` | Original line start | None |
+
+- Under `-o`, stream non-overlapping spans in matcher order via
+  `try_find_iter_at(logical, 0, ...)`, emitting each occurrence without
+  synthesizing a newline. Context lines (`-A`/`-B`/`-C`) remain enabled in
+  original order.
+- For zero-width matches, set `s = e = m_start` directly and emit `text: ""`,
+  `starts: [0]`, `ends: [0]` (including at logical EOF or inside a UTF-8 code
+  point).
+- For nonempty byte-mode matches that split a valid UTF-8 code point (up to 4
+  bytes), expand `s` to its start and/or `e` to its end (inspecting at most 3
+  bytes per side with bounds checks) so returned JSON text stays valid UTF-8
+  while relative spans still pinpoint the exact matched bytes.
+- Omit when `max_columns != 0 && (bytes.len() as u64) > max_columns`, measuring
+  unescaped candidate bytes (including original CR/LF on full/context lines, or
+  the UTF-8-aligned slice under `-o`). Full matching lines check `raw.len()`
+  before span enumeration; `-o` always enumerates occurrences even if the
+  source line exceeds the cap.
+- Omitted items preserve `type`, `line_number`, and `absolute_offset`, emit
+  `text: ""`, `starts: []`, `ends: []` (distinguishable from zero-width
+  matches), skip UTF-8 validation and copying of discarded bytes, and charge
+  item descriptors to `ResultBudget`. Retained items validate UTF-8, charge
+  `ResultBudget` before allocation, and keep cancellation checks.
+
+Examples on 68-byte unterminated input
+`{"description":"abcdefghijklmnopqrstuvwxyz","msg":"error and error"}`:
+
+| Arguments | Emitted `items` JSON |
+|---|---|
+| `-F -e error` | `[{"absolute_offset":0,"ends":[56,66],"line_number":1,"starts":[51,61],"text":"{\"description\":\"abcdefghijklmnopqrstuvwxyz\",\"msg\":\"error and error\"}","type":"match"}]` |
+| `-o -F -e error` | `[{"absolute_offset":51,"ends":[5],"line_number":1,"starts":[0],"text":"error","type":"match"},{"absolute_offset":61,"ends":[5],"line_number":1,"starts":[0],"text":"error","type":"match"}]` |
+| `-M 16 -F -e error` | `[{"absolute_offset":0,"ends":[],"line_number":1,"starts":[],"text":"","type":"match"}]` |
+| `-o -M 4 -F -e error` | `[{"absolute_offset":51,"ends":[],"line_number":1,"starts":[],"text":"","type":"match"},{"absolute_offset":61,"ends":[],"line_number":1,"starts":[],"text":"","type":"match"}]` |
+
+#### Summary execution and ABI
+
+- `SummarySink` tracks admitted matching lines separately from the reported
+  count. Plain `-c` and `-l` (including `-l -o` and `-l -co`) stay on the fast
+  path with no span enumeration. `-c -o` iterates logical-line spans (including
+  zero-width matches) without span vectors, UTF-8 expansion, text copies, or
+  item allocations, stopping after the entire Nth matching line when `-m N` is
+  active.
+- Across Go (`Spec`, `internal/util/segcore/grep.go`), C (`CGrepScanOptions`),
+  C++ (`MatchOptions`), and Rust (`MgGrepMatchOptions`, `PlanData`),
+  `only_matching` (`uint32_t` / `u32` at ABI, filling the 4-byte padding slot
+  after `result_mode` for 56 bytes total on 64-bit) and `max_columns`
+  (`uint64_t` / `u64`) are zero-initialized by default. Rolling upgrades should
+  use `-o`/`-M` only after all QueryNodes are upgraded.
 
 ## References
 

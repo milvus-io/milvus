@@ -339,16 +339,7 @@ InvertedIndexReader<T>::InStorage(const InvertedIndexStorage<T>& storage,
     if (n == 0) {
         return result;
     }
-    if constexpr (std::is_same_v<T, std::string_view>) {
-        std::vector<std::string> owned;
-        owned.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            owned.push_back(OwnString(values[i]));
-        }
-        storage.engine_->terms_query(owned.data(), owned.size(), &result);
-    } else {
-        storage.engine_->terms_query(values, n, &result);
-    }
+    storage.engine_->terms_query(values, n, &result);
     return result;
 }
 

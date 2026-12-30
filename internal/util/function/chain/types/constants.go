@@ -59,14 +59,18 @@ const (
 	NumCombineParamMode       = "mode"
 	NumCombineParamWeights    = "weights"
 	NumCombineParamNullPolicy = "null_policy"
+	NumCombineParamMinValue   = "min_value"
+	NumCombineParamMaxValue   = "max_value"
 
 	// Numeric combine mode values
-	NumCombineModeMultiply = "multiply"
-	NumCombineModeSum      = "sum"
-	NumCombineModeMax      = "max"
-	NumCombineModeMin      = "min"
-	NumCombineModeAvg      = "avg"
-	NumCombineModeWeighted = "weighted"
+	NumCombineModeMultiply    = "multiply"
+	NumCombineModeSum         = "sum"
+	NumCombineModeMax         = "max"
+	NumCombineModeMin         = "min"
+	NumCombineModeAvg         = "avg"
+	NumCombineModeWeighted    = "weighted"
+	NumCombineModeFirst       = "first"
+	NumCombineModeWeightedAvg = "weighted_avg"
 )
 
 // =============================================================================

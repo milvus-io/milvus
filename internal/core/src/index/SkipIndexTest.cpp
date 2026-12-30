@@ -24,6 +24,7 @@
 #include "common/FieldMeta.h"
 #include "common/GroupChunk.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "index/SkipIndex.h"
 #include "index/skipindex_stats/SkipIndexStats.h"
 #include "cachinglayer/Manager.h"

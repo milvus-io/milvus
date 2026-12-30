@@ -18,7 +18,7 @@
 #include "SegcoreConfig.h"
 #include "common/IndexMeta.h"
 #include "common/QueryInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/type_c.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"

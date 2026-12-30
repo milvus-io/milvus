@@ -548,7 +548,9 @@ class FakeReader final : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string& /*predicate*/) const override {
+    get_record_batch_reader(const std::string& /*predicate*/,
+                            folly::Executor::KeepAlive<> /*executor*/,
+                            size_t /*parallelism*/) const override {
         return arrow::Status::NotImplemented("unused in async-open tests");
     }
 
@@ -690,7 +692,9 @@ class SyncFallbackReader final : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string& /*predicate*/) const override {
+    get_record_batch_reader(const std::string& /*predicate*/,
+                            folly::Executor::KeepAlive<> /*executor*/,
+                            size_t /*parallelism*/) const override {
         return arrow::Status::NotImplemented("unused in async-open tests");
     }
 

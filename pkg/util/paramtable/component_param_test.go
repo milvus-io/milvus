@@ -521,6 +521,29 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
+func TestComponentParam_IndexTaskPendingLimit(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.IndexTaskPendingLimit
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"17", 17},
+		{"4096x", 4096},
+		{"0", 0},
+		{"", 4096},
+		{"-1", -1},
+		{"9223372036854775808", 4096},
+		{"-42", -42},
+	} {
+		require.NoError(t, params.Save(limit.Key, tc.raw))
+		require.Equal(t, tc.want, limit.GetAsInt(), "raw=%q", tc.raw)
+	}
+}
+
 func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
 	Init()
 	params := Get()
@@ -832,6 +855,61 @@ func TestComponentParam_StorageIopsParams(t *testing.T) {
 		assert.Equal(t, DefaultStorageIopsInitialRate, initialRate.GetAsUint32())
 		assert.NoError(t, params.Save(maxRate.Key, invalid))
 		assert.Equal(t, DefaultStorageIopsMaxRate, maxRate.GetAsUint32())
+	}
+}
+
+func TestComponentParam_ParquetReaderBackend(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	configFile := filepath.Join(dir, "parquet-backend.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("common:\n  storage:\n    parquetReaderBackend: auto\n"), 0o600))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{filepath.Base(configFile)}), Interval(10*time.Millisecond))
+	t.Cleanup(base.mgr.Close)
+	var cfg commonConfig
+	cfg.init(base)
+	require.Equal(t, "common.storage.parquetReaderBackend", cfg.StorageParquetReaderBackend.Key)
+	require.True(t, cfg.StorageParquetReaderBackend.Forbidden)
+
+	internal, external, err := cfg.ParquetReaderBackends()
+	require.NoError(t, err)
+	assert.Equal(t, "cpp", internal)
+	assert.Equal(t, "rust", external)
+
+	// Non-runtime source reloads must keep the frozen startup value.
+	require.NoError(t, os.WriteFile(configFile, []byte("common:\n  storage:\n    parquetReaderBackend: invalid\n"), 0o600))
+	require.Eventually(t, func() bool {
+		return base.Get(cfg.StorageParquetReaderBackend.Key) == "invalid"
+	}, time.Second, 10*time.Millisecond)
+	value, raw, err := cfg.StorageParquetReaderBackend.getWithRaw()
+	require.NoError(t, err)
+	assert.Equal(t, "auto", value)
+	assert.Equal(t, "invalid", raw)
+	internal, external, err = cfg.ParquetReaderBackends()
+	require.NoError(t, err)
+	assert.Equal(t, "cpp", internal)
+	assert.Equal(t, "rust", external)
+
+	for _, tc := range []struct {
+		raw      string
+		internal string
+		external string
+		invalid  bool
+	}{
+		{" Auto ", "cpp", "rust", false},
+		{"RUST", "rust", "rust", false},
+		{"cpp", "cpp", "cpp", false},
+		{"", "", "", true},
+		{"arrow", "", "", true},
+	} {
+		require.NoError(t, base.Save(cfg.StorageParquetReaderBackend.Key, tc.raw))
+		internal, external, err := cfg.ParquetReaderBackends()
+		if tc.invalid {
+			require.ErrorContains(t, err, cfg.StorageParquetReaderBackend.Key)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Equal(t, tc.internal, internal)
+		assert.Equal(t, tc.external, external)
 	}
 }
 
@@ -2218,6 +2296,12 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
 		assert.Equal(t, 3, Params.SortCompactionTriggerCount.GetAsInt())
+		assert.Equal(t, "dataCoord.indexTaskPendingLimit", Params.IndexTaskPendingLimit.Key)
+		assert.Equal(t, 4096, Params.IndexTaskPendingLimit.GetAsInt())
+		for _, value := range []int{5, 1, 0, -1, 10} {
+			params.Save(Params.IndexTaskPendingLimit.Key, strconv.Itoa(value))
+			assert.Equal(t, value, Params.IndexTaskPendingLimit.GetAsInt())
+		}
 		// The stats admission limit is independent from the sort compaction trigger count.
 		assert.Equal(t, 100, Params.StatsTaskPendingLimit.GetAsInt())
 		params.Save("datacoord.statsTaskPendingLimit", "7")
@@ -2918,6 +3002,7 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
 	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
+	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexManifestRefreshInterval.GetAsDurationByParse())
 	assert.NoError(t, params.Save(item.Key, "true"))
 	assert.True(t, item.GetAsBool())
 	assert.NoError(t, params.Reset(item.Key))

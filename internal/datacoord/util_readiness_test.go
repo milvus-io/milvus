@@ -110,9 +110,9 @@ func TestFilterInIndexedSegmentsWithoutVectorField(t *testing.T) {
 		require.ElementsMatch(t, []int64{1}, ids(index.FilterInIndexedSegments(ctx, s.handler, s.indexMeta, false, allSegments(s)...)))
 	})
 
-	t.Run("vector field without any index: waits for the index to be defined", func(t *testing.T) {
+	t.Run("vector field without any index: nothing to wait for", func(t *testing.T) {
 		s := newServer(withVector)
-		require.Empty(t, ids(index.FilterInIndexedSegments(ctx, s.handler, s.indexMeta, false, allSegments(s)...)))
+		require.ElementsMatch(t, []int64{1, 2}, ids(index.FilterInIndexedSegments(ctx, s.handler, s.indexMeta, false, allSegments(s)...)))
 		// with skipNoIndexCollection a collection with no index defined is not filtered at all
 		require.ElementsMatch(t, []int64{1, 2, 3}, ids(index.FilterInIndexedSegments(ctx, s.handler, s.indexMeta, true, allSegments(s)...)))
 	})

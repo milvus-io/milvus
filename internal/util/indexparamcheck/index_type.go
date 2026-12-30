@@ -147,6 +147,8 @@ func ValidateVisibleIndexParams(isVectorField bool, indexParams map[string]strin
 	if isVectorField && !visible {
 		return merr.WrapErrParameterInvalidMsg("hiding vector index via %s=false is not supported", common.IndexVisibleKey)
 	}
+	// Canonicalize valid boolean spellings (e.g. "True", "False", "1", "0") to "true"/"false".
+	indexParams[common.IndexVisibleKey] = strconv.FormatBool(visible)
 	return nil
 }
 

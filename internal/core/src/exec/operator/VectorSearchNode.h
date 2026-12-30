@@ -25,7 +25,7 @@
 #include "common/Promise.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/Driver.h"

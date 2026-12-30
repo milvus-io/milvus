@@ -447,6 +447,11 @@ RawExprCacheAdapter::SetExecuteAllAtOnce() {
 }
 
 bool
+RawExprCacheAdapter::ConsumesBitmapInput() const {
+    return input_->ConsumesBitmapInput();
+}
+
+bool
 RawExprCacheAdapter::IsSource() const {
     return input_->IsSource();
 }

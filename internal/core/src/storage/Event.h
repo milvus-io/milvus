@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "common/FieldData.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "pb/schema.pb.h"
 #include "storage/BinlogReader.h"
 #include "storage/PayloadReader.h"

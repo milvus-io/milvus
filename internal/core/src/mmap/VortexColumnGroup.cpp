@@ -35,10 +35,12 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "mmap/SparseVortexFileSystem.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
 #include "milvus-storage/format/vortex/vortex_translater.h"
+#include "storage/StatusToErrorCode.h"
 
 namespace milvus {
 
@@ -73,7 +75,9 @@ ThrowVortexStatus(const arrow::Status& status,
     // would also misclassify Vortex decode failures.
     // The Vortex bridge also uses IOError for decode failures, so the caller
     // owns the fallback classification instead of mapping IOError globally.
-    if (status.IsOutOfMemory()) {
+    if (milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
+        code = storage::ArrowStatusToErrorCode(status);
+    } else if (status.IsOutOfMemory()) {
         code = ErrorCode::MemAllocateFailed;
     } else if (status.IsCancelled()) {
         code = ErrorCode::FollyCancel;
@@ -247,8 +251,8 @@ VortexColumnGroup::VortexColumnGroup(
                 state.sparse_path,
                 resolved_path,
                 file_size,
-                file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize,
-                                   0));
+                file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0),
+                options.key_retriever);
         // TODO(local-format): Thread OpContext into footer and later remote
         // range reads after milvus-storage exposes context-aware APIs. The
         // current API only permits cancellation checks around, not during, IO.
@@ -497,7 +501,9 @@ VortexColumnGroup::CanReproject(CacheWarmupPolicy warmup,
            current.sparse_file_backing == options.sparse_file_backing &&
            current.mmap_populate == options.mmap_populate &&
            current.mmap_dir_path == options.mmap_dir_path &&
-           current.segment_id == options.segment_id;
+           current.segment_id == options.segment_id &&
+           static_cast<bool>(current.key_retriever) ==
+               static_cast<bool>(options.key_retriever);
 }
 
 std::shared_ptr<VortexColumnGroup>

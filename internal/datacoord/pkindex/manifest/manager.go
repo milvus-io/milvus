@@ -22,6 +22,7 @@ package manifest
 import (
 	"bytes"
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -100,12 +101,31 @@ var (
 
 var marshal = proto.MarshalOptions{Deterministic: true}
 
+// pointerCacheTTL is the base TTL for entries in Manager.pointers.
+// Each entry gets ±20% jitter via pointerExpiry so cached pointers revalidate
+// against etcd without synchronized expiry spikes and converge after DataCoord
+// failover overlap even for quiet vchannels.
+const pointerCacheTTL = 5 * time.Minute
+
+type cachedPointer struct {
+	ptr       *pkindexpb.ManifestPointer
+	expiresAt time.Time
+}
+
+// pointerExpiry returns a jittered expiry time in [now+0.8*TTL, now+1.2*TTL).
+func pointerExpiry(now time.Time) time.Time {
+	base := pointerCacheTTL * 4 / 5
+	span := pointerCacheTTL * 2 / 5
+	return now.Add(base + time.Duration(rand.Int64N(int64(span))))
+}
+
 // vchannelManifest is the current version of the manifest of one vchannel.
 // pointer is the pointer to it as it is stored in the meta store, and
 // maxReclaimed is the reclaimed SST ID of that pointer.
 type vchannelManifest struct {
 	pb           *pkindexpb.Manifest
 	pointer      string
+	ptr          *pkindexpb.ManifestPointer
 	maxReclaimed int64
 }
 
@@ -127,9 +147,12 @@ type Manager struct {
 	rootPath string
 	locks    *lock.KeyLock[string]
 	observer Observer
+	now      func() time.Time
 
 	mu        sync.Mutex
 	manifests map[string]*vchannelManifest // by pointer key
+	pointers  map[string]cachedPointer     // lightweight pointer cache by pointer key, with bounded TTL
+	dropEpoch uint64                       // bumped on forget/invalidate to prevent stale MultiLoad cache fills
 }
 
 // New returns a Manager that keeps the pointers in meta and the manifest bodies
@@ -141,7 +164,9 @@ func New(meta MetaStore, store ObjectStore, rootPath string) *Manager {
 		store:     store,
 		rootPath:  rootPath,
 		locks:     lock.NewKeyLock[string](),
+		now:       time.Now,
 		manifests: map[string]*vchannelManifest{},
+		pointers:  map[string]cachedPointer{},
 	}
 }
 
@@ -206,7 +231,8 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, in
 	if p.GetMaxReclaimedSstId() >= id {
 		return nil
 	}
-	ptrBytes, err := marshal.Marshal(&pkindexpb.ManifestPointer{Version: p.GetVersion(), BodyKey: p.GetBodyKey(), MaxReclaimedSstId: id})
+	nextPtr := &pkindexpb.ManifestPointer{Version: p.GetVersion(), BodyKey: p.GetBodyKey(), MaxReclaimedSstId: id}
+	ptrBytes, err := marshal.Marshal(nextPtr)
 	if err != nil {
 		return errors.Wrapf(err, "marshal manifest pointer of %s", vchannel)
 	}
@@ -215,14 +241,17 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, in
 		m.forget(key)
 		return pkindex.MarkRemote(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
 	}
+	expiresAt := pointerExpiry(m.now())
 	m.mu.Lock()
 	if cur := m.manifests[key]; cur != nil {
 		if cur.pointer == pointer {
-			m.manifests[key] = &vchannelManifest{pb: cur.pb, pointer: next, maxReclaimed: id}
+			m.manifests[key] = &vchannelManifest{pb: cur.pb, pointer: next, ptr: nextPtr, maxReclaimed: id}
 		} else {
 			delete(m.manifests, key)
+			m.dropEpoch++
 		}
 	}
+	m.pointers[key] = cachedPointer{ptr: nextPtr, expiresAt: expiresAt}
 	m.mu.Unlock()
 	return nil
 }
@@ -262,6 +291,87 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 		case found[i]:
 			r.Pointer, r.Err = decodePointer(key, values[i])
 		}
+	}
+	return results
+}
+
+// LoadPointersCached returns the manifest pointer of each target, serving
+// fresh hits from the in-memory pointer cache and falling back to a single
+// batched MetaStore.MultiLoad for cache misses or entries past their jittered
+// TTL (pointerCacheTTL ±20%). Periodic streaming node manifest refresh uses it
+// to avoid steady-state etcd read load while still converging after DataCoord
+// failover overlap.
+func (m *Manager) LoadPointersCached(ctx context.Context, targets []Target) []PointerResult {
+	results := make([]PointerResult, len(targets))
+	var missedIdx []int
+	var missedKeys []string
+
+	lookupNow := m.now()
+	m.mu.Lock()
+	epoch := m.dropEpoch
+	for i, t := range targets {
+		key := PointerKey(t.CollectionID, t.IndexID, t.VChannel)
+		if entry, ok := m.pointers[key]; ok && lookupNow.Before(entry.expiresAt) {
+			results[i].Pointer = proto.CloneOf(entry.ptr)
+			continue
+		}
+		missedIdx = append(missedIdx, i)
+		missedKeys = append(missedKeys, key)
+	}
+	m.mu.Unlock()
+
+	if len(missedKeys) == 0 {
+		return results
+	}
+
+	values, found, err := m.meta.MultiLoad(ctx, missedKeys)
+	if err == nil && (len(values) != len(missedKeys) || len(found) != len(missedKeys)) {
+		err = errors.Newf("meta store returned %d values and %d flags for %d keys", len(values), len(found), len(missedKeys))
+	}
+
+	var decoded []*pkindexpb.ManifestPointer
+	if err == nil {
+		decoded = make([]*pkindexpb.ManifestPointer, len(missedKeys))
+	}
+	for j, key := range missedKeys {
+		r := &results[missedIdx[j]]
+		switch {
+		case err != nil:
+			r.Err = pkindex.MarkRemote(err, "load manifest pointer %s", key)
+		case found[j]:
+			ptr, decErr := decodePointer(key, values[j])
+			if decErr != nil {
+				r.Err = decErr
+			} else {
+				decoded[j] = ptr
+				r.Pointer = proto.CloneOf(ptr)
+			}
+		}
+	}
+
+	if err == nil {
+		refillNow := m.now()
+		m.mu.Lock()
+		if m.dropEpoch == epoch {
+			for j, key := range missedKeys {
+				cur, hasCur := m.pointers[key]
+				ptr := decoded[j]
+				if ptr == nil {
+					if hasCur && !found[j] && !lookupNow.Before(cur.expiresAt) {
+						delete(m.pointers, key)
+						m.dropEpoch++
+					}
+					continue
+				}
+				if !hasCur ||
+					ptr.GetVersion() > cur.ptr.GetVersion() ||
+					(ptr.GetVersion() == cur.ptr.GetVersion() && ptr.GetMaxReclaimedSstId() > cur.ptr.GetMaxReclaimedSstId()) ||
+					(ptr.GetVersion() == cur.ptr.GetVersion() && ptr.GetMaxReclaimedSstId() == cur.ptr.GetMaxReclaimedSstId() && !lookupNow.Before(cur.expiresAt)) {
+					m.pointers[key] = cachedPointer{ptr: ptr, expiresAt: pointerExpiry(refillNow)}
+				}
+			}
+		}
+		m.mu.Unlock()
 	}
 	return results
 }
@@ -355,7 +465,8 @@ func (m *Manager) commitLocked(ctx context.Context, collectionID, indexID int64,
 	if err := m.store.Write(ctx, bodyKey, body); err != nil {
 		return nil, pkindex.MarkRemote(err, "write manifest body %s", bodyKey)
 	}
-	ptrBytes, err := marshal.Marshal(&pkindexpb.ManifestPointer{Version: next.GetVersion(), BodyKey: bodyKey, MaxReclaimedSstId: maxReclaimed})
+	ptrProto := &pkindexpb.ManifestPointer{Version: next.GetVersion(), BodyKey: bodyKey, MaxReclaimedSstId: maxReclaimed}
+	ptrBytes, err := marshal.Marshal(ptrProto)
 	if err != nil {
 		return nil, errors.Wrapf(err, "marshal manifest pointer of %s", vchannel)
 	}
@@ -371,7 +482,7 @@ func (m *Manager) commitLocked(ctx context.Context, collectionID, indexID int64,
 		m.forget(key)
 		return nil, pkindex.MarkRemote(err, "write manifest pointer %s version %d", key, next.GetVersion())
 	}
-	m.remember(key, &vchannelManifest{pb: next, pointer: ptr, maxReclaimed: maxReclaimed})
+	m.remember(key, &vchannelManifest{pb: next, pointer: ptr, ptr: ptrProto, maxReclaimed: maxReclaimed})
 	if m.observer != nil {
 		m.observer.ManifestChanged(ctx, next)
 	}
@@ -412,8 +523,13 @@ func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) 
 	}
 	defer m.locks.Unlock(key)
 	m.mu.Lock()
-	if cur := m.manifests[key]; cur != nil && cur.pb.GetVersion() < observedVersion {
+	cur := m.manifests[key]
+	cachedPtr, hasPtr := m.pointers[key]
+	if (cur != nil && cur.pb.GetVersion() < observedVersion) ||
+		(hasPtr && cachedPtr.ptr.GetVersion() < observedVersion) {
 		delete(m.manifests, key)
+		delete(m.pointers, key)
+		m.dropEpoch++
 	}
 	m.mu.Unlock()
 	cur, err := m.load(ctx, key)
@@ -437,6 +553,12 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 		return nil, pkindex.MarkRemote(err, "load manifest pointer %s", key)
 	}
 	if !found {
+		m.mu.Lock()
+		if _, ok := m.pointers[key]; ok {
+			delete(m.pointers, key)
+			m.dropEpoch++
+		}
+		m.mu.Unlock()
 		return nil, nil
 	}
 	p, err := decodePointer(key, ptr)
@@ -454,7 +576,7 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 	if mf.GetVersion() != p.GetVersion() {
 		return nil, errors.Mark(errors.Newf("manifest body %s has version %d, pointer has %d", p.GetBodyKey(), mf.GetVersion(), p.GetVersion()), pkindex.ErrCorrupted)
 	}
-	cur = &vchannelManifest{pb: &mf, pointer: ptr, maxReclaimed: p.GetMaxReclaimedSstId()}
+	cur = &vchannelManifest{pb: &mf, pointer: ptr, ptr: p, maxReclaimed: p.GetMaxReclaimedSstId()}
 	m.remember(key, cur)
 	return cur, nil
 }
@@ -474,14 +596,23 @@ func decodePointer(key, value string) (*pkindexpb.ManifestPointer, error) {
 }
 
 func (m *Manager) remember(key string, v *vchannelManifest) {
+	var expiresAt time.Time
+	if v != nil && v.ptr != nil {
+		expiresAt = pointerExpiry(m.now())
+	}
 	m.mu.Lock()
 	m.manifests[key] = v
+	if v != nil && v.ptr != nil {
+		m.pointers[key] = cachedPointer{ptr: v.ptr, expiresAt: expiresAt}
+	}
 	m.mu.Unlock()
 }
 
 func (m *Manager) forget(key string) {
 	m.mu.Lock()
 	delete(m.manifests, key)
+	delete(m.pointers, key)
+	m.dropEpoch++
 	m.mu.Unlock()
 }
 

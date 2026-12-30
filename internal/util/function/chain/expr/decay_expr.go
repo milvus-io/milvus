@@ -222,12 +222,16 @@ func (d *DecayExpr) OutputDataTypes() []arrow.DataType {
 // Execute executes the decay function on input columns and returns the decay factor.
 // inputs[0]: the numeric column to calculate decay from
 // returns: decay factor column (Float32, values in [0, 1])
-func (d *DecayExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (d *DecayExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if len(inputs) != 1 {
 		return nil, merr.WrapErrServiceInternalMsg("decay: expected 1 input column, got %d", len(inputs))
 	}
+	cols, err := types.RequireColumns("decay", inputs)
+	if err != nil {
+		return nil, err
+	}
 
-	inputCol := inputs[0]
+	inputCol := cols[0]
 
 	numChunks := len(inputCol.Chunks())
 	decayChunks := make([]arrow.Array, numChunks)

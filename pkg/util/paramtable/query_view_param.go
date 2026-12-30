@@ -29,6 +29,8 @@ const (
 
 // queryViewConfig owns QueryView execution and placement configuration.
 type queryViewConfig struct {
+	CohortPromoteTimeout                   ParamItem `refreshable:"true"`
+	NonEquivalentCohortPromoteTimeout      ParamItem `refreshable:"true"`
 	HandoffPolicy                          ParamItem `refreshable:"true"`
 	LinearHandoffDuration                  ParamItem `refreshable:"true"`
 	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
@@ -61,6 +63,16 @@ type queryViewConfig struct {
 }
 
 func (p *queryViewConfig) init(base *BaseTable) {
+	p.CohortPromoteTimeout = ParamItem{
+		Key: "queryView.cohortPromoteTimeout", Version: "3.1.0", DefaultValue: "10s", Export: true,
+		Doc: "Maximum Coord wait for equivalent replica promotions. Zero disables this wait.",
+	}
+	p.CohortPromoteTimeout.Init(base.mgr)
+	p.NonEquivalentCohortPromoteTimeout = ParamItem{
+		Key: "queryView.nonEquivalentCohortPromoteTimeout", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Maximum Coord wait across schema, load or minimum data version changes. Zero disables this wait.",
+	}
+	p.NonEquivalentCohortPromoteTimeout.Init(base.mgr)
 	p.HandoffPolicy = ParamItem{
 		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
 		Doc: "New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",

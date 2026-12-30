@@ -22,8 +22,13 @@ import (
 	"context"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestNewFuncContext(t *testing.T) {
@@ -92,4 +97,45 @@ func TestStageConstants(t *testing.T) {
 	assert.Equal(t, "L0_rerank", StageL0Rerank)
 	assert.Equal(t, "pre_process", StagePreProcess)
 	assert.Equal(t, "post_process", StagePostProcess)
+}
+
+func TestExprInputHelpers(t *testing.T) {
+	col1 := arrow.NewChunked(arrow.PrimitiveTypes.Int64, nil)
+	defer col1.Release()
+	col2 := arrow.NewChunked(arrow.PrimitiveTypes.Float64, nil)
+	defer col2.Release()
+	scalarVal := &schemapb.FunctionParamValue{
+		Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 7},
+	}
+
+	cIn := ColumnInput(col1)
+	assert.False(t, cIn.IsScalar())
+	assert.Same(t, col1, cIn.Column())
+	assert.Nil(t, cIn.Scalar())
+
+	sIn := ScalarInput(scalarVal)
+	assert.True(t, sIn.IsScalar())
+	assert.Nil(t, sIn.Column())
+	assert.Same(t, scalarVal, sIn.Scalar())
+
+	inputs := ColumnInputs(col1, nil, col2)
+	require.Len(t, inputs, 3)
+	assert.Same(t, col1, inputs[0].Column())
+	assert.Nil(t, inputs[1].Column())
+	assert.Same(t, col2, inputs[2].Column())
+
+	cols, err := RequireColumns("test_fn", ColumnInputs(col1, col2))
+	require.NoError(t, err)
+	require.Len(t, cols, 2)
+	assert.Same(t, col1, cols[0])
+	assert.Same(t, col2, cols[1])
+	for _, bad := range []ExprInput{{}, ColumnInput(nil), ScalarInput(nil)} {
+		cols, err := RequireColumns("test_fn", []ExprInput{bad})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		assert.Nil(t, cols)
+	}
+	cols, err = RequireColumns("test_fn", []ExprInput{cIn, sIn})
+	assert.Nil(t, cols)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.ErrorContains(t, err, "test_fn: scalar input at arg[1] is not supported")
 }

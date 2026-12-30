@@ -673,3 +673,26 @@ func (s *dispatchSuite) waitForMix(ctx context.Context, verify func(), ready fun
 		}
 	}
 }
+
+func (s *pipelineSuite) TestPublicPKSegmentIndex() {
+	s.T().Skip("https://github.com/milvus-io/milvus/issues/57189 - verify public index selection after system PK load")
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	table := s.newPipeline(ctx, false)
+	// Reload both sealed segments and prove that their negative system
+	// indexes are actually serving reads before checking the public API.
+	_, ids, _ := s.prepareMix(ctx, table, false)
+	s.Require().Less(table.vector, table.scalar)
+	for range 32 {
+		info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: table.name})
+		s.Require().NoError(merr.CheckRPCCall(info, err))
+		var seen []int64
+		for _, segment := range info.GetInfos() {
+			seen = append(seen, segment.GetSegmentID())
+			s.Require().Equal(table.vector, segment.GetIndexID())
+			// QueryView reports the artifact type for a materialized index.
+			s.Require().Equal(integration.IndexHNSW, segment.GetIndexName())
+		}
+		s.Require().ElementsMatch(ids, seen)
+	}
+}

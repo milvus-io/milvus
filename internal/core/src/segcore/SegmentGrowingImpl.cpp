@@ -70,6 +70,7 @@
 #include "common/Schema.h"
 #include "common/Span.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "common/VectorArray.h"
 #include "glog/logging.h"
@@ -3422,8 +3423,14 @@ SegmentGrowingImpl::bulk_subscript_text_impl(FieldId field_id,
             resolved.Add();
         }
         auto& cache = GetGlobalTextColumnCache();
+        auto schema = get_schema_snapshot();
         cache.ReadBatchInto(
-            lob_base_path, fs, properties, encoded_refs, &resolved);
+            lob_base_path,
+            fs,
+            properties,
+            encoded_refs,
+            &resolved,
+            storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
         for (size_t j = 0; j < loaded_indices.size(); ++j) {
             set_output(loaded_indices[j], std::move(*resolved.Mutable(j)));
         }
@@ -4145,7 +4152,8 @@ SegmentGrowingImpl::get_active_count(Timestamp ts) const {
 void
 SegmentGrowingImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
                                          Timestamp timestamp,
-                                         Timestamp collection_ttl) const {
+                                         Timestamp collection_ttl,
+                                         const SegmentReadSnapshot*) const {
     if (collection_ttl > 0) {
         auto& timestamps = get_timestamps();
         auto size = bitset_chunk.size();

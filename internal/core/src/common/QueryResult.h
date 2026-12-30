@@ -24,7 +24,6 @@
 #include <queue>
 #include <utility>
 #include <vector>
-#include <boost/align/aligned_allocator.hpp>
 #include <boost/dynamic_bitset.hpp>
 #include <NamedType/named_type.hpp>
 
@@ -33,6 +32,7 @@
 #include "common/FieldMeta.h"
 #include "common/StructElementOffsets.h"
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/Utils.h"
 #include "pb/schema.pb.h"
 #include "knowhere/index/index_node.h"

@@ -28,7 +28,7 @@
 #include <string>
 
 #include "common/GrowingOffsetMapping.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/GrowingBuildOptions.h"
@@ -68,7 +68,7 @@ class KnowhereGrowingVectorIndex final
     ~KnowhereGrowingVectorIndex() override;
 
     void
-    CommitIfNeeded() override;
+    CommitIfNeeded(int64_t required_row_end = 0) override;
 
     void
     Flush() override;

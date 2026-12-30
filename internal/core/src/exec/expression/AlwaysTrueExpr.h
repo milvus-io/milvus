@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"
@@ -89,6 +89,11 @@ class PhyAlwaysTrueExpr : public Expr {
     void
     SetExecuteAllAtOnce() override {
         batch_size_ = active_count_;
+    }
+
+    bool
+    ConsumesBitmapInput() const override {
+        return false;
     }
 
  private:

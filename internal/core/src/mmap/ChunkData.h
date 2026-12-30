@@ -25,6 +25,7 @@
 #include "common/ColumnarArrayChunkBuilder.h"
 #include "common/ArrayValue.h"
 #include "common/FastMem.h"
+#include "common/Json.h"
 #include "common/Utils.h"
 #include "common/VectorTrait.h"
 #include "storage/MmapManager.h"

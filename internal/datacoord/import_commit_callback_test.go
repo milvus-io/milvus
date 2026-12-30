@@ -895,3 +895,60 @@ func failImportJobSave(fail func(job *datapb.ImportJob) bool) *mockey.Mocker {
 func writesDataView(_ context.Context, actions ...metastore.UpdateAction) bool {
 	return metastore.Writes(actions, metastore.DataViewType)
 }
+
+// A sorted import is ineligible for PK build until the commit clears
+// IsImporting. Observe the queue without starting the periodic inspector.
+func TestImportCommitCallbackNotifiesPKLookup(t *testing.T) {
+	t.Skip("https://github.com/milvus-io/milvus/issues/57579 - import commit does not enqueue eligible PK builds")
+	for _, kind := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		t.Run(kind.String(), func(t *testing.T) {
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentPKReadyPolicy, "pk_indexed")
+			server, _, result := newLegacyImportCommitCallbackTest(t)
+			ctx := t.Context()
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: kind, IsPrimaryKey: true},
+			}}
+			server.meta.MetaStore.PutCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
+			policy := meta.NewPKLookupPolicy(server.meta.GetCollection(100))
+			ids := []int64{10, 11, 20}
+			for _, id := range ids {
+				seg := server.meta.GetSegment(ctx, id).Clone()
+				seg.IsSorted = true
+				seg.Level = datapb.SegmentLevel_L1
+				server.meta.Segments.SetSegment(id, seg)
+				require.False(t, policy.Builds(seg))
+			}
+			queue := make(chan int64, 16)
+			patch := mockey.Mock(meta.GetBuildIndexChSingleton).Return(queue).Build()
+			defer patch.UnPatch()
+			// A consumer can act before the callback returns. Snapshot eligibility
+			// before forwarding each batch to the real notification queue.
+			var eligibleAtNotify []int64
+			var notify func(...int64)
+			hook := mockey.Mock(meta.NotifySegmentIndexBuild).Origin(&notify).To(func(batch ...int64) {
+				for _, id := range batch {
+					if seg := server.meta.GetSegment(ctx, id); seg != nil && policy.Builds(seg) {
+						eligibleAtNotify = append(eligibleAtNotify, id)
+					}
+				}
+				notify(batch...)
+			}).Build()
+			defer hook.UnPatch()
+			require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
+			for _, id := range ids {
+				seg := server.meta.GetSegment(ctx, id)
+				require.False(t, seg.GetIsImporting())
+				require.True(t, policy.Builds(seg))
+			}
+			require.Equal(t, internalpb.ImportJobState_Completed, server.importMeta.GetJob(ctx, 1).GetState())
+			var notified []int64
+			for len(queue) > 0 {
+				notified = append(notified, <-queue)
+			}
+			require.ElementsMatch(t, ids, notified, "eligible committed segments must not wait for full reconciliation")
+			require.ElementsMatch(t, ids, eligibleAtNotify, "every segment must be eligible when notified")
+			require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
+			require.Empty(t, queue, "a completed replay must not enqueue again")
+		})
+	}
+}

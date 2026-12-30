@@ -37,7 +37,7 @@
 #include "common/Schema.h"
 #include "common/GroupChunk.h"
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/protobuf_utils.h"
 #include "milvus-storage/reader.h"
 #include "pb/common.pb.h"

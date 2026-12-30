@@ -81,6 +81,8 @@ struct MatchOptions {
     uint64_t before_context = 0;
     uint64_t after_context = 0;
     ResultMode result_mode = ResultMode::Details;
+    bool only_matching = false;
+    uint64_t max_columns = 0;
 };
 
 // Compile limits have no production defaults; callers supply positive budgets.
@@ -161,6 +163,7 @@ class Result {
 
     bool
     Selected(size_t text) const;
+    // Forwards the summary count, measured in occurrences under -co.
     uint64_t
     MatchingLineCount(size_t text) const;
     bool

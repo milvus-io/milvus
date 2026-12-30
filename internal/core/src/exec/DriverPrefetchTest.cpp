@@ -94,9 +94,10 @@ class ObservedSegment : public ChunkedSegmentSealedImpl {
     }
 
     void
-    PrefetchTimestamps(OpContext* ctx) const override {
+    PrefetchTimestamps(OpContext* ctx, const SegmentReadSnapshot* read_snapshot)
+        const override {
         ++timestamp_warm_reads;
-        ChunkedSegmentSealedImpl::PrefetchTimestamps(ctx);
+        ChunkedSegmentSealedImpl::PrefetchTimestamps(ctx, read_snapshot);
     }
 
     bool

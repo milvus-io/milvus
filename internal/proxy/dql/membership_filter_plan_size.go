@@ -53,20 +53,21 @@ func WrapPlanCreationError(err error, context string) error {
 
 // MarshalPlanWithMembershipFilterSizeLimit serializes a plan after accounting
 // for its size against the request-wide membership-filter plan budget. Plans
-// carrying no client pre-built membership blob do not consume it. For
+// carrying no pre-built membership blob do not consume it. For
 // HybridSearch, callers pass the returned accumulated size into the next
 // sub-plan so all sub-searches share one limit. Complex Delete uses the same
 // gate before its shard fan-out.
 //
-// Bloom and Roaring membership_match filters share one budget because they consume one
-// resource: both embed a client-built blob into the serialized plan that is
-// then fanned out to every QueryNode. Splitting the budget would let a request
-// carrying one of each spend twice what either alone is allowed. The generic
-// config key retains the legacy Bloom-specific key as a compatibility fallback.
+// All membership_match filters and server-built value sets share one budget
+// because they consume one resource: each embeds a blob into the serialized
+// plan that is then fanned out to every QueryNode. Splitting the budget would
+// let a request carrying one of each spend twice what either alone is allowed.
+// The generic config key retains the legacy Bloom-specific key as a
+// compatibility fallback.
 //
 // proto.Size is intentionally evaluated before proto.Marshal: repeated uses of
-// one client blob create independent blob fields in the compiled plan, and
-// rejecting here avoids allocating the amplified serialized buffer.
+// one blob create independent blob fields in the compiled plan, and rejecting
+// here avoids allocating the amplified serialized buffer.
 func MarshalPlanWithMembershipFilterSizeLimit(plan *planpb.PlanNode, accumulatedSize int64) ([]byte, int64, error) {
 	nextSize := accumulatedSize
 	if planparserv2.PlanContainsMembershipFilter(plan) {

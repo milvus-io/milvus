@@ -18,7 +18,7 @@
 
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "storage/artifact/Artifact.h"
 
 // One-shot builders consume a caller-materialized complete input. The input type

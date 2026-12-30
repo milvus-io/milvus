@@ -53,6 +53,8 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/Util.h"
+#include "common/TypesArrow.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 
@@ -79,7 +81,9 @@ ThrowVortexStatus(const arrow::Status& status,
     // audit; changing this fallback alone can misclassify decode IOError.
     // The Vortex bridge also uses IOError for decode failures, so the caller
     // owns the fallback classification instead of mapping IOError globally.
-    if (status.IsOutOfMemory()) {
+    if (milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
+        code = storage::ArrowStatusToErrorCode(status);
+    } else if (status.IsOutOfMemory()) {
         code = ErrorCode::MemAllocateFailed;
     } else if (status.IsCancelled()) {
         code = ErrorCode::FollyCancel;
@@ -2724,7 +2728,8 @@ VortexColumn::BuildFileReader(
         group_file.reader_properties,
         std::vector<std::string>{field_name_},
         group_file.footer_reader->file_size(),
-        group_file.footer_reader->footer_size());
+        group_file.footer_reader->footer_size(),
+        column_group_->key_retriever());
     auto status = reader->open();
     if (!status.ok()) {
         ThrowVortexStatus(

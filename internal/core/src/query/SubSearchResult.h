@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Utils.h"
 #include "knowhere/index/index_node.h"
 #include "common/StructElementOffsets.h"

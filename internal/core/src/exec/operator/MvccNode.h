@@ -69,6 +69,8 @@ class PhyMvccNode : public Operator {
 
  private:
     const segcore::SegmentInternalInterface* segment_;
+    // Read insert timestamps from the query snapshot. Deletes stay live.
+    segcore::SegmentReadSnapshotPtr snapshot_;
     milvus::Timestamp query_timestamp_;
     int64_t active_count_;
     bool is_finished_{false};

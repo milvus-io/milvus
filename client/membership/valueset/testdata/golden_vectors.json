@@ -1,0 +1,716 @@
+{
+  "cases": [
+    {
+      "name": "empty",
+      "comment": "no members; a builder that cannot tell the type of an empty list writes int64",
+      "type": "int64",
+      "members": [],
+      "member_count": 0,
+      "cardinality": 0,
+      "body_length": 0,
+      "blob_base64": "TVZTMQEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "blob_sha256": "2830133c7787dbb7802058106afc54965974c5bde931754fc46386770003986c"
+    },
+    {
+      "name": "int64_zero",
+      "comment": "one member",
+      "type": "int64",
+      "members": [
+        {
+          "start": "0",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 1,
+      "cardinality": 1,
+      "body_length": 8,
+      "blob_base64": "TVZTMQEAAQABAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "blob_sha256": "40014566cdc28665d9b73536da45a2e74e962708c59ae32462551c772f54dccd"
+    },
+    {
+      "name": "int64_negative_one",
+      "comment": "two's complement",
+      "type": "int64",
+      "members": [
+        {
+          "start": "-1",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 1,
+      "cardinality": 1,
+      "body_length": 8,
+      "blob_base64": "TVZTMQEAAQABAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAD//////////w==",
+      "blob_sha256": "ed0edb999821c0ef983bdac802b53f761835776ef90a80672bccce922d8431bb"
+    },
+    {
+      "name": "int64_unsorted_with_repeats",
+      "comment": "sorted and deduplicated by the builder",
+      "type": "int64",
+      "members": [
+        {
+          "start": "7",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-1",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "0",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "7",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-1",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 3,
+      "body_length": 24,
+      "blob_base64": "TVZTMQEAAQADAAAAAAAAABgAAAAAAAAAAAAAAAAAAAD//////////wAAAAAAAAAABwAAAAAAAAA=",
+      "blob_sha256": "a27ba0d5f2003969aa176351e4c797fcaf04d2554e1cd710acdecd031374c911"
+    },
+    {
+      "name": "int64_sorted_with_repeats",
+      "comment": "sorted already, but not distinct",
+      "type": "int64",
+      "members": [
+        {
+          "start": "-1",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-1",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "0",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "7",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "7",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 3,
+      "body_length": 24,
+      "blob_base64": "TVZTMQEAAQADAAAAAAAAABgAAAAAAAAAAAAAAAAAAAD//////////wAAAAAAAAAABwAAAAAAAAA=",
+      "blob_sha256": "a27ba0d5f2003969aa176351e4c797fcaf04d2554e1cd710acdecd031374c911"
+    },
+    {
+      "name": "int64_extremes",
+      "comment": "order is signed: the smallest int64 comes first",
+      "type": "int64",
+      "members": [
+        {
+          "start": "9223372036854775807",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "0",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-9223372036854775808",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "9223372036854775806",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-9223372036854775807",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 5,
+      "body_length": 40,
+      "blob_base64": "TVZTMQEAAQAFAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAEAAAAAAACAAAAAAAAAAAD+////////f/////////9/",
+      "blob_sha256": "3d660980f7a1cd64f79bcd803478a37f9bc8ebd9a7572e295e82952b9a0ea2f5"
+    },
+    {
+      "name": "int64_narrow_edges",
+      "comment": "edges of int8, int16 and int32",
+      "type": "int64",
+      "members": [
+        {
+          "start": "127",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-128",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "32767",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-32768",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "2147483647",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-2147483648",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "128",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "-129",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 8,
+      "cardinality": 8,
+      "body_length": 64,
+      "blob_base64": "TVZTMQEAAQAIAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAACA/////wCA////////f/////////+A/////////38AAAAAAAAAgAAAAAAAAAD/fwAAAAAAAP///38AAAAA",
+      "blob_sha256": "18491c68056925136545201e55e2657ce4b240e36b73b6c47997276c8296a3e5"
+    },
+    {
+      "name": "int64_beyond_double",
+      "comment": "values a double cannot tell apart",
+      "type": "int64",
+      "members": [
+        {
+          "start": "9007199254740993",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "9007199254740992",
+          "count": 1,
+          "step": "1"
+        },
+        {
+          "start": "9007199254740991",
+          "count": 1,
+          "step": "1"
+        }
+      ],
+      "member_count": 3,
+      "cardinality": 3,
+      "body_length": 24,
+      "blob_base64": "TVZTMQEAAQADAAAAAAAAABgAAAAAAAAAAAAAAAAAAAD///////8fAAAAAAAAACAAAQAAAAAAIAA=",
+      "blob_sha256": "5286ef9baf0b16c86ec0a4419d363a35f4ef1429295f03bd6fe3fb4380f48fd7"
+    },
+    {
+      "name": "int64_descending_range",
+      "comment": "1000 members in descending order",
+      "type": "int64",
+      "members": [
+        {
+          "start": "5000",
+          "count": 1000,
+          "step": "-7"
+        }
+      ],
+      "member_count": 1000,
+      "cardinality": 1000,
+      "body_length": 8000,
+      "blob_sha256": "5766c1a396326e5166780752560ec254560b907cccb2af94a2f133f76f608950"
+    },
+    {
+      "name": "int64_time_ordered_ids",
+      "comment": "ascending and far apart, like ids made from the time",
+      "type": "int64",
+      "members": [
+        {
+          "start": "7941692620800000000",
+          "count": 2000,
+          "step": "4097835021"
+        }
+      ],
+      "member_count": 2000,
+      "cardinality": 2000,
+      "body_length": 16000,
+      "blob_sha256": "222e1318052df0c714b4565aa22daabcbca248c69008baebb8b8e71cf0c81dff"
+    },
+    {
+      "name": "int64_many",
+      "comment": "more than 65535 members",
+      "type": "int64",
+      "members": [
+        {
+          "start": "200000",
+          "count": 200001,
+          "step": "-1"
+        }
+      ],
+      "member_count": 200001,
+      "cardinality": 200001,
+      "body_length": 1600008,
+      "blob_sha256": "b52cac01f967d9be7cb1c9b5c1ab91760736608dab5e05192e5867b8ea4ca4a2"
+    },
+    {
+      "name": "string_empty_set",
+      "comment": "no members, string type; only builders with typed input can produce it",
+      "type": "string",
+      "members": [],
+      "member_count": 0,
+      "cardinality": 0,
+      "body_length": 4,
+      "blob_base64": "TVZTMQEAAgAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "blob_sha256": "dcbf3b8a36e0c6061b03bacd62fe763de42c9837744ea06e948326c89e16e6b2"
+    },
+    {
+      "name": "string_empty_value",
+      "comment": "the empty string is a member like any other",
+      "type": "string",
+      "members": [
+        {
+          "value": ""
+        }
+      ],
+      "member_count": 1,
+      "cardinality": 1,
+      "body_length": 8,
+      "blob_base64": "TVZTMQEAAgABAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "blob_sha256": "cc31b8ddda27782d76cb7efa4d5686a042e34cb065bbf2cc81e2bc2a9902add3"
+    },
+    {
+      "name": "string_unsorted_with_repeats",
+      "comment": "sorted and deduplicated by the builder",
+      "type": "string",
+      "members": [
+        {
+          "value": "bb"
+        },
+        {
+          "value": ""
+        },
+        {
+          "value": "a"
+        },
+        {
+          "value": ""
+        },
+        {
+          "value": "bb"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 3,
+      "body_length": 19,
+      "blob_base64": "TVZTMQEAAgADAAAAAAAAABMAAAAAAAAAAAAAAAAAAABhYmIAAAAAAAAAAAEAAAADAAAA",
+      "blob_sha256": "3c31d6390b52d7f4de07bc9415c49aeb325150da7890a9a83930b261f89d7208"
+    },
+    {
+      "name": "string_sorted_with_repeats",
+      "comment": "sorted already, but not distinct",
+      "type": "string",
+      "members": [
+        {
+          "value": ""
+        },
+        {
+          "value": ""
+        },
+        {
+          "value": "a"
+        },
+        {
+          "value": "bb"
+        },
+        {
+          "value": "bb"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 3,
+      "body_length": 19,
+      "blob_base64": "TVZTMQEAAgADAAAAAAAAABMAAAAAAAAAAAAAAAAAAABhYmIAAAAAAAAAAAEAAAADAAAA",
+      "blob_sha256": "3c31d6390b52d7f4de07bc9415c49aeb325150da7890a9a83930b261f89d7208"
+    },
+    {
+      "name": "string_prefixes",
+      "comment": "a prefix sorts before the longer value",
+      "type": "string",
+      "members": [
+        {
+          "value": "ab"
+        },
+        {
+          "value": "aaa"
+        },
+        {
+          "value": "b"
+        },
+        {
+          "value": "aa"
+        },
+        {
+          "value": "a"
+        }
+      ],
+      "member_count": 5,
+      "cardinality": 5,
+      "body_length": 33,
+      "blob_base64": "TVZTMQEAAgAFAAAAAAAAACEAAAAAAAAAAAAAAAAAAABhYWFhYWFhYmIAAAAAAQAAAAMAAAAGAAAACAAAAAkAAAA=",
+      "blob_sha256": "a37161cab4fa6d6f807bd7517093c61ddc2e88d81409e55b63b84d1b5978c9c9"
+    },
+    {
+      "name": "string_digits",
+      "comment": "bytewise, not numeric",
+      "type": "string",
+      "members": [
+        {
+          "value": "10"
+        },
+        {
+          "value": "9"
+        },
+        {
+          "value": "1"
+        },
+        {
+          "value": "01"
+        }
+      ],
+      "member_count": 4,
+      "cardinality": 4,
+      "body_length": 26,
+      "blob_base64": "TVZTMQEAAgAEAAAAAAAAABoAAAAAAAAAAAAAAAAAAAAwMTExMDkAAAAAAgAAAAMAAAAFAAAABgAAAA==",
+      "blob_sha256": "06b41f1ea18b7fd3c0011f73e22d5eb88a80322998ec48e1057566932e7e2e05"
+    },
+    {
+      "name": "string_case_and_space",
+      "comment": "nothing is trimmed or folded",
+      "type": "string",
+      "members": [
+        {
+          "value": "a"
+        },
+        {
+          "value": "A"
+        },
+        {
+          "value": " a"
+        },
+        {
+          "value": "a "
+        }
+      ],
+      "member_count": 4,
+      "cardinality": 4,
+      "body_length": 26,
+      "blob_base64": "TVZTMQEAAgAEAAAAAAAAABoAAAAAAAAAAAAAAAAAAAAgYUFhYSAAAAAAAgAAAAMAAAAEAAAABgAAAA==",
+      "blob_sha256": "8a7049fa922cf95f0b0c0b305ad9731f36b82f555259658298d7245b5aa66e6e"
+    },
+    {
+      "name": "string_multibyte",
+      "comment": "bytes are unsigned: every multi-byte character sorts after ASCII",
+      "type": "string",
+      "members": [
+        {
+          "value": "é"
+        },
+        {
+          "value": "z"
+        },
+        {
+          "value": "中文"
+        },
+        {
+          "value": "~"
+        },
+        {
+          "value": "日本語"
+        },
+        {
+          "value": "ß"
+        }
+      ],
+      "member_count": 6,
+      "cardinality": 6,
+      "body_length": 49,
+      "blob_base64": "TVZTMQEAAgAGAAAAAAAAADEAAAAAAAAAAAAAAAAAAAB6fsOfw6nkuK3mlofml6XmnKzoqp4AAAAAAQAAAAIAAAAEAAAABgAAAAwAAAAVAAAA",
+      "blob_sha256": "f9a7ba6a72e1f61722df07abd5d33c8c6475c7970c47fcc41d744cbee60b42a1"
+    },
+    {
+      "name": "string_utf16_order",
+      "comment": "UTF-8 order differs from UTF-16 order: U+1F600 comes last, not before U+E000",
+      "type": "string",
+      "members": [
+        {
+          "value": "😀"
+        },
+        {
+          "value": "\ue000"
+        },
+        {
+          "value": "～"
+        },
+        {
+          "value": "z"
+        },
+        {
+          "value": "a😀"
+        },
+        {
+          "value": "a\ue000"
+        }
+      ],
+      "member_count": 6,
+      "cardinality": 6,
+      "body_length": 48,
+      "blob_base64": "TVZTMQEAAgAGAAAAAAAAADAAAAAAAAAAAAAAAAAAAABh7oCAYfCfmIB67oCA772e8J+YgAAAAAAEAAAACQAAAAoAAAANAAAAEAAAABQAAAA=",
+      "blob_sha256": "7e7007352952a20a562cfdf4267994b8f4b24b306ae675c3f3b297c1d7a5b8d7"
+    },
+    {
+      "name": "string_sorted_only_as_utf16",
+      "comment": "ascending in UTF-16, not in UTF-8",
+      "type": "string",
+      "members": [
+        {
+          "value": "a"
+        },
+        {
+          "value": "😀"
+        },
+        {
+          "value": "\ue000"
+        }
+      ],
+      "member_count": 3,
+      "cardinality": 3,
+      "body_length": 24,
+      "blob_base64": "TVZTMQEAAgADAAAAAAAAABgAAAAAAAAAAAAAAAAAAABh7oCA8J+YgAAAAAABAAAABAAAAAgAAAA=",
+      "blob_sha256": "30b66f44ed289ed066574f7266ca5a1e39e33c4cf1740ac8b71251e12eb7f256"
+    },
+    {
+      "name": "string_utf8_edges",
+      "comment": "all valid: first and last character of each UTF-8 length, both sides of the surrogates, U+FFFD, noncharacters, a leading U+FEFF",
+      "type": "string",
+      "members": [
+        {
+          "value": "\ue000"
+        },
+        {
+          "value": "\u007f"
+        },
+        {
+          "value": "\u0080"
+        },
+        {
+          "value": "߿"
+        },
+        {
+          "value": "ࠀ"
+        },
+        {
+          "value": "\ud7ff"
+        },
+        {
+          "value": "\ufffd"
+        },
+        {
+          "value": "\ufffe"
+        },
+        {
+          "value": "\uffff"
+        },
+        {
+          "value": "𐀀"
+        },
+        {
+          "value": "\udbff\udfff"
+        },
+        {
+          "value": "\ufeffa"
+        }
+      ],
+      "member_count": 12,
+      "cardinality": 12,
+      "body_length": 87,
+      "blob_base64": "TVZTMQEAAgAMAAAAAAAAAFcAAAAAAAAAAAAAAAAAAAB/woDfv+CggO2fv+6AgO+7v2Hvv73vv77vv7/wkICA9I+/vwAAAAABAAAAAwAAAAUAAAAIAAAACwAAAA4AAAASAAAAFQAAABgAAAAbAAAAHwAAACMAAAA=",
+      "blob_sha256": "899d4d64b84c0acff36bbab3ce414462d39932e7de4e38ab6f31436d75ebe50f"
+    },
+    {
+      "name": "string_lookalikes",
+      "comment": "nothing is normalized or ignored: é is one character or two, and a soft hyphen counts",
+      "type": "string",
+      "members": [
+        {
+          "value": "é"
+        },
+        {
+          "value": "e\u0301"
+        },
+        {
+          "value": "a\u00adb"
+        },
+        {
+          "value": "ab"
+        }
+      ],
+      "member_count": 4,
+      "cardinality": 4,
+      "body_length": 31,
+      "blob_base64": "TVZTMQEAAgAEAAAAAAAAAB8AAAAAAAAAAAAAAAAAAABhYmHCrWJlzIHDqQAAAAACAAAABgAAAAkAAAALAAAA",
+      "blob_sha256": "a0f4fe371d2024b01e50d44ab3e72836240c377fd62e12057e5000d040583c24"
+    },
+    {
+      "name": "string_long_common_prefix",
+      "comment": "the values differ after 40 bytes",
+      "type": "string",
+      "members": [
+        {
+          "value": "https://example.com/documents/2026/page-é"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-10"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-2"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-\u0080"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-~"
+        },
+        {
+          "value": "https://example.com/documents/2026/page-1"
+        }
+      ],
+      "member_count": 7,
+      "cardinality": 7,
+      "body_length": 321,
+      "blob_base64": "TVZTMQEAAgAHAAAAAAAAAEEBAAAAAAAAAAAAAAAAAABodHRwczovL2V4YW1wbGUuY29tL2RvY3VtZW50cy8yMDI2L3BhZ2UtaHR0cHM6Ly9leGFtcGxlLmNvbS9kb2N1bWVudHMvMjAyNi9wYWdlLTFodHRwczovL2V4YW1wbGUuY29tL2RvY3VtZW50cy8yMDI2L3BhZ2UtMTBodHRwczovL2V4YW1wbGUuY29tL2RvY3VtZW50cy8yMDI2L3BhZ2UtMmh0dHBzOi8vZXhhbXBsZS5jb20vZG9jdW1lbnRzLzIwMjYvcGFnZS1+aHR0cHM6Ly9leGFtcGxlLmNvbS9kb2N1bWVudHMvMjAyNi9wYWdlLcKAaHR0cHM6Ly9leGFtcGxlLmNvbS9kb2N1bWVudHMvMjAyNi9wYWdlLcOpAAAAACgAAABRAAAAewAAAKQAAADNAAAA9wAAACEBAAA=",
+      "blob_sha256": "05074eba686355db5ae66a5279be7c218da3ce6afec4f383b084281294dcdbb9"
+    },
+    {
+      "name": "string_embedded_nul",
+      "comment": "NUL is an ordinary byte",
+      "type": "string",
+      "members": [
+        {
+          "value": "a\u0000b"
+        },
+        {
+          "value": "ab"
+        },
+        {
+          "value": "a\u0000"
+        },
+        {
+          "value": "a"
+        }
+      ],
+      "member_count": 4,
+      "cardinality": 4,
+      "body_length": 28,
+      "blob_base64": "TVZTMQEAAgAEAAAAAAAAABwAAAAAAAAAAAAAAAAAAABhYQBhAGJhYgAAAAABAAAAAwAAAAYAAAAIAAAA",
+      "blob_sha256": "b0c18e4cd11c26784f5e476ad6b65a47a8a053fb4c2d744586d1f3c27d2624ed"
+    },
+    {
+      "name": "string_long_value",
+      "comment": "one value longer than 65535 bytes",
+      "type": "string",
+      "members": [
+        {
+          "value": "y"
+        },
+        {
+          "value": "x",
+          "repeat": 70000
+        }
+      ],
+      "member_count": 2,
+      "cardinality": 2,
+      "body_length": 70013,
+      "blob_sha256": "3fe3cbc64579058abeb792c45437b8792e4d58da03ef507346656a95477e7aa9"
+    },
+    {
+      "name": "string_descending_range",
+      "comment": "3000 members in descending order",
+      "type": "string",
+      "members": [
+        {
+          "start": "2999",
+          "count": 3000,
+          "step": "-1",
+          "prefix": "doc-",
+          "width": 6
+        }
+      ],
+      "member_count": 3000,
+      "cardinality": 3000,
+      "body_length": 42004,
+      "blob_sha256": "e841b2f52ead70c87395b421a63d5d6fdfef8c2740c9921cc84a610a2f00675e"
+    },
+    {
+      "name": "string_many",
+      "comment": "more than 65535 members",
+      "type": "string",
+      "members": [
+        {
+          "start": "99999",
+          "count": 100000,
+          "step": "-1",
+          "prefix": "doc-",
+          "width": 8
+        }
+      ],
+      "member_count": 100000,
+      "cardinality": 100000,
+      "body_length": 1600004,
+      "blob_sha256": "1d16d6f501bc14efd21fddb54d032fa931b5c179f50fb3088fa1fdafc63a8084"
+    }
+  ],
+  "format": "docs/design-docs/design_docs/20261222-membership-value-set.md in the same repository",
+  "notes": [
+    "int64 members are spans of start + i*step for i < count, as decimal strings because an int64 does not survive a JSON number",
+    "a string member is `value`, or `value` concatenated `repeat` times, or a span of `prefix` followed by the decimal start + i*step, zero-padded to `width` digits",
+    "member_count counts the members as given, cardinality the distinct ones; body_length is the size of the blob without its 32-byte header",
+    "blob_base64 is left out above 4096 bytes; blob_sha256 is always there"
+  ],
+  "source": "https://github.com/milvus-io/milvus/blob/master/client/membership/valueset/testdata/golden_vectors.json",
+  "spec": "MVS1",
+  "version": 1
+}

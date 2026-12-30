@@ -27,7 +27,7 @@
 #include <folly/CancellationToken.h>
 
 #include "common/Common.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Exception.h"
 #include "common/StructElementOffsets.h"
 #include "common/OpContext.h"

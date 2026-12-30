@@ -292,7 +292,8 @@ func (c *genericColumnBase[T]) Value(idx int) (T, error) {
 }
 
 func (c *genericColumnBase[T]) valueIndex(idx int) int {
-	if !c.nullable || c.sparseMode {
+	// Leave invalid row indices unchanged for the caller's range check.
+	if !c.nullable || c.sparseMode || idx < 0 || idx >= c.Len() {
 		return idx
 	}
 	return c.indexMapping[idx]
@@ -304,7 +305,7 @@ func (c *genericColumnBase[T]) Data() []T {
 
 func (c *genericColumnBase[T]) MustValue(idx int) T {
 	idx = c.valueIndex(idx)
-	if idx < 0 || idx > c.Len() {
+	if idx < 0 || idx >= len(c.values) {
 		panic("index out of range")
 	}
 	return c.values[idx]

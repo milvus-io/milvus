@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -33,6 +34,7 @@
 #include "test_utils/index_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 #include "test_utils/cachinglayer_test_utils.h"
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::exec;
@@ -69,6 +71,90 @@ TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
     ASSERT_FALSE(accepted.candidates.empty());
     EXPECT_TRUE(accepted.candidates.front().identity ==
                 nested_entry.key.identity);
+}
+
+// A flagged projection behaves like an absent candidate for containment or LIKE, but not EXISTS.
+TEST(IndexPathSelectionTest, IncompatibleJsonProjectionValidity) {
+    const FieldId field(101);
+    for (const auto* family : {milvus::index::families::kInverted,
+                               milvus::index::families::kBitmap,
+                               milvus::index::families::kSort,
+                               milvus::index::families::kNgram}) {
+        SCOPED_TRACE(family);
+        const bool ngram =
+            std::string_view(family) == milvus::index::families::kNgram;
+        exec::ExprIndexRequirement req{
+            .field_id = field,
+            .reader = ngram ? RequiredReader::PatternMatch
+                            : RequiredReader::Predicate,
+            .value_type = DataType::VARCHAR,
+            .is_json_field = true,
+            .json_path = "/a",
+            .json_array_cast = !ngram};
+        segcore::IndexCapabilityEntry flagged{
+            .key = {field, segcore::IndexIdentity::PreBuiltIndex(1)},
+            .json_path = req.json_path,
+            .json_cast_type =
+                JsonCastType::FromString(ngram ? "VARCHAR" : "ARRAY_VARCHAR"),
+            .family = family,
+            .value_type = req.value_type,
+            .caps = {.predicate = !ngram,
+                     .ngram_candidates = ngram,
+                     .json_paths = true,
+                     .exact = !ngram},
+            .incompatible_json_projection_validity = true};
+        const segcore::FieldIndexCapability only_flagged(field, {flagged});
+        const auto fallback = exec::DetermineExecPath(req, only_flagged);
+        EXPECT_EQ(fallback.path, exec::ExprExecPath::RawData);
+        EXPECT_TRUE(fallback.candidates.empty());
+
+        auto compatible = flagged;
+        compatible.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+        compatible.incompatible_json_projection_validity = false;
+        const auto selected = exec::DetermineExecPath(
+            req, segcore::FieldIndexCapability(field, {flagged, compatible}));
+        ASSERT_EQ(selected.candidates.size(), 1);
+        EXPECT_EQ(selected.candidates.front(), compatible.key);
+
+        req.reader = RequiredReader::JsonPath;
+        req.value_type = DataType::NONE;
+        req.json_array_cast = false;
+        const auto exists = exec::DetermineExecPath(req, only_flagged);
+        ASSERT_EQ(exists.candidates.size(), 1);
+        EXPECT_EQ(exists.candidates.front(), flagged.key);
+    }
+}
+
+TEST(IndexPathSelectionTest, FamilyRestrictsTheChoice) {
+    const FieldId field_id(101);
+    segcore::IndexCapabilityEntry inverted{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = milvus::index::families::kInverted,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true},
+    };
+    auto sorted = inverted;
+    sorted.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    sorted.family = milvus::index::families::kSort;
+    const segcore::FieldIndexCapability both(field_id, {inverted, sorted});
+
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+    };
+    const auto any = exec::DetermineExecPath(requirement, both);
+    ASSERT_EQ(any.candidates.size(), 2);
+    EXPECT_TRUE(any.candidates.front().identity == inverted.key.identity);
+
+    requirement.family = milvus::index::families::kSort;
+    const auto restricted = exec::DetermineExecPath(requirement, both);
+    ASSERT_EQ(restricted.candidates.size(), 1);
+    EXPECT_TRUE(restricted.candidates.front().identity == sorted.key.identity);
+
+    const auto absent = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {inverted}));
+    EXPECT_EQ(absent.path, exec::ExprExecPath::RawData);
 }
 
 class DetermineExecPathTest : public ::testing::Test {

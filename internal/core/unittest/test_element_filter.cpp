@@ -40,6 +40,8 @@
 #include "common/VectorArray.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesSchemaPb.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "exec/Task.h"

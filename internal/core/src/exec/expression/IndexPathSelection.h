@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/Families.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
@@ -60,6 +60,7 @@ enum class ExprExecPath {
     // uses JsonKeyStats directly. TODO: fold this into RawData when typed JSON
     // sub-columns use the ordinary column-access interface.
     JsonStats,
+    Constant,  // result known without reading a column or an index
 };
 
 // Query interface required by this expression, from index/contracts/.
@@ -129,6 +130,10 @@ struct ExprIndexRequirement {
     // require an element-domain index (`caps.nested == true`). Legacy
     // row-domain indexes must not be selected and must fall back to RawData.
     bool require_nested{false};
+
+    // Consider only indexes of this family (index/Families.h); empty means any.
+    // For expressions whose cost depends on how the index looks values up.
+    std::string_view family;
 };
 
 struct ExecPathDecision {
@@ -227,10 +232,17 @@ ReaderMatches(const ExprIndexRequirement& req,
         !SupportsWholeArrayPredicate(entry.family, caps)) {
         return false;
     }
+    // Containment and NGRAM need projection validity even under compound NOT;
+    // EXISTS uses independent path metadata.
+    const bool incompatible =
+        req.is_json_field && entry.incompatible_json_projection_validity;
     switch (req.reader) {
         case RequiredReader::Predicate:
-            return caps.predicate;
+            return caps.predicate && !(req.json_array_cast && incompatible);
         case RequiredReader::PatternMatch:
+            if (caps.ngram_candidates && incompatible) {
+                return false;
+            }
             return SupportsPatternOp(
                 entry.family,
                 caps,
@@ -526,6 +538,9 @@ DetermineExecPath(const ExprIndexRequirement& req,
         }
         const bool needs_refine =
             index_path_detail::NeedsCandidateRefine(req, entry);
+        if (!req.family.empty() && entry.family != req.family) {
+            continue;
+        }
         if (!index_path_detail::PathMatches(req, entry)) {
             continue;
         }

@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600" role="img" aria-labelledby="io-uring-request-title io-uring-request-desc" id="io-uring-request-root">
+<title id="io-uring-request-title">How IoUringExecutor schedules a request</title>
+<desc id="io-uring-request-desc">The EventBase thread queues requests by priority and sequence, submits a batch to Linux, and frees slots before waking the waiting coroutines.</desc>
+<defs>
+  <marker id="io-uring-request-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#566A80"/></marker>
+  <marker id="io-uring-request-wake" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M1 1 7 4 1 7" fill="none" stroke="#566A80" stroke-width="1.2"/></marker>
+  <marker id="io-uring-request-result" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#397985"/></marker>
+</defs>
+<rect width="960" height="600" fill="#FCFDFE"/>
+<g font-family="Geist, Arial, sans-serif" text-anchor="middle" fill="#25364A" font-size="17">
+  <g stroke="#A2B4C3" stroke-width="1.5" stroke-dasharray="5 5">
+    <line x1="136" y1="88" x2="136" y2="576"/>
+    <line x1="480" y1="88" x2="480" y2="576"/>
+    <line x1="824" y1="88" x2="824" y2="576"/>
+  </g>
+  <g fill="none" stroke="#566A80" stroke-width="2">
+    <path d="M140 140 H476" marker-end="url(#io-uring-request-arrow)"/>
+    <path d="M484 364 H820" marker-end="url(#io-uring-request-arrow)"/>
+    <path d="M820 444 H484" stroke-dasharray="6 4" marker-end="url(#io-uring-request-wake)"/>
+    <path d="M476 552 H140" stroke="#397985" marker-end="url(#io-uring-request-result)"/>
+  </g>
+  <g fill="#DBE6EE" stroke="#71899F">
+    <rect x="132" y="88" width="8" height="52"/>
+    <rect x="476" y="140" width="8" height="48"/>
+    <rect x="476" y="316" width="8" height="48"/>
+    <rect x="820" y="364" width="8" height="80"/>
+    <rect x="476" y="444" width="8" height="20"/>
+    <rect x="476" y="512" width="8" height="40"/>
+    <rect x="132" y="552" width="8" height="24"/>
+  </g>
+  <g font-size="19" font-weight="600">
+    <rect x="20" y="24" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#B9CAD6"/>
+    <text x="136" y="64">Calling coroutine</text>
+    <rect x="340" y="24" width="280" height="64" rx="8" fill="#EFF7F5" stroke="#397985" stroke-width="1.5"/>
+    <text x="480" y="64">Folly IoUringBackend</text>
+    <rect x="708" y="24" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#B9CAD6"/>
+    <text x="824" y="64">Linux kernel</text>
+  </g>
+  <g font-size="15" font-weight="600" letter-spacing="1">
+    <rect x="248" y="108" width="120" height="24" fill="#FCFDFE"/>
+    <text x="308" y="126">SUBMIT</text>
+    <rect x="560" y="332" width="184" height="24" fill="#FCFDFE"/>
+    <text x="652" y="350">SUBMIT BATCH</text>
+    <rect x="560" y="412" width="184" height="24" fill="#FCFDFE"/>
+    <text x="652" y="430">POST COMPLETION</text>
+    <rect x="248" y="520" width="120" height="24" fill="#FCFDFE"/>
+    <text x="308" y="538" fill="#2E6D73">RESUME</text>
+  </g>
+  <text x="308" y="166" fill="#566A80">I/O request + LoadOrder</text>
+  <rect x="260" y="188" width="440" height="128" rx="8" fill="#EFF7F5" stroke="#397985"/>
+  <text x="480" y="218" font-size="19" font-weight="600">Select a queued request</text>
+  <text x="480" y="246" fill="#435970">Default weights per round</text>
+  <text x="480" y="272" font-weight="600" fill="#2E6D73">Urgent 32   ·   High 8   ·   Low 1</text>
+  <text x="480" y="298">High priority, sequence IDs 5 → 12 → 0</text>
+  <rect x="20" y="260" width="232" height="92" fill="#FCFDFE"/>
+  <text x="136" y="282" font-weight="600">Suspended</text>
+  <text x="136" y="310" fill="#566A80">Keep the buffer and</text>
+  <text x="136" y="334" fill="#566A80">descriptor alive.</text>
+  <text x="652" y="390" fill="#566A80">64 slots by default, up to 16 for syncs</text>
+  <rect x="276" y="464" width="408" height="48" rx="8" fill="#F0F4F8" stroke="#B9CAD6"/>
+  <text x="480" y="494" font-weight="600">Read completions and free slots</text>
+  <text x="308" y="578" fill="#566A80">Return the kernel result</text>
+</g>
+</svg>

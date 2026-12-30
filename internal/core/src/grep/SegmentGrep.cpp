@@ -31,6 +31,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/arrow_field_utils.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::grep {
 using namespace milvus::segcore;
@@ -529,7 +530,7 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                "invalid grep service budgets or limit");
     AssertInfo(opt.pattern_kind <= 1 && opt.case_mode <= 1 &&
                    opt.boundary <= 2 && opt.has_max_count <= 1 &&
-                   opt.result_mode <= 2,
+                   opt.result_mode <= 2 && opt.only_matching <= 1,
                "invalid normalized grep options");
     auto check = [&] {
         if (cancel_token.isCancellationRequested()) {
@@ -571,7 +572,9 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                            : std::nullopt,
          opt.before_context,
          opt.after_context,
-         static_cast<grep::ResultMode>(opt.result_mode)},
+         static_cast<grep::ResultMode>(opt.result_mode),
+         opt.only_matching != 0,
+         opt.max_columns},
         {opt.max_regex_bytes, opt.max_dfa_cache_bytes});
     auto session = plan.CreateSession();
     folly::CancellationCallback cancel(

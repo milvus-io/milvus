@@ -2284,6 +2284,35 @@ func TestMetaTable_DropPartition_CopyOnWrite(t *testing.T) {
 }
 
 func TestMetaTable_RemovePartition(t *testing.T) {
+	t.Run("preserve a recreated partition with the same name", func(t *testing.T) {
+		catalog := mocks.NewRootCoordCatalog(t)
+		catalog.EXPECT().CreateCollection(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().CreatePartition(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Twice()
+		catalog.EXPECT().AlterPartition(mock.Anything, mock.Anything, mock.Anything, mock.Anything, metastore.MODIFY, mock.Anything).Return(nil).Once()
+		catalog.EXPECT().DropPartition(mock.Anything, mock.Anything, viewTestCollID, int64(2), mock.Anything).Return(nil).Once()
+		meta := newViewTestMetaTable(t, catalog)
+		ctx := t.Context()
+		require.NoError(t, meta.AddCollection(ctx, newViewTestCollection()))
+		add := func(id int64) {
+			t.Helper()
+			require.NoError(t, meta.AddPartition(ctx, &model.Partition{
+				CollectionID:  viewTestCollID,
+				PartitionID:   id,
+				PartitionName: "sale",
+				State:         pb.PartitionState_PartitionCreated,
+			}))
+		}
+		add(2)
+		require.NoError(t, meta.DropPartition(ctx, viewTestCollID, 2, 1010))
+		_, found := meta.GetPartitionIDByName(viewTestCollID, "sale")
+		require.False(t, found)
+		add(3)
+		require.NoError(t, meta.RemovePartition(ctx, viewTestCollID, 2, 1020))
+		id, found := meta.GetPartitionIDByName(viewTestCollID, "sale")
+		require.True(t, found)
+		require.Equal(t, int64(3), id)
+	})
+
 	t.Run("catalog error", func(t *testing.T) {
 		catalog := mocks.NewRootCoordCatalog(t)
 		catalog.On("DropPartition",

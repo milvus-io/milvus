@@ -1533,3 +1533,375 @@ func TestDropIndexNotifiesObserver(t *testing.T) {
 
 	assert.Equal(t, []Target{{CollectionID: 1, IndexID: testIndexID, VChannel: vch}}, obs.dropped)
 }
+
+func TestLoadPointersCached(t *testing.T) {
+	ctx := context.Background()
+	m, meta, store := assigned(t, 1)
+	target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+
+	// CommitFlush populates the pointer cache so LoadPointersCached makes 0 MultiLoad calls.
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1, 2))
+	require.NoError(t, err)
+	res := m.LoadPointersCached(ctx, []Target{target})
+	require.Len(t, res, 1)
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// CommitCompaction updates the pointer cache in place (still 0 MultiLoad calls).
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{
+		Inputs:  []int64{1, 2},
+		Outputs: []*pkindexpb.SSTRef{sstRef(10, 100, "a", "z")},
+	})
+	require.NoError(t, err)
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// AdvanceMaxReclaimedSSTID updates the cached pointer too.
+	rawPtr, found, err := meta.Load(ctx, PointerKey(1, testIndexID, vch))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, rawPtr, 5))
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 5, res[0].Pointer.GetMaxReclaimedSstId())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// Strong LoadPointers always bypasses the cache and calls MultiLoad.
+	strong := m.LoadPointers(ctx, []Target{target})
+	require.NoError(t, strong[0].Err)
+	assert.EqualValues(t, 2, strong[0].Pointer.GetVersion())
+	assert.Equal(t, 1, meta.MultiLoadCalls)
+
+	// Fresh Manager (e.g. after DataCoord restart): first LoadPointersCached misses
+	// once and warms the cache; second call hits cache with 0 extra MultiLoad calls.
+	restarted := New(meta, store, "files")
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	// DropIndex evicts the pointer cache; next cached lookup reloads and sees nil.
+	require.NoError(t, restarted.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+	assert.Equal(t, 3, meta.MultiLoadCalls)
+
+	// Concurrent DropIndex completing after MultiLoad read the pre-drop pointer
+	// must not resurrect the dropped pointer in the cache (dropEpoch guard).
+	m2 := New(meta, store, "files")
+	_, err = m2.CommitFlush(ctx, flush(1, 20, 20))
+	require.NoError(t, err)
+	cold := New(meta, store, "files")
+	meta.AfterMultiLoad = func() {
+		// DropIndex runs after MultiLoad already read the pre-drop pointer,
+		// before LoadPointersCached refills cold.pointers.
+		require.NoError(t, cold.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	}
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer, "in-flight read saw the pre-drop pointer")
+	// Cache must remain empty (dropEpoch prevented refilling stale entry).
+	cold.mu.Lock()
+	_, exists := cold.pointers[PointerKey(1, testIndexID, vch)]
+	cold.mu.Unlock()
+	assert.False(t, exists)
+	// Next cached lookup reloads from meta and observes nil.
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+
+	// Cold-start failover overlap:
+	// 1. Current(observedVersion) evicts stale m.pointers[key] even when
+	//    m.manifests[key] is nil and store.Read fails transiently.
+	// 2. load clears ghost m.pointers[key] when meta.Load observes !found.
+	m3 := New(meta, store, "files")
+	_, err = m3.CommitFlush(ctx, flush(1, 30, 30))
+	require.NoError(t, err)
+	standby := New(meta, store, "files")
+	// Warm standby.pointers[key] via LoadPointersCached while standby.manifests[key] stays nil.
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	// Another coordinator advances the manifest to v2, then store.Read fails transiently.
+	_, err = m3.CommitFlush(ctx, flush(1, 40, 40))
+	require.NoError(t, err)
+	store.ReadErr = errors.New("transient object store read error")
+	_, err = standby.Current(ctx, target, 2)
+	require.Error(t, err)
+	standby.mu.Lock()
+	_, stillCached := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, stillCached, "Current(observedVersion) must evict stale pointer cache even when manifests map is empty")
+
+	// Re-warm standby.pointers[key], then drop via m3 (simulating outgoing coordinator drop).
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	require.NoError(t, m3.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	cur, err := standby.Current(ctx, target, 0)
+	require.NoError(t, err)
+	assert.Nil(t, cur)
+	standby.mu.Lock()
+	_, ghostExists := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, ghostExists, "load(!found) must evict ghost entry from pointer cache")
+}
+
+func TestLoadPointersCachedTTL(t *testing.T) {
+	t.Run("failover overlap converges after TTL expiry", func(t *testing.T) {
+		ctx := context.Background()
+		a, meta, store := assigned(t, 1)
+		b := New(meta, store, testRoot)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+
+		// A commits V1; B caches V1 via LoadPointersCached.
+		v1, err := a.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, v1.GetVersion())
+
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// A commits V2 during failover overlap while B still holds cached V1.
+		v2, err := a.CommitFlush(ctx, flush(1, 20, 2))
+		require.NoError(t, err)
+		require.EqualValues(t, 2, v2.GetVersion())
+
+		// Before minimum jittered TTL (0.8 * pointerCacheTTL), B still serves V1 from cache.
+		now = now.Add(pointerCacheTTL*4/5 - time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Advance B's clock past maximum jittered TTL (1.2 * pointerCacheTTL).
+		// B converges to V2 automatically without calling b.Current.
+		now = now.Add(pointerCacheTTL*2/5 + 2*time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+
+		// Subsequent call hits the refreshed cache (0 extra MultiLoad calls).
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+	})
+
+	t.Run("unchanged quiet vchannel renews TTL after expiry", func(t *testing.T) {
+		ctx := context.Background()
+		m, meta, _ := assigned(t, 1)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		m.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		_, err := m.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		assert.Equal(t, 0, meta.MultiLoadCalls)
+
+		m.mu.Lock()
+		initialExpiry := m.pointers[key].expiresAt
+		m.mu.Unlock()
+		assert.False(t, initialExpiry.Before(now.Add(pointerCacheTTL*4/5)))
+		assert.True(t, initialExpiry.Before(now.Add(pointerCacheTTL*6/5)))
+
+		// Advance past 1.2 * pointerCacheTTL: entry expires, reloads once via MultiLoad and renews expiresAt.
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		res := m.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		m.mu.Lock()
+		renewedExpiry := m.pointers[key].expiresAt
+		m.mu.Unlock()
+		assert.True(t, renewedExpiry.After(initialExpiry))
+		assert.False(t, renewedExpiry.Before(now.Add(pointerCacheTTL*4/5)))
+		assert.True(t, renewedExpiry.Before(now.Add(pointerCacheTTL*6/5)))
+
+		// Next call hits the renewed cache entry with 0 extra MultiLoad calls.
+		res = m.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+	})
+
+	t.Run("outgoing coordinator drop evicts ghost entry after TTL expiry", func(t *testing.T) {
+		ctx := context.Background()
+		a, meta, store := assigned(t, 1)
+		b := New(meta, store, testRoot)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		_, err := a.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Outgoing coordinator A drops the index during failover overlap.
+		require.NoError(t, a.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		// After TTL expires, B's LoadPointersCached returns nil and evicts the ghost entry.
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer)
+		assert.Equal(t, 2, meta.MultiLoadCalls)
+
+		b.mu.Lock()
+		_, exists := b.pointers[key]
+		b.mu.Unlock()
+		assert.False(t, exists, "expired ghost entry must be evicted when etcd reports !found")
+	})
+
+	t.Run("concurrent CommitFlush during AfterMultiLoad after TTL expiry is not regressed or evicted", func(t *testing.T) {
+		ctx := context.Background()
+		target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+		key := PointerKey(1, testIndexID, vch)
+
+		// Sub-case 1: MultiLoad reads expired V1 while B concurrently commits V2.
+		// Refill must not regress B.pointers[key] from V2 back to V1.
+		b, meta, _ := assigned(t, 1)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b.now = func() time.Time { return now }
+
+		_, err := b.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+
+		now = now.Add(pointerCacheTTL*6/5 + time.Second)
+		meta.AfterMultiLoad = func() {
+			_, err := b.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+		}
+		res := b.LoadPointersCached(ctx, []Target{target})
+		require.Len(t, res, 1)
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion(), "in-flight MultiLoad saw V1")
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Cache must hold V2 (not regressed to V1), and next call hits cache.
+		res = b.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+		assert.Equal(t, 1, meta.MultiLoadCalls)
+
+		// Sub-case 2: MultiLoad observes !found for an expired entry while B concurrently
+		// commits a fresh manifest (or refills a newly created manifest without bumping dropEpoch).
+		// Refill must not evict the fresh write from B.pointers[key].
+		a2, meta2, store2 := assigned(t, 1)
+		b2 := New(meta2, store2, testRoot)
+		now2 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b2.now = func() time.Time { return now2 }
+
+		_, err = a2.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		require.NoError(t, a2.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		now2 = now2.Add(pointerCacheTTL*6/5 + time.Second)
+		meta2.AfterMultiLoad = func() {
+			_, err := b2.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+		}
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer, "in-flight MultiLoad observed !found before CommitFlush")
+		assert.Equal(t, 2, meta2.MultiLoadCalls)
+
+		b2.mu.Lock()
+		cached, exists := b2.pointers[key]
+		b2.mu.Unlock()
+		require.True(t, exists, "fresh CommitFlush must not be evicted by in-flight !found MultiLoad")
+		assert.EqualValues(t, 1, cached.ptr.GetVersion())
+
+		// Next call hits cache (0 extra MultiLoad calls).
+		res = b2.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 2, meta2.MultiLoadCalls)
+
+		// Sub-case 3: Same-dropEpoch guard — MultiLoad observes !found for an expired entry,
+		// while another refill populates a fresh pointer without bumping dropEpoch.
+		// The !lookupNow.Before(cur.expiresAt) guard prevents evicting the fresher entry.
+		a3, meta3, store3 := assigned(t, 1)
+		b3 := New(meta3, store3, testRoot)
+		now3 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		b3.now = func() time.Time { return now3 }
+
+		_, err = a3.CommitFlush(ctx, flush(1, 10, 1))
+		require.NoError(t, err)
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		oldBodyKey := res[0].Pointer.GetBodyKey()
+		require.NoError(t, a3.DropIndex(ctx, 1, testIndexID, []string{vch}))
+
+		now3 = now3.Add(pointerCacheTTL*6/5 + time.Second)
+		meta3.AfterMultiLoad = func() {
+			_, err := a3.CommitFlush(ctx, flush(1, 20, 2))
+			require.NoError(t, err)
+			// Concurrent LoadPointersCached reloads the new pointer into b3.pointers
+			// with a fresh expiresAt > lookupNow, keeping b3.dropEpoch unchanged.
+			refilled := b3.LoadPointersCached(ctx, []Target{target})
+			require.NoError(t, refilled[0].Err)
+			require.NotNil(t, refilled[0].Pointer)
+		}
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		assert.Nil(t, res[0].Pointer)
+		assert.Equal(t, 3, meta3.MultiLoadCalls)
+
+		b3.mu.Lock()
+		cached3, exists3 := b3.pointers[key]
+		b3.mu.Unlock()
+		require.True(t, exists3, "freshly refilled entry must not be evicted by stale !found MultiLoad")
+		assert.EqualValues(t, 1, cached3.ptr.GetVersion())
+		assert.NotEqual(t, oldBodyKey, cached3.ptr.GetBodyKey())
+
+		res = b3.LoadPointersCached(ctx, []Target{target})
+		require.NoError(t, res[0].Err)
+		require.NotNil(t, res[0].Pointer)
+		assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+		assert.Equal(t, 3, meta3.MultiLoadCalls)
+	})
+}

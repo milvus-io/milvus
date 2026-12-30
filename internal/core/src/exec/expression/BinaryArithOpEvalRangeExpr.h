@@ -26,6 +26,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/expression/Expr.h"
 #include "segcore/SegmentInterface.h"
@@ -821,6 +822,14 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                 expr_->column_.element_type_ != DataType::ARRAY &&
                 !is_native_list_array_) ||
                SegmentExpr::CanExecuteAllAtOnce();
+    }
+
+    // Eval never reads the mask, but it can throw on a row's value
+    // (INT64_MIN / -1). The caller must keep the mask so that it still skips
+    // a batch in which an earlier clause left no row.
+    bool
+    ConsumesBitmapInput() const override {
+        return true;
     }
 
  private:
