@@ -291,7 +291,7 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		m.handleDropIndexMessage(message.MustAsImmutableDropIndexMessageV2(msg))
 	case message.MessageTypeFlush:
 		m.handleFlushMessage(ctx, retained)
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeCreateAllSnapshots, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())
@@ -308,16 +308,21 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	if seq != 0 {
 		m.l0Materializer.SyncMaterializeUpperBound(seq, upper)
 	}
-	if isL0FlushMessage(msg.MessageType()) {
+	if m.needsL0Flush(msg) {
 		m.l0Materializer.RequestFlush(retained)
 	}
 	m.l0Materializer.ObserveMessage(msg)
 	return true, nil
 }
 
-// isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
-func isL0FlushMessage(t message.MessageType) bool {
-	switch t {
+// needsL0Flush identifies explicit WAL boundaries for L0 materialization.
+func (m *VChannelRecoveryModule) needsL0Flush(msg message.ImmutableMessage) bool {
+	switch msg.MessageType() {
+	case message.MessageTypeCreateAllSnapshots:
+		// Idle channels need no L0 task or metadata rewrite. Leave the L0
+		// cursor unchanged and let earlier L1 commits hold their own handles.
+		return m.summaryManager == nil || m.l0Materializer.HasPendingMaterializeTask() ||
+			!m.summaryManager.IsTransformRangeEmpty(m.vchannel, m.l0Materializer.MaterializedTimeTick(), msg.TimeTick())
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
 		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:

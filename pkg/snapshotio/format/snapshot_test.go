@@ -361,6 +361,28 @@ func TestContainerManifestWriterSchema(t *testing.T) {
 	assert.Equal(t, "insert", restored.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
 }
 
+func TestCachedManifestWriterSchema(t *testing.T) {
+	schema, err := ManifestSchema()
+	require.NoError(t, err)
+	want, err := ocf.FullSchemaMarshaler(schema)
+	require.NoError(t, err)
+	n, err := ManifestSchemaBytes()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(want)), n)
+	for i := range 16 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			id := int64(i + 1)
+			data, err := MarshalSegmentManifest(&datapb.SegmentDescription{SegmentId: id})
+			require.NoError(t, err)
+			require.True(t, bytes.Contains(data, want))
+			restored, err := ParseSegmentManifest(data, SnapshotFormatVersion)
+			require.NoError(t, err)
+			require.Equal(t, id, restored.GetSegmentId())
+		})
+	}
+}
+
 func TestManifestContainerAndLegacy(t *testing.T) {
 	segment := &datapb.SegmentDescription{SegmentId: 101}
 	for _, version := range []int{0, 1, 2, 3, 4, 5} {

@@ -1753,6 +1753,14 @@ func (coord *MixCoordMock) GetRecoveryInfoV2(ctx context.Context, in *datapb.Get
 }
 
 // Snapshot related methods
+func (coord *MixCoordMock) CreateAllSnapshots(ctx context.Context, req *datapb.CreateAllSnapshotsRequest, opts ...grpc.CallOption) (*datapb.CreateAllSnapshotsResponse, error) {
+	panic("implement me")
+}
+
+func (coord *MixCoordMock) GetCreateAllSnapshotsState(ctx context.Context, req *datapb.GetCreateAllSnapshotsStateRequest, opts ...grpc.CallOption) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+	panic("implement me")
+}
+
 func (coord *MixCoordMock) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	return merr.Success(), nil
 }

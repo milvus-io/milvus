@@ -566,6 +566,8 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	if err != nil {
 		return nil, err
 	}
+	schemaVersion := collInfo.Schema.GetVersion()
+
 	// These positions come from the consuming-acked CreateSnapshot broadcast.
 	// Recovery checkpoints may lag behind this collection's durable data.
 	if len(channelSeekPositions) == 0 {
@@ -583,6 +585,25 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 
 	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
 	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
+	for _, idx := range indexes {
+		if common.GetIndexType(idx.IndexParams) == common.KVIndexType {
+			return nil, index.ErrPKIndexRejects("snapshot", collectionID)
+		}
+		if typeutil.GetField(collInfo.Schema, idx.FieldID) == nil {
+			return nil, merr.WrapErrServiceNotReadyMsg(
+				"collection %d index %d references missing field %d during snapshot capture",
+				collectionID, idx.IndexID, idx.FieldID)
+		}
+	}
+	latestColl, err := h.s.meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return nil, err
+	}
+	if latestColl.Schema.GetVersion() != schemaVersion {
+		return nil, merr.WrapErrServiceNotReadyMsg(
+			"collection %d schema version changed from %d to %d during snapshot capture",
+			collectionID, schemaVersion, latestColl.Schema.GetVersion())
+	}
 	physical := h.s.indexMeta.PhysicalIndexFilter(collectionID)
 	indexDefinitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
 
@@ -623,7 +644,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	if len(segmentInfos) == 0 {
-		mlog.Info(ctx, "no segments found for collection when generating snapshot",
+		mlog.Debug(ctx, "no segments found for collection when generating snapshot",
 			mlog.FieldCollectionID(collectionID),
 			mlog.Uint64("snapshotTs", snapshotTs))
 	}
@@ -765,6 +786,9 @@ func collectSnapshotIndexSummaries(segment *datapb.SegmentInfo, definitions map[
 		}
 		if _, hasArtifact := artifacts[id]; hasArtifact {
 			buildIDs = append(buildIDs, record.BuildID)
+			continue
+		}
+		if !record.HasArtifact() {
 			continue
 		}
 		definition := definitions[id]

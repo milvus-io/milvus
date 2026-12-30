@@ -51,7 +51,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -113,6 +112,7 @@ type SnapshotManager interface {
 	//   - snapshotID: Allocated snapshot ID (0 on error)
 	//   - error: If name already exists, allocation fails, or save fails
 	CreateSnapshot(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
+	CreateSnapshotIdempotent(ctx context.Context, snapshotID, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
 
 	CreateSnapshotWithID(ctx context.Context, snapshotID, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
 
@@ -364,7 +364,7 @@ type Manager struct {
 
 	// Concurrency control
 	// Serialize snapshot creation within each collection through pin publication.
-	createSnapshotLocks *lock.KeyLock[int64]
+	createSnapshotLocks *ctxKeyLock
 
 	// Remember allocated IDs for legacy pre-upgrade CreateSnapshot WAL messages
 	// (which lack a pre-allocated header snapshot_id) across retries after an
@@ -413,7 +413,7 @@ func NewSnapshotManager(
 		Broker:                    broker,
 		getChannelsByCollectionID: getChannelsFunc,
 		IndexEngineVersionManager: ievm,
-		createSnapshotLocks:       lock.NewKeyLock[int64](),
+		createSnapshotLocks:       newCtxKeyLock(),
 	}
 }
 
@@ -450,7 +450,41 @@ func (sm *Manager) CreateSnapshotWithID(
 		Name:                        name,
 		Description:                 description,
 		CompactionProtectionSeconds: compactionProtectionSeconds,
-	}, positions, nil)
+	}, positions, nil, false)
+}
+
+// CreateSnapshotIdempotent resumes a materialization under the active batch name reservation.
+func (sm *Manager) CreateSnapshotIdempotent(
+	ctx context.Context,
+	snapshotID, collectionID int64,
+	name, description string,
+	compactionProtectionSeconds int64,
+	positions []*msgpb.MsgPosition,
+) (int64, error) {
+	return sm.createSnapshot(ctx, &message.CreateSnapshotMessageHeader{
+		SnapshotId:                  snapshotID,
+		CollectionId:                collectionID,
+		Name:                        name,
+		Description:                 description,
+		CompactionProtectionSeconds: compactionProtectionSeconds,
+	}, positions, nil, true)
+}
+
+// ReconcileCommittedSnapshot checks whether an ambiguous snapshotID actually
+// committed in the durable catalog, adopting it into memory or releasing its
+// tentative pending protection and MetaKV budget when proven absent.
+func (sm *Manager) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
+	if err := sm.createSnapshotLocks.LockContext(ctx, collectionID); err != nil {
+		return false, err
+	}
+	defer sm.createSnapshotLocks.Unlock(collectionID)
+	return sm.snapshotMeta.ReconcileCommittedSnapshot(ctx, collectionID, snapshotID)
+}
+
+// ListCollectionIDsBySnapshotName returns the distinct collection IDs that
+// currently hold a committed snapshot with the given name.
+func (sm *Manager) ListCollectionIDsBySnapshotName(name string) []int64 {
+	return sm.snapshotMeta.ListCollectionIDsBySnapshotName(name)
 }
 
 type snapshotAck struct {
@@ -471,35 +505,50 @@ func (sm *Manager) CreateSnapshotFromAck(
 	acks map[string]*message.AppendResult,
 	replicable bool,
 ) (int64, error) {
-	return sm.createSnapshot(ctx, header, positions, &snapshotAck{results: acks, replicable: replicable})
+	return sm.createSnapshot(ctx, header, positions, &snapshotAck{results: acks, replicable: replicable}, false)
 }
 
-func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSnapshotMessageHeader, positions []*msgpb.MsgPosition, ack *snapshotAck) (int64, error) {
+func (sm *Manager) createSnapshot(
+	ctx context.Context,
+	header *message.CreateSnapshotMessageHeader,
+	positions []*msgpb.MsgPosition,
+	ack *snapshotAck,
+	idempotent bool,
+) (int64, error) {
 	collectionID, name, snapshotID := header.GetCollectionId(), header.GetName(), header.GetSnapshotId()
 	compactionProtectionSeconds := header.GetCompactionProtectionSeconds()
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
-	sm.createSnapshotLocks.Lock(collectionID)
-	defer sm.createSnapshotLocks.Unlock(collectionID)
-	if err := ctx.Err(); err != nil {
+	if err := sm.createSnapshotLocks.LockContext(ctx, collectionID); err != nil {
 		return 0, err
 	}
+	defer sm.createSnapshotLocks.Unlock(collectionID)
 
-	mlog.Info(ctx, "create snapshot request received",
-		mlog.String("description", header.GetDescription()),
-		mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
+	log := mlog.With(
+		mlog.FieldCollectionID(collectionID),
+		mlog.String("snapshotName", name),
+	)
+	if idempotent {
+		log.Debug(ctx, "batch materialize snapshot request received",
+			mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
+	} else {
+		log.Info(ctx, "create snapshot request received",
+			mlog.String("description", header.GetDescription()),
+			mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
+	}
 
 	preAllocated := snapshotID != 0
 	// A crash after catalog commit but before the broadcaster's tombstone
 	// replays the same generation. A different ID is never an equivalent cut.
 	var legacyID int64
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
-		if snapshotID == 0 {
+		if !preAllocated && !idempotent {
 			sm.clearLegacyPendingID(collectionID, name)
 			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 		}
-		if existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted &&
-			(ack == nil || existing.GetReplicable() == ack.replicable) {
-			return snapshotID, nil
+		if (idempotent && ack == nil) ||
+			(snapshotID > 0 && existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted &&
+				(ack == nil || existing.GetReplicable() == ack.replicable)) {
+			return existing.GetId(), nil
 		}
 		if ack == nil {
 			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
@@ -511,6 +560,19 @@ func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSna
 		legacyID = existing.GetId()
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
 		return 0, err
+	}
+	// If a previous batch attempt left an ambiguous commit on snapshotID, check
+	// the catalog before GenSnapshot/checkCollection so a concurrent destructive
+	// DDL cannot hide an already-committed snapshot. Keep pending protection
+	// intact if not yet committed because this retry is about to reuse snapshotID.
+	if idempotent && preAllocated && sm.snapshotMeta.HasPendingProtection(snapshotID) {
+		adopted, recErr := sm.snapshotMeta.AdoptCommittedSnapshot(ctx, collectionID, snapshotID)
+		if recErr != nil {
+			return snapshotID, errors.Mark(recErr, errAmbiguousSnapshotCommit)
+		}
+		if adopted {
+			return snapshotID, nil
+		}
 	}
 
 	// Block compaction commit for this collection during snapshot creation.
@@ -535,16 +597,21 @@ func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSna
 	}
 
 	// Allocate snapshot ID when not pre-allocated in the WAL message header.
-	// Legacy messages reuse any previously failed attempt's ID for the same
-	// (collectionID, name) so retries reconcile MetaKV budget and protection.
+	// Legacy non-idempotent messages reuse any previously failed attempt's ID
+	// for the same (collectionID, name) so retries reconcile MetaKV budget and
+	// protection. Batch idempotent callers track pending IDs per (jobID, collectionID)
+	// so a later batch job never reuses an earlier failed job's PENDING record.
 	if !preAllocated {
-		if pendingID, ok := sm.getLegacyPendingID(collectionID, name); ok {
-			snapshotID = pendingID
-		} else {
+		if !idempotent {
+			if pendingID, ok := sm.getLegacyPendingID(collectionID, name); ok {
+				snapshotID = pendingID
+			}
+		}
+		if snapshotID == 0 {
 			var err error
 			snapshotID, err = sm.Allocator.AllocID(ctx)
 			if err != nil {
-				mlog.Error(ctx, "failed to allocate snapshot ID", mlog.Err(err))
+				log.Error(ctx, "failed to allocate snapshot ID", mlog.Err(err))
 				return 0, err
 			}
 		}
@@ -562,8 +629,15 @@ func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSna
 		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
 	}
 	if err != nil {
-		mlog.Error(ctx, "failed to generate snapshot", mlog.Err(err))
+		log.Error(ctx, "failed to generate snapshot", mlog.Err(err))
 		return 0, err
+	}
+	// A destructive DDL persists its invalidation before retiring any segment.
+	// Check after selection so an overlapping read cannot publish incomplete data.
+	if idempotent && sm.snapshotMeta.BatchJobs != nil {
+		if err := sm.snapshotMeta.BatchJobs.checkCollection(name, collectionID); err != nil {
+			return 0, err
+		}
 	}
 
 	// Set snapshot metadata
@@ -584,18 +658,25 @@ func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSna
 		err = sm.snapshotMeta.SaveSnapshot(ctx, snapshotData)
 	}
 	if err != nil {
-		if !preAllocated {
+		if !preAllocated && !idempotent {
 			sm.setLegacyPendingID(collectionID, name, snapshotID)
 		}
-		mlog.Error(ctx, "failed to save snapshot", mlog.Err(err))
+		log.Error(ctx, "failed to save snapshot", mlog.Err(err))
+		if idempotent {
+			return snapshotID, err
+		}
 		return 0, err
 	}
-	if !preAllocated {
+	if !preAllocated && !idempotent {
 		sm.clearLegacyPendingID(collectionID, name)
 	}
 
 	committedID := snapshotData.SnapshotInfo.GetId()
-	mlog.Info(ctx, "snapshot created successfully", mlog.Int64("snapshotID", committedID))
+	if idempotent {
+		log.Debug(ctx, "batch snapshot materialized", mlog.Int64("snapshotID", committedID))
+	} else {
+		log.Info(ctx, "snapshot created successfully", mlog.Int64("snapshotID", committedID))
+	}
 	return committedID, nil
 }
 
@@ -660,6 +741,16 @@ func (sm *Manager) DropSnapshotWithID(ctx context.Context, collectionID int64, n
 // cleanup is symmetric with the per-snapshot DropSnapshot path.
 func (sm *Manager) DropSnapshotsByCollection(ctx context.Context, collectionID int64) error {
 	mlog.Info(ctx, "drop all snapshots for collection")
+	if jobs := sm.snapshotMeta.BatchJobs; jobs != nil {
+		createdAt := sm.snapshotMeta.BatchCreatedAt(collectionID)
+		// Publish the tombstone before waiting for a materialization already saving
+		// its snapshot, so the cascade also cleans up that writer's result.
+		if err := jobs.InvalidateCollection(ctx, collectionID, createdAt, DropCollectionOperation); err != nil {
+			return err
+		}
+	}
+	sm.createSnapshotLocks.Lock(collectionID)
+	defer sm.createSnapshotLocks.Unlock(collectionID)
 
 	dropped, err := sm.snapshotMeta.DropSnapshotsByCollection(ctx, collectionID)
 	// Clear metric series for whatever was dropped, even if the overall call

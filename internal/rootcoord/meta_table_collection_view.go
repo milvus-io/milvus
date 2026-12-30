@@ -103,6 +103,7 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 		DatabaseID:            coll.DBID,
 		StartPositions:        coll.StartPositions,
 		CreatedAt:             coll.CreateTime,
+		RestoreCompletedTs:    coll.RestoreCompletedTs,
 		UpdateTimestamp:       coll.UpdateTimestamp,
 		ShardsNum:             shardsNum,
 		ConsistencyLevel:      coll.ConsistencyLevel,
@@ -121,6 +122,21 @@ type collectionSource MetaTable
 
 func (s *collectionSource) GetCollection(collectionID int64) (*metacache.CollectionInfo, bool) {
 	return s.collViews.Get(collectionID)
+}
+
+func (s *collectionSource) CreatedCollectionCount() int {
+	// Quota includes both private restore states. Batch membership includes
+	// only published collections, as in metacache.Collections.
+	return max(0, int(s.availableCollectionCountAtomic.Load())-s.unpublishedRestores.Len())
+}
+
+func (s *collectionSource) FreezeRestorePublications() func() {
+	s.restorePublicationMu.Lock()
+	return s.restorePublicationMu.Unlock
+}
+
+func (s *collectionSource) UnpublishedRestoreIDs() []int64 {
+	return s.unpublishedRestores.Keys()
 }
 
 func (s *collectionSource) GetCollections() []*metacache.CollectionInfo {

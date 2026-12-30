@@ -2485,3 +2485,106 @@ func BenchmarkInspector_IsFullBurstAdmission(b *testing.B) {
 		runBurst(b, 2000, 0)
 	})
 }
+
+type mockInspectorCluster struct{ session.Cluster }
+
+type mockInspectorScheduler struct{ task.GlobalScheduler }
+
+func TestInspector_LongLivedSnapshotTTLUnblocksSameChannelL0(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	sm := snapshot.CreateTestSnapshotMetaLoaded(t)
+	mt.CompactionProtection = sm
+
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            101,
+			CollectionID:  100,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L1,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+	require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:            102,
+			CollectionID:  100,
+			PartitionID:   1,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L0,
+			State:         commonpb.SegmentState_Flushed,
+		},
+	}))
+
+	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	sched := &mockInspectorScheduler{}
+	enqPatch := mockey.Mock((*mockInspectorScheduler).Enqueue).Return().Build()
+	defer enqPatch.UnPatch()
+	inspector := NewCompactionInspector(mt, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
+
+	mixProto := &datapb.CompactionTask{
+		PlanID:        910,
+		TriggerID:     1,
+		CollectionID:  100,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_MixCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		NodeID:        11,
+		InputSegments: []int64{101},
+	}
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, mixProto))
+
+	// Recovery with allowSnapshotBlocked=true keeps task during transient materialization barrier.
+	sm.SetSnapshotPending(100)
+	require.NoError(t, inspector.claimCompactionInputs(mixProto, true))
+	mt.SetSegmentsCompacting(ctx, []int64{101}, false)
+
+	// Once committed with long-lived segment TTL, recovery rejects the obsolete task immediately.
+	sm.ClearSnapshotPending(100)
+	sm.SegmentProtectionUntil[101] = uint64(time.Now().Add(time.Hour).Unix())
+	err = inspector.claimCompactionInputs(mixProto, true)
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+	require.True(t, meta.IsSnapshotSegmentProtected(err))
+	require.False(t, meta.IsTransientSnapshotCompactionBlock(err))
+
+	// Running Mix task encountering long-lived TTL must fail out of executingTasks
+	// so queued same-channel L0 compaction can schedule immediately.
+	mixTask := ctask.NewMixCompactionTask(mixProto, nil, mt, taskMeta, index.NewTestVersionManager())
+	l0Task := ctask.NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID:        911,
+		TriggerID:     2,
+		CollectionID:  100,
+		PartitionID:   1,
+		Channel:       "ch-1",
+		Type:          datapb.CompactionType_Level0DeleteCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		InputSegments: []int64{102},
+	}, nil, mt, taskMeta)
+	inspector.executingTasks[mixTask.GetTaskID()] = mixTask
+	inspector.queueTasks.Enqueue(l0Task)
+
+	// While Mix is still executing, L0 on ch-1 is excluded.
+	require.Empty(t, inspector.schedule())
+
+	cluster := &mockInspectorCluster{}
+	queryPatch := mockey.Mock((*mockInspectorCluster).QueryCompaction).Return(
+		&datapb.CompactionPlanResult{
+			PlanID:   910,
+			State:    datapb.CompactionTaskState_completed,
+			Segments: []*datapb.CompactionSegment{{SegmentID: 201}},
+		}, nil).Build()
+	defer queryPatch.UnPatch()
+
+	mixTask.QueryTaskOnWorker(cluster)
+	require.Equal(t, datapb.CompactionTaskState_failed, mixTask.GetTaskProto().GetState())
+	require.True(t, mixTask.Process())
+	delete(inspector.executingTasks, mixTask.GetTaskID())
+
+	// Same-channel L0 now schedules immediately even while segment 101's snapshot TTL is active.
+	scheduled := inspector.schedule()
+	require.Len(t, scheduled, 1)
+	require.Equal(t, int64(911), scheduled[0].GetTaskID())
+}

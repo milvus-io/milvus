@@ -76,8 +76,8 @@ pending-cleanup tasks. It has no file metadata and performs no manifest I/O.
 Summary lookup, deletion staging and accounting consume this inventory directly.
 A summary-only removal has no SegmentIndex task record or task-catalog action;
 its inventory and counters are retired only after the segment update succeeds.
-Snapshot capture uses this inventory to select manifest builds and keeps the
-catalog record when both placements describe the same BuildID.
+Snapshot capture uses this inventory to select manifest builds. A finished
+catalog record takes precedence when both placements describe the same BuildID.
 
 Index build readiness, deduplication, progress and compaction decisions use
 summaries plus catalog records. Full QueryView and `GetIndexInfos` resolve
@@ -185,13 +185,17 @@ uses only the listed keys and checks current snapshot protection.
 A failed Copy task cannot publish a late result after its files become
 eligible for collection.
 
-Snapshot creation captures explicit Finished catalog records and the BuildIDs
-of manifest-backed summaries with the snapshot's exact manifest pointers. The snapshot metadata
-marks that manifest-backed file records are deferred. Summaries without files
-remain explicit completion records. Restore and export use DataCoord's shared
-manifest read limit to resolve deferred records from those versions and verify
-that every captured build is accounted for. The self-contained export writes
-the complete file list with rewritten paths.
+Snapshot creation captures explicit file paths for finished catalog builds.
+For manifest artifacts it records the BuildIDs and exact manifest revisions.
+It omits finished builds without files from both lists and keeps the index
+definitions on the collection. The target index inspector evaluates missing
+builds under its own schema and row threshold. Restore can finish before
+indexing does. Older snapshots with explicit fileless records remain readable.
+
+Restore and export resolve deferred records from the pinned revisions under
+DataCoord's shared manifest read limit. They verify that every captured build
+is accounted for. The self-contained export writes the complete file list
+with rewritten paths.
 
 For a target without manifest-backed snapshot support, export the referenced
 snapshot on the source version. The target DataNode must support every physical

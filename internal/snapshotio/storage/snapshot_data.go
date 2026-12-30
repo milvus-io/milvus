@@ -175,6 +175,38 @@ func WithInlineV3ManifestStatsReader(reader ManifestStatsPlaceholderReader) Snap
 	return func(w *SnapshotWriter) { w.manifestStatsReader = reader }
 }
 
+type writeObserverKey struct{}
+
+// WithWriteObserver collects per-attempt routing decisions without logging
+// per segment. The observer must be safe for concurrent snapshot writers.
+func WithWriteObserver(ctx context.Context, observe func(string)) context.Context {
+	return context.WithValue(ctx, writeObserverKey{}, observe)
+}
+
+// ObserveWrite records a bounded category for a batch, if one is active.
+func ObserveWrite(ctx context.Context, category string) {
+	if observe, ok := ctx.Value(writeObserverKey{}).(func(string)); ok {
+		observe(category)
+	}
+}
+
+func useInlineV3(ctx context.Context, segment *datapb.SegmentDescription, inline bool, verifyCache *inlineV3VerifyCache) bool {
+	if !inline {
+		ObserveWrite(ctx, "inline_disabled")
+		return false
+	}
+	if reason := snapshotio.InlineV3Fallback(segment); reason != "" {
+		ObserveWrite(ctx, reason)
+		return false
+	}
+	if !checkInlineV3NormalizedStats(ctx, segment, verifyCache) {
+		ObserveWrite(ctx, "missing_manifest_stats")
+		return false
+	}
+	ObserveWrite(ctx, "inline")
+	return true
+}
+
 // NewSnapshotWriter creates a snapshot writer. By default every segment uses Avro.
 func NewSnapshotWriter(cm milvusstorage.ChunkManager, opts ...SnapshotWriterOption) *SnapshotWriter {
 	w := &SnapshotWriter{chunkManager: cm}
@@ -237,7 +269,7 @@ func (w *SnapshotWriter) SaveToRootWithSize(
 		return "", 0, merr.Wrap(err, "failed to write snapshot metadata object")
 	}
 
-	mlog.Info(ctx, "Successfully wrote metadata file",
+	mlog.Debug(ctx, "Successfully wrote metadata file",
 		mlog.String("metadataPath", metadataPath))
 
 	return metadataPath, manifestBytes + int64(len(metadataData)), nil
@@ -389,10 +421,12 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 		if segment.GetManifestPath() != "" {
 			mapping := &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()}
 			storagev2Manifests = append(storagev2Manifests, mapping)
-			if inline && snapshotio.CanInlineV3Segment(segment) && checkInlineV3NormalizedStats(ctx, segment, verifyCache) {
+			if useInlineV3(ctx, segment, inline, verifyCache) {
 				mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
 				continue
 			}
+		} else {
+			ObserveWrite(ctx, "missing_manifest")
 		}
 		manifestPath := GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
 		manifestBytes, err := w.writeSegmentManifest(ctx, manifestPath, segment)
@@ -403,7 +437,7 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 		manifestPaths = append(manifestPaths, manifestPath)
 	}
 
-	mlog.Info(ctx, "Successfully wrote segment manifest files",
+	mlog.Debug(ctx, "Successfully wrote segment manifest files",
 		mlog.Int("numManifests", len(manifestPaths)),
 		mlog.String("manifestDir", manifestDir))
 

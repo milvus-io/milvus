@@ -63,6 +63,57 @@ func NewCreateSnapshotOption(name string, collectionName string) *createSnapshot
 	}
 }
 
+// CreateAllSnapshotsOption configures one snapshot name across all databases.
+type CreateAllSnapshotsOption interface {
+	Request() *milvuspb.CreateAllSnapshotsRequest
+}
+
+type createAllSnapshotsOption struct {
+	name                        string
+	description                 string
+	compactionProtectionSeconds int64
+}
+
+func NewCreateAllSnapshotsOption(name string) *createAllSnapshotsOption {
+	return &createAllSnapshotsOption{name: name}
+}
+
+func (opt *createAllSnapshotsOption) WithDescription(description string) *createAllSnapshotsOption {
+	opt.description = description
+	return opt
+}
+
+func (opt *createAllSnapshotsOption) WithCompactionProtectionSeconds(seconds int64) *createAllSnapshotsOption {
+	opt.compactionProtectionSeconds = seconds
+	return opt
+}
+
+func (opt *createAllSnapshotsOption) Request() *milvuspb.CreateAllSnapshotsRequest {
+	return &milvuspb.CreateAllSnapshotsRequest{
+		Base:                        &commonpb.MsgBase{},
+		Name:                        opt.name,
+		Description:                 opt.description,
+		CompactionProtectionSeconds: opt.compactionProtectionSeconds,
+	}
+}
+
+// GetCreateAllSnapshotsStateOption identifies the batch job to query.
+type GetCreateAllSnapshotsStateOption interface {
+	Request() *milvuspb.GetCreateAllSnapshotsStateRequest
+}
+
+type getCreateAllSnapshotsStateOption struct {
+	jobID int64
+}
+
+func NewGetCreateAllSnapshotsStateOption(jobID int64) *getCreateAllSnapshotsStateOption {
+	return &getCreateAllSnapshotsStateOption{jobID: jobID}
+}
+
+func (opt *getCreateAllSnapshotsStateOption) Request() *milvuspb.GetCreateAllSnapshotsStateRequest {
+	return &milvuspb.GetCreateAllSnapshotsStateRequest{Base: &commonpb.MsgBase{}, JobId: opt.jobID}
+}
+
 // DropSnapshotOption interface for dropping snapshot options
 type DropSnapshotOption interface {
 	Request() *milvuspb.DropSnapshotRequest

@@ -134,17 +134,17 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 			mapping := &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()}
 			metadata.Storagev2ManifestList = append(metadata.Storagev2ManifestList, mapping)
 			estimatedBytes += int64(len(segment.GetManifestPath())) + 16
-			if inline && snapshotio.CanInlineV3Segment(segment) {
+			if useInlineV3(ctx, segment, inline, verifyCache) {
 				indexCount := int64(len(segment.GetTextIndexFiles()) + len(segment.GetJsonKeyIndexFiles()))
-				if indexCount > maxBytes || estimatedBytes+indexCount*16 > maxBytes {
+				if estimatedBytes > maxBytes || indexCount > (maxBytes-estimatedBytes)/16 {
 					return nil, false, nil
 				}
-				if checkInlineV3NormalizedStats(ctx, segment, verifyCache) {
-					estimatedBytes += indexCount * 16
-					mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
-					continue
-				}
+				estimatedBytes += indexCount * 16
+				mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
+				continue
 			}
+		} else {
+			ObserveWrite(ctx, "missing_manifest")
 		}
 		manifestPath := GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
 		estimatedBytes += int64(len(manifestPath)) + 4
@@ -155,6 +155,17 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 		artifacts = append(artifacts, segment)
 	}
 
+	// Even an empty OCF must carry its complete schema. Avoid encoding
+	// metadata and manifests that cannot fit in the remaining KV budget.
+	if len(artifacts) != 0 {
+		schemaBytes, err := snapshotio.ManifestSchemaBytes()
+		if err != nil {
+			return nil, false, merr.Wrap(err, "get snapshot writer schema")
+		}
+		if schemaBytes > (maxBytes-estimatedBytes)/int64(len(artifacts)) {
+			return nil, false, nil
+		}
+	}
 	metadataJSON, err := marshalSnapshotMetadataMessage(metadata)
 	if err != nil {
 		return nil, false, err

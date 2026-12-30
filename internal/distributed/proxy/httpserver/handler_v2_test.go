@@ -8480,6 +8480,153 @@ type snapshotSummaryRESTProxy struct {
 	types.ProxyComponent
 }
 
+func newBatchSnapshotRESTServer(checkAuth bool) http.Handler {
+	h := NewHandlersV2(&snapshotSummaryRESTProxy{})
+	h.checkAuth = checkAuth
+	router := gin.New()
+	router.Use(RequestHandlerFunc)
+	h.RegisterRoutesToV2(router.Group("/v2/vectordb", func(c *gin.Context) {
+		c.Set(ContextUsername, "")
+	}))
+	return router
+}
+
+func TestBatchSnapshotRESTV2RequiresAuth(t *testing.T) {
+	paramtable.Init()
+	server := newBatchSnapshotRESTServer(true)
+	for path, body := range map[string]string{
+		versionalV2(SnapshotCategory, CreateAllAction):            `{"snapshotName":"nightly"}`,
+		versionalV2(SnapshotJobCategory, DescribeCreateAllAction): `{"jobId":"42"}`,
+	} {
+		w := postJSONBody(server, path, body)
+		require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+		require.Equal(t, int64(merr.Code(merr.ErrNeedAuthenticate)), gjson.GetBytes(w.Body.Bytes(), "code").Int())
+		require.False(t, gjson.GetBytes(w.Body.Bytes(), "data").Exists())
+	}
+}
+
+func TestCreateAllSnapshotsRESTV2(t *testing.T) {
+	paramtable.Init()
+	const (
+		createPath = "/v2/vectordb/snapshots/create_all"
+		statePath  = "/v2/vectordb/jobs/snapshot/describe_create_all"
+		jobID      = int64(9007199254740993)
+	)
+	require.Equal(t, "CreateAllSnapshots", routeToMethod[createPath])
+	require.Equal(t, "GetCreateAllSnapshotsState", routeToMethod[statePath])
+	server := newBatchSnapshotRESTServer(false)
+	var createReq *milvuspb.CreateAllSnapshotsRequest
+	createResp := &milvuspb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: jobID}
+	create := mockey.Mock((*snapshotSummaryRESTProxy).CreateAllSnapshots).To(
+		func(_ *snapshotSummaryRESTProxy, _ context.Context, req *milvuspb.CreateAllSnapshotsRequest) (*milvuspb.CreateAllSnapshotsResponse, error) {
+			createReq = req
+			return createResp, nil
+		}).Build()
+	defer create.UnPatch()
+	var stateReq *milvuspb.GetCreateAllSnapshotsStateRequest
+	info := &milvuspb.BatchSnapshotJobInfo{
+		JobId: jobID, SnapshotName: "nightly", State: milvuspb.BatchSnapshotJobState_BatchSnapshotJobFailed,
+		Progress: 100, Reason: "partial failure", StartTime: 1700000000000, TimeCost: 1200,
+		TotalCollections: 4, SucceededCollections: 2, SkippedCollections: 1, FailedCollections: 1,
+	}
+	stateResp := &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: info}
+	get := mockey.Mock((*snapshotSummaryRESTProxy).GetCreateAllSnapshotsState).To(
+		func(_ *snapshotSummaryRESTProxy, _ context.Context, req *milvuspb.GetCreateAllSnapshotsStateRequest) (*milvuspb.GetCreateAllSnapshotsStateResponse, error) {
+			stateReq = req
+			return stateResp, nil
+		}).Build()
+	defer get.UnPatch()
+	for _, tc := range []struct {
+		allowInt64 bool
+		idJSON     string
+	}{
+		{false, `"9007199254740993"`},
+		{true, `9007199254740993`},
+	} {
+		t.Run(tc.idJSON, func(t *testing.T) {
+			post := func(path, body string) gjson.Result {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(HTTPHeaderAllowInt64, fmt.Sprint(tc.allowInt64))
+				w := httptest.NewRecorder()
+				server.ServeHTTP(w, req)
+				require.Equal(t, http.StatusOK, w.Code)
+				result := gjson.ParseBytes(w.Body.Bytes())
+				require.True(t, result.Get("code").Exists(), w.Body.String())
+				return result
+			}
+			createResp.Status = merr.Success()
+			result := post(createPath, `{"snapshotName":"nightly","description":"all databases","compactionProtectionSeconds":60}`)
+			require.Zero(t, result.Get("code").Int(), result.Raw)
+			require.Equal(t, tc.idJSON, result.Get("data.jobId").Raw)
+			require.Equal(t, "nightly", createReq.GetName())
+			require.Equal(t, "all databases", createReq.GetDescription())
+			require.Equal(t, int64(60), createReq.GetCompactionProtectionSeconds())
+
+			status := post(statePath, `{"jobId":`+result.Get("data.jobId").Raw+`}`)
+			require.Equal(t, jobID, stateReq.GetJobId())
+			require.Zero(t, status.Get("code").Int(), status.Raw)
+			require.Equal(t, tc.idJSON, status.Get("data.jobId").Raw)
+			require.JSONEq(t, `{"jobId":`+tc.idJSON+`,"snapshotName":"nightly","state":"BatchSnapshotJobFailed",
+				"progress":100,"reason":"partial failure","startTime":1700000000000,"timeCost":1200,
+				"totalCollections":4,"succeededCollections":2,"skippedCollections":1,"failedCollections":1}`, status.Get("data").Raw)
+
+			createResp.Status = merr.Status(merr.WrapErrParameterInvalidMsg("already active"))
+			duplicate := post(createPath, `{"snapshotName":"nightly"}`)
+			require.Equal(t, int64(merr.Code(merr.ErrParameterInvalid)), duplicate.Get("code").Int())
+			require.Contains(t, duplicate.Get("message").String(), "already active")
+			require.Equal(t, tc.idJSON, duplicate.Get("data.jobId").Raw)
+		})
+	}
+}
+
+func TestBatchSnapshotRESTV2Errors(t *testing.T) {
+	paramtable.Init()
+	server := newBatchSnapshotRESTServer(false)
+	createPath := versionalV2(SnapshotCategory, CreateAllAction)
+	statePath := versionalV2(SnapshotJobCategory, DescribeCreateAllAction)
+	const createBody = `{"snapshotName":"nightly"}`
+	const stateBody = `{"jobId":"42"}`
+	checkError := func(path, body string, want error) {
+		t.Helper()
+		w := postJSONBody(server, path, body)
+		require.Equal(t, http.StatusOK, w.Code)
+		result := gjson.ParseBytes(w.Body.Bytes())
+		require.Equal(t, int64(merr.Code(want)), result.Get("code").Int(), w.Body.String())
+		require.False(t, result.Get("data").Exists())
+	}
+	checkError(createPath, `{}`, merr.ErrMissingRequiredParameters)
+	checkError(createPath, `{"snapshotName":"nightly","compactionProtectionSeconds":-1}`, merr.ErrMissingRequiredParameters)
+	checkError(statePath, `{}`, merr.ErrMissingRequiredParameters)
+	for _, id := range []string{`0`, `"-1"`, `1.5`, `"9223372036854775808"`} {
+		checkError(statePath, `{"jobId":`+id+`}`, merr.ErrParameterInvalid)
+	}
+	createResp := &milvuspb.CreateAllSnapshotsResponse{Status: merr.Status(merr.ErrServiceNotReady)}
+	create := mockey.Mock((*snapshotSummaryRESTProxy).CreateAllSnapshots).Return(createResp, nil).Build()
+	defer create.UnPatch()
+	checkError(createPath, createBody, merr.ErrServiceNotReady)
+	createResp.Status = merr.Success()
+	checkError(createPath, createBody, merr.ErrServiceInternal)
+	createResp.Status, createResp.JobId = nil, 42
+	uncertain := postJSONBody(server, createPath, createBody)
+	require.Equal(t, int64(merr.Code(merr.ErrServiceInternal)), gjson.GetBytes(uncertain.Body.Bytes(), "code").Int())
+	require.Equal(t, "42", gjson.GetBytes(uncertain.Body.Bytes(), "data.jobId").String())
+
+	stateResp := &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Status(merr.ErrParameterInvalid)}
+	get := mockey.Mock((*snapshotSummaryRESTProxy).GetCreateAllSnapshotsState).Return(stateResp, nil).Build()
+	defer get.UnPatch()
+	checkError(statePath, stateBody, merr.ErrParameterInvalid)
+	stateResp.Status = merr.Success()
+	checkError(statePath, stateBody, merr.ErrServiceInternal)
+	stateResp.Info = &milvuspb.BatchSnapshotJobInfo{JobId: 42}
+	checkError(statePath, stateBody, merr.ErrServiceInternal)
+	stateResp.Info.JobId, stateResp.Info.State = 43, milvuspb.BatchSnapshotJobState_BatchSnapshotJobCompleted
+	checkError(statePath, stateBody, merr.ErrServiceInternal)
+	stateResp.Status, stateResp.Info.JobId = nil, 42
+	checkError(statePath, stateBody, merr.ErrServiceInternal)
+}
+
 func TestSnapshotSummaryRESTV2UTCTimestamps(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")

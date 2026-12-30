@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"path"
 	"testing"
@@ -10,7 +11,6 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -3063,13 +3064,25 @@ func TestServerHandler_GetCollectionWaitsForApply(t *testing.T) {
 	assert.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
+func testSchemaWithExtraFields(fieldIDs ...int64) *schemapb.CollectionSchema {
+	schema := meta.NewTestSchema()
+	for _, id := range fieldIDs {
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID:  id,
+			Name:     fmt.Sprintf("field_%d", id),
+			DataType: schemapb.DataType_Int64,
+		})
+	}
+	return schema
+}
+
 func TestGenSnapshot_MixedIndexesNeedNoManifestRead(t *testing.T) {
 	ctx := t.Context()
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
-	seedCollections(handler.s, &meta.CollectionInfo{ID: 1, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(handler.s, &meta.CollectionInfo{ID: 1, Schema: testSchemaWithExtraFields(100, 101, 103), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 4, FieldID: 100, IndexName: "vector"}))
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "empty"}))
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 103, IndexName: "legacy"}))
@@ -3101,19 +3114,95 @@ func TestGenSnapshot_MixedIndexesNeedNoManifestRead(t *testing.T) {
 	require.Equal(t, []int64{5}, snapshot.BuildIDs)
 	require.Len(t, snapshot.Segments, 1)
 	require.Equal(t, pinned, snapshot.Segments[0].GetManifestPath())
-	require.Len(t, snapshot.Segments[0].GetIndexFiles(), 2)
-	for _, info := range snapshot.Segments[0].GetIndexFiles() {
-		switch info.GetBuildID() {
-		case 7:
-			require.Equal(t, "empty", info.GetIndexName())
-			require.Empty(t, info.GetIndexFilePaths())
-		case 11:
-			require.Equal(t, "legacy", info.GetIndexName())
-			require.Len(t, info.GetIndexFilePaths(), 1)
-			require.Contains(t, info.GetIndexFilePaths()[0], "index_files/11/1/2/3/legacy.bin")
-		default:
-			t.Fatalf("unexpected explicit index build %d", info.GetBuildID())
-		}
+	files := snapshot.Segments[0].GetIndexFiles()
+	require.Len(t, files, 1)
+	require.EqualValues(t, 11, files[0].GetBuildID())
+	require.Equal(t, "legacy", files[0].GetIndexName())
+	require.Equal(t, []string{path.Join(mt.ChunkManager.RootPath(), "index_files/11/1/2/3/legacy.bin")}, files[0].GetIndexFilePaths())
+	require.False(t, snapshotformat.CanInlineV3Segment(snapshot.Segments[0]))
+}
+
+func TestGenSnapshot_OmitsIndexesWithoutArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		legacy       bool
+		withArtifact bool
+		wantBuildIDs []int64
+	}{
+		{name: "summary without files"},
+		{name: "finished catalog row without files", legacy: true},
+		{name: "summary alongside manifest artifact", withArtifact: true, wantBuildIDs: []int64{5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mt, dm, err := index.NewMemoryMetaWithIndex(t)
+			require.NoError(t, err)
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			mt.ChunkManager = cm
+			handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
+			seedCollections(handler.s, &meta.CollectionInfo{
+				ID: 1, Schema: testSchemaWithExtraFields(100, 101), Partitions: []int64{2}, VChannelNames: []string{"ch-1"},
+			})
+			require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 6, FieldID: 101, IndexName: "empty"}))
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: cm.RootPath()}
+			base := path.Join(cm.RootPath(), "insert_log/1/2/3")
+			segment := &datapb.SegmentInfo{
+				ID: 3, CollectionID: 1, PartitionID: 2, InsertChannel: "ch-1", StorageVersion: storage.StorageV3,
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, CommitTimestamp: 10,
+				ManifestPath: packed.MarshalManifestPath(base, 1), ManifestHasIndex: tc.withArtifact,
+			}
+			if tc.legacy {
+				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+					SegmentID: 3, CollectionID: 1, PartitionID: 2, IndexID: 6, BuildID: 7, IndexState: commonpb.IndexState_Finished,
+				}))
+			} else {
+				segment.IndexSummaries = []*datapb.SegmentIndexSummary{{IndexId: 6, BuildId: 7, FieldId: 101}}
+			}
+			if tc.withArtifact {
+				require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 4, FieldID: 100, IndexName: "real"}))
+				segment.ManifestPath, err = packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg,
+					&packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{{
+						ColumnName: "100", FieldID: 100, IndexID: 4, BuildID: 5, IndexName: "real", IndexType: "INVERTED",
+						IndexVersion: 1, Path: "5/1", IndexFileKeys: []string{"index.bin"},
+						IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+					}}})
+				require.NoError(t, err)
+				segment.IndexSummaries = append(segment.IndexSummaries, &datapb.SegmentIndexSummary{IndexId: 4, BuildId: 5, FieldId: 100, HasArtifact: true})
+			}
+			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
+
+			data, err := handler.GenSnapshot(ctx, 1, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
+			require.NoError(t, err)
+			require.Len(t, data.Segments, 1)
+			require.True(t, data.IndexFilesFromManifest)
+			require.Equal(t, tc.withArtifact, data.Segments[0].GetManifestHasIndex())
+			require.ElementsMatch(t, tc.wantBuildIDs, data.BuildIDs)
+			require.True(t, lo.ContainsBy(data.Indexes, func(idx *indexpb.IndexInfo) bool {
+				return idx.GetIndexID() == 6 && idx.GetFieldID() == 101 && idx.GetIndexName() == "empty"
+			}))
+			require.Empty(t, data.Segments[0].GetIndexFiles())
+			require.True(t, snapshotformat.CanInlineV3Segment(data.Segments[0]))
+
+			data.SnapshotInfo.Id = 1
+			writer := snapshotstorage.NewSnapshotWriter(cm, snapshotstorage.WithInlineV3Metadata(true))
+			location, err := writer.Save(ctx, data)
+			require.NoError(t, err)
+			stored, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, location, true)
+			require.NoError(t, err)
+			require.Empty(t, stored.ManifestPaths)
+			require.Len(t, stored.Segments, 1)
+			require.Empty(t, stored.Segments[0].GetIndexFiles())
+			require.ElementsMatch(t, tc.wantBuildIDs, stored.BuildIDs)
+			definitions := snapshotformat.LiveSnapshotIndexes(stored.Collection.GetSchema(), stored.Indexes)
+			require.Equal(t, "empty", definitions[6].GetIndexName())
+			require.NoError(t, snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, stored, cfg, mt.ReadManifestIndexesWithIO, mt.ReadManifestSnapshotMetaWithIO))
+			files := stored.Segments[0].GetIndexFiles()
+			require.Len(t, files, len(tc.wantBuildIDs))
+			if tc.withArtifact {
+				require.EqualValues(t, 5, files[0].GetBuildID())
+				require.Equal(t, []string{path.Join(base, "_index/5/1/index.bin")}, files[0].GetIndexFilePaths())
+			}
+		})
 	}
 }
 
@@ -3131,7 +3220,7 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 	collector := gc.NewGarbageCollector(mt, nil, gc.GcOption{Cli: cm, IndexMeta: dm.IndexMeta, SnapshotMeta: sm})
 	t.Cleanup(collector.Close)
 	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
-	seedCollections(handler.s, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(handler.s, &meta.CollectionInfo{ID: collectionID, Schema: testSchemaWithExtraFields(100), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: 4, FieldID: 100, IndexName: "legacy"}))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 		CollectionID: collectionID, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: buildID, IndexVersion: 1,
@@ -3153,10 +3242,13 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 		require.NoError(t, cm.Write(ctx, file, []byte("artifact")))
 	}
 
-	capture := meta.NewNMockHandler(t)
-	capture.EXPECT().GenSnapshot(mock.Anything, int64(collectionID), mock.Anything).
-		RunAndReturn(func(ctx context.Context, id int64, positions []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
-			data, err := handler.GenSnapshot(ctx, id, positions)
+	var origGenSnapshot func(*ServerHandler, context.Context, int64, []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error)
+	genCalls := 0
+	genPatch := mockey.Mock((*ServerHandler).GenSnapshot).Origin(&origGenSnapshot).To(
+		func(h *ServerHandler, callCtx context.Context, id int64, positions []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+			genCalls++
+			require.EqualValues(t, collectionID, id)
+			data, err := origGenSnapshot(h, callCtx, id, positions)
 			require.NoError(t, err)
 			require.Len(t, data.Segments, 1)
 			files := data.Segments[0].GetIndexFiles()
@@ -3164,7 +3256,7 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 			require.EqualValues(t, buildID, files[0].GetBuildID())
 			require.Equal(t, []string{legacy}, files[0].GetIndexFilePaths())
 
-			require.NoError(t, mt.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
+			require.NoError(t, mt.CommitSegmentManifest(callCtx, meta.SegmentManifestCommit{
 				SegmentID: 3, StorageConfig: cfg, InspectedManifest: manifest,
 				Mutation: meta.ManifestMutation{Type: meta.ManifestMutationCommitUpdates, Updates: &packed.ManifestUpdates{
 					DropColumns: []string{"100"},
@@ -3174,20 +3266,22 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 				}},
 			}))
 			require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
-			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
+			rows, err := metastore.ListSegmentIndexes(callCtx, mt.Catalog, collectionID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			require.False(t, sm.IsBuildIDGCBlocked(collectionID+1, buildID), "the build is not pinned until SaveSnapshot")
 			require.True(t, sm.IsBuildIDGCBlocked(-1, buildID), "orphan GC checks fail closed while a snapshot is pending")
 
-			collector.RecycleUnusedIndexFilesV0(ctx)
+			collector.RecycleUnusedIndexFilesV0(callCtx)
 			require.FileExists(t, legacy, "GC must keep the captured file while the snapshot is pending")
 			require.FileExists(t, orphan, "an orphan prefix has no collection identity")
 			return data, nil
-		}).Once()
-	manager := snapshot.NewSnapshotManager(mt, sm, nil, meta.NewMockAllocator(t), capture, nil, nil, nil)
+		}).Build()
+	defer genPatch.UnPatch()
+	manager := snapshot.NewSnapshotManager(mt, sm, nil, newMockeyCounterAllocator(t), handler, nil, nil, nil)
 	_, err = manager.CreateSnapshot(ctx, collectionID, "v0-index", "", 0, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
 	require.NoError(t, err)
+	require.Equal(t, 1, genCalls)
 	require.False(t, sm.IsCollectionCompactionBlocked(collectionID))
 	require.True(t, sm.IsBuildIDGCBlocked(-1, buildID))
 	collector.RecycleUnusedIndexFilesV0(ctx)
@@ -3217,7 +3311,7 @@ func newIndexedColumnReplacement(t *testing.T) (*Server, *indexpb.StorageConfig,
 	mt.ChunkManager = cm
 	server := &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}
 	server.UpdateStateCode(commonpb.StateCode_Healthy)
-	seedCollections(server, &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema(), Partitions: []int64{2}})
+	seedCollections(server, &meta.CollectionInfo{ID: collectionID, Schema: testSchemaWithExtraFields(100), Partitions: []int64{2}})
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: collectionID, IndexID: indexID, FieldID: 100, IndexName: "scalar"}))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 		CollectionID: collectionID, PartitionID: 2, SegmentID: segmentID, IndexID: indexID, BuildID: buildID, IndexVersion: 1,
@@ -3367,6 +3461,70 @@ func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
 			require.NotEqual(t, oldManifest, results[0].GetLoadInfo().GetManifestPath())
 			require.Empty(t, results[0].GetManifestIndexes().GetFinishedTasks())
 			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
+		})
+	}
+}
+
+func TestGenSnapshot_RejectsKVPKIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params []*commonpb.KeyValuePair
+	}{
+		{
+			name: "unique_kv_pk_index",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.KVIndexType},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+		},
+		{
+			name: "kv_index_type",
+			params: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := meta.NewTestSchema()
+			indexMeta := &index.IndexMeta{}
+			mt := &meta.Meta{IndexCatalog: indexMeta}
+			handler := &ServerHandler{
+				s: &Server{
+					meta:        mt,
+					domainMetas: domainMetas{indexMeta: indexMeta},
+				},
+			}
+			seedCollections(handler.s, &meta.CollectionInfo{
+				ID: 201, Schema: schema, ShardsNum: 1,
+				VChannelNames:      []string{"dml_0_201v0"},
+				Partitions:         []int64{1},
+				PartitionIDsByName: map[string]int64{"_default": 1},
+			})
+
+			idxPatch := mockey.Mock((*index.IndexMeta).GetIndexesForCollection).To(
+				func(_ *index.IndexMeta, _ UniqueID, _ string) []*model.Index {
+					return []*model.Index{
+						{
+							IndexID:      11,
+							CollectionID: 201,
+							FieldID:      schema.GetFields()[0].GetFieldID(),
+							IndexName:    "pk_idx",
+							IndexParams:  tc.params,
+						},
+					}
+				}).Build()
+			defer idxPatch.UnPatch()
+
+			segPatch := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).Return([]*meta.SegmentInfo(nil)).Build()
+			defer segPatch.UnPatch()
+
+			data, err := handler.GenSnapshot(t.Context(), 201, []*msgpb.MsgPosition{
+				{ChannelName: "dml_0_201v0", Timestamp: 100, MsgID: []byte{1}},
+			})
+			require.Nil(t, data)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.True(t, index.IsPKIndexRejection(err))
+			require.False(t, index.IsPKIndexRejection(merr.WrapErrParameterInvalidMsg("unrelated parameter error")))
 		})
 	}
 }

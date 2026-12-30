@@ -198,6 +198,12 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 }
 
 func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
+	t.Run("legacy Avro with explicit empty build", func(t *testing.T) { testPinnedSnapshotIndexes(t, false) })
+	t.Run("inline without empty build", func(t *testing.T) { testPinnedSnapshotIndexes(t, true) })
+}
+
+func testPinnedSnapshotIndexes(t *testing.T, inline bool) {
+	t.Helper()
 	ctx := t.Context()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	config := &indexpb.StorageConfig{StorageType: "local", RootPath: cm.RootPath()}
@@ -208,7 +214,7 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	sm.catalog = kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	sm.chunkManager = cm
 	sm.reader = snapshotstorage.NewSnapshotReader(cm)
-	sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+	sm.writer = snapshotstorage.NewSnapshotWriter(cm, snapshotstorage.WithInlineV3Metadata(inline))
 	limit := &paramtable.Get().DataCoordCfg.SegmentIndexManifestLoadConcurrency
 	previousLimit := limit.SwapTempValue("1")
 	defer limit.SwapTempValue(previousLimit)
@@ -237,18 +243,25 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 		Indexes:      []*indexpb.IndexInfo{{IndexID: 10, FieldID: 100, IndexName: "vector"}, {IndexID: 11, FieldID: 101, IndexName: "empty"}},
 		Segments: []*datapb.SegmentDescription{{
 			SegmentId: 3, PartitionId: 2, StorageVersion: storage.StorageV3, ManifestPath: pinned, ManifestHasIndex: proto.Bool(true),
-			IndexFiles: []*indexpb.IndexFilePathInfo{{SegmentID: 3, FieldID: 101, IndexID: 11, IndexName: "empty", BuildID: 21}},
 		}},
 		IndexFilesFromManifest: true,
 		BuildIDs:               []int64{20},
 	}
+	wantBuilds := []int64{20}
+	if !inline {
+		data.Segments[0].IndexFiles = []*indexpb.IndexFilePathInfo{{SegmentID: 3, FieldID: 101, IndexID: 11, IndexName: "empty", BuildID: 21}}
+		wantBuilds = append(wantBuilds, 21)
+	}
+	explicitCount := len(data.Segments[0].IndexFiles)
 	require.NoError(t, sm.SaveSnapshot(ctx, data))
 	require.True(t, sm.IsBuildIDGCBlocked(1, 20))
 	require.False(t, sm.IsBuildIDGCBlocked(1, 22))
+	require.Equal(t, !inline, sm.IsBuildIDGCBlocked(1, 21))
 	metadataOnly, err := sm.ReadSnapshotData(ctx, 1, "pinned", false)
 	require.NoError(t, err)
-	require.Equal(t, []int64{20, 21}, metadataOnly.BuildIDs)
+	require.Equal(t, wantBuilds, metadataOnly.BuildIDs)
 	require.Empty(t, metadataOnly.Segments)
+	require.Equal(t, inline, len(metadataOnly.ManifestPaths) == 0)
 	sm.SnapshotID2RefIndex.Insert(1, NewSnapshotRefIndex())
 	require.True(t, sm.loadUnloadedRefIndexes())
 	sm.RebuildAllSegmentProtection()
@@ -257,7 +270,8 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	stored, err := sm.reader.ReadSnapshot(ctx, data.SnapshotInfo.GetS3Location(), true)
 	require.NoError(t, err)
 	require.True(t, stored.IndexFilesFromManifest)
-	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
+	require.Len(t, stored.Segments[0].GetIndexFiles(), explicitCount)
+	require.Equal(t, !inline, sm.IsBuildIDGCBlocked(1, 21))
 
 	// The revision currently at the same base no longer contains the selected build.
 	_, err = packed.CommitManifestUpdates(pinned, config, &packed.ManifestUpdates{
@@ -324,9 +338,11 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 
 	loaded, err := sm.ReadSnapshotData(ctx, 1, "pinned", true)
 	require.NoError(t, err)
-	require.Len(t, loaded.Segments[0].GetIndexFiles(), 2)
-	require.Empty(t, loaded.Segments[0].GetIndexFiles()[0].GetIndexFilePaths())
-	require.Equal(t, []string{buildPath}, loaded.Segments[0].GetIndexFiles()[1].GetIndexFilePaths())
+	require.Len(t, loaded.Segments[0].GetIndexFiles(), len(wantBuilds))
+	if !inline {
+		require.Empty(t, loaded.Segments[0].GetIndexFiles()[0].GetIndexFilePaths())
+	}
+	require.Equal(t, []string{buildPath}, loaded.Segments[0].GetIndexFiles()[explicitCount].GetIndexFilePaths())
 
 	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, source, _, target string) error {
 		return cm.Copy(ctx, source, target)
@@ -349,8 +365,16 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	bundle, err := sm.reader.ReadSnapshot(ctx, uri, true)
 	require.NoError(t, err)
 	require.False(t, bundle.IndexFilesFromManifest)
-	require.Len(t, bundle.Segments[0].GetIndexFiles(), 2)
-	exportedPath := bundle.Segments[0].GetIndexFiles()[1].GetIndexFilePaths()[0]
+	require.Len(t, bundle.Indexes, 2)
+	require.Len(t, bundle.Segments[0].GetIndexFiles(), len(wantBuilds))
+	if !inline {
+		require.Equal(t, int64(21), bundle.Segments[0].IndexFiles[0].GetBuildID())
+		require.Empty(t, bundle.Segments[0].IndexFiles[0].GetIndexFilePaths())
+	}
+	exported := bundle.Segments[0].GetIndexFiles()[explicitCount]
+	require.EqualValues(t, 20, exported.GetBuildID())
+	require.Len(t, exported.GetIndexFilePaths(), 1)
+	exportedPath := exported.GetIndexFilePaths()[0]
 	bytes, err := cm.Read(ctx, exportedPath)
 	require.NoError(t, err)
 	require.Equal(t, "selected index", string(bytes))
@@ -365,12 +389,12 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.ErrorIs(t, snapshotstorage.ResolveSnapshotIndexFiles(canceled, stored, config, mt.ReadManifestIndexesWithIO), context.Canceled)
-	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
+	require.Len(t, stored.Segments[0].GetIndexFiles(), explicitCount)
 	stored.BuildIDs = append(stored.BuildIDs, 23)
 	err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, stored, config, mt.ReadManifestIndexesWithIO)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "snapshot build 23 is missing")
-	require.Len(t, stored.Segments[0].GetIndexFiles(), 1)
+	require.Len(t, stored.Segments[0].GetIndexFiles(), explicitCount)
 
 	// Finalization must reject missing global builds across shards before publishing metadata.
 	sourceURI, err := sm.writer.Save(ctx, stored)
@@ -388,6 +412,10 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists)
 
+	// Exercise cross-shard ordering with the original Avro-only inventory.
+	if inline {
+		return
+	}
 	// A build explicitly completed without files in another range is valid across shards.
 	stored.BuildIDs[len(stored.BuildIDs)-1] = 24
 	stored.Segments = append(stored.Segments, &datapb.SegmentDescription{

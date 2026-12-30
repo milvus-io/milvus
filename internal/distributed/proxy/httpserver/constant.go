@@ -98,6 +98,8 @@ const (
 	UnpinAction                     = "unpin"
 	ExportAction                    = "export"
 	DescribeExportAction            = "export/describe"
+	CreateAllAction                 = "create_all"
+	DescribeCreateAllAction         = "describe_create_all"
 	RefreshAction                   = "refresh"
 	AddPrivilegesToGroupAction      = "add_privileges_to_group"
 	RemovePrivilegesFromGroupAction = "remove_privileges_from_group"

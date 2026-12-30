@@ -649,6 +649,36 @@ func TestObserveFlushRequestsACoveringHandover(t *testing.T) {
 	assert.Equal(t, uint64(13), m.get("v2").schedule.requestedFlushTT.Load())
 }
 
+func TestCreateAllSnapshotsFlushesPKIndexOnlyAtAdmission(t *testing.T) {
+	ctx := t.Context()
+	env := NewFakeEnv(t, t.TempDir())
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 10},
+		Metas: map[string]*streamingpb.VChannelMeta{
+			"v1": testMeta("v1", 1, schemapb.DataType_Int64, false),
+		},
+		Sched: env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
+	require.NoError(t, rec.Run(ctx))
+	index := env.Manager.GetForTest("p").get("v1")
+	control := funcutil.GetControlChannel("p")
+	barrier := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{Name: "nightly"}).
+		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: control},
+			message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(1)
+	rec.ObserveMessage(ctx, at(barrier.SplitIntoMutableMessage()[0], 12))
+	require.EqualValues(t, 12, index.schedule.requestedFlushTT.Load())
+	page := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 42}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{Chunk: &messagespb.BatchSnapshotChunk{Last: true}}).
+		WithVChannel(control).MustBuildMutable()
+	rec.ObserveMessage(ctx, at(page, 13))
+	require.EqualValues(t, 12, index.schedule.requestedFlushTT.Load())
+}
+
 func TestObserveHandlesMVCCBarrierAndAlterWAL(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())

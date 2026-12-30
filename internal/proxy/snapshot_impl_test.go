@@ -822,3 +822,75 @@ func TestProxy_CreateSnapshot_ContextCancellation(t *testing.T) {
 	assert.NotNil(t, result)
 	assert.True(t, merr.Ok(result))
 }
+
+func TestProxy_CreateAllSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		enqueueError    error
+		completionError error
+	}{
+		{name: "success"},
+		{name: "enqueue error", enqueueError: merr.ErrServiceUnavailable},
+		{name: "execution error", completionError: merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &Proxy{sched: &scheduler.TaskScheduler{DdQueue: &scheduler.DdTaskQueue{}}}
+			defer mockey.Mock((*scheduler.DdTaskQueue).Enqueue).To(func(_ *scheduler.DdTaskQueue, task taskmodel.Task) error {
+				_, ok := task.(*createAllSnapshotsTask)
+				assert.True(t, ok)
+				return tc.enqueueError
+			}).Build().UnPatch()
+			wait := mockey.Mock((*TaskCondition).WaitToFinish).Return(tc.completionError).Build()
+			defer wait.UnPatch()
+			want := &milvuspb.CreateAllSnapshotsResponse{Status: merr.Success(), JobId: 42}
+			defer mockey.Mock((*createAllSnapshotsTask).Result).Return(want).Build().UnPatch()
+			result, err := node.CreateAllSnapshots(t.Context(), &milvuspb.CreateAllSnapshotsRequest{Name: "daily"})
+			require.NoError(t, err)
+			switch {
+			case tc.enqueueError != nil:
+				assert.ErrorIs(t, merr.Error(result.GetStatus()), tc.enqueueError)
+				assert.Zero(t, wait.Times())
+			case tc.completionError != nil:
+				assert.ErrorIs(t, merr.Error(result.GetStatus()), tc.completionError)
+			default:
+				assert.Same(t, want, result)
+			}
+		})
+	}
+}
+
+func TestProxy_GetCreateAllSnapshotsState(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		enqueueError    error
+		completionError error
+	}{
+		{name: "success"},
+		{name: "enqueue error", enqueueError: merr.ErrServiceUnavailable},
+		{name: "execution error", completionError: merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &Proxy{sched: &scheduler.TaskScheduler{DdQueue: &scheduler.DdTaskQueue{}}}
+			defer mockey.Mock((*scheduler.DdTaskQueue).Enqueue).To(func(_ *scheduler.DdTaskQueue, task taskmodel.Task) error {
+				_, ok := task.(*getCreateAllSnapshotsStateTask)
+				assert.True(t, ok)
+				return tc.enqueueError
+			}).Build().UnPatch()
+			wait := mockey.Mock((*TaskCondition).WaitToFinish).Return(tc.completionError).Build()
+			defer wait.UnPatch()
+			want := &milvuspb.GetCreateAllSnapshotsStateResponse{Status: merr.Success(), Info: &milvuspb.BatchSnapshotJobInfo{JobId: 42}}
+			defer mockey.Mock((*getCreateAllSnapshotsStateTask).Result).Return(want).Build().UnPatch()
+			result, err := node.GetCreateAllSnapshotsState(t.Context(), &milvuspb.GetCreateAllSnapshotsStateRequest{JobId: 42})
+			require.NoError(t, err)
+			switch {
+			case tc.enqueueError != nil:
+				assert.ErrorIs(t, merr.Error(result.GetStatus()), tc.enqueueError)
+				assert.Zero(t, wait.Times())
+			case tc.completionError != nil:
+				assert.ErrorIs(t, merr.Error(result.GetStatus()), tc.completionError)
+			default:
+				assert.Same(t, want, result)
+			}
+		})
+	}
+}

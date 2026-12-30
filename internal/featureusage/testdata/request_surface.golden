@@ -337,6 +337,10 @@ field	milvus.proto.milvus.CreateAliasRequest.alias
 field	milvus.proto.milvus.CreateAliasRequest.base
 field	milvus.proto.milvus.CreateAliasRequest.collection_name
 field	milvus.proto.milvus.CreateAliasRequest.db_name
+field	milvus.proto.milvus.CreateAllSnapshotsRequest.base
+field	milvus.proto.milvus.CreateAllSnapshotsRequest.compaction_protection_seconds
+field	milvus.proto.milvus.CreateAllSnapshotsRequest.description
+field	milvus.proto.milvus.CreateAllSnapshotsRequest.name
 field	milvus.proto.milvus.CreateCollectionRequest.base
 field	milvus.proto.milvus.CreateCollectionRequest.collection_name
 field	milvus.proto.milvus.CreateCollectionRequest.consistency_level
@@ -515,6 +519,8 @@ field	milvus.proto.milvus.GetCompactionPlansRequest.collection_name
 field	milvus.proto.milvus.GetCompactionPlansRequest.compactionID
 field	milvus.proto.milvus.GetCompactionPlansRequest.db_name
 field	milvus.proto.milvus.GetCompactionStateRequest.compactionID
+field	milvus.proto.milvus.GetCreateAllSnapshotsStateRequest.base
+field	milvus.proto.milvus.GetCreateAllSnapshotsStateRequest.job_id
 field	milvus.proto.milvus.GetExportSnapshotStateRequest.base
 field	milvus.proto.milvus.GetExportSnapshotStateRequest.job_id
 field	milvus.proto.milvus.GetFlushAllStateRequest.base

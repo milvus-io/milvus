@@ -175,65 +175,77 @@ func PopulateSnapshotIndexInfo(info *indexpb.IndexFilePathInfo, definition *inde
 // CanInlineV3Segment returns true only when the pinned native manifest owns
 // every omitted file reference for the segment.
 func CanInlineV3Segment(segment *datapb.SegmentDescription) bool {
-	if segment.GetStorageVersion() != storageV3 || segment.GetSegmentLevel() == datapb.SegmentLevel_L0 ||
-		segment.ManifestHasIndex == nil {
-		return false
+	return InlineV3Fallback(segment) == ""
+}
+
+// InlineV3Fallback returns the first reason a segment needs an Avro file.
+func InlineV3Fallback(segment *datapb.SegmentDescription) string {
+	if segment.GetStorageVersion() != storageV3 {
+		return "storage_version"
 	}
-	// The pinned V3 manifest owns insert files, including column groups still cached after flush.
-	if len(segment.GetStatslogs()) != 0 || len(segment.GetBm25Statslogs()) != 0 || len(segment.GetDeltalogs()) != 0 {
-		return false
+	if segment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+		return "level_zero"
 	}
-	// Explicit IndexFiles carry non-manifest artifacts (legacy etcd-backed builds,
-	// unpublished tasks, or no-artifact summaries) that the pinned manifest does not own.
+	if segment.ManifestHasIndex == nil {
+		return "legacy_manifest"
+	}
+	if len(segment.GetDeltalogs()) != 0 {
+		return "delta_logs"
+	}
+	if len(segment.GetStatslogs()) != 0 || len(segment.GetBm25Statslogs()) != 0 {
+		return "stats_logs"
+	}
+	// Explicit records include catalog artifacts and legacy completions
+	// without files. Only Avro preserves those records.
 	if len(segment.GetIndexFiles()) != 0 {
-		return false
+		return "explicit_index_files"
 	}
 	channel := segment.GetChannelName()
 	for _, position := range []*msgpb.MsgPosition{segment.GetStartPosition(), segment.GetDmlPosition()} {
 		if name := position.GetChannelName(); name != "" && name != channel {
-			return false
+			return "channel_mismatch"
 		}
 	}
 	base, version, err := storagev2.UnmarshalManifestPath(segment.GetManifestPath())
 	if err != nil || strings.TrimSpace(base) == "" || version <= storagev2.ManifestEarliest {
-		return false
+		return "invalid_manifest"
 	}
 	if len(segment.GetTextIndexFiles()) == 0 && len(segment.GetJsonKeyIndexFiles()) == 0 {
-		return true
+		return ""
 	}
 	prefix := strings.TrimRight(base, "/") + "/_stats/"
 	for fieldID, stats := range segment.GetTextIndexFiles() {
 		if stats == nil {
-			return false
+			return "text_stats_path"
 		}
 		if len(stats.GetFiles()) == 0 {
 			// Normalized committed V3 segments clear manifest-owned Files slices
 			// while retaining BuildID; inline metadata only stores BuildIDs and
 			// resolves files from the pinned native manifest on restore/export.
 			if stats.GetBuildID() <= 0 {
-				return false
+				return "text_stats_path"
 			}
 			continue
 		}
 		if !filesUnderStatField(stats.GetFiles(), prefix+"text_index.", fieldID) {
-			return false
+			return "text_stats_path"
 		}
 	}
 	for fieldID, stats := range segment.GetJsonKeyIndexFiles() {
 		if stats == nil {
-			return false
+			return "json_stats_path"
 		}
 		if len(stats.GetFiles()) == 0 {
 			if stats.GetBuildID() <= 0 {
-				return false
+				return "json_stats_path"
 			}
 			continue
 		}
 		if !filesUnderStatField(stats.GetFiles(), prefix+"json_stats.", fieldID) {
-			return false
+			return "json_stats_path"
 		}
 	}
-	return true
+	return ""
 }
 
 func filesUnderStatField(files []string, prefix string, fieldID int64) bool {

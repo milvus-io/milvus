@@ -40,8 +40,10 @@ import (
 )
 
 func TestRestoreCollectionVisibilityAfterDurableCompletion(t *testing.T) {
-	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", State: etcdpb.CollectionState_CollectionRestoring}
-	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, collID2Meta: map[int64]*model.Collection{10: collection}}
+	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", CreateTime: 50, UpdateTimestamp: 50, State: etcdpb.CollectionState_CollectionRestoring}
+	tsoAlloc := newMockTsoAllocator()
+	tsoAlloc.GenerateTSOF = func(count uint32) (uint64, error) { return 200, nil }
+	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, tsoAllocator: tsoAlloc, collID2Meta: map[int64]*model.Collection{10: collection}}
 	mt.rebuildAvailableCollectionCountLocked()
 	require.Equal(t, 1, mt.availableCollectionCount)
 	_, err := mt.GetCollectionByID(t.Context(), "default", 10, typeutil.MaxTimestamp, false)
@@ -64,6 +66,42 @@ func TestRestoreCollectionVisibilityAfterDurableCompletion(t *testing.T) {
 	view, ok := mt.collViews.Get(10)
 	require.True(t, ok)
 	require.Equal(t, etcdpb.CollectionState_CollectionCreated, view.State, "completion publishes the view")
+	require.Equal(t, uint64(50), view.CreatedAt, "completion preserves public CreateTime")
+	require.Equal(t, uint64(200), view.RestoreCompletedTs, "completion records RestoreCompletedTs to the completion TSO")
+	require.Equal(t, uint64(50), view.UpdateTimestamp, "completion must not advance WAL replay UpdateTimestamp past StreamingNode prefetched TSOs")
+}
+
+func TestBatchSnapshotRestoreMembership(t *testing.T) {
+	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, collID2Meta: make(map[int64]*model.Collection)}
+	for i, state := range []etcdpb.CollectionState{
+		etcdpb.CollectionState_CollectionCreated, etcdpb.CollectionState_CollectionRestoring, etcdpb.CollectionState_CollectionRestoreFailed,
+	} {
+		mt.setCollectionLocked(&model.Collection{CollectionID: int64(i + 1), DBID: 1, DBName: "default", State: state})
+	}
+	mt.rebuildAvailableCollectionCountLocked()
+	source := mt.CollectionSource()
+	unlock := source.FreezeRestorePublications()
+	ids, count := source.UnpublishedRestoreIDs(), source.CreatedCollectionCount()
+	locked := !mt.restorePublicationMu.TryRLock()
+	unlock()
+	require.True(t, locked)
+	require.ElementsMatch(t, []int64{2, 3}, ids)
+	require.Equal(t, 1, count)
+	require.Equal(t, 3, mt.availableCollectionCount)
+
+	defer mockey.Mock((*kvrootcoord.Catalog).AlterCollection).Return(nil).Build().UnPatch()
+	source.OnCollectionAdded(func(id int64) {
+		require.EqualValues(t, 2, id)
+		require.True(t, mt.restorePublicationMu.TryLock())
+		mt.restorePublicationMu.Unlock()
+	})
+	require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 2))
+	require.Equal(t, 2, source.CreatedCollectionCount())
+	require.Equal(t, []int64{3}, source.UnpublishedRestoreIDs())
+	mt.deleteCollectionLocked(3)
+	mt.decreaseAvailableCollectionCountLocked(1)
+	require.Empty(t, source.UnpublishedRestoreIDs())
+	require.Equal(t, 2, source.CreatedCollectionCount())
 }
 
 func structSubFieldOriginTestSchema(name string) *schemapb.CollectionSchema {

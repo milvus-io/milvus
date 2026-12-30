@@ -41,11 +41,25 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		return nil, err
 	}
 	if group == nil {
+		// If a direct (non-SegmentChangeGroup) chunked clustering publish crashed
+		// after making an initial output chunk visible, converge the remaining
+		// outputs and input retirements synchronously before background snapshot
+		// workers or RPCs can observe dual generations.
+		published, err := c.reconcilePartialClusteringPublish(t)
+		if err != nil {
+			return nil, err
+		}
+		if published {
+			// Outputs are published and inputs are already retired; skip
+			// re-claiming dropped inputs so LoadMeta restores the task to
+			// finish partition stats and completion instead of discarding it.
+			return task, nil
+		}
 		// No output transaction exists yet. Retain the original input and
 		// snapshot validation, including admission of unfinished inner sorts.
 		// Do not apply the new-task L0 exclusion here: executing L0 tasks must
 		// remain tracked, and schedule() handles stale queued L0 tasks.
-		if err := c.claimCompactionInputs(t); err != nil {
+		if err := c.claimCompactionInputs(t, true); err != nil {
 			return nil, err
 		}
 		return task, nil
@@ -69,6 +83,32 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	return task, nil
 }
 
+// reconcilePartialClusteringPublish finishes an interrupted direct chunked
+// PublishClusteringSegments write during startup LoadMeta so neither a
+// recovered nor a newly started snapshot can observe partial outputs alongside
+// still-live inputs. Returns published=true when publication had already begun
+// (and is now fully converged).
+func (c *Inspector) reconcilePartialClusteringPublish(t *datapb.CompactionTask) (bool, error) {
+	if t.GetType() != datapb.CompactionType_ClusteringCompaction || (len(t.GetResultSegments()) == 0 && t.GetState() != datapb.CompactionTaskState_indexing) {
+		return false, nil
+	}
+	switch t.GetState() {
+	case datapb.CompactionTaskState_completed, datapb.CompactionTaskState_cleaned:
+		return false, nil
+	case datapb.CompactionTaskState_failed, datapb.CompactionTaskState_timeout:
+		// Cleanup can resume a durable publication without changing the task
+		// state first. Reconcile it before snapshots can read both generations.
+		if t.GetPreAllocatedSegmentIDs() == nil {
+			return false, nil
+		}
+	}
+	publisher, ok := c.meta.(meta.ClusteringSegmentPublisher)
+	if !ok {
+		return false, nil
+	}
+	return publisher.ResumeClusteringPublication(context.TODO(), t)
+}
+
 func (c *Inspector) LoadMeta() error {
 	triggers := c.compactionTaskMeta.GetCompactionTasks()
 	var failedTasks []*datapb.CompactionTask
@@ -87,10 +127,10 @@ func (c *Inspector) LoadMeta() error {
 				// Invalid or obsolete plans can be discarded, but a recovery
 				// failure must not erase the durable task or start scheduling
 				// with an unverified group lineage.
-				if !errors.Is(err, merr.ErrIllegalCompactionPlan) &&
+				if meta.IsClusteringPublishUncertain(err) || (!errors.Is(err, merr.ErrIllegalCompactionPlan) &&
 					!errors.Is(err, merr.ErrCompactionPlanConflict) &&
 					!errors.Is(err, merr.ErrSegmentNotFound) &&
-					!errors.Is(err, merr.ErrCompactionBlocked) {
+					!errors.Is(err, merr.ErrCompactionBlocked)) {
 					return errors.Wrapf(err, "recover compaction task %d", task.GetPlanID())
 				}
 				mlog.Info(context.TODO(), "compactionInspector loadMeta obsolete compactionTask, defer cleanup",

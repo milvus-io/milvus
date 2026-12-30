@@ -115,18 +115,19 @@ func (t *ClusteringCompactionTask) GetTaskVersion() int64 {
 }
 
 func (t *ClusteringCompactionTask) retryOnError(err error) {
+	if err == nil || meta.IsTransientSnapshotCompactionBlock(err) || meta.IsClusteringPublishUncertain(err) {
+		return
+	}
+	mlog.Warn(context.TODO(), "clustering compaction task failed", mlog.Err(err))
+	if !meta.IsSnapshotSegmentProtected(err) && merr.IsRetryableErr(err) && t.GetTaskProto().RetryTimes < t.maxRetryTimes {
+		// retry in next Process
+		err = t.UpdateAndSaveTaskMeta(setRetryTimes(t.GetTaskProto().RetryTimes + 1))
+	} else {
+		mlog.Error(context.TODO(), "task fail with unretryable reason or meet max retry times", mlog.Err(err))
+		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+	}
 	if err != nil {
-		mlog.Warn(context.TODO(), "clustering compaction task failed", mlog.Err(err))
-		if merr.IsRetryableErr(err) && t.GetTaskProto().RetryTimes < t.maxRetryTimes {
-			// retry in next Process
-			err = t.UpdateAndSaveTaskMeta(setRetryTimes(t.GetTaskProto().RetryTimes + 1))
-		} else {
-			mlog.Error(context.TODO(), "task fail with unretryable reason or meet max retry times", mlog.Err(err))
-			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
-		}
-		if err != nil {
-			mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta", mlog.Err(err))
-		}
+		mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta", mlog.Err(err))
 	}
 }
 
@@ -211,6 +212,9 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		})
 
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+		if meta.IsTransientSnapshotCompactionBlock(err) {
+			return
+		}
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			return
@@ -631,21 +635,6 @@ func (t *ClusteringCompactionTask) processIndexing() error {
 	return nil
 }
 
-func (t *ClusteringCompactionTask) markResultSegmentsVisible() error {
-	var operators []meta.UpdateOperator
-	for _, segID := range t.GetTaskProto().GetResultSegments() {
-		operators = append(operators, meta.SetSegmentIsInvisible(segID, false))
-		operators = append(operators, meta.UpdateSegmentPartitionStatsVersionOperator(segID, t.GetTaskProto().GetPlanID()))
-	}
-
-	err := t.meta.UpdateSegmentsInfo(context.TODO(), operators...)
-	if err != nil {
-		mlog.Warn(context.TODO(), "markResultSegmentVisible UpdateSegmentsInfo fail", mlog.Err(err))
-		return merr.WrapErrClusteringCompactionMetaError("markResultSegmentVisible UpdateSegmentsInfo", err)
-	}
-	return nil
-}
-
 func (t *ClusteringCompactionTask) markInputSegmentsDropped() error {
 	var operators []meta.UpdateOperator
 	// mark
@@ -679,48 +668,40 @@ func (t *ClusteringCompactionTask) completeTask() error {
 			return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed))
 		}
 	}
-	var err error
-	// first mark result segments visible
-	if err = t.markResultSegmentsVisible(); err != nil {
-		return err
-	}
+	onVisible := func() error {
+		// Persist the stats info and the current-version pointer bump as a single
+		// composite catalog write (info first, version pointer last as the commit
+		// marker), so a crash cannot leave the current version pointing at a stats
+		// set that was never persisted.
+		if err := t.partitionStatsMeta.SavePartitionStatsAndVersion(&datapb.PartitionStatsInfo{
+			CollectionID: t.GetTaskProto().GetCollectionID(),
+			PartitionID:  t.GetTaskProto().GetPartitionID(),
+			VChannel:     t.GetTaskProto().GetChannel(),
+			Version:      t.GetTaskProto().GetPlanID(),
+			SegmentIDs:   t.GetTaskProto().GetResultSegments(),
+			CommitTime:   time.Now().Unix(),
+		}, t.GetTaskProto().GetPlanID()); err != nil {
+			return merr.WrapErrClusteringCompactionMetaError("SavePartitionStatsAndVersion", err)
+		}
 
-	// update current partition stats version
-	// at this point, the segment view includes both the input segments and the result segments.
-	// Persist the stats info and the current-version pointer bump as a single
-	// composite catalog write (info first, version pointer last as the commit
-	// marker), so a crash cannot leave the current version pointing at a stats
-	// set that was never persisted.
-	if err = t.partitionStatsMeta.SavePartitionStatsAndVersion(&datapb.PartitionStatsInfo{
-		CollectionID: t.GetTaskProto().GetCollectionID(),
-		PartitionID:  t.GetTaskProto().GetPartitionID(),
-		VChannel:     t.GetTaskProto().GetChannel(),
-		Version:      t.GetTaskProto().GetPlanID(),
-		SegmentIDs:   t.GetTaskProto().GetResultSegments(),
-		CommitTime:   time.Now().Unix(),
-	}, t.GetTaskProto().GetPlanID()); err != nil {
-		return merr.WrapErrClusteringCompactionMetaError("SavePartitionStatsAndVersion", err)
+		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
+			mlog.Warn(context.TODO(), "completeTask update task state to completed failed", mlog.Err(err))
+			return err
+		}
+		return nil
 	}
-
-	if err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
-		mlog.Warn(context.TODO(), "completeTask update task state to completed failed", mlog.Err(err))
-		return err
+	publisher, ok := t.meta.(meta.ClusteringSegmentPublisher)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("compaction meta does not implement ClusteringSegmentPublisher")
 	}
-	// mark input segments as dropped
-	// now, the segment view only includes the result segments.
-	if err = t.markInputSegmentsDropped(); err != nil {
-		mlog.Warn(context.TODO(), "mark input segments as Dropped failed, skip it and wait retry")
-	}
-	// The SegmentMeta mutation is committed (outputs visible, inputs dropped);
-	// schedule an asynchronous DataView snapshot reconciliation. The recompute
-	// runs on the latest SegmentMeta, so it observes both the visibility flip
-	// and the input retirement in one projection.
-	{
-		mt := t.meta
-		mt.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
-	}
-
-	return nil
+	return publisher.PublishClusteringSegments(
+		context.TODO(),
+		t.GetTaskProto().GetCollectionID(),
+		t.GetTaskProto().GetPlanID(),
+		t.GetTaskProto().GetInputSegments(),
+		t.GetTaskProto().GetResultSegments(),
+		onVisible,
+	)
 }
 
 func (t *ClusteringCompactionTask) processAnalyzing() error {
@@ -770,22 +751,48 @@ func (t *ClusteringCompactionTask) doClean() error {
 	mlog.Info(context.TODO(), "clean task", mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.String("state", t.GetTaskProto().GetState().String()))
 
+	if t.GetTaskProto().GetState() != datapb.CompactionTaskState_completed {
+		if publisher, ok := t.meta.(meta.ClusteringSegmentPublisher); ok {
+			started, err := publisher.HasClusteringPublicationStarted(
+				context.TODO(),
+				t.GetTaskProto().GetCollectionID(),
+				t.GetTaskProto().GetPlanID(),
+				t.GetTaskProto().GetInputSegments(),
+				t.GetTaskProto().GetResultSegments(),
+			)
+			if err != nil {
+				mlog.Warn(context.TODO(), "clustering cleanup blocked: failed to verify durable publication state",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
+				return err
+			}
+			if started {
+				mlog.Warn(context.TODO(), "clustering cleanup detected durable publication; finishing publish instead of dropping outputs",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()))
+				if err := t.completeTask(); err != nil {
+					if errors.Is(err, merr.ErrSegmentNotFound) && !meta.IsClusteringPublishUncertain(err) {
+						// DDL or GC retired part of this generation. Do not retry
+						// stale stats or roll back the surviving visible outputs.
+						return t.finishCleanup()
+					}
+					return err
+				}
+			}
+		}
+	}
+
 	if t.GetTaskProto().GetState() == datapb.CompactionTaskState_completed {
 		if err := t.markInputSegmentsDropped(); err != nil {
 			return err
 		}
 	} else {
-		isInputDropped := false
-		for _, segID := range t.GetTaskProto().GetInputSegments() {
-			if t.meta.GetHealthySegment(context.TODO(), segID) == nil {
-				isInputDropped = true
-				break
-			}
-		}
-		if isInputDropped {
+		// As in CompactionTaskMeta.reloadFromKV, only legacy plans lack a
+		// preallocated ID range. DDL can retire a modern task's inputs too.
+		plan := t.GetTaskProto()
+		if plan.GetPreAllocatedSegmentIDs() == nil && lo.ContainsBy(plan.GetInputSegments(), func(id int64) bool {
+			return t.meta.GetHealthySegment(context.TODO(), id) == nil
+		}) {
 			mlog.Info(context.TODO(), "input segments dropped, doing for compatibility",
 				mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.Int64("planID", t.GetTaskProto().GetPlanID()))
-			// this task must be generated by v2.4, just for compatibility
 			// revert segments meta
 			var operators []meta.UpdateOperator
 			// revert level of input segments
@@ -853,6 +860,10 @@ func (t *ClusteringCompactionTask) doClean() error {
 		}
 	}
 
+	return t.finishCleanup()
+}
+
+func (t *ClusteringCompactionTask) finishCleanup() error {
 	err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_cleaned))
 	if err != nil {
 		mlog.Warn(context.TODO(), "clusteringCompactionTask fail to updateAndSaveTaskMeta", mlog.Err(err))

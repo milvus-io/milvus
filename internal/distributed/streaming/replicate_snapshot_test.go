@@ -42,6 +42,62 @@ func (*restoreStreamingClient) Assignment() client.AssignmentService {
 	return &assignment.AssignmentServiceImpl{}
 }
 
+func TestCreateAllSnapshotsReplicatedChannelMapping(t *testing.T) {
+	cfg := replicateutil.MustNewConfigHelper("secondary", &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "primary", Pchannels: []string{"primary-dml_0", "primary-dml_1"}},
+			{ClusterId: "secondary", Pchannels: []string{"secondary-dml_0", "secondary-dml_1"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "primary", TargetClusterId: "secondary"}},
+	})
+	defer mockey.Mock((*assignment.AssignmentServiceImpl).GetReplicateConfiguration).Return(cfg, nil).Build().UnPatch()
+	defer mockey.Mock((*walAccesserImpl).getControlChannel).Return("secondary-dml_0_vcchan", nil).Build().UnPatch()
+	rs := replicateService{walAccesserImpl: &walAccesserImpl{clusterID: "secondary", streamingCoordClient: &restoreStreamingClient{}}}
+	header := &message.CreateAllSnapshotsMessageHeader{JobId: 77}
+	for _, tc := range []struct {
+		name    string
+		body    *message.CreateAllSnapshotsMessageBody
+		cluster bool
+		want    []string
+	}{
+		{
+			name: "cluster barrier", cluster: true,
+			body: &message.CreateAllSnapshotsMessageBody{Name: "daily", TotalCollections: 2, ExcludedRestoreIds: []int64{101}, DeadlineTime: 999},
+			want: []string{"secondary-dml_0_vcchan", "secondary-dml_1"},
+		},
+		{
+			name: "control page",
+			body: &message.CreateAllSnapshotsMessageBody{Chunk: &messagespb.BatchSnapshotChunk{CollectionIds: []int64{1, 2}, FirstSnapshotId: 850, NextCursor: 3, Last: true}},
+			want: []string{"secondary-dml_0_vcchan"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := message.NewCreateAllSnapshotsMessageBuilderV2().WithHeader(header).WithBody(tc.body)
+			if tc.cluster {
+				b.WithClusterLevelBroadcast(message.ClusterChannels{
+					Channels: []string{"primary-dml_0", "primary-dml_1"}, ControlChannel: "primary-dml_0_vcchan",
+				}, message.OptBuildBroadcastAckBarrier())
+			} else {
+				b.WithControlChannelBroadcast()
+			}
+			msg := message.WithBroadcastControlChannel(b.MustBuildBroadcast().WithBroadcastID(801), "primary-dml_0_vcchan")
+			for _, part := range msg.SplitIntoMutableMessage() {
+				im := part.WithTimeTick(1).WithLastConfirmedUseMessageID().IntoImmutableMessage(pulsarwal.NewPulsarID(pulsar.NewMessageID(1, 2, 3, 4)))
+				repl := message.MustNewReplicateMessage("primary", im.IntoImmutableMessageProto())
+				local, err := rs.overwriteReplicateMessage(t.Context(), repl, repl.ReplicateHeader())
+				require.NoError(t, err)
+				require.Equal(t, tc.cluster, local.IsPChannelLevel())
+				require.Equal(t, tc.cluster, message.IsAckBarrier(local))
+				require.ElementsMatch(t, tc.want, local.BroadcastHeader().VChannels)
+				require.Equal(t, strings.Replace(im.VChannel(), "primary-", "secondary-", 1), local.VChannel())
+				decoded := message.MustAsMutableCreateAllSnapshotsMessageV2(local)
+				require.True(t, proto.Equal(header, decoded.Header()))
+				require.True(t, proto.Equal(tc.body, decoded.MustBody()))
+			}
+		})
+	}
+}
+
 func TestReplicatedRestoreCreationIdentity(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "creation recipe", true: "legacy"}[legacy], func(t *testing.T) {

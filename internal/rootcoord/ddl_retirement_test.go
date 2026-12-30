@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/rootcoord/tombstone"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
@@ -75,6 +76,7 @@ func replayRestoringTarget(t *testing.T) (*DDLCallback, *MetaTable, []string) {
 	coll := newCollectionModelWithMessage(header, body, create)
 	coll.State = etcdpb.CollectionState_CollectionRestoring
 	mockey.Mock((*DDLCallback).ExpireCaches).Return(nil).Build()
+	mockey.Mock(broadcast.StartUnreplicableBroadcastWithResourceKeys).Return(&noopRestoreBroadcastAPI{}, nil).Build()
 	require.NoError(t, callback.meta.AddCollection(ctx, coll))
 	mt := reload()
 	callback.meta = mt

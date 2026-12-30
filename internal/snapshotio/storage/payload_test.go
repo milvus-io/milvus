@@ -589,3 +589,48 @@ func TestPublishSnapshotPayloadSkipsExistingManifestOnRetry(t *testing.T) {
 	require.Equal(t, metaPath, retryMetaPath)
 	require.Equal(t, []string{metaPath}, writtenPaths, "already-existing segment manifests must be skipped on retry")
 }
+
+func TestSnapshotPayloadPreservesLegacyNoArtifactIndex(t *testing.T) {
+	original, reader, data := payloadBoundaryFixture(t)
+	writer := NewSnapshotWriter(original.chunkManager, WithInlineV3Metadata(true))
+	idx := &indexpb.IndexFilePathInfo{
+		SegmentID: 301, FieldID: 100, IndexID: 11, BuildID: 31, IndexName: "vec",
+		IndexVersion: 2, NumRows: 1000, IndexType: "HNSW", HasArtifact: proto.Bool(false),
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	segment := &datapb.SegmentDescription{
+		SegmentId: 301, StorageVersion: milvusstorage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1,
+		ManifestHasIndex: proto.Bool(false), ManifestPath: packed.MarshalManifestPath("files/native", 1),
+		IndexFiles: []*indexpb.IndexFilePathInfo{idx},
+	}
+	data.Segments = []*datapb.SegmentDescription{segment}
+	data.IndexFilesFromManifest = true
+	data.SegmentIDs, data.BuildIDs = CollectSnapshotReferenceIDs(data)
+	ctx := t.Context()
+	require.False(t, snapshotio.CanInlineV3Segment(segment))
+	payload, fits, err := writer.PrepareSnapshotPayload(ctx, data, 1<<20)
+	require.NoError(t, err)
+	require.True(t, fits)
+	require.Len(t, payload.GetManifests(), 1)
+	stored, err := reader.ReadSnapshotFromPayload(ctx, payload, true)
+	require.NoError(t, err)
+	require.Equal(t, []int64{31}, stored.BuildIDs)
+	require.Len(t, stored.Segments, 1)
+	require.Len(t, stored.Segments[0].IndexFiles, 1)
+	require.Equal(t, int64(31), stored.Segments[0].IndexFiles[0].GetBuildID())
+	require.Empty(t, stored.Segments[0].IndexFiles[0].GetIndexFilePaths())
+}
+
+func TestSnapshotPayloadSkipsSchemaThatCannotFit(t *testing.T) {
+	writer, _, data := payloadBoundaryFixture(t)
+	data.Segments = []*datapb.SegmentDescription{{SegmentId: 1}, {SegmentId: 2}}
+	schemaBytes, err := snapshotio.ManifestSchemaBytes()
+	require.NoError(t, err)
+	marshal := mockey.Mock(marshalSnapshotMetadataMessage).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer marshal.UnPatch()
+	payload, fits, err := writer.PrepareSnapshotPayload(t.Context(), data, schemaBytes*2-1)
+	require.NoError(t, err)
+	require.Nil(t, payload)
+	require.False(t, fits)
+	require.Zero(t, marshal.Times())
+}

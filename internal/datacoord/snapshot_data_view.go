@@ -90,6 +90,21 @@ func (s *Server) validateSnapshotBases(ctx context.Context, collectionID int64) 
 	return nil
 }
 
+// pinBatchSnapshotView pins only the current page. The cluster barrier
+// already split L1 and L0. The job prevents replacement of the unvisited
+// suffix, so the refreshed view can be read at each original shard cut.
+func (s *Server) pinBatchSnapshotView(ctx context.Context, id int64, positions []*msgpb.MsgPosition) (map[string]*message.AppendResult, func(), error) {
+	ref, err := s.refreshBroadcastDataView(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	acks := make(map[string]*message.AppendResult, len(positions))
+	for _, pos := range positions {
+		acks[pos.ChannelName] = &message.AppendResult{TimeTick: pos.Timestamp, DataView: ref.DataView}
+	}
+	return acks, ref.Deref, nil
+}
+
 // GenSnapshotFromDataViews runs in AckAll order. Each shard uses its own
 // persisted local version and cut, even if other shards have since advanced.
 func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collectionID int64, positions []*msgpb.MsgPosition, acks map[string]*message.AppendResult) (*snapshotstorage.SnapshotData, error) {
@@ -135,7 +150,9 @@ func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotsto
 		if shard.GetVchannel() != cut.ChannelName {
 			continue
 		}
-		if err := h.appendSnapshotBases(ctx, data, shard, coll, cut.Timestamp); err != nil {
+		// Single-collection BARRIERs borrow the exact version saved at ACK.
+		// A batch only has a later local view and the original shard cut.
+		if err := h.appendSnapshotBases(ctx, data, shard, coll, cut.Timestamp, ack.AckDataVersion == nil); err != nil {
 			return err
 		}
 		// Growing and compacted coverage can each lag independently.
@@ -145,7 +162,7 @@ func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotsto
 	return merr.WrapErrDataIntegrityMsg("pinned DataView has no shard %s", cut.ChannelName)
 }
 
-func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard, coll *meta.CollectionInfo, cut uint64) error {
+func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard, coll *meta.CollectionInfo, cut uint64, lateView bool) error {
 	collectionID := data.SnapshotInfo.CollectionId
 	truncated := coll.LastTruncateTimeTicks[shard.Vchannel]
 	seen := make(map[int64]bool)
@@ -166,7 +183,7 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 			if info == nil || info.CollectionID != collectionID || info.InsertChannel != shard.Vchannel || info.PartitionID != part.PartitionId || info.Level == datapb.SegmentLevel_L0 {
 				return merr.WrapErrDataIntegrityMsg("missing snapshot base %d in shard %s partition %d", id, shard.Vchannel, part.PartitionId)
 			}
-			if retiredByTruncate(info, truncated) {
+			if (lateView && meta.SegmentEffectiveTs(info) >= cut) || retiredByTruncate(info, truncated) {
 				continue
 			}
 			seen[id] = true
