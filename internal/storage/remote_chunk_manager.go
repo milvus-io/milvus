@@ -565,6 +565,15 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 	return results
 }
 
+func recordIndividualRemoveEarlyFailure(err error) {
+	metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Inc()
+	if errors.Is(err, context.Canceled) {
+		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel).Inc()
+	} else {
+		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel).Inc()
+	}
+}
+
 func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys []string) []RemoveResult {
 	results := make([]RemoveResult, len(keys))
 	if len(keys) == 0 {
@@ -582,17 +591,23 @@ func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys
 		group.Go(func() error {
 			if limit != nil {
 				if err := limit.Acquire(ctx); err != nil {
-					results[i] = RemoveResult{Path: key, Err: ctx.Err()}
+					mappedErr := objectstorage.ToMilvusIoError(key, err)
+					recordIndividualRemoveEarlyFailure(mappedErr)
+					results[i] = RemoveResult{Path: key, Err: mappedErr}
 					return nil
 				}
 				defer limit.Release()
 			}
 			if err := ctx.Err(); err != nil {
-				results[i] = RemoveResult{Path: key, Err: err}
+				mappedErr := objectstorage.ToMilvusIoError(key, err)
+				recordIndividualRemoveEarlyFailure(mappedErr)
+				results[i] = RemoveResult{Path: key, Err: mappedErr}
 				return nil
 			}
 			if err := mcm.deleteLimiter.Wait(ctx, 1); err != nil {
-				results[i] = RemoveResult{Path: key, Err: err}
+				mappedErr := objectstorage.ToMilvusIoError(key, err)
+				recordIndividualRemoveEarlyFailure(mappedErr)
+				results[i] = RemoveResult{Path: key, Err: mappedErr}
 				return nil
 			}
 			err := mcm.Remove(ctx, key)

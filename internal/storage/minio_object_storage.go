@@ -273,7 +273,8 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 	var batchErr error
 	unsupportedBulk := false
 	nonFallbackBatchErr := false
-	resultCh := minioObjectStorage.RemoveObjectsWithResult(ctx, bucketName, objects, minio.RemoveObjectsOptions{})
+	observeCtx, obs := objectstorage.WithBulkDeleteObservation(ctx)
+	resultCh := minioObjectStorage.RemoveObjectsWithResult(observeCtx, bucketName, objects, minio.RemoveObjectsOptions{})
 	for result := range resultCh {
 		if result.ObjectName == "" {
 			if result.Err != nil {
@@ -304,6 +305,32 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 		for _, index := range indexes {
 			resolved[index] = true
 			results[index].Err = mergePerKeyRemoveError(results[index].Err, mappedErr)
+		}
+	}
+
+	filteredErrors, overflow := obs.Snapshot()
+	if overflow {
+		nonFallbackBatchErr = true
+		if batchErr == nil {
+			batchErr = merr.WrapErrIoFailedMsg("bulk remove response exceeded inspection limit")
+		}
+	}
+	for key, errs := range filteredErrors {
+		indexes, ok := positions[key]
+		if !ok {
+			for _, err := range errs {
+				if err != nil {
+					nonFallbackBatchErr = true
+					batchErr = merr.Combine(batchErr, err)
+				}
+			}
+			continue
+		}
+		for _, index := range indexes {
+			resolved[index] = true
+			for _, err := range errs {
+				results[index].Err = mergePerKeyRemoveError(results[index].Err, err)
+			}
 		}
 	}
 

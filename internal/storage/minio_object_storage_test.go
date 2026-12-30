@@ -746,7 +746,9 @@ func TestMinioObjectStorageBulkDeleteWireResults(t *testing.T) {
 	}))
 	defer server.Close()
 	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
-		Creds: credentials.NewStaticV4("access", "secret", ""), Region: "us-east-1",
+		Creds:     credentials.NewStaticV4("access", "secret", ""),
+		Region:    "us-east-1",
+		Transport: objectstorage.WrapBulkDeleteObserverTransport(nil),
 	})
 	require.NoError(t, err)
 	keys := make([]string, 1001)

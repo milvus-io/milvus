@@ -22,6 +22,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
@@ -7702,4 +7704,97 @@ func TestDroppedSegmentFilePlanAvoidsV3CloneAndPreservesLegacyOriginal(t *testin
 		assert.Empty(t, seg.GetBinlogs()[0].GetBinlogs()[0].GetLogPath(),
 			"original compressed SegmentInfo must not be mutated during legacy planning")
 	})
+}
+
+func TestDroppedSegmentBatchGCRetainsMetadataOnConflictingInvalidArgumentBulkResponse(t *testing.T) {
+	ctx := context.Background()
+	oldEnableBulk := Params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.GetValue()
+	oldRateLimit := Params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetValue()
+	require.NoError(t, Params.Save(Params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+	require.NoError(t, Params.Save(Params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+	t.Cleanup(func() {
+		require.NoError(t, Params.Save(Params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, oldEnableBulk))
+		require.NoError(t, Params.Save(Params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, oldRateLimit))
+	})
+
+	expectedLogPath, err := binlog.BuildLogPath(storage.InsertBinlog, 100, 10, 9630, 101, 1)
+	require.NoError(t, err)
+
+	var bulkCalls atomic.Int32
+	var singleDeletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			bulkCalls.Inc()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w,
+				`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>%s</Key></Deleted><Error><Key>%s</Key><Code>InvalidArgument</Code><Message>rejected</Message></Error></DeleteResult>`,
+				expectedLogPath, expectedLogPath)
+		case r.Method == http.MethodDelete:
+			singleDeletes.Inc()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	remoteCM, err := storage.NewRemoteChunkManager(ctx, &objectstorage.Config{
+		CloudProvider:     objectstorage.CloudProviderAWS,
+		Address:           strings.TrimPrefix(server.URL, "http://"),
+		BucketName:        "bucket",
+		RootPath:          Params.MinioCfg.RootPath.GetValue(),
+		Region:            "us-east-1",
+		AccessKeyID:       "access",
+		SecretAccessKeyID: "secret",
+		UseSSL:            false,
+		SkipBucketCheck:   true,
+	})
+	require.NoError(t, err)
+
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	m.DataViewManager = nil
+	dm.SnapshotMeta = nil
+	m.CompactionProtection = nil
+
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             9630,
+		CollectionID:   100,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		State:          commonpb.SegmentState_Dropped,
+		StorageVersion: storage.StorageV2,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 1}},
+		}},
+	})
+	require.NoError(t, m.AddSegment(ctx, seg))
+
+	var dropSegmentsCalls atomic.Int32
+	var dropOrigin func(*meta.Meta, context.Context, []*meta.SegmentInfo) (int, error)
+	dropPatch := mockey.Mock((*meta.Meta).DropSegments).Origin(&dropOrigin).To(
+		func(mm *meta.Meta, c context.Context, segs []*meta.SegmentInfo) (int, error) {
+			dropSegmentsCalls.Inc()
+			return dropOrigin(mm, c, segs)
+		}).Build()
+	defer dropPatch.UnPatch()
+
+	gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: remoteCM}))
+	defer gc.Close()
+
+	cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9630, nil)
+	require.NoError(t, err)
+	require.NotNil(t, cand)
+	require.Equal(t, []string{expectedLogPath}, cand.exactFiles)
+
+	recycled, failed := gc.recycleDroppedSegmentBatch(ctx, []*droppedSegmentGCBatchCandidate{cand})
+	assert.Zero(t, recycled)
+	assert.Equal(t, 1, failed)
+	assert.EqualValues(t, 1, bulkCalls.Load())
+	assert.Zero(t, singleDeletes.Load())
+	assert.Zero(t, dropSegmentsCalls.Load(), "conflicting Deleted+InvalidArgument response must prevent DropSegments")
+	assert.NotNil(t, m.GetSegment(ctx, 9630), "segment metadata must be retained for retry")
 }

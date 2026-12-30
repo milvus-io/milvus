@@ -78,8 +78,10 @@ false) use bounded individual deletes.
 non-finite or negative values fall back to the default) paces batch, fallback,
 and non-bulk remote delete key throughput. For bulk POSTs, each slice size is
 atomically bounded to `min(remaining, 1000, burst)` and authorized in a single
-`WaitSlice` acquisition against the active limiter, so dynamic rate-limit
-reductions never issue a POST larger than the configured per-second burst. Each
+`WaitSlice` acquisition against the limiter burst sampled when that slice
+starts (an already-reserved in-flight `WaitN` reservation is not retroactively
+canceled if the rate is lowered while waiting), so subsequent slices
+immediately adopt the reduced burst. Each
 requested path has an outcome: exact-key NotFound is success (unless paired with
 a non-NotFound error for the same key), whereas remote prefix LIST NotFound/404
 failures and missing, unknown, or failed results fail closed and retain later

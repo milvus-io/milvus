@@ -372,6 +372,7 @@ func newTestMinioRemoteChunkManager(t *testing.T, handler http.Handler) *RemoteC
 		Creds:        credentials.NewStaticV4("access", "secret", ""),
 		Region:       "us-east-1",
 		BucketLookup: minio.BucketLookupPath,
+		Transport:    objectstorage.WrapBulkDeleteObserverTransport(nil),
 	})
 	require.NoError(t, err)
 	return &RemoteChunkManager{
@@ -904,7 +905,7 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 			assert.Error(t, results[0].Err)
 			assert.NotErrorIs(t, results[0].Err, errBulkRemoveUnsupported)
 			assert.ErrorIs(t, results[1].Err, merr.ErrIoPermissionDenied)
-			assert.ErrorIs(t, results[2].Err, merr.ErrIoFailed)
+			assert.ErrorIs(t, results[2].Err, merr.ErrIoInvalidArgument)
 			assert.NotErrorIs(t, results[2].Err, errBulkRemoveUnsupported)
 
 			mu.Lock()
@@ -1055,6 +1056,171 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 		assert.ErrorIs(t, err3, merr.ErrIoPermissionDenied)
 		assert.ErrorIs(t, err3, merr.ErrIoFailed)
 		assert.NotErrorIs(t, err3, merr.ErrIoKeyNotFound)
+	})
+
+	for _, filteredCase := range []struct {
+		code    string
+		wantErr error
+	}{
+		{code: "InvalidArgument", wantErr: merr.ErrIoInvalidArgument},
+		{code: "NoSuchVersion", wantErr: merr.ErrIoFailed},
+	} {
+		filteredMixedCases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "Deleted and " + filteredCase.code,
+				body: fmt.Sprintf(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Error><Key>a</Key><Code>%s</Code><Message>rejected</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`, filteredCase.code),
+			},
+			{
+				name: filteredCase.code + " and Deleted",
+				body: fmt.Sprintf(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>%s</Code><Message>rejected</Message></Error><Deleted><Key>a</Key></Deleted><Deleted><Key>b</Key></Deleted></DeleteResult>`, filteredCase.code),
+			},
+			{
+				name: "NoSuchKey and " + filteredCase.code,
+				body: fmt.Sprintf(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>NoSuchKey</Code><Message>not found</Message></Error><Error><Key>a</Key><Code>%s</Code><Message>rejected</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`, filteredCase.code),
+			},
+			{
+				name: filteredCase.code + " and NoSuchKey",
+				body: fmt.Sprintf(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>%s</Code><Message>rejected</Message></Error><Error><Key>a</Key><Code>NoSuchKey</Code><Message>not found</Message></Error><Deleted><Key>b</Key></Deleted></DeleteResult>`, filteredCase.code),
+			},
+		}
+
+		for _, tc := range filteredMixedCases {
+			t.Run("malformed DeleteResult with "+tc.name+" fails duplicate positions of a", func(t *testing.T) {
+				require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+				var individualCalls atomic.Int32
+				mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+						w.Header().Set("Content-Type", "application/xml")
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, tc.body)
+					case r.Method == http.MethodDelete:
+						individualCalls.Add(1)
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				}))
+
+				results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "a", "b"})
+				require.Len(t, results, 3)
+				for _, idx := range []int{0, 1} {
+					assert.Equal(t, "a", results[idx].Path)
+					require.Error(t, results[idx].Err)
+					assert.ErrorIs(t, results[idx].Err, filteredCase.wantErr)
+					assert.NotErrorIs(t, results[idx].Err, merr.ErrIoKeyNotFound)
+					assert.NotErrorIs(t, results[idx].Err, errBulkRemoveUnsupported)
+				}
+				assert.Equal(t, "b", results[2].Path)
+				assert.NoError(t, results[2].Err)
+				assert.Zero(t, individualCalls.Load(), "SDK-filtered per-key errors must fail closed without individual DELETE fallback")
+			})
+		}
+	}
+
+	t.Run("HTTP 501 fallback records metrics on early Acquire and Wait cancellation", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, "1"))
+
+		// Sub-case A: cancel during semaphore Acquire in 501 fallback.
+		t.Run("Acquire cancel", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+			require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, "2"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			sem := syncutil.NewSemaphore(1)
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					// Key 1 holds the single semaphore slot while key 2 waits in
+					// limit.Acquire(ctx); cancel ctx before key 1 finishes so key 2
+					// exits early on Acquire/ctx.Err() and records early-cancel metrics.
+					cancel()
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			totalBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+			successBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.SuccessLabel))
+			cancelBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+
+			results := mcm.MultiRemoveWithResult(WithRemoveConcurrencyLimit(ctx, sem), []string{"a", "b"})
+			require.Len(t, results, 2)
+			var succeeded, canceled int
+			for _, r := range results {
+				switch {
+				case r.Err == nil:
+					succeeded++
+				case errors.Is(r.Err, context.Canceled):
+					canceled++
+				default:
+					t.Fatalf("unexpected error for %s: %v", r.Path, r.Err)
+				}
+			}
+			assert.Equal(t, 2, succeeded+canceled)
+			assert.GreaterOrEqual(t, canceled, 1)
+			assert.EqualValues(t, 1, individualCalls.Load())
+			totalAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+			successAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.SuccessLabel))
+			cancelAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+			assert.Equal(t, float64(2), totalAfter-totalBefore)
+			assert.Equal(t, float64(succeeded), successAfter-successBefore)
+			assert.Equal(t, float64(canceled), cancelAfter-cancelBefore)
+		})
+
+		// Sub-case B: cancel during deleteLimiter.Wait(1) in 501 fallback.
+		t.Run("Wait(1) cancel", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "1"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			limiter := NewGCDeleteRateLimiter()
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`)
+				case r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			mcm.deleteLimiter = limiter
+
+			// Cancel right after WaitSlice authorizes the 501 bulk request and
+			// enters the fallback Wait(1) call (which is the 2nd WaitSlice call).
+			var waitCalls atomic.Int32
+			limiter.beforeWaitSlice = func() {
+				if waitCalls.Add(1) == 2 {
+					cancel()
+				}
+			}
+
+			totalBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+			cancelBefore := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+
+			results := mcm.MultiRemoveWithResult(ctx, []string{"a"})
+			require.Len(t, results, 1)
+			assert.ErrorIs(t, results[0].Err, context.Canceled)
+			totalAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel))
+			cancelAfter := testutil.ToFloat64(metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel))
+			assert.Equal(t, float64(1), totalAfter-totalBefore)
+			assert.Equal(t, float64(1), cancelAfter-cancelBefore)
+		})
 	})
 }
 
@@ -1284,11 +1450,29 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 		limiter := NewGCDeleteRateLimiter()
 		limiter.beforeWaitSlice = func() {
 			if sliceCount.Add(1) == 2 {
-				// Slice 1 consumed the full 10-token burst; cancel while slice 2 is
-				// blocked inside limiter.WaitN waiting for replenishment.
+				// Slice 1 consumed the full 10-token burst. Wait deterministically
+				// until slice 2 reserves 10 tokens inside limiter.WaitN (driving
+				// available tokens below -1) before canceling ctx.
+				limiter.mu.Lock()
+				rl := limiter.limiter
+				limiter.mu.Unlock()
 				go func() {
-					time.Sleep(30 * time.Millisecond)
-					cancel()
+					deadline := time.NewTimer(500 * time.Millisecond)
+					defer deadline.Stop()
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if rl != nil && rl.Tokens() < -1 {
+							cancel()
+							return
+						}
+						select {
+						case <-deadline.C:
+							cancel()
+							return
+						case <-ticker.C:
+						}
+					}
 				}()
 			}
 		}
