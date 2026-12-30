@@ -478,9 +478,11 @@ a software upgrade. A dictionary registration never installs native code.
 ### Packaging and mirrors
 
 On Linux, `make install` builds libkiwi from pinned sources and stages
-it with its license notices in `lib/kiwi/`. The images and packaged services
-set `MILVUS_KIWI_LIBRARY` to the installed absolute path. For builds without
-network access, set `MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
+it with its license notices in `lib/kiwi/`. The tokenizer defaults to
+`/milvus/lib/kiwi/libkiwi.so.0.26.0` in the standard images. Set
+`MILVUS_KIWI_LIBRARY` to an absolute path to override it, as the DEB and
+RPM services do. For builds without network access, set
+`MILVUS_KIWI_ARCHIVES_DIR` to a directory containing
 the five source archives named in `scripts/prepare_kiwi.sh`. The model
 archive is unnecessary for this packaging step.
 

@@ -1,6 +1,6 @@
 //! In-process Kiwi 0.26.0. The native library always comes from the deployment.
 //! The C interface is pinned to bab2min/Kiwi v0.26.0, include/kiwi/capi.h.
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
@@ -22,6 +22,13 @@ use options::Options;
 
 const VERSION: &str = "0.26.0";
 const LIB_ENV: &str = "MILVUS_KIWI_LIBRARY";
+
+fn library_path(configured: Option<OsString>) -> PathBuf {
+    match configured {
+        Some(path) => path.into(),
+        None => format!("/milvus/lib/kiwi/libkiwi.so.{VERSION}").into(),
+    }
+}
 
 // Pinned contents of the v0.26.0 CoNGram base model. Validate before calling
 // the native model reader, which expects trusted, complete binary files.
@@ -171,7 +178,9 @@ impl Api {
         // Copied function pointers cannot outlive _library.
         unsafe {
             let lib = Library::new(path).map_err(|_| {
-                InternalError(format!("cannot load Kiwi {VERSION} library from {LIB_ENV}"))
+                InternalError(format!(
+                    "cannot load Kiwi {VERSION} library, check the installation or set {LIB_ENV}"
+                ))
             })?;
             macro_rules! symbol {
                 ($name:literal) => {
@@ -283,13 +292,7 @@ impl KiwiTokenizer {
         helper: &mut FileResourcePathHelper,
     ) -> Result<Self> {
         let options = Options::parse(params)?;
-        let library = std::env::var_os(LIB_ENV)
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                InternalError(format!(
-                    "{LIB_ENV} must point to the Kiwi {VERSION} library"
-                ))
-            })?;
+        let library = library_path(std::env::var_os(LIB_ENV));
         let (dir, configured) = super::morphology_assets::KIWI.resolve(
             params,
             helper,
@@ -510,6 +513,16 @@ mod tests {
             Options::default().match_options,
             0x3f | (1 << 8) | (1 << 23)
         );
+    }
+
+    #[test]
+    fn kiwi_library_path_defaults_to_image_location() {
+        assert_eq!(
+            library_path(None),
+            Path::new("/milvus/lib/kiwi/libkiwi.so.0.26.0")
+        );
+        let custom = Path::new("/opt/kiwi/libkiwi.so");
+        assert_eq!(library_path(Some(custom.into())), custom);
     }
 
     #[test]

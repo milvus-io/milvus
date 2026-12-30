@@ -53,8 +53,6 @@ RUN uv --no-cache pip install --python python3.12 --system --break-system-packag
 
 ENV PATH=/milvus/bin:$PATH
 ENV LD_LIBRARY_PATH=/milvus/lib:$LD_LIBRARY_PATH:/usr/lib
-ENV MILVUS_KIWI_LIBRARY=/milvus/lib/kiwi/libkiwi.so.0.26.0
-RUN python3.12 -c 'import ctypes, os; ctypes.CDLL(os.environ["MILVUS_KIWI_LIBRARY"]).kiwi_version'
 ENV LD_PRELOAD=${MILVUS_ASAN_LIB}:${MILVUS_JEMALLOC_LIB}
 ENV TSAN_OPTIONS=${MILVUS_TSAN_OPTIONS}
 ENV OMP_TOOL_LIBRARIES=${MILVUS_ARCHER_LIB}
