@@ -4624,8 +4624,9 @@ type queryNodeConfig struct {
 
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
+	LoadCPUCgroupPolicy ParamItem `refreshable:"false"`
+
 	// memory limit
-	LoadCPUQoS                          ParamItem `refreshable:"false"`
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
 
@@ -4804,6 +4805,44 @@ func formatDurationWithMillisecondFallback(v string) string {
 		return v + "ms"
 	}
 	return v
+}
+
+const loadCPUCgroupPolicyKey = "queryNode.segcore.load.cpuCgroupPolicy"
+
+func formatLoadCPUCgroupPolicy(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "off" {
+		return "off"
+	}
+
+	parts := strings.Split(v, ";")
+	var schedulingKey string
+	for i, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "idle" {
+			entry = "cpu.idle=1"
+		}
+		key, raw, _ := strings.Cut(entry, "=")
+		value, err := strconv.Atoi(raw)
+		switch {
+		case key == "cpu.idle" && raw == "1",
+			key == "cpu.weight" && err == nil && value >= 1 && value <= 10000,
+			key == "cpu.weight.nice" && err == nil && value >= -20 && value <= 19:
+			// All three settings control scheduling. Independent controls can use separate cases.
+			if schedulingKey != "" {
+				mlog.Warn(context.TODO(), "Duplicate or mutually exclusive CPU settings, ignoring the entire policy and using off",
+					mlog.String("config", loadCPUCgroupPolicyKey), mlog.String("first", schedulingKey), mlog.String("second", key))
+				return "off"
+			}
+			schedulingKey = key
+			parts[i] = key + "=" + strconv.Itoa(value)
+		default:
+			mlog.Warn(context.TODO(), "Invalid CPU cgroup setting, ignoring the entire policy and using off",
+				mlog.String("config", loadCPUCgroupPolicyKey), mlog.Int("entry", i+1))
+			return "off"
+		}
+	}
+	return strings.Join(parts, ";")
 }
 
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
@@ -5560,30 +5599,16 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
 
-	p.LoadCPUQoS = ParamItem{
+	p.LoadCPUCgroupPolicy = ParamItem{
 		Forbidden:    true,
-		Key:          "queryNode.segcore.load.cpuQoS",
+		Key:          loadCPUCgroupPolicyKey,
 		Version:      "3.0.9",
 		DefaultValue: "off",
 		Export:       false,
-		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers. The MILVUS_LOAD_ executor is excluded. Choose off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Requires delegation and a restart. With a finite loadTransientBudgetBytes, urgent reads may wait for background tasks to release memory, especially under cpu.idle. Use cpu.weight for sustained contention.",
-		Formatter: func(v string) string {
-			policy := strings.ToLower(strings.TrimSpace(v))
-			switch policy {
-			case "off", "idle", "cpu.idle=1":
-				return policy
-			}
-			key, raw, _ := strings.Cut(policy, "=")
-			value, err := strconv.Atoi(raw)
-			if err == nil && ((key == "cpu.weight" && value >= 1 && value <= 10000) ||
-				(key == "cpu.weight.nice" && value >= -20 && value <= 19)) {
-				return key + "=" + strconv.Itoa(value)
-			}
-			mlog.Warn(context.TODO(), "Invalid load CPU QoS policy, using off")
-			return "off"
-		},
+		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers. The MILVUS_LOAD_ executor is excluded. Choose one of off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Combining these settings with a semicolon disables the entire policy. Requires delegation and a restart. With a finite loadTransientBudgetBytes, urgent reads may wait for background tasks to release memory, especially under cpu.idle. Use cpu.weight for sustained contention.",
+		Formatter:    formatLoadCPUCgroupPolicy,
 	}
-	p.LoadCPUQoS.Init(base.mgr)
+	p.LoadCPUCgroupPolicy.Init(base.mgr)
 
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",
