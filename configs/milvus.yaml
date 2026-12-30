@@ -346,7 +346,14 @@ pulsar:
   # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression under the active WAL limit.
+  # Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+  # ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+  # 2 MiB limit  | LZ4 16432 | ZSTD 16384
+  # 5 MiB limit  | LZ4 28768 | ZSTD 28672
+  # 8 MiB limit  | LZ4 41104 | ZSTD 40960
+  # 20 MiB limit | LZ4 90449 | ZSTD 90112
+  # The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
   # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
@@ -372,6 +379,13 @@ pulsar:
   # exclusive access is enforced by pulsar broker 2.8.0 or later.
   # Use the same mode on streaming coord and streaming nodes. Requires restart.
   producerAccessMode: exclusive
+  # Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+  # Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+  # Restart streaming nodes after changing the compression type or level.
+  producerCompressionType: zstd
+  # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+  # Omitted or invalid values use default. Ignored for lz4 and none.
+  producerCompressionLevel: default
   # The deadline for creating the pulsar producer when opening a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # Checked before and after a single creation attempt; the SDK call may return after this deadline.

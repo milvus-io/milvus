@@ -1560,7 +1560,9 @@ type PulsarConfig struct {
 
 	BacklogAutoClearBytes ParamItem `refreshable:"false"`
 
-	ProducerAccessMode ParamItem `refreshable:"false"`
+	ProducerAccessMode       ParamItem `refreshable:"false"`
+	ProducerCompressionType  ParamItem `refreshable:"false"`
+	ProducerCompressionLevel ParamItem `refreshable:"false"`
 
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
@@ -1709,7 +1711,14 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
-		Doc: `Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+		Doc: `Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression under the active WAL limit.
+Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+2 MiB limit  | LZ4 16432 | ZSTD 16384
+5 MiB limit  | LZ4 28768 | ZSTD 28672
+8 MiB limit  | LZ4 41104 | ZSTD 40960
+20 MiB limit | LZ4 90449 | ZSTD 90112
+The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
 The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.`,
 		Export: true,
 		Formatter: func(value string) string {
@@ -1822,6 +1831,27 @@ Use the same mode on streaming coord and streaming nodes. Requires restart.`,
 		Export: true,
 	}
 	p.ProducerAccessMode.Init(base.mgr)
+
+	p.ProducerCompressionType = ParamItem{
+		Key:          "pulsar.producerCompressionType",
+		Version:      "3.1.0",
+		DefaultValue: "zstd",
+		Doc: `Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+Restart streaming nodes after changing the compression type or level.`,
+		Export: true,
+	}
+	p.ProducerCompressionType.Init(base.mgr)
+
+	p.ProducerCompressionLevel = ParamItem{
+		Key:          "pulsar.producerCompressionLevel",
+		Version:      "3.1.0",
+		DefaultValue: "default",
+		Doc: `ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+Omitted or invalid values use default. Ignored for lz4 and none.`,
+		Export: true,
+	}
+	p.ProducerCompressionLevel.Init(base.mgr)
 
 	p.ProducerCreateTimeout = ParamItem{
 		Key:          "pulsar.producerCreateTimeout",
