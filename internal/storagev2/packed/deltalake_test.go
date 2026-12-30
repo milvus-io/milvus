@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,37 +33,46 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestDeltaLakeSnapshotIdentity(t *testing.T) {
-	first := Fragment{
-		FilePath: "data.parquet", EndRow: 10,
-		Properties: map[string]string{"metadata": `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":0}`, "file_size": "123"},
-	}
-	next := first
-	next.Properties = maps.Clone(first.Properties)
-	next.Properties["metadata"] = `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":1}`
-	require.NotEqual(t, FragmentIdentity(first), FragmentIdentity(next), "same-count DV changes must invalidate old segments")
-	clone := first
-	clone.Properties = maps.Clone(first.Properties)
-	require.Equal(t, FragmentIdentity(first), FragmentIdentity(clone))
-}
-
-func TestDeltaLakeMetadataRecognition(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		metadata string
-		want     bool
+func TestTableFragmentFingerprintIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		format, property, old, next string
 	}{
-		{"snapshot_zero", `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":0}`, true},
-		{"max_snapshot", `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":9223372036854775807}`, true},
-		{"missing_snapshot", `{"version":1,"table_uri":"s3://bucket/table/"}`, false},
-		{"null_snapshot", `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":null}`, false},
-		{"paimon", `{"version":1,"read_path":"direct-file","snapshot_id":1}`, false},
-		{"iceberg", `[{"path":"delete.parquet"}]`, false},
-		{"absent", "", false},
+		{externalspec.FormatLanceTable, "dataset_version", "1", "2"},
+		{
+			externalspec.FormatDeltaLakeTable, "metadata",
+			`{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":0}`,
+			`{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":1}`,
+		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			_, ok := parseDeltaLakeMetadata(map[string]string{"metadata": test.metadata})
-			require.Equal(t, test.want, ok)
+		t.Run(tc.format, func(t *testing.T) {
+			first := Fragment{FilePath: "data", EndRow: 10, Properties: map[string]string{
+				tc.property: tc.old, "fingerprint": "v1:" + strings.Repeat("a", 64),
+			}}
+			next := first
+			next.Properties = maps.Clone(first.Properties)
+			next.Properties[tc.property] = tc.next
+			groups := []manifestColumnGroup{
+				{Format: tc.format, Columns: []string{"id"}, Fragments: []Fragment{first}},
+				{Format: tc.format, Columns: []string{"value"}, Fragments: []Fragment{next}},
+			}
+
+			// Snapshot-only changes preserve the range and its existing column binding.
+			require.Len(t, manifestColumnGroupsToFragments(groups), 1)
+			columns, err := columnsToAppend(groups, []string{"id", "score"}, []Fragment{next}, tc.format)
+			require.NoError(t, err)
+			require.Equal(t, []string{"score"}, columns)
+			require.Equal(t, tc.old, first.Properties[tc.property])
+			require.Equal(t, tc.next, next.Properties[tc.property])
+
+			// A different deletion set can leave the live count unchanged.
+			next.Properties["fingerprint"] = "v1:" + strings.Repeat("b", 64)
+			require.Len(t, manifestColumnGroupsToFragments(groups), 2)
+			_, err = columnsToAppend(groups, []string{"id"}, []Fragment{next}, tc.format)
+			require.ErrorContains(t, err, "different fragments")
+
+			delete(first.Properties, "fingerprint")
+			_, err = columnsToAppend(groups, []string{"id"}, []Fragment{next}, tc.format)
+			require.ErrorContains(t, err, "different fragments")
 		})
 	}
 }
@@ -83,7 +93,7 @@ func TestDeltaLakeManifestRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fragments, 1)
 	require.Equal(t, original.Properties, fragments[0].Properties)
-	require.Equal(t, FragmentIdentity(original), FragmentIdentity(fragments[0]))
+	require.Equal(t, FragmentIdentity(original, externalspec.FormatDeltaLakeTable), FragmentIdentity(fragments[0], externalspec.FormatDeltaLakeTable))
 	base, version, err := UnmarshalManifestPath(manifest)
 	require.NoError(t, err)
 	// Read the same manifest as a worker's explore-manifest input, with a row
@@ -93,7 +103,7 @@ func TestDeltaLakeManifestRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fragments, 1)
 	require.Equal(t, int64(10), fragments[0].RowCount)
-	require.Equal(t, FragmentIdentity(original), FragmentIdentity(fragments[0]))
+	require.Equal(t, FragmentIdentity(original, externalspec.FormatDeltaLakeTable), FragmentIdentity(fragments[0], externalspec.FormatDeltaLakeTable))
 }
 
 func TestDeltaLakeSnapshotProperty(t *testing.T) {

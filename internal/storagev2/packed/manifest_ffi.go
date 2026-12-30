@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -194,55 +195,44 @@ func fragmentIdentityWithProperties(base string, properties map[string]string) s
 	return fmt.Sprintf("%s:%x", base, digest)
 }
 
-// deltaLakeMetadata identifies the snapshot descriptor emitted by milvus-storage.
-// Keep the original properties for hashing so future descriptor fields participate
-// in identity without needing to be interpreted here.
-type deltaLakeMetadata struct {
-	Version         int    `json:"version"`
-	TableURI        string `json:"table_uri"`
-	SnapshotVersion *int64 `json:"snapshot_version"`
-}
-
-func parseDeltaLakeMetadata(properties map[string]string) (deltaLakeMetadata, bool) {
-	var metadata deltaLakeMetadata
-	if err := json.Unmarshal([]byte(properties["metadata"]), &metadata); err != nil {
-		return metadata, false
+// FragmentIdentity identifies a file range and the format-specific metadata
+// that determines its visible rows. Milvus-table deltalogs are patched separately.
+func FragmentIdentity(f Fragment, format string) string {
+	if format == externalspec.FormatLanceTable || format == externalspec.FormatDeltaLakeTable {
+		// Quote the exact file path so embedded separators cannot shift the range or fingerprint.
+		return fmt.Sprintf("%q:%d:%d:%s", f.FilePath, f.StartRow, f.EndRow, f.Properties["fingerprint"])
 	}
-	return metadata, metadata.Version == 1 && metadata.TableURI != "" &&
-		metadata.SnapshotVersion != nil && *metadata.SnapshotVersion >= 0
-}
-
-// FragmentIdentity uses immutable file ranges for ordinary external files.
-// Source manifests are matched by revision rather than JSON spelling.
-// Delta and Paimon also include the descriptor because a deletion vector can change
-// the rows in an unchanged physical file. Deltalogs remain outside this identity:
-// milvus-table refreshes them in-place.
-func FragmentIdentity(f Fragment) string {
 	base := fmt.Sprintf("%s:%d:%d", ManifestPathKey(f.FilePath), f.StartRow, f.EndRow)
-	if _, ok := parseDeltaLakeMetadata(f.Properties); ok {
-		return "deltalake|" + fragmentIdentityWithProperties(base, f.Properties)
+	switch format {
+	case externalspec.FormatIcebergTable:
+		// Position deletes can shift logical rows without changing the range.
+		if deletes, ok := f.Properties["metadata"]; ok {
+			return fmt.Sprintf("%s:%x", base, sha256.Sum256([]byte(deletes)))
+		}
+	case externalspec.FormatPaimonTable:
+		raw, metadata, err := parsePaimonRoutingMetadata(f.Properties)
+		if err != nil {
+			return base
+		}
+		if identity, ok := paimonDirectFileIdentity(f, base, raw, metadata); ok {
+			return identity
+		}
+		return fragmentIdentityWithProperties(base, f.Properties)
 	}
-	raw, metadata, err := parsePaimonRoutingMetadata(f.Properties)
-	if err != nil {
-		return base
-	}
-	if identity, ok := paimonDirectFileIdentity(f, base, raw, metadata); ok {
-		return identity
-	}
-	return fragmentIdentityWithProperties(base, f.Properties)
+	return base
 }
 
-func sameFragmentSet(a, b []Fragment) bool {
+func sameFragmentSet(a, b []Fragment, format string) bool {
 	if len(a) != len(b) {
 		return false
 	}
 
 	seen := make(map[string]int, len(a))
 	for _, fragment := range a {
-		seen[FragmentIdentity(fragment)]++
+		seen[FragmentIdentity(fragment, format)]++
 	}
 	for _, fragment := range b {
-		identity := FragmentIdentity(fragment)
+		identity := FragmentIdentity(fragment, format)
 		if seen[identity] == 0 {
 			return false
 		}
@@ -257,7 +247,7 @@ func manifestColumnGroupsToFragments(groups []manifestColumnGroup) []Fragment {
 
 	for _, group := range groups {
 		for _, fragment := range group.Fragments {
-			identity := FragmentIdentity(fragment)
+			identity := FragmentIdentity(fragment, group.Format)
 			if _, ok := seen[identity]; ok {
 				continue
 			}
@@ -270,7 +260,7 @@ func manifestColumnGroupsToFragments(groups []manifestColumnGroup) []Fragment {
 	return fragments
 }
 
-func columnsToAppend(existing []manifestColumnGroup, requested []string, fragments []Fragment) ([]string, error) {
+func columnsToAppend(existing []manifestColumnGroup, requested []string, fragments []Fragment, format string) ([]string, error) {
 	existingFragments := make(map[string][][]Fragment)
 	for _, group := range existing {
 		for _, column := range group.Columns {
@@ -283,7 +273,7 @@ func columnsToAppend(existing []manifestColumnGroup, requested []string, fragmen
 	for _, column := range requested {
 		if existingSets, ok := existingFragments[column]; ok {
 			for _, existingSet := range existingSets {
-				if !sameFragmentSet(existingSet, fragments) {
+				if !sameFragmentSet(existingSet, fragments, format) {
 					return nil, merr.WrapErrServiceInternalMsg("column %s already exists with different fragments", column)
 				}
 			}
@@ -1357,11 +1347,12 @@ func AppendSegmentManifestColumns(
 
 func PatchExternalSegmentManifest(ctx context.Context, oldManifestPath, format string, columns []string,
 	fragments []Fragment, structBindings map[string]string, storageConfig *indexpb.StorageConfig,
+	fileProperties ...ColumnGroupEntry,
 ) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	updates := &ManifestUpdates{}
+	updates := &ManifestUpdates{FileProperties: fileProperties}
 	if len(structBindings) > 0 {
 		updates.Stats = []StatEntry{{Key: ExternalStructBindingsStatKey, Metadata: structBindings}}
 	}
@@ -1391,7 +1382,7 @@ func missingColumnGroups(oldManifestPath, format string, columns []string, fragm
 		return nil, merr.Wrap(err, "failed to read manifest column groups")
 	}
 
-	columns, err = columnsToAppend(existingGroups, columns, fragments)
+	columns, err = columnsToAppend(existingGroups, columns, fragments, format)
 	if err != nil {
 		return nil, err
 	}

@@ -848,3 +848,44 @@ func TestSubmitManifestSnapshotMeta(t *testing.T) {
 	require.Equal(t, result.TextIndexStats, files.TextIndexStats)
 	require.Equal(t, result.JSONKeyStats, files.JSONKeyStats)
 }
+
+func TestManifestFilePropertiesOnly(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(1)
+	defer io.Close()
+	base := path.Join(cfg.RootPath, "properties")
+	group := ColumnGroupEntry{Columns: []string{"100"}, Format: "lance-table", Files: []ColumnGroupFileEntry{{Path: "s3://bucket/data/file", EndIndex: 4, Properties: map[string]string{"old": "remove"}}}}
+	index := ManifestIndexInfo{ColumnName: "100", IndexName: "index", IndexType: "FLAT", Path: "artifact", FieldID: 100, IndexID: 1, BuildID: 2}
+	first, err := CommitManifestUpdates(MarshalManifestPath(base, 0), cfg, &ManifestUpdates{ColumnGroups: []ColumnGroupEntry{group}, Indexes: []ManifestIndexInfo{index}, Stats: []StatEntry{{Key: "binding", Metadata: map[string]string{"field": "name"}}}})
+	require.NoError(t, err)
+	stored, err := ReadManifestColumnGroups(first, cfg)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	group = stored[0]
+	group.Files[0].Properties = map[string]string{"new": "one"}
+	updates := &ManifestUpdates{FileProperties: []ColumnGroupEntry{group}}
+	require.False(t, updates.isEmpty())
+	second, err := CommitManifestUpdates(first, cfg, updates)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	group.Files[0].Properties = map[string]string{"new": "two"}
+	third, err := CommitManifestUpdatesWithResultAsync(context.Background(), io, second, cfg, updates)
+	require.NoError(t, err)
+	require.NotEqual(t, second, third.ManifestPath)
+	require.Nil(t, third.HasIndexes, "property updates leave the index marker unchanged")
+	for revision, want := range map[string]map[string]string{first: {"old": "remove"}, second: {"new": "one"}, third.ManifestPath: {"new": "two"}} {
+		groups, err := ReadManifestColumnGroups(revision, cfg)
+		require.NoError(t, err)
+		require.Equal(t, want, groups[0].Files[0].Properties)
+		indexes, err := GetManifestIndexInfos(revision, cfg)
+		require.NoError(t, err)
+		require.Len(t, indexes, 1)
+		require.EqualValues(t, 2, indexes[0].BuildID)
+		stats, err := GetManifestStats(revision, cfg)
+		require.NoError(t, err)
+		require.Equal(t, "name", stats["binding"].Metadata["field"])
+	}
+	group.Files[0].EndIndex++
+	_, err = CommitManifestUpdates(third.ManifestPath, cfg, updates)
+	require.Error(t, err)
+}

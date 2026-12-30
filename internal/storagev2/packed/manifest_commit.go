@@ -67,6 +67,8 @@ type ManifestUpdates struct {
 	// descriptors instead of the writer-owned C payload. Staged before
 	// DeltaLogs / Stats, matching the NewFiles ordering.
 	ColumnGroups []ColumnGroupEntry
+	// FileProperties replaces complete file property maps without changing the group layout.
+	FileProperties []ColumnGroupEntry
 	// DeltaLogs is the list of delta-log entries to register.
 	DeltaLogs []DeltaLogEntry
 	// Stats is the list of stat entries (bloom filter, bm25, etc.) to
@@ -97,14 +99,14 @@ type ManifestUpdates struct {
 // commit with zero staged ops and the loon side would return
 // "Cannot commit: no updates recorded").
 func (u *ManifestUpdates) isEmpty() bool {
-	if u == nil {
-		return true
-	}
-	if u.NewFiles != nil {
-		return false
-	}
-	return len(u.ColumnGroups) == 0 && len(u.DeltaLogs) == 0 && len(u.Stats) == 0 &&
-		len(u.Indexes) == 0 && len(u.DropIndexes) == 0 && len(u.DropColumns) == 0
+	return u == nil || u.emptyWithDrops(len(u.DropIndexes))
+}
+
+// After filtering absent indexes, only the remaining drops count as work.
+func (u *ManifestUpdates) emptyWithDrops(dropCount int) bool {
+	return u.NewFiles == nil && len(u.ColumnGroups) == 0 && len(u.FileProperties) == 0 &&
+		len(u.DeltaLogs) == 0 && len(u.Stats) == 0 && len(u.Indexes) == 0 &&
+		dropCount == 0 && len(u.DropColumns) == 0
 }
 
 // CommitManifestUpdates opens a loon transaction at the revision named by
@@ -134,9 +136,7 @@ func CommitManifestUpdates(baseManifestPath string,
 	if err != nil {
 		return "", err
 	}
-	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
-		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(dropIndexIDs) == 0 &&
-		len(updates.DropColumns) == 0 {
+	if updates.emptyWithDrops(len(dropIndexIDs)) {
 		return baseManifestPath, nil
 	}
 
@@ -195,7 +195,10 @@ func applyManifestUpdates(handle C.LoonTransactionHandle, updates *ManifestUpdat
 		}
 	}
 
-	if err := addColumnGroupEntries(handle, updates.ColumnGroups); err != nil {
+	if err := stageColumnGroupEntries(handle, updates.FileProperties, true); err != nil {
+		return err
+	}
+	if err := stageColumnGroupEntries(handle, updates.ColumnGroups, false); err != nil {
 		return err
 	}
 

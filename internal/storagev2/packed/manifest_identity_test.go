@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 )
 
 func TestPaimonIdentityPreservesOpaqueDescriptor(t *testing.T) {
@@ -31,16 +33,16 @@ func TestPaimonIdentityPreservesOpaqueDescriptor(t *testing.T) {
 		"file_size": "123",
 	}}
 	original := maps.Clone(first.Properties)
-	identity := FragmentIdentity(first)
+	identity := FragmentIdentity(first, externalspec.FormatPaimonTable)
 	require.Equal(t, original, first.Properties, "identity calculation must not mutate the shared descriptor")
 
 	reordered := first
 	reordered.Properties = maps.Clone(first.Properties)
 	reordered.Properties["metadata"] = `{"future":{"id":9007199254740992},"snapshot_id":2,"read_path":"direct-file","version":1}`
-	require.Equal(t, identity, FragmentIdentity(reordered))
+	require.Equal(t, identity, FragmentIdentity(reordered, externalspec.FormatPaimonTable))
 
 	changed := first
 	changed.Properties = maps.Clone(first.Properties)
 	changed.Properties["metadata"] = `{"version":1,"read_path":"direct-file","snapshot_id":2,"future":{"id":9007199254740993}}`
-	require.NotEqual(t, identity, FragmentIdentity(changed), "unknown integer fields must not lose precision")
+	require.NotEqual(t, identity, FragmentIdentity(changed, externalspec.FormatPaimonTable), "unknown integer fields must not lose precision")
 }

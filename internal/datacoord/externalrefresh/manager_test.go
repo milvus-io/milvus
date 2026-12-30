@@ -1610,6 +1610,25 @@ func TestExternalCollectionRefreshManager_ApplyFinishedJobSegmentsWithoutBaselin
 	assert.Equal(t, Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool(), mt.Segments.GetSegment(10).GetIsInvisible())
 }
 
+func TestApplyRejectsKeptSegmentAfterFormatChange(t *testing.T) {
+	refreshMeta := createTestRefreshMeta(t)
+	addManagerOwnershipTask(t, refreshMeta, &datapb.ExternalCollectionRefreshTask{
+		TaskId: 1001, JobId: 1, CollectionId: 100,
+		State: indexpb.JobState_JobStateFinished, ResultReady: true, KeptSegments: []int64{1},
+	}, 1)
+	publishManagerTestTasks(t, refreshMeta, 1, 100, 1001)
+
+	store := newTestCollections(100)
+	mt := &meta.Meta{MetaStore: store, Segments: meta.NewSegmentsInfo(store), Catalog: &StubCatalog{}}
+	mt.GetCollection(100).Schema = &schemapb.CollectionSchema{ExternalSpec: `{"format":"paimon-table"}`}
+	mt.Segments.SetSegment(1, meta.NewSegmentInfo(newTestExternalRefreshSegment(1, 100, 4)))
+	mgr := &Manager{mt: mt, refreshMeta: refreshMeta}
+	err := mgr.applyFinishedJobSegments(t.Context(), &datapb.ExternalCollectionRefreshJob{
+		JobId: 1, CollectionId: 100, ExternalSpec: `{"format":"parquet"}`,
+	})
+	require.ErrorContains(t, err, "external table source or format changed")
+}
+
 // Applying a refresh must not enqueue index builds by itself: a refresh that
 // rebinds the collection publishes its new source/spec only afterwards, and a
 // build dispatched before that reads the previous source and fails terminally.

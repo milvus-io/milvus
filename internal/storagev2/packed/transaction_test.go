@@ -30,6 +30,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -766,7 +767,7 @@ func TestCreateMilvusTableManifestFromSegmentManifests_PreservesSourceFragmentId
 	assert.Equal(t, sourceRowCount, fragments[0].EndRow)
 	assert.Equal(t, sourceRowCount, fragments[0].RowCount)
 	assert.Empty(t, fragments[0].Properties)
-	assert.Equal(t, FragmentIdentity(sourceFragment), FragmentIdentity(fragments[0]))
+	assert.Equal(t, FragmentIdentity(sourceFragment, externalspec.FormatMilvusTable), FragmentIdentity(fragments[0], externalspec.FormatMilvusTable))
 }
 
 func TestCreateMilvusTableManifestFromSegmentManifests_RejectsMissingSourceRowCount(t *testing.T) {

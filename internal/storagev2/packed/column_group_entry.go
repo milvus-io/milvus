@@ -138,21 +138,18 @@ func columnGroupFileProperties(file *C.LoonColumnGroupFile) (map[string]string, 
 	return properties, nil
 }
 
-// addColumnGroupEntries stages each serialized column group onto a loon
-// transaction via loon_transaction_add_column_group — the same FFI the native
-// *ColumnGroups.applyTo uses for the add-new-column-group case, but driven from
-// serializable descriptors instead of writer-owned C memory. All C allocations
-// made to build the temporary LoonColumnGroup structs are freed before return.
-func addColumnGroupEntries(handle C.LoonTransactionHandle, entries []ColumnGroupEntry) error {
+// stageColumnGroupEntries stages additions or file property updates from
+// serializable descriptors, freeing temporary C allocations after each group.
+func stageColumnGroupEntries(handle C.LoonTransactionHandle, entries []ColumnGroupEntry, propertiesOnly bool) error {
 	for idx := range entries {
-		if err := addOneColumnGroupEntry(handle, entries[idx]); err != nil {
+		if err := stageColumnGroup(handle, entries[idx], propertiesOnly); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func addOneColumnGroupEntry(handle C.LoonTransactionHandle, entry ColumnGroupEntry) error {
+func stageColumnGroup(handle C.LoonTransactionHandle, entry ColumnGroupEntry, propertiesOnly bool) error {
 	var frees []unsafe.Pointer
 	freeAll := func() {
 		for _, p := range frees {
@@ -214,6 +211,12 @@ func addOneColumnGroupEntry(handle C.LoonTransactionHandle, entry ColumnGroupEnt
 	}
 	cg.num_of_files = C.uint32_t(len(entry.Files))
 
+	if propertiesOnly {
+		if err := HandleLoonFFIResult(C.loon_transaction_update_file_properties(handle, &cg)); err != nil {
+			return merr.WrapErrStorage(err, "commit manifest update_file_properties")
+		}
+		return nil
+	}
 	if err := HandleLoonFFIResult(C.loon_transaction_add_column_group(handle, &cg)); err != nil {
 		return merr.WrapErrStorage(err, "commit manifest add_column_group")
 	}

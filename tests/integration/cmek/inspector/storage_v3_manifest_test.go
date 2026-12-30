@@ -174,6 +174,7 @@ func TestManifestV3RejectsUnknownData(t *testing.T) {
 		// Avro accepts these names alongside the canonical lower-case fields.
 		{"Manifest", "Stats", `"string"`, "uninspected"},
 		{"ColumnGroup", "Format", `"string"`, "uninspected"},
+		{"ColumnGroup", "Footer_Bundles", `{"type":"array","items":"string"}`, []string{}},
 		{"File", "Path", `"string"`, "other.parquet"},
 		{"Manifest", "future_field", `"string"`, "future value"},
 		{"File", "inline_value", `"string"`, "sensitive"},
@@ -274,6 +275,28 @@ func TestManifestV3RejectsLOBObjects(t *testing.T) {
 	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
 	require.ErrorContains(t, err, "unexpected LOB objects in non-TEXT manifest")
 	require.Nil(t, objects, "LOB data must not be silently omitted from the inventory")
+}
+
+func TestManifestV3FooterBundles(t *testing.T) {
+	const anchor = `"name":"ColumnGroup","fields":[`
+	const bundles = `{"name":"footer_bundles","type":{"type":"array","items":{"type":"record","name":"FooterBundleInfo","fields":[{"name":"path","type":"string"}]}}},`
+	schema := strings.Replace(manifestV3TestSchema, anchor, anchor+bundles, 1)
+	record := manifestV3Fixture()
+	want, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.NoError(t, err)
+
+	groups := record["column_groups"].([]any)
+	for _, group := range groups {
+		group.(map[string]any)["footer_bundles"] = []any{}
+	}
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.NoError(t, err)
+	require.Equal(t, want, objects)
+
+	groups[1].(map[string]any)["footer_bundles"] = []any{map[string]any{"path": "bundle.bin"}}
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected footer bundles")
+	require.Nil(t, objects)
 }
 
 func TestManifestV3AcceptsSummaryAndEmptyVOEGroup(t *testing.T) {

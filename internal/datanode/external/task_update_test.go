@@ -731,7 +731,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_SameFragmentsM
 	defer manifestColumns.UnPatch()
 
 	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig, properties ...packed.ColumnGroupEntry) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -886,7 +886,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_PatchedSegment
 	defer manifestColumns.UnPatch()
 
 	mockAppend := mockey.Mock(packed.PatchExternalSegmentManifest).
-		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig) (string, error) {
+		To(func(ctx context.Context, oldManifestPath string, format string, columns []string, fragments []packed.Fragment, bindings map[string]string, storageConfig *indexpb.StorageConfig, properties ...packed.ColumnGroupEntry) (string, error) {
 			s.Equal(`{"base_path":"seg10","ver":1}`, oldManifestPath)
 			s.Equal([]string{"score"}, columns)
 			return `{"base_path":"seg10","ver":2}`, nil
@@ -3142,6 +3142,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestParseExternalSpec_ExtfsBooleanV
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestFragmentKey() {
+	format := externalspec.FormatParquet
+	fragmentKey := func(f packed.Fragment) string { return packed.FragmentIdentity(f, format) }
 	f1 := packed.Fragment{FilePath: "/data/file1.parquet", StartRow: 0, EndRow: 1000}
 	f2 := packed.Fragment{FilePath: "/data/file1.parquet", StartRow: 1000, EndRow: 2000}
 	f3 := packed.Fragment{FilePath: "/data/file2.parquet", StartRow: 0, EndRow: 1000}
@@ -3158,6 +3160,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestFragmentKey() {
 
 	// Paimon snapshot-specific properties are part of the data view identity.
 	// Their map insertion order is not.
+	format = externalspec.FormatPaimonTable
 	withSnapshot1 := packed.Fragment{
 		FilePath: "/data/file1.parquet", StartRow: 0, EndRow: 1000,
 		Properties: map[string]string{"metadata": `{"version":1,"read_path":"data-split","snapshot_id":1}`, "file_size": "10"},
@@ -3175,6 +3178,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestFragmentKey() {
 
 	// L0 deltalogs are not part of the L1 data identity. They are handled by a
 	// manifest-only refresh so the target segment ID can be reused.
+	format = externalspec.FormatMilvusTable
 	f5 := packed.Fragment{
 		FilePath: "/data/file1.parquet",
 		StartRow: 0,
@@ -4569,18 +4573,24 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_DeltaSnapshotC
 	task := s.newTask(ctx, req)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatDeltaLakeTable}
 	current := packed.SegmentFragments{1: []packed.Fragment{old}}
-	_, err := task.organizeSegments(ctx, current, []packed.Fragment{old})
-	s.NoError(err)
-	s.Equal([]int64{1}, task.GetKeptSegmentIDs())
+	// Legacy descriptors without fingerprints must rebuild even when the
+	// snapshot and path have not changed.
 	next := old
 	next.Properties = map[string]string{"metadata": `{"version":1,"table_uri":"s3://bucket/table/","snapshot_version":1}`, "file_size": "123"}
+	expected := old
 	rebuilt := false
 	patch := mockey.Mock(mockey.GetMethod(task, "balanceFragmentsToSegments")).To(func(ctx context.Context, fragments []packed.Fragment) ([]*datapb.SegmentInfo, error) {
 		rebuilt = true
-		s.Equal([]packed.Fragment{next}, fragments)
+		s.Equal([]packed.Fragment{expected}, fragments)
 		return []*datapb.SegmentInfo{{ID: 2, CollectionID: s.collectionID, NumOfRows: 10}}, nil
 	}).Build()
 	defer patch.UnPatch()
+	_, err := task.organizeSegments(ctx, current, []packed.Fragment{old})
+	s.NoError(err)
+	s.True(rebuilt)
+	s.Empty(task.GetKeptSegmentIDs())
+	expected = next
+	rebuilt = false
 	result, err := task.organizeSegments(ctx, current, []packed.Fragment{next})
 	s.NoError(err)
 	s.True(rebuilt)

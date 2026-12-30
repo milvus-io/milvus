@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -946,6 +947,18 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 		return
 	}
 	partitionID := collInfo.Partitions[0]
+
+	if len(currentSegments) > 0 {
+		var spec *externalspec.ExternalSpec
+		spec, err = externalspec.ParseExternalSpec(t.GetExternalSpec())
+		if err != nil {
+			return
+		}
+		if requiresTableRebuild(collInfo.Schema, t.GetExternalSource(), spec.Format) {
+			// Ownership stays on the task so apply removes the old segments.
+			currentSegments = nil
+		}
+	}
 
 	req := &datapb.RefreshExternalCollectionTaskRequest{
 		ClusterID:              paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
