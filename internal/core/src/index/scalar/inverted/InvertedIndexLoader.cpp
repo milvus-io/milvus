@@ -560,6 +560,24 @@ DispatchInvertedType(DataType type, F&& make) {
     }
 }
 
+// Legacy JSON scalar indexes recorded only field NULLs, but every comparable
+// scalar, including an empty keyword, has a posting.
+void
+RestoreJsonScalarValidity(InvertedLoadState& state) {
+    TargetBitmap comparable(state.engine->count());
+    // Accept every binary term without interpreting its type or encoding.
+    state.engine->regex_match_query(
+        nullptr,
+        [](void*, const uint8_t*, uintptr_t) { return true; },
+        &comparable);
+    if (!state.validity.all_valid) {
+        state.validity.valid_bitmap &= comparable;
+    } else if (!comparable.all()) {
+        state.validity.all_valid = false;
+        state.validity.valid_bitmap = std::move(comparable);
+    }
+}
+
 template <typename T>
 std::unique_ptr<InvertedIndexStorage<T>>
 MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
@@ -567,6 +585,10 @@ MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
                "inverted load state requires an engine");
+    if (state.params.field_type == DataType::JSON &&
+        !IsJsonArrayProjection(opts.params)) {
+        RestoreJsonScalarValidity(state);
+    }
     const auto engine_path_bytes = state.directory->PathHeapBytes();
     auto storage = std::make_unique<InvertedIndexStorage<T>>(
         state.mmap ? std::move(state.directory) : nullptr,

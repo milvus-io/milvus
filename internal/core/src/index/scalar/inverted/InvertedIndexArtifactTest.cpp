@@ -272,27 +272,32 @@ TEST(InvertedIndexArtifactTest,
     struct LegacyShape {
         bool packed;
         bool has_non_exist_sidecar;
+        bool simulate_legacy_validity = true;
     };
     for (const auto shape :
          {LegacyShape{false, true},
           LegacyShape{false, false},
-          LegacyShape{true, true}}) {
+          LegacyShape{true, true},
+          LegacyShape{true, true, false}}) {
         SCOPED_TRACE(::testing::Message()
                      << "packed=" << shape.packed
                      << " has_non_exist_sidecar="
-                     << shape.has_non_exist_sidecar);
+                     << shape.has_non_exist_sidecar
+                     << " simulate_legacy_validity="
+                     << shape.simulate_legacy_validity);
         auto persisted = shape.packed ? SerializeV3(*artifact)
                                       : SerializeV1V2(*artifact);
         ASSERT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
 
-        auto& null_offsets = persisted.entries.at(INDEX_NULL_OFFSET);
-        const size_t field_null = 6;
-        null_offsets.resize(sizeof(field_null));
-        std::memcpy(null_offsets.data(), &field_null, sizeof(field_null));
-
         if (!shape.has_non_exist_sidecar) {
+            // Without field NULLs, early writers emitted neither sidecar.
+            persisted.entries.erase(INDEX_NULL_OFFSET);
             persisted.entries.erase(INDEX_NON_EXIST_OFFSET_FILE_NAME);
-            persisted.metadata.erase("has_non_exist");
+        } else if (shape.simulate_legacy_validity) {
+            auto& null_offsets = persisted.entries.at(INDEX_NULL_OFFSET);
+            const size_t field_null = 6;
+            null_offsets.resize(sizeof(field_null));
+            std::memcpy(null_offsets.data(), &field_null, sizeof(field_null));
         }
 
         auto reader = shape.packed
@@ -321,6 +326,10 @@ TEST(InvertedIndexArtifactTest,
                            {0, 2, 9});
                 const double excluded[] = {1.0, 3.0};
                 ExpectHits(predicates->NotIn(2, excluded), kRows, {1, 2});
+                auto negated = predicates->Range(1.0, CompareOp::GreaterThan);
+                negated.flip();
+                negated &= nulls->IsNotNull();
+                ExpectHits(negated, kRows, {0});
             };
 
         const auto* json =
