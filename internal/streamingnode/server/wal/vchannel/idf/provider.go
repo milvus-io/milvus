@@ -24,9 +24,9 @@ var (
 	_ queryresource.QueryRuntimeModuleBuilder = (*Provider)(nil)
 	_ queryresource.QueryRuntimeModuleBuilder = (*FutureProvider)(nil)
 
-	getGlobalSealedStatsLoadLimiter = sync.OnceValue(func() *syncutil.Semaphore {
+	getGlobalSealedStatsLoadLimiter = sync.OnceValue(func() *sealedStatsLoadLimiter {
 		params := paramtable.Get()
-		limiter := syncutil.NewSemaphore(1)
+		limiter := newSealedStatsLoadLimiter(1)
 		var resizeMu sync.Mutex
 		resize := func(_ *config.Event) {
 			resizeMu.Lock()
@@ -55,7 +55,7 @@ func sealedStatsLoadConcurrency(cpu int, ratio float64) int {
 type Provider struct {
 	client                 datapb.DataCoordClient
 	chunkManager           storage.ChunkManager
-	sealedStatsLoadLimiter *syncutil.Semaphore
+	sealedStatsLoadLimiter *sealedStatsLoadLimiter
 }
 
 type ProviderOption func(*Provider)
@@ -80,7 +80,7 @@ func NewProvider(client datapb.DataCoordClient, opts ...ProviderOption) *Provide
 type FutureProvider struct {
 	client                 *syncutil.Future[types.MixCoordClient]
 	chunkManager           storage.ChunkManager
-	sealedStatsLoadLimiter *syncutil.Semaphore
+	sealedStatsLoadLimiter *sealedStatsLoadLimiter
 }
 
 func NewFutureProvider(client *syncutil.Future[types.MixCoordClient], opts ...ProviderOption) *FutureProvider {

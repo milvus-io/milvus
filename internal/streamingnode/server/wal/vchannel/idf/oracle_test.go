@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -314,7 +315,8 @@ func TestLazyOracleWaitsForCompactedGrowingFinalCommit(t *testing.T) {
 	resources := []*datapb.StreamingNodeBM25Resource{resource(30, 2)}
 	mockViewResources(t, r, &version, &resources)
 	_, _, err = r.BuildIDF(ctx, version, 102, nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.NotErrorIs(t, err, errNoWarmCapacity)
 	require.Nil(t, r.currentStats)
 	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
 		SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11},

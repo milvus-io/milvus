@@ -31,6 +31,10 @@ func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptim
 	return f
 }
 
+func (f *coordinator) prewarm(ctx context.Context, req *viewpb.PrewarmOnViewRequest) error {
+	return f.provider.Prewarm(ctx, req)
+}
+
 func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {
 	return CountRows(ctx, f.provider, req)
 }

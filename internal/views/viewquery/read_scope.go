@@ -21,6 +21,8 @@ type ReadScope struct {
 
 type SegmentHandleProvider interface {
 	OpenScope(context.Context, ReadScope) (*OpenedReadScope, error)
+	// Prewarm borrows an exact serving View without opening an MVCC read.
+	Prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error
 }
 
 // OpenedReadScope holds the topology lease through local planning and pinning.

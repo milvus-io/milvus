@@ -396,6 +396,12 @@ class ProxyChunkColumn : public RawColumnBase {
         return group_->NumFieldsInGroup() > 1;
     }
 
+    // Borrowed identity, valid while the read state retains this proxy.
+    const ChunkedColumnGroup*
+    GroupIdentity() const {
+        return group_.get();
+    }
+
     void
     ManualEvictCache() const override {
         if (group_->NumFieldsInGroup() == 1) {

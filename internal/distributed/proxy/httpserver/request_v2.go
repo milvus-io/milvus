@@ -97,7 +97,8 @@ func (req *CollectionNameReq) GetPartitionNames() []string {
 
 type LoadCollectionReq struct {
 	CollectionNameReq
-	Priority string `json:"priority"`
+	Priority   string `json:"priority"`
+	WarmupHint *bool  `json:"warmupHint"`
 }
 
 type CollectionReqWithProperties struct {

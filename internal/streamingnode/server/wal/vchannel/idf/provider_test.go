@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -173,31 +174,36 @@ func TestSealedStatsLoadLimiterHotReload(t *testing.T) {
 	limiter := NewProvider(nil).sealedStatsLoadLimiter
 	t.Cleanup(func() {
 		for limiter.Current() > 0 {
-			limiter.Release()
+			limiter.release(nil)
 		}
 		require.NoError(t, params.Reset(key))
 	})
 
+	tryAcquire := func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		return limiter.acquire(ctx, nil) == nil
+	}
 	cpu := hardware.GetCPUNum()
 	require.NoError(t, params.Save(key, "1"))
 	require.Equal(t, cpu, limiter.Cap())
 	for range cpu {
-		require.NoError(t, limiter.Acquire(context.Background()))
+		require.NoError(t, limiter.acquire(context.Background(), nil))
 	}
-	require.False(t, limiter.TryAcquire())
+	require.False(t, tryAcquire())
 
 	require.NoError(t, params.Save(key, "2"))
 	require.Equal(t, cpu*2, limiter.Cap())
-	require.True(t, limiter.TryAcquire())
+	require.True(t, tryAcquire())
 
 	require.NoError(t, params.Save(key, "1"))
 	require.Equal(t, cpu, limiter.Cap())
 	require.Equal(t, cpu+1, limiter.Current())
-	require.False(t, limiter.TryAcquire())
-	limiter.Release()
-	require.False(t, limiter.TryAcquire())
-	limiter.Release()
-	require.True(t, limiter.TryAcquire())
+	require.False(t, tryAcquire())
+	limiter.release(nil)
+	require.False(t, tryAcquire())
+	limiter.release(nil)
+	require.True(t, tryAcquire())
 	require.Same(t, limiter, NewFutureProvider(nil).sealedStatsLoadLimiter)
 }
 

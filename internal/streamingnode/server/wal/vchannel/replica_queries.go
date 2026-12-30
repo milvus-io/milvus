@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -242,6 +243,15 @@ func (q *ReplicaQueries) Close() {
 		ch.resources.Close()
 	}
 	q.dispatch.Close()
+}
+
+// The serving View lease pins this replica's resources through the call.
+func (q *ReplicaQueries) Prewarm(ctx context.Context, key qviews.QueryViewKey) error {
+	ch, ok := q.active.Get(key.ShardID.VChannel)
+	if !ok {
+		return viewerror.NewViewInvalidated("query view %s is unavailable", key.String())
+	}
+	return ch.resources.Prewarm(ctx, key)
 }
 
 func (q *ReplicaQueries) GetQueryReadRuntime(key qviews.QueryViewKey) (*queryresource.ReadRuntime, bool) {

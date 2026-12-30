@@ -813,3 +813,88 @@ TEST(Futures, ConsumeAndDestroyDuringNotification) {
     state.finish.signal();
     executor.join();
 }
+
+namespace {
+
+class PrewarmPoolDeathTest : public testing::Test {
+ protected:
+    template <typename TestBody>
+    void
+    RunInChild(int cpu_num, TestBody body) {
+        milvus::test::AssertCompletesInChild([&] {
+            milvus::InitCpuNum(cpu_num);
+            body();
+        });
+    }
+};
+
+}  // namespace
+
+TEST_F(PrewarmPoolDeathTest, DefaultSingleWorkerAndGauge) {
+    RunInChild(4, [] {
+        auto* pool = milvus::futures::getPrewarmCPUExecutor();
+        EXPECT_EQ(pool->numThreads(), 1);
+        EXPECT_EQ(executor_get_prewarm_thread_num(), 1);
+        EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 1);
+    });
+}
+
+TEST_F(PrewarmPoolDeathTest, ConfigurableBoundsAndParallelExecution) {
+    RunInChild(4, [] {
+        EXPECT_EQ(executor_set_prewarm_thread_num(3), 3);
+        auto* pool = milvus::futures::getPrewarmCPUExecutor();
+        EXPECT_EQ(pool->numThreads(), 3);
+        EXPECT_EQ(executor_get_prewarm_thread_num(), 3);
+        EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 3);
+
+        // Verify 3 tasks actually execute in parallel on the prewarm pool.
+        std::atomic<int> arrived{0};
+        std::promise<void> all_running, release;
+        auto gate = release.get_future().share();
+        std::vector<std::future<void>> tasks;
+        for (int i = 0; i < 3; ++i) {
+            auto task = std::make_shared<std::packaged_task<void()>>([&] {
+                if (arrived.fetch_add(1) + 1 == 3) {
+                    all_running.set_value();
+                }
+                gate.wait();
+            });
+            tasks.push_back(task->get_future());
+            pool->add([task] { (*task)(); });
+        }
+        EXPECT_EQ(all_running.get_future().wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        release.set_value();
+        for (auto& task : tasks) {
+            task.get();
+        }
+
+        // Upper-bound clamp to CPU_NUM (4).
+        EXPECT_EQ(executor_set_prewarm_thread_num(10), 4);
+        EXPECT_EQ(pool->numThreads(), 4);
+        EXPECT_EQ(executor_get_prewarm_thread_num(), 4);
+        EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 4);
+
+        // Lower-bound fallback for <= 0.
+        for (const int invalid : {0, -1, -16}) {
+            EXPECT_EQ(executor_set_prewarm_thread_num(invalid), 1);
+            EXPECT_EQ(pool->numThreads(), 1);
+            EXPECT_EQ(executor_get_prewarm_thread_num(), 1);
+            EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(),
+                      1);
+        }
+    });
+}
+
+TEST_F(PrewarmPoolDeathTest, ZeroCpuNumFallsBackToSingleWorker) {
+    RunInChild(0, [] {
+        auto* pool = milvus::futures::getPrewarmCPUExecutor();
+        for (const int requested : {4, 1, 0, -1}) {
+            EXPECT_EQ(executor_set_prewarm_thread_num(requested), 1);
+            EXPECT_EQ(pool->numThreads(), 1);
+            EXPECT_EQ(executor_get_prewarm_thread_num(), 1);
+            EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(),
+                      1);
+        }
+    });
+}

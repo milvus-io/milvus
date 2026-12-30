@@ -66,6 +66,10 @@ type retryScopeProvider struct {
 	before  func(physicalScan) error
 }
 
+func (retryScopeProvider) Prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error {
+	panic("unexpected prewarm")
+}
+
 func (p retryScopeProvider) OpenScope(_ context.Context, scope sharedviewquery.ReadScope) (*sharedviewquery.OpenedReadScope, error) {
 	handles := p.handles
 	if scope.Version.QueryVersion > 1 {

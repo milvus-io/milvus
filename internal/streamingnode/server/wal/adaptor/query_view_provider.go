@@ -42,6 +42,28 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 	return w.queryViewHandler, nil
 }
 
+func (w *walAdaptorImpl) queryWriterContext() context.Context {
+	if w.writerCtx != nil {
+		return w.writerCtx
+	}
+	return w.availableCtx
+}
+
+func (w *walAdaptorImpl) Prewarm(ctx context.Context, req *viewpb.PrewarmOnViewRequest) error {
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return viewerror.NewOnShutdownError("wal is on shutdown")
+	}
+	defer w.lifetime.Done()
+	h, err := w.queryViewTaskHandler(qviews.FromProtoShardID(req.GetShardId()))
+	if err != nil {
+		return err
+	}
+	_, err = whileWALAvailable(ctx, w.queryWriterContext(), func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, h.Prewarm(ctx, req)
+	})
+	return err
+}
+
 func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
@@ -51,10 +73,7 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 		w.lifetime.Done()
 		return nil, err
 	}
-	available := w.availableCtx
-	if w.writerCtx != nil {
-		available = w.writerCtx
-	}
+	available := w.queryWriterContext()
 	opened, err := whileWALAvailable(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
 		return h.OpenScope(ctx, scope)
 	})

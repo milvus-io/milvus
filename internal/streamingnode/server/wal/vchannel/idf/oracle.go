@@ -215,6 +215,8 @@ type idfDiff struct {
 }
 
 type materializationCall struct {
+	waiters                  int
+	warm                     *warmReadDemand
 	requiredStreamingVersion int64
 	target                   qviews.DataVersion
 	ctx                      context.Context
@@ -321,7 +323,7 @@ func newOracleRuntime(
 	if err != nil {
 		return nil, err
 	}
-	loaded, err := provider.loadSealedContributions(ctx, sealed, r.currentStats)
+	loaded, err := provider.loadSealedContributions(ctx, sealed, r.currentStats, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +460,7 @@ func (r *oracleRuntime) prepareDataVersion(ctx context.Context, target qviews.Da
 		r.growingStore.cleanup(target, nil)
 		r.mu.Unlock()
 		if call != nil && (!call.target.EQ(target) || call.requiredStreamingVersion < requiredStreamingVersion) {
+			// Keep the canceled read registered so View release can wait for it.
 			call.cancel()
 		}
 		return nil
@@ -474,22 +477,60 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) (retErr error) {
 	timer := bm25Materialized.Begin()
 	defer timer.EndError(&retErr)
 	for {
-		if err := ctx.Err(); err != nil {
+		if retry, err := r.awaitMaterialization(ctx); !retry {
 			return err
 		}
+	}
+}
 
+// awaitMaterialization starts the shared materialization of the current target,
+// or joins the running one, and waits for it. Queries retry when a newer
+// target cancels the load or a capacity change discards a partial warm.
+func (r *oracleRuntime) awaitMaterialization(ctx context.Context) (retry bool, err error) {
+	return r.awaitMaterializationAt(ctx, nil)
+}
+
+// A warm pins its target. Queries pass nil and may follow newer targets. Only
+// a warm-originated flight with no remaining waiters can be canceled by request
+// cancellation; an active query sharing that flight retains its own waiter.
+func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qviews.DataVersion) (retry bool, err error) {
+	var call *materializationCall
+	var waitTimer stage.Timer
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
-			return context.Canceled
+			return false, context.Canceled
+		}
+		if target != nil && !r.currentVersion.EQ(*target) {
+			r.mu.Unlock()
+			return true, context.Canceled
 		}
 		if r.currentStats != nil {
 			r.mu.Unlock()
-			return nil
+			return false, nil
 		}
-		call := r.materialization
+		call = r.materialization
+		if call != nil && call.ctx.Err() != nil {
+			// Do not join an abandoned warm and surface its cancellation to a
+			// new query. Drain it before starting another flight.
+			r.mu.Unlock()
+			select {
+			case <-call.done:
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
 		shared := call != nil
 		if call == nil {
+			if target != nil && r.provider.sealedStatsLoadLimiter.Cap() == 1 {
+				r.mu.Unlock()
+				return false, nil
+			}
 			materializationCtx, cancel := context.WithCancel(r.ctx)
 			call = &materializationCall{
 				target:                   r.currentVersion,
@@ -498,36 +539,61 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) (retErr error) {
 				cancel:                   cancel,
 				done:                     make(chan struct{}),
 			}
+			if target != nil {
+				call.warm = &warmReadDemand{}
+			}
 			r.materialization = call
 			go func() {
 				defer cancel()
-				_ = r.materialize(call) // The deferred completion publishes the error to waiters.
+				_ = r.materialize(call)
 			}()
+		}
+		call.waiters++
+		if target == nil && call.warm != nil {
+			r.provider.sealedStatsLoadLimiter.changeQueries(call.warm, 1)
 		}
 		r.mu.Unlock()
 
-		// Only a caller joining another caller's materialization records a shared wait.
-		var waitTimer stage.Timer
-		if shared {
+		if shared && target == nil {
 			waitTimer = bm25SharedWait.Begin()
 		}
-		select {
-		case <-call.done:
-			waitTimer.End(call.err)
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			r.mu.RLock()
-			targetChanged := !r.currentVersion.EQ(call.target) || r.currentRequiredStreamingVersion != call.requiredStreamingVersion
-			r.mu.RUnlock()
-			if targetChanged {
-				continue
-			}
-			return call.err
-		case <-ctx.Done():
-			waitTimer.End(ctx.Err())
-			return ctx.Err()
+		break
+	}
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		call.waiters--
+		if target == nil && call.warm != nil {
+			r.provider.sealedStatsLoadLimiter.changeQueries(call.warm, -1)
 		}
+		if call.warm != nil && call.waiters == 0 {
+			call.cancel()
+		}
+	}()
+
+	select {
+	case <-call.done:
+		waitTimer.End(call.err)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		r.mu.RLock()
+		targetChanged := !r.currentVersion.EQ(call.target) || r.currentRequiredStreamingVersion != call.requiredStreamingVersion
+		closed := r.closed
+		r.mu.RUnlock()
+		if call.err == errNoWarmCapacity {
+			if closed || targetChanged {
+				return targetChanged, context.Canceled
+			}
+			// A query may have joined between the resize and flight cleanup.
+			// Retry it as foreground work. A warm must not follow a new target.
+			return target == nil, nil
+		}
+		return targetChanged, call.err
+	case <-ctx.Done():
+		err := ctx.Err()
+		waitTimer.End(err)
+		return false, err
 	}
 }
 
@@ -557,7 +623,10 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	if err != nil {
 		return err
 	}
-	loaded, err := r.provider.loadSealedContributions(call.ctx, sealed, stats)
+	loaded, err := r.provider.loadSealedContributions(call.ctx, sealed, stats, call.warm)
+	if err == errNoWarmCapacity {
+		return err
+	}
 	if err != nil {
 		return merr.Wrapf(err, "load sealed BM25 stats for data version %s", call.target.String())
 	}
@@ -571,11 +640,11 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := call.ctx.Err(); err != nil {
+		return err
+	}
 	if r.closed || r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) ||
 		r.currentRequiredStreamingVersion != call.requiredStreamingVersion {
-		if err := call.ctx.Err(); err != nil {
-			return err
-		}
 		return context.Canceled
 	}
 	if r.sealCoverageKnown && r.appliedSealedVersion < call.requiredStreamingVersion {
@@ -753,8 +822,8 @@ func (r *oracleRuntime) Close() {
 		}()
 		r.mu.Lock()
 		r.closed = true
-		r.cancel()
 		call := r.materialization
+		r.cancel()
 		r.mu.Unlock()
 		if call != nil {
 			<-call.done
@@ -809,11 +878,11 @@ func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersi
 		}
 	}
 	fields := newBM25StatsFromSchema(r.schema, r.fieldIDs)
-	negative, err := r.provider.loadSealedContributions(ctx, removed, fields)
+	negative, err := r.provider.loadSealedContributions(ctx, removed, fields, nil)
 	if err != nil {
 		return nil, err
 	}
-	positive, err := r.provider.loadSealedContributions(ctx, added, fields)
+	positive, err := r.provider.loadSealedContributions(ctx, added, fields, nil)
 	if err != nil {
 		return nil, err
 	}
