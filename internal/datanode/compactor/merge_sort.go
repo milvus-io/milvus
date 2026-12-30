@@ -47,8 +47,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	writer.reusedLOBs = newReusedLOBs(lobContext)
 	budget := compactionBudget(plan, compactionParams.TaskMemoryBytes)
 	writer.setWriteBudget(budget.WriteBufferBytes(1))
-	// MergeSort owns the asynchronous record handoff, including segment finalization.
-	writer.syncClose = true
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {

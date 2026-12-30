@@ -949,7 +949,7 @@ func TestClusteringMappingRejectsInvalidTimestamp(t *testing.T) {
 			var readerRecord storage.Record
 			readerRecord = record
 			if tc.wrapped {
-				readerRecord = &materializedRecord{base: record}
+				readerRecord = &materializedRecord{base: record, rows: record.Len()}
 			}
 			existingFields := make(map[int64]struct{}, len(malformed.Fields))
 			for _, field := range malformed.Fields {
@@ -992,7 +992,7 @@ func TestClusteringAnalyzeRejectsMissingScalarColumn(t *testing.T) {
 				defer record.Release()
 				readerRecord := record
 				if wrapped {
-					readerRecord = &materializedRecord{base: record}
+					readerRecord = &materializedRecord{base: record, rows: record.Len()}
 				}
 				reader := &mockReader{records: []storage.Record{readerRecord}}
 				patch := mockey.Mock(newTextDecodedCompactionSegmentRecordReader).
@@ -1048,7 +1048,7 @@ func TestClusteringMappingRejectsMissingScalarColumn(t *testing.T) {
 				readerRecord := record
 				segment := &datapb.CompactionSegmentBinlogs{CollectionID: CollectionID, SegmentID: 1}
 				if wrapped {
-					readerRecord = &materializedRecord{base: record}
+					readerRecord = &materializedRecord{base: record, rows: record.Len()}
 					segment.CommitTimestamp = 1
 				}
 				existingFields := make(map[int64]struct{}, len(malformed.Fields))

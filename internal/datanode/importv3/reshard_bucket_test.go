@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
@@ -28,7 +29,7 @@ func TestBucketIndexRowLimits(t *testing.T) {
 	index := func(target, maxRows int64, widths ...int64) []fragmentSize {
 		var b bucket
 		for _, width := range widths {
-			b.indexRow(width, target, maxRows)
+			b.indexRow(importv2.RowSize{Logical: width, Buffered: width}, target, maxRows)
 		}
 		return b.fragments
 	}
@@ -50,6 +51,14 @@ func TestBucketIndexRowLimits(t *testing.T) {
 		require.Equal(t, []fragmentSize{{rows: 1, bytes: 500}, {rows: 2, bytes: 2}},
 			index(100, 2, 500, 1, 1))
 	})
+}
+
+func TestBucketSeparatesLayoutFromArrayExpansion(t *testing.T) {
+	var b bucket
+	for range 2 {
+		b.indexRow(importv2.RowSize{Logical: 100, Buffered: 1006}, 200, 0)
+	}
+	require.Equal(t, []fragmentSize{{rows: 2, bytes: 200, expansion: 1812}}, b.fragments)
 }
 
 // A reshard run of a row capped collection writes fragments of at most

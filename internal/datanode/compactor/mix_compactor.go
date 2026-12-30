@@ -244,7 +244,7 @@ func (t *mixCompactionTask) mergeSplit(
 
 	budget := compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
-	mWriter.syncClose = true
+
 	abort := func() {
 		if abortErr := mWriter.Abort(); abortErr != nil {
 			mlog.Warn(ctx, "failed to abort writer after merge split error",

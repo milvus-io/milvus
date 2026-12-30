@@ -437,11 +437,10 @@ func PreImportV3Metadata(footerBytes int64) taskcommon.Resource {
 	}
 }
 
-func Reshard(sourceBytes, target int64) taskcommon.Resource {
+func Reshard(sourceBytes, target, fragmentBytes int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	// Sorting holds a full fragment even when the input estimate is smaller.
 	// Apply the shared import factor once to cover sorting and I/O.
-	fragmentBytes := cfg.ImportFragmentSizeInMB.GetAsInt64() << 20
 	basis := max(BoundedSegmentBasis(sourceBytes, target), fragmentBytes)
 	return importResource(basis, 0, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceImportMemoryFactor)
 }

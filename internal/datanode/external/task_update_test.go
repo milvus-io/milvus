@@ -2197,7 +2197,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestWriteOutputBatch() {
 	var wroteRows int64
 	mockWrite := mockey.Mock(mockey.GetMethod(writer, "WriteRecordBatch")).
 		To(func(recordBatch arrow.Record) error {
-			wroteRows = recordBatch.NumRows()
+			wroteRows += recordBatch.NumRows()
+			s.EqualValues(1, recordBatch.NumRows())
 			return nil
 		}).Build()
 	defer mockWrite.UnPatch()
@@ -2211,6 +2212,13 @@ func (s *RefreshExternalCollectionTaskSuite) TestWriteOutputBatch() {
 	}}, outputSchema, outputArrow, writer)
 	s.NoError(err)
 	s.Equal(int64(1), wroteRows)
+
+	row := typeutil.CreateSparseFloatRow([]uint32{1}, []float32{2})
+	err = writeFunctionOutputs(&storage.InsertData{Data: map[int64]storage.FieldData{
+		101: &storage.SparseFloatVectorFieldData{SparseFloatArray: schemapb.SparseFloatArray{Contents: [][]byte{row, row}}},
+	}}, outputSchema, outputArrow, writer, 12)
+	s.NoError(err)
+	s.EqualValues(3, wroteRows)
 
 	err = writeOutputBatch(&storage.InsertData{Data: map[int64]storage.FieldData{}}, outputSchema, outputArrow, writer)
 	s.Error(err)
@@ -2296,14 +2304,18 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesSuccess() {
 			{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
 		},
 	}
+	output := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_SparseFloatVector}}}
+	var inputs []string
 	reader := &fakeRecordReader{
-		records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"hello"})},
+		records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"hello", "world"})},
 	}
 	mockRun := mockey.Mock(embedding.RunAll).
 		To(func(ctx context.Context, schema *schemapb.CollectionSchema, data *storage.InsertData, opts embedding.RunOptions) error {
 			s.Equal("cluster", opts.ClusterID)
 			s.Equal("db", opts.DBName)
-			s.Equal(1, data.GetRowNum())
+			s.Require().Equal(1, data.GetRowNum())
+			inputs = append(inputs, data.Data[100].GetRow(0).(string))
+			data.Data[101] = &storage.SparseFloatVectorFieldData{SparseFloatArray: schemapb.SparseFloatArray{Contents: [][]byte{nil}}}
 			return nil
 		}).Build()
 	defer mockRun.UnPatch()
@@ -2312,10 +2324,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesSuccess() {
 	mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
 	defer mockWrite.UnPatch()
 
-	rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-		typeutil.NewSet[int64](100), reader, writer, nil, "cluster")
+	rows, err := streamBatches(context.Background(), schema, executionSchema, output, nil,
+		typeutil.NewSet[int64](100), reader, writer, nil, "cluster", 4)
 	s.NoError(err)
-	s.Equal(int64(1), rows)
+	s.Equal(int64(2), rows)
+	s.Equal([]string{"hello", "world"}, inputs)
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesErrors() {
@@ -2330,7 +2343,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesErrors() {
 
 	reader := &fakeRecordReader{errs: []error{fmt.Errorf("read failed")}}
 	rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-		requiredFields, reader, writer, nil, "cluster")
+		requiredFields, reader, writer, nil, "cluster", 0)
 	s.Error(err)
 	s.Equal(int64(0), rows)
 
@@ -2338,19 +2351,19 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesErrors() {
 		records: []storage.Record{s.makeStringStorageRecord(999, "wrong_col", []string{"hello"})},
 	}
 	rows, err = streamBatches(context.Background(), schema, executionSchema, nil, nil,
-		requiredFields, reader, writer, nil, "cluster")
+		requiredFields, reader, writer, nil, "cluster", 0)
 	s.Error(err)
 	s.Equal(int64(0), rows)
 
 	reader = &fakeRecordReader{}
 	rows, err = streamBatches(context.Background(), schema, executionSchema, nil, nil,
-		requiredFields, reader, writer, nil, "cluster")
+		requiredFields, reader, writer, nil, "cluster", 0)
 	s.NoError(err)
 	s.Equal(int64(0), rows)
 
 	reader = &fakeRecordReader{records: []storage.Record{nil}}
 	rows, err = streamBatches(context.Background(), schema, executionSchema, nil, nil,
-		requiredFields, reader, writer, nil, "cluster")
+		requiredFields, reader, writer, nil, "cluster", 0)
 	s.NoError(err)
 	s.Equal(int64(0), rows)
 }
@@ -2370,7 +2383,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesProcessingErrors()
 			records: []storage.Record{s.makeStringStorageRecord(100, "text_col", nil)},
 		}
 		rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-			requiredFields, reader, writer, nil, "cluster")
+			requiredFields, reader, writer, nil, "cluster", 0)
 		s.NoError(err)
 		s.Equal(int64(0), rows)
 	})
@@ -2382,7 +2395,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesProcessingErrors()
 		mockRun := mockey.Mock(embedding.RunAll).Return(fmt.Errorf("run failed")).Build()
 		defer mockRun.UnPatch()
 		rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-			requiredFields, reader, writer, nil, "cluster")
+			requiredFields, reader, writer, nil, "cluster", 0)
 		s.Error(err)
 		s.Equal(int64(0), rows)
 	})
@@ -2396,7 +2409,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesProcessingErrors()
 		mockAcc := mockey.Mock(accumulateBM25Stats).Return(fmt.Errorf("stats failed")).Build()
 		defer mockAcc.UnPatch()
 		rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-			requiredFields, reader, writer, nil, "cluster")
+			requiredFields, reader, writer, nil, "cluster", 0)
 		s.Error(err)
 		s.Equal(int64(0), rows)
 	})
@@ -2412,7 +2425,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestStreamBatchesProcessingErrors()
 		mockWrite := mockey.Mock(writeOutputBatch).Return(fmt.Errorf("write failed")).Build()
 		defer mockWrite.UnPatch()
 		rows, err := streamBatches(context.Background(), schema, executionSchema, nil, nil,
-			requiredFields, reader, writer, nil, "cluster")
+			requiredFields, reader, writer, nil, "cluster", 0)
 		s.Error(err)
 		s.Equal(int64(0), rows)
 	})
@@ -5213,6 +5226,18 @@ func (s *RefreshExternalCollectionTaskSuite) newFunctionRefreshTask(idBegin, idE
 	return task
 }
 
+// The output batcher sizes the generated column before calling the writer.
+// Preserve the row count even when the mock produces empty sparse vectors.
+func runRefreshBM25(ctx context.Context, _ *schemapb.CollectionSchema, data *storage.InsertData, _ embedding.RunOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data.Data[101] = &storage.SparseFloatVectorFieldData{
+		SparseFloatArray: schemapb.SparseFloatArray{Contents: make([][]byte, data.GetRowNum())},
+	}
+	return nil
+}
+
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetriesFunctionSegmentWithFreshIDOnNoSuchUpload() {
 	const idBegin = int64(3000)
 	task := s.newFunctionRefreshTask(idBegin, idBegin+10)
@@ -5232,7 +5257,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 
 	mockOpen := mockey.Mock(openInputReader).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
-		_ *indexpb.StorageConfig, _ int64,
+		_ *indexpb.StorageConfig, _ int64, _ int64,
 	) (storage.RecordReader, error) {
 		return &fakeRecordReader{
 			records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"hello"})},
@@ -5242,10 +5267,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 
 	var runCalls atomic.Int32
 	mockRun := mockey.Mock(embedding.RunAll).To(func(
-		_ context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
+		ctx context.Context, schema *schemapb.CollectionSchema, data *storage.InsertData, opts embedding.RunOptions,
 	) error {
 		runCalls.Add(1)
-		return nil
+		return runRefreshBM25(ctx, schema, data, opts)
 	}).Build()
 	defer mockRun.UnPatch()
 	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
@@ -5649,7 +5674,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 		cancel()
 
 		reader := &fakeRecordReader{}
-		rows, err := streamBatches(canceledCtx, nil, nil, nil, nil, nil, reader, nil, nil, "cluster")
+		rows, err := streamBatches(canceledCtx, nil, nil, nil, nil, nil, reader, nil, nil, "cluster", 0)
 		s.ErrorIs(err, context.Canceled)
 		s.Equal(int64(0), rows)
 	})
@@ -5686,7 +5711,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 		defer mockWrite.UnPatch()
 
 		rows, err := streamBatches(ctx, schema, executionSchema, nil, nil,
-			typeutil.NewSet[int64](100), reader, &packed.FFIPackedWriter{}, nil, "cluster")
+			typeutil.NewSet[int64](100), reader, &packed.FFIPackedWriter{}, nil, "cluster", 0)
 		s.NoError(err)
 		s.Equal(int64(2), rows)
 		s.Equal(int32(2), writes.Load(), "must finish streaming once data has been written so caller reaches Close")
@@ -5736,7 +5761,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Sibl
 
 	mockOpen := mockey.Mock(openInputReader).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
-		_ *indexpb.StorageConfig, _ int64,
+		_ *indexpb.StorageConfig, _ int64, _ int64,
 	) (storage.RecordReader, error) {
 		return &fakeRecordReader{
 			records: []storage.Record{
@@ -5755,11 +5780,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Sibl
 	}).Build()
 	defer mockNewWriter.UnPatch()
 
-	mockRun := mockey.Mock(embedding.RunAll).To(func(
-		ctx context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
-	) error {
-		return ctx.Err()
-	}).Build()
+	mockRun := mockey.Mock(embedding.RunAll).To(runRefreshBM25).Build()
 	defer mockRun.UnPatch()
 	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
 	defer mockAcc.UnPatch()
@@ -5854,10 +5875,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 	defer mockPool.UnPatch()
 
 	var watchOnce sync.Once
-	var origRetry func(*RefreshExternalCollectionTask, context.Context, context.Context, int64, []packed.Fragment, func() (int64, bool)) (int64, string, error)
+	var origRetry func(*RefreshExternalCollectionTask, context.Context, context.Context, int64, []packed.Fragment, int, func() (int64, bool)) (int64, string, error)
 	mockRetry := mockey.Mock((*RefreshExternalCollectionTask).createSegmentManifestWithRetry).
 		Origin(&origRetry).
-		To(func(t *RefreshExternalCollectionTask, attemptCtx, retryCtx context.Context, segID int64, frags []packed.Fragment, alloc func() (int64, bool)) (int64, string, error) {
+		To(func(t *RefreshExternalCollectionTask, attemptCtx, retryCtx context.Context, segID int64, frags []packed.Fragment, workers int, alloc func() (int64, bool)) (int64, string, error) {
 			watchOnce.Do(func() {
 				go func() {
 					select {
@@ -5871,7 +5892,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 					}
 				}()
 			})
-			return origRetry(t, attemptCtx, retryCtx, segID, frags, alloc)
+			return origRetry(t, attemptCtx, retryCtx, segID, frags, workers, alloc)
 		}).Build()
 	defer mockRetry.UnPatch()
 
@@ -6000,7 +6021,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 
 		mockOpen := mockey.Mock(openInputReader).To(func(
 			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
-			_ *indexpb.StorageConfig, _ int64,
+			_ *indexpb.StorageConfig, _ int64, _ int64,
 		) (storage.RecordReader, error) {
 			return &fakeRecordReader{
 				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
@@ -6016,7 +6037,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 		}).Build()
 		defer mockNewWriter.UnPatch()
 
-		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		mockRun := mockey.Mock(embedding.RunAll).To(runRefreshBM25).Build()
 		defer mockRun.UnPatch()
 		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
 		defer mockAcc.UnPatch()
@@ -6053,7 +6074,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 
 		mockOpen := mockey.Mock(openInputReader).To(func(
 			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
-			_ *indexpb.StorageConfig, _ int64,
+			_ *indexpb.StorageConfig, _ int64, _ int64,
 		) (storage.RecordReader, error) {
 			return &fakeRecordReader{
 				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
@@ -6069,7 +6090,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 		}).Build()
 		defer mockNewWriter.UnPatch()
 
-		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		mockRun := mockey.Mock(embedding.RunAll).To(runRefreshBM25).Build()
 		defer mockRun.UnPatch()
 		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
 		defer mockAcc.UnPatch()
@@ -6111,7 +6132,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 
 		mockOpen := mockey.Mock(openInputReader).To(func(
 			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
-			_ *indexpb.StorageConfig, _ int64,
+			_ *indexpb.StorageConfig, _ int64, _ int64,
 		) (storage.RecordReader, error) {
 			return &fakeRecordReader{
 				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
@@ -6127,7 +6148,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 		}).Build()
 		defer mockNewWriter.UnPatch()
 
-		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		mockRun := mockey.Mock(embedding.RunAll).To(runRefreshBM25).Build()
 		defer mockRun.UnPatch()
 		mockAcc := mockey.Mock(accumulateBM25Stats).To(func(_ *storage.InsertData, acc map[int64]*storage.BM25Stats) error {
 			for _, st := range acc {

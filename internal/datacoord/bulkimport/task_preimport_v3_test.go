@@ -35,7 +35,7 @@ import (
 
 // TestPreImportV3TaskQueryTaskOnWorker pins the DataCoord side of the Import V3
 // count-only preimport query: the worker answers with the V3 file stats type
-// directly (no ImportFileStats projection), and an InProgress/Completed answer
+// directly (no ImportFileStats projection), and a Completed answer
 // is stored on the task record as-is.
 func TestPreImportV3TaskQueryTaskOnWorker(t *testing.T) {
 	catalog := mocks.NewGenericCatalog(t)

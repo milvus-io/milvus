@@ -1108,7 +1108,7 @@ dataCoord:
     scalarIndexMemoryFactor: 2 # Scalar index including FM index memory multiplier for task admission.
     statsMemoryFactor: 2 # Statistics memory multiplier for task admission.
     compactionMemoryFactor: 2 # Compaction and clustering memory multiplier for task admission.
-    importMemoryFactor: 2 # Import, copy and external refresh memory multiplier for task admission.
+    importMemoryFactor: 3 # Import, copy and external refresh memory multiplier for task admission.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used

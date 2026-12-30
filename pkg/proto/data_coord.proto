@@ -1826,7 +1826,9 @@ message ReshardTask {
   string complete_time = 11;
   // Output target chosen by the originating collection.
   int64 segment_target_bytes = 12;
-  int64 input_bytes = 13; // Estimated source size, zero if any input size is unknown.
+  int64 decoded_bytes = 13; // Legacy measured size. New estimates use input_bytes only.
+  int64 input_bytes = 14; // Input estimate, including metadata-only sources.
+  int64 fragment_size_bytes = 15; // Same sort target for admission, dispatch and retries.
 }
 
 // ImportTaskV3 persists only the per-segment ownership that Planning recovery

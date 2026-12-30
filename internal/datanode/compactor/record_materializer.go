@@ -112,7 +112,7 @@ func NewRecordMaterializer(schema *schemapb.CollectionSchema, functions []*schem
 	return materializer, nil
 }
 
-// Run functions once per input record. Keep their native row data until we
+// Run functions once per input window. Keep their native row data until we
 // know the actual output widths, before constructing any Arrow value buffers.
 func (m *RecordMaterializer) compute(rec storage.Record) (map[int64]storage.FieldData, error) {
 	if !m.hasMaterialization() {
@@ -285,16 +285,21 @@ type materializedRecordReader struct {
 // source record. We own only the selection, slices and function outputs.
 type materializedBatches struct {
 	next         func() (storage.Record, error)
-	schema       *schemapb.CollectionSchema
+	inputSchema  *schemapb.CollectionSchema
+	outputSchema *schemapb.CollectionSchema
 	materializer *RecordMaterializer
 	limit        uint64
 	selectRows   func(storage.Record) (*recordSelection, error)
 
-	input    storage.Record
-	selected *selectedRecord
-	outputs  map[int64]storage.FieldData
-	offset   int
-	current  storage.Record
+	source       storage.Record
+	sourceOffset int
+	computeRows  int
+	window       *materializedRecord
+	input        storage.Record
+	selected     *selectedRecord
+	outputs      map[int64]storage.FieldData
+	offset       int
+	current      storage.Record
 }
 
 func newMaterializedRecordReader(base storage.RecordReader, materializer *RecordMaterializer, limit uint64) storage.RecordReader {
@@ -308,37 +313,84 @@ func newMaterializedRecordReader(base storage.RecordReader, materializer *Record
 }
 
 func newMaterializedBatches(next func() (storage.Record, error), m *RecordMaterializer, limit uint64) materializedBatches {
-	return materializedBatches{next: next, materializer: m, schema: m.schema, limit: limit}
+	var outputs []*schemapb.FieldSchema
+	for _, field := range typeutil.GetAllFieldSchemas(m.schema) {
+		if _, pending := m.pendingOutputs[field.GetFieldID()]; pending {
+			outputs = append(outputs, field)
+		}
+	}
+	return materializedBatches{
+		next:         next,
+		materializer: m,
+		inputSchema:  m.schema,
+		outputSchema: m.schema,
+		limit:        limit,
+		computeRows:  storage.FunctionBatchRows(outputs, limit),
+	}
 }
 
-func (r *materializedBatches) Next() (storage.Record, error) {
-	cleanupMaterializedRecord(r.current)
-	r.current = nil
-	for r.input == nil || r.offset == r.input.Len() {
-		r.releaseInput()
+// Apply the row filter once per source. Each computation window borrows
+// the selected record until all of its output batches have been consumed.
+func (r *materializedBatches) nextSource() error {
+	for {
 		rec, err := r.next()
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if rec.Len() == 0 {
+			continue
 		}
 		if r.selectRows != nil {
 			selection, err := r.selectRows(rec)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if selection != nil {
 				if selection.Len() == 0 {
 					continue
 				}
-				r.selected, err = newSelectedRecord(rec, r.materializer.schema, r.materializer.pendingOutputs, selection)
+				r.selected, err = newSelectedRecord(rec, r.inputSchema, r.materializer.pendingOutputs, selection)
 				if err != nil {
-					return nil, err
+					return err
 				}
 				rec = r.selected
 			}
 		}
-		r.input = rec
-		r.outputs, err = r.materializer.compute(rec)
+		r.source = rec
+		return nil
+	}
+}
+
+func (r *materializedBatches) nextWindow() error {
+	if r.source == nil || r.sourceOffset == r.source.Len() {
+		r.releaseInput()
+		if err := r.nextSource(); err != nil {
+			return err
+		}
+	} else {
+		r.releaseWindow()
+	}
+	start := r.sourceOffset
+	end := start + min(r.computeRows, r.source.Len()-start)
+	r.input = r.source
+	var err error
+	if start != 0 || end != r.source.Len() {
+		r.window, err = r.batch(r.source, r.inputSchema, nil, start, end)
 		if err != nil {
+			return err
+		}
+		r.input = r.window
+	}
+	r.sourceOffset = end
+	r.outputs, err = r.materializer.compute(r.input)
+	return err
+}
+
+func (r *materializedBatches) Next() (storage.Record, error) {
+	cleanupMaterializedRecord(r.current)
+	r.current = nil
+	if r.input == nil || r.offset == r.input.Len() {
+		if err := r.nextWindow(); err != nil {
 			r.releaseInput()
 			return nil, err
 		}
@@ -346,7 +398,7 @@ func (r *materializedBatches) Next() (storage.Record, error) {
 	end := r.input.Len()
 	if r.limit != 0 {
 		var err error
-		end, err = storage.OutputBatchEnd(r.input, r.schema, r.outputs, r.offset, r.limit)
+		end, err = storage.OutputBatchEnd(r.input, r.outputSchema, r.outputs, r.offset, end, r.limit)
 		if err != nil {
 			return nil, err
 		}
@@ -355,9 +407,13 @@ func (r *materializedBatches) Next() (storage.Record, error) {
 		r.offset = end
 		return r.input, nil
 	}
-	out, err := r.batch(r.offset, end)
+	out, err := r.batch(r.input, r.outputSchema, r.outputs, r.offset, end)
 	if err != nil {
 		return nil, err
+	}
+	if end == r.input.Len() {
+		// The Arrow arrays now own the last slice of the runner results.
+		r.outputs = nil
 	}
 	r.current, r.offset = out, end
 	return out, nil
@@ -365,12 +421,12 @@ func (r *materializedBatches) Next() (storage.Record, error) {
 
 // A split batch shares the source buffers. All columns are sliced at the
 // same row boundaries so stats, timestamps and function results stay aligned.
-func (r *materializedBatches) batch(start, end int) (storage.Record, error) {
-	full := start == 0 && end == r.input.Len()
+func (r *materializedBatches) batch(input storage.Record, schema *schemapb.CollectionSchema, outputs map[int64]storage.FieldData, start, end int) (*materializedRecord, error) {
+	full := start == 0 && end == input.Len()
 	columns := make(map[int64]arrow.Array)
-	for _, field := range typeutil.GetAllFieldSchemas(r.schema) {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		id := field.GetFieldID()
-		if data, ok := r.outputs[id]; ok {
+		if data, ok := outputs[id]; ok {
 			col, err := buildArrowArrayFromFieldData(field, data, start, end)
 			if err != nil {
 				releaseArrowArrays(columns)
@@ -378,19 +434,36 @@ func (r *materializedBatches) batch(start, end int) (storage.Record, error) {
 			}
 			columns[id] = col
 		} else if !full {
-			// OutputBatchEnd already verified the source column.
-			columns[id] = array.NewSlice(r.input.Column(id), int64(start), int64(end))
+			// Pending columns do not exist on the runner's input.
+			if _, pending := r.materializer.pendingOutputs[id]; pending {
+				continue
+			}
+			col, ok := storage.TryRecordColumn(input, id)
+			if !ok {
+				releaseArrowArrays(columns)
+				return nil, merr.WrapErrDataIntegrityMsg("missing source column for field %d", id)
+			}
+			columns[id] = array.NewSlice(col, int64(start), int64(end))
 		}
 	}
-	return &materializedRecord{base: r.input, computed: columns, rows: end - start}, nil
+	return &materializedRecord{base: input, computed: columns, rows: end - start}, nil
+}
+
+func (r *materializedBatches) releaseWindow() {
+	if r.window != nil {
+		r.window.cleanupDerived()
+		r.window = nil
+	}
+	r.input, r.outputs, r.offset = nil, nil, 0
 }
 
 func (r *materializedBatches) releaseInput() {
+	r.releaseWindow()
 	if r.selected != nil {
 		r.selected.cleanupDerived()
 		r.selected = nil
 	}
-	r.input, r.outputs, r.offset = nil, nil, 0
+	r.source, r.sourceOffset = nil, 0
 }
 
 func (r *materializedBatches) release() {
@@ -645,6 +718,9 @@ func stringInputsFromRecord(rec storage.Record, fieldID int64) ([]string, error)
 	if col == nil {
 		return nil, merr.WrapErrFunctionFailedMsg("input field %d not found in record", fieldID)
 	}
+	if col.Len() != rec.Len() {
+		return nil, merr.WrapErrFunctionFailedMsg("input field %d row count mismatch, expected %d, got %d", fieldID, rec.Len(), col.Len())
+	}
 	inputs := make([]string, rec.Len())
 	switch values := col.(type) {
 	case *array.String:
@@ -663,15 +739,12 @@ func stringInputsFromRecord(rec storage.Record, fieldID int64) ([]string, error)
 
 func buildArrowArrayFromFieldData(field *schemapb.FieldSchema, data storage.FieldData, start, end int) (arrow.Array, error) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
-	insert := &storage.InsertData{Data: map[int64]storage.FieldData{field.GetFieldID(): data}}
-	var rows []int
-	if start != 0 || end != data.RowNum() {
-		rows = make([]int, end-start)
-		for i := range rows {
-			rows[i] = start + i
-		}
+	view, err := storage.FunctionOutputRange(field, data, start, end)
+	if err != nil {
+		return nil, err
 	}
-	record, err := storage.NewSelectedRecord(insert, schema, rows, true)
+	insert := &storage.InsertData{Data: map[int64]storage.FieldData{field.GetFieldID(): view}}
+	record, err := storage.NewSelectedRecord(insert, schema, nil, true)
 	if err != nil {
 		return nil, err
 	}

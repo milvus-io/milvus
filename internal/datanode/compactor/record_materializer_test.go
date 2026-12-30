@@ -7,6 +7,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1063,5 +1064,109 @@ func TestMaterializedBatchesPreserveSelectionAndLifetime(t *testing.T) {
 			row.Release()
 		}
 		require.Equal(t, base.retainCount+1, base.releaseCount)
+	}
+}
+
+type sparseWindowMaterializer struct {
+	inputs [][]string
+}
+
+func (m *sparseWindowMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
+	values, err := stringInputsFromRecord(rec, 100)
+	if err != nil {
+		return nil, err
+	}
+	m.inputs = append(m.inputs, values)
+	return map[int64]storage.FieldData{101: &storage.SparseFloatVectorFieldData{
+		SparseFloatArray: schemapb.SparseFloatArray{Contents: make([][]byte, len(values))},
+	}}, nil
+}
+
+func (*sparseWindowMaterializer) Close() {}
+
+func TestMaterializedBatchesLimitRunnerInput(t *testing.T) {
+	schema, _, _, _ := materializerBM25Schema()
+	input := newStringArray(t, []string{"a", "b", "c", "d", "e"})
+	defer input.Release()
+	base := &materializerTestReader{records: []*materializerTestRecord{{len: 5, columns: map[int64]arrow.Array{100: input}}}}
+	runner := &sparseWindowMaterializer{}
+	m := &RecordMaterializer{schema: schema, pendingOutputs: map[int64]struct{}{101: {}}, materializers: []FunctionMaterializer{runner}}
+	// Eight bytes fit two binary offsets, but only one complete output row.
+	reader := newMaterializedRecordReader(base, m, 8)
+	defer reader.Close()
+	for _, want := range []string{"a", "b", "c", "d", "e"} {
+		got, err := reader.Next()
+		require.NoError(t, err)
+		require.Equal(t, 1, got.Len())
+		require.Equal(t, want, got.Column(100).(*array.String).Value(0))
+		require.Equal(t, 1, got.Column(101).Len())
+	}
+	require.Equal(t, [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, runner.inputs)
+}
+
+func TestStringInputsFromRecordRejectsMismatchedLength(t *testing.T) {
+	input := newStringArray(t, []string{"a", "b"})
+	defer input.Release()
+	rec := &materializerTestRecord{len: 1, columns: map[int64]arrow.Array{100: input}}
+	_, err := stringInputsFromRecord(rec, 100)
+	require.ErrorContains(t, err, "input field 100 row count mismatch")
+}
+
+func TestMaterializedBatchesAdditiveFunctionWindows(t *testing.T) {
+	schema, bm25, in, sparse := materializerBM25Schema()
+	_, minHash, _, binary := materializerMinHashSchema()
+	binary.FieldID = 102
+	minHash.OutputFieldIds = []int64{binary.FieldID}
+	schema.Fields = append(schema.Fields, binary)
+	schema.Functions = append(schema.Functions, minHash)
+
+	texts := []string{"first text alpha", "second text bravo", "third text charlie", "fourth text delta", "last text echo"}
+	input := newStringArray(t, texts)
+	defer input.Release()
+	record := &materializerTestRecord{len: len(texts), columns: map[int64]arrow.Array{in.FieldID: input}}
+	reader := &materializerTestReader{records: []*materializerTestRecord{record}}
+	defer reader.Close()
+	m, err := NewRecordMaterializer(schema, schema.Functions, map[int64]struct{}{in.FieldID: {}})
+	require.NoError(t, err)
+	defer m.Close()
+
+	batches := newMaterializedBatches(reader.Next, m, 0)
+	defer batches.release()
+	// The existing text column is read for both functions but is not rewritten.
+	batches.inputSchema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{in}}
+	batches.outputSchema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{sparse, binary}}
+	batches.computeRows = 2
+	wantSparse := expectedBM25SparseRows(t, schema, bm25, texts)
+	wantBinary := expectedMinHashRows(t, schema, minHash, texts)
+	stats := storage.NewBM25Stats()
+	for start := 0; start < len(texts); start += batches.computeRows {
+		rec, err := batches.Next()
+		require.NoError(t, err)
+		require.Equal(t, min(batches.computeRows, len(texts)-start), rec.Len())
+		col := rec.Column(sparse.FieldID)
+		_, err = appendBM25StatsFromArrowArray(stats, col)
+		require.NoError(t, err)
+		for i := 0; i < rec.Len(); i++ {
+			assert.Equal(t, wantSparse[start+i], col.(*array.Binary).Value(i), "BM25 row %d", start+i)
+			assert.Equal(t, wantBinary[start+i], rec.Column(binary.FieldID).(*array.FixedSizeBinary).Value(i), "MinHash row %d", start+i)
+		}
+	}
+	wantStats := storage.NewBM25Stats()
+	wantStats.AppendBytes(wantSparse...)
+	require.Equal(t, wantStats, stats)
+}
+
+func TestFunctionBatchRowsFixedVectors(t *testing.T) {
+	for _, tc := range []struct {
+		dtype schemapb.DataType
+		dim   string
+		width uint64
+	}{
+		{schemapb.DataType_BinaryVector, "4096", 512},
+		{schemapb.DataType_FloatVector, "1536", 6144},
+	} {
+		fields := []*schemapb.FieldSchema{{DataType: tc.dtype, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: tc.dim}}}}
+		require.Equal(t, 2, storage.FunctionBatchRows(fields, 2*tc.width+1))
+		require.Equal(t, 1, storage.FunctionBatchRows(fields, 1))
 	}
 }

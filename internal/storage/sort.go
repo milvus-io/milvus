@@ -483,27 +483,11 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 
 	var output RecordOutput
 	defer output.Wait()
-	lineage, _ := rw.(interface{ RecordSourceRow(readerIndex int) })
-	type sourceRun struct {
-		reader, rows int
-	}
-	var sources []sourceRun
 	writeRecord := func() error {
 		rec := rb.Build()
 		defer rec.Release()
 		if rec.Len() > 0 {
-			batchSources := sources
-			sources = nil
-			return output.Write(rec, func(record Record) error {
-				if lineage != nil {
-					for _, source := range batchSources {
-						for range source.rows {
-							lineage.RecordSourceRow(source.reader)
-						}
-					}
-				}
-				return rw.Write(record)
-			})
+			return output.Write(rec, rw.Write)
 		}
 		return nil
 	}
@@ -598,9 +582,6 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 			if n > 0 {
 				if err := rb.appendSelectedColumns(outputColumns[ri], rows[:n]); err != nil {
 					return 0, err
-				}
-				if lineage != nil {
-					sources = append(sources, sourceRun{reader: ri, rows: n})
 				}
 				numRows += n
 				rows = rows[n:]

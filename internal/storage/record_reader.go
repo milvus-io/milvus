@@ -100,12 +100,19 @@ type RecordIterator struct {
 }
 
 func NewRecordIterator(reader RecordReader) *RecordIterator {
+	// A resident record and its EOF require no I/O to overlap.
+	if _, ok := reader.(*singleRecordReader); ok {
+		return &RecordIterator{reader: reader}
+	}
 	return &RecordIterator{reader: reader, pending: conc.Go(reader.Next)}
 }
 
 // Next borrows the current record until the next advance or Release.
 // Only the consumer starts another read, even if the pending read finishes early.
 func (it *RecordIterator) Next() (Record, error) {
+	if _, ok := it.reader.(*singleRecordReader); ok {
+		return it.reader.Next()
+	}
 	if it.pending == nil {
 		return nil, io.EOF
 	}

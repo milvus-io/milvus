@@ -127,17 +127,29 @@ func sortedBatchEnds(input [][]arrow.Array, defaults []appendValueDefault, indic
 		}
 	}
 	var ends []int
+	var counts listElements
 	var used uint64
-	for i, idx := range indices {
+	start := 0
+	for i := 0; i < len(indices); {
+		idx := indices[i]
 		size := fixed
+		fits := true
 		for _, field := range variable {
-			size += variableValueBytes(input[field][idx.ri], int(idx.i), defaults[field])
+			width, ok := counts.measure(field, input[field][idx.ri], int(idx.i), defaults[field])
+			if !ok {
+				fits = false
+				break
+			}
+			size += width
 		}
-		if i > 0 && (used >= limit || size > limit-used) {
+		if i > start && (!fits || used >= limit || size > limit-used) {
 			ends = append(ends, i)
-			used = 0
+			start, used = i, 0
+			clear(counts)
+			continue
 		}
 		used += size
+		i++
 	}
 	return append(ends, len(indices))
 }
@@ -187,30 +199,31 @@ func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilde
 			chunk.Release()
 		}
 	}()
+	// Prepare source views once per column, independent of output batch count.
+	var gather func([]rowIndex) (arrow.Array, error)
+	if canTake {
+		switch b := builder.(type) {
+		case *array.StringBuilder:
+			gather = variableGatherer[string, *array.String](chunks, b)
+		case *array.BinaryBuilder:
+			gather = variableGatherer[[]byte, *array.Binary](chunks, b)
+		default:
+			if dt, ok := builder.Type().(arrow.FixedWidthDataType); ok && dt.BitWidth() >= 8 {
+				gather = fixedWidthGatherer(rb.allocator, chunks, dt, hasNulls)
+			}
+		}
+	}
 	start := 0
 	for _, end := range ends {
 		rows := indices[start:end]
 		start = end
-		if canTake {
-			switch b := builder.(type) {
-			case *array.StringBuilder:
-				if err := gatherVariableValues[string, *array.String](chunks, rows, b); err != nil {
-					return nil, err
-				}
-				output = append(output, finishColumn(b))
-				continue
-			case *array.BinaryBuilder:
-				if err := gatherVariableValues[[]byte, *array.Binary](chunks, rows, b); err != nil {
-					return nil, err
-				}
-				output = append(output, finishColumn(b))
-				continue
-			default:
-				if dt, ok := builder.Type().(arrow.FixedWidthDataType); ok && dt.BitWidth() >= 8 {
-					output = append(output, gatherFixedWidth(rb.allocator, chunks, rows, dt))
-					continue
-				}
+		if gather != nil {
+			col, err := gather(rows)
+			if err != nil {
+				return nil, err
 			}
+			output = append(output, col)
+			continue
 		}
 		for _, idx := range rows {
 			chunk := chunks[idx.ri]
@@ -227,99 +240,97 @@ func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilde
 	return arrow.NewChunked(builder.Type(), output), nil
 }
 
-// gatherFixedWidth copies selected elements directly from their source chunks.
-func gatherFixedWidth(allocator memory.Allocator, chunks []arrow.Array, indices []rowIndex, dt arrow.FixedWidthDataType) arrow.Array {
+func fixedWidthGatherer(allocator memory.Allocator, chunks []arrow.Array, dt arrow.FixedWidthDataType, nullable bool) func([]rowIndex) (arrow.Array, error) {
 	width := dt.BitWidth() / 8
 	sources := make([][]byte, len(chunks))
-	nullable := false
 	for i, c := range chunks {
 		if c.Len() != 0 {
 			sources[i] = c.Data().Buffers()[1].Bytes()[c.Data().Offset()*width:]
 		}
-		nullable = nullable || c.NullN() != 0
 	}
-	values := memory.NewResizableBuffer(allocator)
-	defer values.Release()
-	values.Resize(len(indices) * width)
-	dest := values.Bytes()
-	var valid *memory.Buffer
-	nulls := 0
-	if nullable {
-		valid = memory.NewResizableBuffer(allocator)
-		defer valid.Release()
-		valid.Resize((len(indices) + 7) / 8)
-		clear(valid.Bytes())
-	}
-	for i, idx := range indices {
-		offset := int(idx.i) * width
-		copy(dest[i*width:(i+1)*width], sources[idx.ri][offset:offset+width])
-		if valid != nil {
-			if chunks[idx.ri].IsValid(int(idx.i)) {
-				bitutil.SetBit(valid.Bytes(), i)
-			} else {
-				nulls++
+	return func(indices []rowIndex) (arrow.Array, error) {
+		values := memory.NewResizableBuffer(allocator)
+		defer values.Release()
+		values.Resize(len(indices) * width)
+		dest := values.Bytes()
+		var valid *memory.Buffer
+		nulls := 0
+		if nullable {
+			valid = memory.NewResizableBuffer(allocator)
+			defer valid.Release()
+			valid.Resize((len(indices) + 7) / 8)
+			clear(valid.Bytes())
+		}
+		for i, idx := range indices {
+			offset := int(idx.i) * width
+			copy(dest[i*width:(i+1)*width], sources[idx.ri][offset:offset+width])
+			if valid != nil {
+				if chunks[idx.ri].IsValid(int(idx.i)) {
+					bitutil.SetBit(valid.Bytes(), i)
+				} else {
+					nulls++
+				}
 			}
 		}
+		data := array.NewData(dt, len(indices), []*memory.Buffer{valid, values}, nil, nulls, 0)
+		defer data.Release()
+		return array.MakeFromData(data), nil
 	}
-	data := array.NewData(dt, len(indices), []*memory.Buffer{valid, values}, nil, nulls, 0)
-	defer data.Release()
-	return array.MakeFromData(data)
 }
 
-func selectedVariableBytes(chunks []arrow.Array, indices []rowIndex) int {
-	offsets := make([][]int32, len(chunks))
-	for i, chunk := range chunks {
-		if chunk.Len() == 0 {
-			continue
-		}
-		offsets[i] = chunk.(interface{ ValueOffsets() []int32 }).ValueOffsets()
-	}
-	total := 0
-	for _, row := range indices {
-		v := offsets[row.ri]
-		total += int(v[row.i+1] - v[row.i])
-	}
-	return total
-}
-
-func gatherVariableValues[T any, A interface {
+func variableGatherer[T any, A interface {
 	arrow.Array
 	Value(int) T
-}](chunks []arrow.Array, indices []rowIndex, builder interface {
-	Reserve(int)
+	ValueOffsets() []int32
+}](chunks []arrow.Array, builder interface {
+	array.Builder
 	ReserveData(int)
 	AppendValues([]T, []bool)
 },
-) error {
-	size := selectedVariableBytes(chunks, indices)
-	if err := checkArrowOffset(0, size); err != nil {
-		return err
-	}
-	builder.Reserve(len(indices))
-	builder.ReserveData(size)
+) func([]rowIndex) (arrow.Array, error) {
 	sources := make([]A, len(chunks))
+	offsets := make([][]int32, len(chunks))
 	for i, chunk := range chunks {
 		sources[i] = chunk.(A)
-	}
-	// Only references and validity bits are staged here. The builder copies
-	// bytes directly to their final positions in the reserved output buffer.
-	const blockRows = 4096
-	values := make([]T, min(blockRows, len(indices)))
-	valid := make([]bool, len(values))
-	for len(indices) > 0 {
-		n := min(len(values), len(indices))
-		for i, index := range indices[:n] {
-			source := sources[index.ri]
-			valid[i] = source.IsValid(int(index.i))
-			if valid[i] {
-				values[i] = source.Value(int(index.i))
-			} else {
-				var zero T
-				values[i] = zero
-			}
+		if chunk.Len() > 0 {
+			offsets[i] = sources[i].ValueOffsets()
 		}
-		builder.AppendValues(values[:n], valid[:n])
-		indices = indices[n:]
 	}
-	return nil
+	const blockRows = 4096
+	var values []T
+	var valid []bool
+	return func(indices []rowIndex) (arrow.Array, error) {
+		size := 0
+		for _, row := range indices {
+			v := offsets[row.ri]
+			size += int(v[row.i+1] - v[row.i])
+		}
+		if err := checkArrowOffset(0, size); err != nil {
+			return nil, err
+		}
+		builder.Reserve(len(indices))
+		builder.ReserveData(size)
+		// Only references and validity bits are staged here. The builder copies
+		// bytes directly to their final positions in the reserved output buffer.
+		if n := min(blockRows, len(indices)); n > len(values) {
+			values = make([]T, n)
+			valid = make([]bool, n)
+		}
+		for len(indices) > 0 {
+			n := min(len(values), len(indices))
+			for i, index := range indices[:n] {
+				source := sources[index.ri]
+				valid[i] = source.IsValid(int(index.i))
+				if valid[i] {
+					values[i] = source.Value(int(index.i))
+				} else {
+					var zero T
+					values[i] = zero
+				}
+			}
+			builder.AppendValues(values[:n], valid[:n])
+			indices = indices[n:]
+		}
+		return finishColumn(builder), nil
+	}
 }

@@ -321,12 +321,12 @@ func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs
 			if err := outputs.ctx.Err(); err != nil {
 				return err
 			}
-			selected, size := src.Select(rows, outputs.spill.Share)
-			id, err := t.picker.PickSegment(t.req.GetRequestSegments(), t.GetVchannels()[c], t.GetPartitionIDs()[p], size)
+			selected, size := src.Select(rows, outputs.spill.Share, nil)
+			id, err := t.picker.PickSegment(t.req.GetRequestSegments(), t.GetVchannels()[c], t.GetPartitionIDs()[p], size.Logical)
 			if err != nil {
 				return err
 			}
-			if err := outputs.append(id, size, func() (storage.Record, error) {
+			if err := outputs.append(id, size.Buffered, func() (storage.Record, error) {
 				return src.Record(selected, true)
 			}); err != nil {
 				return err

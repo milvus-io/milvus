@@ -1197,7 +1197,7 @@ dataCoord:
     scalarIndexMemoryFactor: 2 # Scalar index including FM index memory multiplier for task admission.
     statsMemoryFactor: 2 # Statistics memory multiplier for task admission.
     compactionMemoryFactor: 2 # Compaction and clustering memory multiplier for task admission.
-    importMemoryFactor: 2 # Import, copy and external refresh memory multiplier for task admission.
+    importMemoryFactor: 3 # Import, copy and external refresh memory multiplier for task admission.
   # PK lookup scheduling and readiness for sealed segments.
   # auto (default) uses either when sort compaction is enabled and none otherwise.
   # either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.

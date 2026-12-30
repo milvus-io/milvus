@@ -38,6 +38,15 @@ func RecordToInsertData(
 	schema *schemapb.CollectionSchema,
 	requiredFields typeutil.Set[int64],
 ) (*InsertData, error) {
+	end := 0
+	if rec != nil {
+		end = rec.Len()
+	}
+	return RecordRangeToInsertData(rec, schema, requiredFields, 0, end)
+}
+
+// RecordRangeToInsertData decodes only the rows needed for one function call.
+func RecordRangeToInsertData(rec Record, schema *schemapb.CollectionSchema, requiredFields typeutil.Set[int64], start, end int) (*InsertData, error) {
 	insertData, err := NewInsertDataBuilder(schema).WithFunctionOutputFields().Build()
 	if err != nil {
 		return nil, err
@@ -46,7 +55,10 @@ func RecordToInsertData(
 		return insertData, nil
 	}
 
-	numRows := rec.Len()
+	if start < 0 || end < start || end > rec.Len() {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid record range [%d,%d) for %d rows", start, end, rec.Len())
+	}
+	numRows := end - start
 
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		fieldID := field.GetFieldID()
@@ -58,9 +70,9 @@ func RecordToInsertData(
 			}
 			continue
 		}
-		if col.Len() != numRows {
+		if col.Len() != rec.Len() {
 			return nil, merr.WrapErrParameterInvalidMsg("field %s (ID=%d) row count mismatch: %d != %d",
-				field.GetName(), fieldID, col.Len(), numRows)
+				field.GetName(), fieldID, col.Len(), rec.Len())
 		}
 		dt := field.GetDataType()
 
@@ -85,7 +97,7 @@ func RecordToInsertData(
 			return nil, merr.WrapErrParameterInvalidMsg("unsupported data type %s for field %s", dt, field.GetName())
 		}
 
-		for i := 0; i < numRows; i++ {
+		for i := start; i < end; i++ {
 			var val any
 			var err error
 			if dt == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
@@ -156,4 +168,35 @@ func TryRecordColumn(rec Record, fieldID FieldID) (col arrow.Array, ok bool) {
 
 	col = rec.Column(fieldID)
 	return col, col != nil
+}
+
+// FunctionOutputRange borrows contiguous BM25 and MinHash results without
+// gathering an index per row. Other layouts use the standard field copier.
+func FunctionOutputRange(field *schemapb.FieldSchema, data FieldData, start, end int) (FieldData, error) {
+	if start == 0 && end == data.RowNum() {
+		return data, nil
+	}
+	if !data.GetNullable() {
+		switch v := data.(type) {
+		case *SparseFloatVectorFieldData:
+			return &SparseFloatVectorFieldData{SparseFloatArray: schemapb.SparseFloatArray{
+				Dim: v.Dim, Contents: v.Contents[start:end],
+			}}, nil
+		case *BinaryVectorFieldData:
+			stride := v.Dim / 8
+			return &BinaryVectorFieldData{Dim: v.Dim, Data: v.Data[start*stride : end*stride]}, nil
+		}
+	}
+	col, err := NewFieldDataBuilder(field.GetDataType(), field).WithCapacity(end - start).Build()
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]int, end-start)
+	for i := range rows {
+		rows[i] = start + i
+	}
+	if err := col.CopyFrom(data, rows); err != nil {
+		return nil, err
+	}
+	return col, nil
 }

@@ -242,7 +242,6 @@ func (b *ClusterBuffer) GetCompactionSegments() []*datapb.CompactionSegment {
 }
 
 func newClusterBuffer(id int, writer *MultiSegmentWriter, clusteringKeyFieldStats *storage.FieldStats) *ClusterBuffer {
-	writer.syncClose = true
 	return &ClusterBuffer{
 		id:                      id,
 		writer:                  writer,
@@ -935,7 +934,6 @@ func (t *clusteringCompactionTask) flushAll(ctx context.Context, spill *storage.
 
 func (b *ClusterBuffer) replay(ctx context.Context, replay *storage.OutputReplay) error {
 	b.writer.ctx = ctx
-	b.writer.syncClose = true
 	defer func() {
 		if !b.closed {
 			_ = b.output.Wait()

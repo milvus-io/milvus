@@ -340,6 +340,9 @@ func TestMixCompactionPropagatesRecordBuilderAppendError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMixCompactionStorageV1SuiteForDirectTest(t)
 			s.setupTestWithTextField()
+			// Keep the deleted and retained rows in one batch so the filter
+			// must append the retained range instead of forwarding a whole batch.
+			s.task.plan.ReadBasisBytes = 1 << 20
 
 			segmentID := int64(700)
 			alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)

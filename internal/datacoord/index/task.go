@@ -177,7 +177,9 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 			return taskresource.Default(), false
 		}
 		if indexType == indexparamcheck.IndexFMINDEX {
-			basis = EstimateFMIndexBuildPeakBytes(basis, segment.GetNumOfRows(), indexParams)
+			// FM models the full peak. Normalize it to one working set so
+			// the default scalar factor of two reserves that peak once.
+			basis = meta.CeilDiv(EstimateFMIndexBuildPeakBytes(basis, segment.GetNumOfRows(), indexParams), 2)
 		}
 		return taskresource.Index(basis, vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)), schema != nil
 	})
