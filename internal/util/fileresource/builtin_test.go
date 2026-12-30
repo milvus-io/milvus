@@ -123,19 +123,19 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 
 	require.NoError(t, os.Remove(path))
 	setVersion("model-0.27.1.tgz", testArchive().digest, "http://mirror.test/model.tgz")
-	a, err := lookupBuiltin(selector)
+	source, err := NewBuiltinSource(cm, selector)
 	require.NoError(t, err)
-	_, err = a.download(t.Context(), builtinTransport(func(req *http.Request) (*http.Response, error) {
+	_, err = source.archive.download(t.Context(), builtinTransport(func(req *http.Request) (*http.Response, error) {
 		require.Equal(t, "http://mirror.test/model.tgz", req.URL.String())
 		return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"http://mirror.test/redirected"}}, Body: http.NoBody}, nil
 	}))
 	require.ErrorContains(t, err, "unexpected HTTP status")
-	err = a.prepare(t.Context(), RestrictSource(cm), 4, builtinTransport(func(*http.Request) (*http.Response, error) {
+	err = source.prepare(t.Context(), 4, builtinTransport(func(*http.Request) (*http.Response, error) {
 		return builtinResponse("fake"), nil
 	}))
 	require.ErrorContains(t, err, "checksum mismatch")
 	require.NoFileExists(t, path)
-	require.NoError(t, a.prepare(t.Context(), RestrictSource(cm), 4, builtinTransport(func(req *http.Request) (*http.Response, error) {
+	require.NoError(t, source.prepare(t.Context(), 4, builtinTransport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.String() != "http://mirror.test/model.tgz" {
 			return nil, fmt.Errorf("unexpected mirror")
 		}
@@ -191,9 +191,9 @@ func TestBuiltinSourceLocal(t *testing.T) {
 	setting := &paramtable.Get().LocalStorageCfg.Path
 	old := setting.SwapTempValue(root)
 	t.Cleanup(func() { setting.SwapTempValue(old) })
-	cm := storage.NewLocalChunkManager()
-	src := RestrictSource(cm)
 	a := testArchive()
+	src, err := a.bind(storage.NewLocalChunkManager())
+	require.NoError(t, err)
 	dst := filepath.Join(root, "file_resource", "builtin", a.filename)
 	var calls atomic.Int32
 	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
@@ -202,18 +202,20 @@ func TestBuiltinSourceLocal(t *testing.T) {
 	})
 	var group errgroup.Group
 	for range 12 {
-		group.Go(func() error { return a.prepare(t.Context(), src, 4, rt) })
+		group.Go(func() error { return src.prepare(t.Context(), 4, rt) })
 	}
 	require.NoError(t, group.Wait())
 	content, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, "data", string(content))
-	require.NoError(t, a.prepare(t.Context(), RestrictSource(storage.NewLocalChunkManager()), 0, rt))
+	reopened, err := a.bind(storage.NewLocalChunkManager())
+	require.NoError(t, err)
+	require.NoError(t, reopened.prepare(t.Context(), 0, rt))
 	require.EqualValues(t, 1, calls.Load())
 
 	// A wrong digest in an existing file must never trigger automatic repair.
 	require.NoError(t, os.WriteFile(dst, []byte("oops"), 0o600))
-	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+	require.ErrorContains(t, src.prepare(t.Context(), 4, rt), "checksum mismatch")
 	content, err = os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, "oops", string(content))
@@ -223,13 +225,15 @@ func TestBuiltinSourceLocal(t *testing.T) {
 func TestBuiltinSourceAcquireAfterRestart(t *testing.T) {
 	setSourceRoot(t, t.TempDir())
 	cm := storage.NewLocalChunkManager()
-	source, err := NewBuiltinSource(cm, "builtin://sudachi/20261015")
+	sudachi, err := lookupBuiltin("builtin://sudachi/20261015")
+	require.NoError(t, err)
+	a := testArchive()
+	a.filename = sudachi.filename
+	source, err := a.bind(cm)
 	require.NoError(t, err)
 	dst := source.Path()
-	a := testArchive()
-	a.filename = filepath.Base(dst)
 	var requests atomic.Int32
-	require.NoError(t, a.prepare(t.Context(), RestrictSource(cm), a.size, builtinTransport(func(*http.Request) (*http.Response, error) {
+	require.NoError(t, source.prepare(t.Context(), a.size, builtinTransport(func(*http.Request) (*http.Response, error) {
 		requests.Add(1)
 		return builtinResponse("data"), nil
 	})))
@@ -265,8 +269,9 @@ func TestBuiltinSourceAcquireAfterRestart(t *testing.T) {
 func TestBuiltinSourceLocalNoReplace(t *testing.T) {
 	root := t.TempDir()
 	setSourceRoot(t, root)
-	src := RestrictSource(storage.NewLocalChunkManager())
 	a := testArchive()
+	src, err := a.bind(storage.NewLocalChunkManager())
+	require.NoError(t, err)
 	dir := filepath.Join(root, "builtin")
 	dst := filepath.Join(dir, a.filename)
 	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
@@ -275,7 +280,7 @@ func TestBuiltinSourceLocalNoReplace(t *testing.T) {
 		}
 		return builtinResponse("data"), nil
 	})
-	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+	require.ErrorContains(t, src.prepare(t.Context(), 4, rt), "checksum mismatch")
 	content, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, "kept", string(content))
@@ -284,20 +289,23 @@ func TestBuiltinSourceLocalNoReplace(t *testing.T) {
 	target := t.TempDir()
 	require.NoError(t, os.Remove(dst))
 	require.NoError(t, os.Symlink(filepath.Join(target, a.filename), dst))
-	require.Error(t, a.prepare(t.Context(), src, 4, rt))
+	require.Error(t, src.prepare(t.Context(), 4, rt))
 	require.NoError(t, os.Remove(dst))
 	require.NoError(t, os.Remove(dir))
 	require.NoError(t, os.Symlink(target, dir))
-	require.Error(t, a.prepare(t.Context(), src, 4, rt))
+	require.Error(t, src.prepare(t.Context(), 4, rt))
 	require.NoFileExists(t, filepath.Join(target, a.filename))
 }
 
 func TestBuiltinSourceRemote(t *testing.T) {
 	setSourceRoot(t, "resources")
 	cm := mocks.NewChunkManager(t)
-	src := RestrictSource(cm)
-	a := testArchive()
+	src, err := testArchive().bind(cm)
+	require.NoError(t, err)
 	dst := "resources/builtin/model.tgz"
+	require.Equal(t, dst, src.Path())
+	// A refresh after DDL admission must not redirect the download or its verification.
+	setSourceRoot(t, "replacement")
 	cm.EXPECT().Size(mock.Anything, dst).Return(0, merr.WrapErrIoKeyNotFound(dst)).Twice()
 	cm.EXPECT().Write(mock.Anything, dst, []byte("data")).Return(nil).Once()
 	cm.EXPECT().Size(mock.Anything, dst).Return(4, nil).Twice()
@@ -306,8 +314,8 @@ func TestBuiltinSourceRemote(t *testing.T) {
 	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
 		return builtinResponse("data"), nil
 	})
-	require.NoError(t, a.prepare(t.Context(), src, 4, rt))
-	require.ErrorContains(t, a.prepare(t.Context(), src, 4, rt), "checksum mismatch")
+	require.NoError(t, src.prepare(t.Context(), 4, rt))
+	require.ErrorContains(t, src.Prepare(t.Context(), 4), "checksum mismatch")
 }
 
 func TestBuiltinMirrorVerification(t *testing.T) {
@@ -375,9 +383,10 @@ func TestBuiltinReleaseRedirect(t *testing.T) {
 
 func TestBuiltinMirrorRetryability(t *testing.T) {
 	setSourceRoot(t, t.TempDir())
-	src := RestrictSource(storage.NewLocalChunkManager())
 	a := testArchive()
 	a.urls = []string{"https://first.invalid/file?token=secret", "https://second.invalid/file?token=secret"}
+	src, err := a.bind(storage.NewLocalChunkManager())
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name      string
 		first     int
@@ -391,7 +400,7 @@ func TestBuiltinMirrorRetryability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mirrors []string
-			err := a.prepare(t.Context(), src, a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
+			err := src.prepare(t.Context(), a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
 				mirrors = append(mirrors, r.URL.Host)
 				resp := builtinResponse("oops") // Correct size, wrong digest.
 				resp.StatusCode = tc.first
@@ -422,15 +431,16 @@ func TestBuiltinDownloadTimeout(t *testing.T) {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
-	src := RestrictSource(storage.NewLocalChunkManager())
-	require.ErrorIs(t, a.prepare(t.Context(), src, 4, rt), context.DeadlineExceeded)
-	require.NoFileExists(t, filepath.Join(src.root, "builtin", a.filename))
+	src, err := a.bind(storage.NewLocalChunkManager())
+	require.NoError(t, err)
+	require.ErrorIs(t, src.prepare(t.Context(), 4, rt), context.DeadlineExceeded)
+	require.NoFileExists(t, src.Path())
 
 	// The HTTP client must not shorten a longer configured download budget.
 	timeout.SwapTempValue("5m")
 	var deadline time.Time
 	earliest := time.Now().Add(5 * time.Minute)
-	require.NoError(t, a.prepare(t.Context(), src, a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
+	require.NoError(t, src.prepare(t.Context(), a.size, builtinTransport(func(r *http.Request) (*http.Response, error) {
 		deadline, _ = r.Context().Deadline()
 		return builtinResponse("data"), nil
 	})))

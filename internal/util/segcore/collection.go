@@ -93,7 +93,7 @@ func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	// NewCollection parses the fields but leaves the native revision at zero.
 	// Immutable QueryView planning collections must carry their logical version
 	// so LazyCheckSchema can backfill older growing segments before reading.
-	if err := collection.updateSchema(req.Schema, uint64(req.Schema.GetVersion()), req.AnalyzerExtraInfo); err != nil {
+	if err := collection.updateSchema(req.Schema, uint64(req.Schema.GetVersion()), schemaBlob); err != nil {
 		collection.Release()
 		return nil, err
 	}
@@ -169,10 +169,11 @@ func (c *CCollection) UpdateIndexMeta(meta *segcorepb.CollectionIndexMeta) error
 }
 
 func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint64) error {
-	return c.updateSchema(sch, version, "")
+	return c.updateSchema(sch, version, nil)
 }
 
-func (c *CCollection) updateSchema(sch *schemapb.CollectionSchema, version uint64, analyzerExtra string) error {
+// Creation reuses the native schema bytes, including any analyzer bindings.
+func (c *CCollection) updateSchema(sch *schemapb.CollectionSchema, version uint64, schemaBlob []byte) error {
 	if sch == nil {
 		return merr.WrapErrServiceInternal("update collection schema with nil")
 	}
@@ -185,9 +186,12 @@ func (c *CCollection) updateSchema(sch *schemapb.CollectionSchema, version uint6
 		return merr.WrapErrServiceInternalMsg("cannot mutate a QueryView schema binding")
 	}
 
-	schemaBlob, err := schemautil.MarshalCollectionSchemaWithAnalyzers(sch, analyzerExtra)
-	if err != nil {
-		return err
+	if schemaBlob == nil {
+		var err error
+		schemaBlob, err = schemautil.MarshalCollectionSchemaForNative(sch)
+		if err != nil {
+			return err
+		}
 	}
 
 	status := C.UpdateSchema(c.ptr, unsafe.Pointer(&schemaBlob[0]), (C.int64_t)(len(schemaBlob)), (C.uint64_t)(version))

@@ -102,7 +102,7 @@ func lookupBuiltin(selector string) (builtinArchive, error) {
 	return builtinArchive{filename: a.Filename, size: a.Size, digest: a.SHA256, urls: a.URLs}, nil
 }
 
-// BuiltinSource pins one version across the unlocked download and registration,
+// BuiltinSource pins the version and destination across the unlocked download and registration,
 // even when an administrator refreshes the catalog in between.
 type BuiltinSource struct {
 	archive builtinArchive
@@ -115,8 +115,15 @@ func NewBuiltinSource(cm storage.ChunkManager, selector string) (*BuiltinSource,
 	if err != nil {
 		return nil, err
 	}
+	return a.bind(cm)
+}
+
+func (a builtinArchive) bind(cm storage.ChunkManager) (*BuiltinSource, error) {
 	source := RestrictSource(cm)
-	dst, err := a.destination(source)
+	if _, local := cm.(*storage.LocalChunkManager); local && (!filepath.IsAbs(source.root) || filepath.Clean(source.root) != source.root) {
+		return nil, merr.WrapErrParameterInvalidMsg("built-in file resource directory must be absolute and clean")
+	}
+	dst, err := source.ResolvePath(source.root + "/builtin/" + a.filename)
 	if err != nil {
 		return nil, err
 	}
@@ -127,14 +134,7 @@ func (b *BuiltinSource) Path() string { return b.path }
 
 // Prepare verifies or downloads the archive and must run outside DDL locks.
 func (b *BuiltinSource) Prepare(ctx context.Context, limit int64) error {
-	return b.archive.prepare(ctx, b.source, limit, nil)
-}
-
-func (a builtinArchive) destination(source *restrictedSource) (string, error) {
-	if _, local := source.cm.(*storage.LocalChunkManager); local && (!filepath.IsAbs(source.root) || filepath.Clean(source.root) != source.root) {
-		return "", merr.WrapErrParameterInvalidMsg("built-in file resource directory must be absolute and clean")
-	}
-	return source.ResolvePath(source.root + "/builtin/" + a.filename)
+	return b.prepare(ctx, limit, nil)
 }
 
 type builtinKey struct {
@@ -146,60 +146,57 @@ type builtinKey struct {
 
 var builtinFlights syncutil.FlightGroup[builtinKey, struct{}]
 
-func (a builtinArchive) prepare(ctx context.Context, source *restrictedSource, limit int64, transport http.RoundTripper) error {
+func (b *BuiltinSource) prepare(ctx context.Context, limit int64, transport http.RoundTripper) error {
+	a := b.archive
 	if limit > 0 && a.size > limit {
 		return merr.WrapErrParameterTooLarge("built-in archive", "exceeds common.fileResource.maxFileSize")
 	}
-	dst, err := a.destination(source)
-	if err != nil {
-		return err
-	}
-	key := builtinKey{cm: source.cm, path: dst, size: a.size, digest: a.digest}
-	_, err = builtinFlights.Do(ctx, key, func(ctx context.Context) (struct{}, error) {
+	key := builtinKey{cm: b.source.cm, path: b.path, size: a.size, digest: a.digest}
+	_, err := builtinFlights.Do(ctx, key, func(ctx context.Context) (struct{}, error) {
 		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		defer cancel()
-		return struct{}{}, a.install(ctx, source, dst, transport)
+		return struct{}{}, b.install(ctx, transport)
 	})
 	return err
 }
 
-func (a builtinArchive) install(ctx context.Context, source *restrictedSource, dst string, transport http.RoundTripper) error {
-	_, local := source.cm.(*storage.LocalChunkManager)
+func (b *BuiltinSource) install(ctx context.Context, transport http.RoundTripper) error {
+	_, local := b.source.cm.(*storage.LocalChunkManager)
 	var dir int
 	if local {
 		var err error
-		dir, err = openBuiltinDir(source.root)
+		dir, err = openBuiltinDir(b.source.root)
 		if err != nil {
 			return err
 		}
 		defer unix.Close(dir)
 	}
 	// An operator can pre-stage the archive for disconnected installations.
-	if ok, err := a.checkStored(ctx, source, dst); err != nil || ok {
+	if ok, err := b.checkStored(ctx); err != nil || ok {
 		return err
 	}
-	if len(a.urls) == 0 {
-		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", a.filename)
+	if len(b.archive.urls) == 0 {
+		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", b.archive.filename)
 	}
-	data, err := a.download(ctx, transport)
+	data, err := b.archive.download(ctx, transport)
 	if err != nil {
 		return err
 	}
 	if local {
-		if err := publishBuiltin(ctx, dir, a.filename, data); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := publishBuiltin(ctx, dir, b.archive.filename, data); err != nil && !errors.Is(err, unix.EEXIST) {
 			return err
 		}
 	} else {
 		// ChunkManager has no conditional PUT. Recheck after the network wait
 		// to verify files staged in the meantime before publishing.
-		if ok, err := a.checkStored(ctx, source, dst); err != nil || ok {
+		if ok, err := b.checkStored(ctx); err != nil || ok {
 			return err
 		}
-		if err := source.cm.Write(ctx, dst, data); err != nil {
+		if err := b.source.cm.Write(ctx, b.path, data); err != nil {
 			return err
 		}
 	}
-	ok, err := a.checkStored(ctx, source, dst)
+	ok, err := b.checkStored(ctx)
 	if err != nil {
 		return err
 	}
@@ -209,28 +206,28 @@ func (a builtinArchive) install(ctx context.Context, source *restrictedSource, d
 	return nil
 }
 
-func (a builtinArchive) checkStored(ctx context.Context, source *restrictedSource, dst string) (bool, error) {
-	size, err := source.Size(ctx, dst)
+func (b *BuiltinSource) checkStored(ctx context.Context) (bool, error) {
+	size, err := b.source.Size(ctx, b.path)
 	if errors.Is(err, merr.ErrIoKeyNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if size != a.size {
+	if size != b.archive.size {
 		return false, merr.WrapErrIoFailedMsg("stored built-in archive has unexpected size")
 	}
-	r, err := source.Reader(ctx, dst)
+	r, err := b.source.Reader(ctx, b.path)
 	if err != nil {
 		return false, err
 	}
 	defer r.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(r, a.size+1))
+	n, err := io.Copy(h, io.LimitReader(r, b.archive.size+1))
 	if err != nil {
 		return false, err
 	}
-	if n != a.size || hex.EncodeToString(h.Sum(nil)) != a.digest {
+	if n != b.archive.size || hex.EncodeToString(h.Sum(nil)) != b.archive.digest {
 		return false, merr.WrapErrIoFailedMsg("stored built-in archive checksum mismatch")
 	}
 	return true, ctx.Err()

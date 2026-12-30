@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -43,6 +44,19 @@ func TestCollection(t *testing.T) {
 	assert.NotNil(t, ccollection.IndexMeta())
 	assert.Equal(t, int64(1), ccollection.ID())
 	defer ccollection.Release()
+}
+
+func TestCollectionMarshalsVersionedSchemaOnce(t *testing.T) {
+	paramtable.Init()
+	schema := mock_segcore.GenTestCollectionSchema("schema-marshal", schemapb.DataType_Int64, false)
+	schema.Version = 2
+	marshal := mockey.Mock(schemautil.MarshalCollectionSchemaWithAnalyzers).Build()
+	defer marshal.UnPatch()
+
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+	require.Equal(t, 1, marshal.Times())
 }
 
 // The WAL ordering token can differ from the logical SchemaVersion. The Go
