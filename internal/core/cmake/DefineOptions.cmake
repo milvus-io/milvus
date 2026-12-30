@@ -67,7 +67,12 @@ define_option(MILVUS_USE_CCACHE "Use ccache when compiling (if available)" ON)
 
 define_option(MILVUS_USE_PCH "Use precompiled headers to speed up compilation" ON)
 
-define_option(MILVUS_UNITY_BUILD "Use CMake unity (jumbo) build to speed up compilation" ON)
+# ASan instrumentation makes large unity files expensive to compile in parallel.
+set(_unity_default ON)
+if(USE_ASAN)
+    set(_unity_default OFF)
+endif()
+define_option(MILVUS_UNITY_BUILD "Use CMake unity (jumbo) build to speed up compilation" ${_unity_default})
 
 define_option(MILVUS_USE_SPLIT_DWARF
         "Split DWARF debug info into external .dwo files for build trees that preserve them" OFF)
