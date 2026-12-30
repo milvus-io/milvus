@@ -171,8 +171,8 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	if err := sendTimeTick(); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(replicaTimeTickPushInterval())
-	defer ticker.Stop()
+	timer := time.NewTimer(replicaTimeTickPushInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -184,22 +184,22 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
 				return err
 			}
-		case <-ticker.C:
+		case <-timer.C:
 			if err := sendTimeTick(); err != nil {
 				return err
 			}
+			timer.Reset(replicaTimeTickPushInterval())
 		}
 	}
 }
 
 func replicaTimeTickPushInterval() time.Duration {
 	cfg := paramtable.Get()
-	tick := max(100*time.Millisecond, cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
-	grace := cfg.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
-	if grace <= 0 {
-		return min(time.Second, max(tick, 200*time.Millisecond))
+	interval := max(100*time.Millisecond, cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
+	if grace := cfg.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond); grace > 0 && grace/2 < interval {
+		interval = max(50*time.Millisecond, grace/2)
 	}
-	return min(time.Second, max(tick, grace/2))
+	return min(time.Second, interval)
 }
 
 func (s *WALReplicaService) PreparingWALHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest) (*streamingpb.PreparingWALHandoffResponse, error) {

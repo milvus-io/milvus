@@ -79,10 +79,11 @@ baseline from ordered WAL records independently of watch delivery.
 With confirmed membership and a nonzero confirmed tick, the writer sends
 `WALReplicaTimeTick(persisted_time_tick, confirmed_time_tick)` immediately
 after the snapshot. The same sender periodically samples both values under
-one MVCC lock and sends only changes. The interval is half the positive grace
-period, bounded below by the larger of 100 ms and the proxy tick interval
-and capped at 1 s. With grace disabled, the lower bound becomes at least
-200 ms. Persisted confirmations advance both frontiers. Volatile confirmations
+one MVCC lock and sends only changes. After each sample the writer recomputes
+the interval from `proxy.timeTickInterval` (default 200 ms), with a 100 ms
+floor. If half of a positive `common.gracefulTime` is shorter, the writer
+uses that half with a 50 ms floor. The final interval is capped at 1 s.
+Persisted confirmations advance both frontiers. Volatile confirmations
 advance only the logical frontier. Each watch tracks its own last sent pair.
 
 The RO ignores older terms, advances each frontier monotonically within a

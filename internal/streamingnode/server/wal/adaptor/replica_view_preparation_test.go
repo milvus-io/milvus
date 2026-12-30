@@ -363,6 +363,59 @@ func TestWriterViewDirectDropRetiresDurableUp(t *testing.T) {
 	f.expectReport(qviews.QueryViewStateDropped)
 }
 
+func TestWriterViewDropWaitsForInFlightUp(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	two, three := f.subscribe(2), f.subscribe(3)
+	f.local.OnReady()
+	two(viewpb.QueryViewState_QueryViewStateReady)
+	three(viewpb.QueryViewState_QueryViewStateReady)
+	f.expectReport(qviews.QueryViewStateReady)
+
+	started := make(chan (<-chan struct{}), 1)
+	resume := make(chan struct{})
+	var putComplete atomic.Bool
+	deleteStarted := make(chan bool, 1)
+	var commit func(context.Context, *streamingpb.WALReplicaTopology, *viewpb.QueryViewOfShard) error
+	defer mockey.Mock(mockey.GetMethod(f.catalog, "CommitReplicaQueryView")).Origin(&commit).To(func(ctx context.Context, topology *streamingpb.WALReplicaTopology, view *viewpb.QueryViewOfShard) error {
+		if view.Meta.State == viewpb.QueryViewState_QueryViewStateUp {
+			started <- ctx.Done()
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			err := commit(ctx, topology, view)
+			putComplete.Store(err == nil)
+			return err
+		}
+		deleteStarted <- putComplete.Load()
+		return commit(ctx, topology, view)
+	}).Build().UnPatch()
+	defer f.control.Stop()
+	up := f.push(qviews.QueryViewStateUp)
+	var canceled <-chan struct{}
+	select {
+	case canceled = <-started:
+	case <-f.ctx.Done():
+		t.Fatal("Up commit did not start")
+	}
+	f.reports = f.push(qviews.QueryViewStateDropped)
+	two(viewpb.QueryViewState_QueryViewStateDown)
+	three(viewpb.QueryViewState_QueryViewStateDown)
+	select {
+	case <-canceled:
+		t.Fatal("Dropped canceled the in-flight Up commit")
+	case <-deleteStarted:
+		t.Fatal("DELETE overtook the in-flight PUT")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(resume)
+	f.expectReport(qviews.QueryViewStateDropped)
+	require.True(t, <-deleteStarted, "DELETE must follow a successful PUT")
+	require.Empty(t, up)
+	f.checkDurableViews(f.v1)
+}
+
 func TestWriterViewDownDuringUpPublication(t *testing.T) {
 	f := newReplicaPreparationTest(t)
 	f.key = f.v1

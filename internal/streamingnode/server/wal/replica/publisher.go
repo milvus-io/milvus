@@ -19,6 +19,10 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
+	// Serialize catalog writes without blocking membership or watch updates.
+	// Never wait for commitLock while holding mu.
+	commitLock chan struct{}
+
 	selfReplicaID  int64
 	sampleTimeTick func() (uint64, uint64)
 	mergeAccess    func(qviews.ShardID, uint64)
@@ -47,6 +51,7 @@ func WithSelfReplicaID(id int64) PublisherOption {
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
+		commitLock:     make(chan struct{}, 1),
 		members:        make(map[int64]bool),
 		subscriptions:  make(map[int64]*Subscription),
 		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
@@ -392,7 +397,6 @@ func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, wa
 			}
 		}
 		changed := p.reportChanged
-		topology := p.topology
 		ready := p.confirmed && len(lagging) == 0
 		proceed := ready || (expired && (commit == nil || p.confirmed))
 		p.mu.Unlock()
@@ -405,6 +409,26 @@ func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, wa
 			}
 			if commit == nil {
 				return nil
+			}
+			select {
+			case p.commitLock <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			// Membership can change while an earlier transaction is in flight.
+			p.mu.Lock()
+			topology, confirmed, closed := p.topology, p.confirmed, p.closed
+			p.mu.Unlock()
+			if !confirmed && !closed {
+				<-p.commitLock
+				continue
+			}
+			defer func() { <-p.commitLock }()
+			if closed {
+				return io.EOF
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			return commit(topology)
 		}

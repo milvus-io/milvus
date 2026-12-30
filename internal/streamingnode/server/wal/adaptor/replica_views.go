@@ -317,12 +317,14 @@ func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey
 	deadline := replicaSyncDeadline()
 	for ctx.Err() == nil {
 		err := h.publisher.WithReports(ctx, key, want, deadline, func(t *streamingpb.WALReplicaTopology) error {
-			ctx, done, admitted := h.persistence.Begin(ctx)
+			// A superseding command must wait for this bounded attempt. Canceling
+			// the RPC early could let its PUT reach the catalog after a DELETE.
+			writerCtx, done, admitted := h.persistence.Begin(h.ctx)
 			if !admitted {
 				return context.Canceled
 			}
 			defer done()
-			attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+			attempt, cancel := context.WithTimeout(writerCtx, 3*time.Second)
 			defer cancel()
 			return catalog.CommitReplicaQueryView(attempt, t, v)
 		})
@@ -340,7 +342,7 @@ func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey
 			h.mu.Unlock()
 			return true
 		}
-		if errors.Is(err, metastore.ErrRecoveryWriterFenced) {
+		if ctx.Err() != nil || errors.Is(err, metastore.ErrRecoveryWriterFenced) {
 			return false
 		}
 		mlog.RatedWarn(ctx, 5, "retrying WAL replica QueryView commit", mlog.String("view", key.String()), mlog.Err(err))

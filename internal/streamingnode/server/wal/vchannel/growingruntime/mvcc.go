@@ -3,6 +3,8 @@ package growingruntime
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -12,20 +14,22 @@ func (r *Runtime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, t
 	if r == nil {
 		return merr.WrapErrServiceInternalMsg("growing runtime is nil")
 	}
-	if err := ctx.Err(); err != nil {
-		// A zero RO wait budget is a non-blocking probe of both watermarks.
-		if snview.ROWaitExpired(ctx) && r.growingWatermark.Current() >= growingTimetick && r.transformWatermark.Current() >= transformTimetick {
-			return nil
-		}
-		return err
+	err := ctx.Err()
+	if err == nil {
+		_, err = r.growingWatermark.Wait(ctx, growingTimetick)
 	}
-	if _, err := r.growingWatermark.Wait(ctx, growingTimetick); err != nil {
-		return err
+	if err == nil {
+		_, err = r.transformWatermark.Wait(ctx, transformTimetick)
 	}
-	if _, err := r.transformWatermark.Wait(ctx, transformTimetick); err != nil {
-		return err
+	if err == nil {
+		err = ctx.Err()
 	}
-	return ctx.Err()
+	// A zero budget or a deadline racing either notification still permits
+	// an immediately visible RO read. Caller cancellation and runtime close win.
+	if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(ctx) && r.growingWatermark.Current() >= growingTimetick && r.transformWatermark.Current() >= transformTimetick {
+		return nil
+	}
+	return err
 }
 
 func (r *Runtime) MayHaveVisibleGrowingSegments(dataVersion qviews.DataVersion, growingTimetick uint64, transformTimetick uint64, partitionIDs []int64) bool {

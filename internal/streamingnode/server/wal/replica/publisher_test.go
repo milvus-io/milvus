@@ -292,6 +292,101 @@ func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
 	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
 }
 
+func TestWithReportsSerializesCommits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		defer p.Close()
+		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 1}, true)
+		p.SetReplicaHooks(func() (uint64, uint64) { return 10, 12 }, nil)
+		key := qviews.QueryViewKey{}
+		const ready = viewpb.QueryViewState_QueryViewStateReady
+		started, release := make(chan struct{}), make(chan struct{})
+		first := make(chan error, 1)
+		go func() {
+			first <- p.WithReports(t.Context(), key, ready, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		<-started
+		commits := make(chan int64, 2)
+		enqueue := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				done <- p.WithReports(ctx, key, ready, time.Time{}, func(snapshot *streamingpb.WALReplicaTopology) error {
+					commits <- snapshot.Revision
+					return nil
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+		second := enqueue(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
+		canceled := enqueue(ctx)
+		cancel()
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		require.Empty(t, commits)
+
+		next := &streamingpb.WALReplicaTopology{Revision: 2}
+		p.SetMembers(next, true)
+		_, confirmed, ok := p.ReplicaTimeTick()
+		require.True(t, ok)
+		require.EqualValues(t, 12, confirmed)
+		revision, floor := p.CleanupFloor(10)
+		require.EqualValues(t, 2, revision)
+		require.EqualValues(t, 10, floor)
+		require.NoError(t, p.WaitReports(t.Context(), key, ready, time.Time{}))
+		close(release)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.EqualValues(t, 2, <-commits)
+	})
+}
+
+func TestWithReportsRechecksMembershipAfterQueueing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		topology := &streamingpb.WALReplicaTopology{Revision: 1}
+		p.SetMembers(topology, true)
+		queue := func(ctx context.Context) <-chan error {
+			p.commitLock <- struct{}{}
+			done := make(chan error, 1)
+			go func() {
+				done <- p.WithReports(ctx, qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
+					return nil
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+		done := queue(t.Context())
+		p.SetMembers(topology, false)
+		<-p.commitLock
+		synctest.Wait()
+		require.Empty(t, done)
+		require.Empty(t, p.commitLock)
+		p.SetMembers(topology, true)
+		require.NoError(t, <-done)
+
+		// Transfer the commit slot, then supersede the operation before it
+		// can recheck the topology under mu.
+		ctx, cancel := context.WithCancel(t.Context())
+		done = queue(ctx)
+		p.mu.Lock()
+		<-p.commitLock
+		cancel()
+		p.mu.Unlock()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		done = queue(t.Context())
+		p.Close()
+		<-p.commitLock
+		require.ErrorIs(t, <-done, io.EOF)
+	})
+}
+
 func TestPublisherReportDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewPublisher(nil)

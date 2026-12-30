@@ -190,6 +190,8 @@ func (w *timeTickWatch) Send(response *streamingpb.WatchWALReplicaStateResponse)
 
 func TestWatchWALReplicaTimeTicks(t *testing.T) {
 	paramtable.Init()
+	grace := &paramtable.Get().CommonCfg.GracefulTime
+	defer grace.SwapTempValue(grace.SwapTempValue("5000"))
 	resource.InitForTest(t)
 	defer resource.Release()
 	synctest.Test(t, func(t *testing.T) {
@@ -220,6 +222,17 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 		require.Equal(t, []types.PChannelInfo{{Name: "p", Term: 4, WALReplicaID: 1, AccessMode: types.AccessModeRW}}, triggers)
 		require.NotNil(t, (<-w.sent).GetSnapshot())
 		require.EqualValues(t, 125, (<-w.sent).GetTimeTick().ConfirmedTimeTick)
+		// The already armed timer samples unchanged values, then picks up
+		// the shorter grace period without reopening the watch.
+		grace.SwapTempValue("150")
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, w.sent)
+		confirmed.Add(1)
+		start := time.Now()
+		require.Equal(t, confirmed.Load(), (<-w.sent).GetTimeTick().ConfirmedTimeTick)
+		require.Equal(t, 75*time.Millisecond, time.Since(start))
+		grace.SwapTempValue("5000")
 		w.requests <- &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_ShardAccess{ShardAccess: &streamingpb.WALReplicaShardAccessReport{ShardAccess: []*streamingpb.WALReplicaShardAccess{{RequestCount: 3}}}}}
 		synctest.Wait()
 		require.EqualValues(t, 3, accesses)
@@ -229,7 +242,7 @@ func TestWatchWALReplicaTimeTicks(t *testing.T) {
 				LocalState: viewpb.QueryViewState_QueryViewStateUp,
 			},
 		}}
-		time.Sleep(time.Minute)
+		time.Sleep(time.Second)
 		p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 100})
 		synctest.Wait()
 		require.Len(t, w.sent, 1)
@@ -259,11 +272,15 @@ func TestReplicaTimeTickPushInterval(t *testing.T) {
 	cfg := paramtable.Get()
 	tick := &cfg.ProxyCfg.TimeTickInterval
 	grace := &cfg.CommonCfg.GracefulTime
-	defer tick.SwapTempValue(tick.SwapTempValue("1"))
-	defer grace.SwapTempValue(grace.SwapTempValue("1"))
-	require.Equal(t, 100*time.Millisecond, replicaTimeTickPushInterval())
-	grace.SwapTempValue("0")
+	defer tick.SwapTempValue(tick.SwapTempValue(tick.DefaultValue))
+	defer grace.SwapTempValue(grace.SwapTempValue(grace.DefaultValue))
 	require.Equal(t, 200*time.Millisecond, replicaTimeTickPushInterval())
+	tick.SwapTempValue("1")
+	grace.SwapTempValue("1")
+	require.Equal(t, 50*time.Millisecond, replicaTimeTickPushInterval())
+	grace.SwapTempValue("0")
+	require.Equal(t, 100*time.Millisecond, replicaTimeTickPushInterval())
+	tick.SwapTempValue("2000")
 	grace.SwapTempValue("10000")
 	require.Equal(t, time.Second, replicaTimeTickPushInterval())
 }
