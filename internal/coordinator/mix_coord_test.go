@@ -386,6 +386,81 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 }
 
+func TestMixCoord_ActivationCommitDuringGracefulStop(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name      string
+		activated bool
+	}{
+		{"shutdown before Healthy", false},
+		{"shutdown after Healthy", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtimeCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			core := &mixCoordImpl{
+				ctx:             t.Context(),
+				runtimeCtx:      runtimeCtx,
+				runtimeCancel:   cancel,
+				session:         &sessionutil.Session{},
+				recoveryBarrier: newRecoveryBarrier(),
+			}
+			core.UpdateStateCode(commonpb.StateCode_StandBy)
+			called := false
+			core.OnActive(func() { called = true })
+			defer mockey.Mock((*mixCoordImpl).initInternal).Return(nil).Build().UnPatch()
+			defer mockey.Mock(datacoord.RegisterDDLCallbacks).Return().Build().UnPatch()
+			defer mockey.Mock(querycoordv2.RegisterDDLCallbacks).Return().Build().UnPatch()
+			defer mockey.Mock(rootcoord.RegisterDDLCallbacks).Return().Build().UnPatch()
+			defer mockey.Mock(RegisterMgrRoute).Return().Build().UnPatch()
+
+			// activateFunc holds activateMu on both sides of the Healthy transition.
+			stopped := make(chan struct{})
+			stopDuringActivation := func(*mixCoordImpl) {
+				go func() {
+					core.GracefulStop()
+					close(stopped)
+				}()
+				require.Eventually(t, core.stopping.Load, 5*time.Second, time.Millisecond)
+				assert.Equal(t, tc.activated, core.isActivated())
+				select {
+				case <-stopped:
+					t.Fatal("GracefulStop returned before activation finished")
+				default:
+				}
+			}
+			if tc.activated {
+				defer mockey.Mock(RegisterWALCallbacks).Return().Build().UnPatch()
+				defer mockey.Mock((*mixCoordImpl).startPosixCleanupTask).To(stopDuringActivation).Build().UnPatch()
+			} else {
+				defer mockey.Mock(RegisterWALCallbacks).To(stopDuringActivation).Build().UnPatch()
+			}
+
+			err := core.activateFunc()
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("GracefulStop did not finish")
+			}
+			assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+			assert.Equal(t, tc.activated, called)
+			if tc.activated {
+				require.NoError(t, err)
+				assert.NoError(t, runtimeCtx.Err())
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.ErrorIs(t, runtimeCtx.Err(), context.Canceled)
+			}
+			select {
+			case <-core.RecoveryDone():
+				assert.True(t, tc.activated)
+			default:
+				assert.False(t, tc.activated)
+			}
+		})
+	}
+}
+
 func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 	paramtable.Init()
 
@@ -433,7 +508,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			core.enableExternalAccess()
+			assert.False(t, core.enableExternalAccess())
 		}()
 
 		<-paused
@@ -492,7 +567,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		}).Build()
 		defer mgrRoute.UnPatch()
 
-		core.enableExternalAccess()
+		assert.True(t, core.enableExternalAccess())
 
 		assert.Equal(t, commonpb.StateCode_Healthy, core.GetStateCode())
 		assert.Equal(t, 1, onActiveCalls)

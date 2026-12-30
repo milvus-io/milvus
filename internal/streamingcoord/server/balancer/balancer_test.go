@@ -26,6 +26,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
@@ -45,6 +46,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestRecoverBalancerCancelsFirstVersionSave(t *testing.T) {
+	client := setupBalancerConfigSource(t)
+	channel.ResetStaticPChannelStatsManager()
+	meta := etcdkv.NewEtcdKV(client, paramtable.Get().EtcdCfg.MetaRootPath.GetValue())
+	catalog := catalogkv.NewCataLog(meta)
+	resource.InitForTest(
+		resource.OptSession(&registeredSession{}),
+		resource.OptStreamingCatalog(catalog),
+		resource.OptTopologyCatalog(catalogkv.NewReplicaTopologyCatalog(meta)),
+		resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()),
+	)
+	defer mockey.Mock(cchannel.Initialize).Return(&streamingpb.CChannelMeta{Pchannel: "p"}, nil).Build().UnPatch()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	save := mockey.Mock(mockey.GetMethod(catalog, "SaveVersion")).To(func(saveCtx context.Context, _ *streamingpb.StreamingVersion) error {
+		// Simulate shutdown during the first write on a fresh cluster.
+		cancel()
+		select {
+		case <-saveCtx.Done():
+			return saveCtx.Err()
+		case <-time.After(5 * time.Second):
+			return context.DeadlineExceeded
+		}
+	}).Build()
+	defer save.UnPatch()
+	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider("p"))
+	require.Equal(t, 1, save.Times())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, b)
+}
 
 func TestBalancerFreezeNodeInOtherResourceGroup(t *testing.T) {
 	// Regression test for #53176: a frozen node that is still in the session

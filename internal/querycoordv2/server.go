@@ -320,6 +320,16 @@ func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) 
 	deps.getCollectionInfo = s.meta.GetCollectionInfo
 	runtime, err := newQViewsRuntime(s.ctx, deps)
 	if err != nil {
+		// Only a successfully constructed runtime takes ownership of these clients.
+		if deps.queryNodeManager != nil {
+			deps.queryNodeManager.Close()
+		}
+		if deps.streamingNodeHandler != nil {
+			deps.streamingNodeHandler.Close()
+		}
+		if deps.streamingCoordClient != nil {
+			deps.streamingCoordClient.Close()
+		}
 		return err
 	}
 	s.qviewsRuntime = runtime

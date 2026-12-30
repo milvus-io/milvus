@@ -221,9 +221,11 @@ func (s *mixCoordImpl) activateFunc() error {
 	if s.stopping.Load() || s.ctx.Err() != nil {
 		return context.Canceled
 	}
+	if !s.enableExternalAccess() {
+		return context.Canceled
+	}
 	mlog.Info(s.ctx, "mixCoord startup success", mlog.String("address", s.session.GetAddress()))
-	s.enableExternalAccess()
-	return err
+	return nil
 }
 
 func (s *mixCoordImpl) initInternal() error {
@@ -309,7 +311,7 @@ func (s *mixCoordImpl) initInternal() error {
 	return nil
 }
 
-func (s *mixCoordImpl) enableExternalAccess() {
+func (s *mixCoordImpl) enableExternalAccess() bool {
 	// Register the callback dependencies before RootCoord callbacks, which may
 	// invoke DataCoord or QueryCoord callbacks while handling collection DDLs.
 	datacoord.RegisterDDLCallbacks(s.datacoordServer)
@@ -319,9 +321,10 @@ func (s *mixCoordImpl) enableExternalAccess() {
 
 	// Only allocation RPCs can run until every callback is registered.
 	if !s.startAndUpdateHealthy() {
-		return
+		return false
 	}
 	s.recoveryBarrier.Ready()
+	return true
 }
 
 func (s *mixCoordImpl) AllocatorsReady() <-chan struct{} {
@@ -361,22 +364,25 @@ func (s *mixCoordImpl) Start() error {
 // starts active-only background work. It returns false when shutdown has
 // already moved the state out of StandBy.
 func (s *mixCoordImpl) startAndUpdateHealthy() bool {
-	if !s.stateCode.CompareAndSwap(int32(commonpb.StateCode_StandBy), int32(commonpb.StateCode_Healthy)) {
+	// GracefulStop must see the activation decision together with Healthy.
+	s.onActiveMu.Lock()
+	if s.stopping.Load() || !s.stateCode.CompareAndSwap(int32(commonpb.StateCode_StandBy), int32(commonpb.StateCode_Healthy)) {
+		s.onActiveMu.Unlock()
 		mlog.Info(s.ctx, "skip mixCoord activation because state is no longer standby",
 			mlog.String("state", s.GetStateCode().String()))
 		return false
 	}
+	s.activated = true
+	fns := s.onActive
+	s.onActive = nil
+	s.onActiveMu.Unlock()
+
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
 	s.startPosixCleanupTask()
 	s.startTiKVGCWorker()
 	RegisterMgrRoute(s)
 
-	s.onActiveMu.Lock()
-	s.activated = true
-	fns := s.onActive
-	s.onActive = nil
-	s.onActiveMu.Unlock()
 	for _, fn := range fns {
 		fn()
 	}
@@ -653,11 +659,15 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.onActiveMu.Lock()
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	s.stopping.Store(true)
+	cancelRuntime := !s.activated
+	s.onActiveMu.Unlock()
+
 	// Startup can be retrying until its context is canceled while holding
 	// activateMu. An active server still needs its runtime to drain gRPC.
-	if !s.isActivated() {
+	if cancelRuntime {
 		s.cancelRuntime()
 	}
 	s.activateMu.Lock()

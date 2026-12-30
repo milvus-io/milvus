@@ -33,7 +33,9 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
@@ -51,6 +53,36 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestInitQViewsRuntimeClosesClientsOnFailure(t *testing.T) {
+	defer mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{}).Build().UnPatch()
+	client, _ := kvfactory.GetEtcdAndPath()
+	deps := newDefaultQViewsRuntimeDependencies(nil, nil, client, nil, nil)
+	// Release the real clients after removing the Close hooks.
+	defer deps.streamingCoordClient.Close()
+	defer deps.streamingNodeHandler.Close()
+	defer deps.queryNodeManager.Close()
+	var closed []string
+	for _, c := range []struct {
+		name   string
+		client any
+	}{
+		{"queryNodeManager", deps.queryNodeManager},
+		{"streamingNodeHandler", deps.streamingNodeHandler},
+		{"streamingCoordClient", deps.streamingCoordClient},
+	} {
+		defer mockey.Mock(mockey.GetMethod(c.client, "Close")).To(func() {
+			closed = append(closed, c.name)
+		}).Build().UnPatch()
+	}
+	defer mockey.Mock(newDefaultQViewsRuntimeDependencies).Return(deps).Build().UnPatch()
+	defer mockey.Mock(newQViewsRuntime).Return(nil, context.Canceled).Build().UnPatch()
+
+	s := &Server{ctx: t.Context(), meta: &meta.Meta{}}
+	require.ErrorIs(t, s.initQViewsRuntime(nil), context.Canceled)
+	require.Nil(t, s.qviewsRuntime)
+	require.Equal(t, []string{"queryNodeManager", "streamingNodeHandler", "streamingCoordClient"}, closed)
+}
 
 func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 	ctx := context.Background()

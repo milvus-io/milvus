@@ -57,9 +57,14 @@ func RecoverBalancer(
 		return nil, merr.Wrap(err, "recover channel manager")
 	}
 	manager.SetLogger(resource.Resource().Logger().With(mlog.FieldComponent("channel-manager")))
-	ctx, cancel := context.WithCancelCause(context.Background())
+	// Persist the first streaming version while startup is still cancelable.
+	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
+		return nil, err
+	}
+
+	balanceCtx, cancel := context.WithCancelCause(context.Background())
 	b := &balancerImpl{
-		ctx:                    ctx,
+		ctx:                    balanceCtx,
 		cancel:                 cancel,
 		lifetime:               typeutil.NewLifetime(),
 		provider:               provider,
@@ -74,9 +79,6 @@ func RecoverBalancer(
 	}
 	b.publishDesiredWriters()
 	b.SetLogger(logger)
-	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
-		return nil, err
-	}
 	b.watchBalanceConfigChanges()
 	go b.execute()
 	return b, nil
