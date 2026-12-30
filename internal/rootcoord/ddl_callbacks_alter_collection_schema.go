@@ -607,8 +607,10 @@ func buildSchemaForDropField(coll *model.Collection, fieldName string, fieldID i
 		if fn, kind := functionReferencing(coll.Functions, droppedField.Name); fn != "" {
 			return nil, nil, nil, merr.WrapErrParameterInvalidMsg("field is referenced by function %s as %s, drop function first", fn, kind)
 		}
-		if ttlField, ok := common.GetStringValue(coll.Properties, common.CollectionTTLFieldKey); ok && ttlField == droppedField.Name {
-			return nil, nil, nil, merr.WrapErrParameterInvalidMsg("cannot drop field %s because it is referenced by collection property %s, drop the property first", droppedField.Name, common.CollectionTTLFieldKey)
+		for _, prop := range coll.Properties {
+			if prop.GetKey() == common.CollectionTTLFieldKey && prop.GetValue() == droppedField.Name {
+				return nil, nil, nil, merr.WrapErrParameterInvalidMsg("cannot drop field %s because it is referenced by collection property %s, drop the property first", droppedField.Name, common.CollectionTTLFieldKey)
+			}
 		}
 		schema = coll.ToCollectionSchemaPB()
 		maxFieldID := maxAssignedFieldIDFromSchema(schema)

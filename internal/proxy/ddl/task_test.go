@@ -1716,7 +1716,14 @@ func TestCreateCollectionTask(t *testing.T) {
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-		// Test duplicate ttl_field key with trailing invalid field
+		// Test duplicate ttl_field key (including two valid fields)
+		task.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: testTTLField},
+			{Key: common.CollectionTTLFieldKey, Value: testTTLField},
+		}
+		err = task.PreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+
 		task.Properties = []*commonpb.KeyValuePair{
 			{Key: common.CollectionTTLFieldKey, Value: testTTLField},
 			{Key: common.CollectionTTLFieldKey, Value: "pk"},
@@ -1724,7 +1731,14 @@ func TestCreateCollectionTask(t *testing.T) {
 		err = task.PreExecute(ctx)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-		// Test duplicate collection.ttl.seconds key with trailing invalid value
+		// Test duplicate collection.ttl.seconds key (including two valid values)
+		task.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLConfigKey, Value: "120"},
+		}
+		err = task.PreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+
 		task.Properties = []*commonpb.KeyValuePair{
 			{Key: common.CollectionTTLConfigKey, Value: "60"},
 			{Key: common.CollectionTTLConfigKey, Value: "bad"},
@@ -6237,10 +6251,10 @@ func TestAlterCollectionTaskValidateTTLAndTTLField(t *testing.T) {
 		assert.NoError(t, task.PreExecute(ctx))
 	})
 
-	t.Run("duplicate ttl.field key with trailing invalid field must fail", func(t *testing.T) {
+	t.Run("duplicate ttl.field key must fail", func(t *testing.T) {
 		col := "alter_dup_ttl_field_" + funcutil.GenRandomStr()
 		createCollectionWithProps(col, nil)
-		for _, secondVal := range []string{"pk", "not_exist", ""} {
+		for _, secondVal := range []string{"ttl", "pk", "not_exist", ""} {
 			task := &AlterCollectionTask{
 				baseTask: baseTask{MetaCache: cache},
 				AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
@@ -6258,10 +6272,10 @@ func TestAlterCollectionTaskValidateTTLAndTTLField(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate ttl.seconds key with trailing invalid value must fail", func(t *testing.T) {
+	t.Run("duplicate ttl.seconds key must fail", func(t *testing.T) {
 		col := "alter_dup_ttl_seconds_" + funcutil.GenRandomStr()
 		createCollectionWithProps(col, nil)
-		for _, secondVal := range []string{"bad", "-2", "3155760001"} {
+		for _, secondVal := range []string{"120", "bad", "-2", "3155760001"} {
 			task := &AlterCollectionTask{
 				baseTask: baseTask{MetaCache: cache},
 				AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
@@ -8167,7 +8181,7 @@ func TestValidateCollectionTTL(t *testing.T) {
 		})
 	}
 
-	t.Run("duplicate_keys_validate_every_occurrence", func(t *testing.T) {
+	t.Run("duplicate_keys_rejected", func(t *testing.T) {
 		hasTTL, err := validateCollectionTTL([]*commonpb.KeyValuePair{
 			{Key: common.CollectionTTLConfigKey, Value: "60"},
 			{Key: common.CollectionTTLConfigKey, Value: "abc"},
@@ -8187,10 +8201,10 @@ func TestValidateCollectionTTL(t *testing.T) {
 			{Key: common.CollectionTTLConfigKey, Value: "120"},
 		})
 		assert.True(t, hasTTL)
-		assert.NoError(t, err)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
-	t.Run("validateTTLField_duplicate_keys_validate_every_occurrence", func(t *testing.T) {
+	t.Run("validateTTLField_duplicate_keys_rejected", func(t *testing.T) {
 		fields := []*schemapb.FieldSchema{
 			{Name: "pk", DataType: schemapb.DataType_Int64},
 			{Name: "ts1", DataType: schemapb.DataType_Timestamptz},
@@ -8222,7 +8236,7 @@ func TestValidateCollectionTTL(t *testing.T) {
 			{Key: common.CollectionTTLFieldKey, Value: "ts2"},
 		}, fields)
 		assert.True(t, hasField)
-		assert.NoError(t, err)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 }
 

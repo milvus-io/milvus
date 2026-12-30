@@ -297,6 +297,9 @@ func validateCollectionTTL(props []*commonpb.KeyValuePair) (bool, error) {
 	found := false
 	for _, pair := range props {
 		if pair.GetKey() == common.CollectionTTLConfigKey {
+			if found {
+				return true, merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLConfigKey)
+			}
 			found = true
 			val, err := strconv.Atoi(pair.GetValue())
 			if err != nil {
@@ -314,6 +317,9 @@ func validateTTLField(props []*commonpb.KeyValuePair, fields []*schemapb.FieldSc
 	found := false
 	for _, pair := range props {
 		if pair.GetKey() == common.CollectionTTLFieldKey {
+			if found {
+				return true, merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLFieldKey)
+			}
 			found = true
 			fieldName := pair.GetValue()
 			matched := false

@@ -1051,14 +1051,23 @@ func TestDDLCallbacksAlterCollectionProperties_TTLValidation(t *testing.T) {
 		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 	})
 
+	appendLegacyProperty := func(t *testing.T, core *Core, dbName, collName string, kv *commonpb.KeyValuePair) {
+		t.Helper()
+		mt := core.meta.(*MetaTable)
+		coll, err := mt.GetCollectionByName(ctx, dbName, collName, typeutil.MaxTimestamp, false)
+		require.NoError(t, err)
+		mt.ddLock.Lock()
+		stored := mt.collID2Meta[coll.CollectionID]
+		stored.Properties = append(stored.Properties, kv)
+		mt.ddLock.Unlock()
+	}
+
 	t.Run("legacy broken ttl_field does not block unrelated alters or cleanup deletes", func(t *testing.T) {
 		core := initStreamingSystemAndCore(t)
 		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
 
 		// Simulate a legacy collection that already persisted a non-Timestamptz ttl_field.
-		coll, err := core.meta.GetCollectionByName(ctx, dbName, collName, typeutil.MaxTimestamp, false)
-		require.NoError(t, err)
-		coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "pk"})
+		appendLegacyProperty(t, core, dbName, collName, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "pk"})
 
 		// Unrelated property alter must succeed.
 		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
@@ -1112,18 +1121,26 @@ func TestDDLCallbacksAlterCollectionProperties_TTLValidation(t *testing.T) {
 			return merr.CheckRPCCall(r, err)
 		}
 
-		// Invalid ttl_field (non-Timestamptz, empty, missing, duplicate bad).
+		// Invalid ttl_field (non-Timestamptz, empty, missing, duplicate keys).
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "pk"}}), merr.ErrParameterInvalid)
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: ""}}), merr.ErrParameterInvalid)
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "missing"}}), merr.ErrParameterInvalid)
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
 			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+		}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
 			{Key: common.CollectionTTLFieldKey, Value: "pk"},
 		}), merr.ErrParameterInvalid)
 
-		// Invalid collection.ttl.seconds.
+		// Invalid or duplicate collection.ttl.seconds.
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "abc"}}), merr.ErrParameterInvalid)
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "-2"}}), merr.ErrParameterInvalid)
+		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLConfigKey, Value: "120"},
+		}), merr.ErrParameterInvalid)
 
 		// Dual-TTL rejected.
 		require.ErrorIs(t, tryCreate([]*commonpb.KeyValuePair{
@@ -1140,6 +1157,87 @@ func TestDDLCallbacksAlterCollectionProperties_TTLValidation(t *testing.T) {
 			{Key: common.CollectionTTLConfigKey, Value: "-1"},
 			{Key: common.CollectionTTLFieldKey, Value: "ttl"},
 		}))
+	})
+
+	t.Run("AlterCollection rejects duplicate TTL property keys", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core)
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLConfigKey, Value: "60"},
+				{Key: common.CollectionTTLConfigKey, Value: "120"},
+			},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+				{Key: common.CollectionTTLFieldKey, Value: "ttl"},
+			},
+		})
+		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+	})
+
+	t.Run("legacy persisted duplicate TTL keys trigger schema refresh, KV-index guard, and ttl_field type validation", func(t *testing.T) {
+		t.Run("non-indexed deduplication publishes schema refresh", func(t *testing.T) {
+			core := initStreamingSystemAndCore(t)
+			dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+			appendLegacyProperty(t, core, dbName, collName, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "120"})
+			assertSchemaVersion(t, ctx, core, dbName, collName, 0)
+
+			resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName,
+				CollectionName: collName,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			assertSchemaVersion(t, ctx, core, dbName, collName, 1)
+		})
+
+		t.Run("KV(unique=true)-indexed deduplication rejected", func(t *testing.T) {
+			coreIdx := initStreamingSystemAndCore(t)
+			dbName2, collName2 := setupCollection(t, coreIdx, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+			appendLegacyProperty(t, coreIdx, dbName2, collName2, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "120"})
+			mixc := imocks.NewMixCoord(t)
+			mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexInfos: []*indexpb.IndexInfo{{
+					IndexName: "pk_idx",
+					State:     commonpb.IndexState_Finished,
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: common.KVIndexType},
+						{Key: common.IndexUniqueKey, Value: "true"},
+					},
+				}},
+			}, nil).Maybe()
+			coreIdx.mixCoord = mixc
+
+			resp, err := coreIdx.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName2,
+				CollectionName: collName2,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+			})
+			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		})
+
+		t.Run("duplicate ttl_field deduplicating to non-timestamptz rejected", func(t *testing.T) {
+			coreField := initStreamingSystemAndCore(t)
+			dbName3, collName3 := setupCollection(t, coreField, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "ttl"})
+			appendLegacyProperty(t, coreField, dbName3, collName3, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "pk"})
+
+			resp, err := coreField.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+				DbName:         dbName3,
+				CollectionName: collName3,
+				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+			})
+			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		})
 	})
 }
 

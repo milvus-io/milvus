@@ -694,11 +694,16 @@ func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
 }
 
 func validateCreateCollectionTTLProperties(props []*commonpb.KeyValuePair, fields []*schemapb.FieldSchema) error {
+	var seenTTLSecs bool
 	var hasActiveCollectionTTL bool
 	var hasTTLField bool
 	for _, pair := range props {
 		switch pair.GetKey() {
 		case common.CollectionTTLConfigKey:
+			if seenTTLSecs {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLConfigKey)
+			}
+			seenTTLSecs = true
 			val, err := strconv.Atoi(pair.GetValue())
 			if err != nil {
 				return merr.WrapErrParameterInvalidMsg("collection TTL is not a valid positive integer")
@@ -710,6 +715,9 @@ func validateCreateCollectionTTLProperties(props []*commonpb.KeyValuePair, field
 				hasActiveCollectionTTL = true
 			}
 		case common.CollectionTTLFieldKey:
+			if hasTTLField {
+				return merr.WrapErrParameterInvalidMsg("duplicate property key %s", common.CollectionTTLFieldKey)
+			}
 			hasTTLField = true
 			fieldName := pair.GetValue()
 			matched := false
