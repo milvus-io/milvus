@@ -296,6 +296,8 @@ type Collection struct {
 	metricType atomic.String // deprecated
 	schema     atomic.Pointer[collectionSchemaSnapshot]
 	isGpuIndex bool
+	// Load scope is immutable after construction. Readers share the set and
+	// the hints' backing array without holding mu.
 	loadFields typeutil.Set[int64]
 	fieldHints []int64
 
@@ -375,7 +377,17 @@ func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSeg
 	createReq.FieldHints = c.fieldHints
 	createReq.ExplicitLoadScope = c.schemaOwner != nil
 	if createReq.LoadInfo != nil && createReq.Prepared == nil {
-		prepared, err := segcore.PrepareSegmentCreate(ctx, &createReq, c.Schema())
+		// Fail before manifest I/O and capture the schema applied to segcore.
+		// QueryView pins an immutable schema binding throughout preparation.
+		c.mu.RLock()
+		if c.ccollection == nil {
+			c.mu.RUnlock()
+			return nil, merr.WrapErrServiceInternal("create segment on released collection")
+		}
+		schema := c.ccollection.Schema()
+		c.mu.RUnlock()
+
+		prepared, err := segcore.PrepareSegmentCreate(ctx, &createReq, schema)
 		if err != nil {
 			return nil, err
 		}
@@ -390,6 +402,7 @@ func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSeg
 	holdTimer := createCollectionHold.Begin()
 	defer holdTimer.End(nil)
 
+	// The collection may have been released while preparing the load info.
 	if c.ccollection == nil {
 		return nil, merr.WrapErrServiceInternal("create segment on released collection")
 	}
@@ -709,6 +722,7 @@ func newCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 // retain the owning collection for this wrapper's entire lifetime. It owns no
 // native resource and must not be passed to DeleteCollection or a manager.
 // Schema and index metadata stay shared; field and partition scope do not.
+// The wrapper's field selection and preload hints must remain immutable.
 func (c *Collection) WithLoadScope(partitions, fields []int64, hints ...[]int64) *Collection {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

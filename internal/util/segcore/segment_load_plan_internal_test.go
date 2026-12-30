@@ -373,6 +373,8 @@ func TestPrepareSegmentCreate_ReusedByCreateCSegmentWithContext(t *testing.T) {
 	}).Build()
 	defer convertPatch.UnPatch()
 
+	closePatch := mockey.Mock((*PreparedSegmentCreate).Close).Return().Build()
+	defer closePatch.UnPatch()
 	req.Prepared = prepared
 	seg, err := CreateCSegmentWithContext(t.Context(), req)
 
@@ -380,6 +382,7 @@ func TestPrepareSegmentCreate_ReusedByCreateCSegmentWithContext(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, seg)
 	seg.Release()
+	require.Zero(t, closePatch.Times(), "the caller owns the supplied Prepared")
 }
 
 func TestPrepareSegmentCreate_GrowingV3ManifestLifecycle(t *testing.T) {

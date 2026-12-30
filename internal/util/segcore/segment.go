@@ -59,7 +59,9 @@ type CreateCSegmentRequest struct {
 	LoadFields        []int64 // independent sealed load scope; never mutates CCollection
 	FieldHints        []int64 // explicit preloads within the bound scope; empty means none
 	ExplicitLoadScope bool    // QN scope distinguishes empty from legacy all-fields
-	Prepared          *PreparedSegmentCreate
+	// Prepared is borrowed for the duration of creation. It must match this
+	// request's schema, load info and field hints. The caller owns Close.
+	Prepared *PreparedSegmentCreate
 }
 
 // PreparedSegmentCreate holds the converted and marshaled segment load info
@@ -72,7 +74,8 @@ type PreparedSegmentCreate struct {
 	manifestSizesComplete bool
 }
 
-// Close releases any manifest opened by PrepareSegmentCreate.
+// Close releases only the manifest opened by PrepareSegmentCreate.
+// It is safe to call again after it returns.
 func (p *PreparedSegmentCreate) Close() {
 	if p == nil || p.ownedManifest == nil {
 		return
@@ -83,6 +86,7 @@ func (p *PreparedSegmentCreate) Close() {
 
 // PrepareSegmentCreate resolves segment manifest stats and marshals the segcore
 // load info without touching the native CCollection pointer.
+// The creator must close the result after use, even if segment creation fails.
 func PrepareSegmentCreate(ctx context.Context, req *CreateCSegmentRequest, schema *schemapb.CollectionSchema) (*PreparedSegmentCreate, error) {
 	if req == nil || req.LoadInfo == nil {
 		return nil, nil

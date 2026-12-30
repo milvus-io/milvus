@@ -590,8 +590,9 @@ func (s *CollectionManagerSuite) TestCreateCSegment_PreparesOutsideCollectionLoc
 	}
 
 	// Assert: collection write lock is acquirable while PrepareSegmentCreate is blocked.
-	s.True(coll.mu.TryLock(), "CreateCSegment held collection mu.RLock during PrepareSegmentCreate")
-	coll.mu.Unlock()
+	if s.True(coll.mu.TryLock(), "CreateCSegment held collection mu.RLock during PrepareSegmentCreate") {
+		coll.mu.Unlock()
+	}
 
 	close(releasePrepare)
 	res := <-done
@@ -607,50 +608,69 @@ func (s *CollectionManagerSuite) TestCreateCSegment_PreparesOutsideCollectionLoc
 	s.False(capturedScope)
 }
 
-func (s *CollectionManagerSuite) TestCreateCSegment_PrepareErrorDoesNotAcquireCollectionLock() {
+func (s *CollectionManagerSuite) TestCreateCSegment_PrepareErrorOutsideCollectionLock() {
 	// Arrange
 	coll := s.cm.Get(1)
 	s.Require().NotNil(coll)
+	appliedSchema := coll.GetCCollection().Schema()
 	wantErr := errors.New("manifest prepare failed")
-	patch := mockey.Mock(segcore.PrepareSegmentCreate).Return(nil, wantErr).Build()
+	patch := mockey.Mock(segcore.PrepareSegmentCreate).To(func(_ context.Context, _ *segcore.CreateCSegmentRequest, schema *schemapb.CollectionSchema) (*segcore.PreparedSegmentCreate, error) {
+		s.Same(appliedSchema, schema)
+		s.Require().True(coll.mu.TryLock(), "preparation must run outside the collection lock")
+		coll.mu.Unlock()
+		return nil, wantErr
+	}).Build()
 	defer patch.UnPatch()
 
-	coll.mu.Lock()
-	defer coll.mu.Unlock()
-
 	// Act
-	done := make(chan error, 1)
-	go func() {
-		_, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
-			SegmentID:   43,
-			SegmentType: SegmentTypeSealed,
-			LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 43},
-		})
-		done <- err
-	}()
+	seg, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
+		SegmentID:   43,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 43},
+	})
 
 	// Assert
-	select {
-	case err := <-done:
-		s.ErrorIs(err, wantErr)
-	case <-time.After(time.Second):
-		s.T().Fatal("CreateCSegment blocked on collection mu even though PrepareSegmentCreate failed")
-	}
+	s.ErrorIs(err, wantErr)
+	s.Nil(seg)
 }
 
-func (s *CollectionManagerSuite) TestCreateCSegment_ReleasedCollectionClosesPrepared() {
+func (s *CollectionManagerSuite) TestCreateCSegment_ReleasedCollectionSkipsPrepare() {
 	// Arrange
 	coll := s.cm.Get(1)
 	s.Require().NotNil(coll)
-	var closeCalls atomic.Int32
-	preparePatch := mockey.Mock(segcore.PrepareSegmentCreate).Return(&segcore.PreparedSegmentCreate{}, nil).Build()
-	defer preparePatch.UnPatch()
-	closePatch := mockey.Mock((*segcore.PreparedSegmentCreate).Close).To(func(*segcore.PreparedSegmentCreate) {
-		closeCalls.Add(1)
-	}).Build()
-	defer closePatch.UnPatch()
-
 	DeleteCollection(coll)
+	preparePatch := mockey.Mock(segcore.PrepareSegmentCreate).Return(nil, errors.New("unexpected manifest read")).Build()
+	defer preparePatch.UnPatch()
+
+	// Act
+	seg, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
+		SegmentID:   45,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 45},
+	})
+
+	// Assert
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "create segment on released collection")
+	s.Nil(seg)
+	s.Zero(preparePatch.Times())
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_ReleaseDuringPrepareClosesPrepared() {
+	// Arrange
+	coll := s.cm.Get(1)
+	s.Require().NotNil(coll)
+	preparePatch := mockey.Mock(segcore.PrepareSegmentCreate).To(func(context.Context, *segcore.CreateCSegmentRequest, *schemapb.CollectionSchema) (*segcore.PreparedSegmentCreate, error) {
+		s.Require().True(coll.mu.TryLock(), "release must be able to acquire the collection lock")
+		coll.mu.Unlock()
+		DeleteCollection(coll)
+		return &segcore.PreparedSegmentCreate{}, nil
+	}).Build()
+	defer preparePatch.UnPatch()
+	closePatch := mockey.Mock((*segcore.PreparedSegmentCreate).Close).Return().Build()
+	defer closePatch.UnPatch()
+	createPatch := mockey.Mock(segcore.CreateCSegmentWithContext).Return(nil, nil).Build()
+	defer createPatch.UnPatch()
 
 	// Act
 	seg, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
@@ -660,9 +680,11 @@ func (s *CollectionManagerSuite) TestCreateCSegment_ReleasedCollectionClosesPrep
 	})
 
 	// Assert
-	s.Error(err)
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "create segment on released collection")
 	s.Nil(seg)
-	s.Equal(int32(1), closeCalls.Load())
+	s.Zero(createPatch.Times())
+	s.Equal(1, closePatch.Times())
 }
 
 func holdSchemaTransitionReader(t *testing.T, collection *Collection) func() {
