@@ -670,18 +670,26 @@ func (r *reader) multiReadWithRetry(ctx context.Context, paths []string) ([][]by
 }
 
 func multiReadWithRetry(ctx context.Context, cm storage.ChunkManager, attempts uint, paths []string) ([][]byte, error) {
-	var result [][]byte
 	representative := ""
 	if len(paths) > 0 {
 		representative = paths[0]
 	}
+	return readBinlogWithRetry(ctx, representative, attempts, func() ([][]byte, error) {
+		return cm.MultiRead(ctx, paths)
+	})
+}
+
+// A header range read and a full download must use the same storage error
+// conversion and retry policy. Decoder and consumer errors never enter here.
+func readBinlogWithRetry[T any](ctx context.Context, key string, attempts uint, read func() (T, error)) (T, error) {
+	var result T
 	err := retry.Handle(ctx, func() (bool, error) {
 		var e error
-		result, e = cm.MultiRead(ctx, paths)
+		result, e = read()
 		if e == nil {
 			return false, nil
 		}
-		e = objectstorage.ToMilvusIoError(representative, e)
+		e = objectstorage.ToMilvusIoError(key, e)
 		if merr.IsNonRetryableErr(e) {
 			return false, e
 		}
