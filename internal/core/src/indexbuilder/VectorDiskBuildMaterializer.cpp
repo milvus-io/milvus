@@ -481,8 +481,8 @@ VectorDiskBuildMaterializer::TryReserveBuild() {
         .rows = static_cast<int64_t>(physical_rows_),
         .dim = raw_dim_,
         .embedding_list_count =
-            embedding_list_ ? static_cast<int64_t>(physical_valid_parents_)
-                            : 0};
+            embedding_list_ ? static_cast<int64_t>(physical_valid_parents_) : 0,
+        .has_cluster_data = cluster_data_ != nullptr};
     return std::visit(
         [&shape](auto& builder) {
             using B = std::decay_t<decltype(builder)>;
@@ -981,6 +981,7 @@ VectorDiskBuildMaterializer::Swap(VectorDiskBuildMaterializer& other) noexcept {
     swap(valid_path_, other.valid_path_);
     swap(offsets_path_, other.offsets_path_);
     swap(scalar_info_path_, other.scalar_info_path_);
+    swap(cluster_data_, other.cluster_data_);
     swap(input_spec_, other.input_spec_);
     swap(builder_, other.builder_);
     swap(op_context_, other.op_context_);
@@ -1028,6 +1029,7 @@ VectorDiskBuildMaterializer::Build() && {
                                      physical_rows_, dim_, std::move(tensor))
                                : nullptr,
                     .raw_file_complete = raw_file_complete,
+                    .cluster_data = cluster_data_,
                 };
                 auto builder = std::move(typed_builder);
                 AssertInfo(builder != nullptr,

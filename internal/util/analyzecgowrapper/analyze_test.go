@@ -46,3 +46,11 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "failed to get cipher plugin")
 }
+
+func TestPreCancelledClusterStatsInitAnalyze(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	handle, err := Analyze(ctx, &clusteringpb.AnalyzeInfo{MaxNormalGroups: 4}, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, handle)
+}
