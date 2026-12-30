@@ -54,6 +54,23 @@ func snapshotWALWriters(t *testing.T, sessions *clientv3.GetResponse) discoverer
 	return writers
 }
 
+func findQueryPlanRoute(response *viewpb.GetQueryPlanResponse, replicaID int64, version *viewpb.QueryViewVersion) (*viewpb.QueryPlanGroup, *viewpb.ReplicaRoute) {
+	for _, group := range response.GetGroups() {
+		for _, route := range group.GetRoutes() {
+			if route.GetReplicaId() != replicaID {
+				continue
+			}
+			if proto.Equal(&viewpb.QueryViewVersion{
+				DataVersion:  group.GetDataVersion(),
+				QueryVersion: route.GetQueryVersion(),
+			}, version) {
+				return group, route
+			}
+		}
+	}
+	return nil, nil
+}
+
 // Keep physical QN metrics separate from durable QV requirements and live SN serving.
 func (s *RawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int64) v3ReadSnapshot {
 	snapshot := v3ReadSnapshot{Loaded: make(map[int64][]v3LoadedIdentity), Serving: make(map[int64][]v3ServingIdentity)}
@@ -89,23 +106,22 @@ func (s *RawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int
 		s.Require().NoError(err)
 		rpcctx := handler.EncodeQueryViewPChannelToOutgoingContext(ctx, assignment.Channel)
 		response, err := viewpb.NewQueryPlanServiceClient(conn).GetQueryPlan(rpcctx, &viewpb.GetQueryPlanRequest{
-			CollectionId: collectionID, ShardId: id.IntoProto(),
+			CollectionId: collectionID, Vchannel: id.VChannel,
 			Mvcc:    &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
 			Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}},
 		})
 		_ = conn.Close()
-		primary := response.GetPrimary()
-		plan := primary.GetPlan()
-		if err != nil || !proto.Equal(plan.GetVersion(), view.GetMeta().GetVersion()) {
+		group, route := findQueryPlanRoute(response, id.ReplicaID, view.GetMeta().GetVersion())
+		if err != nil || group == nil {
 			snapshot.Unserviceable = true
 			continue
 		}
-		s.Require().Positive(plan.GetVersion().GetQueryVersion())
-		growing := primary.GetGrowingInlineResponse().GetStatisticsResponse()
+		s.Require().Positive(route.GetQueryVersion())
+		growing := group.GetGrowingInlineResponse().GetStatisticsResponse()
 		s.Require().NotNil(growing, "statistics must observe the selected SN runtime")
 		snapshot.Growing = snapshot.Growing || growing.GetRowCount() != 0
 		routed := make(map[int64]bool)
-		for _, worker := range plan.GetWorkNodes() {
+		for _, worker := range route.GetWorkNodes() {
 			s.Require().NotNil(worker.GetQueryNode(), "statistics routes sealed reads to QNs")
 			routed[worker.GetQueryNode().GetNodeId()] = true
 		}
