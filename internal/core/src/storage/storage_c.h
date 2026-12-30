@@ -59,7 +59,7 @@ CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config);
 
 bool
-InitLoadCPUQoS(const char* policy);
+InitLoadCPUCgroupPolicy(const char* policy);
 
 // Configure process-wide Arrow CPU/IO pools and the shared storage Tokio
 // runtime. The caller must invoke this once before the first Rust bridge use.

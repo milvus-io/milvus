@@ -23,7 +23,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstdlib>
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/MemFileManagerImpl.h"
 #include "segcore/json_stats/BsonInvertedIndexTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
@@ -421,12 +421,12 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
 };
 
 TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_EQ(readers, 2);
     auto manager = std::make_shared<CountingLegacyChunkManager>(
@@ -475,12 +475,12 @@ TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
 }
 
 TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
     const auto readers = storage::GetQueryReadWorkerLimit();
     ASSERT_GT(readers, 0);
     class FailingManager final : public storage::LocalChunkManager {
@@ -514,12 +514,12 @@ TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
 }
 
 TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
     auto membership = [] {
         std::ifstream groups("/proc/thread-self/cgroup");
         std::string line;
@@ -1946,12 +1946,12 @@ TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
 }
 
 TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
-    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!policy) {
         GTEST_SKIP() << "Requires a delegated cgroup and isolated process";
     }
     milvus::InitCpuNum(2);
-    ASSERT_TRUE(storage::EnableLoadCPUQoS(policy));
+    ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
     auto cache = TestIndexCacheConfig();
     cache.meta.cache_warmup_policy =
         CacheWarmupPolicy::CacheWarmupPolicy_Disable;

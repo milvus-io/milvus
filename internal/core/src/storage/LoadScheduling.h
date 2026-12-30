@@ -25,7 +25,7 @@
 #include "folly/Executor.h"
 #include "storage/LoadPriority.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus {
 struct OpContext;

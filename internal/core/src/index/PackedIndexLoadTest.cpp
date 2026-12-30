@@ -27,7 +27,7 @@
 #include <filesystem>
 #include <future>
 #include <fstream>
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include <array>
 #include <numeric>
 #include "folly/executors/ManualExecutor.h"
@@ -762,17 +762,17 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
         std::string group;
         size_t
         ReadAt(void* data, size_t offset, size_t size) override {
-            if (storage::LoadCPUQoSEnabled()) {
+            if (storage::LoadCPUCgroupPolicyEnabled()) {
                 std::ifstream membership("/proc/thread-self/cgroup");
                 std::getline(membership, group);
             }
             return RemoteInputStream::ReadAt(data, offset, size);
         }
     };
-    if (const auto* mode = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
-        mode && !storage::LoadCPUQoSEnabled() &&
+    if (const auto* mode = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
+        mode && !storage::LoadCPUCgroupPolicyEnabled() &&
         std::string_view(mode).starts_with("cpu.")) {
-        ASSERT_TRUE(storage::EnableLoadCPUQoS(mode));
+        ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(mode));
     }
     auto input = std::make_shared<RecordingStream>(
         std::make_shared<arrow::io::BufferReader>(
@@ -799,7 +799,7 @@ TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
     ASSERT_TRUE(read());
     EXPECT_EQ(first, 42);
     EXPECT_EQ(next, 43);
-    if (storage::LoadCPUQoSEnabled()) {
+    if (storage::LoadCPUCgroupPolicyEnabled()) {
         EXPECT_TRUE(input->group.ends_with("/milvus-load"));
         std::ifstream membership("/proc/thread-self/cgroup");
         std::string parent;

@@ -60,7 +60,7 @@
 #include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadScheduling.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus::segcore::storagev2translator {
 
@@ -423,10 +423,10 @@ GroupChunkTranslator::get_cells_async(
                                           ctx->sequence_id);
     PreparedParquetFiles prepared_files(insert_files_.size());
     const bool foreground =
-        storage::LoadCPUQoSEnabled() &&
+        storage::LoadCPUCgroupPolicyEnabled() &&
         *ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
     // Yield the foreground reader after each distinct file. Keep the
-    // original single submission for background and non-QoS operations.
+    // original submission for background work or a disabled cgroup policy.
     size_t next = 0;
     do {
         auto prepare =

@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -360,7 +360,7 @@ Place(bool background) noexcept {
 #endif
 
 bool
-EnableLoadCPUQoS(std::string_view policy) noexcept {
+EnableLoadCPUCgroupPolicy(std::string_view policy) noexcept {
     return detail::EnableWithProbeGate(policy, {});
 }
 
@@ -386,8 +386,8 @@ detail::EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept {
                 !finished->test_and_set()) {
                 supervisor.detach();
                 LOG_WARN(
-                    "Load CPU QoS setup timed out after 5 seconds. Cleanup may "
-                    "temporarily retain the parent cgroup lock.");
+                    "Load CPU cgroup setup timed out after 5 seconds. Cleanup "
+                    "may temporarily retain the parent cgroup lock.");
                 return false;
             }
             supervisor.join();
@@ -407,7 +407,7 @@ detail::EnableWithProbeGate(std::string_view policy, ProbeGate gate) noexcept {
 }
 
 bool
-LoadCPUQoSEnabled() noexcept {
+LoadCPUCgroupPolicyEnabled() noexcept {
 #ifdef __linux__
     return active.load(std::memory_order_acquire) != nullptr;
 #else
@@ -416,7 +416,8 @@ LoadCPUQoSEnabled() noexcept {
 }
 
 std::shared_ptr<folly::ThreadFactory>
-WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
+WithLoadCPUCgroupPolicy(std::shared_ptr<folly::ThreadFactory> factory,
+                        LoadWorker role) {
 #ifdef __linux__
     return std::make_shared<folly::InitThreadFactory>(
         std::move(factory), [role] { EnsureLoadWorkerPlacement(role); });

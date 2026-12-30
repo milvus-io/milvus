@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "storage/AsyncLoadExecutor.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "log/Log.h"
 
 #include <algorithm>
@@ -52,7 +52,7 @@ struct DefaultExecutorState {
     int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
-    // Published together with the pools by LoadCPUQoSEnabled's release/acquire.
+    // Published with the pools when the load CPU cgroup policy becomes active.
     size_t query_threads = 0;
     size_t sync_threads = 0;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_sync;
@@ -96,7 +96,7 @@ GetDefaultAsyncLoadExecutor() {
 folly::Executor::KeepAlive<>
 SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
                         bool is_query_load) {
-    if (!LoadCPUQoSEnabled()) {
+    if (!LoadCPUCgroupPolicyEnabled()) {
         return executor ? std::move(executor) : GetDefaultAsyncLoadExecutor();
     }
     auto& state = GetDefaultExecutorState();
@@ -154,14 +154,16 @@ GetQuerySyncExecutor() {
 
 size_t
 GetQueryReadWorkerLimit() {
-    return LoadCPUQoSEnabled() ? GetDefaultExecutorState().sync_threads : 0;
+    return LoadCPUCgroupPolicyEnabled() ? GetDefaultExecutorState().sync_threads
+                                        : 0;
 }
 
 size_t
 GetAsyncLoadWorkerLimit() {
     const auto background = static_cast<size_t>(GetAsyncLoadThreadPoolSize());
     const auto& state = GetDefaultExecutorState();
-    return background + (LoadCPUQoSEnabled() ? state.query_threads : 0);
+    return background +
+           (LoadCPUCgroupPolicyEnabled() ? state.query_threads : 0);
 }
 
 void

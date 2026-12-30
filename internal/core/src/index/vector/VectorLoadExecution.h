@@ -73,7 +73,7 @@ CreateVectorSlot(LegacyIndexSource source,
             if (std::exchange(sync_warmup, false)) {
                 executor = folly::getKeepAliveToken(
                     co_await folly::coro::co_current_executor);
-            } else if (storage::LoadCPUQoSEnabled() && ctx &&
+            } else if (storage::LoadCPUCgroupPolicyEnabled() && ctx &&
                        ctx->runtime_load_priority ==
                            LoadSchedulingPriority::Urgent) {
                 // A priority queue cannot preempt a running background

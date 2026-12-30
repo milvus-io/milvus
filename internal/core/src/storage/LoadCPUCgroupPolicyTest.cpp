@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/storage_c.h"
 #ifdef __linux__
 #include <fcntl.h>
@@ -48,18 +48,18 @@
 
 namespace milvus::storage {
 namespace {
-TEST(LoadCPUQoSTest, DisabledPreservesWorkerNames) {
-    auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
+TEST(LoadCPUCgroupPolicyTest, DisabledPreservesWorkerNames) {
+    auto factory = std::make_shared<folly::NamedThreadFactory>("cgroup");
     for (auto role : {LoadWorker::Background, LoadWorker::Foreground}) {
-        auto wrapped = WithLoadCPUQoS(factory, role);
+        auto wrapped = WithLoadCPUCgroupPolicy(factory, role);
         EXPECT_EQ(wrapped->getNamePrefix(), factory->getNamePrefix());
-        auto thread =
-            wrapped->newThread([] { EXPECT_FALSE(LoadCPUQoSEnabled()); });
+        auto thread = wrapped->newThread(
+            [] { EXPECT_FALSE(LoadCPUCgroupPolicyEnabled()); });
         thread.join();
     }
 }
 
-TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
+TEST(LoadCPUCgroupPolicyTest, RejectsInvalidPolicies) {
     for (const auto* policy : {"off",
                                "cpu.idle=0",
                                "cpu.weight=0",
@@ -68,7 +68,7 @@ TEST(LoadCPUQoSTest, RejectsInvalidPolicies) {
                                "cpu.weight.nice=20",
                                "cpu.weight=1,cpu.weight.nice=10",
                                "../cpu.weight=1"}) {
-        EXPECT_FALSE(InitLoadCPUQoS(policy));
+        EXPECT_FALSE(InitLoadCPUCgroupPolicy(policy));
     }
 }
 
@@ -86,8 +86,8 @@ Membership() {
 }
 
 // Run this test alone in a disposable cgroup. Startup policy is process-wide.
-TEST(LoadCPUQoSTest, Placement) {
-    const char* mode = std::getenv("MILVUS_TEST_LOAD_CPU_QOS");
+TEST(LoadCPUCgroupPolicyTest, Placement) {
+    const char* mode = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
     if (!mode) {
         GTEST_SKIP();
     }
@@ -135,7 +135,7 @@ TEST(LoadCPUQoSTest, Placement) {
                 }
             }));
         EXPECT_EQ(last->load(), static_cast<int>(stop));
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         EXPECT_EQ(flock(fd, LOCK_EX | LOCK_NB), -1);
         EXPECT_EQ(errno, EWOULDBLOCK);
         if (early) {
@@ -181,18 +181,18 @@ TEST(LoadCPUQoSTest, Placement) {
             EXPECT_EQ(read_weight(), previous);
         }
         EXPECT_EQ(controllers(), before);
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         return;
     }
     if (std::string(mode) == "fallback") {
-        EXPECT_FALSE(InitLoadCPUQoS("cpu.weight=10"));
-        EXPECT_FALSE(LoadCPUQoSEnabled());
+        EXPECT_FALSE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
+        EXPECT_FALSE(LoadCPUCgroupPolicyEnabled());
         EXPECT_EQ(Membership(), parent);
         return;
     }
     if (std::string_view(mode) == "single-worker") {
         milvus::InitCpuNum(1);
-        ASSERT_TRUE(InitLoadCPUQoS("cpu.weight=10"));
+        ASSERT_TRUE(InitLoadCPUCgroupPolicy("cpu.weight=10"));
         ASSERT_EQ(GetQueryReadWorkerLimit(), 1);
         // Growing field loaders submit a MIDDLE callback that joins its
         // read before returning. A bounded wait catches same-pool deadlocks.
@@ -236,8 +236,8 @@ TEST(LoadCPUQoSTest, Placement) {
         auto& pool = ThreadPools::GetExecutor(priority);
         EXPECT_EQ(folly::via(&pool, &Membership).get(), parent);
     }
-    ASSERT_TRUE(InitLoadCPUQoS(mode));
-    ASSERT_TRUE(LoadCPUQoSEnabled());
+    ASSERT_TRUE(InitLoadCPUCgroupPolicy(mode));
+    ASSERT_TRUE(LoadCPUCgroupPolicyEnabled());
     EXPECT_EQ(Membership(), parent);
     const auto child =
         parent + (parent.ends_with("/") ? "" : "/") + "milvus-load";

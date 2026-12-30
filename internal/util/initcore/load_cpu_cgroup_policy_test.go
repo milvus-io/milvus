@@ -21,7 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestLoadCPUQoSRole(t *testing.T) {
+func TestLoadCPUCgroupPolicyRole(t *testing.T) {
 	for _, tc := range []struct {
 		role        string
 		local, want bool
@@ -33,7 +33,7 @@ func TestLoadCPUQoSRole(t *testing.T) {
 		{typeutil.QueryNodeRole, true, true},
 		{typeutil.StandaloneRole, true, true},
 	} {
-		if got := useQueryNodeLoadCPUQoS(tc.role, tc.local); got != tc.want {
+		if got := useQueryNodeLoadCPUCgroupPolicy(tc.role, tc.local); got != tc.want {
 			t.Errorf("role %s local QueryNode %v got %v, want %v", tc.role, tc.local, got, tc.want)
 		}
 	}

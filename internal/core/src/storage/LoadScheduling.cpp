@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "storage/LoadScheduling.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/AsyncLoadExecutor.h"
 
 #include <algorithm>
@@ -613,7 +613,7 @@ BindLoadWorker(ThreadPoolPriority fallback,
                LoadSchedulingPriority priority,
                uint64_t sequence_id,
                size_t* concurrency) {
-    const bool enabled = LoadCPUQoSEnabled();
+    const bool enabled = LoadCPUCgroupPolicyEnabled();
     if (enabled && priority == LoadSchedulingPriority::Urgent) {
         if (concurrency) {
             *concurrency = GetQueryReadWorkerLimit();
@@ -633,7 +633,8 @@ MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
                      std::shared_ptr<folly::ThreadFactory> thread_factory) {
     auto pool = std::make_unique<StorageReadExecutor>(
         threads,
-        WithLoadCPUQoS(std::move(thread_factory), LoadWorker::Background));
+        WithLoadCPUCgroupPolicy(std::move(thread_factory),
+                                LoadWorker::Background));
     pool->addTaskObserver(
         std::make_unique<RetryPlacement>(LoadWorker::Background));
     return pool;
@@ -658,7 +659,7 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities,
                          LoadWorker role) {
-    thread_factory = WithLoadCPUQoS(std::move(thread_factory), role);
+    thread_factory = WithLoadCPUCgroupPolicy(std::move(thread_factory), role);
     auto& state = GetSchedulingState();
     std::array<size_t, 3> weights;
     bool use_sequence_queue;
@@ -732,7 +733,7 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
     // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
     // Only redirect the leaf queues. Vector reloads select QSLOAD directly.
     if (load_priority == LoadSchedulingPriority::Urgent &&
-        LoadCPUQoSEnabled() &&
+        LoadCPUCgroupPolicyEnabled() &&
         dynamic_cast<StorageReadExecutor*>(executor.get())) {
         executor = GetQuerySyncExecutor();
     }

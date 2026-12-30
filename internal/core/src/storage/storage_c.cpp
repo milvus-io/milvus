@@ -16,7 +16,7 @@
 
 #include "common/CGoCatch.h"
 #include "storage/storage_c.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 #include <algorithm>
 #include <exception>
@@ -185,8 +185,8 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
 }
 
 bool
-InitLoadCPUQoS(const char* policy) {
-    return policy && milvus::storage::EnableLoadCPUQoS(policy);
+InitLoadCPUCgroupPolicy(const char* policy) {
+    return policy && milvus::storage::EnableLoadCPUCgroupPolicy(policy);
 }
 
 CStatus

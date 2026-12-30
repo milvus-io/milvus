@@ -25,7 +25,7 @@ namespace milvus::storage {
 
 // Startup only. No filesystem access when disabled.
 bool
-EnableLoadCPUQoS(std::string_view policy) noexcept;
+EnableLoadCPUCgroupPolicy(std::string_view policy) noexcept;
 
 namespace detail {
 // Synchronization points for deterministic timeout tests.
@@ -60,13 +60,14 @@ class ScopedPoolInitialization {
 }  // namespace detail
 
 bool
-LoadCPUQoSEnabled() noexcept;
+LoadCPUCgroupPolicyEnabled() noexcept;
 
 enum class LoadWorker { Background, Foreground };
 
 // Explicitly place new workers, including those spawned by a background task.
 std::shared_ptr<folly::ThreadFactory>
-WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role);
+WithLoadCPUCgroupPolicy(std::shared_ptr<folly::ThreadFactory> factory,
+                        LoadWorker role);
 
 // Idempotent on the worker. Also handles workers created before activation
 // and retries a failed initial placement on their next dequeue.

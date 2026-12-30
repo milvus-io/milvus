@@ -15,7 +15,7 @@
 
 #include "ThreadPools.h"
 #include "storage/LoadScheduling.h"
-#include "storage/LoadCPUQoS.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/AsyncLoadExecutor.h"
 
 #include <math.h>
