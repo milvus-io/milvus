@@ -8585,7 +8585,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	initMemoryFactor(&p.TaskResourceScalarIndexMemoryFactor, "scalarIndexMemoryFactor", "2", "Scalar index including FM index")
 	initMemoryFactor(&p.TaskResourceStatsMemoryFactor, "statsMemoryFactor", "2", "Statistics")
 	initMemoryFactor(&p.TaskResourceCompactionMemoryFactor, "compactionMemoryFactor", "2", "Compaction and clustering")
-	initMemoryFactor(&p.TaskResourceImportMemoryFactor, "importMemoryFactor", "2", "Import, copy and external refresh")
+	initMemoryFactor(&p.TaskResourceImportMemoryFactor, "importMemoryFactor", "3", "Import, copy and external refresh")
 
 	p.TaskResourceMinTaskMemory = ParamItem{
 		Key:          "dataCoord.taskResource.minTaskMemory",

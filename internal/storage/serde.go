@@ -2171,12 +2171,31 @@ func calculateActualDataSize(a arrow.Array) uint64 {
 	return ActualSizeInBytes(data)
 }
 
+// RecordRangeSize counts uncompressed bytes in [start, end) using the
+// same accounting as GetWrittenUncompressed, without copying column data.
+func RecordRangeSize(schema *schemapb.CollectionSchema, r Record, start, end int) uint64 {
+	if start >= end {
+		return 0
+	}
+	var size uint64
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		if col, ok := TryRecordColumn(r, field.GetFieldID()); ok && col != nil && col.Data() != nil {
+			size += arrayRangeBytes(col.Data(), start, end-start)
+		}
+	}
+	return size
+}
+
 // calculate preciese data size of sliced ArrayData
 func ActualSizeInBytes(data arrow.ArrayData) uint64 {
+	return arrayRangeBytes(data, 0, data.Len())
+}
+
+// Measure a borrowed range without allocating a slice for each list cell.
+func arrayRangeBytes(data arrow.ArrayData, start, length int) uint64 {
 	var size uint64
 	dt := data.DataType()
-	length := data.Len()
-	offset := data.Offset()
+	offset := data.Offset() + start
 	buffers := data.Buffers()
 
 	switch dt.ID() {
@@ -2310,11 +2329,8 @@ func ActualSizeInBytes(data arrow.ArrayData) uint64 {
 		if len(data.Children()) > 0 && buffers[1] != nil {
 			offsets := arrow.Int32Traits.CastFromBytes(buffers[1].Bytes())
 			if offset+length < len(offsets) {
-				child := array.MakeFromData(data.Children()[0])
-				sliced := array.NewSlice(child, int64(offsets[offset]), int64(offsets[offset+length]))
-				size += ActualSizeInBytes(sliced.Data())
-				sliced.Release()
-				child.Release()
+				start, end := offsets[offset], offsets[offset+length]
+				size += arrayRangeBytes(data.Children()[0], int(start), int(end-start))
 			}
 		}
 
@@ -2328,11 +2344,8 @@ func ActualSizeInBytes(data arrow.ArrayData) uint64 {
 		if len(data.Children()) > 0 && buffers[1] != nil {
 			offsets := arrow.Int64Traits.CastFromBytes(buffers[1].Bytes())
 			if offset+length < len(offsets) {
-				child := array.MakeFromData(data.Children()[0])
-				sliced := array.NewSlice(child, offsets[offset], offsets[offset+length])
-				size += ActualSizeInBytes(sliced.Data())
-				sliced.Release()
-				child.Release()
+				start, end := offsets[offset], offsets[offset+length]
+				size += arrayRangeBytes(data.Children()[0], int(start), int(end-start))
 			}
 		}
 

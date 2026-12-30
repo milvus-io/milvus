@@ -311,7 +311,7 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 		return nil, err
 	}
 
-	rows, size := pack.deltaBatch.Rows, pack.deltaBatch.LogicalBytes
+	rows, size := pack.deltaBatch.Rows, pack.deltaBatch.BufferedBytes
 	var tsFrom, tsTo uint64
 	if pack.deltaData != nil {
 		var record storage.Record

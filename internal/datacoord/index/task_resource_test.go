@@ -385,8 +385,9 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 
 	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
 	assert.Positive(t, fieldSize)
-	want := taskresource.Index(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams), false)
-	assert.Equal(t, 2*taskresource.ClampMemory(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
+	peak := estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)
+	want := taskresource.Index((peak+1)/2, false)
+	assert.Equal(t, peak+peak%2, want.Memory)
 
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())
@@ -409,7 +410,7 @@ func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	segment := mt.Segments.GetSegment(3)
 	bound := taskresource.EstimateFieldSize(segment, nil, 102)
 	assert.Positive(t, bound)
-	want := taskresource.Index(estimateFMIndexBuildPeakBytes(bound, taskresource.BigFixtureRows, idx.IndexParams), false)
+	want := taskresource.Index((estimateFMIndexBuildPeakBytes(bound, taskresource.BigFixtureRows, idx.IndexParams)+1)/2, false)
 
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())
@@ -419,7 +420,7 @@ func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	// Once the schema arrives the exact FM-index price replaces the bound.
 	taskresource.PutFixtureSchema(mt, taskresource.FixtureSchema())
 	fieldSize := taskresource.EstimateFieldSize(segment, taskresource.FixtureSchema(), 102)
-	assert.Equal(t, taskresource.Index(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams), false),
+	assert.Equal(t, taskresource.Index((estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)+1)/2, false),
 		it.GetTaskResource())
 }
 

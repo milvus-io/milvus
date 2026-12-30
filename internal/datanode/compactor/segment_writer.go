@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"slices"
+	"sort"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -58,12 +59,9 @@ type MultiSegmentWriter struct {
 	binLogMaxSize uint64
 	batchBytes    uint64
 
-	// Replay owns one live segment writer through Close, including rotations.
-	syncClose   bool
 	textIndexes *compactionTextIndexes
 
-	commits storage.OutputCommits[*datapb.CompactionSegment]
-	res     []*datapb.CompactionSegment
+	res []*datapb.CompactionSegment
 
 	storageVersion int64
 	params         compaction.Params
@@ -200,48 +198,30 @@ func (w *MultiSegmentWriter) sealWriter() error {
 		_ = w.Abort()
 		return err
 	}
-	storageConfig := w.params.StorageConfig
-	writer, id := w.writer, w.currentSegmentID
-	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
-	finish := func() (*datapb.CompactionSegment, error) {
-		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
-		if err != nil {
-			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
-			return nil, err
-		}
-		if len(files) > 0 {
-			// GenerateJSONParams selects V3 for TEXT. Reuse requires its manifest.
-			if result.GetManifest() == "" {
-				return nil, merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", id)
-			}
-			result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, storageConfig)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return result, nil
-	}
-	// Replay reuses the current writer slot. Resident text indexes need
-	// the current segment's columns until the index build completes.
-	if w.textIndexes == nil && !w.syncClose {
-		if err := w.commits.Seal(finish); err != nil {
-			_ = w.Abort()
-			return err
-		}
-		w.writer = nil
-		return nil
-	}
+	// Finalize before opening the next segment. RecordOutput already
+	// overlaps writes with processing and owns the asynchronous handoff.
+	writer := w.writer
 	w.writer = nil
-	if err := ctx.Err(); err != nil {
+	if err := w.ctx.Err(); err != nil {
 		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		return err
 	}
-	result, err := finish()
+	result, err := finalizeCompactionWriter(w.ctx, writer, w.currentSegmentID, w.channel, w.segmentSize, w.storageVersion)
 	if err != nil {
+		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		return err
 	}
+	if len(files) > 0 {
+		if result.GetManifest() == "" {
+			return merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", w.currentSegmentID)
+		}
+		result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, w.params.StorageConfig)
+		if err != nil {
+			return err
+		}
+	}
 	if w.textIndexes != nil {
-		if err := w.textIndexes.buildResident(ctx, result); err != nil {
+		if err := w.textIndexes.buildResident(w.ctx, result); err != nil {
 			return err
 		}
 	}
@@ -261,13 +241,7 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 	if err := w.sealWriter(); err != nil {
 		return err
 	}
-	if err := w.openWriter(newSegmentID); err != nil {
-		if _, prior := w.commits.Wait(); prior != nil {
-			return prior
-		}
-		return err
-	}
-	return nil
+	return w.openWriter(newSegmentID)
 }
 
 func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
@@ -339,12 +313,66 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
-	if err := w.ctx.Err(); err != nil {
+	for start := 0; ; {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+		if err := w.rotateWriterOrGrowCurrent(); err != nil {
+			return err
+		}
+		end := w.cutAtSegmentSize(r, start, r.Len())
+		if start == 0 && end == r.Len() {
+			return w.writeRecord(r)
+		}
+		if err := w.writeSlice(r, start, end); err != nil {
+			return err
+		}
+		if end == r.Len() {
+			return nil
+		}
+		start = end
+	}
+}
+
+// cutAtSegmentSize returns the end of the longest prefix of rows [start, end)
+// of r that the current segment takes: up to and including the row that
+// reaches segmentSize, or all of them when they stay below it. The row that
+// reaches the size stays in the segment, as it does on the WriteValue path,
+// where the size is checked before each row. So a segment exceeds the size by
+// less than its last row, whatever the distribution of the row sizes.
+func (w *MultiSegmentWriter) cutAtSegmentSize(r storage.Record, start, end int) int {
+	if w.segmentSize <= 0 || end-start <= 1 || w.allocator.isSegmentIDBudgetExhausted() {
+		return end
+	}
+	size, done := uint64(w.segmentSize), w.writer.GetWrittenUncompressed()
+	if done >= size {
+		return end
+	}
+	remaining := size - done
+	if storage.RecordRangeSize(w.schema, r, start, end) < remaining {
+		return end
+	}
+	// The size of a range does not decrease when the range grows. Find the
+	// smallest number of rows that reaches the remaining size.
+	rows := 1 + sort.Search(end-start-1, func(i int) bool {
+		return storage.RecordRangeSize(w.schema, r, start, start+i+1) >= remaining
+	})
+	return start + rows
+}
+
+// writeSlice writes rows [start, end) of r to the current segment.
+func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error {
+	rb := storage.NewRecordBuilder(w.schema)
+	defer rb.Release()
+	if err := rb.Append(r, start, end); err != nil {
 		return err
 	}
-	if err := w.rotateWriterOrGrowCurrent(); err != nil {
-		return err
-	}
+	slice := rb.Build()
+	defer slice.Release()
+	return w.writeRecord(slice)
+}
+
+func (w *MultiSegmentWriter) writeRecord(r storage.Record) error {
 	if err := w.writer.Write(r); err != nil {
 		return err
 	}
@@ -387,36 +415,20 @@ func (w *MultiSegmentWriter) FlushChunk() error {
 }
 
 func (w *MultiSegmentWriter) Close() error {
-	if err := w.sealWriter(); err != nil {
-		return err
-	}
-	results, err := w.commits.Wait()
-	if err != nil {
-		return err
-	}
-	w.res = append(w.res, results...)
-	return nil
+	return w.sealWriter()
 }
 
-// Abort discards the active writer and drains any outputs already sealed.
+// Abort discards the active writer.
 func (w *MultiSegmentWriter) Abort() error {
-	if w == nil {
+	if w == nil || w.writer == nil {
 		return nil
-	}
-	_, err := w.commits.Wait()
-	if w.writer == nil {
-		return err
 	}
 	writer := w.writer
 	w.writer = nil
 	if aborter, ok := writer.BinlogRecordWriter.(interface{ Abort() }); ok {
 		aborter.Abort()
-		return err
+		return nil
 	}
 	// Legacy writers require Close for cleanup.
-	closeErr := writer.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return writer.Close()
 }

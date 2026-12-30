@@ -78,6 +78,9 @@ func newTaskRecorder(header, createdTime string) *timerecord.TimeRecorder {
 	return timerecord.NewTimeRecorder(header)
 }
 
+// Bound concurrent probes across V2 and V3 jobs, including prefix expansion.
+var preImportSizeSlots = make(chan struct{}, 8)
+
 // preImportFileSizes obtains physical sizes once, before tasks are published.
 // An unavailable size is left unset so admission uses the segment target.
 func preImportFileSizes(ctx context.Context, mt *meta.Meta, job ImportJob, files []*internalpb.ImportFile) map[int64]int64 {
@@ -92,19 +95,93 @@ func preImportFileSizes(ctx context.Context, mt *meta.Meta, job ImportJob, files
 	if cm == nil {
 		return nil
 	}
+	// Each lookup owns one result. Wait for canceled lookups to release the
+	// shared client before the caller advances the job.
+	results := make([]int64, len(files))
+	var pending sync.WaitGroup
+	options := job.GetOptions()
+schedule:
+	for i, file := range files {
+		select {
+		case <-ctx.Done():
+			break schedule
+		case preImportSizeSlots <- struct{}{}:
+		}
+		pending.Go(func() {
+			defer func() { <-preImportSizeSlots }()
+			if ctx.Err() != nil {
+				return
+			}
+			size, err := importutilv2.GetImportFileSize(ctx, cm, file, options)
+			if err != nil {
+				mlog.Warn(ctx, "preimport file sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Int64("fileID", file.GetId()), mlog.Err(err))
+				return
+			}
+			results[i] = size
+		})
+	}
+	pending.Wait()
 	sizes := make(map[int64]int64, len(files))
-	for _, file := range files {
-		if ctx.Err() != nil {
-			break
+	for i, file := range files {
+		if size := results[i]; size > 0 {
+			sizes[file.GetId()] = size
 		}
-		size, err := importutilv2.GetImportFileSize(ctx, cm, file, job.GetOptions())
-		if err != nil {
-			mlog.Warn(ctx, "preimport file sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Int64("fileID", file.GetId()), mlog.Err(err))
-			continue
-		}
-		sizes[file.GetId()] = size
 	}
 	return sizes
+}
+
+// restoreImportTaskSizes runs once on private catalog records. Size lookups
+// must stay out of GetTaskResource, which runs on the scheduling path.
+func restoreImportTaskSizes(ctx context.Context, mt *meta.Meta, job ImportJob, tasks []ImportTask) {
+	var sourceSizes map[int64]int64
+	var jobFiles map[int64]*internalpb.ImportFile
+	var missing []*internalpb.ImportFile
+	destinations := make(map[int64]*int64)
+	collect := func(file *internalpb.ImportFile, size *int64) {
+		if file != nil && *size == 0 {
+			missing = append(missing, file)
+			destinations[file.GetId()] = size
+		}
+	}
+	for _, task := range tasks {
+		if task.GetState() == datapb.ImportTaskStateV2_Completed || task.GetState() == datapb.ImportTaskStateV2_Failed {
+			continue
+		}
+		switch t := task.(type) {
+		case *reshardTask:
+			record := t.task.Load()
+			if record.GetInputBytes() > 0 {
+				continue
+			}
+			if sourceSizes == nil {
+				completed := filterTasks(tasks, WithType(PreImportTaskV3Type), WithStates(datapb.ImportTaskStateV2_Completed))
+				sourceSizes = preImportV3Sizes(completed)
+			}
+			record.InputBytes = sumKnownBytes(record.GetFileIds(), func(id int64) int64 { return sourceSizes[id] })
+		case *PreImportTask:
+			for _, stat := range t.GetFileStats() {
+				if stat != nil {
+					collect(stat.GetImportFile(), &stat.FileSize)
+				}
+			}
+		case *preImportV3Task:
+			if jobFiles == nil {
+				jobFiles = lo.KeyBy(job.GetFiles(), (*internalpb.ImportFile).GetId)
+			}
+			files := preImportV3FilesByID(t, jobFiles)
+			if metadataOnly, _ := importutilv2.PreImportV3Metadata(files, job.GetOptions()); metadataOnly {
+				continue
+			}
+			for _, stat := range t.GetV3FileStats() {
+				if stat != nil {
+					collect(jobFiles[stat.GetFileId()], &stat.FileSize)
+				}
+			}
+		}
+	}
+	for id, size := range preImportFileSizes(ctx, mt, job, missing) {
+		*destinations[id] = size
+	}
 }
 
 func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
@@ -419,7 +496,10 @@ func AssemblePreImportV3Request(task *preImportV3Task, job ImportJob) (*datapb.P
 }
 
 func preImportV3Files(task *preImportV3Task, job ImportJob) []*internalpb.ImportFile {
-	jobFiles := lo.KeyBy(job.GetFiles(), func(file *internalpb.ImportFile) int64 { return file.GetId() })
+	return preImportV3FilesByID(task, lo.KeyBy(job.GetFiles(), (*internalpb.ImportFile).GetId))
+}
+
+func preImportV3FilesByID(task *preImportV3Task, jobFiles map[int64]*internalpb.ImportFile) []*internalpb.ImportFile {
 	return lo.FilterMap(task.GetV3FileStats(),
 		func(stat *datapb.ImportV3FileStats, _ int) (*internalpb.ImportFile, bool) {
 			file, ok := jobFiles[stat.GetFileId()]

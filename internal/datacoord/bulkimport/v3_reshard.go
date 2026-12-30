@@ -76,13 +76,15 @@ func createReshardTasks(jc *importV3JobContext) error {
 func createTask(jc *importV3JobContext, taskID int64, sources []reshardSource) error {
 	job := jc.job
 	sourceIDs := lo.Map(sources, func(s reshardSource, _ int) int64 { return s.file.GetId() })
-	if _, err := importFragmentSizeBytes(getImportV3Config()); err != nil {
+	fragmentSize, err := importFragmentSizeBytes(getImportV3Config())
+	if err != nil {
 		return err
 	}
 	target := GetSegmentMaxSize(job, jc.indexMeta)
 	inputBytes := sumKnownBytes(sources, func(source reshardSource) int64 { return source.size })
 	task := newReshardTask(&datapb.ReshardTask{
 		SegmentTargetBytes: target,
+		FragmentSizeBytes:  fragmentSize,
 		InputBytes:         inputBytes,
 		JobId:              job.GetJobID(),
 		TaskId:             taskID,

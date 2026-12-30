@@ -513,6 +513,7 @@ func (s *MultiSegmentWriterSuite) TestRotateAllocFailureKeepsCurrentWriterOpen()
 
 func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() {
 	writer := &MultiSegmentWriter{
+		ctx: context.Background(),
 		writer: &storage.BinlogValueWriter{
 			BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: 2},
 			SerializeWriter:    closeErrSerializeWriter{err: allocator.NewIDExhaustedError(0, 0, 1)},
@@ -524,14 +525,11 @@ func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() 
 		channel:          s.channel,
 	}
 
-	var err error
-	s.NotPanics(func() {
-		s.Require().NoError(writer.sealWriter())
-		err = writer.Close()
-	})
+	err := writer.sealWriter()
 	s.True(allocator.IsIDExhausted(err))
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
+	s.NoError(writer.Close())
 }
 
 func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
@@ -566,6 +564,7 @@ func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
 func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
 	closeErr := errors.New("close failed")
 	writer := &MultiSegmentWriter{
+		ctx: context.Background(),
 		writer: &storage.BinlogValueWriter{
 			SerializeWriter: closeErrSerializeWriter{err: closeErr},
 		},
@@ -672,6 +671,32 @@ func (s *MultiSegmentWriterSuite) TestWriteWithRecord() {
 		totalRows += segment.NumOfRows
 	}
 	s.Equal(int64(numRows), totalRows)
+}
+
+func (s *MultiSegmentWriterSuite) TestWriteSplitsRecordOnSegmentSize() {
+	schema := s.genSimpleSchema()
+	values := make([]*storage.Value, 100)
+	for i := range values {
+		values[i] = s.genTestValue(int64(i))
+	}
+	record, err := storage.ValueSerializer(values, schema)
+	s.Require().NoError(err)
+	defer record.Release()
+
+	// The second batch crosses the target after 50 more rows. There is
+	// no third write to trigger rotation before Close.
+	size := storage.RecordRangeSize(schema, record, 0, 100) + storage.RecordRangeSize(schema, record, 0, 50)
+	writer, err := NewMultiSegmentWriter(context.Background(), s.mockBinlogIO,
+		NewCompactionAllocator(s.mockAlloc, s.mockAlloc), int64(size), schema, s.params,
+		200, s.partitionID, s.collectionID, s.channel, s.batchSize, storage.WithStorageConfig(s.params.StorageConfig))
+	s.Require().NoError(err)
+	s.Require().NoError(writer.Write(record))
+	s.Require().NoError(writer.Write(record))
+	s.Require().NoError(writer.Close())
+	segments := writer.GetCompactionSegments()
+	s.Require().Len(segments, 2)
+	s.EqualValues(150, segments[0].GetNumOfRows())
+	s.EqualValues(50, segments[1].GetNumOfRows())
 }
 
 func (s *MultiSegmentWriterSuite) TestEmptyWriter() {

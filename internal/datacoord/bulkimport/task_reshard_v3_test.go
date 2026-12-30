@@ -403,3 +403,19 @@ func TestReshardQueryFailsOnCorruptManifest(t *testing.T) {
 
 	task.QueryTaskOnWorker(cluster)
 }
+
+func TestReshardTaskWireCompatibility(t *testing.T) {
+	// A pre-upgrade record contains only the measured size (field 13).
+	var task datapb.ReshardTask
+	require.NoError(t, proto.Unmarshal([]byte{13 << 3, 42}, &task))
+	require.Equal(t, int64(42), task.GetDecodedBytes())
+	require.Zero(t, task.GetInputBytes())
+	require.Zero(t, task.GetFragmentSizeBytes())
+	task.InputBytes = 123
+	task.FragmentSizeBytes = 128 << 20
+	encoded, err := proto.Marshal(&task)
+	require.NoError(t, err)
+	var restored datapb.ReshardTask
+	require.NoError(t, proto.Unmarshal(encoded, &restored))
+	require.True(t, proto.Equal(&task, &restored))
+}

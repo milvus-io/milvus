@@ -1239,6 +1239,37 @@ func TestSortChunksBeforeGather(t *testing.T) {
 	require.Equal(t, []string{"abcdefgh", "abcdefgh", "x", "y"}, values)
 }
 
+func TestListElementBudget(t *testing.T) {
+	var counts listElements
+	require.True(t, counts.add(0, 0, maxListElements-1))
+	require.True(t, counts.add(1, 0, maxListElements))
+	require.True(t, counts.add(0, 0, 1))
+	require.False(t, counts.add(0, 0, 1))
+	require.False(t, counts.add(1, 0, 1))
+	clear(counts)
+	require.True(t, counts.add(1, 0, 1))
+}
+
+func TestNestedListElementBudget(t *testing.T) {
+	builder := array.NewListBuilder(memory.DefaultAllocator, arrow.ListOf(arrow.FixedWidthTypes.Boolean))
+	defer builder.Release()
+	inner := builder.ValueBuilder().(*array.ListBuilder)
+	builder.Append(true)
+	inner.Append(true)
+	inner.ValueBuilder().(*array.BooleanBuilder).AppendValues([]bool{true, false}, nil)
+	col := builder.NewArray()
+	defer col.Release()
+
+	var counts listElements
+	require.True(t, counts.add(0, 1, maxListElements-1))
+	_, fits := counts.measure(0, col, 0, appendValueDefault{})
+	require.False(t, fits)
+	clear(counts)
+	size, fits := counts.measure(0, col, 0, appendValueDefault{})
+	require.True(t, fits)
+	require.Equal(t, 4+ActualSizeInBytes(col.(*array.List).ListValues().Data()), size)
+}
+
 func TestArrowOffsetBoundary(t *testing.T) {
 	const limit = 1<<31 - 1
 	require.NoError(t, checkArrowOffset(limit-1, 1))

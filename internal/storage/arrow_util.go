@@ -540,31 +540,89 @@ func appendSelectedPrimitive[T any, B interface {
 	}
 }
 
-// variableValueBytes includes the offset and any default that replaces a null.
-func variableValueBytes(col arrow.Array, row int, defaults appendValueDefault) uint64 {
+// List offsets count children, not bytes. A bit-packed column can reach
+// the offset limit well before the byte budget. Keep half the int32 range
+// in reserve, independently for each output column.
+const maxListElements = math.MaxInt32 / 2
+
+type listLevel struct {
+	field, depth int
+}
+
+type listElements map[listLevel]int64
+
+func (counts *listElements) add(field, depth int, n int64) bool {
+	if *counts == nil {
+		*counts = make(listElements)
+	}
+	key := listLevel{field, depth}
+	(*counts)[key] += n
+	return (*counts)[key] <= maxListElements
+}
+
+// measure includes offsets and any default that replaces a null.
+func (counts *listElements) measure(field int, col arrow.Array, row int, defaults appendValueDefault) (uint64, bool) {
 	switch a := col.(type) {
 	case *array.String:
 		if a.IsNull(row) {
-			return 4 + uint64(len(defaults.value.GetStringData()))
+			return 4 + uint64(len(defaults.value.GetStringData())), true
 		}
-		return 4 + uint64(a.ValueLen(row))
+		return 4 + uint64(a.ValueLen(row)), true
 	case *array.Binary:
 		if a.IsNull(row) {
-			return 4 + uint64(len(defaults.value.GetBytesData())+len(defaults.geometryWKB))
+			return 4 + uint64(len(defaults.value.GetBytesData())+len(defaults.geometryWKB)), true
 		}
-		return 4 + uint64(a.ValueLen(row))
+		return 4 + uint64(a.ValueLen(row)), true
 	case *array.List:
 		start, end := a.ValueOffsets(row)
-		values := array.NewSliceData(a.ListValues().Data(), start, end)
-		defer values.Release()
-		return 4 + ActualSizeInBytes(values)
+		// Every ListBuilder has an independent child offset, including
+		// inner lists whose child counts can dwarf the outer count.
+		lo, hi := start, end
+		for depth, current := 0, a; lo < hi; depth++ {
+			if !counts.add(field, depth, hi-lo) {
+				return 0, false
+			}
+			child, ok := current.ListValues().(*array.List)
+			if !ok {
+				break
+			}
+			lo, _ = child.ValueOffsets(int(lo))
+			_, hi = child.ValueOffsets(int(hi - 1))
+			current = child
+		}
+		return 4 + arrayRangeBytes(a.ListValues().Data(), int(start), int(end-start)), true
 	}
-	return 0
+	return 0, true
+}
+
+// FunctionBatchRows bounds the work sent to a runner before its outputs
+// exist. Fixed vectors have a known stride. For sparse outputs only the
+// offset is known, so also cap the number of rows materialized at once.
+// OutputBatchEnd applies actual widths before building Arrow buffers.
+func FunctionBatchRows(fields []*schemapb.FieldSchema, limit uint64) int {
+	const maxSparseRows = 4096
+	rows := math.MaxInt
+	var width uint64
+	for _, field := range fields {
+		if field.GetDataType() == schemapb.DataType_SparseFloatVector {
+			rows = maxSparseRows
+			width += 4
+		} else if typeutil.IsFixDimVectorType(field.GetDataType()) {
+			dim, err := typeutil.GetDim(field)
+			if err == nil && dim > 0 {
+				width += uint64(math.Ceil(float64(dim) * typeutil.VectorTypeSize(field.GetDataType())))
+			}
+		}
+	}
+	if limit > 0 && width > 0 {
+		return int(min(uint64(rows), max(1, limit/width)))
+	}
+	return rows
 }
 
 // OutputBatchEnd bounds a contiguous batch before computed fields become
 // Arrow arrays. Include the actual widths of the generated columns.
-func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[FieldID]FieldData, start int, limit uint64) (int, error) {
+func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[FieldID]FieldData, start, end int, limit uint64) (int, error) {
 	var fixed uint64
 	var variable []arrow.Array
 	var defaults []appendValueDefault
@@ -572,6 +630,9 @@ func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[F
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		id := field.GetFieldID()
 		if data, ok := outputs[id]; ok {
+			if data == nil || data.RowNum() != end {
+				return 0, merr.WrapErrDataIntegrityMsg("unexpected row count for output field %d", id)
+			}
 			generated = append(generated, data)
 			if _, sparse := data.(*SparseFloatVectorFieldData); sparse {
 				fixed += 4 // Binary offset
@@ -593,10 +654,15 @@ func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[F
 		variable = append(variable, col)
 		defaults = append(defaults, d)
 	}
-	for row := start; row < rec.Len(); row++ {
+	var counts listElements
+	for row := start; row < end; row++ {
 		size := fixed
 		for j, col := range variable {
-			size += variableValueBytes(col, row, defaults[j])
+			width, fits := counts.measure(j, col, row, defaults[j])
+			if !fits {
+				return max(row, start+1), nil
+			}
+			size += width
 		}
 		for _, data := range generated {
 			size += uint64(data.GetRowSize(row))
@@ -606,7 +672,7 @@ func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[F
 		}
 		limit -= size
 	}
-	return rec.Len(), nil
+	return end, nil
 }
 
 // SelectedRowsWithin returns the prefix that fits in the remaining output
@@ -639,17 +705,29 @@ func (b *RecordBuilder) selectedRowsWithin(columns []arrow.Array, rows []int, li
 		return 0, err
 	}
 	var fixed uint64
-	for _, col := range columns {
+	var counts listElements
+	for j, col := range columns {
+		list, ok := b.builders[j].(*array.ListBuilder)
+		for depth := 0; ok; depth++ {
+			counts.add(j, depth, int64(list.ValueBuilder().Len()))
+			list, ok = list.ValueBuilder().(*array.ListBuilder)
+		}
 		if dt, ok := col.DataType().(arrow.FixedWidthDataType); ok {
 			fixed += uint64(max(dt.Bytes(), 1))
 		}
 	}
 	for i, row := range rows {
 		size := fixed
+		fits := true
 		for j, col := range columns {
-			size += variableValueBytes(col, row, b.defaults[j])
+			width, ok := counts.measure(j, col, row, b.defaults[j])
+			if !ok {
+				fits = false
+				break
+			}
+			size += width
 		}
-		if size > limit {
+		if !fits || size > limit {
 			if i == 0 && b.nRows == 0 {
 				return 1, nil
 			}

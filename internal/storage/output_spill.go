@@ -24,14 +24,14 @@ import (
 // OutputBatch owns the selected rows until the writer takes them or they
 // have been copied to the local spill file.
 type OutputBatch struct {
-	Records            []Record
-	Rows, LogicalBytes int64
+	Records             []Record
+	Rows, BufferedBytes int64
 }
 
 func (b *OutputBatch) add(record Record, size int64) {
 	b.Records = append(b.Records, record)
 	b.Rows += int64(record.Len())
-	b.LogicalBytes += size
+	b.BufferedBytes += size
 }
 
 func (b *OutputBatch) Release() {
@@ -50,7 +50,7 @@ type OutputBuffer struct {
 // Append makes room before gathering rows. A single oversized row is
 // indivisible. Passing nil for send stages each piece for ordered replay.
 func (b *OutputBuffer) Append(s *OutputSpill, size int64, gather func() (Record, error), send func(OutputBatch) error) error {
-	if size > s.Share-b.LogicalBytes {
+	if size > s.Share-b.BufferedBytes {
 		if err := b.Flush(s, send); err != nil {
 			return err
 		}
@@ -60,7 +60,7 @@ func (b *OutputBuffer) Append(s *OutputSpill, size int64, gather func() (Record,
 		return err
 	}
 	b.add(record, size)
-	if b.LogicalBytes >= s.Share {
+	if b.BufferedBytes >= s.Share {
 		return b.Flush(s, send)
 	}
 	return nil
@@ -103,8 +103,8 @@ func (b *OutputBuffer) stage(s *OutputSpill, input OutputBatch) error {
 
 // One range covers the consecutive IPC records of one bucket buffer.
 type spillRange struct {
-	begin, end         int
-	rows, logicalBytes int64
+	begin, end          int
+	rows, bufferedBytes int64
 }
 
 // OutputSpill uses one scratch file per task. The task's destinations share
@@ -170,7 +170,7 @@ func (s *OutputSpill) open(first *simpleArrowRecord) error {
 func (s *OutputSpill) append(input OutputBatch) (spillRange, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	piece := spillRange{begin: s.records, rows: input.Rows, logicalBytes: input.LogicalBytes}
+	piece := spillRange{begin: s.records, rows: input.Rows, bufferedBytes: input.BufferedBytes}
 	for _, record := range input.Records {
 		r, ok := record.(*simpleArrowRecord)
 		if !ok {
@@ -216,7 +216,7 @@ func (s *OutputSpill) read(ctx context.Context, reader *ipc.FileReader, piece sp
 		r := NewSimpleArrowRecord(record, s.field2Col)
 		input.Records = append(input.Records, r)
 	}
-	input.LogicalBytes += piece.logicalBytes
+	input.BufferedBytes += piece.bufferedBytes
 	input.Rows += piece.rows
 	return nil
 }

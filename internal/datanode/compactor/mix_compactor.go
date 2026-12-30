@@ -237,7 +237,7 @@ func (t *mixCompactionTask) mergeSplit(
 
 	budget := compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
-	mWriter.syncClose = true
+
 	readBufferSize := budget.ReadBatchBytes(1)
 	for _, seg := range t.plan.GetSegmentBinlogs() {
 		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, readBufferSize)

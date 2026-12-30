@@ -157,9 +157,8 @@ func (c *Checker) runStateMachineLoop() {
 			jobs := c.importMeta.GetJobBy(c.ctx,
 				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
 				WithoutJobStates(internalpb.ImportJobState_Completed))
-			// All pending jobs share one best-effort sizing deadline. State
-			// transitions continue even when the sizing budget is exhausted.
-			sizingCtx, cancel := context.WithTimeout(c.ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
+			// Advance active jobs before any pending job probes remote storage.
+			var pending []ImportJob
 			for _, job := range jobs {
 				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
 					// wait for all channels to send signals
@@ -171,7 +170,7 @@ func (c *Checker) runStateMachineLoop() {
 				}
 				switch job.GetState() {
 				case internalpb.ImportJobState_Pending:
-					c.CheckPendingJob(sizingCtx, job)
+					pending = append(pending, job)
 				case internalpb.ImportJobState_PreImporting:
 					c.CheckPreImportingJob(job)
 				case internalpb.ImportJobState_AssigningIDRange:
@@ -189,6 +188,12 @@ func (c *Checker) runStateMachineLoop() {
 				case internalpb.ImportJobState_Failed:
 					c.CheckFailedJob(job)
 				}
+			}
+			// All pending jobs share one best-effort sizing deadline. State
+			// transitions continue even when the sizing budget is exhausted.
+			sizingCtx, cancel := context.WithTimeout(c.ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
+			for _, job := range pending {
+				c.CheckPendingJob(sizingCtx, job)
 			}
 			cancel()
 		}

@@ -1293,8 +1293,10 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 	batches := newMaterializedBatches(read, materializer, writerResult.batchBytes)
 	defer batches.release()
-	// A partial rewrite writes only the new fields.
-	batches.schema = outputSchema
+	// Slice existing function inputs with each compute window, even though
+	// only the newly appended fields are written.
+	batches.inputSchema = inputSchema
+	batches.outputSchema = outputSchema
 	for {
 		start, previousRead := time.Now(), readDuration
 		wrapped, err := batches.Next()

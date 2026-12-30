@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -279,41 +278,21 @@ func (p *preImportV3Task) QueryTaskOnWorker(cluster session.Cluster) {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.String("reason", resp.GetReason()))...)
 		return
 	}
-	actions := []UpdateAction{}
-	if resp.GetState() == datapb.ImportTaskStateV2_InProgress {
-		stats := resp.GetFileStats()
-		if stats == nil {
-			return
-		}
-		// Preserve the pre-dispatch size until the worker reports a result.
-		knownSizes := lo.SliceToMap(p.GetV3FileStats(), func(file *datapb.ImportV3FileStats) (int64, int64) {
-			return file.GetFileId(), file.GetFileSize()
-		})
-		for _, file := range stats {
-			if file != nil && file.GetFileSize() == 0 {
-				file.FileSize = knownSizes[file.GetFileId()]
-			}
-		}
-		actions = append(actions, UpdateV3FileStats(stats))
+	// The worker publishes file statistics together with completion.
+	if resp.GetState() != datapb.ImportTaskStateV2_Completed {
+		return
 	}
-	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
-		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
-		actions = append(actions, UpdateState(datapb.ImportTaskStateV2_Completed))
-	}
-	if len(actions) > 0 {
-		err = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), actions...)
-		if err != nil {
-			mlog.Warn(context.TODO(), "update preimport v3 task failed", WrapTaskLog(p, mlog.Err(err))...)
-			return
-		}
+	err = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(),
+		UpdateV3FileStats(resp.GetFileStats()), UpdateState(datapb.ImportTaskStateV2_Completed))
+	if err != nil {
+		mlog.Warn(context.TODO(), "update preimport v3 task failed", WrapTaskLog(p, mlog.Err(err))...)
+		return
 	}
 	mlog.Info(context.TODO(), "query preimport v3", WrapTaskLog(p, mlog.String("respState", resp.GetState().String()),
 		mlog.Any("fileStats", resp.GetFileStats()))...)
-	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
-		preimportDuration := p.GetTR().RecordSpan()
-		metrics.ImportTaskLatency.WithLabelValues(metrics.ImportStagePreImport, p.GetType().String()).Observe(float64(preimportDuration.Milliseconds()))
-		mlog.Info(context.TODO(), "preimport v3 done", WrapTaskLog(p, mlog.Duration("taskTimeCost/preimport", preimportDuration))...)
-	}
+	preimportDuration := p.GetTR().RecordSpan()
+	metrics.ImportTaskLatency.WithLabelValues(metrics.ImportStagePreImport, p.GetType().String()).Observe(float64(preimportDuration.Milliseconds()))
+	mlog.Info(context.TODO(), "preimport v3 done", WrapTaskLog(p, mlog.Duration("taskTimeCost/preimport", preimportDuration))...)
 }
 
 func (p *preImportV3Task) DropTaskOnWorker(cluster session.Cluster) {

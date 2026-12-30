@@ -31,5 +31,5 @@ func TestTaskResource_Refresh(t *testing.T) {
 	paramtable.Init()
 	refresh := &refreshExternalCollectionTask{}
 	assert.Equal(t, taskresource.ExternalRefresh(), refresh.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2048 * taskresource.MiB}, refresh.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 3072 * taskresource.MiB}, refresh.GetTaskResource())
 }

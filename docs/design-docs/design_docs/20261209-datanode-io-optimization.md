@@ -144,11 +144,12 @@ must remain live across batches. Five categories share the admission factors und
 [`dataCoord.taskResource`](../../../configs/milvus.yaml): vector index, scalar
 index (including FM), statistics, compaction (including clustering and
 Analyze), and import (including Reshard, copy and external refresh).
-All default to 2. The basis and the factor serve different
-purposes. For example, FM already estimates a build peak, whereas the
-streaming estimate starts with the size of one working set. CopySegment and ExternalRefresh use
-configured memory bases (1 GiB by default), scaled by the import factor.
-With the default factor, each reserves 2 GiB.
+Import defaults to 3 to cover routing and sorting. The other four factors
+default to 2. FM uses half its modeled peak as the basis so the default
+scalar factor reserves the peak once, subject to the working-set minimum.
+CopySegment and ExternalRefresh use configured memory bases (1 GiB by
+default), scaled by the import factor.
+With the default factor, each reserves 3 GiB.
 
 ### Compaction and clustering
 
@@ -206,12 +207,21 @@ the sample count or the tensor allocation. Assignment produces one centroid
 ID per row. Analyze queues these encoded mappings separately from the
 segment writers. Slow uploads can retain several mappings until completion.
 
+Compaction and external refresh limit function inputs before execution.
+Fixed vector widths determine the row limit. Sparse results have unknown
+width, so each call handles at most 4,096 rows. The actual result sizes
+then determine Arrow batch boundaries. For native lists, each column
+also has a separate limit of half the signed 32-bit child offset range.
+
 ### Import and Reshard
 
+The V2 checker advances active jobs before sizing pending imports.
+V2 and V3 share up to eight concurrent file probes per coordinator.
 PreImport V2 and V3 scans use the sum of source file sizes, bounded by the
 target segment size, as their read basis. The coordinator records source object
 sizes when creating tasks, expanding backup and L0 prefixes to their concrete
-objects. It uses the target if any size is unavailable.
+objects. Recovery probes only missing sizes for unfinished scans, with one
+deadline across jobs. Any remaining unknown size falls back to the target.
 The import memory factor applies after the working-set minimum. Metadata-only
 V3 tasks use the same minimum, including a larger configured Parquet footer
 when necessary.
@@ -219,7 +229,9 @@ when necessary.
 Import V2 shares reads across files and writes across assigned segments.
 Snapshot delete maps and bitmaps are charged once after scaling the row
 estimate. Reshard uses the preimport input size (falling back to physical
-file size) for grouping and memory admission. A missing input size uses the
+file size) for grouping and memory admission. Recovery prefers the saved
+input estimate, then the legacy measured size, then per-file statistics
+from completed PreImport tasks. Incomplete statistics fall back to the
 segment target. Reshard reads one stream and routes rows by channel and
 partition. Each pair counts as one destination.
 
@@ -228,15 +240,19 @@ into Arrow records while the decoded source batch is still live. Import V2
 can keep earlier records in a sync task until upload completes. Reshard separates
 routing from sorting. Sorting can hold input, reordered columns and
 encoder state at once.
-The admission factor is shared by the import tasks. With `t = 1 GiB`, the default factor of two gives 256 MiB per read round and 512 MiB across the accumulating buffers.
+For a known 1 GiB input basis, import reserves 3 GiB. The input basis
+still limits a read round to 256 MiB and all write buffers to 512 MiB.
+The remaining headroom covers the overlapping working sets.
 
 Reshard sorts a full fragment even when the input estimate is small.
 For admission, it takes the larger of the segment-bounded input and
-`fragmentSizeInMB` (in bytes). The shared import factor covers sorting
-and I/O together. The fragment target also guides source grouping and
+`fragmentSizeInMB` (in bytes). The task stores this fragment target so
+dispatch and retries use the same value as admission. The shared import
+factor covers sorting and I/O together. The fragment target also guides source grouping and
 sets sort boundaries independently of the read and write buffers.
 
-Reshard counts logical row widths during selection. Each bucket records
+Reshard uses logical row widths for fragment boundaries and accounts for
+protobuf expansion of legacy arrays when buffering records. Each bucket records
 the row count and total bytes for each planned fragment. A row that
 exceeds the target forms its own fragment. The index determines sort
 boundaries during replay and never triggers a buffer flush. Several
@@ -354,10 +370,9 @@ Other destinations can continue writing until their own handoffs block.
 Both buffers use the same write share.
 
 Import V2 files that target the same segment share a single outstanding sync.
-Each clustering bucket has a multi-segment writer. During direct writes
-it can fill a new segment while closing the previous one. During replay
-it closes the current segment before opening its successor, keeping one
-writer per active bucket. Reshard publishes descriptors in planned order
+Each clustering bucket closes its current segment before opening the
+next, keeping one writer per active bucket during direct writes and
+replay. Reshard publishes descriptors in planned order
 after all fragment uploads succeed.
 
 A failed handoff leaves the current buffer with its producer. The task drains
@@ -425,9 +440,8 @@ peaks, and reclamation of earlier allocations can reduce the increase.
 | Import V3, one task with two fragments | 292.5 | 372.2 |
 
 At a 1 GiB basis the first two samples fit within `2 * t`. Import V2
-and Reshard both exceeded `2 * t` and stayed below `3 * t` in that historical experiment. This supported
-using a larger factor for those routing stages without increasing I/O
-sizes for every task.
+and Reshard both exceeded `2 * t` and stayed below `3 * t`. This
+motivated the default import factor of three.
 
 Only the last two tasks exceeded their reservations in this run. At the
 combined peaks the native heap had grown by 187.5 MiB and 356.8 MiB,

@@ -428,7 +428,7 @@ func (target *l0Target) bufferDeletes(ctx context.Context, batch *storage.Delete
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, size := storage.DeleteBatchSize(batch.Pks, rows, spill.Share-target.buffer.LogicalBytes)
+		n, size := storage.DeleteBatchSize(batch.Pks, rows, spill.Share-target.buffer.BufferedBytes)
 		if err := target.buffer.Append(spill, size, func() (storage.Record, error) {
 			return batch.SelectRecord(rows[:n], target.input.GetManifest() == "")
 		}, nil); err != nil {

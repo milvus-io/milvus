@@ -57,9 +57,9 @@ func TestCopySegmentMemory(t *testing.T) {
 	t.Cleanup(func() { params.Reset(key) })
 
 	params.Save(key, "2g")
-	assert.EqualValues(t, 4*testGiB, CopySegment().Memory)
+	assert.EqualValues(t, 6*testGiB, CopySegment().Memory)
 	params.Save(key, "1")
-	assert.Equal(t, 2*params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
+	assert.Equal(t, 3*params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
 }
 
 func TestTaskResource_Formulas(t *testing.T) {
@@ -79,20 +79,19 @@ func TestTaskResource_Formulas(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
 	// Both the deletes and the target filters count toward the basis.
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * (testGiB + 100*testMiB)}, L0Compaction(testGiB, 100*testMiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, CopySegment())
-	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 2 << 30}, ExternalRefresh())
+	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 3 * testGiB}, CopySegment())
+	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 3 << 30}, ExternalRefresh())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Default())
 
-	// Above the floor, Mix and Import/Reshard reserve twice the bounded input,
-	// falling back to SegmentMaxSizeBytes() when outputSegmentSize <= 0 and 2 * bound when input is unknown.
+	// Mix and import apply their respective factors to the bounded input.
 	maxSegment := SegmentMaxSizeBytes()
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 600 * testMiB}, MixCompaction(300*testMiB, 106*testMiB, 0, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(5*testGiB, 0, 0, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(0, 0, 0, nil, false))
 	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 4 * testGiB}, MixCompaction(5*testGiB, 0, 2*testGiB, nil, false))
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(0, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 3 * 300 * testMiB}, ImportV3(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 3 * maxSegment}, ImportV3(5*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 3 * maxSegment}, ImportV3(0, 0))
 
 	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
 	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
@@ -109,13 +108,13 @@ func TestTaskResource_Formulas(t *testing.T) {
 
 	// Snapshot imports use the V2 factor for row data. Fixed reservations
 	// such as delete budgets are added once, not scaled.
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * 300 * testMiB}, ImportV2(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * 300 * testMiB}, ImportV2(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
 	// Parquet metadata uses the footer size before the task minimum.
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 300 * testMiB}, PreImportV3Metadata(150*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 450 * testMiB}, PreImportV3Metadata(150*testMiB))
 
 	// All metadata tasks use the import working-set minimum.
-	assert.Equal(t, 2*minMem, PreImportV3Metadata(0).Memory)
+	assert.Equal(t, 3*minMem, PreImportV3Metadata(0).Memory)
 }
 
 func TestTaskResource_WorkingSetFloor(t *testing.T) {
@@ -134,13 +133,14 @@ func TestTaskResource_WorkingSetFloor(t *testing.T) {
 		assert.Equal(t, want, MixCompaction(size, 0, testGiB, nil, false).Memory)
 		assert.Equal(t, want, ClusteringCompaction(size, testGiB, scalar).Memory)
 		assert.Equal(t, want, ClusteringCompaction(size, testGiB, vector).Memory)
-		assert.Equal(t, want, ImportV3(size, testGiB).Memory)
-		assert.Equal(t, want, PreImportV3Scan(size).Memory)
-		assert.Equal(t, 2*max(size, minimum)+testMiB, ImportV2(size, testMiB).Memory)
+		importMemory := 3 * max(size, minimum)
+		assert.Equal(t, importMemory, ImportV3(size, testGiB).Memory)
+		assert.Equal(t, importMemory, PreImportV3Scan(size).Memory)
+		assert.Equal(t, importMemory+testMiB, ImportV2(size, testMiB).Memory)
 		assert.Equal(t, size, BoundedSegmentBasis(size, testGiB))
 	}
 	assert.Equal(t, 2*minimum, Index(0, false).Memory)
-	assert.Equal(t, 2*minimum, ImportV2(0, 0).Memory)
+	assert.Equal(t, 3*minimum, ImportV2(0, 0).Memory)
 	assert.Equal(t, minimum+testGiB, MixCompaction(1, testGiB, testGiB, nil, false).Memory)
 	assert.EqualValues(t, math.MaxInt64, ImportV2(math.MaxInt64, 1).Memory)
 }
@@ -261,36 +261,33 @@ func TestTaskCPURequestsAreIndependent(t *testing.T) {
 	assert.EqualValues(t, 7, ImportV2(testGiB, 0).CPU)
 	assert.EqualValues(t, 8, PreImportV3Scan(testGiB).CPU)
 	assert.EqualValues(t, 9, PreImportV3Metadata(0).CPU)
-	assert.EqualValues(t, 10, Reshard(testGiB, testGiB).CPU)
+	assert.EqualValues(t, 10, Reshard(testGiB, testGiB, 128*testMiB).CPU)
 	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
 }
 
 func TestReshardFragmentFloor(t *testing.T) {
 	paramtable.Init()
-	cfg := &paramtable.Get().DataCoordCfg
-	assert.Equal(t, 256*testMiB, Reshard(testMiB, testGiB).Memory)
-	assert.Equal(t, 600*testMiB, Reshard(300*testMiB, testGiB).Memory)
-	assert.Equal(t, 2*testGiB, Reshard(0, testGiB).Memory)
-
-	defer cfg.ImportFragmentSizeInMB.SwapTempValue(cfg.ImportFragmentSizeInMB.SwapTempValue("256"))
-	assert.Equal(t, 512*testMiB, Reshard(testMiB, testGiB).Memory)
-	assert.Equal(t, 128*testMiB, ImportV3(testMiB, testGiB).Memory)
+	assert.Equal(t, 384*testMiB, Reshard(testMiB, testGiB, 128*testMiB).Memory)
+	assert.Equal(t, 900*testMiB, Reshard(300*testMiB, testGiB, 128*testMiB).Memory)
+	assert.Equal(t, 3*testGiB, Reshard(0, testGiB, 128*testMiB).Memory)
+	assert.Equal(t, 768*testMiB, Reshard(testMiB, testGiB, 256*testMiB).Memory)
+	assert.Equal(t, 192*testMiB, ImportV3(testMiB, testGiB).Memory)
 }
 
 func TestImportMemoryFactor(t *testing.T) {
 	paramtable.Init()
 	cfg := &paramtable.Get().DataCoordCfg
-	defer cfg.TaskResourceImportMemoryFactor.SwapTempValue(cfg.TaskResourceImportMemoryFactor.SwapTempValue("3"))
+	defer cfg.TaskResourceImportMemoryFactor.SwapTempValue(cfg.TaskResourceImportMemoryFactor.SwapTempValue("2"))
 
 	const basis = 128 * testMiB
-	assert.Equal(t, 385*testMiB, PreImportV2(basis, testMiB).Memory)
-	assert.Equal(t, 385*testMiB, ImportV2(basis, testMiB).Memory)
-	assert.Equal(t, 384*testMiB, PreImportV3Scan(basis).Memory)
-	assert.Equal(t, 384*testMiB, PreImportV3Metadata(basis).Memory)
-	assert.Equal(t, 384*testMiB, Reshard(testGiB, basis).Memory)
-	assert.Equal(t, 384*testMiB, ImportV3(testGiB, basis).Memory)
-	assert.Equal(t, 3*cfg.TaskResourceCopySegmentMemory.GetAsSize(), CopySegment().Memory)
-	assert.Equal(t, 3*cfg.TaskResourceExternalRefreshMemory.GetAsSize(), ExternalRefresh().Memory)
+	assert.Equal(t, 257*testMiB, PreImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 257*testMiB, ImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 256*testMiB, PreImportV3Scan(basis).Memory)
+	assert.Equal(t, 256*testMiB, PreImportV3Metadata(basis).Memory)
+	assert.Equal(t, 256*testMiB, Reshard(testGiB, basis, basis).Memory)
+	assert.Equal(t, 256*testMiB, ImportV3(testGiB, basis).Memory)
+	assert.Equal(t, 2*cfg.TaskResourceCopySegmentMemory.GetAsSize(), CopySegment().Memory)
+	assert.Equal(t, 2*cfg.TaskResourceExternalRefreshMemory.GetAsSize(), ExternalRefresh().Memory)
 	assert.Equal(t, basis, BoundedSegmentBasis(testGiB, basis))
 }
 
@@ -327,8 +324,8 @@ func TestTaskResource_ConfigFloors(t *testing.T) {
 	}
 
 	assert.Equal(t, int64(1), Default().Memory)
-	assert.Equal(t, int64(2), PreImportV3Metadata(0).Memory)
-	assert.Equal(t, int64(32), PreImportV3Metadata(16).Memory)
+	assert.Equal(t, int64(3), PreImportV3Metadata(0).Memory)
+	assert.Equal(t, int64(48), PreImportV3Metadata(16).Memory)
 	assert.Equal(t, int64(1), Default().CPU)
 	assert.Equal(t, int64(1), Index(testGiB, true).CPU)
 	assert.Equal(t, int64(1), Analyze(testGiB).CPU)
@@ -612,7 +609,7 @@ func TestImportNodeMemoryShare(t *testing.T) {
 	assert.InDelta(t, 0.1, ImportNodeMemoryShare(), 1e-9)
 
 	// Snapshot admission applies the shared import factor to the allocator share.
-	assert.InDelta(t, 0.2, ImportTaskNodeMemoryShare(), 1e-9)
+	assert.InDelta(t, 0.3, ImportTaskNodeMemoryShare(), 1e-9)
 }
 
 func TestCompactionReaderMemory(t *testing.T) {
