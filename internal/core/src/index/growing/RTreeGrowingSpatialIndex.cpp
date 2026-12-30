@@ -107,7 +107,7 @@ RTreeGrowingSpatialIndex::RTreeGrowingSpatialIndex(int64_t publish_window_rows)
 }
 
 void
-RTreeGrowingSpatialIndex::CommitIfNeeded() {
+RTreeGrowingSpatialIndex::CommitIfNeeded(int64_t) {
     Flush();
 }
 

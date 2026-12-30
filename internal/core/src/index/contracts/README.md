@@ -291,7 +291,8 @@ Reader `Count()`. No scalar index version or new file format is required solely 
   constructing, allocating, or validating a publication must not replace the current record; the old
   record is released outside the publication lock, and existing pins keep their reader and
   dependencies.
-- `CommitIfNeeded()` gives an interval writer a commit point before a query; errors propagate
+- `CommitIfNeeded(required_row_end)` gives an interval writer a commit point before a query. It
+  also commits when the published coverage ends before `required_row_end`; errors propagate
   unchanged and must not be masked by an old pin. `Flush()` is a strong boundary: when it returns
   successfully for an owner that has already been built, every accepted row must be in a published
   record; an owner that has not yet reached the family's build threshold may keep an empty pin.

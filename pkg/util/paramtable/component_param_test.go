@@ -427,47 +427,72 @@ func TestProxyQueryViewStreamingConfig(t *testing.T) {
 	assert.Equal(t, "true", config.EnableReduceStream.DefaultValue)
 	assert.True(t, config.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 256*1024, config.ReduceStreamChunkBytes.GetAsInt())
+	require.Equal(t, 1.0, config.ReduceStreamPreAllocFactor.GetAsFloat())
+	for _, tc := range []struct {
+		raw  string
+		want float64
+	}{{"0", 0}, {"0.125", 0.125}, {"1", 1}, {"NaN", 1}, {"-0.1", 1}, {"1.01", 1}, {"bad", 1}} {
+		require.NoError(t, base.Save(config.ReduceStreamPreAllocFactor.Key, tc.raw))
+		require.Equal(t, tc.want, config.ReduceStreamPreAllocFactor.GetAsFloat())
+	}
 	assert.NoError(t, base.Save(config.EnableReduceStream.Key, "false"))
 	assert.NoError(t, base.Save(config.ReduceStreamChunkBytes.Key, "128"))
 	assert.False(t, config.EnableReduceStream.GetAsBool())
 	assert.Equal(t, 128, config.ReduceStreamChunkBytes.GetAsInt())
 
-	t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "false")
-	t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
-	envBase := NewBaseTable(SkipRemote(true))
-	t.Cleanup(envBase.mgr.Close)
-	envConfig := proxyConfig{}
-	envConfig.init(envBase)
-	assert.False(t, envConfig.EnableReduceStream.GetAsBool())
-	assert.Equal(t, 256, envConfig.ReduceStreamChunkBytes.GetAsInt())
+	t.Run("legacy_fallback_env", func(t *testing.T) {
+		t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "false")
+		t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
+		envBase := NewBaseTable(SkipRemote(true))
+		t.Cleanup(envBase.mgr.Close)
+		envConfig := proxyConfig{}
+		envConfig.init(envBase)
+		assert.False(t, envConfig.EnableReduceStream.GetAsBool())
+		assert.Equal(t, 256, envConfig.ReduceStreamChunkBytes.GetAsInt())
+	})
+
+	t.Run("new_env_overrides_legacy", func(t *testing.T) {
+		t.Setenv("PROXY_QUERYVIEW_ENABLEREDUCESTREAM", "true")
+		t.Setenv("PROXY_QUERYVIEW_REDUCESTREAMCHUNKBYTES", "256")
+		t.Setenv("PROXY_REDUCESTREAM_ENABLED", "false")
+		t.Setenv("PROXY_REDUCESTREAM_CHUNKBYTES", "512")
+		t.Setenv("PROXY_REDUCESTREAM_PREALLOCFACTOR", "0.5")
+		envBase := NewBaseTable(SkipRemote(true))
+		t.Cleanup(envBase.mgr.Close)
+		envConfig := proxyConfig{}
+		envConfig.init(envBase)
+		assert.False(t, envConfig.EnableReduceStream.GetAsBool())
+		assert.Equal(t, 512, envConfig.ReduceStreamChunkBytes.GetAsInt())
+		assert.Equal(t, 0.5, envConfig.ReduceStreamPreAllocFactor.GetAsFloat())
+	})
 }
 
 func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MILVUSCONF", dir)
 	path := filepath.Join(dir, "milvus.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("proxy:\n  queryView:\n    enableReduceStream: true\n    reduceStreamChunkBytes: 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte("proxy:\n  queryView:\n    enableReduceStream: false\n    reduceStreamChunkBytes: 512\n"), 0o600))
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"milvus.yaml"}), Interval(10*time.Millisecond))
 	t.Cleanup(base.mgr.Close)
 	cfg := proxyConfig{}
 	cfg.init(base)
-	for _, name := range []string{"EnableReduceStream", "ReduceStreamChunkBytes"} {
+	for _, name := range []string{"EnableReduceStream", "ReduceStreamChunkBytes", "ReduceStreamPreAllocFactor"} {
 		field, ok := reflect.TypeOf(&cfg).Elem().FieldByName(name)
 		require.True(t, ok)
 		require.Equal(t, "true", field.Tag.Get("refreshable"))
 	}
-	require.True(t, cfg.EnableReduceStream.GetAsBool())
-	require.Equal(t, 256*1024, cfg.ReduceStreamChunkBytes.GetAsInt())
+	require.False(t, cfg.EnableReduceStream.GetAsBool())
+	require.Equal(t, 512, cfg.ReduceStreamChunkBytes.GetAsInt())
 	for _, tc := range []struct {
 		enabled   bool
 		bytes     string
 		wantBytes int
-	}{{true, "64", 64}, {true, "256KB", 256 * 1024}, {true, "128", 128}, {true, "-1", 256 * 1024}, {false, "256", 256}} {
-		body := fmt.Sprintf("proxy:\n  queryView:\n    enableReduceStream: %t\n    reduceStreamChunkBytes: %s\n", tc.enabled, tc.bytes)
+	}{{true, "0", 256 * 1024}, {true, "64", 64}, {true, "256KB", 256 * 1024}, {true, "128", 128}, {true, "-1", 256 * 1024}, {false, "256", 256}} {
+		body := fmt.Sprintf("proxy:\n  reduceStream:\n    enabled: %t\n    chunkBytes: %s\n    preAllocFactor: 0.25\n", tc.enabled, tc.bytes)
 		require.NoError(t, os.WriteFile(path+".tmp", []byte(body), 0o600))
 		require.NoError(t, os.Rename(path+".tmp", path))
 		require.Eventually(t, func() bool {
-			return cfg.EnableReduceStream.GetAsBool() == tc.enabled && cfg.ReduceStreamChunkBytes.GetAsInt() == tc.wantBytes
+			return cfg.EnableReduceStream.GetAsBool() == tc.enabled && cfg.ReduceStreamChunkBytes.GetAsInt() == tc.wantBytes && cfg.ReduceStreamPreAllocFactor.GetAsFloat() == 0.25
 		}, 5*time.Second, 10*time.Millisecond)
 	}
 }
@@ -494,6 +519,29 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 	params.Save(params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.Key, "-1")
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
+}
+
+func TestComponentParam_IndexTaskPendingLimit(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.IndexTaskPendingLimit
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"17", 17},
+		{"4096x", 4096},
+		{"0", 0},
+		{"", 4096},
+		{"-1", -1},
+		{"9223372036854775808", 4096},
+		{"-42", -42},
+	} {
+		require.NoError(t, params.Save(limit.Key, tc.raw))
+		require.Equal(t, tc.want, limit.GetAsInt(), "raw=%q", tc.raw)
+	}
 }
 
 func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
@@ -2193,6 +2241,12 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
 		assert.Equal(t, 3, Params.SortCompactionTriggerCount.GetAsInt())
+		assert.Equal(t, "dataCoord.indexTaskPendingLimit", Params.IndexTaskPendingLimit.Key)
+		assert.Equal(t, 4096, Params.IndexTaskPendingLimit.GetAsInt())
+		for _, value := range []int{5, 1, 0, -1, 10} {
+			params.Save(Params.IndexTaskPendingLimit.Key, strconv.Itoa(value))
+			assert.Equal(t, value, Params.IndexTaskPendingLimit.GetAsInt())
+		}
 		// The stats admission limit is independent from the sort compaction trigger count.
 		assert.Equal(t, 100, Params.StatsTaskPendingLimit.GetAsInt())
 		params.Save("datacoord.statsTaskPendingLimit", "7")
@@ -2893,6 +2947,7 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
 	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
+	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexManifestRefreshInterval.GetAsDurationByParse())
 	assert.NoError(t, params.Save(item.Key, "true"))
 	assert.True(t, item.GetAsBool())
 	assert.NoError(t, params.Reset(item.Key))

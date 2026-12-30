@@ -14,7 +14,7 @@
 #include <memory>
 
 #include "common/LoadInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Types.h"
 

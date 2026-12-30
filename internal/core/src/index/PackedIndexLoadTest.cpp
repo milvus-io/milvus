@@ -53,6 +53,7 @@
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "common/Geometry.h"
 
 namespace milvus::index::test {
 namespace {

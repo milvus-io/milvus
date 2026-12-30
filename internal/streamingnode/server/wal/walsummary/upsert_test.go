@@ -330,3 +330,24 @@ func TestSummaryRechecksCoverageAfterUnlockedDecode(t *testing.T) {
 	require.Empty(t, manager.pending)
 	require.EqualValues(t, 100, manager.lastObserved)
 }
+
+func TestCanceledDeleteProjectionCanRetry(t *testing.T) {
+	manager := NewManager(ManagerConfig{OnFatal: func(error) { t.Fatal("cancellation must not report a terminal error") }})
+	raw := newTestDeleteMessage(t, "v1", 20, 10, 1)
+	func() {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		defer mockey.Mock(messageutil.RangeDeleteEffects).To(func(context.Context, message.ImmutableMessage, func(int64, *schemapb.IDs)) error {
+			cancel()
+			return merr.ErrIoPermissionDenied
+		}).Build().UnPatch()
+		require.ErrorIs(t, manager.ObserveForRecovery(ctx, raw), context.Canceled)
+		manager.ObserveMessage(ctx, raw)
+	}()
+	require.NoError(t, manager.terminalErr)
+	require.Empty(t, manager.pending)
+	require.Zero(t, manager.readableThrough)
+	require.NoError(t, manager.ObserveForRecovery(t.Context(), raw))
+	require.Len(t, manager.pending, 1)
+	require.EqualValues(t, 20, manager.readableThrough)
+}

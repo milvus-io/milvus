@@ -19,13 +19,17 @@
 #include <vector>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "folly/CancellationToken.h"
 #include "folly/Range.h"
 
 namespace milvus {
+namespace proto::plan {
+class PercentileScan;
+}  // namespace proto::plan
+
 namespace exec {
 struct AggregateFunctionContext {
     std::string field_name;

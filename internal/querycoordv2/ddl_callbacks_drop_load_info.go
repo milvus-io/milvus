@@ -70,6 +70,14 @@ func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx con
 }
 
 func (s *Server) dropLoadConfigV2AckCallback(ctx context.Context, result message.BroadcastResultDropLoadConfigMessageV2) error {
+	// A standalone release owns a broadcast lock. DropCollection invokes
+	// this callback inline without its own keys and must always release.
+	if len(result.Message.BroadcastHeader().ResourceKeys) > 0 {
+		coll, _ := s.metaView.GetCollection(result.Message.Header().GetCollectionId())
+		if skip, err := coll.CheckRestoreDDL(ctx, result.Message.MessageType()); skip || err != nil {
+			return err
+		}
+	}
 	if err := s.qviewsRuntime.loadManager.ReleaseCollection(ctx, result.Message.Header()); err != nil {
 		return err
 	}

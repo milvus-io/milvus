@@ -1198,7 +1198,7 @@ Not settable through /management/config/alter. Watch milvus_admin_auth_total.`,
 	p.FeatureUsageEnabled = ParamItem{
 		Key:          "common.security.featureUsageEnabled",
 		Version:      "3.0.1",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc: `Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
 management port. The endpoint requires HTTP Basic Auth as root. See
 docs/design-docs/design_docs/20260902-feature-usage-reporting.md.`,
@@ -2776,6 +2776,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2866,10 +2868,11 @@ type proxyConfig struct {
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
-	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
-	QueryNodePoolingSize   ParamItem `refreshable:"false"`
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	SlowQuerySpanInSeconds     ParamItem `refreshable:"true"`
+	QueryNodePoolingSize       ParamItem `refreshable:"false"`
+	EnableReduceStream         ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes     ParamItem `refreshable:"true"`
+	ReduceStreamPreAllocFactor ParamItem `refreshable:"true"`
 
 	HybridSearchRequeryPolicy     ParamItem `refreshable:"true"`
 	SearchPlaceholderLogRateLimit ParamItem `refreshable:"true"`
@@ -2896,6 +2899,26 @@ func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "3.1.0",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests. This affects preparation order. Segment and index loads still use HIGH.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				mlog.RatedWarn(context.TODO(), 1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: false,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "3.0.6",
@@ -3796,17 +3819,19 @@ Disabled if the value is less or equal to 0.`,
 	p.SearchPlaceholderLogMaxBytes.Init(base.mgr)
 
 	p.EnableReduceStream = ParamItem{
-		Key:          "proxy.queryView.enableReduceStream",
+		Key:          "proxy.reduceStream.enabled",
+		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
 
 	const defaultReduceStreamChunkBytes = "262144"
 	p.ReduceStreamChunkBytes = ParamItem{
-		Key:          "proxy.queryView.reduceStreamChunkBytes",
+		Key:          "proxy.reduceStream.chunkBytes",
+		FallbackKeys: []string{"proxy.queryView.reduceStreamChunkBytes"},
 		Version:      "3.1.0",
 		DefaultValue: defaultReduceStreamChunkBytes,
 		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.",
@@ -3820,6 +3845,22 @@ Disabled if the value is less or equal to 0.`,
 		},
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+
+	p.ReduceStreamPreAllocFactor = ParamItem{
+		Key:          "proxy.reduceStream.preAllocFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.",
+		Export:       true,
+		Formatter: func(value string) string {
+			factor, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(factor) || factor < 0 || factor > 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.ReduceStreamPreAllocFactor.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -4906,7 +4947,7 @@ type queryNodeConfig struct {
 	MmapScalarField                     ParamItem `refreshable:"false"`
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
-	MmapWriteback                       ParamItem `refreshable:"false"`
+	MmapWriteback                       ParamItem `refreshable:"true"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -5979,7 +6020,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Key:          "queryNode.mmap.writeback",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Enable fdatasync after writing each mmap field data file with buffered I/O.",
+		Doc:          "Call fdatasync when finishing each buffered mmap field data file. Each mmap writer reads this setting once when created.",
 		Export:       false,
 	}
 	p.MmapWriteback.Init(base.mgr)
@@ -7216,6 +7257,7 @@ type dataCoordConfig struct {
 	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
+	IndexTaskPendingLimit      ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
 	JSONStatsTriggerCount ParamItem `refreshable:"true"`
@@ -9478,6 +9520,21 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 	}
 	p.SortCompactionTriggerCount.Init(base.mgr)
 
+	p.IndexTaskPendingLimit = ParamItem{
+		Key:          "dataCoord.indexTaskPendingLimit",
+		Version:      "3.1.0",
+		Doc:          "Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.",
+		DefaultValue: "4096",
+		Export:       true,
+		Formatter: func(value string) string {
+			if _, err := strconv.Atoi(value); err != nil {
+				return p.IndexTaskPendingLimit.DefaultValue
+			}
+			return value
+		},
+	}
+	p.IndexTaskPendingLimit.Init(base.mgr)
+
 	p.StatsTaskPendingLimit = ParamItem{
 		Key:          "dataCoord.statsTaskPendingLimit",
 		Version:      "3.0.0",
@@ -10326,13 +10383,14 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
-	PKIndexMemTableSize        ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+	PKIndexEnabled                 ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
+	PKIndexMemTableSize            ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10510,7 +10568,7 @@ If the operation exceeds this timeout, it will be canceled.`,
 	p.WALBalancerNodeLostGracePeriod = ParamItem{
 		Key:          "streaming.walBalancer.nodeLostGracePeriod",
 		Version:      "3.0.2",
-		Doc:          "Minimum wait before a successor activates its WAL writer after losing the previous writer's session without a confirmed seal. Recovery can run during the wait. Set to 0 to disable.",
+		Doc:          "Minimum wait after losing the previous writer's session without a confirmed seal. Recovery overlaps this wait. Promotion skips it only for Pulsar exclusive or exclusiveWithFencing. Shared Pulsar, other backends and unknown targets retain the wait. Set to 0 to disable.",
 		DefaultValue: "5s",
 		Export:       true,
 	}
@@ -10830,6 +10888,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Export:       true,
 	}
 	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
+	p.PKIndexManifestRefreshInterval = ParamItem{
+		Key:          "streaming.pkindex.manifestRefreshInterval",
+		Version:      "3.0.0",
+		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
+		DefaultValue: "60s",
+		Export:       false,
+	}
+	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

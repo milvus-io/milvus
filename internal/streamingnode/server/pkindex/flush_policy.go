@@ -53,6 +53,7 @@ type flushPick struct {
 type flushCandidate struct {
 	idx              *Index
 	runnable         bool      // not running, not stopped, and Ready()
+	refreshing       bool      // running periodic manifest refresh, not stopped, and Ready()
 	retryAt          time.Time // zero when not in backoff
 	dirty            bool
 	hasPending       bool
@@ -88,7 +89,7 @@ func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []fl
 	for i := range state.candidates {
 		c := &state.candidates[i]
 		runnable := c.runnable
-		if runnable && now.Before(c.retryAt) {
+		if (runnable || c.refreshing) && now.Before(c.retryAt) {
 			if next.IsZero() || c.retryAt.Before(next) {
 				next = c.retryAt
 			}
@@ -154,4 +155,33 @@ func shouldFlushForWALTail(tail WALTailSnapshot, params Params) bool {
 // back for at least StallTimeout in observed time (trigger 4).
 func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
 	return params.StallTimeout > 0 && stalledFor >= params.StallTimeout
+}
+
+// pickPreemptedRefreshes returns indexes currently running a periodic manifest
+// refresh that block an urgent handover (explicit flush, or WAL-bound tail /
+// stall trigger on the oldest dirty index) and are not in retry backoff.
+// It also returns the oldest dirty index when a WAL-bound urgent trigger
+// applies (even if it is currently idle), so submitHandoverPicks can still
+// preempt a concurrent refresh if a size-triggered pick for that index loses
+// the schedule CAS.
+func pickPreemptedRefreshes(state flushPolicyState, params Params, now time.Time) (preempt []*Index, walUrgent *Index) {
+	var oldest *flushCandidate
+	for i := range state.candidates {
+		c := &state.candidates[i]
+		if c.dirty && (oldest == nil || c.lastCommitted < oldest.lastCommitted) {
+			oldest = c
+		}
+		if c.refreshing && !now.Before(c.retryAt) && shouldFlushExplicit(*c, state.lastObserved) {
+			preempt = append(preempt, c.idx)
+		}
+	}
+	if oldest != nil && !now.Before(oldest.retryAt) &&
+		state.holdsCheckpointBack &&
+		(shouldFlushForWALTail(state.tail, params) || shouldFlushForStall(state.stalledFor, params)) {
+		walUrgent = oldest.idx
+		if oldest.refreshing && !slices.Contains(preempt, oldest.idx) {
+			preempt = append(preempt, oldest.idx)
+		}
+	}
+	return preempt, walUrgent
 }

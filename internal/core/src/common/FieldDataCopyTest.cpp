@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/ColumnarArrayChunkBuilder.h"
 
 namespace milvus {

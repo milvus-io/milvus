@@ -26,6 +26,7 @@
 #include "common/QueryResult.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/Utils.h"
 #include "exec/QueryContext.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"

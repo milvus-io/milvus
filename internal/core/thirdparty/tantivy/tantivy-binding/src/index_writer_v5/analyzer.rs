@@ -59,9 +59,13 @@ impl Tokenizer for AdapterAnalyzer {
     }
 }
 
-pub fn create_analyzer(params: &str) -> Result<TextAnalyzer> {
-    let tokenizer = crate::analyzer::create_analyzer(params, "")?;
-    Ok(TextAnalyzer::builder(AdapterAnalyzer::new(tokenizer)).build())
+pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
+    let tokenizer = crate::analyzer::create_analyzer(params, extra_info)?;
+    Ok(adapt_analyzer(tokenizer))
+}
+
+pub(crate) fn adapt_analyzer(tokenizer: NewAnalyzer) -> TextAnalyzer {
+    TextAnalyzer::builder(AdapterAnalyzer::new(tokenizer)).build()
 }
 
 #[cfg(test)]
@@ -77,7 +81,7 @@ mod tests {
             "tokenizer": "standard",
             "filter": [{"type": "stop", "stop_words_file": {"type": "local", "path": file}}]
         });
-        let mut analyzer = create_analyzer(&params.to_string()).unwrap();
+        let mut analyzer = create_analyzer(&params.to_string(), "").unwrap();
         let mut stream = analyzer.token_stream("the cat");
         assert!(stream.advance());
         assert_eq!(stream.token().text, "cat");
@@ -91,7 +95,7 @@ mod tests {
             "stop_words": ["_english_"]
         }"#;
 
-        let tokenizer = create_analyzer(&params.to_string());
+        let tokenizer = create_analyzer(&params.to_string(), "");
         assert!(tokenizer.is_ok(), "error: {}", tokenizer.err().unwrap());
     }
 
@@ -101,7 +105,7 @@ mod tests {
             "type": "chinese"
         }"#;
 
-        let tokenizer = create_analyzer(&params.to_string());
+        let tokenizer = create_analyzer(&params.to_string(), "");
         assert!(tokenizer.is_ok(), "error: {}", tokenizer.err().unwrap());
         let mut bining = tokenizer.unwrap();
         let mut stream = bining.token_stream("系统安全;,'';lxyz密码");

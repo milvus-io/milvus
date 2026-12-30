@@ -43,6 +43,7 @@
 #include "common/Span.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/type_c.h"
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/ExprCacheHelper.h"

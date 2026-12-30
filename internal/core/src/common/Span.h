@@ -21,7 +21,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "ValidityView.h"
 #include "VectorTrait.h"
 #include "TypeTraits.h"

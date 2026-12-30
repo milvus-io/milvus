@@ -31,6 +31,7 @@
 #include "common/FieldData.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"

@@ -294,7 +294,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(CollectionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.dropCollection))))
 	router.POST(CollectionCategory+TruncateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.truncateCollection))))
 	router.POST(CollectionCategory+RenameAction, timeoutMiddleware(wrapperPost(func() any { return &RenameCollectionReq{} }, wrapperTraceLog(h.renameCollection))))
-	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.loadCollection))))
+	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadCollectionReq{} }, wrapperTraceLog(h.loadCollection))))
 	router.POST(CollectionCategory+RefreshLoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.refreshLoadCollection))))
 	router.POST(CollectionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.releaseCollection))))
 	router.POST(CollectionCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionReqWithProperties{} }, wrapperTraceLog(h.alterCollectionProperties))))
@@ -377,7 +377,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 
 	router.POST(PartitionCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.createPartition))))
 	router.POST(PartitionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.dropPartition))))
-	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
+	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadPartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
 	router.POST(PartitionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.releasePartitions))))
 
 	router.POST(UserCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listUsers))))
@@ -899,11 +899,13 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 	}
 
 	if err != nil {
-		// Expose the exact classification (incl. boundary InputError marks) to
-		// the REST access log.
-		ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 		mlog.Warn(ctx, "high level restful api, grpc call failed", mlog.Err(err))
 		if !ignoreErr {
+			// Expose the exact classification (incl. boundary InputError marks)
+			// to the REST access log. Not for a call whose failure the handler
+			// tolerates: the request may still succeed, and its access log
+			// line must not carry the error type of that call.
+			ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 			HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		}
 	}
@@ -1172,10 +1174,13 @@ func (h *HandlersV2) refreshLoadCollection(ctx context.Context, c *gin.Context, 
 }
 
 func (h *HandlersV2) loadCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	getter, _ := anyReq.(requestutil.CollectionNameGetter)
+	httpReq := anyReq.(*LoadCollectionReq)
 	req := &milvuspb.LoadCollectionRequest{
 		DbName:         dbName,
-		CollectionName: getter.GetCollectionName(),
+		CollectionName: httpReq.CollectionName,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	return h.loadCollectionInternal(ctx, c, req, dbName)
 }
@@ -3585,11 +3590,14 @@ func (h *HandlersV2) dropPartition(ctx context.Context, c *gin.Context, anyReq a
 }
 
 func (h *HandlersV2) loadPartitions(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	httpReq := anyReq.(*PartitionsReq)
+	httpReq := anyReq.(*LoadPartitionsReq)
 	req := &milvuspb.LoadPartitionsRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionNames: httpReq.PartitionNames,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadPartitions", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
@@ -4397,6 +4405,9 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 }
 
 func writeImportJobError(c *gin.Context, err error) {
+	// The import job handlers call the proxy with ignoreErr and end the request
+	// here, so the exact classification of the error is set here as well.
+	c.Set(ContextErrorType, merr.GetErrorType(err).String())
 	httpStatus := http.StatusOK
 	if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
 		httpStatus = http.StatusForbidden

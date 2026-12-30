@@ -65,9 +65,9 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 			continue
 		}
 
-		// get vector field id
+		// Select vector fields, including struct children. Only live indexes
+		// on these fields participate in readiness.
 		var targetFieldIds []int64
-		// wait all vector datatype fields only, struct vector sub-fields included
 		for _, field := range typeutil.GetVectorFieldSchemas(coll.Schema) {
 			targetFieldIds = append(targetFieldIds, field.GetFieldID())
 		}
@@ -96,8 +96,7 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 			return seg.GetID()
 		})
 
-		// get indexed segments which finish build index on all vector field
-		indexed := indexMeta.GetIndexedSegments(collection, segmentIDs, targetFieldIds)
+		indexed := indexMeta.GetSegmentsWithReadyIndexes(collection, segmentIDs, targetFieldIds)
 		if len(indexed) > 0 {
 			indexedSet := typeutil.NewUniqueSet(indexed...)
 			for _, segment := range segmentList {

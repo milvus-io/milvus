@@ -24,10 +24,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	pkgtypeutil "github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func queryChainFixture() *schemapb.FunctionChain {
@@ -93,7 +95,7 @@ func TestPrepareQueryChainRejectsInvalidStructure(t *testing.T) {
 			s.Fields[1].FieldID = common.TimeStampField
 		},
 		"unknown type": func(_ *schemapb.FunctionChain, s *schemapb.CollectionSchema) {
-			s.Fields[1].DataType = schemapb.DataType_JSON
+			s.Fields[1].DataType = schemapb.DataType_Int64
 		},
 		"dynamic field": func(_ *schemapb.FunctionChain, s *schemapb.CollectionSchema) { s.Fields[1].IsDynamic = true },
 		"multiple inputs": func(p *schemapb.FunctionChain, _ *schemapb.CollectionSchema) {
@@ -209,4 +211,125 @@ func TestPrepareQueryChainRejectsStructParentOutput(t *testing.T) {
 	require.Nil(t, result)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Equal(t, merr.InputError, merr.GetErrorType(err))
+}
+
+func queryJSONSchema(dynamic bool) *schemapb.CollectionSchema {
+	s := querySchemaFixture()
+	s.Fields = append(s.Fields,
+		&schemapb.FieldSchema{FieldID: 102, Name: "payload", DataType: schemapb.DataType_JSON, Nullable: true},
+		&schemapb.FieldSchema{FieldID: 103, Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar},
+		&schemapb.FieldSchema{FieldID: 104, Name: "title", DataType: schemapb.DataType_VarChar},
+	)
+	if dynamic {
+		s.EnableDynamicField = true
+		s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 105, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true})
+	}
+	return s
+}
+
+func TestPrepareQueryChainGrepInputs(t *testing.T) {
+	schema := queryJSONSchema(true)
+	for _, tc := range []struct {
+		input   string
+		root    string
+		path    []string
+		pointer string
+	}{
+		{"message", "message", nil, ""},
+		{"title", "title", nil, ""},
+		{"payload", "payload", nil, ""},
+		{`payload["message"]`, "payload", []string{"message"}, "/message"},
+		{`payload['message']`, "payload", []string{"message"}, "/message"},
+		{`payload["events"][0]["msg"]`, "payload", []string{"events", "0", "msg"}, "/events/0/msg"},
+		{`payload["a/b"]["~events"][0]["msg"]`, "payload", []string{"a/b", "~events", "0", "msg"}, "/a~1b/~0events/0/msg"},
+		{`payload['a":']`, "payload", []string{`a":`}, `/a":`},
+		{`payload["a\u0022:"]`, "payload", []string{`a":`}, `/a":`},
+		{`payload['a"b']`, "payload", []string{`a"b`}, `/a"b`},
+		{`payload["a\u005c"]`, "payload", []string{`a\`}, `/a\`},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			pb := queryChainFixture()
+			pb.Ops[0].Inputs[0] = tc.input
+			before := proto.Clone(pb)
+			plan, err := PrepareQueryChain([]*schemapb.FunctionChain{pb}, schema)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(before, pb))
+			pb.Ops[0].Inputs[0] = "changed"
+			require.True(t, proto.Equal(before, plan.Chain))
+			require.Len(t, plan.InputPlan.Inputs, 1)
+			resolved := plan.InputPlan.Inputs[0]
+			require.Equal(t, tc.input, resolved.LogicalName)
+			require.Equal(t, tc.root, resolved.FieldName)
+			field := pkgtypeutil.GetFieldByName(schema, tc.root)
+			require.NotNil(t, field)
+			require.Equal(t, field.FieldID, resolved.SourceFieldID)
+			require.Equal(t, field.DataType, resolved.DataType)
+			require.Equal(t, field.Nullable, resolved.Nullable)
+			require.Equal(t, schemapb.DataType_None, resolved.DataTypeHint)
+			require.Equal(t, tc.path, resolved.NestedPath)
+			require.Equal(t, tc.pointer, typeutil.EncodeJSONPointer(resolved.NestedPath))
+		})
+	}
+}
+
+func TestPrepareQueryChainRejectsInvalidGrepNames(t *testing.T) {
+	check := func(schema *schemapb.CollectionSchema, input, output string) {
+		t.Helper()
+		pb := queryChainFixture()
+		pb.Ops[0].Inputs[0], pb.Ops[0].Outputs[0], pb.OutputColumns[0] = input, output, output
+		result, err := PrepareQueryChain([]*schemapb.FunctionChain{pb}, schema)
+		require.Nil(t, result)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+	}
+	schema := queryJSONSchema(true)
+	for _, input := range []string{
+		"other_key", `events[0]["msg"]`, `other["message"]`,
+		`(payload["message"])`, `($meta["message"])`, "(payload)", "($meta)",
+		`payload["a"] + payload["b"]`, `payload["a"] == "x"`, `exists payload["a"]`,
+		`payload["a"] extra`, `+payload["a"]`, "payload[",
+		`payload[""]`, `$meta[""]`, "payload[]", "payload[-1]",
+		`payload["a\u0000b"]`, `$meta["a\u0000b"]`,
+		"payload[\"a\x00b\"]", "$meta[\"a\x00b\"]", "payload[r\"a\x00b\"]",
+		`message["a"]`, "id[0]", "arr[0]", "$seg_offset", "$id", "$score", "$meta_extra", "$",
+	} {
+		t.Run("input/"+input, func(t *testing.T) { check(schema, input, "matches") })
+	}
+	for _, input := range []string{"$meta", `$meta["message"]`, `$meta["log"]["message"]`, `$meta['log']['message']`, "$meta[0]"} {
+		t.Run("enabled/"+input, func(t *testing.T) { check(schema, input, "matches") })
+		t.Run("disabled/"+input, func(t *testing.T) { check(queryJSONSchema(false), input, "matches") })
+		t.Run("non-dynamic/"+input, func(t *testing.T) {
+			s := queryJSONSchema(false)
+			s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 105, Name: "$meta", DataType: schemapb.DataType_JSON})
+			check(s, input, "matches")
+		})
+	}
+	for _, output := range []string{"$meta", `$meta["x"]`, "payload", `payload["other"]`, `(payload["other"])`, `foo["bar"]`} {
+		t.Run("output/"+output, func(t *testing.T) { check(schema, "message", output) })
+	}
+	for _, input := range []string{"payload", `payload["message"]`} {
+		t.Run("overwrite/"+input, func(t *testing.T) { check(schema, input, input) })
+	}
+}
+
+func TestDataFrameInputPlanRejectsUnhintedGrepJSONInputs(t *testing.T) {
+	paramtable.Init()
+	for _, input := range []string{"payload", "$meta", `payload["message"]`, `$meta["log"]["message"]`} {
+		t.Run(input, func(t *testing.T) {
+			repr := &ChainRepr{Operators: []OperatorRepr{{Type: types.OpTypeMap, Inputs: []string{input}}}}
+			result, err := CompileDataFrameInputPlan(repr, queryJSONSchema(true))
+			require.Nil(t, result)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		})
+	}
+}
+
+func TestPrepareQueryChainInvalidSchemaIsInternal(t *testing.T) {
+	schema := querySchemaFixture()
+	schema.Fields[1].FieldID = schema.Fields[0].FieldID
+	result, err := PrepareQueryChain([]*schemapb.FunctionChain{queryChainFixture()}, schema)
+	require.Nil(t, result)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 }

@@ -49,8 +49,9 @@ import (
 // the static groups computed from metadata, the loaded group from QueryCoord,
 // the QueryNode config group, node reachability, and sanitization.
 
-// sentinel appears as the collection name, a field name, a property key and a
-// property value. None of it may reach the report.
+// sentinel appears as the collection name, a field name, a property key, a
+// property value and the metric_type of a scalar index. None of it may reach
+// the report.
 const sentinel = "fu_sentinel_do_not_leak"
 
 // TestStaticGroupsAndSanitization creates one collection carrying a wide set of
@@ -100,6 +101,20 @@ func (s *Suite) TestStaticGroupsAndSanitization() {
 	s.Require().Equal(commonpb.ErrorCode_Success, status.GetErrorCode(), status.GetReason())
 	defer s.Cluster.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: name})
 
+	// A scalar index keeps the metric_type of the request as it came: the
+	// create-index path checks that key on vector fields only.
+	index, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: name,
+		FieldName:      "pk",
+		IndexName:      "pk_inverted",
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "INVERTED"},
+			{Key: common.MetricTypeKey, Value: sentinel},
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().Equal(commonpb.ErrorCode_Success, index.GetErrorCode(), index.GetReason())
+
 	report := s.report(ctx)
 	declared := entries(report, typeutil.MixCoordRole, featureusage.GroupDeclared)
 	s.Equal(before["is_partition_key"]+1, declared["is_partition_key"])
@@ -110,6 +125,9 @@ func (s *Suite) TestStaticGroupsAndSanitization() {
 	props := entries(report, typeutil.MixCoordRole, featureusage.GroupProperties)
 	s.GreaterOrEqual(props[common.MmapEnabledKey+"=true"], int64(1), "an official boolean key is reported per value")
 	s.GreaterOrEqual(props[featureusage.CustomKey], int64(1), "the custom key is counted, not named")
+
+	metrics := entries(report, typeutil.MixCoordRole, featureusage.GroupMetricTypes)
+	s.GreaterOrEqual(metrics[featureusage.OtherValue], int64(1), "the unrecognized metric_type is counted, not named")
 
 	dist := entries(report, typeutil.MixCoordRole, featureusage.GroupDist)
 	s.GreaterOrEqual(dist["num_partitions|2-16"], int64(1))

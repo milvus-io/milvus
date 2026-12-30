@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/expected.h"
 #include "knowhere/index/index_node.h"
 

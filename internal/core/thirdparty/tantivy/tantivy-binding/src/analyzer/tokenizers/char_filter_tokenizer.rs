@@ -169,6 +169,58 @@ mod tests {
     }
 
     #[test]
+    fn nested_tokenizer_failure_uses_runtime_policy() {
+        use crate::analyzer::filter::DecimalDigitFilter;
+        use crate::analyzer::tokenizers::lang_ident_tokenizer::{
+            BoxIdentifier, LangIdentTokenizer,
+        };
+        use crate::analyzer::tokenizers::morphology::{MorphTokenizer, Morphology};
+        use crate::error::{Result, TantivyBindingError};
+
+        #[derive(Clone)]
+        struct Reject;
+        impl Morphology for Reject {
+            fn analyze(&self, text: &str) -> Result<Vec<Token>> {
+                if text == "aandb" {
+                    return Err(TantivyBindingError::InvalidArgument(
+                        "injected failure".into(),
+                    ));
+                }
+                Ok(vec![Token {
+                    text: text.to_owned(),
+                    offset_to: text.len(),
+                    position: 0,
+                    ..Default::default()
+                }])
+            }
+        }
+
+        let mut language = LangIdentTokenizer::new(BoxIdentifier::default());
+        language.add(
+            "default",
+            TextAnalyzer::builder(MorphTokenizer(Reject)).build(),
+        );
+        let filters = build_char_filters(&json::json!([
+            {"type": "mapping", "mappings": ["&=>and"]}
+        ]))
+        .unwrap();
+        let tokenizer = CharFilterTokenizer::new(
+            filters,
+            TextAnalyzer::builder(language).build(),
+            OffsetMappingMode::SourceSpan,
+        );
+        let mut analyzer = TextAnalyzer::builder(tokenizer)
+            .filter(DecimalDigitFilter)
+            .build();
+        let _guard = super::super::morphology_tests::error_policy("empty");
+        assert!(!analyzer.token_stream("a&b").advance());
+        let mut next = analyzer.token_stream("cat");
+        assert!(next.advance());
+        assert_eq!(next.token().text, "cat");
+        assert!(!next.advance());
+    }
+
+    #[test]
     fn test_char_filter_tokenizer_keeps_inner_stream_lazy() {
         let params = json::json!([
             {

@@ -28,6 +28,14 @@ var (
 			Help:      "now time minus tt per physical channel",
 		}, []string{channelNameLabelName})
 
+	// RestoreFailedDDLSkipped counts follow-up broadcasts skipped on a failed local restore.
+	RestoreFailedDDLSkipped = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: milvusNamespace,
+		Subsystem: typeutil.RootCoordRole,
+		Name:      "restore_failed_ddl_skipped_total",
+		Help:      "Number of DDL callbacks skipped because the local collection restore failed.",
+	})
+
 	RootCoordDDLReqCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -266,7 +274,7 @@ func RegisterMixCoord(registry *prometheus.Registry) {
 	registry.MustRegister(RootCoordSyncTimeTickLatency)
 
 	// for DDL
-	registry.MustRegister(RootCoordDDLReqCounter)
+	registry.MustRegister(RootCoordDDLReqCounter, RestoreFailedDDLSkipped)
 	registry.MustRegister(RootCoordDDLReqLatency)
 
 	// for allocator

@@ -139,7 +139,7 @@ func TestRemoveWaitsForARunningHandover(t *testing.T) {
 		t.Fatal("Remove did not return after the handover ended")
 	}
 	assert.Nil(t, ch.get("v0"))
-	assert.False(t, idx.schedule.running.Load())
+	assert.False(t, idx.schedule.isRunning())
 }
 
 func TestClosedChannelAndIndex(t *testing.T) {
