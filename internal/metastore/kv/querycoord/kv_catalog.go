@@ -1,10 +1,10 @@
 package querycoord
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
+	"runtime"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/klauspost/compress/zstd"
@@ -294,31 +294,69 @@ func (s Catalog) ReleaseReplica(ctx context.Context, collection int64, replicas 
 	return s.cli.MultiRemove(ctx, keys)
 }
 
+// Size the pools on first use, after startup has applied the CPU limit.
+// SpeedBetterCompression keeps much larger match tables per encoder.
+var (
+	fastTargetEncoders = sync.OnceValue(func() targetEncoderPool {
+		return newTargetEncoderPool(zstd.SpeedFastest, 8)
+	})
+	largeTargetEncoders = sync.OnceValue(func() targetEncoderPool {
+		return newTargetEncoderPool(zstd.SpeedBetterCompression, 4)
+	})
+)
+
+type targetEncoderPool chan *zstd.Encoder
+
+func newTargetEncoderPool(level zstd.EncoderLevel, limit int) targetEncoderPool {
+	pool := make(targetEncoderPool, min(runtime.GOMAXPROCS(0), limit))
+	for range cap(pool) {
+		pool <- lo.Must(zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1)))
+	}
+	return pool
+}
+
+// Borrow exclusively so callers wait here, where cancellation is visible,
+// instead of inside EncodeAll. An encode already in progress must finish.
+func (pool targetEncoderPool) encode(ctx context.Context, src []byte) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case enc := <-pool:
+		defer func() { pool <- enc }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return enc.EncodeAll(src, nil), nil
+	}
+}
+
 func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.CollectionTarget) error {
-	kvs := make(map[string]string)
+	kvs := make(map[string]string, len(targets))
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		k := encodeCollectionTargetKey(target.GetCollectionID())
 		v, err := proto.Marshal(target)
 		if err != nil {
 			return err
 		}
 
-		// only compress data when size is larger than 1MB
-		compressLevel := zstd.SpeedFastest
+		getPool := fastTargetEncoders
 		if len(v) > 1024*1024 {
-			compressLevel = zstd.SpeedBetterCompression
+			getPool = largeTargetEncoders
 		}
-		var compressed bytes.Buffer
-		compressor.ZstdCompress(bytes.NewReader(v), io.Writer(&compressed), zstd.WithEncoderLevel(compressLevel))
-		kvs[k] = compressed.String()
+		compressed, err := getPool().encode(ctx, v)
+		if err != nil {
+			return err
+		}
+		kvs[k] = string(compressed)
 	}
 
-	// to reduce the target size, we do compress before write to etcd
-	err := s.cli.MultiSave(ctx, kvs)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return nil
+	return s.cli.MultiSave(ctx, kvs)
 }
 
 func (s Catalog) RemoveCollectionTarget(ctx context.Context, collectionID int64) error {
@@ -333,10 +371,14 @@ func (s Catalog) RemoveCollectionTargets(ctx context.Context) error {
 func (s Catalog) GetCollectionTargets(ctx context.Context) (map[int64]*querypb.CollectionTarget, error) {
 	ret := make(map[int64]*querypb.CollectionTarget)
 	applyFn := func(key []byte, value []byte) error {
-		var decompressed bytes.Buffer
-		compressor.ZstdDecompress(bytes.NewReader(value), io.Writer(&decompressed))
+		decompressed, err := compressor.ZstdDecompressBytes(value, nil)
+		// An empty payload would unmarshal as a target with collection ID zero.
+		if err != nil || len(decompressed) == 0 {
+			log.Warn("failed to decompress collection target", zap.String("key", string(key)), zap.Error(err))
+			return nil
+		}
 		target := &querypb.CollectionTarget{}
-		if err := proto.Unmarshal(decompressed.Bytes(), target); err != nil {
+		if err := proto.Unmarshal(decompressed, target); err != nil {
 			// recover target from meta is a optimize policy, skip when failure happens
 			log.Warn("failed to unmarshal collection target", zap.String("key", string(key)), zap.Error(err))
 			return nil

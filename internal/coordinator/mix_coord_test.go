@@ -27,12 +27,14 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
+	streamingcoord "github.com/milvus-io/milvus/internal/streamingcoord/server"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -133,6 +135,126 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	err = core.Stop()
 	assert.NoError(t, err)
+}
+
+func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	core := &mixCoordImpl{
+		ctx:              ctx,
+		cancel:           cancel,
+		streamingCoord:   &streamingcoord.Server{},
+		queryCoordServer: &querycoordv2.Server{},
+		datacoordServer:  &datacoord.Server{},
+		rootcoordServer:  &rootcoord.Core{},
+		session:          &sessionutil.Session{},
+	}
+	checks := 0
+	checkAbnormal := func() {
+		checks++
+		states, err := core.GetComponentStates(t.Context(), &milvuspb.GetComponentStatesRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, commonpb.StateCode_Abnormal, states.GetState().GetStateCode())
+	}
+	streamStop := mockey.Mock((*streamingcoord.Server).Stop).To(func(*streamingcoord.Server) {
+		checkAbnormal()
+	}).Build()
+	defer streamStop.UnPatch()
+	queryStop := mockey.Mock((*querycoordv2.Server).Stop).Return(nil).Build()
+	defer queryStop.UnPatch()
+	dataStop := mockey.Mock((*datacoord.Server).Stop).Return(nil).Build()
+	defer dataStop.UnPatch()
+	rootStop := mockey.Mock((*rootcoord.Core).Stop).Return(nil).Build()
+	defer rootStop.UnPatch()
+	sessionStop := mockey.Mock((*sessionutil.Session).Stop).To(func(*sessionutil.Session) {
+		assert.ErrorIs(t, core.ctx.Err(), context.Canceled)
+	}).Build()
+	defer sessionStop.UnPatch()
+
+	core.UpdateStateCode(commonpb.StateCode_Healthy)
+	core.GracefulStop()
+	require.Equal(t, 1, checks)
+	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+
+	core.UpdateStateCode(commonpb.StateCode_Healthy)
+	// Stop must mark the component unhealthy before it reaches GracefulStop.
+	core.posixCleanupCancel = checkAbnormal
+	require.NoError(t, core.Stop())
+	require.Equal(t, 2, checks)
+	assert.Equal(t, 1, sessionStop.MockTimes())
+	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+}
+
+func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
+	t.Run("skips activation when GracefulStop wins", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		core := &mixCoordImpl{
+			ctx:            ctx,
+			cancel:         cancel,
+			streamingCoord: &streamingcoord.Server{},
+			session:        &sessionutil.Session{},
+		}
+		core.UpdateStateCode(commonpb.StateCode_StandBy)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		mgrRouteCalled := false
+
+		initInternal := mockey.Mock((*mixCoordImpl).initInternal).To(func(*mixCoordImpl) error {
+			close(paused)
+			<-resume
+			return nil
+		}).Build()
+		defer initInternal.UnPatch()
+		mgrRoute := mockey.Mock(RegisterMgrRoute).To(func(*mixCoordImpl) {
+			mgrRouteCalled = true
+		}).Build()
+		defer mgrRoute.UnPatch()
+		streamStop := mockey.Mock((*streamingcoord.Server).Stop).Return().Build()
+		defer streamStop.UnPatch()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- core.activateFunc()
+		}()
+
+		<-paused
+		core.GracefulStop()
+		require.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+
+		close(resume)
+		require.NoError(t, <-errCh)
+
+		assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+		assert.False(t, mgrRouteCalled)
+		assert.Nil(t, core.posixCleanupCancel)
+	})
+
+	t.Run("activates from StandBy when not stopped", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		core := &mixCoordImpl{
+			ctx:     ctx,
+			cancel:  cancel,
+			session: &sessionutil.Session{},
+		}
+		defer core.stopPosixCleanupTask()
+		core.UpdateStateCode(commonpb.StateCode_StandBy)
+
+		mgrRouteCalled := false
+		initInternal := mockey.Mock((*mixCoordImpl).initInternal).Return(nil).Build()
+		defer initInternal.UnPatch()
+		mgrRoute := mockey.Mock(RegisterMgrRoute).To(func(*mixCoordImpl) {
+			mgrRouteCalled = true
+		}).Build()
+		defer mgrRoute.UnPatch()
+
+		require.NoError(t, core.activateFunc())
+
+		assert.Equal(t, commonpb.StateCode_Healthy, core.GetStateCode())
+		assert.True(t, mgrRouteCalled)
+	})
 }
 
 func TestMixCoord_FlushAll(t *testing.T) {
