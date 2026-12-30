@@ -734,6 +734,103 @@ TEST_P(GrepScanTest, SummaryModesPreserveSelectionAcrossRoutes) {
     }
 }
 
+TEST_P(GrepScanTest, OnlyMatchingPreservesElementQuotaAndIndexSelection) {
+    std::vector<std::string> texts(42, "ordinary");
+    texts[40] = "timeout timeout\ntimeout";
+    texts[41] = "timeout";
+    const std::vector<bool> valid(texts.size(), true);
+    Load(texts, valid);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    element_counts.assign(texts.size(), 2);
+    options.limit = 2;
+    options.only_matching = 1;
+    options.max_columns = 1;
+    auto raw = Scan(offsets);
+    ASSERT_NE(raw, nullptr);
+    ASSERT_EQ(raw->num_rows(), 1);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::Int64Array>(raw->column(0))->Value(0),
+        40);
+    const auto payload = [](const auto& batch) {
+        return nlohmann::json::parse(
+            std::static_pointer_cast<arrow::BinaryArray>(batch->column(1))
+                ->GetString(0));
+    };
+    auto items = payload(raw)["items"];
+    ASSERT_EQ(items.size(), 3);
+    EXPECT_EQ(items[1]["absolute_offset"], 8);
+    EXPECT_EQ(items[1]["text"], "");
+    EXPECT_TRUE(items[1]["starts"].empty());
+    if (!std::get<0>(GetParam())) {
+        auto probe = AttachNgram(texts, valid);
+        auto indexed = Scan(offsets);
+        ASSERT_NE(indexed, nullptr);
+        EXPECT_TRUE(raw->Equals(*indexed));
+        EXPECT_EQ(probe->queries, 1);
+    }
+    const auto check_summary = [&](const char* expected) {
+        auto result = Scan(offsets);
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 1);
+        EXPECT_EQ(payload(result), nlohmann::json::parse(expected));
+    };
+    options.result_mode = 1;
+    options.only_matching = 0;
+    check_summary(R"({"count":2})");
+    options.only_matching = 1;
+    check_summary(R"({"count":3})");
+    options.max_columns = 0;
+    check_summary(R"({"count":3})");
+    options.has_max_count = 1;
+    options.max_count = 1;
+    check_summary(R"({"count":2})");
+    options.result_mode = 2;
+    check_summary("{}");
+}
+
+TEST_P(GrepScanTest, ShapingBudgetsAreAppliedBeforeCopyingText) {
+    if (std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "large TEXT input";
+    std::string sparse(1 << 20, 'x');
+    sparse.replace(500000, 7, "timeout");
+    Load({sparse, "aa", std::string(8192, 'a')}, {true, true, true});
+    options.max_result_bytes = 1024;
+    EXPECT_EQ(Scan({0}, "timeout", InvalidParameter), nullptr);
+    const auto check_item =
+        [&](int64_t row, const char* pattern, const char* text) {
+            auto batch = Scan({row}, pattern);
+            ASSERT_NE(batch, nullptr);
+            ASSERT_EQ(batch->num_rows(), 1);
+            const auto items = nlohmann::json::parse(
+                std::static_pointer_cast<arrow::BinaryArray>(batch->column(1))
+                    ->GetString(0))["items"];
+            ASSERT_EQ(items.size(), 1);
+            EXPECT_EQ(items[0]["text"], text);
+        };
+    options.only_matching = 1;
+    check_item(0, "timeout", "timeout");
+    options.only_matching = 0;
+    options.max_columns = 1;
+    check_item(0, "timeout", "");
+    check_item(2, "aa", "");
+    options.only_matching = 1;
+    options.batch_size = 1;
+    EXPECT_EQ(Scan({1, 2}, "aa", InvalidParameter), nullptr);
+}
+
+TEST_P(GrepScanTest, InvalidOnlyMatchingIsRejectedBeforeZeroLimit) {
+    options.only_matching = 2;
+    for (auto present : {0u, 1u}) {
+        options.has_max_count = present;
+        Scan({0},
+             "timeout",
+             UnexpectedError,
+             nullptr,
+             {"invalid normalized grep options"});
+    }
+}
+
 TEST_P(GrepScanTest, SummariesDoNotMaterializeLargeDetails) {
     Load({std::string(10000, 'x') + "timeout timeout\ntimeout"}, {true});
     options.max_result_bytes = 1024;
@@ -2444,6 +2541,15 @@ class JsonGrepTest : public testing::Test, public GrepScanFixture {
                 nlohmann::json::parse(
                     R"({"items":[{"type":"match","line_number":2,"absolute_offset":3,"starts":[0],"ends":[5],"text":"error"}]})"));
             EXPECT_TRUE(Match({0, 1}, "/message", "error_code").empty());
+            options.only_matching = 1;
+            options.max_columns = 5;
+            ASSERT_EQ(Match({0, 1}, "", "error"), expected);
+            const auto& items = details.at(0).at("items");
+            ASSERT_EQ(items.size(), 2);
+            EXPECT_EQ(items[1]["absolute_offset"], 33);
+            EXPECT_EQ(items[1]["text"], "error");
+            options.only_matching = 0;
+            options.max_columns = 0;
         }
         options.field_id = 101;
     }

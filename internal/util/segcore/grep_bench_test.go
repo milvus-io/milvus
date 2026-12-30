@@ -104,6 +104,20 @@ func BenchmarkGrepJSON(b *testing.B) {
 				ExecutionLimits: native.ExecutionLimits{BatchSize: 128, MaxResultBytes: 32 << 20},
 			}
 			runner := segcore.NewGrepSegment(segment)
+			// Compare one and 32 occurrences per document on similarly sized inputs.
+			if tc.hits == rows {
+				for _, mode := range []struct{ name, flags string }{
+					{"default", ""}, {"only_matching", "-o"}, {"max_columns", "-M5"}, {"both", "-oM5"},
+				} {
+					b.Run("shaping/"+mode.name, func(b *testing.B) {
+						spec, err := grep.Parse(mode.flags+" -F -e needle", 65536)
+						require.NoError(b, err)
+						scan := request
+						scan.Spec = *spec
+						benchmarkGrepScan(b, runner, offsets, scan, rows, rows*len(tc.text))
+					})
+				}
+			}
 			probe, err := scanGrepOffsets(ctx, runner, offsets, request)
 			require.NoError(b, err)
 			require.Len(b, probe.Positions, tc.hits)
@@ -292,27 +306,32 @@ func BenchmarkGrepJSONInput(b *testing.B) {
 					CompileLimits:   native.CompileLimits{MaxRegexBytes: 1 << 20, MaxDFACacheBytes: 1 << 20},
 					ExecutionLimits: native.ExecutionLimits{BatchSize: 128, MaxResultBytes: 32 << 20},
 				}
-				probe, err := scanGrepOffsets(ctx, runner, offsets, request)
-				require.NoError(b, err)
-				require.Len(b, probe.Positions, tc.hits)
-				details := probe.Details.(*array.Binary)
-				require.Equal(b, tc.hits, details.Len())
-				jsonBytes := len(details.ValueBytes())
-				probe.Release()
-				b.ReportAllocs()
-				b.SetBytes(rows * size)
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					result, err := scanGrepOffsets(ctx, runner, offsets, request)
-					if err != nil {
-						b.Fatal(err)
-					}
-					result.Release()
-				}
-				b.StopTimer()
-				b.ReportMetric(float64(tc.hits), "hits/op")
-				b.ReportMetric(float64(jsonBytes), "JSON-B/op")
+				benchmarkGrepScan(b, runner, offsets, request, tc.hits, rows*size)
 			})
 		}
 	}
+}
+
+func benchmarkGrepScan(b *testing.B, runner native.Segment, offsets *array.Int64, request native.ScanRequest, hits, inputBytes int) {
+	ctx := context.Background()
+	probe, err := scanGrepOffsets(ctx, runner, offsets, request)
+	require.NoError(b, err)
+	require.Len(b, probe.Positions, hits)
+	details := probe.Details.(*array.Binary)
+	require.Equal(b, hits, details.Len())
+	jsonBytes := len(details.ValueBytes())
+	probe.Release()
+	b.ReportAllocs()
+	b.SetBytes(int64(inputBytes))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := scanGrepOffsets(ctx, runner, offsets, request)
+		if err != nil {
+			b.Fatal(err)
+		}
+		result.Release()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(hits), "hits/op")
+	b.ReportMetric(float64(jsonBytes), "JSON-B/op")
 }

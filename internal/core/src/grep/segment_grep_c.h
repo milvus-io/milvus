@@ -31,7 +31,11 @@ typedef struct {
     // Per-field matching-line cap, distinct from the Query document limit.
     uint64_t max_count;
     uint64_t before_context, after_context;
-    uint32_t result_mode;  // 0: details, 1: count matching lines, 2: existence
+    uint32_t result_mode;  // 0: details, 1: count, 2: existence
+    // 1 emits per-occurrence details or counts occurrences under result_mode=1.
+    uint32_t only_matching;
+    // Maximum unescaped bytes per detail item; zero disables omission.
+    uint64_t max_columns;
 } CGrepScanOptions;
 // Borrowed only for ScanGrep. Go callers pin patterns, lengths and
 // json_pointer for the duration of the synchronous cgo call.
@@ -53,16 +57,18 @@ typedef struct {
 // Patterns are concatenated bytes with one length per pattern. Inputs and
 // segment are borrowed through return. Outputs own their Arrow buffers.
 // Record columns: positions:Int64 and details:Binary (milvus.data_type=JSON).
-// Each Binary row is a UTF-8 JSON object. Summary modes return
-// {"count":N} or {} for existence.
+// Each Binary row is a UTF-8 JSON object. Summary modes return {"count":N}
+// (matching lines, or occurrences when only_matching=1) or {} for existence.
 // Details mode returns matching/context items:
 // {"items":[{"type":"match","text":"...","line_number":1,"absolute_offset":0,
-//   "starts":[...],"ends":[...]}]}. Text retains its original line terminator.
-// Invalid UTF-8 in a retained detail line returns DataFormatBroken. Summary
-// modes do not validate field content for UTF-8. Line numbers are one-based;
-// absolute offsets count bytes from the start of the original field. Paired starts/ends are byte ranges relative to text.
-// Context items have type="context" and empty starts/ends arrays. Matching
-// spans are enumerated without terminal LF, including empty EOF matches.
+//   "starts":[...],"ends":[...]}]}. Full and context lines retain original LF;
+// only_matching occurrences omit terminal LF. Items exceeding max_columns emit
+// empty text and empty starts/ends without UTF-8 validation. Invalid UTF-8 in
+// retained detail text returns DataFormatBroken; summary modes skip UTF-8
+// validation. Line numbers are one-based; absolute offsets count bytes from
+// the start of the original field. Paired starts/ends are byte ranges relative
+// to text. Context items have type="context" and empty starts/ends arrays.
+// Matching spans are enumerated without terminal LF, including empty EOF matches.
 CStatus
 ScanGrep(void* segment,
          struct ArrowSchema* input_schema,
