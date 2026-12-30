@@ -367,6 +367,10 @@ func TestPrepareSegmentCreate_ReusedByCreateCSegmentWithContext(t *testing.T) {
 	var decoded segcorepb.SegmentLoadInfo
 	require.NoError(t, proto.Unmarshal(prepared.loadInfoBlob, &decoded))
 	require.Equal(t, []int64{100}, decoded.GetFieldHints())
+	req.FieldHints[0] = 101
+	require.True(t, prepared.MatchesFieldHints(decoded.GetFieldHints()))
+	require.False(t, prepared.MatchesFieldHints(req.FieldHints))
+	req.FieldHints = decoded.GetFieldHints()
 
 	convertPatch := mockey.Mock(convertToSegcoreSegmentLoadInfo).To(func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema, *packed.LoadManifest, packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 		return nil, errors.New("convert must not run again when Prepared is provided")

@@ -376,6 +376,12 @@ func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSeg
 	createReq.LoadFields = c.loadFields.Collect()
 	createReq.FieldHints = c.fieldHints
 	createReq.ExplicitLoadScope = c.schemaOwner != nil
+	// Native sealed creation combines the view's fields with the hints in the borrowed blob.
+	if createReq.Prepared != nil && createReq.LoadInfo != nil &&
+		createReq.ExplicitLoadScope && createReq.SegmentType == SegmentTypeSealed &&
+		!createReq.Prepared.MatchesFieldHints(createReq.FieldHints) {
+		return nil, merr.WrapErrServiceInternalMsg("prepared field hints do not match the load scope for segment %d", createReq.SegmentID)
+	}
 	if createReq.LoadInfo != nil && createReq.Prepared == nil {
 		// Fail before manifest I/O and capture the schema applied to segcore.
 		// QueryView pins an immutable schema binding throughout preparation.

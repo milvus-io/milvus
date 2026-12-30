@@ -608,6 +608,60 @@ func (s *CollectionManagerSuite) TestCreateCSegment_PreparesOutsideCollectionLoc
 	s.False(capturedScope)
 }
 
+func (s *CollectionManagerSuite) TestCreateCSegment_BorrowedFieldHints() {
+	// Arrange
+	coll := s.cm.Get(1)
+	fields := []int64{100, 101, 106}
+	for _, tc := range []struct {
+		name          string
+		preparedHints []int64
+		viewHints     []int64
+		wantErr       error
+	}{
+		{name: "different_subset", preparedHints: []int64{100}, viewHints: []int64{101}, wantErr: merr.ErrServiceInternal},
+		{name: "duplicate_masks_missing_field", preparedHints: []int64{100, 101}, viewHints: []int64{100, 100}, wantErr: merr.ErrServiceInternal},
+		{name: "reordered_and_repeated", preparedHints: []int64{100, 101}, viewHints: []int64{101, 100, 101}},
+		{name: "empty", preparedHints: []int64{}, viewHints: nil},
+	} {
+		s.Run(tc.name, func() {
+			ctx := s.T().Context()
+			view := coll.WithLoadScope(nil, fields, tc.viewHints)
+			req := &segcore.CreateCSegmentRequest{
+				SegmentID:   46,
+				SegmentType: SegmentTypeSealed,
+				LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 46, CollectionID: coll.ID(), NumOfRows: 10},
+				FieldHints:  tc.preparedHints,
+			}
+			prepared, err := segcore.PrepareSegmentCreate(ctx, req, coll.GetCCollection().Schema())
+			s.Require().NoError(err)
+			defer prepared.Close()
+			req.Prepared = prepared
+			closePatch := mockey.Mock((*segcore.PreparedSegmentCreate).Close).Return().Build()
+			defer closePatch.UnPatch()
+			createPatch := mockey.Mock(segcore.CreateCSegmentWithContext).To(func(_ context.Context, got *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+				s.Same(prepared, got.Prepared)
+				s.ElementsMatch(fields, got.LoadFields)
+				s.Equal(tc.viewHints, got.FieldHints)
+				return nil, nil
+			}).Build()
+			defer createPatch.UnPatch()
+
+			// Act
+			_, err = view.CreateCSegment(ctx, req)
+
+			// Assert
+			s.Zero(closePatch.Times(), "the caller owns the borrowed state")
+			if tc.wantErr != nil {
+				s.ErrorIs(err, tc.wantErr)
+				s.Zero(createPatch.Times())
+				return
+			}
+			s.NoError(err)
+			s.Equal(1, createPatch.Times())
+		})
+	}
+}
+
 func (s *CollectionManagerSuite) TestCreateCSegment_PrepareErrorOutsideCollectionLock() {
 	// Arrange
 	coll := s.cm.Get(1)

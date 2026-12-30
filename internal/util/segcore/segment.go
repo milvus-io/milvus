@@ -14,7 +14,9 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -36,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -68,10 +71,18 @@ type CreateCSegmentRequest struct {
 // prepared outside Collection.mu.RLock so native segment creation stays in-memory.
 type PreparedSegmentCreate struct {
 	loadInfoBlob          []byte
+	fieldHints            []int64
 	manifest              *packed.LoadManifest
 	ownedManifest         *packed.LoadManifest
 	growingManifest       bool
 	manifestSizesComplete bool
+}
+
+// MatchesFieldHints compares the hints encoded in the blob using the same
+// set semantics as the native LoadScope.
+func (p *PreparedSegmentCreate) MatchesFieldHints(hints []int64) bool {
+	return slices.Equal(p.fieldHints, hints) ||
+		maps.Equal(typeutil.NewSet(p.fieldHints...), typeutil.NewSet(hints...))
 }
 
 // Close releases only the manifest opened by PrepareSegmentCreate.
@@ -124,7 +135,8 @@ func PrepareSegmentCreate(ctx context.Context, req *CreateCSegmentRequest, schem
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to convert segment load info")
 	}
-	segLoadInfo.FieldHints = req.FieldHints
+	prepared.fieldHints = slices.Clone(req.FieldHints)
+	segLoadInfo.FieldHints = prepared.fieldHints
 	if req.SegmentType == SegmentTypeSealed {
 		setEstimateColumnGroups(segLoadInfo, schema, req.LoadInfo)
 	}
