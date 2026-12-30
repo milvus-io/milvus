@@ -36,7 +36,7 @@ const DICT_SHA256: &str = "e815659f6ad6f6118725103d47d317d660276ff3a15f668f8fc12
 
 const MAX_CONFIGURED_BYTES: u64 = 1 << 30;
 
-fn verified_bytes(dir: &Path, configured: bool) -> Result<Vec<u8>> {
+fn read_dictionary(dir: &Path, configured: bool) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -61,20 +61,13 @@ fn verified_bytes(dir: &Path, configured: bool) -> Result<Vec<u8>> {
             "invalid Sudachi system dictionary file or size".into(),
         ));
     }
-    // Keep the exact verified bytes alive. An in-place update must not change
+    // Keep the dictionary bytes alive. An in-place update must not change
     // the dictionary under the parser or invalidate a live mmap.
     let mut bytes = Vec::with_capacity(size as usize + 1);
     file.take(size + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
-    if bytes.len() as u64 != size {
-        return Err(TantivyBindingError::InternalError(
-            "Sudachi system dictionary size changed while reading".into(),
-        ));
-    }
-    if configured {
-        super::morphology_assets::verify_configured_file(dir, "system.dic", &bytes)?;
-    } else if format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
+    if !configured && format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
         return Err(TantivyBindingError::InternalError(
             "SudachiDict Core checksum mismatch".into(),
         ));
@@ -82,36 +75,17 @@ fn verified_bytes(dir: &Path, configured: bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify_installation(dir: &Path, configured: bool) -> Result<()> {
-    let bytes = verified_bytes(dir, configured)?;
-    if configured {
-        // The previous generation shipped a file with the same name but
-        // a different binary format. Do not publish an unusable cache.
-        std::panic::catch_unwind(|| {
-            sudachi::dic::binary_loader::BinaryDictionary::load_system(&bytes).map(drop)
-        })
-        .ok()
-        .and_then(std::result::Result::ok)
-        .ok_or_else(|| {
-            TantivyBindingError::InternalError(
-                "incompatible Sudachi system.dic: Sudachi.rs 0.7 requires a V1 dictionary".into(),
-            )
-        })?;
-    }
-    Ok(())
-}
-
 fn system_storage(dir: &Path, configured: bool) -> Result<Storage> {
-    // A configured dictionary owns its exact verified bytes. Only the pinned
+    // A configured dictionary owns its bytes. Only the pinned
     // release can share a process-lifetime snapshot across user vocabularies.
     if configured {
-        return verified_bytes(dir, true).map(Storage::Owned);
+        return read_dictionary(dir, true).map(Storage::Owned);
     }
     static CORE: OnceCell<(PathBuf, Vec<u8>)> = OnceCell::new();
     let (root, data) =
-        CORE.get_or_try_init(|| verified_bytes(dir, false).map(|bytes| (dir.to_owned(), bytes)))?;
+        CORE.get_or_try_init(|| read_dictionary(dir, false).map(|bytes| (dir.to_owned(), bytes)))?;
     if root != dir {
-        verified_bytes(dir, false)?;
+        read_dictionary(dir, false)?;
     }
     Ok(Storage::Borrowed(data))
 }
@@ -228,7 +202,6 @@ impl SudachiTokenizer {
             helper,
             dir,
             super::morphology_assets::extract_sudachi,
-            verify_installation,
         )?;
         let inner = match opts.user_dictionary {
             Some(value) => sudachi_user_dictionary::load(&dir, configured, value, helper)?,
@@ -502,25 +475,19 @@ mod tests {
     }
 
     #[test]
-    fn configured_storage_owns_the_verified_snapshot() {
+    fn configured_storage_owns_its_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let file = dir.join("system.dic");
         let original = b"configured snapshot";
         std::fs::write(&file, original).unwrap();
-        assert!(system_storage(dir, true).is_err());
-        std::fs::write(dir.join(".system.dic.sha256"), Sha256::digest(original)).unwrap();
-        assert!(verify_installation(dir, true)
-            .unwrap_err()
-            .to_string()
-            .contains("V1 dictionary"));
+        assert!(dictionary(dir, true).is_err());
         let Storage::Owned(bytes) = system_storage(dir, true).unwrap() else {
             panic!("configured dictionaries must own their bytes")
         };
-        // The marker does not authorize this file as the shipped default.
+        // The pinned release still requires the exact Core dictionary.
         assert!(system_storage(dir, false).is_err());
         std::fs::write(&file, b"configured snapsh0t").unwrap();
-        assert!(system_storage(dir, true).is_err());
         assert_eq!(bytes.as_slice(), original);
 
         #[cfg(unix)]

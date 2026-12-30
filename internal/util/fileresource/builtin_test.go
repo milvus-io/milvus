@@ -320,13 +320,13 @@ func TestBuiltinSourceRemote(t *testing.T) {
 	setSourceRoot(t, "replacement")
 	cm.EXPECT().Size(mock.Anything, dst).Return(0, merr.WrapErrIoKeyNotFound(dst)).Twice()
 	cm.EXPECT().Write(mock.Anything, dst, []byte("data")).Return(nil).Once()
-	cm.EXPECT().Size(mock.Anything, dst).Return(4, nil).Twice()
-	cm.EXPECT().Reader(mock.Anything, dst).Return(newMockReader("data"), nil).Once()
-	cm.EXPECT().Reader(mock.Anything, dst).Return(newMockReader("oops"), nil).Once()
 	rt := builtinTransport(func(*http.Request) (*http.Response, error) {
 		return builtinResponse("data"), nil
 	})
 	require.NoError(t, src.prepare(t.Context(), 4, rt))
+	// Only a subsequent registration needs to read the stored archive.
+	cm.EXPECT().Size(mock.Anything, dst).Return(4, nil).Once()
+	cm.EXPECT().Reader(mock.Anything, dst).Return(newMockReader("oops"), nil).Once()
 	require.ErrorContains(t, src.Prepare(t.Context(), 4), "checksum mismatch")
 }
 

@@ -1,5 +1,5 @@
 mod cc_cedict;
-pub(in crate::analyzer) mod common;
+mod common;
 mod fetch;
 mod ipadic;
 mod ipadic_neologd;

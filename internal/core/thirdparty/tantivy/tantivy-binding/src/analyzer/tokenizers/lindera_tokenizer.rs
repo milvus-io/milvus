@@ -63,7 +63,7 @@ impl LinderaSegmenter {
         }
     }
 
-    pub fn segment<'a>(&'a self, text: Cow<'a, str>) -> Result<Vec<LToken<'a>>> {
+    fn segment<'a>(&'a self, text: &'a str) -> Vec<LToken<'a>> {
         let mut tokens: Vec<LToken> = Vec::new();
         let mut lattice = Lattice::default();
 
@@ -76,10 +76,6 @@ impl LinderaSegmenter {
             .split_inclusive(|ch| self.sentence_split_chars.contains(&ch))
             .flat_map(|sentence| chunks(sentence, Limit::INDEX));
         for sentence in sentences {
-            if sentence.is_empty() {
-                continue;
-            }
-
             lattice.set_text(
                 &self.dictionary.prefix_dictionary,
                 &self.user_dictionary.as_ref().map(|d| &d.dict),
@@ -109,9 +105,8 @@ impl LinderaSegmenter {
                 byte_position += surface.len();
                 let token_end = byte_position;
 
-                // Use Cow::Owned to ensure the token data can be returned safely
                 tokens.push(LToken::new(
-                    Cow::Owned(surface.to_string()), // Clone the string here
+                    Cow::Borrowed(surface),
                     token_start,
                     token_end,
                     position,
@@ -124,7 +119,7 @@ impl LinderaSegmenter {
             }
         }
 
-        Ok(tokens)
+        tokens
     }
 }
 
@@ -255,7 +250,7 @@ impl Tokenizer for LinderaTokenizer {
         // A filter may change the vector before failing. Expose tokens only
         // after segmentation and every filter have succeeded for this value.
         let tokens = super::morphology::analyze_value("Lindera", || {
-            let mut tokens = self.segmenter.segment(Cow::Borrowed(text))?;
+            let mut tokens = self.segmenter.segment(text);
             for filter in &self.lindera_filters {
                 filter.apply(&mut tokens).map_err(|_| {
                     TantivyBindingError::InternalError("Lindera token filter failed".into())

@@ -1,6 +1,6 @@
 //! Build from the FileResource held by this analyzer. Explicit bindings
 //! never enter the legacy HTTP or embedded-dictionary loaders.
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::Arc;
@@ -9,10 +9,9 @@ use ::lindera::dictionary::{
     load_dictionary_from_path, resolve_builder, Dictionary, DictionaryKind,
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::{load_or_install, Asset};
-use crate::analyzer::dict::lindera::{cached_dictionary, common};
+use crate::analyzer::dict::lindera::cached_dictionary;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError::InternalError};
 
@@ -68,7 +67,9 @@ pub(in crate::analyzer::tokenizers) fn load_lindera(
     let bound = asset.bind(reference, helper)?;
     let key = (kind.as_str().to_owned(), Some(bound.dir.clone()));
     cached_dictionary(key, || {
-        load_or_install(&bound.dir, load_built, |stage| {
+        let load =
+            |dir: &Path| load_dictionary_from_path(dir).map_err(|e| InternalError(e.to_string()));
+        load_or_install(&bound.dir, load, |stage| {
             let input = tempfile::tempdir_in(stage)?;
             let file = bound.snapshot(stage)?;
             let root = bound
@@ -88,52 +89,9 @@ pub(in crate::analyzer::tokenizers) fn load_lindera(
             .and_then(std::result::Result::ok)
             .ok_or_else(|| {
                 InternalError(format!("cannot build Lindera {} dictionary", kind.as_str()))
-            })?;
-            fs::write(stage.join("built.sha256"), built_digest(stage)?)?;
-            Ok(())
+            })
         })
     })
-}
-
-// The parser defers reads of some binary tables until tokenization. Detect
-// truncated or damaged files before they can reach the first query.
-fn built_digest(dir: &Path) -> io::Result<[u8; 32]> {
-    let mut digest = Sha256::new();
-    for name in [
-        common::CHAR_DEFINITION_DATA,
-        common::CONNECTION_DATA,
-        common::DA_DATA,
-        common::VALS_DATA,
-        common::UNKNOWN_DATA,
-        common::WORDS_IDX_DATA,
-        common::WORDS_DATA,
-    ] {
-        let path = dir.join(name);
-        let metadata = path.symlink_metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Lindera table",
-            ));
-        }
-        digest.update(metadata.len().to_le_bytes());
-        io::copy(&mut File::open(path)?, &mut digest)?;
-    }
-    Ok(digest.finalize().into())
-}
-
-fn load_built(dir: &Path) -> Result<Dictionary> {
-    if fs::read(dir.join("built.sha256"))? != built_digest(dir)? {
-        return Err(InternalError(
-            "corrupt built Lindera system_resource".into(),
-        ));
-    }
-    // Some binary parsers assume complete input. A damaged cache must
-    // fail construction without unwinding across the native boundary.
-    std::panic::catch_unwind(|| load_dictionary_from_path(dir))
-        .ok()
-        .and_then(std::result::Result::ok)
-        .ok_or_else(|| InternalError("cannot load built Lindera system_resource".into()))
 }
 
 // The verified tarballs contain a single top-level directory. Select only
@@ -167,6 +125,7 @@ mod tests {
     use crate::analyzer::tokenizers::morphology_tests::check_index_with_resources;
     use crate::analyzer::{create_analyzer, set_options, validate_analyzer};
     use serde_json::json;
+    use std::fs;
     use std::io::Seek;
     use std::path::PathBuf;
 
@@ -314,19 +273,6 @@ mod tests {
         }
         drop(analyzer);
         check_index_with_resources(&cfg, &info, text, text);
-
-        // A matrix with only its header can pass Lindera's parser and
-        // fail on the first token. Loading must reject the entire cache.
-        File::options()
-            .write(true)
-            .open(built.join(common::CONNECTION_DATA))
-            .unwrap()
-            .set_len(4)
-            .unwrap();
-        assert!(matches!(
-            create_analyzer(&cfg, &info),
-            Err(InternalError(_))
-        ));
     }
 
     #[test]

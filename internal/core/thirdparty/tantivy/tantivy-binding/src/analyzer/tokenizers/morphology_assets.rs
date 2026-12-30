@@ -51,23 +51,20 @@ impl Asset {
         params: Option<&Map<String, Value>>,
         helper: &mut FileResourcePathHelper,
         local: impl FnOnce() -> Result<PathBuf>,
-        extract: fn(File, &Path, bool) -> io::Result<()>,
-        verify: fn(&Path, bool) -> Result<()>,
+        extract: fn(File, &Path) -> io::Result<()>,
     ) -> Result<(PathBuf, bool)> {
         let Some(resource) = params.and_then(|p| p.get("system_resource")) else {
             return Ok((local()?, false));
         };
         let bound = self.bind(resource, helper)?;
-        if !has_installation(&bound.dir)? {
-            load_or_install(
-                &bound.dir,
-                |stage| verify(stage, bound.configured),
-                |stage| {
-                    extract(bound.snapshot(stage)?, stage, bound.configured)
-                        .map_err(|_| InternalError("cannot extract system_resource".into()))
-                },
-            )?;
-        }
+        load_or_install(
+            &bound.dir,
+            |_| Ok(()),
+            |stage| {
+                extract(bound.snapshot(stage)?, stage)
+                    .map_err(|_| InternalError("cannot extract system_resource".into()))
+            },
+        )?;
         Ok((bound.dir, bound.configured))
     }
 
@@ -272,56 +269,16 @@ fn load_or_install<T>(
     Ok(verified)
 }
 
-// A configured release pins the original archive. Record its extracted members'
-// hashes in the private staging directory, before publishing it. Recheck each
-// member before passing a cached dictionary or model to its native parser.
-fn extract_member(
-    mut src: impl Read,
-    dir: &Path,
-    name: &str,
-    configured: bool,
-    remaining: &mut u64,
-) -> io::Result<()> {
+fn extract_member(src: impl Read, dir: &Path, name: &str, remaining: &mut u64) -> io::Result<()> {
     let mut file = File::create_new(dir.join(name))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 32 * 1024];
-    loop {
-        let n = src.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        *remaining = remaining
-            .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other("system_resource exceeds expanded size limit"))?;
-        if configured {
-            digest.update(&buffer[..n]);
-        }
-        file.write_all(&buffer[..n])?;
-    }
-    if configured {
-        File::create_new(dir.join(format!(".{name}.sha256")))?.write_all(&digest.finalize())?;
-    }
+    let n = io::copy(&mut src.take(*remaining + 1), &mut file)?;
+    *remaining = remaining
+        .checked_sub(n)
+        .ok_or_else(|| io::Error::other("system_resource exceeds expanded size limit"))?;
     Ok(())
 }
 
-pub(super) fn verify_configured_digest(dir: &Path, name: &str, actual: &[u8]) -> Result<()> {
-    with_file_in_root(dir, Path::new(&format!(".{name}.sha256")), 32, |reader| {
-        let mut expected = [0; 32];
-        reader.read_exact(&mut expected)?;
-        if expected != actual {
-            return Err(InternalError(
-                "cached system_resource checksum mismatch".into(),
-            ));
-        }
-        Ok(())
-    })
-}
-
-pub(super) fn verify_configured_file(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
-    verify_configured_digest(dir, name, &Sha256::digest(data))
-}
-
-pub(super) fn extract_sudachi(file: File, dir: &Path, configured: bool) -> io::Result<()> {
+pub(super) fn extract_sudachi(file: File, dir: &Path) -> io::Result<()> {
     let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
     let mut names = ["sudachidict_core", "sudachidict_small", "sudachidict_full"]
         .into_iter()
@@ -347,22 +304,16 @@ pub(super) fn extract_sudachi(file: File, dir: &Path, configured: bool) -> io::R
         archive.by_name(&format!("{package}/resources/system.dic"))?,
         dir,
         "system.dic",
-        configured,
         &mut remaining,
     )?;
-    extract_member(
-        archive.by_name(&license)?,
-        dir,
-        "LICENSE-2.0.txt",
-        false,
-        &mut remaining,
-    )?;
-    Ok(())
+    let license = archive.by_name(&license)?;
+    extract_member(license, dir, "LICENSE-2.0.txt", &mut remaining)
 }
 
-pub(super) fn extract_kiwi(file: File, dir: &Path, configured: bool) -> io::Result<()> {
+pub(super) fn extract_kiwi(file: File, dir: &Path) -> io::Result<()> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(BufReader::new(file)));
     let mut remaining = 1 << 30;
+    let mut extracted = 0;
     for entry in archive.entries()? {
         let entry = entry?;
         let path = entry.path()?;
@@ -372,8 +323,12 @@ pub(super) fn extract_kiwi(file: File, dir: &Path, configured: bool) -> io::Resu
             if !entry.header().entry_type().is_file() {
                 return Err(io::Error::other("invalid Kiwi model entry"));
             }
-            extract_member(entry, dir, name, configured, &mut remaining)?;
+            extract_member(entry, dir, name, &mut remaining)?;
+            extracted += 1;
         }
+    }
+    if extracted != MODEL_FILES.len() {
+        return Err(io::Error::other("incomplete Kiwi model"));
     }
     Ok(())
 }
@@ -488,15 +443,13 @@ mod tests {
     }
 
     #[test]
-    fn configured_members_reject_corruption_and_oversize() {
+    fn extracted_members_share_one_size_limit() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let mut remaining = 4;
-        extract_member(&b"abc"[..], &dir, "system.dic", true, &mut remaining).unwrap();
+        extract_member(&b"abc"[..], &dir, "system.dic", &mut remaining).unwrap();
         assert_eq!(remaining, 1);
-        verify_configured_file(&dir, "system.dic", b"abc").unwrap();
-        assert!(verify_configured_file(&dir, "system.dic", b"abd").is_err());
-        assert!(extract_member(&b"ab"[..], &dir, "extra", true, &mut remaining).is_err());
+        assert!(extract_member(&b"ab"[..], &dir, "extra", &mut remaining).is_err());
     }
 
     // Run separately, since the file resource cache root is process-wide.

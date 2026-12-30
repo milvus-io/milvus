@@ -2195,11 +2195,11 @@ function:
     dictionary_versions: "[]" # List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.
     lindera:
       download_urls:
-        cc-cedict: "https://lindera.dev/CC-CEDICT-MeCab-0.1.0-20200409.tar.gz,https://lindera.s3.ap-northeast-1.amazonaws.com/CC-CEDICT-MeCab-0.1.0-20200409.tar.gz"
-        ipadic: "https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz,https://lindera.s3.ap-northeast-1.amazonaws.com/mecab-ipadic-2.7.0-20070801.tar.gz"
-        ipadic-neologd: "https://lindera.dev/mecab-ipadic-neologd-0.0.7-20200820.tar.gz,https://lindera.s3.ap-northeast-1.amazonaws.com/mecab-ipadic-neologd-0.0.7-20200820.tar.gz"
-        ko-dic: "https://lindera.dev/mecab-ko-dic-2.1.1-20180720.tar.gz,https://lindera.s3.ap-northeast-1.amazonaws.com/mecab-ko-dic-2.1.1-20180720.tar.gz"
-        unidic: "https://lindera.dev/unidic-mecab-2.1.2.tar.gz,https://lindera.s3.ap-northeast-1.amazonaws.com/unidic-mecab-2.1.2.tar.gz"
+        cc-cedict: https://lindera.dev/CC-CEDICT-MeCab-0.1.0-20200409.tar.gz
+        ipadic: https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz
+        ipadic-neologd: https://lindera.dev/mecab-ipadic-neologd-0.0.7-20200820.tar.gz
+        ko-dic: https://lindera.dev/mecab-ko-dic-2.1.1-20180720.tar.gz
+        unidic: https://lindera.dev/unidic-mecab-2.1.2.tar.gz
     sudachi:
       download_urls: https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/sudachidict_core-20261015-py3-none-any.whl # HTTPS mirrors for SudachiDict Core, tried in order. Separate URLs with commas.
     kiwi:

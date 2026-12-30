@@ -168,19 +168,17 @@ func (b *BuiltinSource) install(ctx context.Context, transport http.RoundTripper
 	if err != nil {
 		return err
 	}
-	if local {
-		if err := publishBuiltin(ctx, dir, b.archive.Filename, data); err != nil && !errors.Is(err, unix.EEXIST) {
-			return err
-		}
-	} else {
+	if !local {
 		// ChunkManager has no conditional PUT. Recheck after the network wait
 		// to verify files staged in the meantime before publishing.
 		if ok, err := b.checkStored(ctx); err != nil || ok {
 			return err
 		}
-		if err := b.source.cm.Write(ctx, b.path, data); err != nil {
-			return err
-		}
+		return b.source.cm.Write(ctx, b.path, data)
+	}
+	// The download is already verified. Only read back a competing file.
+	if err := publishBuiltin(ctx, dir, b.archive.Filename, data); !errors.Is(err, unix.EEXIST) {
+		return err
 	}
 	ok, err := b.checkStored(ctx)
 	if err != nil {
@@ -263,13 +261,36 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 	// ChunkManager.Write takes a byte slice. Reuse a fixed-size buffer across
 	// mirrors, including a sentinel byte to detect overlong chunked responses.
 	var buf []byte
-	var failure error
-	recordFailure := func(err error) {
-		// A transient failure on any mirror makes a later registration worth retrying.
-		if !merr.IsRetryableErr(failure) {
-			failure = err
+	readMirror := func(req *http.Request) error {
+		resp, err := client.Do(req)
+		if err != nil {
+			return builtinTransportError(err, "request failed")
 		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return builtinHTTPError(resp.StatusCode)
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength != a.Size {
+			return merr.WrapErrIoFailedMsg("unexpected content length")
+		}
+		if buf == nil {
+			buf = make([]byte, a.Size+1)
+		}
+		if _, err := io.ReadFull(resp.Body, buf[:a.Size]); err != nil {
+			return builtinTransportError(err, "incomplete response")
+		}
+		// Accept only a clean EOF immediately after the last expected byte.
+		_, err = io.ReadFull(resp.Body, buf[a.Size:])
+		if err == nil {
+			return merr.WrapErrIoFailedMsg("unexpected content length")
+		}
+		if !errors.Is(err, io.EOF) {
+			return builtinTransportError(err, "unexpected end of archive")
+		}
+		return nil
 	}
+
+	var failure error
 	for _, url := range a.URLs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -282,47 +303,18 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 			continue
 		}
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err := client.Do(req)
-		if err != nil {
-			recordFailure(builtinTransportError(err, "request failed"))
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			recordFailure(builtinHTTPError(resp.StatusCode))
-			resp.Body.Close()
-			continue
-		}
-		if resp.ContentLength >= 0 && resp.ContentLength != a.Size {
-			recordFailure(merr.WrapErrIoFailedMsg("unexpected content length"))
-			resp.Body.Close()
-			continue
-		}
-		if buf == nil {
-			buf = make([]byte, a.Size+1)
-		}
-		_, err = io.ReadFull(resp.Body, buf[:a.Size])
+		err = readMirror(req)
 		if err == nil {
-			// Accept only a clean EOF immediately after the last expected byte.
-			_, err = io.ReadFull(resp.Body, buf[a.Size:])
-		} else {
-			resp.Body.Close()
-			recordFailure(builtinTransportError(err, "incomplete response"))
-			continue
+			sum := sha256.Sum256(buf[:a.Size])
+			if hex.EncodeToString(sum[:]) == a.SHA256 {
+				return buf[:a.Size], ctx.Err()
+			}
+			err = merr.WrapErrIoFailedMsg("checksum mismatch")
 		}
-		resp.Body.Close()
-		if err == nil {
-			recordFailure(merr.WrapErrIoFailedMsg("unexpected content length"))
-			continue
+		// A transient failure on any mirror makes a later registration worth retrying.
+		if !merr.IsRetryableErr(failure) {
+			failure = err
 		}
-		if !errors.Is(err, io.EOF) {
-			recordFailure(builtinTransportError(err, "unexpected end of archive"))
-			continue
-		}
-		sum := sha256.Sum256(buf[:a.Size])
-		if hex.EncodeToString(sum[:]) == a.SHA256 {
-			return buf[:a.Size], ctx.Err()
-		}
-		recordFailure(merr.WrapErrIoFailedMsg("checksum mismatch"))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

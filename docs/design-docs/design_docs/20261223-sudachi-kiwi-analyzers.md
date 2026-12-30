@@ -349,8 +349,8 @@ An existing invalid source must be repaired or moved aside by the operator.
 Removing a registration leaves the source archive available for reuse.
 
 RunAnalyzer and BM25 fetch the archive into an ID-scoped FileResource
-cache on demand. Nodes verify the archive before extracting
-the pinned data files and publish the verified directory by atomic rename.
+cache on demand. Nodes verify the archive before extraction and publish
+the extracted files by atomic directory rename.
 A cache miss on a replacement node requires access to Milvus storage only.
 Admission or loading fails if the resource cannot be resolved. No fallback
 to local preinstalled data occurs for an explicit reference.
@@ -390,11 +390,9 @@ Each archive contains dictionary sources. On a cold cache, the consuming
 node verifies the archive, builds the dictionary locally and loads it before
 publishing the cache directory. Allow temporary disk space for the expanded
 sources and built dictionary, and extra time for this first load. Subsequent
-loads reuse the result until the resource cache is evicted. When reloading
-from disk, the node checks the compiled files against the digest saved at
-build time. If verification fails, clear the damaged local cache before
-retrying. A replacement node can rebuild from Milvus storage with public
-network access disabled.
+loads reuse the compiled dictionary until the resource cache is evicted.
+A replacement node can rebuild from Milvus storage with public network
+access disabled.
 
 Omitting `system_resource` keeps Lindera's existing dictionary selection,
 including embedded dictionaries, local installations and downloads where
@@ -586,7 +584,7 @@ hits, resource replacement, and index reopens for V5 and V7. Ordinary
 `morphology_assets` unit tests need no external data or network.
 
 Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
-affix grouping, missing and corrupt assets, raw and normalized
+affix grouping, missing and invalid archives, raw and normalized
 text, emoji, input expansion, chunk packing, cross-chunk phrase matches,
 long tokens, Sudachi length retries,
 default panics in Rust, whole-value fallback on chunk failures, continued

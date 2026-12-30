@@ -107,11 +107,12 @@ fn verify_model(dir: &Path, configured: bool) -> Result<()> {
                 "invalid Kiwi {VERSION} model file {name}"
             )));
         }
+        if configured {
+            continue;
+        }
         let mut digest = Sha256::new();
         std::io::copy(&mut file, &mut digest).map_err(unavailable)?;
-        if configured {
-            super::morphology_assets::verify_configured_digest(dir, name, &digest.finalize())?;
-        } else if format!("{:x}", digest.finalize()) != expected {
+        if format!("{:x}", digest.finalize()) != expected {
             return Err(InternalError(format!(
                 "Kiwi {VERSION} model checksum mismatch for {name}"
             )));
@@ -298,7 +299,6 @@ impl KiwiTokenizer {
             helper,
             || resource_dir("kiwi", VERSION),
             super::morphology_assets::extract_kiwi,
-            verify_model,
         )?;
         let model = match params.and_then(|p| p.get("user_dictionary")) {
             Some(value) => user_dictionary::load(&library, &dir, configured, value, helper)?,
