@@ -411,13 +411,17 @@ func TestSummarySnapshotResolvesPinnedIndexesForRestoreAndExport(t *testing.T) {
 	}, cm, resolved)
 	require.NoError(t, err)
 
-	// Cross-shard duplicate BuildIDs must be rejected at finalization.
-	dupShard2 := proto.Clone(shard2).(*datapb.SnapshotExportCopyResponse)
-	dupShard2.ResolvedBuildIds = append(dupShard2.ResolvedBuildIds, shard1.GetResolvedBuildIds()...)
-	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{
+	// Shards may share a BuildID, but every BuildID must belong to the snapshot.
+	sharedShard2 := proto.Clone(shard2).(*datapb.SnapshotExportCopyResponse)
+	sharedShard2.ResolvedBuildIds = append(sharedShard2.ResolvedBuildIds, shard1.GetResolvedBuildIds()...)
+	tasks := []*datapb.SnapshotExportCopyTask{
 		{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: shard1},
-		{TaskId: 2, SegmentStart: 1, SegmentEnd: 2, Result: dupShard2},
-	}, cm, resolved)
+		{TaskId: 2, SegmentStart: 1, SegmentEnd: 2, Result: sharedShard2},
+	}
+	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, tasks, cm, resolved)
+	require.NoError(t, err)
+	sharedShard2.ResolvedBuildIds = append(sharedShard2.ResolvedBuildIds, 25)
+	_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, tasks, cm, resolved)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	require.ErrorContains(t, err, "duplicate or unexpected build")
+	require.ErrorContains(t, err, "unexpected build 25")
 }

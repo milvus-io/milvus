@@ -446,11 +446,9 @@ func copyRange(ctx context.Context, req copyRangeInternalRequest) (*RangeCopyRes
 		}
 		if len(ids) > 0 || len(retired) > 0 {
 			mu.Lock()
+			// Segments may share a build ID: older compactions gave the text
+			// indexes of all their outputs the plan ID.
 			for _, id := range ids {
-				if _, dup := resolvedBuildIDs[id]; dup {
-					mu.Unlock()
-					return merr.WrapErrDataIntegrityMsg("duplicate build %d in pinned snapshot manifests", id)
-				}
 				resolvedBuildIDs[id] = struct{}{}
 			}
 			for _, id := range retired {
@@ -537,17 +535,20 @@ func prepareRanges(
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete export range coverage")
 	}
 	if snapshot.IndexFilesFromManifest {
-		pending := typeutil.NewUniqueSet(snapshot.BuildIDs...)
+		expected := typeutil.NewUniqueSet(snapshot.BuildIDs...)
+		resolved := typeutil.NewUniqueSet()
 		for _, r := range ranges {
 			for _, id := range r.ResolvedBuildIDs {
-				if !pending.Contain(id) {
-					return nil, merr.WrapErrDataIntegrityMsg("duplicate or unexpected build %d in pinned snapshot manifests", id)
+				if !expected.Contain(id) {
+					return nil, merr.WrapErrDataIntegrityMsg("unexpected build %d in pinned snapshot manifests", id)
 				}
-				pending.Remove(id)
+				resolved.Insert(id) // Ranges may share a build ID, as segments do.
 			}
 		}
-		for id := range pending {
-			return nil, merr.WrapErrDataIntegrityMsg("snapshot build %d is missing from the pinned manifests", id)
+		for id := range expected {
+			if !resolved.Contain(id) {
+				return nil, merr.WrapErrDataIntegrityMsg("snapshot build %d is missing from the pinned manifests", id)
+			}
 		}
 	}
 	retiredBuilds := typeutil.NewUniqueSet()

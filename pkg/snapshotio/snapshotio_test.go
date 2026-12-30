@@ -25,6 +25,7 @@ import (
 	"math"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1498,4 +1499,141 @@ func TestCopySegmentRange_LegacyReadManifestStillReadsInlineStats(t *testing.T) 
 	require.Equal(t, []string{"dst/files/text_log/100/1/10/101/idx"}, exported.GetTextIndexFiles()[101].GetFiles())
 	require.Equal(t, int64(501), exported.GetTextIndexFiles()[101].GetBuildID())
 	_ = copiedKeys
+}
+
+// Compactions before #57830 gave every output segment the same text index
+// build ID, so an export must accept one build ID in several segments.
+func TestExportSegmentsSharingTextBuildID(t *testing.T) {
+	ctx := t.Context()
+	const (
+		metaPath   = "root/snapshots/100/metadata/7.json"
+		targetRoot = "s3://dst-bucket/dst"
+		sharedID   = int64(501)
+	)
+	segmentBase := func(id int64) string { return fmt.Sprintf("root/insert_log/100/1/%d", id) }
+	textFile := func(id int64) string { return segmentBase(id) + "/_stats/text_index.101/idx" }
+
+	srcObjects := make(map[string][]byte)
+	manifests := make(map[string]*format.NativeManifestFiles)
+	metadata := &datapb.SnapshotMetadata{
+		FormatVersion:          format.SnapshotFormatVersion,
+		SnapshotInfo:           &datapb.SnapshotInfo{Id: 7, CollectionId: 100, Name: "shared_text_build", S3Location: metaPath},
+		Collection:             &datapb.CollectionDescription{VirtualChannelNames: []string{"ch0"}},
+		SegmentIds:             []int64{10, 11},
+		BuildIds:               []int64{sharedID},
+		Layout:                 datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		IndexFilesFromManifest: true,
+	}
+	for _, id := range metadata.GetSegmentIds() {
+		descriptor := storagev2.MarshalManifestPath(segmentBase(id), 1)
+		files := &format.NativeManifestFiles{
+			ManifestFile: segmentBase(id) + "/_metadata/manifest-1",
+			ColumnFiles:  []string{segmentBase(id) + "/data.parquet"},
+			StatsFiles:   []string{textFile(id)},
+			TextIndexStats: map[int64]*datapb.TextIndexStats{
+				101: {FieldID: 101, BuildID: sharedID, Files: []string{textFile(id)}},
+			},
+		}
+		manifests[descriptor] = files
+		for _, key := range []string{files.ManifestFile, files.ColumnFiles[0], textFile(id)} {
+			srcObjects[key] = []byte(key)
+		}
+		metadata.Storagev2ManifestList = append(metadata.Storagev2ManifestList, &datapb.StorageV2SegmentManifest{
+			SegmentId: id,
+			Manifest:  descriptor,
+			SegmentMeta: &datapb.SnapshotSegmentMeta{
+				PartitionId:       1,
+				SegmentLevel:      datapb.SegmentLevel_L1,
+				ChannelIndex:      proto.Int32(0),
+				NumOfRows:         10,
+				TextIndexBuildIds: map[int64]int64{101: sharedID},
+			},
+		})
+	}
+	metaBytes, err := format.MarshalSnapshotMetadata(metadata)
+	require.NoError(t, err)
+	srcObjects[metaPath] = metaBytes
+	readManifest := func(_ context.Context, descriptor string) (*format.NativeManifestFiles, error) {
+		return manifests[descriptor], nil
+	}
+
+	for name, ranges := range map[string][][2]int64{
+		"one range":  {{0, 2}},
+		"two ranges": {{0, 1}, {1, 2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dstObjects := make(map[string][]byte)
+			var mu sync.Mutex
+			target := newMemoryObjectStore(dstObjects)
+			write := target.write
+			target.write = func(ctx context.Context, o objectstore.Object, b []byte) error {
+				mu.Lock()
+				defer mu.Unlock()
+				return write(ctx, o, b)
+			}
+			target.copy = func(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
+				b, ok := srcObjects[req.Source.Key]
+				if !ok {
+					return 0, merr.WrapErrIoKeyNotFound(req.Source.Key)
+				}
+				return int64(len(b)), target.write(ctx, req.Destination, b)
+			}
+			prepare := PrepareRangesRequest{
+				Source:             newMemoryObjectStore(srcObjects),
+				Target:             target,
+				SourceBucket:       "src-bucket",
+				SourceRoot:         "root",
+				SourceMetadataPath: metaPath,
+				TargetBucket:       "dst-bucket",
+				TargetRoot:         targetRoot,
+			}
+			for _, r := range ranges {
+				res, err := CopySegmentRange(ctx, RangeCopyRequest{
+					Source:                prepare.Source,
+					Target:                target,
+					SourceBucket:          prepare.SourceBucket,
+					SourceRoot:            prepare.SourceRoot,
+					SourceMetadataPath:    metaPath,
+					TargetBucket:          prepare.TargetBucket,
+					TargetRoot:            targetRoot,
+					SegmentStart:          r[0],
+					SegmentEnd:            r[1],
+					Permits:               make(chan struct{}, 2),
+					ReadManifest:          readManifest,
+					ReadManifestWithStats: readManifest,
+				})
+				require.NoError(t, err)
+				require.Equal(t, []int64{sharedID}, res.ResolvedBuildIDs)
+				prepare.Ranges = append(prepare.Ranges, *res)
+			}
+			_, err := PrepareSegmentRanges(ctx, prepare)
+			require.NoError(t, err)
+
+			staged, err := format.ParseSnapshotMetadata(dstObjects[format.GetSnapshotStagingMetadataPath("dst")])
+			require.NoError(t, err)
+			require.Equal(t, []int64{sharedID}, staged.GetBuildIds())
+			manifestDir, _ := format.GetSnapshotPaths("dst", 100, 7)
+			for _, id := range metadata.GetSegmentIds() {
+				segment, err := format.ParseSegmentManifest(dstObjects[format.GetSegmentManifestPath(manifestDir, id)], format.SnapshotFormatVersion)
+				require.NoError(t, err)
+				text := segment.GetTextIndexFiles()[101]
+				require.Equal(t, sharedID, text.GetBuildID())
+				require.Len(t, text.GetFiles(), 1)
+				require.Equal(t, textFile(id), string(dstObjects[text.GetFiles()[0]]), "each segment must keep its own text index file")
+			}
+
+			// Sharing an ID must not hide one that is missing or unknown.
+			last := &prepare.Ranges[len(prepare.Ranges)-1]
+			last.ResolvedBuildIDs = []int64{sharedID, 999}
+			_, err = PrepareSegmentRanges(ctx, prepare)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, "unexpected build 999")
+			for i := range prepare.Ranges {
+				prepare.Ranges[i].ResolvedBuildIDs = nil
+			}
+			_, err = PrepareSegmentRanges(ctx, prepare)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, "snapshot build 501 is missing")
+		})
+	}
 }

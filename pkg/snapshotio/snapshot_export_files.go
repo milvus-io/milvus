@@ -47,21 +47,7 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 	collector := format.NewSnapshotFileRefCollector(false)
 	var resolvedBuildIDs []int64
 	var retiredBuildIDs []int64
-	var seenBuildIDs map[int64]struct{}
 	seenRetiredBuildIDs := make(map[int64]struct{})
-	if snapshot.IndexFilesFromManifest {
-		seenBuildIDs = make(map[int64]struct{})
-	}
-	recordBuildIDs := func(ids []int64) error {
-		for _, id := range ids {
-			if _, dup := seenBuildIDs[id]; dup {
-				return merr.WrapErrDataIntegrityMsg("duplicate build %d in pinned snapshot manifests", id)
-			}
-			seenBuildIDs[id] = struct{}{}
-			resolvedBuildIDs = append(resolvedBuildIDs, id)
-		}
-		return nil
-	}
 	recordRetiredBuildIDs := func(ids []int64) {
 		for _, id := range ids {
 			if _, exists := seenRetiredBuildIDs[id]; !exists {
@@ -124,9 +110,7 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 			if err != nil {
 				return err
 			}
-			if err := recordBuildIDs(ids); err != nil {
-				return err
-			}
+			resolvedBuildIDs = append(resolvedBuildIDs, ids...)
 		}
 		if needStats && segInventory.Manifest != nil {
 			if err := format.PopulateInlineSegmentManifestStats(segment, segInventory.Manifest.TextIndexStats, segInventory.Manifest.JSONKeyStats); err != nil {

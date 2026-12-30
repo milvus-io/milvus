@@ -365,9 +365,11 @@ Summary-mode snapshots store selected BuildIDs globally. Each copy task reads
 only its assigned segment range, resolves deferred manifest indexes per segment
 via `resolveSnapshotShardIndexFiles`, and reports the accounted BuildIDs in
 `SnapshotExportCopyResponse.resolved_build_ids`. DataCoord verifies in
-`FinalizeSnapshotExport` that the union across all shards has no duplicates and
-covers every global BuildID before publishing `metadata.json`. This preserves
-strict O(N) metadata I/O and memory across shards.
+`FinalizeSnapshotExport` that the union across all shards equals the global
+BuildID set before publishing `metadata.json`. Segments and shards may report
+the same BuildID, because older compactions gave the text indexes of all their
+output segments one BuildID. This preserves strict O(N) metadata I/O and memory
+across shards.
 
 ## Reusable package
 
