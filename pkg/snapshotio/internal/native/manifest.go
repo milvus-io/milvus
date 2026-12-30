@@ -25,6 +25,7 @@ typedef char loon_manifest_stats_abi_check[(offsetof(LoonStatsLog, memory_sizes)
 import "C"
 
 import (
+	"io/fs"
 	"math"
 	"net/url"
 	"path"
@@ -64,7 +65,7 @@ func ProjectManifestFiles(handle unsafe.Pointer, manifestPath string) (*Manifest
 	if handle == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
 	}
-	return inventory(manifestPath, (*C.LoonManifest)(handle))
+	return inventory(manifestPath, (*C.LoonManifest)(handle), false)
 }
 
 // DecodeManifest uses the backup/restore-only codec. It borrows data for this
@@ -90,7 +91,7 @@ func decodeManifest(data []byte, basePath string, includeStats bool) (*ManifestF
 	}
 	// A successful deserialize owns a non-nil handle; failures return above.
 	defer C.loon_manifest_destroy(manifest)
-	files, err := inventory(basePath, manifest)
+	files, err := inventory(basePath, manifest, true)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +128,6 @@ func decodeManifest(data []byte, basePath string, includeStats bool) (*ManifestF
 		directory string
 	}{
 		{files.ColumnFiles, "_data"}, {files.DeltaFiles, "_delta"}, {files.StatsFiles, "_stats"},
-		{files.FooterBundleFiles, storagev2.ManifestDir},
 	} {
 		for i, value := range group.paths {
 			group.paths[i] = resolve(value, group.directory)
@@ -266,9 +266,15 @@ func decodeTextAndJSONStats(
 	return textStats, jsonStats, nil
 }
 
-func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, error) {
+// Preserve literal object-key components in the pinned base, including repeated slashes.
+func footerBundlePrefix(base string) string {
+	return strings.TrimSuffix(base, "/") + "/" + storagev2.ManifestDir + "/"
+}
+
+func inventory(manifestPath string, manifest *C.LoonManifest, raw bool) (*ManifestFiles, error) {
 	files := &ManifestFiles{}
 	var err error
+	var bundlePrefix string
 	groups := manifest.column_groups
 	if groups.num_of_column_groups > 0 && groups.column_group_array == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column groups")
@@ -287,6 +293,22 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 			minPath, maxPath := C.GoString(bundle.min_path), C.GoString(bundle.max_path)
 			if name == "" || bundle.file_size <= 0 || minPath == "" || maxPath == "" || minPath > maxPath {
 				continue
+			}
+			// Raw names have no prefix yet. A borrowed handle must already
+			// resolve each shard under the pinned segment's metadata directory.
+			if !raw && bundlePrefix == "" {
+				base, _, err := storagev2.UnmarshalManifestPath(manifestPath)
+				if err != nil || base == "" || format.HasURITransportScheme(base) {
+					return nil, merr.WrapErrDataIntegrityMsg("invalid manifest base for footer bundles")
+				}
+				bundlePrefix = footerBundlePrefix(base)
+			}
+			shard, owned := strings.CutPrefix(name, bundlePrefix)
+			if !owned || shard == "." || !fs.ValidPath(shard) || strings.ContainsAny(shard, `/\:`) {
+				return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a file directly under the segment's _metadata directory")
+			}
+			if raw {
+				name = footerBundlePrefix(manifestPath) + name
 			}
 			files.FooterBundleFiles = append(files.FooterBundleFiles, name)
 		}
