@@ -136,7 +136,9 @@ impl StemmerLanguageParser for &str {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, ffi::c_void};
+    use std::collections::HashSet;
+
+    use tantivy::query::MatchRule::{AtLeast, Phrase};
 
     use crate::analyzer::create_analyzer;
     use crate::index_reader::IndexReaderWrapper;
@@ -202,19 +204,13 @@ mod tests {
             "milvus_tokenizer".to_string(),
             create_analyzer(r#"{"type":"english"}"#, "").unwrap(),
         );
-        let mut result = HashSet::<u32>::new();
-        reader
-            .match_query("internal", &mut result as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(result, HashSet::from([0]));
-        result.clear();
-        reader
-            .phrase_match_query(
-                "internal international interval",
-                0,
-                &mut result as *mut _ as *mut c_void,
-            )
-            .unwrap();
-        assert_eq!(result, HashSet::from([0]));
+        assert_eq!(
+            reader.matching_rows("internal", AtLeast(1)),
+            HashSet::from([0])
+        );
+        assert_eq!(
+            reader.matching_rows("internal international interval", Phrase { slop: 0 }),
+            HashSet::from([0])
+        );
     }
 }
