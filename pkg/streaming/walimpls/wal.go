@@ -9,7 +9,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
-var ErrFenced = errors.New("fenced")
+var (
+	ErrFenced = errors.New("fenced")
+
+	// ErrMessageTooLarge means the backend rejected this record before sending it.
+	// Retrying the same record cannot make it fit.
+	ErrMessageTooLarge = errors.New("WAL record exceeds the message size limit")
+)
 
 // ROWALImpls is the underlying implementation for a read-only wal.
 type ROWALImpls interface {

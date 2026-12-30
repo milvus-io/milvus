@@ -299,6 +299,14 @@ func (w *walAdaptorImpl) retryAppendWhenRecoverableError(ctx context.Context, ms
 		if errors.Is(err, walimpls.ErrFenced) {
 			return nil, err
 		}
+		if errors.Is(err, walimpls.ErrMessageTooLarge) {
+			// Only a first-attempt local DML rejection is known to be safe to
+			// discard. Recover control state or an earlier attempt with a lost ACK.
+			if i > 0 || !msg.MessageType().IsDMLMessageType() || msg.ReplicateHeader() != nil {
+				w.availableCancel()
+			}
+			return nil, status.NewUnrecoverableError("WAL record exceeds the backend message size limit")
+		}
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}

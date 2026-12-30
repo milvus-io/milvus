@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -32,6 +33,50 @@ func TestAppendRetriesBackendContextErrorsOnLiveWAL(t *testing.T) {
 			require.True(t, result.MessageID.EQ(walimplstest.NewTestMessageID(10)))
 			require.Equal(t, 2, attempts)
 			require.True(t, w.IsAvailable())
+		})
+	}
+}
+
+func TestAppendStopsOnMessageTooLarge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		attempts  int
+		available bool
+	}{
+		{"local insert", 1, true},
+		{"lost acknowledgement", 2, false},
+		{"replicated insert", 1, false},
+		{"control record", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			inner := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+				attempts++
+				if attempts < tc.attempts {
+					return nil, context.DeadlineExceeded
+				}
+				if attempts == tc.attempts {
+					return nil, errors.Wrap(walimpls.ErrMessageTooLarge, "batch rejected")
+				}
+				return finishFenceTestAppend(ctx, 10), nil
+			})
+			w := newFenceTestWAL(t, inner)
+			msg := message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(100).WithLastConfirmedUseMessageID()
+			switch tc.name {
+			case "replicated insert":
+				msg = msg.WithReplicateHeader(&message.ReplicateHeader{
+					ClusterID: "source", VChannel: "v1", TimeTick: 100,
+					MessageID: walimplstest.NewTestMessageID(1), LastConfirmedMessageID: walimplstest.NewTestMessageID(0),
+				})
+			case "control record":
+				msg = newFenceTestAlterWALMessage()
+			}
+			result, err := w.Append(t.Context(), msg)
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+			require.Equal(t, tc.attempts, attempts)
+			require.Equal(t, tc.available, w.IsAvailable())
 		})
 	}
 }

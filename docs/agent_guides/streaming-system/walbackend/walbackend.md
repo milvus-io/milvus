@@ -53,6 +53,14 @@ limit. One logical append keeps its allocated local TimeTick across backend atte
 A backend attempt can persist a record and lose its response; retry copies are
 handled by the scanner's physical TimeTick deduplication and chunk assembly.
 
+The Pulsar client can reject a payload before compression or reject a batch
+after compression and metadata serialization. Both return `ErrMessageTooLarge`.
+The WAL stops retrying this record and returns `UNRECOVERABLE` to the streaming
+client so it does not resubmit the same append. A local DML record rejected on
+its first attempt leaves the writer available. The adaptor cancels the writer
+for control records, replicated messages or a rejection after an earlier attempt
+so recovery can reconcile state and any lost acknowledgement.
+
 The caller's cancellation is removed with `context.WithoutCancel`; the append context
 is bound to the WAL's availability instead. Cancellation of that context ends the
 writer lifecycle and requires WAL recovery before writes resume. `ErrFenced` likewise
@@ -62,7 +70,7 @@ Recovery, rather than the error result, determines which records became durable.
 
 This contract lets interceptors rely on the existing retry and recovery paths;
 they do not need their own Commit retry state machine or a context-carried callback
-to fence the WAL. `appendOneWithRetry` checks the outer append context itself;
+to fence the WAL. `retryAppendWhenRecoverableError` checks the outer append context;
 a backend `context.Canceled` or `context.DeadlineExceeded` error alone does not
 end the retry loop. Independent per-attempt cancellation/timeouts on a live writer
 are retried. `ErrFenced` still terminates immediately because write authority is lost.
