@@ -83,7 +83,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		if enabled {
 			mlog.Info(ctx, "enabled load CPU cgroup policy", mlog.String("policy", policy))
 		} else {
-			mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check cgroup v2 CPU delegation and policy support", mlog.String("policy", policy))
+			mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check write access to the delegated cgroup v2 hierarchy, CPU controller availability and policy support", mlog.String("policy", policy))
 		}
 	}
 
