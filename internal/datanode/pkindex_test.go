@@ -17,11 +17,15 @@
 package datanode
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,12 +38,15 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -564,4 +571,225 @@ func TestPKIndexStorePreservesPermanentErrorWhenTimeoutFires(t *testing.T) {
 	require.True(t, errors.Is(err, merr.ErrIoPermissionDenied), "expected permanent permission error, got %v", err)
 	require.False(t, errors.Is(err, pkindex.ErrUnavailable), "permanent error must not be overwritten with DeadlineExceeded/ErrUnavailable")
 	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
+type dnTestHookCipher struct {
+	mu      sync.Mutex
+	ezKeys  map[int64]string
+	initErr error
+	nextID  int
+	edekMap map[string]byte
+}
+
+func newDNTestHookCipher() *dnTestHookCipher {
+	return &dnTestHookCipher{
+		ezKeys:  make(map[int64]string),
+		edekMap: make(map[string]byte),
+	}
+}
+
+func (c *dnTestHookCipher) Init(params map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.initErr != nil {
+		return c.initErr
+	}
+	if ezStr, ok := params[hookutil.CipherConfigCreateEZ]; ok {
+		ezID, err := strconv.ParseInt(ezStr, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.ezKeys[ezID] = params[hookutil.CipherConfigUnsafeEZK]
+	}
+	return nil
+}
+
+func (c *dnTestHookCipher) GetEncryptor(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ezKeys[ezID] == "" {
+		return nil, nil, errors.Newf("ez %d not registered", ezID)
+	}
+	c.nextID++
+	edek := []byte(fmt.Sprintf("dn-edek-%d-%d-%d", ezID, collectionID, c.nextID))
+	mask := 0x55 ^ byte(c.nextID)
+	if mask == 0 {
+		mask = 0x2a
+	}
+	c.edekMap[string(edek)] = mask
+	return dnXORCipher{mask: mask}, edek, nil
+}
+
+func (c *dnTestHookCipher) GetDecryptor(ezID, _ int64, safeKey []byte) (hook.Decryptor, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ezKeys[ezID] == "" {
+		return nil, errors.Newf("ez %d not registered", ezID)
+	}
+	mask, ok := c.edekMap[string(safeKey)]
+	if !ok {
+		return nil, errors.Newf("unknown edek %q", string(safeKey))
+	}
+	return dnXORCipher{mask: mask}, nil
+}
+
+func (c *dnTestHookCipher) GetUnsafeKey(ezID, _ int64) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.ezKeys[ezID]
+	if k == "" {
+		return nil
+	}
+	return []byte(k)
+}
+
+type dnXORCipher struct{ mask byte }
+
+func (x dnXORCipher) Encrypt(plain []byte) ([]byte, error) {
+	out := make([]byte, len(plain))
+	for i, b := range plain {
+		out[i] = b ^ x.mask
+	}
+	return out, nil
+}
+
+func (x dnXORCipher) Decrypt(cipher []byte) ([]byte, error) {
+	return x.Encrypt(cipher)
+}
+
+func TestPKIndexCompactionCMEKRegistrationAndRoundtrip(t *testing.T) {
+	const (
+		ezID   int64 = 77
+		collID int64 = 505
+	)
+
+	t.Run("rejects encrypted request without cipher plugin or missing plugin context", func(t *testing.T) {
+		restore := hookutil.SetTestCipher(nil)
+		defer restore()
+
+		node := newPKIndexTestNode(t, failStore{})
+
+		// Missing plugin_context for positive ez_id.
+		reqNoCtx := validPKIndexRequest(1)
+		reqNoCtx.CollectionId = collID
+		reqNoCtx.EzId = ezID
+		status := pkindexCreate(t, node, reqNoCtx)
+		require.ErrorIs(t, merr.Error(status), merr.ErrServiceUnavailable)
+
+		// Present plugin_context but cipher plugin is nil.
+		reqWithCtx := validPKIndexRequest(2)
+		reqWithCtx.CollectionId = collID
+		reqWithCtx.EzId = ezID
+		reqWithCtx.PluginContext = []*commonpb.KeyValuePair{{
+			Key:   hookutil.CipherConfigUnsafeEZK,
+			Value: fmt.Sprintf("%d:%s", ezID, base64.StdEncoding.EncodeToString([]byte("raw-ezk"))),
+		}}
+		status = pkindexCreate(t, node, reqWithCtx)
+		require.ErrorIs(t, merr.Error(status), merr.ErrServiceUnavailable)
+
+		// Negative ez_id is rejected.
+		reqNeg := validPKIndexRequest(3)
+		reqNeg.EzId = -5
+		status = pkindexCreate(t, node, reqNeg)
+		require.ErrorIs(t, merr.Error(status), merr.ErrServiceInternal)
+	})
+
+	t.Run("rejects RPC when RegisterEZsFromPluginContext fails", func(t *testing.T) {
+		cipher := newDNTestHookCipher()
+		cipher.initErr = errors.New("local ez init failed")
+		restore := hookutil.SetTestCipher(cipher)
+		defer restore()
+
+		node := newPKIndexTestNode(t, failStore{})
+		req := validPKIndexRequest(4)
+		req.CollectionId = collID
+		req.EzId = ezID
+		req.PluginContext = []*commonpb.KeyValuePair{{
+			Key:   hookutil.CipherConfigUnsafeEZK,
+			Value: fmt.Sprintf("%d:%s", ezID, base64.StdEncoding.EncodeToString([]byte("raw-ezk"))),
+		}}
+		status := pkindexCreate(t, node, req)
+		require.False(t, merr.Ok(status))
+	})
+
+	t.Run("cold datanode registers EZ from PluginContext and compacts encrypted SSTs", func(t *testing.T) {
+		root := t.TempDir()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		base := filepath.Join(root, "pk_index", "505", "sst")
+
+		// Encrypt an input SST using an upstream cipher that knows ezID.
+		upstreamCipher := newDNTestHookCipher()
+		require.NoError(t, upstreamCipher.Init(map[string]string{
+			hookutil.CipherConfigCreateEZ:  strconv.FormatInt(ezID, 10),
+			hookutil.CipherConfigUnsafeEZK: base64.StdEncoding.EncodeToString([]byte("raw-ezk")),
+		}))
+		uploadStore := objstore.New(cm, objstore.WithCipher(pkindex.AdaptHookCipher(upstreamCipher))).
+			ForScope(pkindex.CipherScope{EzID: ezID, CollectionID: collID})
+
+		inDir := t.TempDir()
+		w, err := sst.NewWriter(inDir, 1)
+		require.NoError(t, err)
+		require.NoError(t, w.Add([]byte("dn-secret-pk-001"), []byte("val-1")))
+		info, err := w.Close()
+		require.NoError(t, err)
+		require.NoError(t, uploadStore.UploadFile(context.Background(), pkindex.SSTKey(base, 1), filepath.Join(inDir, sst.FileName(1))))
+
+		// Cold DataNode starts WITHOUT ezID registered in its cipher, sharing edekMap
+		// only to unwrap the test EDEK once ezID is registered via PluginContext.
+		coldCipher := newDNTestHookCipher()
+		coldCipher.edekMap = upstreamCipher.edekMap
+		restore := hookutil.SetTestCipher(coldCipher)
+		defer restore()
+
+		factory := pkindexStorageFactoryFunc(func(context.Context, *indexpb.StorageConfig) (storage.ChunkManager, error) {
+			return cm, nil
+		})
+		node := newPKIndexFactoryNode(t, factory)
+		req := &pkindexpb.CompactionRequest{
+			TaskId:         10,
+			CollectionId:   collID,
+			Vchannel:       "v0",
+			SstBasePath:    base,
+			Inputs:         []*pkindexpb.SSTRef{{Id: 1, Size: info.Size, MinKey: info.MinKey, MaxKey: info.MaxKey, NumEntries: info.NumEntries, TableFormat: uint32(info.TableFormat)}},
+			SortedRunId:    3,
+			OutputIdBegin:  20,
+			OutputIdEnd:    25,
+			TargetFileSize: 1 << 20,
+			StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
+			EzId:           ezID,
+			PluginContext: []*commonpb.KeyValuePair{{
+				Key:   hookutil.CipherConfigUnsafeEZK,
+				Value: fmt.Sprintf("%d:%s", ezID, base64.StdEncoding.EncodeToString([]byte("raw-ezk"))),
+			}},
+		}
+		status := pkindexCreate(t, node, req)
+		require.True(t, merr.Ok(status), "%v", status)
+
+		require.Eventually(t, func() bool {
+			state, _, _, _ := pkindexQuery(t, node, 10)
+			return state == taskcommon.Finished
+		}, 5*time.Second, 10*time.Millisecond)
+		state, _, result, _ := pkindexQuery(t, node, 10)
+		require.Equal(t, taskcommon.Finished, state)
+		require.Len(t, result.GetOutputs(), 1)
+
+		out := result.GetOutputs()[0]
+		raw, err := cm.Read(context.Background(), pkindex.SSTKey(base, out.GetId()))
+		require.NoError(t, err)
+		require.True(t, bytes.HasPrefix(raw, []byte(pkindex.SSTEnvelopeMagic)))
+		require.NotContains(t, string(raw), "dn-secret-pk-001")
+
+		// Verify output decrypts cleanly back to the expected Pebble SST.
+		decPath := filepath.Join(t.TempDir(), sst.FileName(sst.ID(out.GetId())))
+		coldStore := objstore.New(cm, objstore.WithCipher(pkindex.AdaptHookCipher(coldCipher))).
+			ForScope(pkindex.CipherScope{EzID: ezID, CollectionID: collID})
+		require.NoError(t, coldStore.DownloadFile(context.Background(), pkindex.SSTKey(base, out.GetId()), decPath))
+		r, err := sst.OpenReader(decPath, nil, sst.ExpectSize(out.GetSize()))
+		require.NoError(t, err)
+		val, found, err := r.Get([]byte("dn-secret-pk-001"))
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []byte("val-1"), val)
+		require.NoError(t, r.Close())
+	})
 }

@@ -36,6 +36,7 @@ type IndexSpec struct {
 	VChannel       string
 	CollectionID   int64
 	IndexID        int64
+	EzID           int64
 	PKDataType     schemapb.DataType
 	EnableTimeTick uint64
 }
@@ -48,6 +49,7 @@ type Index struct {
 	vchannel       string
 	collectionID   int64
 	indexID        int64
+	ezID           int64
 	pkDataType     schemapb.DataType
 	enableTimeTick uint64
 	eng            *engine.Engine
@@ -144,15 +146,20 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		mlog.FieldIndexID(spec.IndexID),
 	)
 	sstBasePath := pkroot.SSTBasePath(cfg.StorageRootPath, spec.CollectionID, spec.IndexID, spec.VChannel)
+	remote := pkroot.ScopeStore(cfg.Store, pkroot.CipherScope{
+		EzID:         spec.EzID,
+		CollectionID: spec.CollectionID,
+	})
 	idx := &Index{
 		ch:             ch,
 		vchannel:       spec.VChannel,
 		collectionID:   spec.CollectionID,
 		indexID:        spec.IndexID,
+		ezID:           spec.EzID,
 		pkDataType:     spec.PKDataType,
 		enableTimeTick: spec.EnableTimeTick,
 		eng:            eng,
-		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, ch.m.downloadPool, logger),
+		sstStore:       newSSTStore(sstDir, sstBasePath, remote, ch.m.downloadPool, logger),
 		logger:         logger,
 		ctx:            idxCtx,
 		cancel:         cancel,
@@ -186,6 +193,9 @@ func (idx *Index) CollectionID() int64 { return idx.collectionID }
 
 // IndexID returns the index ID of the Index.
 func (idx *Index) IndexID() int64 { return idx.indexID }
+
+// EzID returns the encryption zone ID of the Index, or 0 when plaintext.
+func (idx *Index) EzID() int64 { return idx.ezID }
 
 // PKDataType returns the primary key data type of the Index.
 func (idx *Index) PKDataType() schemapb.DataType { return idx.pkDataType }

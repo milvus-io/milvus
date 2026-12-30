@@ -44,14 +44,15 @@ const (
 // and the source of the in-flight outputs of the GC. It re-reads the
 // configuration on every inspection.
 type Inspector struct {
-	ctx        context.Context
-	taskCtx    context.Context // the parent context: tasks outlive Close
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	loadConfig func() Config
-	alloc      IDAllocator
-	committer  Committer
-	sched      task.GlobalScheduler
+	ctx             context.Context
+	taskCtx         context.Context // the parent context: tasks outlive Close
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	loadConfig      func() Config
+	alloc           IDAllocator
+	committer       Committer
+	sched           task.GlobalScheduler
+	pluginContextOf PluginContextProvider
 
 	mu        sync.Mutex
 	summaries map[manifest.Target]*summary
@@ -61,14 +62,15 @@ type Inspector struct {
 }
 
 // New returns an inspector that is not running. Call Start.
-func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
+func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler, pluginContextOf PluginContextProvider) *Inspector {
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
 		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched,
-		summaries: map[manifest.Target]*summary{},
-		dirty:     map[manifest.Target]struct{}{},
-		cooldown:  map[manifest.Target]time.Time{},
-		table:     newTaskTable(),
+		pluginContextOf: pluginContextOf,
+		summaries:       map[manifest.Target]*summary{},
+		dirty:           map[manifest.Target]struct{}{},
+		cooldown:        map[manifest.Target]time.Time{},
+		table:           newTaskTable(),
 	}
 }
 
@@ -283,7 +285,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	if i.ctx.Err() != nil {
 		return false
 	}
-	t := newTask(i.taskCtx, p, begin, begin+1, cfg, i.alloc, i.committer, i.onTerminal)
+	t := newTask(i.taskCtx, p, begin, begin+1, cfg, i.alloc, i.committer, i.pluginContextOf, i.onTerminal)
 	i.mu.Lock()
 	ok = i.table.add(t)
 	if ok {

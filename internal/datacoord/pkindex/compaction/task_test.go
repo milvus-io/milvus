@@ -27,10 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -83,7 +85,7 @@ func newTestTask(t *testing.T, committer Committer, onTerminal func(*Task)) *Tas
 		target: manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}, sstBasePath: "base", rule: ruleL0,
 		inputs: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)}, inputBytes: 200,
 	}
-	return newTask(context.Background(), p, 100, 7, testConfig(), (&fakeAlloc{next: 1000}).AllocN, committer, onTerminal)
+	return newTask(context.Background(), p, 100, 7, testConfig(), (&fakeAlloc{next: 1000}).AllocN, committer, nil, onTerminal)
 }
 
 func TestTaskDispatchAndFinish(t *testing.T) {
@@ -547,4 +549,149 @@ func TestTaskOutputAllocationHonorsCancellation(t *testing.T) {
 		t.Fatal("output allocation ignored task cancellation")
 	}
 	require.Equal(t, taskcommon.Init, tk.GetTaskState())
+}
+
+func TestTaskPluginContextPropagationAndFailClosed(t *testing.T) {
+	t.Run("encrypted collection populates ez_id and plugin_context via inspector", func(t *testing.T) {
+		paramtable.Init()
+		wantCtx := []*commonpb.KeyValuePair{{Key: "cipher.ezk", Value: "42:a2V5"}}
+		var gotCollID int64
+		provider := func(_ context.Context, collectionID int64) (int64, []*commonpb.KeyValuePair, error) {
+			gotCollID = collectionID
+			return 42, wantCtx, nil
+		}
+		sched := task.NewMockGlobalScheduler(t)
+		var planned *Task
+		sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
+		insp := New(context.Background(), testConfig, (&fakeAlloc{next: 100}).AllocN, &fakeCommitter{current: fourL0()}, sched, provider)
+		insp.ManifestChanged(context.Background(), fourL0())
+		insp.inspect(time.Now())
+		require.NotNil(t, planned)
+
+		cluster := session.NewMockCluster(t)
+		var sent *pkindexpb.CompactionRequest
+		cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(_ int64, req *pkindexpb.CompactionRequest, _ int64, _ taskcommon.Resource) error {
+				sent = req
+				return nil
+			}).Once()
+		planned.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.InProgress, planned.GetTaskState())
+		require.EqualValues(t, 1, gotCollID)
+		require.EqualValues(t, 42, sent.GetEzId())
+		require.Len(t, sent.GetPluginContext(), 1)
+		require.Equal(t, "cipher.ezk", sent.GetPluginContext()[0].GetKey())
+		require.Equal(t, "42:a2V5", sent.GetPluginContext()[0].GetValue())
+	})
+
+	t.Run("plaintext collection leaves ez_id and plugin_context empty", func(t *testing.T) {
+		tk := newTestTask(t, &fakeCommitter{}, nil)
+		tk.pluginContextOf = func(context.Context, int64) (int64, []*commonpb.KeyValuePair, error) {
+			return 0, nil, nil
+		}
+		cluster := session.NewMockCluster(t)
+		var sent *pkindexpb.CompactionRequest
+		cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(_ int64, req *pkindexpb.CompactionRequest, _ int64, _ taskcommon.Resource) error {
+				sent = req
+				return nil
+			}).Once()
+		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.InProgress, tk.GetTaskState())
+		require.Zero(t, sent.GetEzId())
+		require.Empty(t, sent.GetPluginContext())
+	})
+
+	t.Run("provider error refuses dispatch keeps Init and does not allocate ids", func(t *testing.T) {
+		tk := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
+		allocCalls := 0
+		alloc := &fakeAlloc{next: 1000}
+		tk.alloc = func(ctx context.Context, n int64) (int64, int64, error) {
+			allocCalls++
+			return alloc.AllocN(ctx, n)
+		}
+		unavailable := true
+		wantCtx := []*commonpb.KeyValuePair{{Key: "cipher.ezk", Value: "42:a2V5"}}
+		tk.pluginContextOf = func(context.Context, int64) (int64, []*commonpb.KeyValuePair, error) {
+			if unavailable {
+				return 0, nil, merr.WrapErrServiceUnavailableMsg("kms unavailable")
+			}
+			return 42, wantCtx, nil
+		}
+		cluster := session.NewMockCluster(t) // no RPC expected while unavailable
+		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.Init, tk.GetTaskState())
+		require.Zero(t, allocCalls, "must not burn output IDs when encryption context fails")
+		begin, end := tk.outputRange()
+		require.Zero(t, begin)
+		require.Zero(t, end)
+
+		// Once KMS recovers, the next scheduling attempt dispatches cleanly.
+		unavailable = false
+		var sent *pkindexpb.CompactionRequest
+		cluster.EXPECT().CreatePKIndexCompaction(int64(5), mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(_ int64, req *pkindexpb.CompactionRequest, _ int64, _ taskcommon.Resource) error {
+				sent = req
+				return nil
+			}).Once()
+		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.InProgress, tk.GetTaskState())
+		require.Equal(t, 1, allocCalls)
+		require.EqualValues(t, 42, sent.GetEzId())
+		require.Equal(t, wantCtx, sent.GetPluginContext())
+	})
+
+	t.Run("missing plugin context for positive ez_id refuses dispatch and keeps Init", func(t *testing.T) {
+		tk := newTestTask(t, &fakeCommitter{}, func(*Task) { t.Fatal("must not end") })
+		allocCalls := 0
+		tk.alloc = func(context.Context, int64) (int64, int64, error) {
+			allocCalls++
+			return 1000, 1002, nil
+		}
+		tk.pluginContextOf = func(context.Context, int64) (int64, []*commonpb.KeyValuePair, error) {
+			return 42, nil, nil
+		}
+		cluster := session.NewMockCluster(t) // no RPC expected
+		tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+		require.Equal(t, taskcommon.Init, tk.GetTaskState())
+		require.Zero(t, allocCalls)
+	})
+
+	t.Run("non-retryable metadata errors and negative ez_id fail task and release inspector slot", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ezID int64
+			ctx  []*commonpb.KeyValuePair
+			err  error
+		}{
+			{name: "collection not found", err: merr.WrapErrCollectionNotFound(1)},
+			{name: "malformed ezID parameter", err: merr.WrapErrParameterInvalidMsg("invalid target cipher.ezID")},
+			{name: "missing collection schema", err: merr.WrapErrServiceInternalMsg("collection 1 schema is missing")},
+			{name: "negative ez_id", ezID: -7, ctx: []*commonpb.KeyValuePair{{Key: "cipher.ezk", Value: "x"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var ended *Task
+				tbl := newTaskTable()
+				tk := newTestTask(t, &fakeCommitter{}, func(done *Task) {
+					ended = done
+					tbl.remove(done.taskID)
+				})
+				require.True(t, tbl.add(tk))
+				allocCalls := 0
+				tk.alloc = func(context.Context, int64) (int64, int64, error) {
+					allocCalls++
+					return 1000, 1002, nil
+				}
+				tk.pluginContextOf = func(context.Context, int64) (int64, []*commonpb.KeyValuePair, error) {
+					return tc.ezID, tc.ctx, tc.err
+				}
+				cluster := session.NewMockCluster(t) // no RPC expected
+				tk.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+				require.Equal(t, taskcommon.Failed, tk.GetTaskState())
+				require.Same(t, tk, ended)
+				require.Zero(t, tbl.len(), "inspector slot must be released on non-retryable failure")
+				require.Zero(t, allocCalls)
+			})
+		}
+	})
 }

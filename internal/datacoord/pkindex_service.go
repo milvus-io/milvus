@@ -25,12 +25,14 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	pkcompaction "github.com/milvus-io/milvus/internal/datacoord/pkindex/compaction"
 	pkindexgc "github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -147,7 +149,7 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 	inspector := pkcompaction.New(s.ctx, func() pkcompaction.Config { return pkcompaction.ConfigFromParams(s.ctx) },
 		func(ctx context.Context, n int64) (int64, int64, error) {
 			return allocator.AllocNWithContext(ctx, s.allocator, n)
-		}, mgr, s.globalScheduler)
+		}, mgr, s.globalScheduler, s.pkindexPluginContext)
 	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
 		Interval:         Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),
@@ -199,4 +201,43 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 		}
 		s.pkindexGC = gc
 	}
+}
+
+// pkindexPluginContext resolves the encryption zone ID and storage plugin
+// context for a collection before dispatching a PKIndex compaction task.
+// Plaintext collections return (0, nil, nil). Encrypted collections require
+// a valid positive ezID and populated cipher.ezk entry or fail closed.
+func (s *Server) pkindexPluginContext(_ context.Context, collectionID int64) (int64, []*commonpb.KeyValuePair, error) {
+	if s.meta == nil {
+		return 0, nil, merr.WrapErrServiceUnavailableMsg("datacoord meta is not initialized")
+	}
+	coll := s.meta.GetCollection(collectionID)
+	if coll == nil {
+		return 0, nil, merr.WrapErrCollectionNotFound(collectionID)
+	}
+	if coll.Schema == nil {
+		return 0, nil, merr.WrapErrServiceInternalMsg("collection %d schema is missing", collectionID)
+	}
+	props := coll.Schema.GetProperties()
+	pluginCtx, err := hookutil.GetStoragePluginContext(props, collectionID)
+	if err != nil {
+		return 0, nil, err
+	}
+	ezID, hasEZ := hookutil.ParseEzIDFromProperties(props)
+	if !hasEZ {
+		return 0, nil, nil
+	}
+	if ezID <= 0 || !hasUnsafeEZK(pluginCtx) {
+		return 0, nil, merr.WrapErrServiceUnavailableMsg("missing %s in storage plugin context for collection %d ezID %d", hookutil.CipherConfigUnsafeEZK, collectionID, ezID)
+	}
+	return ezID, pluginCtx, nil
+}
+
+func hasUnsafeEZK(pluginCtx []*commonpb.KeyValuePair) bool {
+	for _, kv := range pluginCtx {
+		if kv.GetKey() == hookutil.CipherConfigUnsafeEZK && kv.GetValue() != "" {
+			return true
+		}
+	}
+	return false
 }

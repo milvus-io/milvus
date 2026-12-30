@@ -162,9 +162,9 @@ var errInvalidRequest = errors.New("invalid pkindex compaction request")
 // or the executor is closed, so that the scheduler tries another node later; a
 // malformed request returns an unmarked error.
 func (e *Executor) Create(ctx context.Context, clusterID string, req *pkindexpb.CompactionRequest, slot int64, resource taskcommon.Resource) error {
-	if len(req.GetInputs()) == 0 || req.GetOutputIdEnd() <= req.GetOutputIdBegin() || req.GetTargetFileSize() <= 0 || req.GetSstBasePath() == "" {
-		return errors.Wrapf(errInvalidRequest, "task %d: %d inputs, output ids [%d, %d), target file size %d, base path %q",
-			req.GetTaskId(), len(req.GetInputs()), req.GetOutputIdBegin(), req.GetOutputIdEnd(), req.GetTargetFileSize(), req.GetSstBasePath())
+	if len(req.GetInputs()) == 0 || req.GetOutputIdEnd() <= req.GetOutputIdBegin() || req.GetTargetFileSize() <= 0 || req.GetSstBasePath() == "" || req.GetEzId() < 0 {
+		return errors.Wrapf(errInvalidRequest, "task %d: %d inputs, output ids [%d, %d), target file size %d, base path %q, ez id %d",
+			req.GetTaskId(), len(req.GetInputs()), req.GetOutputIdBegin(), req.GetOutputIdEnd(), req.GetTargetFileSize(), req.GetSstBasePath(), req.GetEzId())
 	}
 	if slot <= 0 {
 		slot = e.cfg.TaskSlot

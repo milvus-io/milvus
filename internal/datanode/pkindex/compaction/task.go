@@ -84,6 +84,10 @@ func retriable(err error) bool {
 // the outputs in ascending key order.
 func (t *task) run(ctx context.Context, store Store) ([]*pkindexpb.SSTRef, error) {
 	req := t.req
+	store = pkindex.ScopeStore(store, pkindex.CipherScope{
+		EzID:         req.GetEzId(),
+		CollectionID: req.GetCollectionId(),
+	})
 	in, out := filepath.Join(t.dir, "in"), filepath.Join(t.dir, "out")
 	for _, d := range []string{in, out} {
 		if err := os.MkdirAll(d, 0o755); err != nil {

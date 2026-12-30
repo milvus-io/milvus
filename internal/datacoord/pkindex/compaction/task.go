@@ -25,6 +25,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -50,6 +51,13 @@ const (
 // IDAllocator allocates IDs within one cluster and honors ctx cancellation.
 type IDAllocator func(ctx context.Context, n int64) (begin int64, end int64, err error)
 
+// PluginContextProvider resolves the encryption zone ID and storage plugin
+// context for a collection before dispatching a compaction task to a worker.
+// It returns (0, nil, nil) for plaintext collections, a positive ezID with a
+// non-empty plugin context for encrypted collections, or an error when the
+// collection metadata or encryption key cannot be resolved.
+type PluginContextProvider func(ctx context.Context, collectionID int64) (ezID int64, pluginCtx []*commonpb.KeyValuePair, err error)
+
 // Committer is the manifest manager as the compaction uses it.
 type Committer interface {
 	Current(ctx context.Context, t manifest.Target, observedVersion int64) (*pkindexpb.Manifest, error)
@@ -64,14 +72,15 @@ type Committer interface {
 // not block.
 type Task struct {
 	plan
-	ctx         context.Context
-	taskID      int64
-	sortedRunID int64
-	cfg         Config
-	alloc       IDAllocator
-	committer   Committer
-	onTerminal  func(*Task)
-	times       *taskcommon.Times
+	ctx             context.Context
+	taskID          int64
+	sortedRunID     int64
+	cfg             Config
+	alloc           IDAllocator
+	committer       Committer
+	pluginContextOf PluginContextProvider
+	onTerminal      func(*Task)
+	times           *taskcommon.Times
 
 	mu        sync.Mutex
 	state     taskcommon.State
@@ -90,10 +99,10 @@ type Task struct {
 
 // newTask returns a task in Init with no node. See Task for the rules of
 // onTerminal.
-func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, onTerminal func(*Task)) *Task {
+func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, pluginContextOf PluginContextProvider, onTerminal func(*Task)) *Task {
 	return &Task{
 		plan: p, ctx: ctx, taskID: taskID, sortedRunID: sortedRunID, cfg: cfg, alloc: alloc, committer: committer,
-		onTerminal: onTerminal, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
+		pluginContextOf: pluginContextOf, onTerminal: onTerminal, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
 	}
 }
 
@@ -155,6 +164,30 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		t.fail(fmt.Sprintf("output ID reservation exceeds %d: input bytes %d, target file size %d", uint64(math.MaxUint32), t.inputBytes, t.cfg.TargetFileSize))
 		return
 	}
+	var (
+		ezID      int64
+		pluginCtx []*commonpb.KeyValuePair
+	)
+	if t.pluginContextOf != nil {
+		var err error
+		ezID, pluginCtx, err = t.pluginContextOf(t.ctx, t.target.CollectionID)
+		if err != nil {
+			if !merr.IsMilvusError(err) || merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) || errors.Is(err, pkindex.ErrUnavailable) {
+				mlog.Warn(t.ctx, "pkindex compaction cannot resolve encryption context", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+				return
+			}
+			t.fail(fmt.Sprintf("cannot resolve encryption context: %v", err))
+			return
+		}
+		if ezID < 0 {
+			t.fail(fmt.Sprintf("invalid negative ezID %d", ezID))
+			return
+		}
+		if ezID > 0 && len(pluginCtx) == 0 {
+			mlog.Warn(t.ctx, "pkindex compaction missing plugin context for encrypted collection", t.logFields(mlog.FieldNodeID(nodeID), mlog.Int64("ezID", ezID))...)
+			return
+		}
+	}
 	begin, end, err := t.alloc(t.ctx, n)
 	if err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot allocate output ids", t.logFields(mlog.Err(err))...)
@@ -165,6 +198,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
 		StorageConfig: compaction.CreateStorageConfig(),
+		PluginContext: pluginCtx, EzId: ezID,
 	}
 	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot, resource); err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot be created on the node", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
