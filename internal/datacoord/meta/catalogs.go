@@ -102,9 +102,8 @@ type SegmentIndexCatalog interface {
 	GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index
 	// GetPhysicalIndexesForCollection excludes logical-only index definitions.
 	GetPhysicalIndexesForCollection(collID UniqueID) []*model.Index
-	// GetIndexedSegments returns the segments in segmentIDs whose indexes on
-	// fieldIDs are all finished.
-	GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
+	// GetSegmentsWithReadyIndexes waits only for live indexes on the selected fields.
+	GetSegmentsWithReadyIndexes(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
 	// GetPKLookupIndexReady checks the newest system task or published
 	// summary for a finished STL_SORT artifact on the primary field.
 	GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool

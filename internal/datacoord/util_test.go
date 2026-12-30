@@ -956,8 +956,8 @@ func (suite *UtilSuite) TestMergeFieldBinlogsPreservesColumnGroupMetadata() {
 	suite.Len(result[0].GetBinlogs(), 2)
 }
 
-// TestFilterInIndexedSegmentsStructVector: a segment is indexed only when the
-// index of every vector field is Finished, struct vector sub-fields included.
+// TestFilterInIndexedSegmentsStructVector checks every defined vector index,
+// including those on struct vector sub-fields.
 // A fake-finished build (too few vectors, e.g. all null) is Finished too.
 func TestFilterInIndexedSegmentsStructVector(t *testing.T) {
 	const (
@@ -1033,7 +1033,7 @@ func TestFilterInIndexedSegmentsStructVector(t *testing.T) {
 
 	t.Run("struct_vector_without_index", func(t *testing.T) {
 		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}, StructArrayFields: []*schemapb.StructArrayFieldSchema{structField}}
-		run(t, schema, nil, map[int64][]segIndex{1: nil}, nil)
+		run(t, schema, nil, map[int64][]segIndex{1: nil}, []int64{1})
 	})
 
 	t.Run("top_level_and_struct_vector", func(t *testing.T) {
@@ -1046,11 +1046,10 @@ func TestFilterInIndexedSegmentsStructVector(t *testing.T) {
 			4: {{topVecIndexID, commonpb.IndexState_Finished, ""}, {subVecIndexID, commonpb.IndexState_Failed, "build failed"}},
 			5: {{topVecIndexID, commonpb.IndexState_Finished, ""}},
 		}, []int64{1})
-		// A struct vector without any index keeps every segment unindexed, as
-		// for a top-level vector without an index.
+		// The sub-field contributes no requirement until it has an index.
 		run(t, schema, []int64{topVecFieldID}, map[int64][]segIndex{
 			1: {{topVecIndexID, commonpb.IndexState_Finished, ""}},
-		}, nil)
+		}, []int64{1})
 	})
 
 	t.Run("top_level_vector_only", func(t *testing.T) {

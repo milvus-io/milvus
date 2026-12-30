@@ -458,7 +458,7 @@ func TestJSONFlatFilterInIndexedSegmentsWithVector(t *testing.T) {
 			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 100, CollectionID: 1, State: commonpb.SegmentState_Flushed}}
 			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "cold schema remains pending when a vector target exists")
 			schema = warm
-			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector field must have an index definition")
+			assert.Len(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), 1, "the vector has no index to build yet")
 			im.updateCollectionIndex(&model.Index{CollectionID: 1, FieldID: 103, IndexID: 12, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}})
 			assert.Empty(t, FilterInIndexedSegments(context.Background(), handler, im, false, segment), "a required vector index must have a completed build")
 			for _, state := range []commonpb.IndexState{commonpb.IndexState_Unissued, commonpb.IndexState_Failed, commonpb.IndexState_Finished} {
