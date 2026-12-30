@@ -258,7 +258,7 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 			// Strong Query uses its own timestamp plus the metadata fence, leaving
 			// MVCC selection to QueryNode. TTL clocks follow normal preprocessing.
 			require.Zero(t, task.GetMvccTimestamp())
-			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
+			require.Equal(t, uint64(schedulerTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
 			require.Equal(t, tsoutil.ComposeTSByTime(schedulerTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
 		})
 	}
@@ -2482,4 +2482,153 @@ func TestConsumeQueryStreamReusesSingleChunkAndDetachesMultiChunk(t *testing.T) 
 		require.Equal(t, [][]byte{[]byte("m1"), []byte("m2")}, got.GetFieldsData()[0].GetScalars().GetMolData().GetData())
 		require.Equal(t, [][]byte{[]byte("b1"), []byte("b2")}, got.GetFieldsData()[1].GetScalars().GetBytesData().GetData())
 	})
+}
+
+func TestQueryTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
+	const (
+		collectionID = int64(100)
+		partitionID  = int64(200)
+	)
+	beginTime := time.Unix(1_700_000_000, 0)
+	beginTS := tsoutil.ComposeTSByTime(beginTime)
+	olderUpdateTime := beginTime.Add(-10 * time.Minute)
+	olderUpdateTS := tsoutil.ComposeTSByTime(olderUpdateTime)
+	newerUpdateTime := beginTime.Add(5 * time.Second)
+	newerUpdateTS := tsoutil.ComposeTSByTime(newerUpdateTime)
+	sessionTime := beginTime.Add(-5 * time.Minute)
+	sessionTS := tsoutil.ComposeTSByTime(sessionTime)
+	iterSnapshotTime := beginTime.Add(-2 * time.Minute)
+	iterSnapshotTS := tsoutil.ComposeTSByTime(iterSnapshotTime)
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+	boundedTS := tsoutil.ComposeTSByTime(beginTime.Add(-gracefulTime))
+	collectionTTL := time.Hour
+
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "test_collection",
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "3600"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "expire_at", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+		},
+	})
+	info := &collectionInfo{
+		CollID:        collectionID,
+		Schema:        schema,
+		CollectionTTL: uint64(collectionTTL),
+	}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, collectionID, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionSchema, schema, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]UniqueID{
+		paramtable.Get().CommonCfg.DefaultPartitionName.GetValue(): partitionID,
+	}, nil)
+
+	for _, tc := range []struct {
+		name          string
+		level         commonpb.ConsistencyLevel
+		updateTS      uint64
+		reqGuarantee  uint64
+		isIterator    bool
+		wantGuarantee uint64
+		wantMvcc      uint64
+		wantTTLTime   time.Time
+	}{
+		{
+			name:          "strong",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: beginTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "strong_newer_schema",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      newerUpdateTS,
+			wantGuarantee: newerUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "bounded",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: boundedTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "session",
+			level:         commonpb.ConsistencyLevel_Session,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  sessionTS,
+			wantGuarantee: sessionTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: olderUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually_zero_update_ts",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      0,
+			wantGuarantee: 1,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_first_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			isIterator:    true,
+			wantGuarantee: boundedTS,
+			wantMvcc:      0,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_subsequent_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  iterSnapshotTS,
+			isIterator:    true,
+			wantGuarantee: iterSnapshotTS,
+			wantMvcc:      iterSnapshotTS,
+			wantTTLTime:   iterSnapshotTime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info.UpdateTimestamp = tc.updateTS
+			ctx := context.Background()
+			var queryParams []*commonpb.KeyValuePair
+			if tc.isIterator {
+				queryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			}
+			task := &QueryTask{
+				baseTask:        baseTask{MetaCache: newTestCache()},
+				Condition:       NewTaskCondition(ctx),
+				RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+				ctx:             ctx,
+				request: &milvuspb.QueryRequest{
+					Base:               &commonpb.MsgBase{},
+					DbName:             "default",
+					CollectionName:     "test_collection",
+					Expr:               "id in [1]",
+					OutputFields:       []string{"id"},
+					ConsistencyLevel:   tc.level,
+					GuaranteeTimestamp: tc.reqGuarantee,
+					QueryParams:        queryParams,
+				},
+			}
+			require.NoError(t, task.OnEnqueue())
+			task.SetTs(beginTS)
+
+			require.NoError(t, task.PreExecute(ctx))
+			require.Equal(t, tc.wantGuarantee, task.GetGuaranteeTimestamp())
+			require.Equal(t, tc.wantMvcc, task.GetMvccTimestamp())
+			require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
+		})
+	}
 }
