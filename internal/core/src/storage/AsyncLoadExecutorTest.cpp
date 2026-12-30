@@ -713,61 +713,44 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
 
     std::vector<int> order;
     std::vector<folly::SemiFuture<folly::Unit>> work;
-    auto run_io =
-        [](std::vector<int>* out,
-           int id,
-           proto::common::LoadPriority fallback) -> folly::coro::Task<void> {
-        co_await RunLocalFileIOAsync([out, id] { out->push_back(id); },
-                                     fallback);
-    };
     auto submit = [&](LoadSchedulingPriority priority,
                       uint64_t seq,
-                      proto::common::LoadPriority fallback,
+                      auto fallback,
                       int id) {
         auto source = ResolveLoadExecutor(
             folly::getKeepAliveToken(&source_pool), priority, seq);
-        work.push_back(folly::coro::co_withExecutor(
-                           source.copy(), run_io(&order, id, fallback))
-                           .start());
+        auto io = RunLocalFileIOAsync([&order, id] { order.push_back(id); },
+                                      fallback);
+        work.push_back(
+            folly::coro::co_withExecutor(std::move(source), std::move(io))
+                .start());
     };
-    submit(
-        LoadSchedulingPriority::Low, 5, proto::common::LoadPriority::LOW, 50);
-    submit(
-        LoadSchedulingPriority::High, 0, proto::common::LoadPriority::HIGH, 40);
-    submit(LoadSchedulingPriority::High,
-           20,
-           proto::common::LoadPriority::HIGH,
-           30);
-    submit(LoadSchedulingPriority::High,
-           10,
-           proto::common::LoadPriority::HIGH,
-           20);
-    submit(LoadSchedulingPriority::High,
-           10,
-           proto::common::LoadPriority::HIGH,
-           21);
-    // Bound Urgent must survive RunLocalFileIOAsync even with LOW fallback.
-    submit(LoadSchedulingPriority::Urgent,
-           99,
-           proto::common::LoadPriority::LOW,
-           10);
+    using Priority = LoadSchedulingPriority;
+    using WirePriority = proto::common::LoadPriority;
+    submit(Priority::Low, 5, WirePriority::LOW, 50);
+    submit(Priority::High, 0, WirePriority::HIGH, 40);
+    submit(Priority::High, 20, Priority::High, 30);
+    submit(Priority::High, 10, WirePriority::HIGH, 20);
+    submit(Priority::High, 10, Priority::High, 21);
+    // Inherited and explicit Urgent tasks share one queue ordered by sequence.
+    submit(Priority::Urgent, 99, WirePriority::LOW, 10);
+    submit(Priority::High, 98, Priority::Urgent, 9);
 
-    // Wait for all 6 submissions to be queued behind the blocker.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     auto* cpu_pool =
         dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
     ASSERT_NE(cpu_pool, nullptr);
-    while (cpu_pool->getPendingTaskCount() < 6 &&
+    while (cpu_pool->getPendingTaskCount() < work.size() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    EXPECT_EQ(cpu_pool->getPendingTaskCount(), 6);
+    EXPECT_EQ(cpu_pool->getPendingTaskCount(), work.size());
 
     release.set_value();
     unblock.dismiss();
     std::move(blocker).get();
     for (auto& f : work) std::move(f).get();
-    EXPECT_EQ(order, (std::vector<int>{10, 20, 21, 30, 40, 50}));
+    EXPECT_EQ(order, (std::vector<int>{9, 10, 20, 21, 30, 40, 50}));
 }
 
 TEST(AsyncLoadExecutorTest,

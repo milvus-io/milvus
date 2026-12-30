@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 
+#include "common/LoadSchedulingPriority.h"
 #include "folly/Executor.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/coro/Task.h"
@@ -32,6 +33,10 @@ namespace milvus::storage {
 // Runs one blocking local-file phase and drains it even if the caller cancels.
 // Acquires an executor only for this phase; callers check cancellation before
 // submitting new work. The disabled pool uses the selected async executor.
+folly::coro::Task<void>
+RunLocalFileIOAsync(std::function<void()> operation,
+                    LoadSchedulingPriority priority);
+
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);

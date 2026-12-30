@@ -41,10 +41,10 @@ CheckCancelled(const folly::CancellationToken& token) {
         ThrowInfo(ErrorCode::FollyCancel, "Local file write cancelled");
 }
 
-proto::common::LoadPriority
-WorkerPriority(io::Priority priority) {
-    return priority == io::Priority::LOW ? proto::common::LoadPriority::LOW
-                                         : proto::common::LoadPriority::HIGH;
+LoadSchedulingPriority
+WorkerPriority(io::Priority priority) noexcept {
+    return priority == io::Priority::LOW ? LoadSchedulingPriority::Low
+                                         : LoadSchedulingPriority::High;
 }
 
 // Rate waits and cooperative yields resume on the selected executor.
