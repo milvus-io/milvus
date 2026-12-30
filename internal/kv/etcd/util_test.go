@@ -2,7 +2,6 @@ package etcdkv
 
 import (
 	"context"
-	stderrors "errors"
 	"strings"
 	"testing"
 	"time"
@@ -186,7 +185,7 @@ func (s *EtcdKVUtilSuite) TestMarkRequestTooLarge() {
 		raw := rpctypes.ErrRequestTooLarge
 		wrapped := markRequestTooLarge(raw, merr.WrapErrIoFailed("k", raw))
 		s.True(errors.Is(wrapped, rpctypes.ErrRequestTooLarge))
-		s.True(stderrors.Is(wrapped, rpctypes.ErrRequestTooLarge))
+		s.ErrorIs(wrapped, rpctypes.ErrRequestTooLarge)
 		s.True(errors.Is(wrapped, merr.ErrIoFailed))
 	})
 
@@ -194,18 +193,18 @@ func (s *EtcdKVUtilSuite) TestMarkRequestTooLarge() {
 		raw := status.Error(codes.ResourceExhausted, "grpc: trying to send message larger than max (2097200 vs. 2097152)")
 		wrappedPut := markRequestTooLarge(raw, merr.WrapErrIoFailed("k", raw))
 		s.True(errors.Is(wrappedPut, rpctypes.ErrRequestTooLarge))
-		s.True(stderrors.Is(wrappedPut, rpctypes.ErrRequestTooLarge))
+		s.ErrorIs(wrappedPut, rpctypes.ErrRequestTooLarge)
 		s.True(errors.Is(wrappedPut, merr.ErrIoFailed))
 
 		wrappedTxn := markRequestTooLarge(raw, merr.WrapErrIoFailedErr(raw, "execute etcd txn failed"))
 		s.True(errors.Is(wrappedTxn, rpctypes.ErrRequestTooLarge))
-		s.True(stderrors.Is(wrappedTxn, rpctypes.ErrRequestTooLarge))
+		s.ErrorIs(wrappedTxn, rpctypes.ErrRequestTooLarge)
 		s.True(errors.Is(wrappedTxn, merr.ErrIoFailed))
 
 		wrappedCause := errors.Wrap(raw, "wrapped clientv3 call")
 		wrappedNested := markRequestTooLarge(wrappedCause, merr.WrapErrIoFailedErr(wrappedCause, "execute etcd txn failed"))
 		s.True(errors.Is(wrappedNested, rpctypes.ErrRequestTooLarge))
-		s.True(stderrors.Is(wrappedNested, rpctypes.ErrRequestTooLarge))
+		s.ErrorIs(wrappedNested, rpctypes.ErrRequestTooLarge)
 	})
 
 	s.Run("other ResourceExhausted and transient errors are not marked", func() {
@@ -220,7 +219,7 @@ func (s *EtcdKVUtilSuite) TestMarkRequestTooLarge() {
 		for _, raw := range cases {
 			wrapped := markRequestTooLarge(raw, merr.WrapErrIoFailedErr(raw, "execute etcd txn failed"))
 			s.False(errors.Is(wrapped, rpctypes.ErrRequestTooLarge), "unexpected ErrRequestTooLarge mark for %v", raw)
-			s.False(stderrors.Is(wrapped, rpctypes.ErrRequestTooLarge), "unexpected stdlib ErrRequestTooLarge mark for %v", raw)
+			s.NotErrorIs(wrapped, rpctypes.ErrRequestTooLarge, "unexpected stdlib ErrRequestTooLarge mark for %v", raw)
 		}
 	})
 }
