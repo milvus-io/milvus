@@ -6315,10 +6315,15 @@ TEST_F(SegmentLoadInfoTest, VectorArrayRawColumnSkipAndGuards) {
         MakeManifestProto("/manifest/empty"), fields, MakeColumnGroups({}));
     auto indexed = make_info(indexed_proto, fields, groups);
 
+    const auto live_siblings = indexed.BuildStructsWithLiveArraySibling(fields);
+    EXPECT_EQ(live_siblings, (std::unordered_set<std::string>{"frames"}));
     EXPECT_TRUE(indexed.FieldIndexHasRawData(s_vec));
     EXPECT_TRUE(indexed.CanIndexSkipRawFieldData(s_vec, fields));
+    EXPECT_TRUE(
+        indexed.CanIndexSkipRawFieldData(s_vec, fields, &live_siblings));
     EXPECT_TRUE(indexed.FieldIndexHasRawData(solo_vec));
-    EXPECT_FALSE(indexed.CanIndexSkipRawFieldData(solo_vec, fields));
+    EXPECT_FALSE(
+        indexed.CanIndexSkipRawFieldData(solo_vec, fields, &live_siblings));
     EXPECT_TRUE(indexed.FieldIndexHasRawData(standalone_vec));
     EXPECT_FALSE(indexed.CanIndexSkipRawFieldData(standalone_vec, fields));
     EXPECT_FALSE(indexed.FieldIndexHasRawData(elem_null_vec));

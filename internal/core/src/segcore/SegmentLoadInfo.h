@@ -801,12 +801,45 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    // Collects struct names that have at least one live, in-scope, stored,
+    // non-default-filled scalar ARRAY sibling column for `fields`. Built once
+    // per (SegmentLoadInfo, layout) during diff/default planning so
+    // VECTOR_ARRAY skip checks do an O(1) lookup instead of rebuilding
+    // CollectRowColumnFields() per field.
+    [[nodiscard]] std::unordered_set<std::string>
+    BuildStructsWithLiveArraySibling(const SealedFieldLayoutPtr& fields) const {
+        std::unordered_set<std::string> structs;
+        if (external_ || !fields) {
+            return structs;
+        }
+        const auto row_columns = CollectRowColumnFields();
+        for (const auto sibling_id : fields->get_field_ids()) {
+            if (!HasFieldInSchema(sibling_id) ||
+                !fields->IsFieldInLoadScope(sibling_id) ||
+                row_columns.count(sibling_id) == 0 ||
+                IsFieldFilledWithDefault(sibling_id)) {
+                continue;
+            }
+            const auto& sibling = (*fields)[sibling_id];
+            if (sibling.get_data_type() != DataType::ARRAY) {
+                continue;
+            }
+            if (auto name = GetStructNameForArrayField(sibling);
+                name.has_value()) {
+                structs.insert(std::move(*name));
+            }
+        }
+        return structs;
+    }
+
     // Whether a field whose index provides raw data is allowed to skip loading
     // its raw column. Delegates to CanIndexSkipRawFieldDataPolicy so the loader
     // and resource estimator share the same VECTOR_ARRAY skip rules.
     [[nodiscard]] bool
     CanIndexSkipRawFieldData(FieldId field_id,
-                             const SealedFieldLayoutPtr& fields) const {
+                             const SealedFieldLayoutPtr& fields,
+                             const std::unordered_set<std::string>*
+                                 live_array_sibling_structs = nullptr) const {
         if (!fields || !fields->has_field(field_id)) {
             return false;
         }
@@ -822,35 +855,26 @@ class SegmentLoadInfo {
             field_meta.is_element_nullable(),
             GetStructNameForArrayField(field_meta),
             [&](const std::string& struct_name) {
-                const auto row_columns = CollectRowColumnFields();
-                for (const auto sibling_id : fields->get_field_ids()) {
-                    if (sibling_id == field_id ||
-                        !HasFieldInSchema(sibling_id) ||
-                        !fields->IsFieldInLoadScope(sibling_id)) {
-                        continue;
-                    }
-                    const auto& sibling = (*fields)[sibling_id];
-                    if (sibling.get_data_type() == DataType::VECTOR_ARRAY ||
-                        GetStructNameForArrayField(sibling) != struct_name) {
-                        continue;
-                    }
-                    if (row_columns.count(sibling_id) > 0 &&
-                        !IsFieldFilledWithDefault(sibling_id)) {
-                        return true;
-                    }
+                if (live_array_sibling_structs != nullptr) {
+                    return live_array_sibling_structs->contains(struct_name);
                 }
-                return false;
+                return BuildStructsWithLiveArraySibling(fields).contains(
+                    struct_name);
             });
     }
 
     [[nodiscard]] bool
-    ShouldEagerLoadManifestField(FieldId field_id,
-                                 const SealedFieldLayoutPtr& fields,
-                                 bool prefer_field_data) const {
+    ShouldEagerLoadManifestField(
+        FieldId field_id,
+        const SealedFieldLayoutPtr& fields,
+        bool prefer_field_data,
+        const std::unordered_set<std::string>* live_array_sibling_structs =
+            nullptr) const {
         return field_id.get() < START_USER_FIELDID ||
                (fields->ShouldLoadField(field_id) &&
                 (prefer_field_data ||
-                 !IndexSkipsRawFieldData(field_id, fields)));
+                 !IndexSkipsRawFieldData(
+                     field_id, fields, live_array_sibling_structs)));
     }
 
     [[nodiscard]] bool
@@ -1476,11 +1500,28 @@ class SegmentLoadInfo {
     void
     BuildCache(const SealedFieldLayoutPtr& fields);
 
+    [[nodiscard]] bool
+    HasRawVectorArrayIndex(const SealedFieldLayoutPtr& fields) const {
+        if (external_ || !fields || field_index_has_raw_data_.empty()) {
+            return false;
+        }
+        return std::any_of(field_index_has_raw_data_.begin(),
+                           field_index_has_raw_data_.end(),
+                           [&](FieldId fid) {
+                               return fields->has_field(fid) &&
+                                      (*fields)[fid].get_data_type() ==
+                                          DataType::VECTOR_ARRAY;
+                           });
+    }
+
     bool
     IndexSkipsRawFieldData(FieldId field_id,
-                           const SealedFieldLayoutPtr& fields) const {
+                           const SealedFieldLayoutPtr& fields,
+                           const std::unordered_set<std::string>*
+                               live_array_sibling_structs = nullptr) const {
         return (FieldIndexHasRawData(field_id) &&
-                CanIndexSkipRawFieldData(field_id, fields)) ||
+                CanIndexSkipRawFieldData(
+                    field_id, fields, live_array_sibling_structs)) ||
                (field_index_id_cache_.count(field_id) != 0 &&
                 fields->IsBM25FunctionOutput(field_id));
     }
@@ -1489,18 +1530,28 @@ class SegmentLoadInfo {
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 
     void
-    ComputeDiffBinlogs(LoadDiff& diff,
-                       SegmentLoadInfo& new_info,
-                       const SealedFieldLayoutPtr& old_fields,
-                       const SealedFieldLayoutPtr& fields,
-                       const LoadDiffInputState& existing);
+    ComputeDiffBinlogs(
+        LoadDiff& diff,
+        SegmentLoadInfo& new_info,
+        const SealedFieldLayoutPtr& old_fields,
+        const SealedFieldLayoutPtr& fields,
+        const LoadDiffInputState& existing,
+        const std::unordered_set<std::string>* old_live_array_siblings =
+            nullptr,
+        const std::unordered_set<std::string>* new_live_array_siblings =
+            nullptr);
 
     void
-    ComputeDiffColumnGroups(LoadDiff& diff,
-                            SegmentLoadInfo& new_info,
-                            const SealedFieldLayoutPtr& old_fields,
-                            const SealedFieldLayoutPtr& fields,
-                            const LoadDiffInputState& existing);
+    ComputeDiffColumnGroups(
+        LoadDiff& diff,
+        SegmentLoadInfo& new_info,
+        const SealedFieldLayoutPtr& old_fields,
+        const SealedFieldLayoutPtr& fields,
+        const LoadDiffInputState& existing,
+        const std::unordered_set<std::string>* old_live_array_siblings =
+            nullptr,
+        const std::unordered_set<std::string>* new_live_array_siblings =
+            nullptr);
 
     // Plan construction from the target index identities and raw-field actions.
     // Resolve retirement against the captured generation, before execution.
@@ -1517,7 +1568,9 @@ class SegmentLoadInfo {
     ComputeDiffDefaultFields(LoadDiff& diff,
                              SegmentLoadInfo& new_info,
                              const SealedFieldLayoutPtr& fields,
-                             const LoadDiffInputState& existing);
+                             const LoadDiffInputState& existing,
+                             const std::unordered_set<std::string>*
+                                 new_live_array_siblings = nullptr);
 
     void
     ComputeDiffTextIndexes(LoadDiff& diff,
@@ -1530,7 +1583,9 @@ class SegmentLoadInfo {
                             const SealedFieldLayoutPtr& fields);
 
     [[nodiscard]] std::set<FieldId>
-    CollectDataFields(const SealedFieldLayoutPtr& fields) const;
+    CollectDataFields(const SealedFieldLayoutPtr& fields,
+                      const std::unordered_set<std::string>*
+                          live_array_sibling_structs = nullptr) const;
 
     // Binlog and manifest column-group fields, without index raw data.
     [[nodiscard]] std::set<FieldId>

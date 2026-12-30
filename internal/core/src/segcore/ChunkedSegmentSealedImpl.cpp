@@ -111,6 +111,7 @@
 #include "index/vector/VectorLoadResource.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
+#include "knowhere/emb_list_utils.h"
 #include "knowhere/index/index_static.h"
 #include "knowhere/sparse_utils.h"
 #include "log/Log.h"
@@ -4218,7 +4219,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
         return;
     }
 
-    if (IsVectorDataType(field_meta.get_data_type())) {
+    if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
         auto index_reader =
             CreateIndexReader(op_ctx, snapshot->runtime, field_id);
         if (index_reader) {
@@ -4231,20 +4232,38 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
                 return;
             }
         }
-        // Skipped struct-child VECTOR_ARRAY fields always have
-        // StructElementOffsetsSealed built from a live sibling column, so its
-        // parent-row validity serves as a safe fallback even if an
-        // older-version vector index lacks valid_data.
-        if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
-            if (auto struct_offsets =
-                    GetStructElementOffsetsFromState(*snapshot, field_id);
-                struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
-                for (int64_t i = 0; i < count; ++i) {
-                    if (!struct_offsets->IsRowValid(logical_offset + i)) {
-                        valid_result[i] = false;
-                    }
+    } else if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
+        // Prefer StructElementOffsets parent-row validity before touching any
+        // vector index: avoids pinning a cold index and never misreads an
+        // element-level index's element-validity bitmap as row validity.
+        if (auto struct_offsets =
+                GetStructElementOffsetsFromState(*snapshot, field_id);
+            struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
+            for (int64_t i = 0; i < count; ++i) {
+                if (!struct_offsets->IsRowValid(logical_offset + i)) {
+                    valid_result[i] = false;
                 }
-                return;
+            }
+            return;
+        }
+        // Only fall back to an embedding-list vector index when the raw column
+        // is absent and the index explicitly carries parent-row validity.
+        if (!get_bit(snapshot->field_data_ready_bitset, field_id) &&
+            !field_meta.is_element_nullable()) {
+            auto index_reader =
+                CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+            if (index_reader) {
+                const auto* vec_index =
+                    dynamic_cast<const index::IVectorReader*>(
+                        index_reader.get());
+                AssertInfo(vec_index != nullptr, "invalid vector reader");
+                if (knowhere::get_el_metric_type(vec_index->Metric())
+                        .has_value() &&
+                    vec_index->HasValidData()) {
+                    vec_index->ApplyValidDataByRange(
+                        logical_offset, count, valid_result);
+                    return;
+                }
             }
         }
     }
@@ -4295,7 +4314,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
         return;
     }
 
-    if (IsVectorDataType(field_meta.get_data_type())) {
+    if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
         auto index_reader =
             CreateIndexReader(op_ctx, snapshot->runtime, field_id);
         if (index_reader) {
@@ -4308,16 +4327,33 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
                 return;
             }
         }
-        if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
-            if (auto struct_offsets =
-                    GetStructElementOffsetsFromState(*snapshot, field_id);
-                struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
-                for (int64_t i = 0; i < count; ++i) {
-                    if (!struct_offsets->IsRowValid(offsets[i])) {
-                        valid_result[i] = false;
-                    }
+    } else if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
+        if (auto struct_offsets =
+                GetStructElementOffsetsFromState(*snapshot, field_id);
+            struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
+            for (int64_t i = 0; i < count; ++i) {
+                if (!struct_offsets->IsRowValid(offsets[i])) {
+                    valid_result[i] = false;
                 }
-                return;
+            }
+            return;
+        }
+        if (!get_bit(snapshot->field_data_ready_bitset, field_id) &&
+            !field_meta.is_element_nullable()) {
+            auto index_reader =
+                CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+            if (index_reader) {
+                const auto* vec_index =
+                    dynamic_cast<const index::IVectorReader*>(
+                        index_reader.get());
+                AssertInfo(vec_index != nullptr, "invalid vector reader");
+                if (knowhere::get_el_metric_type(vec_index->Metric())
+                        .has_value() &&
+                    vec_index->HasValidData()) {
+                    vec_index->ApplyValidDataByOffsets(
+                        offsets, count, valid_result);
+                    return;
+                }
             }
         }
     }

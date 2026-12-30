@@ -549,11 +549,14 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
 }
 
 void
-SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
-                                    SegmentLoadInfo& new_info,
-                                    const SealedFieldLayoutPtr& old_fields,
-                                    const SealedFieldLayoutPtr& fields,
-                                    const LoadDiffInputState& existing) {
+SegmentLoadInfo::ComputeDiffBinlogs(
+    LoadDiff& diff,
+    SegmentLoadInfo& new_info,
+    const SealedFieldLayoutPtr& old_fields,
+    const SealedFieldLayoutPtr& fields,
+    const LoadDiffInputState& existing,
+    const std::unordered_set<std::string>* old_live_array_siblings,
+    const std::unordered_set<std::string>* new_live_array_siblings) {
     auto prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
@@ -643,10 +646,10 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
             //       second index).
             const bool group_mapping_differs =
                 !was_in_current || iter->second != new_field_binlog.fieldid();
-            const bool skipped_before =
-                IndexSkipsRawFieldData(child_field_id, old_fields);
-            const bool skips_now =
-                new_info.IndexSkipsRawFieldData(child_field_id, fields);
+            const bool skipped_before = IndexSkipsRawFieldData(
+                child_field_id, old_fields, old_live_array_siblings);
+            const bool skips_now = new_info.IndexSkipsRawFieldData(
+                child_field_id, fields, new_live_array_siblings);
             can_drop_vector_group = can_drop_vector_group && skips_now &&
                                     (*fields)[child_field_id].is_vector();
             gained_skippable_index |=
@@ -696,7 +699,8 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
         }
         if (new_binlog_fields.find(field_id) == new_binlog_fields.end()) {
             if (prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                new_info.IndexSkipsRawFieldData(
+                    fid, fields, new_live_array_siblings)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -705,11 +709,14 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
 }
 
 void
-SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
-                                         SegmentLoadInfo& new_info,
-                                         const SealedFieldLayoutPtr& old_fields,
-                                         const SealedFieldLayoutPtr& fields,
-                                         const LoadDiffInputState& existing) {
+SegmentLoadInfo::ComputeDiffColumnGroups(
+    LoadDiff& diff,
+    SegmentLoadInfo& new_info,
+    const SealedFieldLayoutPtr& old_fields,
+    const SealedFieldLayoutPtr& fields,
+    const LoadDiffInputState& existing,
+    const std::unordered_set<std::string>* old_live_array_siblings,
+    const std::unordered_set<std::string>* new_live_array_siblings) {
     auto prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
@@ -820,9 +827,14 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                     break;
                 }
                 was_eager = was_eager || ShouldEagerLoadManifestField(
-                                             id, old_fields, prefer_field_data);
-                now_eager = now_eager || new_info.ShouldEagerLoadManifestField(
-                                             id, fields, prefer_field_data);
+                                             id,
+                                             old_fields,
+                                             prefer_field_data,
+                                             old_live_array_siblings);
+                now_eager =
+                    now_eager ||
+                    new_info.ShouldEagerLoadManifestField(
+                        id, fields, prefer_field_data, new_live_array_siblings);
                 if (only_check_eagerness && was_eager && now_eager) {
                     break;
                 }
@@ -867,8 +879,11 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 (was_default_filled || existing.stored_fields.contains(fid) ||
                  existing.raw_ready_fields.contains(fid));
             const bool restore_raw =
-                !prefer_field_data && IndexSkipsRawFieldData(fid, old_fields) &&
-                !new_info.IndexSkipsRawFieldData(fid, fields);
+                !prefer_field_data &&
+                IndexSkipsRawFieldData(
+                    fid, old_fields, old_live_array_siblings) &&
+                !new_info.IndexSkipsRawFieldData(
+                    fid, fields, new_live_array_siblings);
             const bool is_new_field =
                 !retained && !had_resident_column && !restore_raw;
             bool files_changed = false;
@@ -891,9 +906,12 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             // can omit the raw column. Scalar consumers still use the column.
             if (field_id >= START_USER_FIELDID && is_vector_field &&
                 !prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                new_info.IndexSkipsRawFieldData(
+                    fid, fields, new_live_array_siblings)) {
                 // Drop the old raw column when the new index makes it redundant.
-                if ((retained && !IndexSkipsRawFieldData(fid, old_fields)) ||
+                if ((retained &&
+                     !IndexSkipsRawFieldData(
+                         fid, old_fields, old_live_array_siblings)) ||
                     had_resident_column) {
                     diff.field_data_to_drop.emplace(field_id);
                 }
@@ -906,10 +924,11 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             // A backend or projection change alone can reuse a compatible group.
             auto& eager = is_replace_field ? replace_fields : fields_to_load;
             auto& lazy = is_replace_field ? lazy_replace_fields : lazy_fields;
-            auto& target = new_info.ShouldEagerLoadManifestField(
-                               fid, fields, prefer_field_data)
-                               ? eager
-                               : lazy;
+            auto& target =
+                new_info.ShouldEagerLoadManifestField(
+                    fid, fields, prefer_field_data, new_live_array_siblings)
+                    ? eager
+                    : lazy;
             target.emplace_back(field_id);
         }
         if (!fields_to_load.empty()) {
@@ -949,7 +968,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
         }
         if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
             if (prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                new_info.IndexSkipsRawFieldData(
+                    fid, fields, new_live_array_siblings)) {
                 continue;
             }
             diff.field_data_to_drop.emplace(field_id);
@@ -1019,10 +1039,13 @@ SegmentLoadInfo::ResolveLegacyBinlogChildFields(
 }
 
 std::set<FieldId>
-SegmentLoadInfo::CollectDataFields(const SealedFieldLayoutPtr& fields) const {
+SegmentLoadInfo::CollectDataFields(
+    const SealedFieldLayoutPtr& fields,
+    const std::unordered_set<std::string>* live_array_sibling_structs) const {
     auto result = CollectRowColumnFields();
     for (const auto& field_id : field_index_has_raw_data_) {
-        if (CanIndexSkipRawFieldData(field_id, fields)) {
+        if (CanIndexSkipRawFieldData(
+                field_id, fields, live_array_sibling_structs)) {
             result.insert(field_id);
         }
     }
@@ -1085,11 +1108,14 @@ SegmentLoadInfo::GetDefaultFilledFieldsForNewInfo(
 }
 
 void
-SegmentLoadInfo::ComputeDiffDefaultFields(LoadDiff& diff,
-                                          SegmentLoadInfo& new_info,
-                                          const SealedFieldLayoutPtr& fields,
-                                          const LoadDiffInputState& existing) {
-    std::set<FieldId> new_info_fields = new_info.CollectDataFields(fields);
+SegmentLoadInfo::ComputeDiffDefaultFields(
+    LoadDiff& diff,
+    SegmentLoadInfo& new_info,
+    const SealedFieldLayoutPtr& fields,
+    const LoadDiffInputState& existing,
+    const std::unordered_set<std::string>* new_live_array_siblings) {
+    std::set<FieldId> new_info_fields =
+        new_info.CollectDataFields(fields, new_live_array_siblings);
     // Only fields with materialized row/column storage (or previously default-filled)
     // already own a column in runtime->fields. Fields that previously relied solely on
     // a raw-data-carrying index (e.g. STL_SORT) have no column in runtime->fields and
@@ -1514,6 +1540,18 @@ SegmentLoadInfo::ComputeDiffFromState(SegmentLoadInfo& new_info,
     // Compute JSON key stats changes
     ComputeDiffJsonKeyStats(diff, new_info, fields);
 
+    // Precompute plan-local sets of structs with a live scalar ARRAY sibling
+    // once per (load_info, layout) when a raw-capable VECTOR_ARRAY index is
+    // present, keeping old and new load scopes separate.
+    const auto old_live_array_siblings =
+        HasRawVectorArrayIndex(old_fields)
+            ? BuildStructsWithLiveArraySibling(old_fields)
+            : std::unordered_set<std::string>{};
+    const auto new_live_array_siblings =
+        new_info.HasRawVectorArrayIndex(fields)
+            ? new_info.BuildStructsWithLiveArraySibling(fields)
+            : std::unordered_set<std::string>{};
+
     // Handle field data changes
     // Note: Updates can only happen within the same category:
     // - binlog -> binlog
@@ -1608,19 +1646,31 @@ SegmentLoadInfo::ComputeDiffFromState(SegmentLoadInfo& new_info,
                 }
             }
         } else {
-            ComputeDiffColumnGroups(
-                diff, new_info, old_fields, fields, existing);
+            ComputeDiffColumnGroups(diff,
+                                    new_info,
+                                    old_fields,
+                                    fields,
+                                    existing,
+                                    &old_live_array_siblings,
+                                    &new_live_array_siblings);
         }
     } else {
         AssertInfo(
             !new_info.HasManifestPath(),
             "field binlogs could only be updated with non-manfest load info");
-        ComputeDiffBinlogs(diff, new_info, old_fields, fields, existing);
+        ComputeDiffBinlogs(diff,
+                           new_info,
+                           old_fields,
+                           fields,
+                           existing,
+                           &old_live_array_siblings,
+                           &new_live_array_siblings);
     }
 
     // Compute fields that need default value filling (schema evolution)
     if (!external_) {
-        ComputeDiffDefaultFields(diff, new_info, fields, existing);
+        ComputeDiffDefaultFields(
+            diff, new_info, fields, existing, &new_live_array_siblings);
     }
 
     for (auto field_id : fields_filled_with_default_) {
@@ -1663,6 +1713,12 @@ SegmentLoadInfo::GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
     // Handle JSON key stats changes
     empty_info.ComputeDiffJsonKeyStats(diff, *this, fields);
 
+    const std::unordered_set<std::string> empty_live_array_siblings;
+    const auto new_live_array_siblings =
+        HasRawVectorArrayIndex(fields)
+            ? BuildStructsWithLiveArraySibling(fields)
+            : std::unordered_set<std::string>{};
+
     // Handle field data changes
     // Note: Updates can only happen within the same category:
     // - binlog -> binlog
@@ -1680,11 +1736,22 @@ SegmentLoadInfo::GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
             empty_info.info_.set_manifest_path("mocked manifest path");
             empty_info.manifest_metadata_.groups =
                 std::make_shared<milvus_storage::api::ColumnGroups>();
-            empty_info.ComputeDiffColumnGroups(
-                diff, *this, fields, fields, existing);
+            empty_info.ComputeDiffColumnGroups(diff,
+                                               *this,
+                                               fields,
+                                               fields,
+                                               existing,
+                                               &empty_live_array_siblings,
+                                               &new_live_array_siblings);
         }
     } else {
-        empty_info.ComputeDiffBinlogs(diff, *this, fields, fields, existing);
+        empty_info.ComputeDiffBinlogs(diff,
+                                      *this,
+                                      fields,
+                                      fields,
+                                      existing,
+                                      &empty_live_array_siblings,
+                                      &new_live_array_siblings);
     }
 
     // Compute fields that need default value filling (schema evolution)
@@ -1692,7 +1759,8 @@ SegmentLoadInfo::GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
     // on column group names, and external collections don't need default fills
     // (all fields are either external or virtual PK).
     if (!external_) {
-        empty_info.ComputeDiffDefaultFields(diff, *this, fields, existing);
+        empty_info.ComputeDiffDefaultFields(
+            diff, *this, fields, existing, &new_live_array_siblings);
     }
 
     empty_info.ComputeDiffTextIndexes(diff, *this, fields);
