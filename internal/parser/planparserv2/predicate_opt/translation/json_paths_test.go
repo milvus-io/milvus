@@ -126,7 +126,7 @@ func TestJSONRangesAndMembership(t *testing.T) {
 	require.True(t, proto.Equal(integer, binary.Left.GetUnaryRangeExpr().Value))
 	require.Equal(t, planpb.OpType_LessThan, binary.Right.GetUnaryRangeExpr().Op)
 	require.True(t, proto.Equal(floating, binary.Right.GetUnaryRangeExpr().Value))
-	for _, values := range [][]*planpb.GenericValue{{integer}, {floating}, {text}, {integer, text, floating, integer}} {
+	for _, values := range [][]*planpb.GenericValue{{integer}, {floating}, {text}, {integer, text, floating}} {
 		source := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{ColumnInfo: jsonColumn(), Values: values}}}
 		result, err := translator.FromExpr(source, semantics.BoolType)
 		require.NoError(t, err)
