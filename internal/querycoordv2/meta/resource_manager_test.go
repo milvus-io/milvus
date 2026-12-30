@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -105,6 +106,52 @@ func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 		require.False(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, source))
 		require.False(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, source))
 	}
+}
+
+func TestCheckIfResourceGroupDropableHoldsLockDuringRecovery(t *testing.T) {
+	ctx := context.Background()
+	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	nodeMgr := session.NewNodeManager()
+	manager := NewResourceManager(catalog, nodeMgr)
+
+	// Resource group mutations must be persisted while rm.rwmutex is held.
+	// CheckIfResourceGroupDropable can move redundant nodes out of the group
+	// being dropped, so it has to hold the write lock for the whole sequence.
+	assertLockHeld := func(context.Context, ...*querypb.ResourceGroup) error {
+		if manager.rwmutex.TryLock() {
+			manager.rwmutex.Unlock()
+			t.Error("SaveResourceGroup called without holding ResourceManager.rwmutex")
+		}
+		return nil
+	}
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).RunAndReturn(assertLockHeld)
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(assertLockHeld)
+
+	_, err := manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(1, 1))
+	require.NoError(t, err)
+
+	const nodeID = int64(101)
+	nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+		NodeID:   nodeID,
+		Address:  "localhost",
+		Hostname: "localhost",
+	}))
+	manager.HandleNodeUp(ctx, nodeID)
+	require.Equal(t, "rg1", manager.GetResourceGroupByNodeID(nodeID))
+
+	// Shrink rg1 to zero capacity so its node becomes redundant. Dropping the
+	// group then has to recover the node into another group before it can go.
+	err = manager.AlterResourceGroups(ctx, map[string]*rgpb.ResourceGroupConfig{
+		"rg1": newResourceGroupConfig(0, 0),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, manager.GetResourceGroup(ctx, "rg1").NodeNum())
+
+	ignored, err := manager.CheckIfResourceGroupDropable(ctx, "rg1")
+	require.NoError(t, err)
+	require.False(t, ignored)
+	require.Equal(t, 0, manager.GetResourceGroup(ctx, "rg1").NodeNum())
+	require.Equal(t, DefaultResourceGroupName, manager.GetResourceGroupByNodeID(nodeID))
 }
 
 func (suite *ResourceManagerSuite) TestValidateConfiguration() {
