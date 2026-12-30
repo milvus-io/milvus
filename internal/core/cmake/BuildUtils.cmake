@@ -264,11 +264,13 @@ ENDMACRO(clear_global_ccache_launchers)
 # Only choose a linker for ordinary single-config builds. A standalone probe
 # cannot verify coverage, LTO or custom linker arguments on all real targets.
 function(milvus_select_linker)
+    # Inherited interface libraries can also carry linker and LTO requirements.
+    get_directory_property(inherited_libraries LINK_LIBRARIES)
     get_directory_property(link_options LINK_OPTIONS)
     get_directory_property(compile_options COMPILE_OPTIONS)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE OR CMAKE_CONFIGURATION_TYPES OR
-        link_options OR compile_options MATCHES "-flto|-fuse-ld=|--ld-path=" OR
+        inherited_libraries OR link_options OR compile_options MATCHES "-flto|-fuse-ld=|--ld-path=" OR
         CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config} OR
         CMAKE_C_COMPILER_ARG1 OR CMAKE_CXX_COMPILER_ARG1)
         return()
