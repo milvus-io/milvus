@@ -29,15 +29,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
-// TransformStats bounds logical bytes in (after,through]. Fully included
-// sections contribute to both bounds; intersected sections only to UpperBytes.
-// Boundary sections need an asynchronous read to establish exact capacity.
+// TransformStats bounds Delete rows and serialized bytes in (after,through].
+// Staged ranges are exact. Partial durable sections need a bounded probe.
 type TransformStats struct {
 	Bytes, UpperBytes           uint64
+	Rows, UpperRows             uint64
 	FirstTimeTick, LastTimeTick uint64
 }
 
-func transformEntrySize(entry *streamingpb.TransformLogEntry) (uint64, uint64) {
+type transformPrefixPoint struct {
+	timeTick, cumBytes, cumRows uint64
+}
+
+type backlogProbe struct {
+	after, first uint64
+}
+
+func transformEntryRows(entry *streamingpb.TransformLogEntry) uint64 {
 	var rows uint64
 	for _, block := range entry.GetDelete().GetBlocks() {
 		rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
@@ -45,32 +53,58 @@ func transformEntrySize(entry *streamingpb.TransformLogEntry) (uint64, uint64) {
 	for _, block := range entry.GetUpdate().GetBlocks() {
 		rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
 	}
-	return rows, uint64(proto.Size(entry))
+	return rows
 }
 
-func addTransformSize(indexes map[string]*streamingpb.VChannelSummaryTransformIndex, vc string, timeTick, size uint64) {
-	index := indexes[vc]
-	if index == nil {
-		index = &streamingpb.VChannelSummaryTransformIndex{StartTimeTick: timeTick}
-		indexes[vc] = index
+func transformEntrySize(entry *streamingpb.TransformLogEntry) (uint64, uint64) {
+	return transformEntryRows(entry), uint64(proto.Size(entry))
+}
+
+func addTransformSize(points []transformPrefixPoint, timeTick, size, rows uint64) []transformPrefixPoint {
+	if n := len(points); n > 0 {
+		size += points[n-1].cumBytes
+		rows += points[n-1].cumRows
 	}
-	index.EndTimeTick = timeTick
-	index.TotalSize += size
+	return append(points, transformPrefixPoint{timeTick, size, rows})
 }
 
-func (stats *TransformStats) add(index *streamingpb.VChannelSummaryTransformIndex, after, through uint64) {
+func (s *TransformStats) addRange(first, last uint64) {
+	if s.FirstTimeTick == 0 || first < s.FirstTimeTick {
+		s.FirstTimeTick = first
+	}
+	s.LastTimeTick = max(s.LastTimeTick, last)
+}
+
+func (s *TransformStats) addPrefix(points []transformPrefixPoint, after, through uint64) {
+	lo := sort.Search(len(points), func(i int) bool { return points[i].timeTick > after })
+	hi := sort.Search(len(points), func(i int) bool { return points[i].timeTick > through })
+	if lo >= hi {
+		return
+	}
+	end := points[hi-1]
+	size, rows := end.cumBytes, end.cumRows
+	if lo > 0 {
+		size -= points[lo-1].cumBytes
+		rows -= points[lo-1].cumRows
+	}
+	s.Bytes += size
+	s.UpperBytes += size
+	s.Rows += rows
+	s.UpperRows += rows
+	s.addRange(points[lo].timeTick, end.timeTick)
+}
+
+func (s *TransformStats) add(index *streamingpb.VChannelSummaryTransformIndex, after, through uint64) {
 	if index == nil || through <= after || index.GetEndTimeTick() <= after || index.GetStartTimeTick() > through {
 		return
 	}
 	if index.GetStartTimeTick() > after && index.GetEndTimeTick() <= through {
-		stats.Bytes += index.GetTotalSize()
+		s.Bytes += index.GetTotalSize()
+		s.Rows += index.GetTotalRows()
 	}
-	stats.UpperBytes += index.GetTotalSize()
-	start := max(index.GetStartTimeTick(), after+1)
-	if stats.FirstTimeTick == 0 || start < stats.FirstTimeTick {
-		stats.FirstTimeTick = start
-	}
-	stats.LastTimeTick = max(stats.LastTimeTick, min(index.GetEndTimeTick(), through))
+	s.UpperBytes += index.GetTotalSize()
+	s.UpperRows += index.GetTotalRows()
+	s.addRange(max(index.GetStartTimeTick(), after+1), min(index.GetEndTimeTick(), through))
 }
 
 // Only the continuous durable prefix is indexed. Its disjoint chunk ranges
@@ -103,6 +137,7 @@ func (m *Manager) removeDurableTransformsPrefixLocked(chunks []*streamingpb.PCha
 		}
 	}
 	for vc, count := range counts {
+		delete(m.backlogProbes, vc)
 		sections := slices.Delete(m.durableTransforms[vc], 0, count)
 		if len(sections) == 0 {
 			delete(m.durableTransforms, vc)
@@ -112,24 +147,8 @@ func (m *Manager) removeDurableTransformsPrefixLocked(chunks []*streamingpb.PCha
 	}
 }
 
-// visitTransformsLocked visits each immutable or pending section exactly once.
-func (m *Manager) visitTransformsLocked(visit func(string, *streamingpb.VChannelSummaryTransformIndex)) {
-	for vc, sections := range m.durableTransforms {
-		for _, index := range sections {
-			visit(vc, index)
-		}
-	}
-	for _, chunk := range m.pendingSealed {
-		for vc, index := range chunk.Transforms {
-			visit(vc, index)
-		}
-	}
-	for vc, index := range m.pendingTransforms {
-		visit(vc, index)
-	}
-}
-
-// TransformStats does no object I/O and retains no per-entry index.
+// TransformStats does no object I/O. Durable sections use per-vchannel binary
+// search; in-memory pending and sealed ranges use exact prefix sums.
 func (m *Manager) TransformStats(vc string, after, through uint64) TransformStats {
 	if through <= after {
 		return TransformStats{}
@@ -158,11 +177,9 @@ func (m *Manager) TransformStats(vc string, after, through uint64) TransformStat
 		if chunk.Coverage.Start > upper {
 			break
 		}
-		if index := chunk.Transforms[vc]; index != nil {
-			stats.add(index, after, upper)
-		}
+		stats.addPrefix(chunk.TransformPrefix[vc], after, upper)
 	}
-	stats.add(m.pendingTransforms[vc], after, upper)
+	stats.addPrefix(m.pendingTransformPrefix[vc], after, upper)
 	return stats
 }
 
@@ -170,33 +187,91 @@ func (m *Manager) TransformStats(vc string, after, through uint64) TransformStat
 func (m *Manager) ReportMaterialized(vc string, through uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.materializedFrontiers[vc] = max(m.materializedFrontiers[vc], through)
+	if through > m.materializedFrontiers[vc] {
+		m.materializedFrontiers[vc] = through
+		delete(m.backlogProbes, vc)
+	}
+}
+
+func (m *Manager) hasDurableTransformLocked(vc string, tt uint64) bool {
+	sections := m.durableTransforms[vc]
+	i := sort.Search(len(sections), func(i int) bool { return sections[i].GetEndTimeTick() >= tt })
+	return i < len(sections) && tt >= sections[i].GetStartTimeTick()
+}
+
+type backlogCandidate struct {
+	after uint64
+	stats TransformStats
+	first uint64
+}
+
+// Collect all channels in one pass. A cached oldest Delete is stable until
+// the consumer moves, even if the outstanding suffix keeps growing.
+func (m *Manager) backlogCandidatesLocked() map[string]*backlogCandidate {
+	candidates := make(map[string]*backlogCandidate)
+	candidate := func(vc string) *backlogCandidate {
+		if c := candidates[vc]; c != nil {
+			return c
+		}
+		c := &backlogCandidate{after: max(m.gcFrontiers[vc], m.materializedFrontiers[vc])}
+		if probe := m.backlogProbes[vc]; probe.after == c.after {
+			c.first = probe.first
+		}
+		candidates[vc] = c
+		return c
+	}
+	for vc, sections := range m.durableTransforms {
+		c := candidate(vc)
+		for _, index := range sections {
+			c.stats.add(index, c.after, m.readableThrough)
+		}
+	}
+	add := func(prefix map[string][]transformPrefixPoint) {
+		for vc, points := range prefix {
+			c := candidate(vc)
+			c.stats.addPrefix(points, c.after, m.readableThrough)
+		}
+	}
+	for _, chunk := range m.pendingSealed {
+		add(chunk.TransformPrefix)
+	}
+	add(m.pendingTransformPrefix)
+	return candidates
+}
+
+func (m *Manager) oldestDelete(ctx context.Context, vc string, c *backlogCandidate) uint64 {
+	if c.stats.Bytes == c.stats.UpperBytes {
+		return c.stats.FirstTimeTick
+	}
+	if c.first != 0 {
+		return c.first
+	}
+	batch, err := m.ReadTransform(ctx, vc, c.after, c.stats.LastTimeTick, ReadLimits{MaxRows: 1, MaxBytes: 1})
+	if err != nil || len(batch.Entries) == 0 {
+		return 0
+	}
+	first := batch.Entries[0].GetTimeTick()
+	m.mu.Lock()
+	if max(m.gcFrontiers[vc], m.materializedFrontiers[vc]) == c.after && m.hasDurableTransformLocked(vc, first) {
+		m.backlogProbes[vc] = backlogProbe{c.after, first}
+	}
+	m.mu.Unlock()
+	return first
 }
 
 // requestMaterializationBacklog runs in Summary's existing background worker.
-// A partial section's oldest remaining mutation is resolved by a bounded read,
-// never by an object read from ObserveMessage or a per-materializer timer.
+// Read probes and callbacks may re-enter Summary and must run outside m.mu.
 func (m *Manager) requestMaterializationBacklog(ctx context.Context, now time.Time, maxAge time.Duration) {
-	if m.cfg.RequestMaterialization == nil {
+	if m.cfg.RequestMaterialization == nil && m.cfg.EvaluateMaterialization == nil {
 		return
 	}
-	type candidate struct {
-		after uint64
-		stats TransformStats
-	}
-	candidates := make(map[string]candidate)
-	requests := make(map[string]uint64)
 	m.mu.Lock()
 	if m.terminalErr != nil {
 		m.mu.Unlock()
 		return
 	}
-	m.visitTransformsLocked(func(vc string, index *streamingpb.VChannelSummaryTransformIndex) {
-		c := candidates[vc]
-		c.after = max(m.gcFrontiers[vc], m.materializedFrontiers[vc])
-		c.stats.add(index, c.after, m.readableThrough)
-		candidates[vc] = c
-	})
+	candidates := m.backlogCandidatesLocked()
+	requests := make(map[string]uint64)
 	if len(m.manifest.Chunks) > 0 && m.retainedBytesLocked() > m.cfg.MaxRetentionBytes {
 		for _, index := range m.manifest.Chunks[0].GetVchannels() {
 			vc, through := index.GetVchannel(), index.GetTransform().GetEndTimeTick()
@@ -206,25 +281,25 @@ func (m *Manager) requestMaterializationBacklog(ctx context.Context, now time.Ti
 		}
 	}
 	m.mu.Unlock()
-	for vc, c := range candidates {
-		if c.stats.LastTimeTick == 0 || maxAge <= 0 || now.Sub(tsoutil.PhysicalTime(c.stats.FirstTimeTick)) < maxAge {
-			continue
-		}
-		first := c.stats.FirstTimeTick
-		if c.stats.Bytes != c.stats.UpperBytes {
-			batch, err := m.ReadTransform(ctx, vc, c.after, c.stats.LastTimeTick, ReadLimits{MaxRows: 1, MaxBytes: 1})
-			if err != nil || len(batch.Entries) == 0 {
+	if m.cfg.RequestMaterialization != nil {
+		for vc, c := range candidates {
+			if c.stats.LastTimeTick == 0 || maxAge <= 0 || now.Sub(tsoutil.PhysicalTime(c.stats.FirstTimeTick)) < maxAge {
 				continue
 			}
-			first = batch.Entries[0].GetTimeTick()
+			if first := m.oldestDelete(ctx, vc, c); first != 0 && now.Sub(tsoutil.PhysicalTime(first)) >= maxAge {
+				requests[vc] = max(requests[vc], c.stats.LastTimeTick)
+			}
 		}
-		if now.Sub(tsoutil.PhysicalTime(first)) >= maxAge {
-			requests[vc] = max(requests[vc], c.stats.LastTimeTick)
+		for vc, target := range requests {
+			m.cfg.RequestMaterialization(vc, target)
 		}
 	}
-	// VChannel callbacks must never execute while holding the Summary lock.
-	for vc, target := range requests {
-		m.cfg.RequestMaterialization(vc, target)
+	if m.cfg.EvaluateMaterialization != nil {
+		for vc, c := range candidates {
+			if c.stats.LastTimeTick > 0 {
+				m.cfg.EvaluateMaterialization(vc, now)
+			}
+		}
 	}
 }
 
@@ -233,7 +308,8 @@ func validateTransformIndex(index *streamingpb.VChannelSummaryChunkIndex) error 
 	if transform == nil {
 		return nil
 	}
-	if transform.GetRef() == nil || transform.GetRef().GetRecordCount() == 0 || transform.GetTotalSize() == 0 ||
+	if transform.GetRef() == nil || transform.GetRef().GetRecordCount() == 0 ||
+		transform.GetTotalSize() == 0 || transform.GetTotalRows() == 0 ||
 		transform.GetStartTimeTick() < index.GetStartTimetick() || transform.GetEndTimeTick() > index.GetEndTimetick() ||
 		transform.GetStartTimeTick() > transform.GetEndTimeTick() {
 		return storeCorruptedf("invalid transform index for %s", index.GetVchannel())

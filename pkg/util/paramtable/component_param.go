@@ -10427,9 +10427,10 @@ type streamingConfig struct {
 	FlushGrowingSegmentBytesLwmThreshold ParamItem `refreshable:"true"`
 
 	// Flush control
-	FlushL0MaxLifetime ParamItem `refreshable:"true"`
-	FlushL0MaxRowNum   ParamItem `refreshable:"true"`
-	FlushL0MaxSize     ParamItem `refreshable:"true"`
+	FlushL0MaxIdleTime       ParamItem `refreshable:"true"`
+	FlushL0MinRowNumFromIdle ParamItem `refreshable:"true"`
+	FlushL0MaxRowNum         ParamItem `refreshable:"true"`
+	FlushL0MaxSize           ParamItem `refreshable:"true"`
 
 	// summary store retention
 	SummaryMaxRetentionBytes        ParamItem `refreshable:"false"`
@@ -10975,21 +10976,32 @@ until the total bytes of growing segment is less than this threshold, 0.1 by def
 	}
 	p.FlushGrowingSegmentBytesLwmThreshold.Init(base.mgr)
 
-	p.FlushL0MaxLifetime = ParamItem{
-		Key:     "streaming.flush.l0.maxLifetime",
-		Version: "2.6.0",
-		Doc: `The max lifetime of l0 segment, 10 minutes by default.
-If the l0 segment is older than this time, it will be flushed.`,
+	p.FlushL0MaxIdleTime = ParamItem{
+		Key:          "streaming.flush.l0.maxIdleTime",
+		FallbackKeys: []string{"streaming.flush.l0.maxLifetime"},
+		Version:      "3.1.0",
+		Doc: `Time without new deletes on the VChannel before idle L0 materialization.
+Nonpositive durations disable idle materialization. Falls back to maxLifetime.`,
 		DefaultValue: "10m",
 		Export:       true,
 	}
-	p.FlushL0MaxLifetime.Init(base.mgr)
+	p.FlushL0MaxIdleTime.Init(base.mgr)
+
+	p.FlushL0MinRowNumFromIdle = ParamItem{
+		Key:     "streaming.flush.l0.minRowNumFromIdle",
+		Version: "3.1.0",
+		Doc: `Minimum unmaterialized delete rows in the L1-safe prefix for idle L0 materialization.
+Zero allows any nonempty safe prefix.`,
+		DefaultValue: "10000",
+		Export:       true,
+	}
+	p.FlushL0MinRowNumFromIdle.Init(base.mgr)
 
 	p.FlushL0MaxRowNum = ParamItem{
 		Key:     "streaming.flush.l0.maxRowNum",
 		Version: "2.6.0",
-		Doc: `The max row num of l0 segment, 500000 by default.
-If the row num of l0 segment is greater than this num, it will be flushed.`,
+		Doc: `Materialize L0 when the L1-safe prefix reaches this many delete rows or maxSize.
+Also a soft batch limit. Nonpositive values disable the row limit.`,
 		DefaultValue: "500000",
 		Export:       true,
 	}
@@ -10998,8 +11010,8 @@ If the row num of l0 segment is greater than this num, it will be flushed.`,
 	p.FlushL0MaxSize = ParamItem{
 		Key:     "streaming.flush.l0.maxSize",
 		Version: "2.6.0",
-		Doc: `The max size of l0 segment, 32m by default.
-If the binary size of l0 segment is greater than this size, it will be flushed.`,
+		Doc: `Materialize L0 when the L1-safe prefix reaches this many serialized delete bytes or maxRowNum.
+Also a soft batch limit and Summary sealing threshold. Nonpositive values disable the byte threshold.`,
 		DefaultValue: "32m",
 		Export:       true,
 	}

@@ -719,13 +719,14 @@ message VChannelSummaryChunkIndex {
     VChannelSummaryTransformIndex transform = 6;
 }
 
-// One section's actual mutation range and total logical entry bytes.
+// One section's actual mutation range, logical entry bytes and row count.
 // Counts and offsets are in ref; no per-entry statistics are persisted.
 message VChannelSummaryTransformIndex {
     VChannelSummarySectionRef ref = 1;
     uint64 start_time_tick = 2;
     uint64 end_time_tick = 3;
     uint64 total_size = 4;
+    uint64 total_rows = 5;
 }
 
 // VChannelSummarySectionRef is one section's location inside a chunk object.

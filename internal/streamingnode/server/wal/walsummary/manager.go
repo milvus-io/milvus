@@ -62,42 +62,43 @@ type Manager struct {
 	// Orphan scans require a globally drained reader snapshot. Prefix truncation
 	// instead rotates readers, so new suffix readers cannot starve its deletion.
 	// Cross-owner fencing is deliberately left to the GC design TODO.
-	readMu                sync.RWMutex
-	readers               *atomic.Int64 // current read epoch; rotated under mu at truncate
-	publishMu             sync.Mutex
-	cfg                   ManagerConfig
-	pending               []stagedRecord
-	pendingBytes          uint64
-	pendingSealed         []*SealedChunk
-	pendingFlushTimeTick  uint64
-	nextGeneration        uint64
-	generationExhausted   bool
-	reopenedTerm          bool
-	manifest              *streamingpb.PChannelSummaryManifest
-	manifestVersion       uint64
-	publishedVersion      uint64
-	manifestPublished     bool
-	manifestTask          *manifestWriteTask
-	pressureThrough       uint64
-	gcTask                *summaryGCTask
-	orphanGCTask          *summaryOrphanGCTask
-	lastAcked             uint64
-	lastObserved          uint64
-	uploadedFlushThrough  uint64 // flush markers whose preceding chunks have all uploaded
-	sealedThrough         uint64
-	latestCoveredTimeTick uint64
-	queryBarriers         map[string]uint64 // volatile per-vchannel coverage; never persisted
-	readableThrough       uint64
-	readableChanged       chan struct{}
-	transformNotifiers    map[string]*transformNotifier
-	transformSubscribers  map[string]map[*dispatchSubscription]struct{}
-	restoredTimeTick      uint64
-	terminalErr           error
-	gcFrontiers           map[string]uint64
-	durableFrontiers      map[string]uint64
-	durableTransforms     map[string][]*streamingpb.VChannelSummaryTransformIndex // immutable manifest sections in chunk order
-	pendingTransforms     map[string]*streamingpb.VChannelSummaryTransformIndex
-	materializedFrontiers map[string]uint64
+	readMu                 sync.RWMutex
+	readers                *atomic.Int64 // current read epoch; rotated under mu at truncate
+	publishMu              sync.Mutex
+	cfg                    ManagerConfig
+	pending                []stagedRecord
+	pendingBytes           uint64
+	pendingSealed          []*SealedChunk
+	pendingFlushTimeTick   uint64
+	nextGeneration         uint64
+	generationExhausted    bool
+	reopenedTerm           bool
+	manifest               *streamingpb.PChannelSummaryManifest
+	manifestVersion        uint64
+	publishedVersion       uint64
+	manifestPublished      bool
+	manifestTask           *manifestWriteTask
+	pressureThrough        uint64
+	gcTask                 *summaryGCTask
+	orphanGCTask           *summaryOrphanGCTask
+	lastAcked              uint64
+	lastObserved           uint64
+	uploadedFlushThrough   uint64 // flush markers whose preceding chunks have all uploaded
+	sealedThrough          uint64
+	latestCoveredTimeTick  uint64
+	queryBarriers          map[string]uint64 // volatile per-vchannel coverage; never persisted
+	readableThrough        uint64
+	readableChanged        chan struct{}
+	transformNotifiers     map[string]*transformNotifier
+	transformSubscribers   map[string]map[*dispatchSubscription]struct{}
+	restoredTimeTick       uint64
+	terminalErr            error
+	gcFrontiers            map[string]uint64
+	durableFrontiers       map[string]uint64
+	durableTransforms      map[string][]*streamingpb.VChannelSummaryTransformIndex // immutable manifest sections in chunk order
+	pendingTransformPrefix map[string][]transformPrefixPoint
+	materializedFrontiers  map[string]uint64
+	backlogProbes          map[string]backlogProbe
 }
 
 // ManagerConfig carries the wiring of one pchannel's summary manager.
@@ -110,8 +111,10 @@ type ManagerConfig struct {
 	Runtime       moduleapi.Runtime
 	// FlushMaxBytes seals a chunk at this staging size. Zero disables size-based sealing.
 	FlushMaxBytes uint64
-	PChannel      string
-	Term          int64
+	// FlushMaxBytesFunc overrides the static threshold on each observation.
+	FlushMaxBytesFunc func() uint64
+	PChannel          string
+	Term              int64
 	// Store is the object storage layer of the summary store.
 	Store *Store
 	// MaxRetentionBytes is the minimum retained object capacity after prefix GC.
@@ -126,19 +129,22 @@ type ManagerConfig struct {
 	OnFatal func(error)
 	// RequestMaterialization routes a bounded consumption request to its VChannel.
 	RequestMaterialization func(vchannel string, through uint64)
+	// EvaluateMaterialization rechecks live thresholds even on quiet channels.
+	EvaluateMaterialization func(vchannel string, now time.Time)
 }
 
 // NewManager creates the summary manager of one pchannel.
 func NewManager(config ManagerConfig) *Manager {
 	return &Manager{
-		chunkIndex:            newChunkIndex(config.CacheMaxBytes),
-		gcFrontiers:           make(map[string]uint64),
-		durableTransforms:     make(map[string][]*streamingpb.VChannelSummaryTransformIndex),
-		pendingTransforms:     make(map[string]*streamingpb.VChannelSummaryTransformIndex),
-		materializedFrontiers: make(map[string]uint64),
-		cfg:                   config,
-		manifest:              &streamingpb.PChannelSummaryManifest{},
-		durableFrontiers:      make(map[string]uint64),
+		chunkIndex:             newChunkIndex(config.CacheMaxBytes),
+		gcFrontiers:            make(map[string]uint64),
+		durableTransforms:      make(map[string][]*streamingpb.VChannelSummaryTransformIndex),
+		pendingTransformPrefix: make(map[string][]transformPrefixPoint),
+		materializedFrontiers:  make(map[string]uint64),
+		backlogProbes:          make(map[string]backlogProbe),
+		cfg:                    config,
+		manifest:               &streamingpb.PChannelSummaryManifest{},
+		durableFrontiers:       make(map[string]uint64),
 	}
 }
 
@@ -180,10 +186,12 @@ func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessa
 	}
 	var entry *streamingpb.TransformLogEntry
 	var entryBytes int
+	var entryRows uint64
 	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg).IsMutation() {
 		entry, entryErr = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
 		// Staging and live dispatch share this size even if coverage changes under the lock.
 		entryBytes = proto.Size(entry)
+		entryRows = transformEntryRows(entry)
 	}
 	var record stagedRecord
 	var recordBytes uint64
@@ -227,7 +235,7 @@ func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessa
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
 	if stage && (idempotency != nil || entry != nil) {
 		if entry != nil {
-			addTransformSize(m.pendingTransforms, record.vchannel, entry.GetTimeTick(), uint64(entryBytes))
+			m.pendingTransformPrefix[record.vchannel] = addTransformSize(m.pendingTransformPrefix[record.vchannel], entry.GetTimeTick(), uint64(entryBytes), entryRows)
 		}
 		m.pending = append(m.pending, record)
 		m.pendingBytes += recordBytes
@@ -252,7 +260,14 @@ func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessa
 		}
 	}
 	m.refreshLastAckedLocked()
-	overThreshold := m.cfg.FlushMaxBytes > 0 && m.pendingBytes >= m.cfg.FlushMaxBytes
+	overThreshold := false
+	if m.pendingBytes > 0 {
+		threshold := m.cfg.FlushMaxBytes
+		if m.cfg.FlushMaxBytesFunc != nil {
+			threshold = m.cfg.FlushMaxBytesFunc()
+		}
+		overThreshold = threshold > 0 && m.pendingBytes >= threshold
+	}
 	m.mu.Unlock()
 	if flush {
 		// Later writes may never arrive to seal a small batch. Cover the
@@ -448,8 +463,8 @@ func (m *Manager) sealLocked() (*SealedChunk, error) {
 	// where an unwritten chunk appears to have no pending records.
 	sc := buildSealedChunk(m.nextGeneration, m.pending)
 	sc.Coverage = TimeTickRange{Start: m.sealedThrough + 1, End: m.lastObserved}
-	sc.Transforms = m.pendingTransforms
-	m.pendingTransforms = make(map[string]*streamingpb.VChannelSummaryTransformIndex)
+	sc.TransformPrefix = m.pendingTransformPrefix
+	m.pendingTransformPrefix = make(map[string][]transformPrefixPoint)
 	m.sealedThrough = m.lastObserved
 	if m.nextGeneration == math.MaxUint64 {
 		m.generationExhausted = true
@@ -486,7 +501,12 @@ func buildSealedChunk(generation uint64, pending []stagedRecord) *SealedChunk {
 func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 	sections := make(map[string]*ChunkSections, len(sc.RecordsByVChannel))
 	for vchannel, staged := range sc.RecordsByVChannel {
-		cs := &ChunkSections{transformBytes: sc.Transforms[vchannel].GetTotalSize()}
+		cs := &ChunkSections{}
+		if points := sc.TransformPrefix[vchannel]; len(points) > 0 {
+			last := points[len(points)-1]
+			cs.transformBytes = last.cumBytes
+			cs.transformRows = last.cumRows
+		}
 		for _, record := range staged {
 			if record.entry != nil {
 				cs.Transform = append(cs.Transform, record.entry)
@@ -518,6 +538,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 		m.latestCoveredTimeTick = m.manifest.GetCoverage().GetEndTimeTick()
 		m.uploadedFlushThrough = max(m.uploadedFlushThrough, head.flushThrough)
 		m.manifestVersion++
+		head.TransformPrefix = nil
 		m.pendingSealed[0] = nil
 		m.pendingSealed = m.pendingSealed[1:]
 	}
@@ -798,7 +819,7 @@ type SealedChunk struct {
 	index             *indexedChunk
 	flushThrough      uint64 // guarded by Manager.mu; does not change the serialized chunk
 	Coverage          TimeTickRange
-	Transforms        map[string]*streamingpb.VChannelSummaryTransformIndex
+	TransformPrefix   map[string][]transformPrefixPoint
 	Generation        uint64
 	RecordsByVChannel map[string][]*stagedRecord
 	MaxTimeTick       uint64
@@ -821,7 +842,11 @@ func (m *Manager) AdvanceGCTimeTick(vchannel string, timetick uint64) {
 		delete(m.dataViewRetention, vchannel)
 		delete(m.gcFrontiers, vchannel)
 		delete(m.materializedFrontiers, vchannel)
+		delete(m.backlogProbes, vchannel)
 		return
 	}
-	m.gcFrontiers[vchannel] = max(m.gcFrontiers[vchannel], timetick)
+	if timetick > m.gcFrontiers[vchannel] {
+		m.gcFrontiers[vchannel] = timetick
+		delete(m.backlogProbes, vchannel)
+	}
 }

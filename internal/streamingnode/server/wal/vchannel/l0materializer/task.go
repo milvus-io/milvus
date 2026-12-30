@@ -19,6 +19,7 @@ package l0materializer
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -31,6 +32,7 @@ type materializeTask struct {
 	materializer *L0Materializer
 	target       uint64
 	capacity     bool
+	idleAt       time.Time
 	done         atomic.Bool
 }
 
@@ -41,7 +43,7 @@ func (t *materializeTask) Execute(ctx context.Context) error {
 		m.materializeMu.Unlock()
 		return nil
 	}
-	if err := m.materialize(ctx, t.target, t.capacity); err != nil {
+	if err := m.materialize(ctx, t); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			m.materializeMu.Unlock()
 			return ctxErr

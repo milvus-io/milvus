@@ -152,11 +152,10 @@ reported as a proven empty interval. L0 must reject a fast-forward beyond its
 durable materialized position as inconsistent recovery state.
 
 Each VChannel index has paired idempotency/inserts sections and a separate
-`VChannelSummaryTransformIndex { ref, start_time_tick, end_time_tick, total_size }`.
-The Transform range contains actual Delete records; total_size counts logical
-entry bytes. No per-entry statistics are persisted or retained in a separate
-runtime index. Full sections provide exact size; boundary sections provide
-bounds and are read asynchronously when exact capacity admission is needed.
+`VChannelSummaryTransformIndex { ref, start_time_tick, end_time_tick, total_size, total_rows }`.
+The endpoints are actual Delete times. The totals count serialized
+TransformLogEntry bytes and primary keys across Delete blocks, and both must be
+positive for any non-empty Transform section.
 DDL does not invalidate executed-request history.
 
 ### 2.5 Chunk Format And Read Validation
@@ -271,13 +270,18 @@ pending buffer and no new WAL traffic. It must account for recovered retained
 history and distinguish work needing L0 output from output awaiting durable
 VChannel metadata. The latter needs metadata publication, not duplicate output.
 An ordinary Summary seal/upload is not automatically an L0 flush request.
-L0Materializer introduces no age/idle timer; long-standing unmaterialized data
-is handled through this Summary-owned mechanism. `Manager.Run` performs both
-persistence and consumption checks. Consumption age uses the original WAL
-physical time of the earliest outstanding Delete and the worker's existing
-materialization age budget, separate from Summary sealing. The current WAL
-consumer does not wire this callback or age budget. Retention pressure requests
-only the oldest blocking chunk.
+RecoveryStorage wires the backlog callback and passes
+`SummaryMaxRetentionDuration` to `Manager.Run`. The worker compares the
+earliest outstanding Delete's original WAL physical time with that age
+budget. For a partial durable section it caches the first remaining Delete
+by VChannel and cursor. Materialization, durable progress and channel
+removal invalidate that proof. Retention pressure targets only the oldest
+blocking chunk.
+
+The same one-second loop calls the VChannel policy evaluator outside the
+Summary lock for every channel with outstanding Deletes. This rechecks live
+capacity and idle limits even without new traffic. Idle uses the most recent
+observed Delete and a minimum safe row count, independently of retention age.
 `ReportMaterialized` suppresses redundant consumption before metadata is saved;
 only `AdvanceGCTimeTick` from durable metadata authorizes release.
 See [L0Materializer §5](summary_l0_materializer.md#5-read-and-materialize).
@@ -372,7 +376,8 @@ in the restored dirty manifest submitted to the scheduler.
 regular/orphan GC intervals, and the idempotency recovery retention configuration.
 WALSummary and Delete recording are always active. A zero flush threshold disables
 size-triggered sealing; `RequestFlushThrough` still requests progress independently.
-RecoveryStorage supplies `FlushL0MaxSize` as the staging threshold. Retention uses:
+RecoveryStorage supplies a live `FlushL0MaxSize` getter for the staging threshold.
+An observation reads the current limit before deciding to seal. Retention uses:
 
 - `streaming.summary.maxRetentionBytes`: 4GB, a lower bound after whole-chunk GC;
 - `streaming.summary.maxRetentionDuration`: 24h, minimum retained history age;
@@ -380,7 +385,7 @@ RecoveryStorage supplies `FlushL0MaxSize` as the staging threshold. Retention us
 - `streaming.summary.orphanGCIntervalDuration`: 24h, unreferenced file collection.
 
 The old `streaming.summary.maxBytesPerPChannel` key and internal chunk-count policy
-are removed, with no compatibility fallback. Configuration is captured at WAL open.
+are removed, with no compatibility fallback. Retention configuration is captured at WAL open.
 Nonpositive GC intervals disable the respective loop; zero bytes/duration remove
 that retention floor, never the DataView, idempotency or publication protections.
 Byte capacity accepts a nonnegative integer with an optional binary K/KB, M/MB
@@ -641,7 +646,7 @@ and its retention contract are not introduced by this change.
 
 [L0Materializer](l0_materializer.md) consumes the transform section directly.
 It observes WAL messages only to merge a requested materialization boundary;
-it keeps no copied record window. Work requires a capacity trigger, an explicit
+it keeps no copied record window. Work requires a capacity or idle trigger, an explicit
 completion request after related L1 flushes, or a Summary backlog request;
 the L1 safety bound alone is insufficient. Once admitted, it reads a bounded
 range from Summary, writes/registers L0 output, and updates
@@ -728,7 +733,7 @@ A change token is captured consistently with progress. Notifications wake
 consumers to recheck state, avoiding a missed update between reading and waiting;
 they do not carry record ownership or subscription delivery guarantees. The
 revised materializer re-evaluates admission after observation, L1 completion,
-and Summary backlog requests. Notifications alone do not force L0 output.
+Summary backlog requests and periodic policy checks. Notifications alone do not force L0 output.
 Local bounded subscriptions use progress notifications to await coverage.
 Remote continuous subscriptions replay a captured prefix, then receive the live
 suffix directly from this same ordered PChannel observation; they introduce no
@@ -1072,15 +1077,19 @@ captured cursor. Manifest fast-forward positions survive retirement of the
 last chunk. RecoveryStorage routes Summary backlog requests to the owning
 VChannel and uses the configured retention duration for age checks.
 
-`TransformStats(vchannel, after, through)` returns lower/upper logical-byte
-bounds from section totals spanning hot, sealed and durable records. The
-manifest stores one Transform index per VChannel section, with its actual
-Delete range and total size. Pending records use one aggregate per VChannel;
-sealing transfers that aggregate without maintaining per-entry metadata.
-Fully included sections contribute exact totals; partial sections contribute
-only to the upper bound. L0 resolves uncertain admission by bounded async reads.
-Summary backlog similarly resolves a partial section's oldest remaining Delete
-with a bounded read in its existing worker. Object I/O never enters Observe.
+`TransformStats(vchannel, after, through)` returns row and byte bounds
+without object I/O. Each staged Delete message contributes a TimeTick and
+cumulative byte and row counts (24 bytes). Two binary searches give exact
+range statistics, including the first and last Delete. Sealing transfers
+the prefix slices to the sealed chunk. They leave the pending queue with
+the uploaded chunk once the durable prefix advances.
+
+Full durable sections supply totals. Partial sections contribute upper
+bounds. A bounded L0 probe ending inside a section can reuse the decoded
+records to index that boundary, avoiding repeated reads when L advances
+inside the same section. Only one temporary boundary index is kept per
+VChannel, released on replacement, consumption through its end or channel
+removal. Neither prefix index is persisted. See [L0 admission](summary_l0_materializer.md#51-reasons-to-materialize).
 
 Remote/QN subscription retention and cross-owner GC fencing remain separate
 follow-up work.

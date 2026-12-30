@@ -282,12 +282,6 @@ func newMaterializeMetaCache(collectionID int64, vchannel string, schema *schema
 // Each (scope, operation, TimeTick) stays in one file, even above the soft limits.
 func splitMaterializeGroups(req MaterializeRequest, collectionID int64) ([]materializeGroup, error) {
 	maxRows, maxBytes := req.MaxRows, req.MaxBytes
-	if maxRows == 0 {
-		maxRows = defaultMaterializeMaxRows
-	}
-	if maxBytes == 0 {
-		maxBytes = defaultMaterializeMaxBytes
-	}
 	var groups []materializeGroup
 	type groupKey struct {
 		scope     int64
@@ -390,7 +384,9 @@ func splitMaterializeGroups(req MaterializeRequest, collectionID int64) ([]mater
 		for _, key := range ordered {
 			batch := batches[key]
 			g := current[key]
-			if g != nil && (g.delta.Layout.PKType != pkType || g.bytes+batch.bytes > maxBytes || g.logicalRows+batch.keys > maxRows) {
+			if g != nil && (g.delta.Layout.PKType != pkType ||
+				(maxBytes > 0 && g.bytes+batch.bytes > maxBytes) ||
+				(maxRows > 0 && g.logicalRows+batch.keys > maxRows)) {
 				finish(key)
 				g = nil
 			}

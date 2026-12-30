@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -42,6 +43,8 @@ func TestTransformStatisticsAcrossStorageAndGC(t *testing.T) {
 	observeReadBarrier(m, 400)
 	want := m.TransformStats("v1", 0, math.MaxUint64)
 	require.Equal(t, want.Bytes, want.UpperBytes)
+	require.EqualValues(t, 6, want.Rows)
+	require.Equal(t, want.Rows, want.UpperRows)
 	require.Equal(t, uint64(100), want.FirstTimeTick)
 	require.Equal(t, uint64(300), want.LastTimeTick)
 	batch, err := m.ReadTransform(ctx, "v1", 0, 400, ReadLimits{})
@@ -158,6 +161,7 @@ func TestValidateTransformStatistics(t *testing.T) {
 	for _, damage := range []func(*streamingpb.VChannelSummaryChunkIndex){
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.Ref = nil },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.TotalSize = 0 },
+		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.TotalRows = 0 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.StartTimeTick = 201 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.EndTimeTick = 0 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.EndTimeTick = 201 },
@@ -240,27 +244,22 @@ func TestPartialTransformSectionBoundsAndBacklogAge(t *testing.T) {
 func linearTransformStats(m *Manager, vc string, after, through uint64) TransformStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var stats TransformStats
-	add := func(channel string, index *streamingpb.VChannelSummaryTransformIndex) {
-		if channel == vc {
-			stats.add(index, after, min(through, m.readableThrough))
-		}
+	upper := min(through, m.readableThrough)
+	if upper <= after {
+		return TransformStats{}
 	}
+	var stats TransformStats
 	for _, chunk := range m.manifest.GetChunks() {
 		for _, index := range chunk.GetVchannels() {
-			if index.GetTransform() != nil {
-				add(index.GetVchannel(), index.GetTransform())
+			if index.GetVchannel() == vc && index.GetTransform() != nil {
+				stats.add(index.GetTransform(), after, upper)
 			}
 		}
 	}
 	for _, chunk := range m.pendingSealed {
-		for channel, index := range chunk.Transforms {
-			add(channel, index)
-		}
+		stats.addPrefix(chunk.TransformPrefix[vc], after, upper)
 	}
-	for channel, index := range m.pendingTransforms {
-		add(channel, index)
-	}
+	stats.addPrefix(m.pendingTransformPrefix[vc], after, upper)
 	return stats
 }
 
@@ -347,7 +346,7 @@ func newStatsManager(width int) *Manager {
 			chunk.Vchannels = append(chunk.Vchannels, &streamingpb.VChannelSummaryChunkIndex{
 				Vchannel: fmt.Sprintf("v%d", i), StartTimetick: start, EndTimetick: start + uint64(width),
 				Transform: &streamingpb.VChannelSummaryTransformIndex{
-					StartTimeTick: start, EndTimeTick: start + uint64(width), TotalSize: 100,
+					StartTimeTick: start, EndTimeTick: start + uint64(width), TotalSize: 100, TotalRows: 10,
 				},
 			})
 		}
@@ -368,11 +367,11 @@ func TestTransformStatsSearchBoundaries(t *testing.T) {
 		want           TransformStats
 	}{
 		{0, 31, TransformStats{}},
-		{31, 96, TransformStats{100, 100, 32, 96}},
-		{32, 95, TransformStats{0, 100, 33, 95}},
+		{31, 96, TransformStats{100, 100, 10, 10, 32, 96}},
+		{32, 95, TransformStats{0, 100, 0, 10, 33, 95}},
 		{96, 159, TransformStats{}},
-		{95, 288, TransformStats{100, 300, 96, 288}},
-		{16351, math.MaxUint64, TransformStats{0, 100, 16352, 16352}},
+		{95, 288, TransformStats{100, 300, 10, 30, 96, 288}},
+		{16351, math.MaxUint64, TransformStats{0, 100, 0, 10, 16352, 16352}},
 		{16352, math.MaxUint64, TransformStats{}},
 		{16384, math.MaxUint64, TransformStats{}},
 		{96, 96, TransformStats{}},
@@ -433,6 +432,129 @@ func BenchmarkTransformStatsConcurrent(b *testing.B) {
 			writerTime := time.Since(start)
 			wg.Wait()
 			b.ReportMetric(float64(writerTime.Nanoseconds())/float64(b.N), "ns/write")
+		})
+	}
+}
+
+func TestExactStagedRangesAndLiveSealLimit(t *testing.T) {
+	m, _ := newTransformTestManagerWithStore(t)
+	limit := uint64(0)
+	m.cfg.FlushMaxBytes = 1
+	m.cfg.FlushMaxBytesFunc = func() uint64 { return limit }
+	for i := uint64(1); i <= 4; i++ {
+		m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v1", i*100, 10, 1, 2))
+	}
+	require.Empty(t, m.pendingSealed)
+	partial := m.TransformStats("v1", 100, 350)
+	require.EqualValues(t, 4, partial.Rows)
+	require.Equal(t, partial.Rows, partial.UpperRows)
+	require.Equal(t, partial.Bytes, partial.UpperBytes)
+	require.EqualValues(t, 200, partial.FirstTimeTick)
+	require.EqualValues(t, 300, partial.LastTimeTick)
+	limit = 1
+	m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v2", 500, 10, 1))
+	require.Empty(t, m.pendingTransformPrefix)
+	require.Len(t, m.pendingSealed, 1)
+	require.Equal(t, partial, m.TransformStats("v1", 100, 350))
+	require.Empty(t, m.TransformStats("v1", 0, 0))
+	var evaluated []string
+	m.cfg.EvaluateMaterialization = func(vc string, _ time.Time) {
+		require.Positive(t, m.TransformStats(vc, 0, 500).Rows)
+		evaluated = append(evaluated, vc)
+	}
+	m.ReportMaterialized("v2", 500)
+	m.requestMaterializationBacklog(t.Context(), time.Now(), 0)
+	require.Equal(t, []string{"v1"}, evaluated)
+	require.NoError(t, m.writeChunk(t.Context(), m.pendingSealed[0]))
+	require.Empty(t, m.pendingSealed)
+	durable := m.TransformStats("v1", 100, 350)
+	require.Zero(t, durable.Rows)
+	require.EqualValues(t, 8, durable.UpperRows)
+}
+
+func TestDurableAgeProbeSurvivesBlockedL1(t *testing.T) {
+	m, _ := newTransformTestManagerWithStore(t)
+	for i := uint64(1); i <= 4; i++ {
+		m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v1", i*100, 10, 1))
+	}
+	require.NoError(t, persistSummary(t.Context(), m))
+	m.ReportMaterialized("v1", 100)
+	var reads func(*Manager, context.Context, string, uint64, uint64, ReadLimits) (TransformBatch, error)
+	patch := mockey.Mock((*Manager).ReadTransform).Origin(&reads).To(func(manager *Manager, ctx context.Context, vc string, after, through uint64, limits ReadLimits) (TransformBatch, error) {
+		require.Equal(t, ReadLimits{MaxRows: 1, MaxBytes: 1}, limits)
+		return reads(manager, ctx, vc, after, through, limits)
+	}).Build()
+	defer patch.UnPatch()
+	requests := 0
+	m.cfg.RequestMaterialization = func(vc string, through uint64) { requests++; require.EqualValues(t, 400, through) }
+	for range 10 {
+		m.requestMaterializationBacklog(t.Context(), time.Now(), 24*time.Hour)
+	}
+	require.Equal(t, 10, requests)
+	require.Equal(t, 1, patch.Times())
+	m.ReportMaterialized("v1", 200)
+	require.Empty(t, m.backlogProbes)
+	m.requestMaterializationBacklog(t.Context(), time.Now(), 24*time.Hour)
+	require.Equal(t, 2, patch.Times())
+	m.AdvanceGCTimeTick("v1", 300)
+	require.Empty(t, m.backlogProbes)
+	m.requestMaterializationBacklog(t.Context(), time.Now(), 24*time.Hour)
+	require.Equal(t, 3, patch.Times())
+	m.AdvanceGCTimeTick("v1", DroppedVChannelTimeTick)
+	require.Empty(t, m.backlogProbes)
+}
+
+func TestTransformProbeInvalidationDuringRead(t *testing.T) {
+	for _, progress := range []string{"materialized", "persisted", "drop"} {
+		t.Run("backlog/"+progress, func(t *testing.T) {
+			ctx := t.Context()
+			m, _ := newTransformTestManagerWithStore(t)
+			m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 100, 10, 1))
+			m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 200, 10, 2))
+			require.NoError(t, persistSummary(ctx, m))
+			// The snapshot remains readable across GC. Pause after decoding, before
+			// oldestDelete can cache the result of this partial-section read.
+			decoded, resume := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			var decode func([]byte, uint64, *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.VChannelSummaryTransformRecord, error)
+			patch := mockey.Mock(unmarshalTransformSection).Origin(&decode).To(func(data []byte, end uint64, index *streamingpb.VChannelSummaryChunkIndex) ([]*streamingpb.VChannelSummaryTransformRecord, error) {
+				records, err := decode(data, end, index)
+				close(decoded)
+				<-resume
+				return records, err
+			}).Build()
+			defer patch.UnPatch()
+			done := make(chan struct{})
+			var first uint64
+			go func() {
+				defer close(done)
+				c := &backlogCandidate{after: 0, stats: m.TransformStats("v1", 0, 100)}
+				first = m.oldestDelete(ctx, "v1", c)
+			}()
+			defer func() { unblock(); <-done }()
+			select {
+			case <-decoded:
+			case <-done:
+				t.Fatalf("probe returned before decoding")
+			}
+			switch progress {
+			case "materialized":
+				m.ReportMaterialized("v1", 200)
+			case "persisted":
+				m.AdvanceGCTimeTick("v1", 200)
+			case "drop":
+				m.cfg.MaxRetentionBytes = 0
+				m.AdvanceGCTimeTick("v1", 200)
+				m.SetDataViewRetention("v1", DroppedVChannelTimeTick)
+				require.NoError(t, m.GCOnce(ctx))
+				require.NoError(t, m.manifestTask.Execute(ctx))
+				require.True(t, m.CanCleanupVChannel("v1", 200))
+				m.AdvanceGCTimeTick("v1", DroppedVChannelTimeTick)
+			}
+			unblock()
+			<-done
+			require.EqualValues(t, 100, first)
+			require.NotContains(t, m.backlogProbes, "v1")
 		})
 	}
 }
