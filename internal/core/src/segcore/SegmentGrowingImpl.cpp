@@ -1124,7 +1124,10 @@ SegmentGrowingImpl::CompleteGrowingRawRange(int64_t row_begin,
 }
 
 int64_t
-ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows) {
+ResolveStagedVectorFeedBatchRows(
+    const Schema& schema,
+    int64_t min_batch_rows,
+    const std::function<bool(FieldId)>& include_field) {
     AssertInfo(min_batch_rows > 0,
                "growing index feed batch size must be positive");
     constexpr int64_t kStagedVectorFeedTargetBytes = 8LL << 20;
@@ -1132,7 +1135,10 @@ ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows) {
 
     bool has_vector = false;
     int64_t staged_rows = kStagedVectorFeedMaxRows;
-    for (const auto& [_, field_meta] : schema.get_fields()) {
+    for (const auto& [field_id, field_meta] : schema.get_fields()) {
+        if (include_field && !include_field(field_id)) {
+            continue;
+        }
         int64_t element_bytes = 0;
         switch (field_meta.get_data_type()) {
             case DataType::VECTOR_FLOAT:
@@ -1146,23 +1152,25 @@ ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows) {
                 break;
             case DataType::VECTOR_SPARSE_U32_F32:
                 // Sparse payload bytes depend on NNZ, not dimension. Keep
-                // the existing feed size for schemas containing sparse
-                // vectors until a payload-aware byte budget is available.
+                // the existing feed size when an active sparse growing vector
+                // owner is present until a payload-aware byte budget exists.
                 return min_batch_rows;
             default:
                 continue;
         }
         has_vector = true;
         const auto dim = std::max<int64_t>(field_meta.get_dim(), 1);
-        const auto row_bytes = dim * element_bytes;
-        const auto field_rows =
-            std::max<int64_t>(1, kStagedVectorFeedTargetBytes / row_bytes);
+        const auto field_rows = std::max<int64_t>(
+            1, (kStagedVectorFeedTargetBytes / element_bytes) / dim);
         staged_rows = std::min<int64_t>(staged_rows, field_rows);
     }
-    if (!has_vector) {
+    if (!has_vector || staged_rows <= min_batch_rows) {
         return min_batch_rows;
     }
-    return std::max<int64_t>(min_batch_rows, staged_rows);
+    // Round down to an exact multiple of min_batch_rows so non-vector owners
+    // slicing internally by batch_rows inside FeedGrowingIndexRange do not
+    // emit short remainder appends/commits at intermediate outer boundaries.
+    return (staged_rows / min_batch_rows) * min_batch_rows;
 }
 
 void
@@ -1182,7 +1190,10 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
     const auto staged_vector_batch_rows =
         pending_vector_inputs_.empty()
             ? batch_rows
-            : ResolveStagedVectorFeedBatchRows(*schema, batch_rows);
+            : ResolveStagedVectorFeedBatchRows(
+                  *schema, batch_rows, [this](FieldId field_id) {
+                      return growing_indexes_.Has(field_id);
+                  });
 
     auto flush_required_generation = [&]() {
         if (growing_index_required_flush_end_.has_value() &&
@@ -1618,10 +1629,8 @@ SegmentGrowingImpl::FeedGrowingIndexRange(const FieldMeta& field_meta,
     const auto configured_batch_rows = segcore_config_.get_chunk_rows();
     AssertInfo(configured_batch_rows > 0,
                "growing index feed batch size must be positive");
-    const auto batch_rows = data_type == DataType::TEXT
-                                ? std::min<int64_t>(configured_batch_rows,
-                                                    kTextLobIndexBuildBatchSize)
-                                : configured_batch_rows;
+    const auto batch_rows =
+        std::min<int64_t>(configured_batch_rows, kTextLobIndexBuildBatchSize);
 
     auto append = [&](int64_t offset, const index::TextBatch& batch) {
         if (staged != nullptr) {

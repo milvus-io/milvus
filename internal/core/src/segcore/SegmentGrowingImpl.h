@@ -1099,11 +1099,17 @@ class SegmentGrowingImpl : public SegmentGrowing {
 // SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady when a contiguous
 // staged vector input covers the feed cursor. Decouples growing vector Append
 // batching from storage chunkRows (default 128). Dense slices target 8 MiB
-// per vector field and cap the expansion at 4096 logical rows, preserving
-// min_batch_rows as a floor. The byte target is not a total memory bound. Schemas
-// containing sparse vectors keep min_batch_rows because NNZ varies per row.
+// per included vector field, cap expansion at 4096 logical rows, and round any
+// expanded window (> min_batch_rows) down to a multiple of min_batch_rows so
+// inner non-vector feeds do not emit short remainder appends. The byte target
+// is not a total memory bound. If an included field is sparse, keep
+// min_batch_rows because NNZ varies per row. When include_field is empty, all
+// schema fields are considered.
 int64_t
-ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows);
+ResolveStagedVectorFeedBatchRows(
+    const Schema& schema,
+    int64_t min_batch_rows,
+    const std::function<bool(FieldId)>& include_field = {});
 
 inline SegmentGrowingPtr
 CreateGrowingSegment(
