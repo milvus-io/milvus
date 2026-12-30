@@ -986,6 +986,9 @@ func validateMultiAnalyzerAdmission(collSchema *schemapb.CollectionSchema, field
 	if typeutil.IsTextMatchEnabled(field) {
 		return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", field.GetName())
 	}
+	if typeutil.IsMinHashFunctionInputField(collSchema, field) {
+		return merr.WrapErrParameterInvalidMsg("MinHash input field %s cannot use %s", field.GetName(), common.MultiAnalyzerParamKey)
+	}
 	return nil
 }
 

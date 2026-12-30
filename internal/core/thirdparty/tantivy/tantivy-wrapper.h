@@ -746,7 +746,7 @@ struct TantivyIndexWrapper {
                 }
             }
 
-            if constexpr (std::is_same_v<T, std::string>) {
+            if constexpr (std::is_same_v<T, std::string_view>) {
                 std::vector<const char*> views(len);
                 std::vector<size_t> lengths(len);
                 for (uintptr_t i = 0; i < len; i++) {
