@@ -309,7 +309,7 @@ func validateTransformIndex(index *streamingpb.VChannelSummaryChunkIndex) error 
 		return nil
 	}
 	if transform.GetRef() == nil || transform.GetRef().GetRecordCount() == 0 ||
-		transform.GetTotalSize() == 0 || transform.GetTotalRows() == 0 ||
+		transform.GetTotalSize() == 0 ||
 		transform.GetStartTimeTick() < index.GetStartTimetick() || transform.GetEndTimeTick() > index.GetEndTimetick() ||
 		transform.GetStartTimeTick() > transform.GetEndTimeTick() {
 		return storeCorruptedf("invalid transform index for %s", index.GetVchannel())

@@ -28,7 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -161,7 +164,6 @@ func TestValidateTransformStatistics(t *testing.T) {
 	for _, damage := range []func(*streamingpb.VChannelSummaryChunkIndex){
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.Ref = nil },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.TotalSize = 0 },
-		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.TotalRows = 0 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.StartTimeTick = 201 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.EndTimeTick = 0 },
 		func(i *streamingpb.VChannelSummaryChunkIndex) { i.Transform.EndTimeTick = 201 },
@@ -170,6 +172,30 @@ func TestValidateTransformStatistics(t *testing.T) {
 		damage(index)
 		require.ErrorIs(t, validateTransformIndex(index), ErrStoreCorrupted)
 	}
+}
+
+func TestZeroPrimaryKeyDeletePersistsAndRestores(t *testing.T) {
+	ctx := t.Context()
+	m, store := newTransformTestManagerWithStore(t)
+	zeroPKDelete := message.NewDeleteMessageBuilderV1().
+		WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).
+		WithBody(&msgpb.DeleteRequest{PartitionID: 10, NumRows: 0}).
+		MustBuildMutable().
+		WithTimeTick(100).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(100))
+	m.ObserveMessage(ctx, zeroPKDelete)
+	require.NoError(t, persistSummary(ctx, m))
+	idx := m.Manifest().GetChunks()[0].GetVchannels()[0]
+	require.Positive(t, idx.GetTransform().GetTotalSize())
+	require.Zero(t, idx.GetTransform().GetTotalRows())
+	require.NoError(t, validateTransformIndex(idx))
+
+	recovered := newTestManager(t, nextTermStore(store), 0)
+	require.NoError(t, recovered.Restore(ctx))
+	stats := recovered.TransformStats("v1", 0, 100)
+	require.Equal(t, idx.GetTransform().GetTotalSize(), stats.Bytes)
+	require.Zero(t, stats.Rows)
 }
 
 func TestRestoredLifecycleStillPinsUnfinishedMaterialization(t *testing.T) {
