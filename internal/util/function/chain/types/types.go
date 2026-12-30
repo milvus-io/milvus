@@ -31,6 +31,7 @@ import (
 	boostnative "github.com/milvus-io/milvus/internal/util/function/boost/native"
 	"github.com/milvus-io/milvus/internal/util/function/grep/native"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -113,6 +114,41 @@ func (ctx *FuncContext) Stage() string {
 // Interfaces
 // =============================================================================
 
+// ExprInput represents one positional input to a FunctionExpr:
+// either a columnar Arrow Chunked array or a constant scalar literal.
+type ExprInput struct {
+	column *arrow.Chunked
+	scalar *schemapb.FunctionParamValue
+}
+
+func ColumnInput(col *arrow.Chunked) ExprInput               { return ExprInput{column: col} }
+func ScalarInput(val *schemapb.FunctionParamValue) ExprInput { return ExprInput{scalar: val} }
+func ColumnInputs(cols ...*arrow.Chunked) []ExprInput {
+	inputs := make([]ExprInput, len(cols))
+	for i, col := range cols {
+		inputs[i] = ExprInput{column: col}
+	}
+	return inputs
+}
+func (in ExprInput) Column() *arrow.Chunked               { return in.column }
+func (in ExprInput) Scalar() *schemapb.FunctionParamValue { return in.scalar }
+func (in ExprInput) IsScalar() bool                       { return in.scalar != nil }
+
+// RequireColumns extracts columnar Arrow inputs for functions that do not accept scalar literals.
+func RequireColumns(fnName string, inputs []ExprInput) ([]*arrow.Chunked, error) {
+	cols := make([]*arrow.Chunked, len(inputs))
+	for i, in := range inputs {
+		if in.IsScalar() {
+			return nil, merr.WrapErrParameterInvalidMsg("%s: scalar input at arg[%d] is not supported", fnName, i)
+		}
+		if in.column == nil {
+			return nil, merr.WrapErrServiceInternalMsg("%s: input column %d is nil", fnName, i)
+		}
+		cols[i] = in.column
+	}
+	return cols, nil
+}
+
 // FunctionExpr is a function expression interface that processes columns.
 // Functions are stateless and only focus on computation logic.
 // Column mapping is handled by the Operator layer (MapOp).
@@ -128,10 +164,11 @@ type FunctionExpr interface {
 	// results for type information.
 	OutputDataTypes() []arrow.DataType
 
-	// Execute executes the function on input columns and returns output columns.
-	// inputs: ChunkedArrays passed from the Operator
+	// Execute executes the function on positional inputs (columns or constant scalars)
+	// and returns output columns.
+	// inputs: ExprInputs passed from the Operator
 	// returns: ChunkedArrays, one for each OutputDataTypes() (or dynamically determined)
-	Execute(ctx *FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error)
+	Execute(ctx *FuncContext, inputs []ExprInput) ([]*arrow.Chunked, error)
 
 	// IsRunnable checks if the function can run in the given stage.
 	IsRunnable(stage string) bool
@@ -198,8 +235,8 @@ type FunctionFactory func(ctx FunctionBuildContext, cfg FunctionConfig) (Functio
 // The returned data must be immutable and must not contain segment execution state.
 type FunctionPreparer func(FunctionBuildContext, FunctionConfig) (any, error)
 
-// FunctionInternalInputs optionally declares built-in columns to bind when a Map
-// is constructed. These are runtime system columns, not public expression args.
+// FunctionInternalInputs optionally declares built-in columns to bind when constructing
+// a Map or Filter. These runtime columns follow the public expression arguments.
 type FunctionInternalInputs interface {
 	InternalInputs() []string
 }

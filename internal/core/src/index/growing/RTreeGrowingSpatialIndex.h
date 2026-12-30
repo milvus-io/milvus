@@ -41,7 +41,7 @@ class RTreeGrowingSpatialIndex final
     ~RTreeGrowingSpatialIndex() override = default;
 
     void
-    CommitIfNeeded() override;
+    CommitIfNeeded(int64_t required_row_end = 0) override;
 
     void
     Flush() override;

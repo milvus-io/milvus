@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-func newBroadcastAckMessageWith(t *testing.T, builder interface {
+func newBroadcastAckMessageWith(t testing.TB, builder interface {
 	MustBuildBroadcast() message.BroadcastMutableMessage
 }, broadcastID, timeTick uint64, resourceKeys ...message.ResourceKey,
 ) message.ImmutableMessage {
@@ -43,7 +44,7 @@ func newBroadcastAckMessageWith(t *testing.T, builder interface {
 		IntoImmutableMessage(walimplstest.NewTestMessageID(10))
 }
 
-func ackLaneMessage(t *testing.T, channel string, tick uint64, opts ...message.OptBuildBroadcast) message.ImmutableMessage {
+func ackLaneMessage(t testing.TB, channel string, tick uint64, opts ...message.OptBuildBroadcast) message.ImmutableMessage {
 	return newBroadcastAckMessageWith(t, message.NewCreateCollectionMessageBuilderV1().WithBroadcast([]string{channel}, opts...).WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).WithBody(&msgpb.CreateCollectionRequest{}), tick, tick)
 }
 
@@ -196,20 +197,36 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 }
 
 func TestBroadcastAckShardConflict(t *testing.T) {
-	first := &broadcastAckTask{vchannel: "v1"}
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, &broadcastAckTask{vchannel: "v1"}))
-	require.False(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, &broadcastAckTask{vchannel: "v2"}))
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, &broadcastAckTask{vchannel: "p", pchannelWide: true}))
-	require.False(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, &broadcastAckTask{vchannel: funcutil.GetControlChannel("p")}))
-	control := &broadcastAckTask{vchannel: funcutil.GetControlChannel("p")}
-	flushAllControl := &broadcastAckTask{vchannel: control.vchannel, pchannelWide: true}
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{control}, flushAllControl))
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{flushAllControl}, control))
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, flushAllControl))
-	require.True(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{flushAllControl}, first))
-
-	first.completed = true
-	require.False(t, hasEarlierBroadcastAckConflict([]*broadcastAckTask{first}, &broadcastAckTask{vchannel: "v1"}))
+	synctest.Test(t, func(t *testing.T) {
+		m := newBroadcastAckModule(moduleapi.Runtime{})
+		defer m.Close()
+		events := make(chan uint64, 8)
+		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+			events <- msg.TimeTick()
+			return nil
+		}
+		control := funcutil.GetControlChannel("p")
+		first := message.NewOwnedImmutableMessage(ackLaneMessage(t, "v1", 1), nil)
+		hold := first.Clone()
+		m.Accept(first, nil)
+		for i, ch := range []string{"v1", "v2", control} {
+			m.Accept(message.NewOwnedImmutableMessage(ackLaneMessage(t, ch, uint64(i+2)), nil), nil)
+		}
+		flush := newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
+			WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+			WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: control}), 5, 5)
+		m.Accept(message.NewOwnedImmutableMessage(flush, nil), nil)
+		m.Accept(message.NewOwnedImmutableMessage(ackLaneMessage(t, control, 6), nil), nil)
+		synctest.Wait()
+		require.Len(t, events, 2)
+		require.ElementsMatch(t, []uint64{3, 4}, []uint64{<-events, <-events})
+		hold.Release()
+		synctest.Wait()
+		require.Len(t, events, 4)
+		require.Equal(t, []uint64{1, 2, 5, 6}, []uint64{<-events, <-events, <-events, <-events})
+		require.Empty(t, m.lanes)
+		require.Nil(t, m.allList.front)
+	})
 }
 
 func TestBroadcastAckLegacyImport(t *testing.T) {
@@ -555,8 +572,10 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 					require.Equal(t, []uint64{10, 20, 150}, []uint64{<-events, <-events, <-events})
 					require.False(t, fence.Allows("p_1v0", 60))
 					// The replayed FlushAll gates all ordinary lanes even after
-					// the promotion has been compacted.
-					require.Len(t, m.ackTasks, 5)
+					// the promotion has been unlinked.
+					require.Nil(t, m.forcePromoteList.front)
+					require.EqualValues(t, 30, m.pchannelWideList.front.msg.TimeTick())
+					require.EqualValues(t, 40, m.allList.back.msg.TimeTick())
 					m.Accept(tracker.Track(ackLaneMessage(t, "p_3v0", 60)), nil)
 					m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 70)), nil)
 					synctest.Wait()
@@ -572,10 +591,16 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 					require.EqualValues(t, 70, tracker.CompletedPoint().TimeTick)
 					return
 				case "poison_before_exclusive":
-					require.False(t, m.ackTasks[0].exclusive.Load())
+					firstTask := m.allList.front
+					require.False(t, firstTask.exclusive.Load())
 					require.Empty(t, events)
 					retained.Release()
 					synctest.Wait()
+					require.Same(t, firstTask, m.allList.front)
+					require.Same(t, firstTask, m.replicatedList.front)
+					require.Same(t, firstTask, m.lanes["p_1v0"].front)
+					require.True(t, firstTask.poisoned)
+					require.Nil(t, firstTask.msg)
 				case "poison":
 					require.Empty(t, events)
 				case "close", "drain":
@@ -624,7 +649,7 @@ func TestForcePromoteSerializesConsecutivePromotions(t *testing.T) {
 		m.Accept(tracker.Track(message.NewImmutableMesasge(old.MessageID(), wire.Payload, wire.Properties)), nil)
 		synctest.Wait()
 		require.Empty(t, events)
-		require.False(t, m.ackTasks[2].isForcePromote)
+		require.False(t, m.allList.back.isForcePromote)
 		retained.Release()
 		synctest.Wait()
 		require.Len(t, events, 3)
@@ -689,7 +714,9 @@ func TestForcePromoteObservationRetainsInFlightOwners(t *testing.T) {
 				require.Equal(t, []uint64{10, 20}, []uint64{batch[0].TimeTick(), batch[1].TimeTick()})
 				close(allowAck)
 				synctest.Wait()
-				require.Len(t, m.ackTasks, 1)
+				require.Same(t, m.forcePromoteList.front, m.allList.front)
+				require.Same(t, m.allList.front, m.allList.back)
+				require.Nil(t, m.replicatedList.front)
 				require.Empty(t, finalized, "both copies must remain pinned during Observe")
 				if outcome == "cancel" {
 					m.Close()
@@ -866,8 +893,217 @@ func TestForcePromoteRechecksPredecessorsPoisonedBeforeConsumingAck(t *testing.T
 				synctest.Wait()
 
 				require.Equal(t, 1, ackCalls, "promotion must not retry consuming ACK after predecessor is poisoned")
-				require.False(t, m.ackTasks[len(m.ackTasks)-1].completed)
+				require.False(t, m.allList.back.completed)
 			})
 		})
+	}
+}
+
+func TestBroadcastAckPromotionGateScope(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wide=%t", wide), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newBroadcastAckModule(moduleapi.Runtime{})
+				defer m.Close()
+				m.setStaging(true)
+				events := make(chan uint64, 4)
+				resume := make(chan struct{})
+				m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+					events <- msg.TimeTick()
+					if msg.TimeTick() == 2 {
+						select {
+						case <-resume:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				}
+				control := funcutil.GetControlChannel("p")
+				first := message.NewOwnedImmutableMessage(ackLaneMessage(t, control, 1), nil)
+				hold := first.Clone()
+				m.Accept(first, nil)
+				promotion := promotionAckMessage(t, 2)
+				if !wide {
+					promotion = newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
+						WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
+						WithBody(&message.AlterReplicateConfigMessageBody{}).
+						WithBroadcast([]string{control}), 2, 2)
+				}
+				m.Accept(message.NewOwnedImmutableMessage(promotion, nil), nil)
+				m.Accept(message.NewOwnedImmutableMessage(ackLaneMessage(t, control, 3), nil), nil)
+				m.Accept(message.NewOwnedImmutableMessage(ackLaneMessage(t, "p_1v0", 4), nil), nil)
+				m.setStaging(false)
+				synctest.Wait()
+				if wide {
+					require.Len(t, events, 1)
+					require.EqualValues(t, 2, <-events)
+					require.Same(t, m.forcePromoteList.front, m.pchannelWideList.front)
+				} else {
+					require.Len(t, events, 2)
+					require.ElementsMatch(t, []uint64{2, 4}, []uint64{<-events, <-events})
+					require.Nil(t, m.pchannelWideList.front)
+				}
+				close(resume)
+				synctest.Wait()
+				require.Nil(t, m.forcePromoteList.front)
+				if wide {
+					require.Len(t, events, 1)
+					require.EqualValues(t, 4, <-events)
+				}
+				require.Empty(t, events, "removing the promotion must preserve its lane predecessor")
+				hold.Release()
+				synctest.Wait()
+				require.Len(t, events, 2)
+				require.Equal(t, []uint64{1, 3}, []uint64{<-events, <-events})
+				require.Empty(t, m.lanes)
+				require.Nil(t, m.allList.front)
+			})
+		})
+	}
+}
+
+func TestBroadcastAckPromotionUnblocksFlushAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const lanes = 16
+		m := newBroadcastAckModule(moduleapi.Runtime{})
+		defer m.Close()
+		m.setStaging(true)
+		events := make(chan uint64, lanes+2)
+		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+			events <- msg.TimeTick()
+			return nil
+		}
+		m.observe = func(context.Context, ...message.ImmutableMessage) error {
+			t.Error("promotion must not observe replicated copies behind it")
+			return nil
+		}
+		control := funcutil.GetControlChannel("p")
+		promotion := newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
+			WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
+			WithBody(&message.AlterReplicateConfigMessageBody{}).
+			WithBroadcast([]string{control}), 1, 1)
+		first := message.NewOwnedImmutableMessage(promotion, nil)
+		hold := first.Clone()
+		m.Accept(first, nil)
+		flush := newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
+			WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+			WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: control}), 2, 2)
+		m.Accept(message.NewOwnedImmutableMessage(flush, nil), nil)
+		for i := range lanes {
+			copyMsg := replicatedPartitionCopy(int64(i+3), fmt.Sprintf("p_%dv0", i+1), "")
+			m.Accept(message.NewOwnedImmutableMessage(copyMsg, nil), nil)
+		}
+		m.setStaging(false)
+		synctest.Wait()
+		require.Empty(t, events)
+		hold.Release()
+		synctest.Wait()
+		require.Len(t, events, lanes+2)
+		require.EqualValues(t, 1, <-events)
+		require.EqualValues(t, 2, <-events)
+		require.Empty(t, m.lanes)
+		require.Nil(t, m.allList.front)
+		require.Nil(t, m.replicatedList.back)
+	})
+}
+
+func TestBroadcastAckCChannelBacklog(t *testing.T) {
+	const count = 100_001
+	m := newBroadcastAckModule(moduleapi.Runtime{})
+	defer m.Close()
+	m.setStaging(true)
+	var calls, released atomic.Int64
+	done := make(chan struct{})
+	m.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+		calls.Add(1)
+		return nil
+	}
+	msg := ackLaneMessage(t, funcutil.GetControlChannel("p"), 1)
+	for range count {
+		m.Accept(message.NewOwnedImmutableMessage(msg, func() {
+			if released.Add(1) == count {
+				close(done)
+			}
+		}), nil)
+	}
+	require.EqualValues(t, count, m.allList.back.seq)
+	require.Zero(t, calls.Load())
+	m.setStaging(false)
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatalf("only %d/%d owners released", released.Load(), count)
+	}
+	m.Close()
+	require.EqualValues(t, count, calls.Load())
+	require.EqualValues(t, count, released.Load())
+	require.Nil(t, m.allList.front)
+	require.Nil(t, m.allList.back)
+	require.Empty(t, m.lanes)
+	require.Empty(t, m.readyLanes)
+}
+
+// One benchmark operation drains an entire staged backlog. Reuse one immutable
+// payload per lane, with independent owners. Time dispatch through the last
+// owner release, excluding construction, Accept and shutdown.
+func BenchmarkBroadcastAck(b *testing.B) {
+	for _, size := range []int{10_000, 100_000} {
+		b.Run(fmt.Sprintf("CChannel/backlog=%d", size), func(b *testing.B) {
+			benchmarkBroadcastAck(b, 1, size, 0)
+		})
+	}
+	for _, lanes := range []int{1, 16, 64} {
+		for _, delay := range []int{200, 500, 1000, 2000} {
+			if lanes > 1 && delay != 500 && delay != 1000 {
+				continue
+			}
+			b.Run(fmt.Sprintf("lanes=%d/rtt=%dus", lanes, delay), func(b *testing.B) {
+				benchmarkBroadcastAck(b, lanes, 256*lanes, time.Duration(delay)*time.Microsecond)
+			})
+		}
+	}
+}
+
+func benchmarkBroadcastAck(b *testing.B, lanes, size int, rtt time.Duration) {
+	msgs := make([]message.ImmutableMessage, lanes)
+	for i := range msgs {
+		ch := funcutil.GetControlChannel("p")
+		if lanes > 1 {
+			ch = fmt.Sprintf("p_%dv0", i+1)
+		}
+		msgs[i] = ackLaneMessage(b, ch, uint64(i+1))
+	}
+	var sleepNanos atomic.Int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.StopTimer()
+	for range b.N {
+		m := newBroadcastAckModule(moduleapi.Runtime{})
+		m.setStaging(true)
+		m.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+			if rtt > 0 {
+				start := time.Now()
+				time.Sleep(rtt)
+				sleepNanos.Add(time.Since(start).Nanoseconds())
+			}
+			return nil
+		}
+		var released sync.WaitGroup
+		released.Add(size)
+		for i := range size {
+			m.Accept(message.NewOwnedImmutableMessage(msgs[i%lanes], released.Done), nil)
+		}
+		b.StartTimer()
+		m.setStaging(false)
+		released.Wait()
+		b.StopTimer()
+		m.Close()
+	}
+	n := float64(b.N) * float64(size)
+	b.ReportMetric(n/b.Elapsed().Seconds(), "acks/s")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/n, "ns/ack")
+	if rtt > 0 {
+		b.ReportMetric(float64(sleepNanos.Load())/n, "ns/sleep")
 	}
 }

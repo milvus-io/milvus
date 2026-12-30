@@ -359,7 +359,8 @@ class SegcoreConfig {
     }
 
     // How long a growing text index may keep inserted rows uncommitted (and
-    // so invisible to text match) before an insert or query commits them.
+    // so invisible to text match) before an insert or query commits them. A
+    // query that must see such rows commits them at once.
     // Read when a growing segment creates the index.
     void
     set_growing_text_commit_interval_ms(int64_t interval_ms) {

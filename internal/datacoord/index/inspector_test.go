@@ -48,11 +48,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func newInspectorScheduler(t *testing.T) *task.MockGlobalScheduler {
+	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().GetPendingTaskCount(taskcommon.Index).Return(0).Maybe()
+	return scheduler
+}
+
+// Inspect both queues atomically without waking a running inspector.
+func (i *IndexInspector) popIndexSegments(withPending bool) []UniqueID {
+	i.pendingIndexMu.Lock()
+	defer i.pendingIndexMu.Unlock()
+	var ids []UniqueID
+	for len(i.ready.next) > 0 {
+		ids = append(ids, i.ready.pop())
+	}
+	if withPending {
+		ids = append(ids, i.pendingIndexSegs.Collect()...)
+		i.pendingIndexSegs = typeutil.NewUniqueSet()
+	}
+	return ids
+}
+
 func TestIndexInspector_inspect(t *testing.T) {
 	t.Run("normal test", func(t *testing.T) {
 		ctx := context.Background()
 		notifyChan := make(chan int64, 1)
-		scheduler := task.NewMockGlobalScheduler(t)
+		scheduler := newInspectorScheduler(t)
 		alloc := allocator.NewMockAllocator(t)
 		handler := meta.NewNMockHandler(t)
 		storage := mocks.NewChunkManager(t)
@@ -289,7 +310,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 			Binlogs:      []*datapb.FieldBinlog{{FieldID: fieldID}},
 		}}
 	}
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	catalog := mocks2.NewGenericCatalog(t)
@@ -387,7 +408,7 @@ func TestIndexInspector_ProcessIndexSegmentsRequeuesStillUnindexedSegment(t *tes
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, collID).
 		Return(nil, errors.New("mock rootcoord unreachable")).Once()
-	inspector := NewIndexInspector(ctx, nil, m, im, nil, nil, handler, nil, nil)
+	inspector := NewIndexInspector(ctx, nil, m, im, newInspectorScheduler(t), nil, handler, nil, nil)
 	inspector.notifyIndexSegments(segID)
 
 	inspector.processIndexSegments(ctx, false)
@@ -407,7 +428,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 		buildID = UniqueID(51)
 	)
 
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -601,7 +622,7 @@ func TestIndexInspector_StartRequeuesUnindexedSegments(t *testing.T) {
 	// Should a round run anyway, it defers the build instead of creating one.
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(nil, errors.New("mock schema unavailable")).Maybe()
-	inspector := NewIndexInspector(context.Background(), make(chan int64, 1), m, im, task.NewMockGlobalScheduler(t), nil, handler, nil, nil)
+	inspector := NewIndexInspector(context.Background(), make(chan int64, 1), m, im, newInspectorScheduler(t), nil, handler, nil, nil)
 	inspector.Start()
 	defer inspector.Stop()
 
@@ -640,7 +661,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 			defer pt.Reset(buildParallelKey)
 
 			ctx := context.Background()
-			scheduler := task.NewMockGlobalScheduler(t)
+			scheduler := newInspectorScheduler(t)
 			alloc := allocator.NewMockAllocator(t)
 			handler := meta.NewNMockHandler(t)
 			storage := mocks.NewChunkManager(t)
@@ -697,7 +718,9 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 				queued.Enqueue(scheduled)
 			}).Return()
 
-			assert.NoError(t, inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5))
+			admitted, err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+			assert.NoError(t, err)
+			assert.True(t, admitted)
 			assert.Equal(t, 1, queued.GetPendingTaskCount(taskcommon.Index))
 		})
 	}
@@ -826,7 +849,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -928,7 +951,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -980,7 +1003,8 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 	scheduler.EXPECT().Enqueue(mock.Anything).Return()
 
-	err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+	admitted, err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+	assert.True(t, admitted)
 	assert.NoError(t, err)
 
 	segIndexes := im.GetSegmentIndexTasks(segment.CollectionID, segment.ID)
@@ -998,7 +1022,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -1450,7 +1474,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -1534,7 +1558,8 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 		enqueuedSlot = t.GetTaskSlot()
 	}).Return()
 
-	err := inspector.createIndexForSegment(ctx, m.GetCollection(collID), segment, indexID)
+	admitted, err := inspector.createIndexForSegment(ctx, m.GetCollection(collID), segment, indexID)
+	assert.True(t, admitted)
 	assert.NoError(t, err)
 
 	// A 128 dim nullable float vector over 3000 rows is bounded by its width
@@ -1549,7 +1574,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 func TestIndexInspectorPKLookupWithoutUserIndex(t *testing.T) {
 	ctx := context.Background()
 	const collID, segID, fieldID, buildID = int64(11), int64(31), int64(101), int64(51)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)

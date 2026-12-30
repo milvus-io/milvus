@@ -123,6 +123,7 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 		allocator.NewLocalAllocator(1000, 1<<20),
 		1024, 0, 0, nil, cfg, nil, nil, "", nil)
 	require.NoError(t, err)
+	w.collectFieldLogicalSizes = true
 
 	value := &Value{
 		PK:        NewVarCharPrimaryKey("0"),
@@ -181,6 +182,7 @@ func TestPackedManifestRecordWriter_FailedCloseFieldLogicalSizes(t *testing.T) {
 			w, err := newPackedManifestRecordWriter(1, 2, 3, schema, nil, allocator.NewLocalAllocator(1, 1<<20),
 				1024, 0, 0, nil, cfg, nil, false, "parquet", nil)
 			require.NoError(t, err)
+			w.collectFieldLogicalSizes = true
 			require.NoError(t, w.Write(rec))
 			requireLogicalSize(t, w.writer.GetFieldLogicalSizes().Fields[102], 8, 0)
 			if stage == "write_stats" {

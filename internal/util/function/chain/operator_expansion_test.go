@@ -151,11 +151,11 @@ func (e *expansionTestExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Int64}
 }
 
-func (e *expansionTestExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *expansionTestExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	e.calls++
-	chunks := make([]arrow.Array, len(inputs[0].Chunks()))
+	chunks := make([]arrow.Array, len(inputs[0].Column().Chunks()))
 	defer releaseArrays(chunks)
-	for i, chunk := range inputs[0].Chunks() {
+	for i, chunk := range inputs[0].Column().Chunks() {
 		values := chunk.(*array.Int64)
 		if e.filter {
 			b := array.NewBooleanBuilder(ctx.Pool())

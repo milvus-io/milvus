@@ -82,13 +82,13 @@ class ProtoParser {
     ExtractFilterOnlyPlan(const std::shared_ptr<plan::PlanNode>& root_node);
 
  private:
-    using BloomBlobOwners =
+    using FilterBlobOwners =
         std::unordered_map<const std::string*,
                            std::shared_ptr<const std::string>>;
 
-    ProtoParser(SchemaPtr schema, BloomBlobOwners bloom_blob_owners)
+    ProtoParser(SchemaPtr schema, FilterBlobOwners filter_blob_owners)
         : schema(std::move(schema)),
-          bloom_blob_owners_(std::move(bloom_blob_owners)) {
+          filter_blob_owners_(std::move(filter_blob_owners)) {
     }
 
     std::unique_ptr<Plan>
@@ -155,6 +155,13 @@ class ProtoParser {
     ParseRoaringFilterExprs(const proto::plan::RoaringFilterExpr& expr_pb);
 
     expr::TypedExprPtr
+    ParseValueSetExprs(const proto::plan::ValueSetExpr& expr_pb);
+
+    // The moved-out owner of a filter blob, or a copy for const-ref plans.
+    std::shared_ptr<const std::string>
+    ShareFilterBlob(const std::string& blob) const;
+
+    expr::TypedExprPtr
     ParseValueExprs(const proto::plan::ValueExpr& expr_pb);
 
     void
@@ -166,12 +173,13 @@ class ProtoParser {
 
  private:
     const SchemaPtr schema;
-    // Owner-bound entry points move each Bloom string out of their uniquely
-    // owned protobuf root. The map ties the original string object's address
+    // Owner-bound entry points move each bloom filter and value set blob out of
+    // their uniquely owned protobuf root (a roaring bitmap is decoded in place
+    // and needs no owner). The map ties the original string object's address
     // to its new shared owner only while the root is being parsed; logical
     // expressions retain the shared strings they consume. Legacy const-ref
     // entry points leave this empty and keep their safe-copy behavior.
-    const BloomBlobOwners bloom_blob_owners_;
+    const FilterBlobOwners filter_blob_owners_;
 };
 
 }  // namespace milvus::query

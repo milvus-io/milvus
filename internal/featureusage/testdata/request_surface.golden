@@ -1043,6 +1043,7 @@ field	milvus.proto.plan.Expr.timestamptz_arith_compare_expr
 field	milvus.proto.plan.Expr.unary_expr
 field	milvus.proto.plan.Expr.unary_range_expr
 field	milvus.proto.plan.Expr.value_expr
+field	milvus.proto.plan.Expr.value_set_expr
 field	milvus.proto.plan.GISFunctionFilterExpr.column_info
 field	milvus.proto.plan.GISFunctionFilterExpr.distance
 field	milvus.proto.plan.GISFunctionFilterExpr.op
@@ -1155,6 +1156,8 @@ field	milvus.proto.plan.UnaryRangeExpr.template_variable_name
 field	milvus.proto.plan.UnaryRangeExpr.value
 field	milvus.proto.plan.ValueExpr.template_variable_name
 field	milvus.proto.plan.ValueExpr.value
+field	milvus.proto.plan.ValueSetExpr.column_info
+field	milvus.proto.plan.ValueSetExpr.value_blob
 field	milvus.proto.plan.VectorANNS.field_id
 field	milvus.proto.plan.VectorANNS.placeholder_tag
 field	milvus.proto.plan.VectorANNS.predicates

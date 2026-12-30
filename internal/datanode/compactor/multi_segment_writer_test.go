@@ -38,7 +38,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -454,50 +453,6 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 			return seg.GetNumOfRows()
 		})
 		s.Equal([]int64{300, 300, 300, 100}, rows)
-	})
-	s.Run("source rows follow the actual output slices", func() {
-		writer := newWriter()
-		writer.SetSegmentMaxRows(2)
-		lineage := &textSizeLineage{sources: make([]textSizeSource, 2), outputs: make(map[int64]map[int]*textSizePortion)}
-		tracked := &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
-		var values []*storage.Value
-		for i, source := range []int{0, 1, 1, 1, 0} {
-			values = append(values, s.genTestValue(int64(i)))
-			tracked.RecordSourceRow(source)
-		}
-		record, err := storage.ValueSerializer(values, schema)
-		s.Require().NoError(err)
-		defer record.Release()
-		s.Require().NoError(tracked.Write(record))
-		s.Require().NoError(writer.Close())
-		segments := writer.GetCompactionSegments()
-		s.Require().Len(segments, 3)
-		first := lineage.outputs[segments[0].GetSegmentID()]
-		s.EqualValues(1, first[0].rows)
-		s.EqualValues(1, first[1].rows)
-		s.EqualValues(2, lineage.outputs[segments[1].GetSegmentID()][1].rows)
-		s.EqualValues(1, lineage.outputs[segments[2].GetSegmentID()][0].rows)
-	})
-	s.Run("missing source rows only skip attribution for the affected batch", func() {
-		logs := mlog.CaptureGlobalLogs(s.T(), &mlog.Config{Level: "warn"})
-		lineage := &textSizeLineage{sources: make([]textSizeSource, 1), outputs: make(map[int64]map[int]*textSizePortion)}
-		tracked := &mergeTextSizeWriter{MultiSegmentWriter: newWriter(), lineage: lineage}
-		record, err := storage.ValueSerializer([]*storage.Value{s.genTestValue(0), s.genTestValue(1)}, schema)
-		s.Require().NoError(err)
-		defer record.Release()
-		tracked.RecordSourceRow(0)
-		s.Require().NoError(tracked.Write(record))
-		s.Empty(lineage.outputs)
-		s.Contains(logs.String(), "merge sort TEXT lineage row count mismatch")
-
-		tracked.RecordSourceRow(0)
-		tracked.RecordSourceRow(0)
-		s.Require().NoError(tracked.Write(record))
-		s.Require().NoError(tracked.Close())
-		segments := tracked.GetCompactionSegments()
-		s.Require().Len(segments, 1)
-		s.EqualValues(4, segments[0].GetNumOfRows())
-		s.EqualValues(2, lineage.outputs[segments[0].GetSegmentID()][0].rows)
 	})
 	s.Run("no row cap keeps one segment", func() {
 		writer := newWriter()

@@ -476,13 +476,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 			// and V3 (manifest-embedded blob bytes); the FieldBinlog
 			// arrays would silently report zero for V3 since stats
 			// live in the manifest.
-			Stats: buildCompactionOutputStats(insertLogs, nil, srw, int64(numValidRows)),
+			Stats: buildCompactionOutputStats(insertLogs, nil, srw),
 		},
 	}
-	// Sort's predicate visits every row once. Use its actual rejected rows
-	// plus the emitted rows, not the plan's estimate, to prove retention.
-	readRows := int64(numValidRows + entityFilter.GetDeletedCount() + entityFilter.GetExpiredCount())
-	inheritSingleSourceText(res[0], t.plan.GetSegmentBinlogs()[0], readRows, existingFields, writerSchema, t.lobContext)
 	planResult := &datapb.CompactionPlanResult{
 		State:    datapb.CompactionTaskState_completed,
 		PlanID:   t.GetPlanID(),

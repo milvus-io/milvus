@@ -114,12 +114,16 @@ func (m *RerankModelExpr) OutputDataTypes() []arrow.DataType {
 }
 
 // Execute calls the external rerank service for each chunk (NQ) and returns model scores.
-func (m *RerankModelExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (m *RerankModelExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if len(inputs) != 1 {
 		return nil, merr.WrapErrServiceInternalMsg("rerank_model: expected 1 input column (text), got %d", len(inputs))
 	}
+	cols, err := types.RequireColumns("rerank_model", inputs)
+	if err != nil {
+		return nil, err
+	}
 
-	textCol := inputs[0]
+	textCol := cols[0]
 	numChunks := len(textCol.Chunks())
 
 	if len(m.queries) != numChunks {

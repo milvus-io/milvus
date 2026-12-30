@@ -106,19 +106,7 @@ func (m *Manager) GCOnce(ctx context.Context) error {
 		m.mu.Unlock()
 		return nil
 	}
-	for _, chunk := range m.manifest.Chunks[:len(released)] {
-		for _, index := range chunk.GetVchannels() {
-			if index.GetTransform() == nil {
-				continue
-			}
-			if m.manifest.TransformFastForwardTimeTick == nil {
-				m.manifest.TransformFastForwardTimeTick = make(map[string]uint64)
-			}
-			vc := index.GetVchannel()
-			m.manifest.TransformFastForwardTimeTick[vc] = max(m.manifest.TransformFastForwardTimeTick[vc], index.GetTransform().GetEndTimeTick())
-			m.notifyTransformLocked(vc)
-		}
-	}
+	m.removeDurableTransformsPrefixLocked(m.manifest.Chunks[:len(released)])
 	m.manifest.Chunks = slices.Delete(m.manifest.Chunks, 0, len(released))
 	m.chunkIndex.removePrefix(len(released))
 	m.manifestVersion++
@@ -355,14 +343,7 @@ func (m *Manager) CanCleanupVChannel(vchannel string, through uint64) bool {
 	if m.terminalErr != nil || m.lastAcked < through || m.manifestVersion != m.publishedVersion {
 		return false
 	}
-	for _, chunk := range m.manifest.GetChunks() {
-		for _, index := range chunk.GetVchannels() {
-			if index.GetVchannel() == vchannel && index.GetTransform() != nil {
-				return false
-			}
-		}
-	}
-	return true
+	return len(m.durableTransforms[vchannel]) == 0
 }
 
 // SetDataViewRetention initializes protection at recovery or collection creation,

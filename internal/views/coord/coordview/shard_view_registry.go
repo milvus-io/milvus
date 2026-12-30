@@ -31,6 +31,8 @@ type ShardViewRegistry struct {
 	mu                 sync.RWMutex
 	ctx                context.Context
 	flushScheduler     *DirtyViewFlushScheduler
+	barrier            *CohortPromotionBarrier
+	nextManagerGen     uint64
 	dataViewRefs       DataViewRefProvider
 	loadInfoRefs       LoadInfoRefProvider
 	resourceWatermarks resourcewatermark.Reader
@@ -112,6 +114,7 @@ func recoverShardViewRegistry(ctx context.Context, catalog queryview.QueryViewCa
 	registry := &ShardViewRegistry{
 		ctx:              ctx,
 		flushScheduler:   flushScheduler,
+		barrier:          newCohortPromotionBarrier(flushScheduler),
 		dataViewRefs:     dataViewRefs,
 		version:          1,
 		shards:           shards,
@@ -123,6 +126,7 @@ func recoverShardViewRegistry(ctx context.Context, catalog queryview.QueryViewCa
 		registry.loadInfoRefs = loadInfoRefs[0]
 	}
 	for sid, mgr := range shards {
+		registry.bindPromotionManager(mgr)
 		stats := mgr.Stats()
 		registry.stats[sid] = stats
 		registry.addCollectionShardLocked(sid)
@@ -189,6 +193,7 @@ func (r *ShardViewRegistry) EnsureIf(shardID qviews.ShardID, current func() bool
 		mgr.publishedSchema = &version
 		stats.PublishedSchema = mgr.publishedSchema
 	}
+	r.bindPromotionManager(mgr)
 	mgr.resourceWatermarks = r.resourceWatermarks
 	r.shards[shardID] = mgr
 	r.stats[shardID] = stats
@@ -199,9 +204,18 @@ func (r *ShardViewRegistry) EnsureIf(shardID qviews.ShardID, current func() bool
 	return mgr
 }
 
+// Called before manager publication, under r.mu or during single-threaded recovery.
+func (r *ShardViewRegistry) bindPromotionManager(m *ShardViewManager) {
+	r.nextManagerGen++
+	m.managerGen, m.barrier = r.nextManagerGen, r.barrier
+}
+
 func (r *ShardViewRegistry) Close() {
 	if r == nil || r.flushScheduler == nil {
 		return
+	}
+	if r.barrier != nil {
+		r.barrier.Close()
 	}
 	r.flushScheduler.Close()
 	r.mu.RLock()
@@ -244,6 +258,7 @@ func (r *ShardViewRegistry) removeReleasedManager(shardID qviews.ShardID, manage
 	if r.shards[shardID] != manager {
 		return
 	}
+	manager.revokePromotion(true)
 	r.removeNodeShardsLocked(shardID, r.stats[shardID])
 	collectionID, ok := r.removeCollectionShardLocked(shardID)
 	delete(r.stats, shardID)
