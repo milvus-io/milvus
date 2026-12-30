@@ -3617,6 +3617,64 @@ func TestExpr_HanAboveFFFF(t *testing.T) {
 	}
 }
 
+// A regex pattern keeps its escapes as they are, and RE2 has no \u escape, so Han
+// characters must not be rewritten to \uXXXX in front of the parser.
+func TestExpr_RegexMatchHan(t *testing.T) {
+	schema := newTestSchema(true)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		expr  string
+		op    planpb.OpType
+		value string
+	}{
+		{`VarCharField =~ "中文"`, planpb.OpType_RegexMatch, `中文`},
+		{`VarCharField =~ '中文'`, planpb.OpType_RegexMatch, `中文`},
+		{`VarCharField =~ "^中文"`, planpb.OpType_PrefixMatch, `中文`},
+		{`VarCharField =~ "中文$"`, planpb.OpType_PostfixMatch, `中文`},
+		{`VarCharField =~ "^中文$"`, planpb.OpType_Equal, `中文`},
+		{`VarCharField =~ "[中文]+\\d{2}"`, planpb.OpType_RegexMatch, `[中文]+\d{2}`},
+		{`VarCharField =~ "[一-龥]+"`, planpb.OpType_RegexMatch, `[一-龥]+`},
+		{`VarCharField =~ "错误.*error|警告"`, planpb.OpType_RegexMatch, `错误.*error|警告`},
+		{`VarCharField =~ "\"中\""`, planpb.OpType_RegexMatch, `"中"`},
+		{`VarCharField =~ "東京タワー𤸭"`, planpb.OpType_RegexMatch, `東京タワー𤸭`},
+		{`JSONField["中"] =~ "中.文"`, planpb.OpType_RegexMatch, `中.文`},
+		{"VarCharField =~\n\t\"中文\"", planpb.OpType_RegexMatch, `中文`},
+		{`VarCharField=~"中文"`, planpb.OpType_RegexMatch, `中文`},
+		{`VarCharField =~ "\d中\\d"`, planpb.OpType_RegexMatch, `\d中\d`},
+		{`VarCharField =~ "\\\\中"`, planpb.OpType_RegexMatch, `\\中`},
+		// the text \u4e2d, not the character
+		{`VarCharField =~ "\\\\u4e2d"`, planpb.OpType_RegexMatch, `\\u4e2d`},
+	} {
+		expr, err := ParseExpr(helper, c.expr, nil)
+		require.NoError(t, err, c.expr)
+		got := expr.GetUnaryRangeExpr()
+		assert.Equal(t, c.op, got.GetOp(), c.expr)
+		assert.Equal(t, c.value, got.GetValue().GetStringVal(), c.expr)
+	}
+
+	expr, err := ParseExpr(helper, `VarCharField !~ "中文"`, nil)
+	require.NoError(t, err)
+	got := expr.GetUnaryExpr()
+	assert.Equal(t, planpb.UnaryExpr_Not, got.GetOp())
+	assert.Equal(t, "中文", got.GetChild().GetUnaryRangeExpr().GetValue().GetStringVal())
+
+	// Strings after the pattern are still rewritten and decoded.
+	expr, err = ParseExpr(helper, `VarCharField =~ "\"中" and VarCharField == "中\"文"`, nil)
+	require.NoError(t, err)
+	and := expr.GetBinaryExpr()
+	assert.Equal(t, `"中`, and.GetLeft().GetUnaryRangeExpr().GetValue().GetStringVal())
+	assert.Equal(t, `中"文`, and.GetRight().GetUnaryRangeExpr().GetValue().GetStringVal())
+
+	for _, expr := range []string{
+		`VarCharField =~ "\\中"`,    // \中 is not a valid RE2 escape, same as r"\中"
+		`VarCharField =~ "\u4e2d"`, // \u is not RE2 syntax
+	} {
+		assertInvalidExpr(t, helper, expr)
+	}
+}
+
 func BenchmarkTemplateWithString(b *testing.B) {
 	schema := newTestSchema(true)
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
